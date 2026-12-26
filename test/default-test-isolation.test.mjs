@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { childEnv, hermeticizeEnv } from "../scripts/test-child-env.mjs";
+import { childEnv, hermeticizeEnv, insideRealVibesquad } from "../scripts/test-child-env.mjs";
 import { fetchWithLocalToken } from "../server/local-token.mjs";
 import {
   ensureChildGuardNodeOptions,
@@ -325,4 +325,82 @@ test("idea-1380 (M1/L1/L2): NODE_OPTIONS guards child node processes, VS_ALLOW_L
   } finally {
     injectedGuard.uninstall();
   }
+});
+
+test("clean-env preserves hermetic isolation in a temp dir (never real ~/.vibesquad), with or without hermetic preloaded", () => {
+  const realHome = path.join(os.homedir(), ".vibesquad");
+  const polluted = {
+    ...process.env,
+    VIBESQUAD_HOME: realHome,
+    VIBESQUAD_RUNTIME_DIR: path.join(realHome, "runtime"),
+    VIBESQUAD_TEST_LOCK_DIR: path.join(realHome, "test-locks"),
+    VS_QUIET_HOURS: "on",
+    VS_AGENT_ID: "rn-live-agent",
+    VIBESQUAD_TOKEN: "secret-live-token",
+    VIBESQUAD_URL: "http://127.0.0.1:4180",
+  };
+  const probe = `
+    import { existsSync } from "node:fs";
+    const info = {
+      home: process.env.VIBESQUAD_HOME ?? null,
+      runtimeDir: process.env.VIBESQUAD_RUNTIME_DIR ?? null,
+      lockDir: process.env.VIBESQUAD_TEST_LOCK_DIR ?? null,
+      quietHours: process.env.VS_QUIET_HOURS ?? null,
+      noDrift: process.env.VS_NO_MODEL_DRIFT ?? null,
+      agentId: process.env.VS_AGENT_ID ?? null,
+      token: process.env.VIBESQUAD_TOKEN ?? null,
+      url: process.env.VIBESQUAD_URL ?? null,
+      homeExists: process.env.VIBESQUAD_HOME ? existsSync(process.env.VIBESQUAD_HOME) : false,
+    };
+    console.log(JSON.stringify(info));
+  `;
+
+  for (const args of [
+    ["--import", "./test/helpers/clean-env.mjs"],
+    ["--import", "./test/setup/hermetic.mjs", "--import", "./test/helpers/clean-env.mjs"],
+  ]) {
+    const out = execFileSync(process.execPath, [...args, "--input-type=module", "-e", probe], {
+      cwd: ROOT,
+      env: polluted,
+      encoding: "utf8",
+    }).trim();
+    const info = JSON.parse(out.split("\n").pop());
+    const label = args.join(" ");
+    assert.ok(info.home, `${label}: VIBESQUAD_HOME must be set`);
+    assert.ok(path.basename(info.home).startsWith("vs-test-home-"), `${label}: VIBESQUAD_HOME must be a temp vs-test-home-* dir, got ${info.home}`);
+    assert.equal(insideRealVibesquad(info.home), false, `${label}: VIBESQUAD_HOME must never be inside real ~/.vibesquad`);
+    assert.ok(info.runtimeDir, `${label}: VIBESQUAD_RUNTIME_DIR must be set`);
+    assert.ok(path.basename(info.runtimeDir).startsWith("vs-test-runtime-"), `${label}: VIBESQUAD_RUNTIME_DIR must be a temp vs-test-runtime-* dir, got ${info.runtimeDir}`);
+    assert.equal(insideRealVibesquad(info.runtimeDir), false, `${label}: VIBESQUAD_RUNTIME_DIR must never be inside real ~/.vibesquad`);
+    assert.equal(info.lockDir, path.join(info.home, "test-locks"), `${label}: VIBESQUAD_TEST_LOCK_DIR must point inside temp home`);
+    assert.equal(info.quietHours, "off", `${label}: VS_QUIET_HOURS must stay off`);
+    assert.equal(info.noDrift, "1", `${label}: VS_NO_MODEL_DRIFT must be 1`);
+    assert.equal(info.agentId, null, `${label}: caller VS_AGENT_ID must be dropped`);
+    assert.equal(info.token, null, `${label}: caller VIBESQUAD_TOKEN must be dropped`);
+    assert.equal(info.url, null, `${label}: caller VIBESQUAD_URL must be dropped`);
+    assert.equal(info.homeExists, true, `${label}: temp VIBESQUAD_HOME must exist`);
+  }
+
+  // When hermetic runs before clean-env, clean-env must keep the exact same hermetic dirs (including its seeded teams.json).
+  const sameCheck = `
+    import { HERMETIC_ENV } from "./test/setup/hermetic.mjs";
+    await import("./test/helpers/clean-env.mjs");
+    console.log(JSON.stringify({
+      sameHome: process.env.VIBESQUAD_HOME === HERMETIC_ENV.VIBESQUAD_HOME,
+      sameRuntime: process.env.VIBESQUAD_RUNTIME_DIR === HERMETIC_ENV.VIBESQUAD_RUNTIME_DIR,
+      sameLock: process.env.VIBESQUAD_TEST_LOCK_DIR === HERMETIC_ENV.VIBESQUAD_TEST_LOCK_DIR,
+      quietHours: process.env.VS_QUIET_HOURS,
+    }));
+  `;
+  const sameOut = execFileSync(process.execPath, ["--input-type=module", "-e", sameCheck], {
+    cwd: ROOT,
+    env: polluted,
+    encoding: "utf8",
+  }).trim();
+  assert.deepEqual(JSON.parse(sameOut.split("\n").pop()), {
+    sameHome: true,
+    sameRuntime: true,
+    sameLock: true,
+    quietHours: "off",
+  });
 });

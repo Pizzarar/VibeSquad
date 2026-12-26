@@ -1,19 +1,20 @@
 // Block R2-3: hosted static remote build mode (`vite build --mode remote` -> `dist-remote`) + GitHub Pages deploy workflow.
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const DIST_REMOTE = join(ROOT, "dist-remote");
 const read = (p) => readFileSync(join(ROOT, p), "utf8");
 
 describe("R2-3 static remote build and Pages workflow", () => {
+  const outDir = mkdtempSync(join(tmpdir(), "vs-remote-build-"));
+
   after(() => {
-    rmSync(DIST_REMOTE, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
   });
 
   test("package.json defines build:remote script", () => {
@@ -39,17 +40,17 @@ describe("R2-3 static remote build and Pages workflow", () => {
   });
 
   test("npm run build:remote produces dist-remote bundle with pairing UI and no host secrets or paths", () => {
-    rmSync(DIST_REMOTE, { recursive: true, force: true });
-    execSync("npm run build:remote", { cwd: ROOT, stdio: "pipe" });
+    rmSync(outDir, { recursive: true, force: true });
+    execSync(`npm run build:remote -- --outDir ${JSON.stringify(outDir)}`, { cwd: ROOT, stdio: "pipe" });
 
-    const indexPath = join(DIST_REMOTE, "index.html");
+    const indexPath = join(outDir, "index.html");
     assert.equal(existsSync(indexPath), true, "dist-remote/index.html must exist");
     const html = readFileSync(indexPath, "utf8");
     assert.match(html, /src="\.\/assets\/index-[^"]+\.js"/, "index.html uses relative ./assets/ script path");
     assert.match(html, /href="\.\/assets\/index-[^"]+\.css"/, "index.html uses relative ./assets/ stylesheet path");
     assert.doesNotMatch(html, /\s(src|href)="\/(?!\/)/, "no root-absolute asset paths survive the SRI rewrite");
 
-    const assetsDir = join(DIST_REMOTE, "assets");
+    const assetsDir = join(outDir, "assets");
     const jsFiles = readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
     assert.ok(jsFiles.length >= 1, "at least one JS bundle in dist-remote/assets/");
 

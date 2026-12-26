@@ -1,8 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { transformSync } from "rolldown/utils";
 import { workingSignalState, runningCopy, agentsCopy, liveRunning, lastKnownCopy } from "../src/workingSignalLogic.ts";
@@ -125,43 +125,46 @@ test("WorkingSignal omits role=status when announce=false while keeping sr-only 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
-const OUT = join(homedir(), ".vibesquad/scratch/VibeSquad/desk-redesign-mock/signal");
-
 test("three placements animate with running agents, go still under reduced motion", { skip }, async t => {
-  mkdirSync(join(OUT, "r3"), { recursive: true });
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
-    for (const theme of ["dark", "light"]) {
-      const { page } = await openPage({
-        url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
-        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v1","waves");localStorage.setItem("vs.theme","${theme}")`,
-        defaultTimeout: 10_000,
-        // A fresh scheduler snapshot: without one the header says "Status unknown" and makes no live claim.
-        routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: { vibesquad: { waveNumber: 3 } }, work: [] } })]],
-      });
-      await page.getByTestId("shell-v2-timeline").waitFor();
-      const rail = page.getByTestId("rail-working-signal").first();
-      const header = page.getByTestId("header-working-signal").first();
-      const row = page.getByTestId("row-working-signal").first();
-      await rail.waitFor(); await header.waitFor(); await row.waitFor();
-      for (const el of [rail, header, row]) assert.equal(await el.getAttribute("data-motion"), "animated");
-      assert.notEqual(await rail.locator("> i").evaluate(e => getComputedStyle(e).animationName), "none");
-      await page.screenshot({ path: join(OUT, `signal-1440-${theme}.png`) });
-      await page.emulateMedia({ reducedMotion: "reduce" });
-      await page.waitForFunction(() => document.querySelector('[data-testid="header-working-signal"]')?.getAttribute("data-motion") === "still");
-      for (const el of [rail, header, row]) {
-        assert.equal(await el.getAttribute("data-motion"), "still");
-        assert.equal(await el.locator("> i").evaluate(e => getComputedStyle(e).animationName), "none");
+  const out = mkdtempSync(join(tmpdir(), "vs-working-signal-"));
+  mkdirSync(join(out, "r3"), { recursive: true });
+  try {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+      for (const theme of ["dark", "light"]) {
+        const { page } = await openPage({
+          url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v1","waves");localStorage.setItem("vs.theme","${theme}")`,
+          defaultTimeout: 10_000,
+          // A fresh scheduler snapshot: without one the header says "Status unknown" and makes no live claim.
+          routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: { vibesquad: { waveNumber: 3 } }, work: [] } })]],
+        });
+        await page.getByTestId("shell-v2-timeline").waitFor();
+        const rail = page.getByTestId("rail-working-signal").first();
+        const header = page.getByTestId("header-working-signal").first();
+        const row = page.getByTestId("row-working-signal").first();
+        await rail.waitFor(); await header.waitFor(); await row.waitFor();
+        for (const el of [rail, header, row]) assert.equal(await el.getAttribute("data-motion"), "animated");
+        assert.notEqual(await rail.locator("> i").evaluate(e => getComputedStyle(e).animationName), "none");
+        await page.screenshot({ path: join(out, `signal-1440-${theme}.png`) });
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.waitForFunction(() => document.querySelector('[data-testid="header-working-signal"]')?.getAttribute("data-motion") === "still");
+        for (const el of [rail, header, row]) {
+          assert.equal(await el.getAttribute("data-motion"), "still");
+          assert.equal(await el.locator("> i").evaluate(e => getComputedStyle(e).animationName), "none");
+        }
+        assert.match(await header.textContent(), /Running/);
+        // Cockpit rail polish: round initials badges carry no text label; the live marker alone says Running (label stays in the DOM, hidden).
+        const label = page.getByTestId("rail-working-label").first();
+        await label.waitFor({ state: "attached" });
+        assert.equal(await label.isVisible(), false, `${theme}: the cockpit rail shows no label`);
+        await page.screenshot({ path: join(out, "r3", `rail-label-1440-${theme}.png`), clip: { x: 0, y: 0, width: 120, height: 400 } });
+        await page.screenshot({ path: join(out, `signal-1440-${theme}-reduced.png`) });
       }
-      assert.match(await header.textContent(), /Running/);
-      // Cockpit rail polish: round initials badges carry no text label; the live marker alone says Running (label stays in the DOM, hidden).
-      const label = page.getByTestId("rail-working-label").first();
-      await label.waitFor({ state: "attached" });
-      assert.equal(await label.isVisible(), false, `${theme}: the cockpit rail shows no label`);
-      await page.screenshot({ path: join(OUT, "r3", `rail-label-1440-${theme}.png`), clip: { x: 0, y: 0, width: 120, height: 400 } });
-      await page.screenshot({ path: join(OUT, `signal-1440-${theme}-reduced.png`) });
-    }
-  });
+    });
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
 });
 
 test("unknown runner link never says Idle: label is Status unknown", () => {
