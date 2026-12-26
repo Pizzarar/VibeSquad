@@ -740,6 +740,7 @@ function listPromises(cfg, work, opts) {
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
 export const LANE_BLOCKED_CAP = 10;
+const LANE_BLOCKED_FULL_CAP = 500;
 const BLOCKED_GOAL_MAX = 1000;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
@@ -808,6 +809,24 @@ function laneFromKey(key) {
   const slash = s.indexOf("/");
   return (slash >= 0 ? s.slice(slash + 1) : s).trim().toLowerCase();
 }
+function collectBlockedUnits(all) {
+  // idea-3156: status=blocked units only, deduplicated by id (real blocked kept over hold if repeated), real before holds so clients know overflow is holds.
+  const blocked = all.filter(u => u && typeof u === "object" && String(u.id ?? "").trim() && String(u.status ?? "").trim().toLowerCase() === "blocked");
+  if (!blocked.length) return [];
+  const byId = new Map();
+  for (const u of blocked) {
+    const row = blockedUnitRow(u);
+    const idLow = row.id.trim().toLowerCase();
+    const prev = byId.get(idLow);
+    const isReal = row.reason !== null || row.needsOwner === true;
+    const prevReal = prev ? (prev.reason !== null || prev.needsOwner === true) : false;
+    if (!prev || (isReal && !prevReal)) byId.set(idLow, row);
+  }
+  const rows = [...byId.values()];
+  const real = rows.filter(u => u.reason !== null || u.needsOwner === true);
+  const holds = rows.filter(u => u.reason === null && u.needsOwner !== true);
+  return [...real, ...holds];
+}
 function listLaneUnits(cfg, opts) {
   const laneNext = {}, laneFeatureUnits = {}, laneBlocked = {}, laneBlockedTotal = {}, rawDoneUnits = [], repoByProject = {};
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
@@ -828,23 +847,10 @@ function listLaneUnits(cfg, opts) {
       const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
-      // idea-3156: status=blocked units only, deduplicated by id (real blocked kept over hold if repeated), real before holds so clients know overflow is holds.
-      const blocked = all.filter(u => u && typeof u === "object" && String(u.id ?? "").trim() && String(u.status ?? "").trim().toLowerCase() === "blocked");
-      if (blocked.length) {
-        const byId = new Map();
-        for (const u of blocked) {
-          const row = blockedUnitRow(u);
-          const idLow = row.id.trim().toLowerCase();
-          const prev = byId.get(idLow);
-          const isReal = row.reason !== null || row.needsOwner === true;
-          const prevReal = prev ? (prev.reason !== null || prev.needsOwner === true) : false;
-          if (!prev || (isReal && !prevReal)) byId.set(idLow, row);
-        }
-        const rows = [...byId.values()];
-        const real = rows.filter(u => u.reason !== null || u.needsOwner === true);
-        const holds = rows.filter(u => u.reason === null && u.needsOwner !== true);
-        laneBlockedTotal[key] = rows.length;
-        laneBlocked[key] = [...real, ...holds].slice(0, LANE_BLOCKED_CAP);
+      const ordered = collectBlockedUnits(all);
+      if (ordered.length) {
+        laneBlockedTotal[key] = ordered.length;
+        laneBlocked[key] = ordered.slice(0, LANE_BLOCKED_CAP);
       }
     } catch { /* bad lane path: omitted */ }
   }
@@ -856,6 +862,24 @@ function listLaneUnits(cfg, opts) {
     _rawDoneUnits: rawDoneUnits,
     _repoByProject: repoByProject,
   };
+}
+/** Returns the full (up to LANE_BLOCKED_FULL_CAP) list of blocked units for one scoped project/lane. */
+export function listLaneBlocked(opts = {}) {
+  const project = String(opts.project ?? "").trim();
+  const lane = String(opts.lane ?? "").trim();
+  if (!project || !lane) fail("project and lane are required", 400);
+  const cfg = readonlyTeams(opts);
+  const scoped = resolveScoped(cfg, { ...opts, project, lane });
+  if (!scoped.length) return { project, lane, units: [], total: 0 };
+  const { team: t, lane: l, base } = scoped[0];
+  try {
+    const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
+    const all = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, doc => (Array.isArray(doc?.units) ? doc.units : []));
+    const ordered = collectBlockedUnits(all);
+    return { project: t.id, lane: l.id, units: ordered.slice(0, LANE_BLOCKED_FULL_CAP), total: ordered.length };
+  } catch {
+    return { project: t.id, lane: l.id, units: [], total: 0 };
+  }
 }
 function applyCodeTruthToLaneUnits(laneUnitsMap, truth) {
   if (!laneUnitsMap || !truth?.units) return laneUnitsMap;

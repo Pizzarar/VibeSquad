@@ -201,6 +201,8 @@ test("idea-3156 + idea-3420 end-to-end: server emits laneBlocked (real-first, ca
 
   // 3. Feature list view model
   const timeline = buildFeatureTimeline({ status, projectId: P, pending: [], views, now: NOW });
+  assert.ok(Array.isArray(timeline.waitingOverflow) && timeline.waitingOverflow.length > 0, "waitingOverflow is populated when holds exceed cap");
+  assert.equal(timeline.laneBlockedCap, CLIENT_LANE_BLOCKED_CAP, "Solid370 L1: laneBlockedCap matches LANE_BLOCKED_CAP when waitingOverflow is non-empty");
   assert.equal(timeline.counts.needsYou, 0, "holds never raise needsYou count");
   assert.equal(timeline.shown.some((r) => r.key.includes("hold-")), false, "holds never appear in shown");
   assert.equal(timeline.shown[0].state, "running", "running work stays first in shown");

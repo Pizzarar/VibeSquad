@@ -39,7 +39,7 @@ import {
   NO_REASON,
 } from "./featureTimelineLogic.ts";
 import { PROVIDER_NAME, providerName } from "./roleSpawn.ts";
-import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
+import { isLandedWork, type SchedulerPromise, type SchedulerWork } from "./shellV2Logic.ts";
 import type { Member, TeamView } from "./teams.ts";
 
 export const ET_TIME_ZONE = "America/New_York";
@@ -475,7 +475,7 @@ function workKind(w: SchedulerWork | undefined): string | null {
 }
 
 function isFinishedWork(w: SchedulerWork): boolean {
-  return w.state === "done" || w.retired?.outcome === "merged" || w.publish?.state === "published";
+  return isLandedWork(w);
 }
 
 /** Earliest recorded dispatch, checkpoint, or publish start time. Never falls back to createdAt/updatedAt. */

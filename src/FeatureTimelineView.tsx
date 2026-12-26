@@ -14,6 +14,9 @@ import { useSkin } from "./useSkin";
 import { useNeedsChip } from "./shellV2NeedsChip";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { openDecideAt } from "./decideLink";
+import { fetchFullLaneBlocked } from "./laneBlockedClient";
+import { isBlockedUnitHold } from "./timelineBoardLogic";
+import type { SchedulerLaneBlockedUnit } from "./shellV2Logic";
 
 export type FeatureList = "now" | "needs" | "coming" | "done";
 export const DONE_NOT_TRACKED = "not tracked";
@@ -223,6 +226,84 @@ function ClampedHoldGoal({ text }: { text: string }) {
   </span>;
 }
 
+function HoldOverflowExpand({ projectId, laneIds, selectedKey, groupName, overflowCount, totalCount, cap }: {
+  projectId: string;
+  laneIds: readonly string[];
+  selectedKey: string;
+  groupName: string;
+  overflowCount: number;
+  totalCount: number;
+  cap: number;
+}) {
+  const [state, setState] = useState<{ open: boolean; loading: boolean; error: string | null; goals: string[] | null; total: number }>({
+    open: false, loading: false, error: null, goals: null, total: 0,
+  });
+  useEffect(() => {
+    setState({ open: false, loading: false, error: null, goals: null, total: 0 });
+  }, [selectedKey, projectId]);
+  const load = async () => {
+    if (!projectId || !laneIds.length) return;
+    setState(s => ({ ...s, open: true, loading: true, error: null }));
+    try {
+      const results = await Promise.all(laneIds.map(id => fetchFullLaneBlocked(projectId, id)));
+      const targetKey = groupName.trim().toLowerCase();
+      const isOverflowGroup = selectedKey.startsWith("hold-overflow:");
+      const isLaneFallback = /\bon hold$/i.test(targetKey);
+      const goals: string[] = [];
+      let total = 0;
+      for (const r of results) {
+        const holds = r.units.filter((u: SchedulerLaneBlockedUnit) => isBlockedUnitHold(u));
+        total += r.total;
+        for (const u of holds) {
+          const feat = (u.feature ?? "").trim().toLowerCase();
+          const match = isOverflowGroup || (isLaneFallback ? !feat : feat === targetKey);
+          if (!match) continue;
+          const g = u.goal.trim().replace(/\s+/g, " ");
+          if (g) goals.push(u.feature && isOverflowGroup ? `${u.feature}: ${g}` : g);
+        }
+      }
+      setState({ open: true, loading: false, error: null, goals, total });
+    } catch (e) {
+      setState({ open: true, loading: false, error: e instanceof Error ? e.message : "Couldn't load the full list.", goals: null, total: 0 });
+    }
+  };
+  const tooltip = `First ${cap} per lane shown${laneIds[0] ? ` (full list in docs/lanes/${safeLaneDir(laneIds[0])}/TASKS.json)` : ""}`;
+  if (!projectId || !laneIds.length) {
+    return <p title={tooltip}>{overflowCount} more on hold{laneIds[0] ? ` — see docs/lanes/${safeLaneDir(laneIds[0])}/TASKS.json` : ""}.</p>;
+  }
+  return <div className="fx-hold-expand" data-testid="fx-hold-overflow">
+    {!state.open ? (
+      <p title={tooltip}>
+        {overflowCount} more on hold, not shown here.{" "}
+        <button type="button" className="fx-hold-more-btn" data-testid="fx-hold-show-all" onClick={() => void load()}>
+          Show full list ({totalCount})
+        </button>
+      </p>
+    ) : (
+      <>
+        {state.loading && <p role="status">Loading full list…</p>}
+        {state.error && <p role="alert">{state.error}{" "}
+          <button type="button" className="fx-hold-more-btn" onClick={() => void load()}>Retry</button>
+        </p>}
+        {!state.loading && !state.error && state.goals && (
+          <>
+            {state.goals.length > 0
+              ? <ul className="tb-waiting-goals" data-testid="fx-hold-full-list">{state.goals.map((g, idx) => <li key={idx}><ClampedHoldGoal text={g} /></li>)}</ul>
+              : <p>No additional items found.</p>}
+            {state.total > state.goals.length && isOverflowNote(selectedKey) && (
+              <p className="fx-note">Showing {state.goals.length} of {state.total} blocked items in this lane.</p>
+            )}
+          </>
+        )}
+        <button type="button" className="fx-hold-more-btn" onClick={() => setState(s => ({ ...s, open: false }))}>
+          Show fewer
+        </button>
+      </>
+    )}
+  </div>;
+}
+const isOverflowNote = (key: string) => key.startsWith("hold-overflow:");
+
 /** One-tap actions on a Coming (or approved) row. approve: a pending proposal, opens the Approve Promise dialog (the action the removed
  *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
 export type ComingActions = { approve?: () => void; open?: () => void };
@@ -258,7 +339,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     if (!el || typeof window === "undefined") return;
     const check = () => {
       const h = el.getBoundingClientRect().height;
-      setShortPane(window.innerHeight <= 820 || (h > 0 && h < 560));
+      setShortPane(h > 0 && h < 560);
     };
     check();
     window.addEventListener("resize", check);
@@ -295,7 +376,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const failedQuiet = nonHoldQuiet.filter(row => row.state === "errored" && !row.stopped);
   const failedQuietKeys = new Set(failedQuiet.map(r => r.key));
   const quietOnlyNonHold = nonHoldQuiet.filter(row => !failedQuietKeys.has(row.key));
-  const failedNeedsOwner = failedQuiet.some(row => row.state === "needs-owner" || !!row.ask);
+  const failedNeedsOwner = failedQuiet.some(row => !!row.ask);
   const holdQuiet = quiet.filter(row => row.hold);
   const groupedQuietHolds = new Map<string, { row: FeatureRow; count: number; goals: string[]; overflow: number }>();
   for (const row of holdQuiet) {
@@ -469,7 +550,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         const shownFails = collapseFails ? failedQuiet.slice(0, 1) : failedQuiet;
         const hiddenFailCount = failedQuiet.length - shownFails.length;
         return <div className="fx-qfail" data-testid="fx-quiet-failures">
-          <div className="fx-sec fx-qfail-head">{failedQuiet.length} failed · {failedNeedsOwner ? "needs your review" : "no action needed from you yet"}</div>
+          <div className="fx-sec fx-qfail-head">{failedQuiet.length} failed · {failedNeedsOwner ? "needs your review" : "handled by the Lead"}</div>
           <div className="fx-qfail-sub">
             <span>Tap one to see why.</span>
             {shortPane && failedQuiet.length > 1 && <button type="button" className="fx-qfail-more" data-testid="fx-quiet-failures-more" aria-expanded={failExpanded} onClick={() => setFailExpanded(v => !v)}>
@@ -541,7 +622,15 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           {selHold ? (
             <>
               {selHold.goals.length > 0 && <ul className="tb-waiting-goals">{selHold.goals.map((g, idx) => <li key={idx}><ClampedHoldGoal text={g} /></li>)}</ul>}
-              {selHold.overflow > 0 && <p title={`First ${timeline.laneBlockedCap ?? 10} per lane shown${selected.laneIds[0] ? ` (full list in docs/lanes/${safeLaneDir(selected.laneIds[0])}/TASKS.json)` : ""}`}>{selHold.overflow} more on hold, not shown here. Ask the Lead for the full list.</p>}
+              {selHold.overflow > 0 && <HoldOverflowExpand
+                projectId={projectId}
+                laneIds={(timeline.waitingOverflow ?? []).filter(ov => selected.laneIds.includes(ov.laneId)).map(ov => ov.laneId)}
+                selectedKey={selected.key}
+                groupName={selected.name}
+                overflowCount={selHold.overflow}
+                totalCount={selHold.count}
+                cap={timeline.laneBlockedCap ?? 10}
+              />}
             </>
           ) : (selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}

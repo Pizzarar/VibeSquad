@@ -13,7 +13,7 @@
 // built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
 import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type ComingRow, type FeatureRow, type FeatureTimelineInput, type LandedRow } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
-import type { SchedulerLaneBlockedUnit, SchedulerWork } from "./shellV2Logic.ts";
+import { isLandedWork, type SchedulerLaneBlockedUnit, type SchedulerWork } from "./shellV2Logic.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
 import { isBlockedUnitHold, LANE_BLOCKED_CAP, workWaitsOnOwner } from "./timelineBoardLogic.ts";
 import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
@@ -571,7 +571,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       return st === "running" || st === "initializing" ? "building" : "idle";
     };
     const isFinishedWork = (w: SchedulerWork | undefined): boolean =>
-      !!w && (w.publish?.state === "published" || w.retired?.outcome === "merged" || low(w.state) === "done");
+      isLandedWork(w);
     const split = [...units].map(([unit, ids]) => {
       const w = works.get(unit);
       const mine = items.filter(a => (a.kind === "ask-agent" ? ids.includes(a.id) : low(a.id) === unit));
