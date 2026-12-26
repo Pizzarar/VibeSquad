@@ -7,6 +7,7 @@ import {
   diffStateSignatures,
   formatAccountFuelLine,
   formatSyncAge,
+  mapColsCount,
 } from "../src/floorLogic.ts";
 import { readPromiseViewMode, writePromiseViewMode, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
 
@@ -264,7 +265,8 @@ test("disconnected freezes cues and suppresses new stall markings", () => {
   assert.equal(m.disconnected, true);
   assert.equal(m.cuesFrozen, true);
   assert.equal(m.lastSyncedLabel, "Last synced 2 min ago");
-  assert.match(m.tickerText, /disconnected/i);
+  // Disconnected is shown in the banner + sync pill, not repeated in the ticker.
+  assert.doesNotMatch(m.tickerText, /disconnected/i);
   assert.equal(m.unblock.some((u) => u.tag === "STALLED"), false);
   const mv = m.moving.find((c) => c.title.includes("Quiet worker"));
   assert.ok(mv);
@@ -321,13 +323,124 @@ test("finished promise with no open work never comes back as waiting to start", 
       { proposalId: "done-prom", project: P, title: "Completed Pier", state: "landed", workIds: [] },
       { proposalId: "open-prom", project: P, title: "Next Lighthouse", state: "awaiting-start", workIds: [] },
     ],
+    work: [
+      {
+        workId: "w-stale",
+        project: P,
+        lane: "core",
+        state: "queued",
+        promiseRef: "done-prom",
+        nextAction: "Completed Pier follow-up",
+        publish: { state: "published", finishedAt: new Date(NOW - 10 * 60_000).toISOString() },
+      },
+    ],
   });
   const views = [makeView([{ id: "core", members: [] }])];
   const m = build({ status, views });
   assert.equal(m.approved.some((a) => a.title === "Completed Pier"), false);
   assert.equal(m.nextUp.some((n) => n.title === "Completed Pier"), false);
   assert.equal(m.unblock.some((u) => u.title === "Completed Pier"), false);
+  // Must not leave a waiting/planned/approved/needs tile on the project map either.
+  assert.equal(m.mapTiles.some((t) => t.title.includes("Completed Pier") && !t.isLive), false);
   assert.equal(m.approved.some((a) => a.title === "Next Lighthouse"), true);
+});
+
+test("mapColsCount avoids a lone tile on the last row for 2..24 tiles", () => {
+  for (let n = 2; n <= 24; n++) {
+    const cols = mapColsCount(n);
+    assert.ok(cols >= 1 && cols <= 7, `n=${n} cols=${cols}`);
+    assert.notEqual(n % cols, 1, `n=${n} cols=${cols} leaves a lone tile on the last row`);
+  }
+  assert.equal(mapColsCount(1), 1);
+  assert.equal(mapColsCount(13) === 5 || mapColsCount(13) === 4, true);
+});
+
+test("map header counts always match visible tiles and live tiles say Live once", () => {
+  const linked = makeAgent("u-linked", {
+    status: "running",
+    labels: { job: "Harbor crane", unit: "u-linked", feature: "Harbor Crane" },
+  });
+  const loose1 = makeAgent("u-loose-1", { status: "running", labels: { job: "Misc A" } });
+  const loose2 = makeAgent("u-loose-2", { status: "running", labels: { job: "Misc B" } });
+  const errored = makeAgent("u-err", {
+    status: "error",
+    lastError: "Failed step",
+    labels: { job: "Winch", unit: "u-err", feature: "Winch" },
+  });
+  const ask = makeAgent("u-ask", {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    labels: { job: "Toll", unit: "u-ask", feature: "Toll" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "u-live",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Bait Shed",
+        publish: { state: "published", finishedAt: new Date(NOW - 20 * 60_000).toISOString() },
+      },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-live", status: "done", goal: "Bait Shed", feature: "Bait Shed" },
+        { id: "u-plan", status: "todo", goal: "Beacon", feature: "Beacon" },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      units: [
+        {
+          unit: "u-live",
+          feature: "Bait Shed",
+          kind: "feature",
+          writerStartAt: NOW - 60 * 60_000,
+          lastEventAt: NOW - 20 * 60_000,
+          landedAt: NOW - 20 * 60_000,
+          landedSha: "abc9999",
+        },
+      ],
+    },
+  });
+  const views = [
+    makeView([
+      {
+        id: "core",
+        members: [
+          makeMember(linked),
+          makeMember(loose1),
+          makeMember(loose2),
+          makeMember(errored, { attention: { tone: "error", reason: "Failed step" } }),
+          makeMember(ask, { attention: { tone: "permission", reason: "permission" } }),
+        ],
+      },
+    ]),
+  ];
+  const m = build({ status, views });
+  const sum =
+    m.counts.live +
+    m.counts.moving +
+    m.counts.blocked +
+    m.counts.needs +
+    m.counts.builtNotLive +
+    m.counts.next;
+  assert.equal(sum, m.counts.total);
+  assert.equal(m.counts.total, m.mapTiles.length);
+  assert.equal(m.counts.live, m.mapTiles.filter((t) => t.tone === "live").length);
+  assert.equal(m.counts.moving, m.mapTiles.filter((t) => ["building", "checking", "rework"].includes(t.tone)).length);
+  assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tone === "blocked").length);
+  assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tone === "needs").length);
+  assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tone === "built").length);
+  assert.equal(m.counts.next, m.mapTiles.filter((t) => t.tone === "planned" || t.tone === "approved").length);
+
+  const liveTile = m.mapTiles.find((t) => t.title.toLowerCase() === "bait shed");
+  assert.ok(liveTile && liveTile.isLive);
+  assert.equal(liveTile.statusText, "", "Live tile omits duplicate bottom 'Live' text");
+  assert.ok(liveTile.finishTimeLabel, "Live tile carries recorded finish time");
+  assert.equal(liveTile.stepText, liveTile.finishTimeLabel);
 });
 
 test("map order stays identical when statuses change", () => {

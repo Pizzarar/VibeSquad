@@ -94,7 +94,7 @@ function makeFixtures(mode) {
       ],
     },
     {
-      id: "prom-horn",
+      id: "prop-horn",
       title: "Fog Horn",
       detail: "Low-frequency harbor warning blast triggered automatically on thick mist.",
       order: 2,
@@ -102,6 +102,29 @@ function makeFixtures(mode) {
       groups: [{ id: "g2", title: "Audio" }],
       parts: [
         { id: "fh-1", title: "Horn synth", groupId: "g2", image: null, pieces: [{ id: "p3", text: "Resonator", done: false }], ready: false, working: [] },
+        { id: "fh-2", title: "Mist sensor", groupId: "g2", image: null, pieces: [{ id: "p4", text: "Humidity gate", done: false }], ready: false, working: [] },
+      ],
+    },
+    {
+      id: "prop-winch",
+      title: "Anchor Winch",
+      detail: "Dual-speed drum hoist with automatic pawl lock during swell spikes.",
+      order: 3,
+      updatedAt: min(30),
+      groups: [{ id: "g3", title: "Deck" }],
+      parts: [
+        { id: "aw-1", title: "Drum torque", groupId: "g3", image: null, pieces: [{ id: "p5", text: "Gear curve", done: false }], ready: false, working: [] },
+      ],
+    },
+    {
+      id: "prop-drydock",
+      title: "Dry Dock",
+      detail: "Floodgate valve sequence and keel cradle alignment for hull repair.",
+      order: 4,
+      updatedAt: min(40),
+      groups: [{ id: "g4", title: "Basin" }],
+      parts: [
+        { id: "dd-1", title: "Valve timer", groupId: "g4", image: null, pieces: [{ id: "p6", text: "Drain curve", done: false }], ready: false, working: [] },
       ],
     },
   ];
@@ -127,6 +150,218 @@ function makeFixtures(mode) {
       },
     ],
   };
+
+  if (mode === "empty") {
+    return {
+      agents: baseAgents,
+      promisesPayload: { promises: [] },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: { ok: true, projects: { [P]: { waveNumber: 1 } }, work: [], promises: [], laneNext: {} },
+    };
+  }
+
+  if (mode === "one-moving") {
+    const liveTitles = [
+      ["u-ramp", "Boat Ramp"],
+      ["u-shed", "Bait Shed"],
+      ["u-wall", "Seawall"],
+      ["u-loft", "Net Loft"],
+    ];
+    return {
+      agents: [
+        ...baseAgents,
+        {
+          id: "hw-b1",
+          provider: "claude",
+          model: "claude-opus-4",
+          title: "Builder",
+          status: "running",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/u-crane-flex`,
+          activeTurn: { turnId: "t1", startedAt: min(4) },
+          lastActivityAt: min(0.1),
+          updatedAt: min(0.1),
+          openToolName: "Check boom swing",
+          openToolSince: msAgo(1),
+          lastMessage: "Passed counterweight test; tuning final brake damping and latch cue",
+          labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Pier crane swing", unit: "u-crane-flex", feature: "Pier Crane" },
+        },
+      ],
+      promisesPayload: { promises: basePromises },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 3 } },
+        work: [
+          {
+            workId: "u-crane-flex",
+            project: P,
+            lane: "dock",
+            state: "active",
+            nextAction: "Pier crane swing",
+            dispatch: { attempts: [{ agentId: "hw-b1", ts: min(4) }] },
+          },
+          ...liveTitles.map(([id, title], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: "done",
+            nextAction: title,
+            publish: { state: "published", finishedAt: min(20 + i * 18) },
+          })),
+        ],
+        promises: [
+          { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
+        ],
+        laneNext: {
+          [`${P}/dock`]: [
+            { id: "u-crane-frame", status: "done", goal: "Crane base frame", feature: "Pier Crane" },
+            { id: "u-crane-joist", status: "done", goal: "Counterweight beam", feature: "Pier Crane" },
+            { id: "u-crane-flex", status: "running", goal: "Pier crane swing", feature: "Pier Crane" },
+            { id: "u-crane-save", status: "todo", goal: "Cable latch save state", feature: "Pier Crane" },
+            ...liveTitles.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+          ],
+        },
+        history: {
+          generatedAt: now,
+          units: liveTitles.map(([id, title], i) => ({
+            unit: id,
+            feature: title,
+            kind: "feature",
+            writerStartAt: msAgo(55 + i * 18),
+            lastEventAt: msAgo(20 + i * 18),
+            landedAt: msAgo(20 + i * 18),
+            landedSha: `one000${i}`,
+          })),
+        },
+      },
+    };
+  }
+
+  if (mode === "busy") {
+    const liveDefs = Array.from({ length: 17 }, (_, i) => [`u-live-${i + 1}`, `Harbor Module ${String(i + 1).padStart(2, "0")}`]);
+    const movingDefs = [
+      ["u-mv-1", "Pier crane swing", "Pier Crane", "claude", "claude-opus-4", "implement", "Check boom swing", 2],
+      ["u-mv-2", "Tide gauge float", "Tide Gauge", "gemini", "gemini-pro", "implement", "Calibrate sensor", 1],
+      ["u-mv-3", "Ferry bell review", "Ferry Bell", "gemini", "gemini-pro", "review", "Review chime cues", 1],
+      ["u-mv-4", "Dock lamp timer", "Dock Lamp", "claude", "claude-sonnet-4", "implement", "Tune dusk fade", 1],
+      ["u-mv-5", "Signal flag rig", "Signal Flag", "gemini", "gemini-pro", "implement", "Animate wind wave", 1],
+      ["u-mv-6", "Mooring cleat test", "Mooring Cleat", "claude", "claude-opus-4", "review", "Verify load curve", 1],
+    ];
+    const blockedDefs = [
+      ["u-bk-1", "Pick harbor toll rule with very long descriptive title for wrapping check", "Harbor Toll", "permission"],
+      ["u-bk-2", "Approve night flare brightness cap before switching to live harbor build", "Night Flare", "permission"],
+      ["u-bk-3", "Anchor winch solver exited with code 1", "Anchor Winch", "error"],
+      ["u-bk-4", "Breakwater surge mesh export timed out", "Breakwater", "error"],
+      ["u-bk-5", "Cargo chute latch check failed twice", "Cargo Chute", "error"],
+    ];
+    const queuedDefs = Array.from({ length: 9 }, (_, i) => [`u-q-${i + 1}`, `Queued task ${i + 1}: harbor fixture`, `Queued ${String(i + 1).padStart(2, "0")}`]);
+
+    const busyAgents = [
+      ...baseAgents,
+      ...movingDefs.map(([id, job, feat, prov, model, prof, tool], i) => ({
+        id: `ag-${id}`,
+        provider: prov,
+        model,
+        title: prof === "review" ? "Reviewer" : "Builder",
+        status: "running",
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+        activeTurn: { turnId: `t-${i}`, startedAt: min(3 + i * 2) },
+        lastActivityAt: min(0.2),
+        updatedAt: min(0.2),
+        openToolName: tool,
+        openToolSince: msAgo(1),
+        lastMessage: `Working on ${tool.toLowerCase()} for ${feat}`,
+        labels: { team: P, lane: "dock", role: "worker", profile: prof, job, unit: id, feature: feat },
+      })),
+      ...blockedDefs.map(([id, text, feat, kind], i) =>
+        kind === "permission"
+          ? {
+              id: `ag-${id}`,
+              provider: "claude",
+              title: "Worker",
+              status: "idle",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+              pendingPermissions: [{ id: `perm-${i}`, toolName: "bash", title: text }],
+              requiresAttention: true,
+              attentionReason: "permission",
+              lastActivityAt: min(8 + i * 4),
+              updatedAt: min(8 + i * 4),
+              lastMessage: text,
+              labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: text, unit: id, feature: feat },
+            }
+          : {
+              id: `ag-${id}`,
+              provider: "gemini",
+              title: "Worker",
+              status: "error",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+              lastError: text,
+              updatedAt: min(3 + i * 2),
+              labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: text, unit: id, feature: feat },
+            },
+      ),
+    ];
+
+    return {
+      agents: busyAgents,
+      promisesPayload: { promises: basePromises },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 9 } },
+        work: [
+          ...movingDefs.map(([id, job, , , , prof, , attempts], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: prof === "review" ? "review" : "active",
+            nextAction: job,
+            dispatch: {
+              attempts: Array.from({ length: attempts }, (_, ai) => ({
+                agentId: ai === attempts - 1 ? `ag-${id}` : `old-${id}`,
+                ts: min(12 + i - ai * 6),
+              })),
+            },
+          })),
+          ...liveDefs.map(([id, title], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: "done",
+            nextAction: title,
+            publish: { state: "published", finishedAt: min(10 + i * 9) },
+          })),
+        ],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            ...liveDefs.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+            ...movingDefs.map(([id, job, feat]) => ({ id, status: "running", goal: job, feature: feat })),
+            ...blockedDefs.map(([id, text, feat]) => ({ id, status: "blocked", goal: text, feature: feat })),
+            ...queuedDefs.map(([id, goal, feat]) => ({ id, status: "todo", goal, feature: feat })),
+          ],
+        },
+        history: {
+          generatedAt: now,
+          units: liveDefs.map(([id, title], i) => ({
+            unit: id,
+            feature: title,
+            kind: "feature",
+            writerStartAt: msAgo(35 + i * 9),
+            lastEventAt: msAgo(10 + i * 9),
+            landedAt: msAgo(10 + i * 9),
+            landedSha: `bsy0${String(i).padStart(2, "0")}`,
+          })),
+        },
+      },
+    };
+  }
 
   if (mode === "quiet") {
     const liveTitles = [
@@ -186,7 +421,7 @@ function makeFixtures(mode) {
     };
   }
 
-  // Normal / Disconnected active day with 12 features, 3 moving (1 rework r2, 1 checking), 1 needs-you, 1 failed
+  // Normal / Disconnected active day with 13 features, 3 moving (1 rework r2, 1 checking), 1 needs-you, 1 failed
   const activeAgents = [
     ...baseAgents,
     {
@@ -377,53 +612,127 @@ function makeRoutes(fx, { schedulerFailOverride = null } = {}) {
   ];
 }
 
-function makeInitScript(agents, extra = "") {
+function makeInitScript(agents, extra = "", theme = "dark") {
   return `
     localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.shell", "v2");
     localStorage.setItem("vs.firstRunDone", "1");
     localStorage.setItem("vs.skin", "final-mock");
-    localStorage.setItem("vs.theme", "dark");
+    localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
     ${extra}
+    window.__floorEventSources = [];
     window.EventSource = class {
       constructor() {
+        window.__floorEventSources.push(this);
         setTimeout(() => {
           this.onopen && this.onopen();
-          this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
-          this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
         }, 0);
       }
       close() {}
     };
+    window.__floorPushRoster = (nextAgents) => {
+      for (const es of window.__floorEventSources) {
+        es.onmessage && es.onmessage({ data: JSON.stringify({ kind: "roster", agents: nextAgents }) });
+      }
+    };
   `;
+}
+
+/** Check no page scroll, no clipped cards, and no empty region > ~160px inside .floor-body. */
+async function checkFloorLayout(page, label) {
+  const report = await page.evaluate(() => {
+    const sh = document.documentElement.scrollHeight;
+    const ih = window.innerHeight;
+    const sw = document.documentElement.scrollWidth;
+    const iw = window.innerWidth;
+
+    const clipped = [];
+    const containers = [
+      [".floor-map-grid", ".floor-tile"],
+      [".floor-unblock-box", ".floor-unblock-row"],
+      [".floor-stations-box", ".floor-station"],
+      [".floor-approved-grid", ".floor-approved-card"],
+      [".floor-next-box", ".floor-next-item"],
+      [".floor-done-box", ".floor-fin-item"],
+    ];
+    for (const [cSel, iSel] of containers) {
+      const c = document.querySelector(cSel);
+      if (!c) continue;
+      const cr = c.getBoundingClientRect();
+      for (const el of c.querySelectorAll(iSel)) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.bottom > cr.bottom + 3 || r.top < cr.top - 3) {
+          clipped.push({
+            container: cSel,
+            item: el.getAttribute("data-testid") || el.textContent?.slice(0, 24),
+            itemBottom: Math.round(r.bottom),
+            containerBottom: Math.round(cr.bottom),
+          });
+        }
+      }
+    }
+
+    // Check internal dead space inside main boxes & between work area and finish strip.
+    const voids = [];
+    const boxSelectors = [".floor-stations-box", ".floor-next-box", ".floor-done-box", ".floor-approved-grid"];
+    for (const sel of boxSelectors) {
+      const box = document.querySelector(sel);
+      if (!box) continue;
+      const br = box.getBoundingClientRect();
+      let maxBottom = br.top;
+      for (const child of box.children) {
+        const cr = child.getBoundingClientRect();
+        if (cr.height > 0 && cr.bottom > maxBottom) maxBottom = cr.bottom;
+      }
+      const gap = Math.round(br.bottom - maxBottom);
+      if (gap > 160) voids.push({ area: sel, gap });
+    }
+    const strip = document.querySelector(".floor-finish-strip");
+    const work = document.querySelector(".floor-work");
+    if (strip && work) {
+      const gap = Math.round(strip.getBoundingClientRect().top - work.getBoundingClientRect().bottom);
+      if (gap > 160) voids.push({ area: "work-to-strip", gap });
+    }
+
+    return { sh, ih, sw, iw, clipped, voids };
+  });
+
+  assert.ok(report.sh <= report.ih + 2, `${label} vertical scroll: ${JSON.stringify(report)}`);
+  assert.ok(report.sw <= report.iw + 2, `${label} horizontal scroll: ${JSON.stringify(report)}`);
+  assert.deepEqual(report.clipped, [], `${label} clipped cards: ${JSON.stringify(report.clipped)}`);
+  assert.deepEqual(report.voids, [], `${label} empty region > 160px: ${JSON.stringify(report.voids)}`);
 }
 
 function routeListOnly(routes) {
   return routes.filter(Array.isArray);
 }
 
-test("Floor view: switch, persist across reload, switch back, default unchanged, no page scroll, screenshots", { skip }, async (t) => {
+test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @ 1080p & 4K), highlight flash, inspector, disconnected, light", { skip }, async (t) => {
   if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
-    // 1. Default unchanged (map when promises exist), switch to Floor, reload remembers, switch back
+
+    // 1. Default unchanged, switch to Floor, clear active switch, inspector ~320px, highlight flash clears & re-fires, reload & switch back
     {
       const fx = makeFixtures("normal");
-      const routes = routeListOnly(makeRoutes(fx));
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
         initScript: makeInitScript(
           fx.agents,
           `if (!sessionStorage.getItem("__floor_init")) { sessionStorage.setItem("__floor_init", "1"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)}); }`,
         ),
-        routeHandlers: routes,
+        routeHandlers: routeListOnly(makeRoutes(fx)),
         url,
       });
 
-      // Default stays Map
       page.on("pageerror", (err) => console.error("[floor-browser pageerror]", err.stack || err.message));
       page.on("console", (msg) => { if (msg.type() === "error") console.error("[floor-browser console.error]", msg.text()); });
+
+      // Default stays Map
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("floor-view").count(), 0);
 
@@ -433,30 +742,61 @@ test("Floor view: switch, persist across reload, switch back, default unchanged,
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "floor");
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
-      // Wait for account fuel & layout to settle
-      await page.waitForTimeout(450);
+      // Active view switch button is visually distinct from inactive buttons
+      const switchStyle = await page.evaluate(() => {
+        const active = document.querySelector('[data-testid="pv-switch-floor"]');
+        const inactive = document.querySelector('[data-testid="pv-switch-map"]');
+        const a = getComputedStyle(active);
+        const b = getComputedStyle(inactive);
+        return {
+          activeBg: a.backgroundColor,
+          inactiveBg: b.backgroundColor,
+          activeShadow: a.boxShadow,
+          inactiveShadow: b.boxShadow,
+        };
+      });
+      assert.notEqual(switchStyle.activeBg, switchStyle.inactiveBg, "Active view switch bg differs from inactive");
+      assert.notEqual(switchStyle.activeShadow, switchStyle.inactiveShadow, "Active view switch indicator differs");
 
-      // Verify NO Try button inside Floor
-      const tryCount = await page.getByTestId("floor-view").locator("button", { hasText: /^try$/i }).count();
-      assert.equal(tryCount, 0, "No Try button on Floor");
+      await page.waitForTimeout(500);
 
-      // Verify no page scroll at 1920x1080
-      const scroll1920 = await page.evaluate(() => ({
-        sh: document.documentElement.scrollHeight,
-        ih: window.innerHeight,
-        sw: document.documentElement.scrollWidth,
-        iw: window.innerWidth,
-      }));
-      assert.ok(scroll1920.sh <= scroll1920.ih + 2, `1920x1080 vertical scroll: ${JSON.stringify(scroll1920)}`);
-      assert.ok(scroll1920.sw <= scroll1920.iw + 2, `1920x1080 horizontal scroll: ${JSON.stringify(scroll1920)}`);
+      // No Try button inside Floor
+      assert.equal(await page.getByTestId("floor-view").locator("button", { hasText: /^try$/i }).count(), 0);
 
-      // Screenshot 1920x1080 normal
+      // Layout check & screenshot 1920x1080 normal
+      await checkFloorLayout(page, "1920x1080 normal");
       await maybeShot(page, "1920x1080_normal.png");
 
-      // Clicking a map tile opens Inspector WITHOUT moving the map!
+      // Highlight flash test (Item 5): clean on first load, flashes on change, clears past 1s tick, flashes again on 2nd change
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "No highlight on first load");
+      const change1Agents = fx.agents.map((a) =>
+        a.id === "hw-b2"
+          ? { ...a, status: "error", lastError: "Sensor drift check failed", activeTurn: undefined }
+          : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), change1Agents);
+      await page.locator('[data-changed="true"]').first().waitFor({ state: "visible", timeout: 5_000 });
+      // Wait past 1s clock tick + 900ms clear timer
+      await page.waitForTimeout(1_400);
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "Highlight clears after ~900ms despite 1s tick");
+
+      // Second change flashes again and clears
+      const change2Agents = change1Agents.map((a) =>
+        a.id === "hw-b2"
+          ? { ...a, status: "running", lastError: undefined, activeTurn: { turnId: "t2b", startedAt: new Date().toISOString() } }
+          : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), change2Agents);
+      await page.locator('[data-changed="true"]').first().waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForTimeout(1_400);
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "Second highlight clears after ~900ms");
+
+      // Clicking a map tile opens Inspector (~320px wide) WITHOUT moving the map!
       const mapBefore = await page.getByTestId("floor-map").boundingBox();
       await page.locator('[data-testid^="floor-tile-"]').first().click();
       await page.getByTestId("floor-inspector").waitFor({ state: "visible" });
+      const inspBox = await page.getByTestId("floor-inspector").boundingBox();
+      assert.ok(inspBox.width <= 330, `Inspector should be ~320px wide, got ${inspBox.width}`);
       const mapAfter = await page.getByTestId("floor-map").boundingBox();
       assert.equal(Math.round(mapBefore.y), Math.round(mapAfter.y), "Map Y unchanged when inspector opens");
       assert.equal(Math.round(mapBefore.width), Math.round(mapAfter.width), "Map width unchanged when inspector opens");
@@ -476,7 +816,7 @@ test("Floor view: switch, persist across reload, switch back, default unchanged,
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
-      // Switch back to Map & Timeline
+      // Switch back to Map
       await page.getByTestId("pv-switch-map").click();
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "map");
@@ -484,55 +824,47 @@ test("Floor view: switch, persist across reload, switch back, default unchanged,
       await context.close();
     }
 
-    // 2. 3200x1800 normal
-    {
-      const fx = makeFixtures("normal");
-      const { page, context } = await openPage({
-        contextOptions: { viewport: { width: 3200, height: 1800 }, colorScheme: "dark" },
-        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
-        routeHandlers: routeListOnly(makeRoutes(fx)),
-        url,
-      });
-      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
-      await page.waitForTimeout(450);
-      const scroll3200 = await page.evaluate(() => ({
-        sh: document.documentElement.scrollHeight,
-        ih: window.innerHeight,
-        sw: document.documentElement.scrollWidth,
-        iw: window.innerWidth,
-      }));
-      assert.ok(scroll3200.sh <= scroll3200.ih + 2, `3200x1800 vertical scroll: ${JSON.stringify(scroll3200)}`);
-      assert.ok(scroll3200.sw <= scroll3200.iw + 2, `3200x1800 horizontal scroll: ${JSON.stringify(scroll3200)}`);
-      await maybeShot(page, "3200x1800_normal.png");
-      await context.close();
+    // 2. Matrix: normal, quiet, one-moving, busy at BOTH 1920x1080 and 3200x1800
+    const matrix = [
+      ["normal", "normal"],
+      ["quiet", "quiet"],
+      ["one-moving", "one_moving"],
+      ["busy", "busy"],
+    ];
+    for (const [mode, fileSlug] of matrix) {
+      for (const vp of [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]) {
+        if (mode === "normal" && vp.width === 1920) continue; // already checked & captured above
+        const fx = makeFixtures(mode);
+        const { page, context } = await openPage({
+          contextOptions: { viewport: vp, colorScheme: "dark" },
+          initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
+          routeHandlers: routeListOnly(makeRoutes(fx)),
+          url,
+        });
+        await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+        if (mode === "quiet") {
+          await page.getByTestId("floor-approved").waitFor({ state: "visible", timeout: 10_000 });
+          assert.equal(await page.getByTestId("floor-unblock").count(), 0, "Unblock takes zero space when empty");
+        }
+        await page.waitForTimeout(550);
+        await checkFloorLayout(page, `${vp.width}x${vp.height} ${mode}`);
+
+        if (mode === "busy") {
+          const ubRows = await page.locator('[data-testid^="floor-ub-"]').count();
+          const hasMore = await page.getByTestId("floor-unblock-more").count();
+          assert.ok(ubRows === 5 || hasMore === 1, `Busy day must show all 5 unblock items or +N more (rows=${ubRows}, more=${hasMore})`);
+          if (vp.width === 1920) {
+            const compactStations = await page.locator('.floor-station[data-compact="true"]').count();
+            assert.ok(compactStations >= 1, `1920x1080 busy day must collapse overflowing moving cards to 1-row compact (got ${compactStations})`);
+          }
+        }
+
+        await maybeShot(page, `${vp.width}x${vp.height}_${fileSlug}.png`);
+        await context.close();
+      }
     }
 
-    // 3. Quiet day at 1920x1080 and 3200x1800
-    for (const vp of [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]) {
-      const fx = makeFixtures("quiet");
-      const { page, context } = await openPage({
-        contextOptions: { viewport: vp, colorScheme: "dark" },
-        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
-        routeHandlers: routeListOnly(makeRoutes(fx)),
-        url,
-      });
-      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
-      await page.getByTestId("floor-approved").waitFor({ state: "visible", timeout: 10_000 });
-      assert.equal(await page.getByTestId("floor-unblock").count(), 0, "Unblock takes zero space when empty");
-      await page.waitForTimeout(450);
-      const sc = await page.evaluate(() => ({
-        sh: document.documentElement.scrollHeight,
-        ih: window.innerHeight,
-        sw: document.documentElement.scrollWidth,
-        iw: window.innerWidth,
-      }));
-      assert.ok(sc.sh <= sc.ih + 2, `${vp.width}x${vp.height} quiet vertical scroll: ${JSON.stringify(sc)}`);
-      assert.ok(sc.sw <= sc.iw + 2, `${vp.width}x${vp.height} quiet horizontal scroll: ${JSON.stringify(sc)}`);
-      await maybeShot(page, `${vp.width}x${vp.height}_quiet.png`);
-      await context.close();
-    }
-
-    // 4. Disconnected state shot at 1920x1080
+    // 3. Disconnected state (no duplicate 'disconnected' in ticker)
     {
       const fx = makeFixtures("disconnected");
       const { page, context } = await openPage({
@@ -544,8 +876,42 @@ test("Floor view: switch, persist across reload, switch back, default unchanged,
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
       await page.getByTestId("floor-disconnected-banner").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.getByTestId("floor-view").getAttribute("data-disconnected"), "true");
+      const tickerText = await page.getByTestId("floor-ticker").textContent();
+      assert.doesNotMatch(tickerText ?? "", /disconnected/i, "Ticker must not duplicate banner's disconnected wording");
       await page.waitForTimeout(350);
       await maybeShot(page, "1920x1080_disconnected.png");
+      await context.close();
+    }
+
+    // 4. Zero-features empty state (centered)
+    {
+      const fx = makeFixtures("empty");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-empty").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(300);
+      await maybeShot(page, "1920x1080_empty.png");
+      await context.close();
+    }
+
+    // 5. Light theme live tile contrast
+    {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "light" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`, "light"),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(450);
+      const liveOpacity = await page.locator('.floor-tile.tone-live').first().evaluate((el) => parseFloat(getComputedStyle(el).opacity));
+      assert.ok(liveOpacity >= 0.85, `Light theme live tile opacity should be raised for contrast, got ${liveOpacity}`);
+      await maybeShot(page, "1920x1080_light.png");
       await context.close();
     }
   });

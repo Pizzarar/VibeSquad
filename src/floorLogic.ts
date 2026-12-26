@@ -58,8 +58,10 @@ export type FloorMapTile = {
   isUnmapped: boolean;
   /** Short bottom status line derived from real piece states. */
   statusText: string;
-  /** Optional middle line (current step / active worker summary), omitted when unknown. */
+  /** Optional middle line (current step / active worker summary / finish time), omitted when unknown. */
   stepText: string | null;
+  /** Recorded finish time label (e.g. "11:11 AM ET") for live tiles when known. */
+  finishTimeLabel: string | null;
   /** Progress ratio 0..1 when backed by real piece counts; null when single/unknown. */
   progress: number | null;
   /** Labelled step ratio like "Step 2/4" when >= 2 real pieces exist; otherwise null. */
@@ -83,6 +85,8 @@ export type FloorUnblockItem = {
   title: string;
   reason: string | null;
   ageText: string | null;
+  /** Timestamp for live age ticking without rebuilding the model (null for stalled items whose age comes from frozenMs). */
+  ageSinceAt: number | null;
   rowKey: string | null;
   workId: string | null;
   agentId: string | null;
@@ -104,6 +108,10 @@ export type FloorMovingCard = {
   elapsedText: string | null;
   lastLine: string | null;
   chunks: FloorChunk[];
+  /** Real piece entries shown on spacious/solo cards. */
+  pieces: { key: string; title: string; state: FloorChunkState }[];
+  waitsOn: string[];
+  unblocks: string[];
   reworkCount: number | null;
   stalled: boolean;
   frozenMs: number | null;
@@ -120,6 +128,8 @@ export type FloorApprovedCard = {
   detail: string | null;
   scopeChips: string[];
   unlocksText: string | null;
+  waitsOnText: string | null;
+  laneLabel: string | null;
   waitTag: "needs a lead";
   laneId: string;
   rowKey: string;
@@ -133,6 +143,8 @@ export type FloorNextItem = {
   waitKind: FloorWaitKind | null;
   waitLabel: string | null;
   unlocksText: string | null;
+  waitsOnText: string | null;
+  laneLabel: string | null;
   isApproved: boolean;
   laneId: string;
   source: ComingRow["source"];
@@ -150,6 +162,7 @@ export type FloorFinishedItem = {
   detailText: string | null;
   reworkCount: number | null;
   providerText: string | null;
+  partCount: number;
   rowKey: string | null;
 };
 
@@ -177,6 +190,7 @@ export type FloorInspectorTarget = {
   tone: FloorTileTone;
   workerLabel: string | null;
   stepText: string | null;
+  startedAt: number | null;
   elapsedText: string | null;
   lastLine: string | null;
   reason: string | null;
@@ -432,7 +446,7 @@ function tileStatusText(
 ): string {
   const total = group.pieces.length;
   const built = group.pieces.filter(p => p.state === "built" || p.state === "live").length;
-  if (tone === "live") return reworkCount ? `r${reworkCount} pass` : "Live";
+  if (tone === "live") return reworkCount ? `r${reworkCount} pass` : "";
   if (tone === "needs") return "Needs you";
   if (tone === "blocked") {
     if (flags.hasErrored) return "Failed";
@@ -494,6 +508,28 @@ function pickFeatureKeyForGroup(g: FeatureGroup): string | null {
   return g.pieces.find(p => p.rowKey)?.rowKey ?? null;
 }
 
+/** Choose a balanced column count for map tiles that avoids leaving a lone tile on the last row. */
+export function mapColsCount(count: number): number {
+  if (count <= 1) return 1;
+  if (count <= 6) return count;
+  const candidates = count > 24 ? [8, 7, 6] : count > 18 ? [7, 6, 5, 4] : [6, 5, 4];
+  let best = candidates[0];
+  let bestScore = -Infinity;
+  for (const cols of candidates) {
+    const rem = count % cols;
+    if (rem === 1) continue; // never leave a lone orphan tile on the last row
+    const lastFill = rem === 0 ? 1 : rem / cols;
+    const rows = Math.ceil(count / cols);
+    // Prefer full/balanced last row, then fewer rows (keeps map compact), then slightly fewer cols for readability.
+    const score = (rem === 0 ? 2 : lastFill) * 10 - rows * 1.4 - (cols >= 7 ? 0.5 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = cols;
+    }
+  }
+  return best;
+}
+
 export function buildFloorModel(input: FloorModelInput): FloorModel {
   const { timing, status, projectId, views, now, disconnected, lastSyncedMs } = input;
   // Freeze elapsed/age cues at the last known sync time while disconnected; lastSyncedLabel still uses real `now`.
@@ -506,7 +542,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
   // Build quick lookups from live roster & scheduler status.
   const agentsById = new Map<string, Member>();
+  const laneNameById = new Map<string, string>();
   for (const lane of view?.lanes ?? []) {
+    laneNameById.set(low(lane.lane.id), clean(lane.lane.name) || clean(lane.lane.id));
     for (const m of lane.members) agentsById.set(m.agent.id, m);
   }
   const worksById = new Map<string, SchedulerWork>();
@@ -515,6 +553,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   }
   const promisesByKey = new Map<string, TimelinePromise>();
   for (const p of promises) promisesByKey.set(low(p.id), p);
+  const finishedEndedAtByKey = new Map<string, number>();
+  for (const f of [...timing.finishedRows, ...timing.landedTodayRows]) {
+    if (typeof f.endedAt === "number" && Number.isFinite(f.endedAt)) {
+      const prev = finishedEndedAtByKey.get(f.key);
+      if (prev === undefined || f.endedAt > prev) finishedEndedAtByKey.set(f.key, f.endedAt);
+    }
+  }
 
   const landedPromiseIds = new Set<string>();
   const openPromiseIds = new Set<string>();
@@ -585,14 +630,28 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const approvedRowKeys = new Set<string>(approvedKeys);
   const approvedPromiseIds = new Set(
     timing.timeline.approved
+      .filter(c => !isFinishedPromiseNoOpenWork(c.key))
       .map(c => /^(?:work:)?promise:(.+)$/i.exec(c.key)?.[1])
       .filter((x): x is string => !!x)
       .map(normPromiseKey),
   );
 
+  // Drop stale non-live groups belonging solely to a finished promise with no open work (never leave a waiting tile).
+  const isStaleFinishedPromiseGroup = (g: FeatureGroup): boolean => {
+    if (g.live) return false;
+    const cat = groupCategory(g);
+    if (cat === "moving" || cat === "frozen") return false;
+    if (isFinishedPromiseNoOpenWork(g.key)) return true;
+    if (g.pieces.length > 0 && g.pieces.every(p => {
+      if (!p.rowKey) return false;
+      return isFinishedPromiseNoOpenWork(p.rowKey, rowByKey.get(p.rowKey));
+    })) return true;
+    return false;
+  };
+
   // Build map tiles ordered by STABLE key (never by status), with "unmapped" always last.
   const allGroupsForMap: FeatureGroup[] = [
-    ...linkedOpen,
+    ...linkedOpen.filter(g => !isStaleFinishedPromiseGroup(g)),
     ...linkedLive,
     ...(unmappedGroup ? [unmappedGroup] : []),
   ];
@@ -633,9 +692,28 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const stepRatio = total >= 2 && !g.live ? `Step ${Math.min(total, builtCount + 1)}/${total}` : null;
     const progress = total >= 2 ? Math.max(0, Math.min(1, builtCount / total)) : g.live ? 1 : null;
 
-    // Optional step line only when backed by real tool/active piece name.
+    // Optional step line only when backed by real tool/active piece name or recorded finish time.
+    let finishTimeLabel: string | null = null;
+    if (g.live) {
+      let latestEnded = -Infinity;
+      for (const rk of rowKeys) {
+        const end = finishedEndedAtByKey.get(rk);
+        if (typeof end === "number" && end > latestEnded) latestEnded = end;
+      }
+      if (!Number.isFinite(latestEnded)) {
+        for (const wid of workIds) {
+          const w = worksById.get(low(wid));
+          const pub = Date.parse(clean(w?.publish?.finishedAt));
+          if (Number.isFinite(pub) && pub > latestEnded) latestEnded = pub;
+        }
+      }
+      if (Number.isFinite(latestEnded)) finishTimeLabel = formatEtTime(latestEnded);
+    }
+
     let stepText: string | null = null;
-    if (tone === "building" || tone === "checking" || tone === "rework") {
+    if (tone === "live") {
+      stepText = finishTimeLabel ?? (total >= 2 ? `${builtCount}/${total} done` : null);
+    } else if (tone === "building" || tone === "checking" || tone === "rework") {
       const activePiece = g.pieces.find(p => p.state === "checking" || p.state === "building");
       const activeRow = activePiece?.rowKey ? rowByKey.get(activePiece.rowKey) : undefined;
       const toolName = clean(activeRow?.tool?.name);
@@ -656,8 +734,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const primaryAgent = agentIds.map(id => agentsById.get(id)).find(Boolean);
     const workerLabel = primaryAgent ? workerLabelForAgent(primaryAgent, firstTiming?.providers ?? []) : null;
     const lastLine = firstRow ? lastMeaningfulLineForRow(firstRow, agentsById, worksById) : null;
-    const elapsedText = firstTiming?.startedAt && (tone === "building" || tone === "checking" || tone === "rework")
-      ? formatDurationShort(Math.max(0, activityNow - firstTiming.startedAt))
+    const startedAt = typeof firstTiming?.startedAt === "number" && Number.isFinite(firstTiming.startedAt)
+      && (tone === "building" || tone === "checking" || tone === "rework")
+      ? firstTiming.startedAt
+      : null;
+    const elapsedText = startedAt !== null
+      ? formatDurationShort(Math.max(0, activityNow - startedAt))
       : null;
 
     const waitsOn = (firstTiming?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
@@ -671,6 +753,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       isUnmapped,
       statusText,
       stepText,
+      finishTimeLabel,
       progress,
       stepRatio,
       reworkCount,
@@ -695,10 +778,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     inspectors[g.key] = {
       key: g.key,
       title: g.title,
-      badge: statusText,
+      badge: tone === "live" ? (statusText ? `Live · ${statusText}` : "Live") : statusText,
       tone,
       workerLabel,
       stepText,
+      startedAt,
       elapsedText,
       lastLine,
       reason: firstRow ? (plainOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
@@ -731,7 +815,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const reason = isHumanText(firstAction?.text)
         ?? isHumanText(row.ask?.text)
         ?? (plainOwnerReason(row.reason, row.reasonCode, { askOpen: true }) || null);
-      const ageMs = rt?.lastSignAt ? Math.max(0, activityNow - rt.lastSignAt) : null;
+      const ageSinceAt = rt?.lastSignAt ?? null;
+      const ageMs = ageSinceAt !== null ? Math.max(0, activityNow - ageSinceAt) : null;
       const key = `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
         seenUnblockKeys.add(key);
@@ -742,6 +827,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           title: row.name,
           reason,
           ageText: ageMs !== null ? formatDurationShort(ageMs) : null,
+          ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
           agentId: row.agentIds[0] ?? null,
@@ -759,6 +845,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tone: "needs",
           workerLabel: null,
           stepText: null,
+          startedAt: null,
           elapsedText: null,
           lastLine: null,
           reason,
@@ -785,10 +872,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const kind: FloorUnblockKind = isStalled ? "stalled" : "failed";
       const tag = isStalled ? "STALLED" : "FAILED";
       const reason = plainOwnerReason(row.reason, row.reasonCode) || null;
+      const ageSinceAt = isStalled ? null : (rt?.lastSignAt ?? null);
       const ageMs = isStalled
         ? rt!.frozenMs!
-        : rt?.lastSignAt
-          ? Math.max(0, activityNow - rt.lastSignAt)
+        : ageSinceAt !== null
+          ? Math.max(0, activityNow - ageSinceAt)
           : null;
       const key = `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
@@ -800,6 +888,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           title: row.name,
           reason,
           ageText: ageMs !== null ? formatDurationShort(ageMs) : null,
+          ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
           agentId: row.agentIds[0] ?? null,
@@ -817,6 +906,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tone: "blocked",
           workerLabel: workerLabelForAgent(agentsById.get(row.agentIds[0] ?? ""), rt?.providers ?? []),
           stepText: clean(row.tool?.name) || null,
+          startedAt: typeof rt?.startedAt === "number" && Number.isFinite(rt.startedAt) ? rt.startedAt : null,
           elapsedText: rt?.startedAt ? formatDurationShort(Math.max(0, activityNow - rt.startedAt)) : null,
           lastLine: lastMeaningfulLineForRow(row, agentsById, worksById),
           reason,
@@ -852,6 +942,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       title: c.name,
       reason: "Needs your OK to start",
       ageText: null,
+      ageSinceAt: null,
       rowKey: c.key,
       workId: null,
       agentId: null,
@@ -869,6 +960,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone: "needs",
       workerLabel: null,
       stepText: null,
+      startedAt: null,
       elapsedText: null,
       lastLine: null,
       reason: "Needs your OK to start",
@@ -925,6 +1017,21 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;
+    const waitsOn = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
+    const unblocks = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
+    const pieces = (group?.pieces ?? []).map(p => ({
+      key: p.key,
+      title: p.title,
+      state: (
+        p.state === "built" || p.state === "live" || p.state === "doneNoCode"
+          ? "done"
+          : p.state === "frozen" && state === "stalled"
+            ? "stalled"
+            : p.state === "building" || p.state === "checking"
+              ? (state === "stalled" ? "stalled" : reworkCount ? "rework" : "now")
+              : "pending"
+      ) as FloorChunkState,
+    }));
 
     moving.push({
       key,
@@ -938,6 +1045,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       elapsedText,
       lastLine,
       chunks,
+      pieces,
+      waitsOn,
+      unblocks,
       reworkCount,
       stalled,
       frozenMs: stalled ? rt?.frozenMs ?? null : null,
@@ -953,14 +1063,15 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone: state === "stalled" ? "blocked" : state === "checking" ? "checking" : state === "rework" ? "rework" : "building",
       workerLabel,
       stepText,
+      startedAt,
       elapsedText,
       lastLine,
       reason: stalled ? (plainOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
       detail: null,
       chunks,
       pieces: group?.pieces ?? [],
-      waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
-      unblocks: (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x),
+      waitsOn,
+      unblocks,
       featureKey,
       agentId: primaryAgent?.agent.id ?? row.agentIds[0] ?? null,
       workId: workIds[0] ?? null,
@@ -970,6 +1081,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       decideKind: (row.actionableItems?.length ?? 0) > 0 || row.ask ? "actionable" : null,
     };
   }
+
+  // Prioritize owner asks in Unblock first, and highest-attention workers in Moving now.
+  const unblockRank: Record<FloorUnblockKind, number> = { "needs-you": 0, stalled: 1, failed: 2 };
+  unblock.sort((a, b) => unblockRank[a.kind] - unblockRank[b.kind]);
+  const movingRank: Record<FloorMovingCard["state"], number> = { stalled: 0, rework: 1, checking: 2, building: 3 };
+  moving.sort((a, b) => movingRank[a.state] - movingRank[b.state]);
 
   // Helper to resolve real promise metadata for Approved / Next up cards.
   const promiseMetaFor = (coming: ComingRow): { detail: string | null; scopeChips: string[] } => {
@@ -994,7 +1111,10 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         const meta = promiseMetaFor(c);
         const rt = timing.rows[c.key];
         const holdsUpNames = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
+        const depNames = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
         const unlocksText = holdsUpNames.length ? `Unlocks ${holdsUpNames.join(", ")}` : null;
+        const waitsOnText = depNames.length ? `Waits on ${depNames.join(", ")}` : null;
+        const laneLabel = laneNameById.get(low(c.laneId)) ?? (clean(c.laneId) || null);
         const key = `ap:${c.key}`;
         stateSignatures[key] = "approved";
         inspectors[key] = {
@@ -1004,13 +1124,14 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tone: "approved",
           workerLabel: null,
           stepText: null,
+          startedAt: null,
           elapsedText: null,
           lastLine: null,
           reason: "Approved · waiting for a lead to pick up",
           detail: meta.detail,
           chunks: [],
           pieces: [],
-          waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
+          waitsOn: depNames,
           unblocks: holdsUpNames,
           featureKey: null,
           agentId: null,
@@ -1026,6 +1147,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           detail: meta.detail,
           scopeChips: meta.scopeChips,
           unlocksText,
+          waitsOnText,
+          laneLabel,
           waitTag: "needs a lead",
           laneId: c.laneId,
           rowKey: c.key,
@@ -1049,6 +1172,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const depNames = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const holdsUpNames = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unlocksText = holdsUpNames.length ? `Unlocks ${holdsUpNames.join(", ")}` : null;
+    const waitsOnText = depNames.length ? `Starts after ${depNames.join(", ")}` : null;
+    const laneLabel = laneNameById.get(low(c.laneId)) ?? (clean(c.laneId) || null);
 
     let waitKind: FloorWaitKind | null = null;
     let waitLabel: string | null = null;
@@ -1076,6 +1201,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone: c.awaitingOwnerOk ? "needs" : isApproved ? "approved" : "planned",
       workerLabel: null,
       stepText: null,
+      startedAt: null,
       elapsedText: null,
       lastLine: null,
       reason: waitLabel ? `Waiting: ${waitLabel}` : null,
@@ -1101,6 +1227,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       waitKind,
       waitLabel,
       unlocksText,
+      waitsOnText,
+      laneLabel,
       isApproved,
       laneId: c.laneId,
       source: c.source,
@@ -1140,6 +1268,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone: isLive ? "live" : "built",
       workerLabel: providerText,
       stepText: null,
+      startedAt: null,
       elapsedText: null,
       lastLine: null,
       reason: null,
@@ -1166,6 +1295,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       detailText: subParts.length > 1 ? subParts.slice(1).join(" · ") : null,
       reworkCount,
       providerText,
+      partCount: f.parts?.length ?? 0,
       rowKey: f.key,
     };
   });
@@ -1222,10 +1352,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   let tickerTimeLabel: string | null = null;
   let tickerTone: FloorFeedEntry["tone"] = "system";
 
-  if (disconnected) {
-    tickerText = `Feed disconnected · showing last known state`;
-    tickerTone = "blocked";
-  } else if (unblock.length > 0) {
+  // Disconnected is stated once in the banner + sync pill; the ticker keeps the last known activity headline.
+  if (unblock.length > 0) {
     const first = unblock[0];
     tickerText = `${first.title} · ${first.tag.toLowerCase()}${first.reason ? ` · ${first.reason}` : ""}`;
     tickerTone = first.kind === "needs-you" ? "needs" : "blocked";
@@ -1243,20 +1371,21 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     tickerTimeLabel = first.timeLabel;
     tickerTone = first.isLive ? "live" : "checking";
   } else {
-    tickerText = "No active work recorded for this project yet";
+    tickerText = disconnected
+      ? "Last known state · no cached activity loaded yet"
+      : "No active work recorded for this project yet";
     tickerTone = "system";
   }
 
-  // Counts reflect the rendered project map & queued items without double-counting blocked/unblock rows.
-  const unblockRowKeys = new Set(unblock.map(u => u.rowKey).filter((k): k is string => !!k));
+  // Counts always match the visible map tiles (so live+moving+blocked+needs+builtNotLive+next === total).
   const counts: FloorCounts = {
     total: mapTiles.length,
-    live: mapTiles.filter(t => t.isLive).length,
-    moving: grouped.counts.moving,
-    blocked: grouped.counts.frozen,
-    needs: grouped.counts.waiting,
-    builtNotLive: grouped.counts.builtNotLive,
-    next: nextUp.filter(n => !unblockRowKeys.has(n.rowKey)).length + approved.length,
+    live: mapTiles.filter(t => t.tone === "live").length,
+    moving: mapTiles.filter(t => t.tone === "building" || t.tone === "checking" || t.tone === "rework").length,
+    blocked: mapTiles.filter(t => t.tone === "blocked").length,
+    needs: mapTiles.filter(t => t.tone === "needs").length,
+    builtNotLive: mapTiles.filter(t => t.tone === "built").length,
+    next: mapTiles.filter(t => t.tone === "planned" || t.tone === "approved").length,
     unmapped: unmappedGroup ? unmappedGroup.pieces.length : 0,
   };
 
