@@ -702,3 +702,37 @@ test("idea-3572 (cc-3prime): criss-cross range excludes second base b2 on droppe
     );
   }),
 );
+
+test("idea-3573: invalid or empty review.base fails closed and does not skip a no-op merge",
+  withRepo(async ({ dir, repo, root }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "test/token-flag-readers-2821.test.mjs", "ours token test\n", T0);
+    commitFile(repo, "shared.txt", "ours\n", T0 + MIN);
+
+    const side = join(dir, "worktrees", "side-bad-base");
+    git(repo, ["worktree", "add", "-q", "-b", "side-bad-base", side, root]);
+    commitFile(side, "shared.txt", "theirs\n", T0 + 10 * MIN);
+
+    git(repo, ["merge", "-q", "-s", "ours", "--no-edit", "side-bad-base"], T0 + 3 * 60 * MIN);
+    const merge = git(repo, ["rev-parse", "HEAD"]);
+    assert.equal(await isNoopMerge(repo, merge), true);
+
+    const agents = [
+      writerRun("rn-gemini-ours", "antigravity-cli", "gemini-4-neon", repo, T0 - MIN, T0 + 2 * MIN, "normal"),
+      writerRun("rn-claude-side", "claude", "claude-opus-5-5", side, T0 + 9 * MIN, T0 + 11 * MIN, "normal"),
+    ];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    // Valid full OID review.base skips the no-op merge.
+    assert.deepEqual(await promiseWriters(repo, labels, review, agents), ["claude", "gemini"]);
+    // Empty or non-OID review.base fails closed and refuses the no-op merge.
+    for (const badBase of ["", "master", "HEAD", "short123"]) {
+      await assert.rejects(
+        promiseWriters(repo, labels, { ...review, base: badBase }, agents),
+        error => error.message.startsWith("Unexplained Tier A commit or missing writer history") &&
+          error.message.includes(merge.slice(0, 8)),
+        `expected refusal for review.base=${JSON.stringify(badBase)}`,
+      );
+    }
+  }),
+);

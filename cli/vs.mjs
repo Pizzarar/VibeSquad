@@ -40,7 +40,7 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
-import { waiverAudited } from "../server/review-waiver.mjs";
+import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
@@ -500,6 +500,7 @@ export function parseArgs(argv) {
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
+      || (flags._[0] === "review-waiver" && (key === "commit" || key === "writer"))
       || (pref && (key === "value" || key === "mode"));
     // Only consume the literal opt-out. A following runner id is still a positional watch target.
     if (key === "suite" && (inline !== undefined || argv[i + 1] === "any")) {
@@ -529,6 +530,8 @@ export function parseArgs(argv) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "commit") (flags.commits ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "writer") (flags.writers ??= []).push(...value.split("+").filter(Boolean));
     else if (flags._[0] === "commitment" && flags._[1] === "split" && key === "kind") {
       (flags.splitKinds ??= []).push(value);
       flags.kind = value;
@@ -879,7 +882,10 @@ Usage:
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
     If an interrupted dispatch leaves a reserved grant while the server is running, check the runner, revoke the grant by ID, then grant again if needed (restarting the server also clears pending and reserved grants).
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-    Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Held in server memory (cleared on server restart) and expires after 7 days.
+  vs review-waiver --team <id> --lane <id> --branch <name> --commit <sha> [--commit <sha>...] --writer <family> [--writer <family>...] --reason "<why>"
+    Owner shell only. Branch/promise grants allow same-family Tier A Review dispatch (1 per branch, 3 per promise).
+    With --commit, grants a per-commit writer-history waiver for unexplained/cherry-picked commits while preserving Tier A reviewer independence (--writer names the waived commit's writer family/families to exclude from reviewers).
+    Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
@@ -2984,11 +2990,21 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
       throw new Error("Use vs review-waiver revoke <grant-id> or vs review-waiver revoke --all [--lane <id>]");
     payload = single ? { id: flags._[1] } : { all: true, lane: flags.lane };
   } else {
-    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
-    if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
-        (!flags.promise && flags.branches.length !== 1))
-      throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
-    payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "commits", "writers", "promise", "reason"]);
+    const isHistory = Boolean(flags.commits?.length || flags.writers?.length);
+    if (isHistory) {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || flags.branches?.length !== 1 || !flags.commits?.length || !flags.writers?.length || flags.promise)
+        throw new Error("Use --team --lane --branch <name> --commit <sha>... --writer <family>... --reason \"<why>\"");
+      payload = {
+        kind: "writer-history", team: flags.team, lane: flags.lane, branch: flags.branches[0],
+        commits: flags.commits, writers: flags.writers, reason: flags.reason,
+      };
+    } else {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+          (!flags.promise && flags.branches.length !== 1))
+        throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+      payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    }
   }
   const data = JSON.stringify(payload);
   const resolvePort = makeServerPortResolver({ home: BASE_DIR });
@@ -3273,7 +3289,13 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }), (waiverId, review, family) => waiverAudited(readLog(identity), {
           id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
-        }), { reviewed }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
+        }), {
+          reviewed,
+          historyWaiverAudit: (hw, review) => historyWaiverAudited(readLog(identity), {
+            id: hw.id, reviewerId: readId, review, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
+            commits: hw.commits, writers: hw.writers,
+          }),
+        }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
     }

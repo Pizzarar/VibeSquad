@@ -1165,14 +1165,18 @@ test("idea-3392: isCleanMerge fails closed on git errors, non-merges, octopus me
   commitFile(repo, "b.txt", T0 + MIN);
   git(repo, ["checkout", "-q", "-b", "c", root]);
   commitFile(repo, "c.txt", T0 + 2 * MIN);
+  git(repo, ["checkout", "-q", "-b", "d", root]);
+  commitFile(repo, "d.txt", T0 + 2 * MIN + 30 * 1000);
   git(repo, ["checkout", "-q", "a"]);
   git(repo, ["merge", "-q", "--no-ff", "--no-edit", "b"], T0 + 3 * MIN);
   const merge = git(repo, ["rev-parse", "HEAD"]);
   assert.equal(await isCleanMerge(repo, merge), true);
   assert.equal(await isCleanMerge(repo, git(repo, ["rev-parse", "HEAD^1"])), false); // not a merge
-  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "b", "c"], T0 + 4 * MIN); // octopus (b already merged: a + c)
+  // idea-3423: merge two unmerged branches (c and d) into a so git creates a real 3-parent octopus merge (never skips).
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "c", "d"], T0 + 4 * MIN);
   const parents = git(repo, ["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ");
-  if (parents.length > 3) assert.equal(await isCleanMerge(repo, parents[0]), false);
+  assert.equal(parents.length, 4, `expected 3-parent octopus merge, got ${parents.length - 1} parents`);
+  assert.equal(await isCleanMerge(repo, parents[0]), false);
   assert.equal(await isCleanMerge(repo, "HEAD"), false); // only full object ids
   // Any failing git step (null) refuses.
   for (const failing of ["rev-list", "rev-parse", "merge-tree"]) {
@@ -1181,6 +1185,38 @@ test("idea-3392: isCleanMerge fails closed on git errors, non-merges, octopus me
   }
   const otherTree = async (cwd, args) => args[0] === "merge-tree" ? `${"0".repeat(40)}\n` : defaultGit(cwd, args);
   assert.equal(await isCleanMerge(repo, merge, otherTree), false);
+}));
+
+test("idea-3423: Tier A merge-only range (only a clean merge in scope) fails closed", withRepo(async ({ repo, root }) => {
+  // Advance origin/master with a Tier A file on one branch and a clean branch on another,
+  // then create a unit branch whose sole commit ahead of origin/master is a clean merge.
+  git(repo, ["checkout", "-q", "-b", "side", root]);
+  commitFile(repo, "auth.ts", T0);
+  git(repo, ["checkout", "-q", "master"]);
+  commitFile(repo, "main-only.txt", T0 + MIN);
+  const mainTip = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", mainTip]);
+
+  git(repo, ["checkout", "-q", "-b", UNIT, mainTip]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", "side"], T0 + 2 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  assert.equal(await isCleanMerge(repo, merge), true);
+
+  // Force a merge-only review.range (only the clean merge commit itself is in range) and confirm promiseWriters refuses.
+  const review = {
+    elevated: true,
+    stakes: "tierA-security",
+    base: mainTip,
+    tip: merge,
+    branch: UNIT,
+    range: [`${mainTip}..${merge}`, `^${git(repo, ["rev-parse", "side"])}`],
+    matches: [{ path: "auth.ts", capability: "auth" }],
+    capabilities: ["auth"],
+  };
+  await assert.rejects(
+    promiseWriters(repo, { branch: UNIT, stakes: "tierA-security" }, review, [span(repo, CLAUDE, T0 - MIN, T0 + 5 * MIN)]),
+    /Unexplained Tier A commit or missing writer history/,
+  );
 }));
 
 test("idea-2652: criss-cross review excludes both upstream parents but requires every unit writer",

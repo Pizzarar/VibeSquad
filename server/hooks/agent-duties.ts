@@ -168,9 +168,9 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { pairReviewWriters } from "../review-rule.mjs";
-import { createReviewWaivers } from "../review-waiver.mjs";
+import { createReviewWaivers, formatHistoryWaiverStamp } from "../review-waiver.mjs";
 import { reviewWaiverAction } from "../owner-action-waiver.mjs";
-import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchHistoryWaiver, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3817,6 +3817,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return formatTierAWaiverHint({ team, lane, branch: risk.branch });
         };
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let historyWaiver: ReturnType<typeof reviewWaivers.active> = null;
+        let usedWaivedCommits: string[] = [];
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
         let paired = false;
@@ -3871,14 +3873,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, await loadAgents());
-              writerLabelsForWaiver = evidence.writerLabels;
+              const agents = await loadAgents();
               // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
               // Require consistent role hints so a stray UX label cannot qualify a different profile.
               const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
                 [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
                   .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
-              if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+              const codeReviewWaiverEligible = !uxReview && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
+              const waiverEligible = Boolean(uxReview || codeReviewWaiverEligible);
+              let evidence;
+              try {
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
+              } catch (firstErr: any) {
+                const missing = Array.isArray(firstErr?.unexplainedCommits) ? firstErr.unexplainedCommits : [];
+                const matchedHistory = missing.length && codeReviewWaiverEligible
+                  ? await matchHistoryWaiver(reviewWaivers, {
+                      reviewCaller, labels: reqLabels, env, cwd, review: risk, commits: missing,
+                    })
+                  : null;
+                if (!matchedHistory) throw firstErr;
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents, cwd, {
+                  waivedCommits: matchedHistory.commits,
+                  waivedWriters: matchedHistory.writers,
+                });
+                historyWaiver = matchedHistory;
+                usedWaivedCommits = Array.isArray((evidence as any).usedWaivedCommits) ? (evidence as any).usedWaivedCommits : missing;
+              }
+              writerLabelsForWaiver = evidence.writerLabels;
+              if (waiverEligible) {
                 waiver = await matchReviewWaiver(reviewWaivers, {
                   reviewCaller, labels: reqLabels, env, cwd, review: risk, writerLabels: writerLabelsForWaiver,
                 });
@@ -3923,7 +3945,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
             }
-          } else if (got.scope) {
+          }
+          if (got.scope && (!got.rangeFailures?.length || got.scope.split("+").some((s) => s !== "range-failed"))) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
           }
           // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
@@ -5773,13 +5796,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
+          const addWaiverSettlement = (fn: (id?: string) => void | Promise<void>) => {
+            const prev = dispatch.settleWaiver;
+            dispatch.settleWaiver = prev
+              ? async (id?: string) => { await prev(id); await fn(id); }
+              : fn;
+          };
+          if (historyWaiver) {
+            if (historyWaiver.team !== spawnTeamId || historyWaiver.lane !== (crunchLane || spawnLoc?.lane))
+              throw new Error("Review writer-history waiver scope changed");
+            addWaiverSettlement(await reviewWaivers.reserve(historyWaiver, {
+              kind: "writer-history", team: spawnTeamId, lane: crunchLane || spawnLoc?.lane,
+              branch: risk.branch, base: risk.base, tip: risk.tip,
+              commits: usedWaivedCommits, writers: historyWaiver.writers,
+            }));
+            nextReqLabels["vs.review-history-waiver"] = formatHistoryWaiverStamp({
+              id: historyWaiver.id, commits: usedWaivedCommits, writers: historyWaiver.writers,
+              branch: risk.branch, tip: risk.tip,
+            });
+            if (config.labels) next.labels = nextReqLabels;
+          }
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, {
+            addWaiverSettlement(await reviewWaivers.reserve(waiver, {
               team: spawnTeamId, lane: crunchLane || spawnLoc?.lane, writerLabels: writerLabelsForWaiver,
               branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise,
-            });
+            }));
           }
           // idea-3379: a tierA-invariant same-family review (mode=self/cross) is binding but not independent.
           const sameFamily = !waived && Boolean(finalFam) && reviewWriter.families.includes(finalFam);

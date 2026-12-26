@@ -2094,7 +2094,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   // family. Keep untrusted Git identity text out of errors and metrics.
   if (range?.unknownCoauthor) invalid.push("Co-Authored-By");
   const families = [...new Set([...fromBranch, ...credits, ...fromLabel])];
-  // idea-3427: a Co-Authored-By credit that only repeats a family the runs/labels already name adds no unknown writer. The
+  // idea-3427: a Co-Authored-By credit that only repeats a family the recorded runs already name adds no unknown writer. The
   // strict `unresolved` stays true (Tier A and the final invariant read it); `crossUnresolved` is what the non-Tier-A
   // cross-line / self-review grant reads, so a credit-corroborated Claude scope no longer waits silently (UX Review refusal).
   const runUnresolved = unresolved;
@@ -2473,13 +2473,13 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 // idea-2950 A r2 (rn-1db3cb58c13a): Tier A never takes a host observation. An end-state git snapshot cannot prove an opaque
 // command wrote nothing (H1/H3), so every late may-write call counts here exactly as before idea-2950 (no `observed` key).
 function runBranchLabel(run, worktrees) {
-  const labeled = String(run?.labels?.branch || "").replace(/^origin\//, "").trim();
+  const labeled = stripControl(String(run?.labels?.branch || "").replace(/^origin\//, ""));
   if (labeled) return labeled;
-  const wt = run?.cwd && worktrees?.get(run.cwd)?.branches?.[0];
+  const wt = stripControl(run?.cwd && worktrees?.get(run.cwd)?.branches?.[0]);
   if (wt) return wt;
-  const unit = String(run?.labels?.unit || "").replace(/^origin\//, "").trim();
+  const unit = stripControl(String(run?.labels?.unit || "").replace(/^origin\//, ""));
   if (unit) return unit;
-  return worktreeNameOfCwd(run?.cwd) || "unknown";
+  return stripControl(worktreeNameOfCwd(run?.cwd)) || "unknown";
 }
 
 /**
@@ -2524,7 +2524,7 @@ const realPathOrNull = (p) => {
   }
 };
 
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null, logCommitted = null }) {
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null, logCommitted = null, waivedCommits = null, waivedWriters = [] }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
@@ -2541,11 +2541,38 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     // touch this repo's folders.
     if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits) || activity[run.id]?.touchedRepoRoots === true) extras.push(run);
   }
+  // idea-2909: owner-authorized per-commit writer-history waiver skips only the explicitly waived commit OIDs from
+  // unexplained-commit refusal while preserving reviewer independence (waivedWriters are required and added to excluded families).
+  const waivedSet = waivedCommits ? new Set([...waivedCommits].map(s => clean(s).toLowerCase()).filter(Boolean)) : null;
+  const parsedWaivedWriters = [];
+  for (const raw of Array.isArray(waivedWriters) ? waivedWriters : []) {
+    const fam = canonicalFamily(clean(raw).toLowerCase());
+    if (!fam) throw new Error("Unknown Tier A writer family");
+    if (!parsedWaivedWriters.includes(fam)) parsedWaivedWriters.push(fam);
+  }
+  if (waivedSet?.size && !parsedWaivedWriters.length) {
+    throw new Error("Unknown Tier A writer family: writer-history waiver requires at least one known writer family");
+  }
+  const usedWaivedCommits = [];
+  const checkCommits = waivedSet?.size
+    ? commits.filter(c => {
+        const sha = clean(c?.sha).toLowerCase();
+        if (sha && waivedSet.has(sha)) {
+          if (!usedWaivedCommits.includes(sha)) usedWaivedCommits.push(sha);
+          return false;
+        }
+        return true;
+      })
+    : commits;
   const unexplained = [];
-  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
-  if (judged.fallback || !judged.runs.length) {
+  const judged = checkCommits.length
+    ? writerRunsByEvidence(runs, { commits: checkCommits, activity }, unexplained)
+    : (usedWaivedCommits.length ? { runs: [], fallback: false } : writerRunsByEvidence(runs, { commits, activity }, unexplained));
+  if (judged.fallback || (!judged.runs.length && !usedWaivedCommits.length)) {
     const detail = await describeUnexplained(unexplained, runs);
-    throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
+    const err = new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
+    if (unexplained.length) err.unexplainedCommits = [...new Set(unexplained.map(c => clean(c?.sha).toLowerCase()).filter(Boolean))];
+    throw err;
   }
   // Also include as extra any non-code-profile run in its own distinct worktree whose st.made contains an in-scope commit
   // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time),
@@ -2606,6 +2633,9 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     }
   }
   const families = new Set(explicitWriterFamilies(labels));
+  for (const fam of parsedWaivedWriters) {
+    families.add(fam);
+  }
   const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];
   const contributors = [];
   for (const run of writers) {
@@ -2614,5 +2644,11 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     for (const family of writer.families) families.add(family);
     contributors.push({ id: String(run?.id ?? ""), branch: runBranchLabel(run, worktrees), families: [...writer.families] });
   }
-  return { families: [...families].sort(), writerLabels: writers.map(run => run.labels), contributors };
+  if (!families.size) throw new Error("Unknown Tier A writer family");
+  return {
+    families: [...families].sort(),
+    writerLabels: writers.map(run => run.labels),
+    contributors,
+    ...(usedWaivedCommits.length ? { usedWaivedCommits } : {}),
+  };
 }
