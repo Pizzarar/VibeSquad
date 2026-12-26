@@ -1583,7 +1583,7 @@ function isNoWorkReport(text: string): boolean {
   return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done) )?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do|wrap up|hand over)|no new (?:task|work|assignment)(?: came with this message)?)[.!]?$/i.test(body);
 }
 
-const FILLER_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|i['’]?m\s+(?:going\s+to|now|still|currently|wrapping\s+up|checking|reading|running|working|looking|testing|building|investigating|waiting|starting))\b/i;
+const FILLER_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|this\s+is\s+a\s+read[- ]only\s+review\b|i\s+(?:made\s+no\s+(?:commits?|edits?|changes?)|changed\s+nothing|edited\s+nothing)\b|i['’]?m\s+(?:going\s+to|now|still|currently|wrapping\s+up|checking|reading|running|working|looking|testing|building|investigating|waiting|starting))\b/i;
 
 function isFillerReportLine(line: string): boolean {
   const t = line.trim();
@@ -1745,13 +1745,18 @@ function inlineDigestText(
       if (stamped.length > INLINE_DIGEST_MAX) {
         return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
       }
-      if (opts?.includeFindings) {
-        const hasFindings = (opts.finalMessage ? extractReviewFindings(opts.finalMessage).length : 0) > 0
-          || extractReviewFindings(raw).length > 0;
-        if (hasFindings) return stamped;
-      }
       const verdictTrimmed = verdictLine.trim();
-      const extra = displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
+      const extra = opts?.includeFindings
+        ? displayLines.find(
+            (l) =>
+              l !== verdictTrimmed &&
+              !INLINE_PURE_HEADING_RE.test(l) &&
+              !isFillerReportLine(l) &&
+              !FINDING_CODE_RE.test(l) &&
+              !FINDING_WORD_BULLET_RE.test(l) &&
+              !sectionHeaderLabel(l),
+          )
+        : displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
       if (!extra || stamped.length + 12 >= INLINE_DIGEST_MAX) return stamped;
       const room = INLINE_DIGEST_MAX - stamped.length - 3; // " — "
       const snippet = capDigestLine(extra, room);

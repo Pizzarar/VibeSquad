@@ -1,0 +1,59 @@
+FAIL: one high, three mediums and two lows. M1 and M2 fix the cause rather than hiding the symptom, but the new L3 resume path breaks "exactly once" on the restart that deploys this branch.
+
+**H1 [race-state] Leads handed off on master are processed again after the upgrade.** `server/lead-handoff.mjs:5419-5427`, `4200-4230`
+- Master already writes `handoff-successor` on the old lead (`git show f0f0570c9:server/lead-handoff.mjs:3247`). It has no `reconcilePendingTakeover`, no `vs.handoff-confirmed` stamp and no output-seq labels.
+- After the deploy restart, the roster replay runs reconcile for every live lead carrying `vs.handoff-from` (`server/token-watch.mjs:739`). Those leads are idle with turns > 0, so they count as started and `confirmTakeover` runs again.
+- With no seq labels it falls back to `afterTsMs = succ.createdAt`. It then relays every output the old lead wrote after the successor was created, which on master is the usual overlap. The message ends "reply to the owner if it answers or updates their request", and that starts a turn.
+- It also logs a fresh "successor started" handoff entry, and pings any workers still parented to the old lead.
+- Repro: `~/.cache/vs-test-tmp/bug776/upgrade-repro.mjs` builds a master-style pair: old lead retired with `handoff-successor` set, successor at 57 turns created 12-01, no stamps.
+  - Result: `action: confirmed`. It sent "Post-switch output from retired predecessor … [2026-12-01T00:03:00.000Z] Stale old-lead output … reply to the owner". It also logged `ord1 -> ord2: successor started (trigger=owner)`.
+- The relay dedupe (`RELAYED_POST_SWITCH_KEYS`, `server/lead-handoff.mjs:1643`) is in memory only, so a restart does not help.
+- Fix idea: resume only when this release wrote a marker before `setLabels` (for example `vs.handoff-output-seq`, or a "retiring" stamp). Otherwise stamp the successor confirmed and stop.
+
+**M1 [race-state] Short spawn failures use up the hard-300 retries for good.** `server/lead-handoff.mjs:5044-5056`, `4031-4061`, `4868-4873` (from reading the code; I did not reproduce it)
+- When `spawnSuccessor` throws, `recordHard300Failure` is called with no successor id, so there is no dedupe. Nothing waits between attempts: the stamp is cleared and the next evaluation tick tries again.
+- If the runner is down or restarting (the server/runner version window), the cap of 3 is used up in a few ticks.
+- `handoff-hard-300-exhausted` is never cleared: not by time, not after the lead compacts back under the cap, not by a later success. The lead then never gets an automatic hard-cap handoff again.
+- Answers to the questions:
+  - It is not stuck for good in the sense of zero leads: the old lead stays live and an owner switch still works.
+  - Queued for ever: by design the clock does not run, so the lane stays on the old lead indefinitely. M2 below makes that worse.
+  - Missing dequeue stamp: if the successor leaves the queue while the server is down, the in-memory `queuedSuccessors` is lost. The fallback is `createdAt` (`4922-4924`), so queued time counts once and it is demoted and counted.
+
+**M2 [race-state] The owner's provider choice is silently replaced by an existing successor.** `src/leadSuccessor.ts:100-112`
+- The client reuses any live `vs.handoff-from` lead regardless of `profile`, trigger or status (queued or initializing included).
+- Scenario: a hard-300 successor on Claude sits queued; M1 says queued never times out. The owner switches the lead to Gemini to get unstuck. The client returns the queued Claude successor and the UI reports success.
+- The same happens when a second switch picks a different provider while the first successor has not started.
+- Fix idea: reuse only when the provider and profile match. Otherwise refuse with a clear message, or demote the old successor.
+
+**M3 [race-state] A transient rate-limit park now demotes a successor the runner would retry.** `server/token-watch.mjs:708-712`, `server/lead-handoff.mjs:1830`
+- `runner/runner.mjs:1877` writes an `error` event and then `parked`, with `retryText`, for transient rate limits. A successor that hits a 429 on its first call is marked `lastTurnErrored` and demoted at once, for every trigger. For hard-300 it also counts toward the cap.
+- Nothing stops a demoted successor (the only reader of `vs.handoff-failed` is `src/leadSuccessor.ts:107`). When the park resumes, it runs the handoff prompt as a `former-lead`.
+- Other non-turn errors on a not-yet-started successor do the same, for example a resume failure (`runner/runner.mjs:1903`) or `_failJob` (`runner/runner.mjs:2274`).
+
+**Lows**
+- **L1** `server/lead-handoff.mjs:4112-4131`: `confirmTakeover` does not refuse when the old lead was already retired for a different successor. Called from the turn-end hook (`server/hooks/agent-duties.ts:6255`), it re-retires the old lead under the duplicate and then demotes the real winner in its sibling loop. Today this only happens if the duplicate's demotion by reconcile failed (that write's error is ignored with `.catch(() => {})`). An explicit winner check would make it safe.
+- **L2**: an error after the first output still counts as started, so the old lead is retired (`hasSuccessorStarted` returns true on `firstOutputAt`). Example: the successor prints a line, then hits its quota. The successor stays a live lead that has failed, and the old lead is gone. This was a design choice; flagging it.
+
+**What checked out**
+- **L2 demotion:** it never touches a later handoff's lead, because siblings are matched on `vs.handoff-from === rec.oldLeadId`. Reconcile demotes a late duplicate instead of confirming it.
+- **Watches:** moved once, from the old lead to the new one in `confirmTakeover`. They do not move again once the stamp is set, except in the H1 legacy path (harmless there, nothing is open).
+- **Older fold caches:** `FOLD_VERSION` hashes the fold code (`runner/fold-index.mjs:216`, `316`), so caches from an older runner are dropped and folded again from zero. No stale fields carry over.
+- **Ordinary agents:** the new fields are additive and read only by `lead-handoff` and `token-watch`.
+- **Version mix:** with a new server and an old runner, the server's own fold and timeline events (now including `phase`) still supply `firstOutputAt`. An old server ignores the new fields.
+- **Normal successors:** Claude's `output` and `tool_use` events, and ACP's `tool call`, set `firstOutputAt`. An errored first turn ends as `failed`, so the turn-end hook's `cleanTurnEnded` only fires on `completed` turns.
+
+**Tests**
+- `npm run typecheck`: exit 0.
+- `node --test` on `replaced-lead-efi`, `lead-handoff`, `desk-one-chat-swap`, `handoff-stale-stamp`, `runner-backend`, `runner-fold-index`, `midturn-compact`, `compact-step-crossing`, `u8-retired-lead-redirect` and `lead-handoff-error-surface`: 253 tests, 253 pass, 0 fail, 0 skipped. Run with `TMPDIR` and `VS_TEST_TMPDIR` set to `~/.cache/vs-test-tmp/bug776`.
+
+**Not checked**
+- 3b76205ab, as instructed.
+- The merge with 789c6ea45.
+- ACP `output`/`thought` emit sites; I only confirmed ACP's tool call.
+- Whether `deliverSuccessor`'s `lane.savedFor` sends a saved reply again on the H1 legacy path.
+- A live repro of M1's spawn-failure burn.
+- No full suite was run, and the live :4180 server was not touched.
+
+The only file I wrote is the repro script, `~/.cache/vs-test-tmp/bug776/upgrade-repro.mjs`. Nothing in the repo was edited or committed.
+
+FAIL 1/3/2 f0f0570c983d9cf8e892e334e94e18bc20dc90ee..47b195024da297679bed10e3424884d9bcd5c9ea
