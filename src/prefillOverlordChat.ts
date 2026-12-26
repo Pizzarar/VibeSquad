@@ -59,7 +59,11 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
     }
     if (ready && box) {
       // Once we focused this very box (a remounted box is a new node), a later tick never takes focus back, even if the user returned to where they started.
-      if (focusedBox === box && document.activeElement !== box) return;
+      // Keep waiting within the deadline so a Tab-return to this box still places the caret at the end of the committed draft.
+      if (focusedBox === box && document.activeElement !== box) {
+        if (live) window.setTimeout(tick, 20);
+        return;
+      }
       if (!atEnd) { box.focus({ preventScroll: true }); return; }
       if (box.value.length < minLen) {
         if (!live) return; // gave up: leave focus alone

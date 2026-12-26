@@ -8,10 +8,12 @@ import { getPaseoState, sendMessage, spawnTeamAgent, updateAgent } from "./paseo
 import { getProfilesState, type Profile } from "./profiles";
 import { buildName } from "./TeamActions";
 import { postLog } from "./TeamFeed";
-import { ordOf, retiredLeadTitle, type Member, type TeamView } from "./teams";
+import { ordOf, resolve, retiredLeadTitle, type Member, type TeamView } from "./teams";
 
 const PARENT = "vs.parent"; // the runner's one parent key (server/identity.mjs, lead-handoff repoint)
 const labelsOf = (m: Member) => (m.agent.labels ?? {}) as Record<string, string>;
+const isLiveChildWorker = (m: Member, lead: Member): boolean =>
+  m.kind === "worker" && m.laneId === lead.laneId && !m.agent.archivedAt && m.agent.status !== "closed" && labelsOf(m)[PARENT] === lead.agent.id;
 
 export type Packet = { exists: boolean; path: string; running?: boolean; error?: string };
 
@@ -59,9 +61,7 @@ export function leadSuccessorPlan(view: TeamView, lead: Member, profileName: str
   const ord = ordOf(lead.agent);
   const next = buildName({ team: view.team.id, laneId, laneName, role: "lead", profile: profileName, ord: String(ord + 1), topic: "", task: "", job: "" });
   const oldTitle = retiredLeadTitle(laneName || laneId, laneId, ord, labelsOf(lead).job);
-  const workers = view.members.filter(
-    (m) => m.kind === "worker" && m.laneId === lead.laneId && !m.agent.archivedAt && m.agent.status !== "closed" && labelsOf(m)[PARENT] === lead.agent.id,
-  );
+  const workers = view.members.filter((m) => isLiveChildWorker(m, lead));
   return {
     teamId: view.team.id, laneId, laneName, ord, next, oldTitle, workers,
     promptFor: (packetPath: string) => `You are the successor lead for the ${laneName} lane (ord${ord + 1}). Read the handoff packet at ${packetPath} first, then continue the lane. The previous lead is now "${oldTitle}"; its live workers have been re-parented to you. Reply confirming takeover so the previous lead can be retired.`,
@@ -124,9 +124,9 @@ export async function finishLeadSuccessor({ plan, lead, title, packet, successor
   await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord), "handoff-successor": successorId } });
   // A worker that joined while the packet loaded or the successor spawned is not in the plan's list: re-read the live agents.
   const known = new Set(workers.map((w) => w.agent.id));
-  const late = [...getPaseoState().agents.values()]
-    .filter((a) => !known.has(a.id) && a.status !== "closed" && !a.archivedAt && (a.labels as Record<string, string> | undefined)?.[PARENT] === lead.agent.id)
-    .map((a) => ({ agent: a }));
+  const late = resolve(getPaseoState().agents)
+    .filter((m) => !known.has(m.agent.id) && isLiveChildWorker(m, lead))
+    .map((m) => ({ agent: m.agent }));
   const toMove = [...workers.map((w) => ({ agent: w.agent })), ...late];
   onStep?.(`Re-parenting ${toMove.length} worker(s)…`);
   for (const w of toMove) {
