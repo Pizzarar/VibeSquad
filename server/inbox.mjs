@@ -1102,12 +1102,12 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
           pickLiveAgent(agents, { role: "brainstorm", teamId, laneId, teams }) ||
           pickLiveAgent(agents, { role: "lead", teamId, laneId, teams });
         if (!target) {
-          // Only wake auto-archived Buddy/lead via the existing sendAgentPrompt revive path; never manually archived agents.
+          // Only wake auto-archived Buddy/lead via the existing sendAgentPrompt revive path; never manually archived or (old) agents.
           const withArchived = await backend.fetchAgents({ filter: { includeArchived: true } }).catch(() => null);
           allAgents = Array.isArray(withArchived) ? withArchived : (withArchived?.entries ?? agents);
           const autoArchived = allAgents
             .map((item) => item?.agent ?? item)
-            .filter((a) => isAutoArchivedAgent(a))
+            .filter((a) => isAutoArchivedAgent(a) && !/^\s*\(old\)/i.test(String(a?.title ?? "")))
             .map((a) => ({ ...a, archivedAt: null, archived: false, status: "idle", lost: false }));
           target =
             pickLiveAgent(autoArchived, { role: "brainstorm", teamId, laneId, teams }) ||

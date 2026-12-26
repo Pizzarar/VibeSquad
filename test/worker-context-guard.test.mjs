@@ -13,6 +13,8 @@ import { startTokenWatcher, BRAINSTORM_WARN_NUDGE } from "../server/token-watch.
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 import {
   WORKER_HARD_DEFAULT,
+  WORKER_REVIEWER_WIP_NUDGE,
+  WORKER_REVIEWER_WRAP_NUDGE,
   WORKER_SOFT_DEFAULT,
   WORKER_WIP_DEFAULT,
   WORKER_WIP_NUDGE,
@@ -518,7 +520,7 @@ test("digest workers and reviewers are workers: both get the guard", async () =>
   await tick();
   w.stop();
   assert.deepEqual(to(r, "rn-dig").map((s) => s.text), [WORKER_WRAP_NUDGE_NO_RESUME]);
-  assert.deepEqual(to(r, "rn-rev").map((s) => s.text), [WORKER_WRAP_NUDGE_NO_RESUME]);
+  assert.deepEqual(to(r, "rn-rev").map((s) => s.text), [WORKER_REVIEWER_WRAP_NUDGE]);
   assert.equal(to(r, "rn-lead").length, 2);
 });
 
@@ -807,4 +809,38 @@ test("idea-1069: a failed WIP nudge send is rolled back and retried on the next 
   await tick();
   w.stop();
   assert.deepEqual(to(r, "rn-w"), [{ id: "rn-w", text: WORKER_WIP_NUDGE, steerOnly: true }]);
+});
+
+test("idea-3282: read-only Review and UX Review workers are told to finish their report with NO commits at 120k and 150k", async () => {
+  const { rootDir } = makeEnv();
+  const r = makeRunner();
+  r.agents.set("rn-lead", lead("rn-lead"));
+  r.agents.set("rn-rev", worker("rn-rev", { profile: "Review - Gemini" }));
+  r.agents.set("rn-ux", worker("rn-ux", { profile: "UX Reviewer - Opus" }));
+  r.agents.set("rn-impl", worker("rn-impl", { profile: "Implement - Opus" }));
+  const w = startTokenWatcher({ runner: r, rootDir });
+  // 120k WIP checkpoint
+  r.usage("rn-rev", WORKER_WIP_DEFAULT + 1000);
+  r.usage("rn-ux", WORKER_WIP_DEFAULT + 1000);
+  r.usage("rn-impl", WORKER_WIP_DEFAULT + 1000);
+  await tick();
+  // 150k soft wrap nudge
+  r.usage("rn-rev", WORKER_SOFT_DEFAULT + 1000);
+  r.usage("rn-ux", WORKER_SOFT_DEFAULT + 1000);
+  r.usage("rn-impl", WORKER_SOFT_DEFAULT + 1000);
+  await tick();
+  w.stop();
+
+  for (const id of ["rn-rev", "rn-ux"]) {
+    const msgs = to(r, id).map((s) => s.text);
+    assert.equal(msgs.length, 2, `${id} gets WIP + soft nudges`);
+    assert.doesNotMatch(msgs[0], /Commit WIP now/i, `${id} WIP nudge must not ask to commit`);
+    assert.match(msgs[0], /do NOT commit|no commits/i, `${id} WIP nudge forbids commits`);
+    assert.doesNotMatch(msgs[1], /commit your WIP/i, `${id} wrap nudge must not ask to commit`);
+    assert.match(msgs[1], /NO commits/i, `${id} wrap nudge forbids commits`);
+    assert.match(msgs[1], /finish your report/i, `${id} wrap nudge asks to finish report`);
+    assert.doesNotMatch(msgs[1], /CONTINUE:/, `${id} read-only reviewer must not get CONTINUE: auto-resume`);
+  }
+  const implMsgs = to(r, "rn-impl").map((s) => s.text);
+  assert.deepEqual(implMsgs, [WORKER_WIP_NUDGE, WORKER_WRAP_NUDGE], "implementer keeps normal commit-WIP and wrap nudges");
 });

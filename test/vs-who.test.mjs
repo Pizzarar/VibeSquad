@@ -744,3 +744,113 @@ test("I3: vs who prints lost (not closed) for a lost-but-resumable runner agent"
     env.cleanup();
   }
 });
+
+test("idea-3680: vs who shows ASLEEP (exit 1) for wakeable auto-archived lead/Buddy and NONE when truly absent", () => {
+  const env = makeMockEnv();
+  try {
+    const archivedAt = new Date(Date.now() - 20 * 86400_000).toISOString();
+
+    // Manually archived lead (no vs.auto-archived=1), (old) auto-archived lead, former-lead, respawnedAs -> all NONE
+    env.writeAgent({
+      id: "rn-manual-arch",
+      title: "★ VIBESQUAD ord1",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
+    });
+    env.writeAgent({
+      id: "rn-old-auto",
+      title: "(old) VIBESQUAD ord2",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "2", "vs.auto-archived": "1" },
+    });
+    env.writeAgent({
+      id: "rn-former-auto",
+      title: "VIBESQUAD ord3",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "3", "vs.auto-archived": "1" },
+    });
+    env.writeAgent({
+      id: "rn-respawned-auto",
+      title: "★ VIBESQUAD ord4",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "4", "vs.auto-archived": "1", respawnedAs: "rn-other" },
+    });
+
+    const noneRes = env.runVs(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(noneRes.status, 1, noneRes.stdout + noneRes.stderr);
+    assert.equal(noneRes.stdout.trim(), "NONE");
+    const noneJson = env.runVs(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad", "--json"]);
+    assert.equal(noneJson.status, 1);
+    assert.equal(JSON.parse(noneJson.stdout).status, "none");
+
+    // Add a wakeable auto-archived lead -> ASLEEP with exit 1 (so callers checking exit 0 never mistake it for live)
+    env.writeAgent({
+      id: "rn-asleep-lead",
+      title: "★ VIBESQUAD ord5",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "5", "vs.auto-archived": "1" },
+      lastUsage: { contextWindowUsedTokens: 50_000 },
+    });
+
+    const asleepLead = env.runVs(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(asleepLead.status, 1, asleepLead.stdout + asleepLead.stderr);
+    assert.deepEqual(asleepLead.stdout.trim().split(/\r?\n/), [
+      "ASLEEP",
+      "★ VIBESQUAD ord5 · rn-asleep-lead · asleep · 50k",
+    ]);
+    const asleepLeadJson = env.runVs(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad", "--json"]);
+    assert.equal(asleepLeadJson.status, 1);
+    const parsedLead = JSON.parse(asleepLeadJson.stdout);
+    assert.equal(parsedLead.status, "asleep");
+    assert.equal(parsedLead.entries.length, 1);
+    assert.equal(parsedLead.entries[0].id, "rn-asleep-lead");
+    assert.equal(parsedLead.entries[0].status, "asleep");
+
+    // Wakeable auto-archived Buddy -> vs who brainstorm and vs who all show ASLEEP (exit 1)
+    env.writeAgent({
+      id: "rn-asleep-buddy",
+      title: "VibeSquad",
+      lastStatus: "idle",
+      archivedAt,
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm", "vs.auto-archived": "1" },
+      lastUsage: { contextWindowUsedTokens: 12_000 },
+    });
+    const asleepBuddy = env.runVs(["who", "brainstorm", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(asleepBuddy.status, 1, asleepBuddy.stdout + asleepBuddy.stderr);
+    assert.deepEqual(asleepBuddy.stdout.trim().split(/\r?\n/), [
+      "ASLEEP",
+      "VibeSquad · rn-asleep-buddy · asleep · 12k",
+    ]);
+    const asleepAll = env.runVs(["who", "all", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(asleepAll.status, 1, asleepAll.stdout + asleepAll.stderr);
+    assert.equal(asleepAll.stdout.trim().split(/\r?\n/)[0], "ASLEEP");
+    assert.match(asleepAll.stdout, /rn-asleep-lead · asleep/);
+    assert.match(asleepAll.stdout, /rn-asleep-buddy · asleep/);
+
+    // Live lead wins over asleep lead -> exit 0, normal live output only
+    env.writeAgent({
+      id: "rn-live-lead",
+      title: "★ VIBESQUAD ord6",
+      lastStatus: "idle",
+      cwd: REPO_ROOT,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "6" },
+      lastUsage: { contextWindowUsedTokens: 10_000 },
+    });
+    const liveLead = env.runVs(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(liveLead.status, 0, liveLead.stdout + liveLead.stderr);
+    assert.equal(liveLead.stdout.trim(), "★ VIBESQUAD ord6 · rn-live-lead · idle · 10k");
+  } finally {
+    env.cleanup();
+  }
+});
