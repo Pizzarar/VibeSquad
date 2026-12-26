@@ -313,6 +313,14 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
   const item = items.find((item) => item.path === take.path);
   assert.deepEqual([item.takeLabel, item.layer, item.anchorRef, item.verdict, item.pinned], ["Rain", "sky", "a1", "PASS", false]);
   assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const missingLane = { source: "generated", path: "no-such-lane/no-such-unit/r1/a.png" };
+  const missingUnit = { source: "generated", path: "lane/no-such-unit/r1/a.png" };
+  assert.deepEqual(await (await post("prune", { items: [missingLane, missingUnit] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const live = { source: "generated", path: "lane/unit/r1/b.png" };
+  put(join(generated, live.path));
+  assert.deepEqual(await (await post("prune", { items: [missingUnit, live] })).json(), { ok: true, prunedCount: 1, reclaimedBytes: bytes.length });
+  symlinkSync(join(generated, "lane/unit"), join(generated, "lane/sym-unit"), "dir");
+  assert.equal((await post("prune", { items: [{ source: "generated", path: "lane/sym-unit/r1/a.png" }] })).status, 400);
 });
 
 test("project and scratch verdicts survive cache reset without editing the project", async (t) => {
@@ -385,4 +393,99 @@ test("a manifest too large to save after pruning leaves the entire batch intact"
   assert.deepEqual(readFileSync(target), bytes);
   assert.deepEqual(readFileSync(draft), bytes);
   assert.equal(json(manifest).entries[0].pruned, undefined);
+});
+
+test("prune and pin respect unit manifest lock and fail fast on symlink locks", async (t) => {
+  const { generated, post } = await mutationFixture(t);
+  const target = put(join(generated, take.path));
+  const manifest = put(join(generated, "lane/unit/manifest.json"), JSON.stringify({ entries: [{ file: "r1/a.png" }] }));
+  const lockPath = join(generated, "lane/unit/.manifest.lock");
+
+  // Symlink lock fails fast on prune and leaves target + manifest untouched.
+  const other = put(join(generated, "keep.txt"), "safe");
+  symlinkSync(other, lockPath);
+  const start = Date.now();
+  assert.equal((await post("prune", { items: [take] })).status, 400);
+  assert.ok(Date.now() - start < 1000);
+  assert.equal(existsSync(target), true);
+  assert.equal(readFileSync(other, "utf8"), "safe");
+  rmSync(lockPath);
+
+  // Holding the lock delays prune until released, then prune succeeds cleanly.
+  put(lockPath, "4242\n");
+  const prunePromise = post("prune", { items: [take] });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(existsSync(target), true, "prune must wait for .manifest.lock");
+  assert.equal(json(manifest).entries[0].pruned, undefined);
+  rmSync(lockPath);
+  const res = await prunePromise;
+  assert.equal(res.status, 200);
+  assert.equal(existsSync(target), false);
+  assert.equal(json(manifest).entries[0].pruned, true);
+});
+
+test("L3: unit manifest lock keeps old lock of a proven-live process and reaps dead or mismatched processStart locks", async () => {
+  const { spawn } = await import("node:child_process");
+  const { recordGeneratedPromotion } = await import("../server/darkroom-assets.mjs");
+  const { processStart } = await import("../server/file-lock.mjs");
+
+  const home = mkdtempSync(join(temp, "l3-home-"));
+  const relPath = "art/live-unit/r1/a.png";
+  const unitDir = join(home, "generated", project, "art/live-unit");
+  put(join(home, "generated", project, relPath));
+  const manifestPath = put(join(unitDir, "manifest.json"), JSON.stringify({ entries: [{ file: "r1/a.png" }] }));
+  const lockPath = join(unitDir, ".manifest.lock");
+
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  const childStart = processStart(child.pid);
+  assert.ok(childStart, "processStart should resolve for live child");
+  try {
+    // 1) Old lock (60s) held by a proven-live process MUST NOT be stolen.
+    put(lockPath, JSON.stringify({ pid: child.pid, processStart: childStart, startedAt: Date.now() - 60_000, token: "t1" }));
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, oldTime, oldTime);
+
+    const promotePromise = recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/a.png",
+      branch: "art/a-1111111111",
+      commit: "a".repeat(40),
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(json(manifestPath).entries[0].promotedTo, undefined, "live holder lock >30s old must not be stolen");
+    assert.equal(existsSync(lockPath), true);
+
+    // Once the holder exits, the lock is reclaimed and the write completes.
+    child.kill("SIGKILL");
+    await new Promise((resolve) => child.once("exit", resolve));
+    const res = await promotePromise;
+    assert.equal(res.manifestUpdated, true);
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/a.png");
+    assert.equal(existsSync(lockPath), false);
+
+    // 2) Fresh lock with mismatched processStart (PID reuse) is reclaimed immediately.
+    put(lockPath, JSON.stringify({ pid: process.pid, processStart: "stale-boot/999", startedAt: Date.now(), token: "t2" }));
+    const startReuse = Date.now();
+    const resReuse = await recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/b.png",
+      branch: "art/b-2222222222",
+      commit: "b".repeat(40),
+    });
+    assert.equal(resReuse.manifestUpdated, true);
+    assert.ok(Date.now() - startReuse < 1000, "mismatched processStart lock must be reclaimed immediately");
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/b.png");
+
+    // 3) Fresh lock held by a dead PID is reclaimed immediately.
+    put(lockPath, JSON.stringify({ pid: child.pid, processStart: childStart, startedAt: Date.now(), token: "t3" }));
+    const startDead = Date.now();
+    const resDead = await recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/c.png",
+      branch: "art/c-3333333333",
+      commit: "c".repeat(40),
+    });
+    assert.equal(resDead.manifestUpdated, true);
+    assert.ok(Date.now() - startDead < 1000, "dead pid lock must be reclaimed immediately");
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/c.png");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+  }
 });
