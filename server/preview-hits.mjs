@@ -13,7 +13,7 @@ import { appendVsLogEntry } from "./brainstorm.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { commitmentLedgerPath, getCommitment, listCommitments, shasMatch, syncResolvedHitToCommitments } from "./commitments.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
-import { createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
+import { assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 import {
@@ -490,10 +490,17 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
     }
     cancelDeferredScratchCleanup(sc.path);
     try {
-      rmSync(join(sc.path, "node_modules"), { force: true });
-      git(repoRoot, "worktree", "remove", "--force", sc.path);
-      rmSync(sc.path, { recursive: true, force: true });
-      pruneWorktreeEntry(repoRoot, sc.path);
+      let targetPath;
+      try {
+        targetPath = assertManagedScratchPath(sc.path, root).real;
+      } catch (e) {
+        if (e?.code === "ENOENT") return { removed: true };
+        return { removed: false, reason: e?.code ?? "unsafe-scratch" };
+      }
+      rmSync(join(targetPath, "node_modules"), { force: true });
+      git(repoRoot, "worktree", "remove", "--force", targetPath);
+      rmSync(targetPath, { recursive: true, force: true });
+      pruneWorktreeEntry(repoRoot, targetPath);
       return { removed: true };
     } finally {
       guard.release();

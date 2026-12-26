@@ -499,7 +499,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     // Never prune it when a restart fails; only newly registered versions are rolled back above.
     rmSync(stateFile(project, ref, home), { force: true });
     rmSync(cfg, { force: true });
-    cleanupScratch(repoRoot, sc.path, { home });
+    cleanupScratch(repoRoot, sc.path, { home, root });
     throw e;
   } finally {
     if (activeRegistered && activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
@@ -547,26 +547,39 @@ async function defaultBuild(cwd, ctx) {
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }
 
-function cleanupScratch(repoRoot, scratchPath, { home, defer = true } = {}) {
+function cleanupScratch(repoRoot, scratchPath, { home, root = resolveManagedScratchRoot(), defer = true } = {}) {
   const env = home ? { ...process.env, VIBESQUAD_HOME: home } : process.env;
+  const checkPath = () => {
+    try {
+      return { ok: true, path: assertManagedScratchPath(scratchPath, root).real };
+    } catch (e) {
+      if (e?.code === "ENOENT") return { ok: false, removed: true };
+      return { ok: false, removed: false, reason: e?.code ?? "unsafe-scratch" };
+    }
+  };
   const guard = guardScratchWorktreeRemoval(scratchPath, { env });
   if (!guard.ok) {
     // Preview is stopped or failed: unpin so sweepScratch will not treat it as an active preview, and re-queue cleanup.
-    try { rmSync(join(scratchPath, SCRATCH_KEEP_MARKER), { force: true }); } catch {}
+    if (checkPath().ok) {
+      try { rmSync(join(scratchPath, SCRATCH_KEEP_MARKER), { force: true }); } catch {}
+    }
     if (defer) {
       scheduleDeferredScratchCleanup(scratchPath, () => {
         if (existsSync(join(scratchPath, SCRATCH_KEEP_MARKER))) return { removed: true };
-        return cleanupScratch(repoRoot, scratchPath, { home, defer: false });
+        return cleanupScratch(repoRoot, scratchPath, { home, root, defer: false });
       });
     }
     return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
   }
   cancelDeferredScratchCleanup(scratchPath);
   try {
-    try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
-    rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
-    rmSync(scratchPath, { recursive: true, force: true });
-    pruneWorktreeEntry(repoRoot, scratchPath);
+    const validated = checkPath();
+    if (!validated.ok) return { removed: validated.removed, ...(validated.reason ? { reason: validated.reason } : {}) };
+    const targetPath = validated.path;
+    try { git(repoRoot, "worktree", "remove", "--force", targetPath); } catch { /* not a registered worktree */ }
+    rmSync(join(targetPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
+    rmSync(targetPath, { recursive: true, force: true });
+    pruneWorktreeEntry(repoRoot, targetPath);
     return { removed: true };
   } finally {
     guard.release();
@@ -624,7 +637,7 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
     prunedVersionId = rec.versionId;
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
-  if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch, { home });
+  if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch, { home, root });
   if (rec.versionId && !prunedVersionId && !versionStoreLock) {
     // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath
     // without changing status or judging session state.
