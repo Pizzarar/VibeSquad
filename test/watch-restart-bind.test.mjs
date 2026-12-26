@@ -103,7 +103,7 @@ test("idea-2430: a watch armed right after urgent rr-dd6c binds to it; rr-45a3's
     // The older set fires with 45a3's result: this is the ping the Overlord read as "the new watch fired at once".
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].setId, older.id);
-    assert.match(delivered[0].text, /restart: done — restart ok: cut 4, resumed 4, now d7bea136abc0 \(rr-20261212182516-45a3, finished 20:31:54Z\)/);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 4, resumed 4, runner hash d7bea136abc0 \(rr-20261212182516-45a3, finished 20:31:54Z\)/);
     assert.equal(engine.get(fresh.id).items[0].state, "waiting", "45a3's record (started before dd6c was requested) is not dd6c's");
 
     // dd6c fires and restarts: the fresh set finishes on dd6c's record, naming dd6c.
@@ -119,7 +119,7 @@ test("idea-2430: a watch armed right after urgent rr-dd6c binds to it; rr-45a3's
     await engine.tick();
     assert.equal(delivered.length, 2);
     assert.equal(delivered[1].setId, fresh.id);
-    assert.match(delivered[1].text, /restart ok: cut 7, resumed 6, now 44212b4e88f5 \(rr-20261212203224-dd6c, finished 20:43:07Z\)/);
+    assert.match(delivered[1].text, /restart ok: cut 7, resumed 6, runner hash 44212b4e88f5 \(rr-20261212203224-dd6c, finished 20:43:07Z\)/);
   } finally {
     sb.cleanup();
   }
@@ -148,7 +148,7 @@ test("idea-2437: a watch armed while rr-d7f6 is queued for 21:00Z stays waiting 
     clock.t = at("21:10:40");
     await engine.tick();
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /restart ok: cut 1, resumed 1, now 89039738aaaa \(rr-20261212204334-d7f6, finished 21:10:30Z\)/);
+    assert.match(delivered[0].text, /restart ok: cut 1, resumed 1, runner hash 89039738aaaa \(rr-20261212204334-d7f6, finished 21:10:30Z\)/);
   } finally {
     sb.cleanup();
   }
@@ -209,7 +209,7 @@ test("bound request done: exactly its result record, not a later restart; no ope
     const { engine, delivered } = engineFor(sb, at("21:11:00"));
     await engine.tick();
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /restart: done — restart ok: cut 7, resumed 6, now 44212b4e88f5 \(rr-20261212203224-dd6c/);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 7, resumed 6, runner hash 44212b4e88f5 \(rr-20261212203224-dd6c/);
   } finally {
     sb.cleanup();
   }
@@ -383,7 +383,7 @@ test("H1 M1: the bound request aborts on a build-stamp mismatch after an ok:true
     assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
     await engine.tick();
     assert.equal(delivered.length, 2);
-    assert.match(delivered[1].text, /restart: done — restart ok: cut 2, resumed 2, now 10351c071111/);
+    assert.match(delivered[1].text, /restart: done — restart ok: cut 2, resumed 2, commit 10351c071, runner hash 10351c071111/);
     assert.match(delivered[1].text, new RegExp(`\\(${second.id}, after ${first.id} aborted, finished 20:52:24Z\\)`));
   } finally {
     sb.cleanup();
@@ -423,7 +423,7 @@ test("H1 M2: while the bound request is firing, a direct restart that started be
     assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
     await engine.tick();
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, new RegExp(`restart ok: cut 3, resumed 3, now 10351c071111 \\(${req.id}, finished 20:45:00Z\\)`));
+    assert.match(delivered[0].text, new RegExp(`restart ok: cut 3, resumed 3, commit 10351c071, runner hash 10351c071111 \\(${req.id}, finished 20:45:00Z\\)`));
   } finally {
     sb.cleanup();
   }
@@ -549,6 +549,44 @@ test("H1c L1: while firing, a record that started before the request existed doe
     await loop.tick();
     assert.equal(readRestartRequest(sb.home).state, "firing");
     assert.equal(counts.listAgents, before, "willClose must use stepRequest's createdAt floor");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3752: finished restart watch labels runner hash explicitly (not bare 'now <id>') and shows the live build commit when known", async () => {
+  const sb = sandbox();
+  try {
+    const t0 = at("20:00:00");
+    const runnerHash = "9bd229843d34abcdef0123456789";
+    const buildSha = "5688a2a349999999999999999999999999999999";
+    const req = {
+      id: "rr-20261225160045-c077",
+      tip: buildSha.slice(0, 9),
+      state: "done",
+      createdAt: new Date(t0).toISOString(),
+      firedAt: new Date(t0 + 10_000).toISOString(),
+      sync: { ok: true, commit: buildSha },
+      result: { ok: true, file: join(sb.home, restartName(t0 + 15_000)), finishedAt: new Date(t0 + 60_000).toISOString() },
+    };
+    writeFileSync(join(sb.home, "restart-request.json"), JSON.stringify({ version: 1, current: req, history: [] }));
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart", request: req.id }] }, { home: sb.home, now: t0 + 5_000 });
+    writeRec(sb, restartName(t0 + 15_000), {
+      startedAt: new Date(t0 + 15_000).toISOString(),
+      finishedAt: new Date(t0 + 60_000).toISOString(),
+      ok: true,
+      dryRun: false,
+      errors: [],
+      cutAgents: ["a"],
+      resumedAgents: ["a"],
+      newHash: runnerHash,
+    });
+    const { engine, delivered } = engineFor(sb, t0 + 70_000);
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.doesNotMatch(delivered[0].text, /\bnow 9bd229843d34\b/, "runner hash must not be labeled as bare 'now <id>'");
+    assert.match(delivered[0].text, /commit 5688a2a34/, "live build commit is shown");
+    assert.match(delivered[0].text, /runner hash 9bd229843d34/, "runner hash is labeled for what it is");
   } finally {
     sb.cleanup();
   }
