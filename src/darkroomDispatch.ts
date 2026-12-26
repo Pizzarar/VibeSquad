@@ -168,33 +168,127 @@ export function findArrivedRedoTake<T extends Pick<MediaAsset, "path" | "manifes
   );
 }
 
+function mergeKnownKeys(existingKeys: readonly string[], extraKeys: Iterable<string>): string[] {
+  const seen = new Set(existingKeys);
+  const next = [...existingKeys];
+  for (const key of extraKeys) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      next.push(key);
+    }
+  }
+  return next;
+}
+
 /** Splits active redos into still-waiting redos and arrived `{ redo, take, exact }` pairs.
- *  Exact matches (returnPath or parentTake) highlight and auto-select the returned take.
- *  Fallback matches (a new non-pruned take on the same subject card without metadata) clear
- *  the waiting badge without claiming an exact highlight match. */
+ *  Each arriving take is claimed by at most one redo across three passes (oldest sentAt wins
+ *  within each pass):
+ *  1) Exact `returnPath` match (generated, non-pruned) -> `exact: true`.
+ *  2) `parentTake` match, skipping claimed takes and paths reserved by another open redo's
+ *     `returnPath` -> `exact: true`.
+ *  3) No-metadata fallback on the same subject card, skipping claimed takes and any take whose
+ *     `manifest.parentTake` or `path` belongs to a different redo -> `exact: false`.
+ *  Claimed take keys are added to each remaining waiting redo's `knownKeys` so a take resolved
+ *  in one call cannot satisfy another redo on a later refresh. */
 export function resolveActiveRedos<T extends Pick<MediaAsset, "path" | "manifest">>(
   redos: readonly ActiveRedo[],
   assets: readonly T[],
   subjectCards: readonly { id: string; takes: readonly T[] }[] = [],
 ): { waiting: ActiveRedo[]; arrived: Array<{ redo: ActiveRedo; take: T; exact: boolean }> } {
+  if (!redos.length) return { waiting: [], arrived: [] };
+
+  const ordered = redos
+    .map((redo, index) => ({ redo, index, known: new Set(redo.knownKeys) }))
+    .sort((a, b) => a.redo.sentAt - b.redo.sentAt || a.index - b.index);
+
+  const returnPathOwners = new Map<string, Set<number>>();
+  const parentTakeOwners = new Map<string, Set<number>>();
+  for (const { redo, index } of ordered) {
+    if (redo.returnPath) {
+      let owners = returnPathOwners.get(redo.returnPath);
+      if (!owners) returnPathOwners.set(redo.returnPath, owners = new Set());
+      owners.add(index);
+    }
+    if (redo.parentTake) {
+      let owners = parentTakeOwners.get(redo.parentTake);
+      if (!owners) parentTakeOwners.set(redo.parentTake, owners = new Set());
+      owners.add(index);
+    }
+  }
+  const hasOtherOwner = (map: Map<string, Set<number>>, key: string, selfIndex: number) => {
+    const owners = map.get(key);
+    if (!owners) return false;
+    for (const owner of owners) if (owner !== selfIndex) return true;
+    return false;
+  };
+
+  const claimedKeys = new Set<string>();
+  const resolvedByIndex = new Map<number, { redo: ActiveRedo; take: T; exact: boolean }>();
+
+  // Pass 1: exact returnPath match.
+  for (const entry of ordered) {
+    if (!entry.redo.returnPath) continue;
+    const take = assets.find((asset) => {
+      if (asset.manifest?.source !== "generated" || asset.manifest.pruned) return false;
+      if (asset.path !== entry.redo.returnPath) return false;
+      const key = assetKeyOf(asset);
+      return !entry.known.has(key) && !claimedKeys.has(key);
+    });
+    if (take) {
+      claimedKeys.add(assetKeyOf(take));
+      resolvedByIndex.set(entry.index, { redo: entry.redo, take, exact: true });
+    }
+  }
+
+  // Pass 2: parentTake match, skipping claimed takes and paths reserved by another open redo's returnPath.
+  for (const entry of ordered) {
+    if (resolvedByIndex.has(entry.index) || !entry.redo.parentTake) continue;
+    const take = assets.find((asset) => {
+      if (asset.manifest?.source !== "generated" || asset.manifest.pruned) return false;
+      if (asset.manifest.parentTake !== entry.redo.parentTake) return false;
+      if (hasOtherOwner(returnPathOwners, asset.path, entry.index)) return false;
+      const key = assetKeyOf(asset);
+      return !entry.known.has(key) && !claimedKeys.has(key);
+    });
+    if (take) {
+      claimedKeys.add(assetKeyOf(take));
+      resolvedByIndex.set(entry.index, { redo: entry.redo, take, exact: true });
+    }
+  }
+
+  // Pass 3: no-metadata fallback on the same subject card.
+  for (const entry of ordered) {
+    if (resolvedByIndex.has(entry.index)) continue;
+    const matchingCard = subjectCards.find((card) =>
+      (Boolean(entry.redo.subjectId) && card.id === entry.redo.subjectId)
+      || (Boolean(entry.redo.parentTake) && card.takes.some((take) => assetKeyOf(take) === entry.redo.parentTake)),
+    );
+    const take = matchingCard?.takes.find((candidate) => {
+      if (candidate.manifest?.pruned) return false;
+      const candidateParent = candidate.manifest?.parentTake;
+      if (candidateParent && (candidateParent !== entry.redo.parentTake || hasOtherOwner(parentTakeOwners, candidateParent, entry.index))) {
+        return false;
+      }
+      if (hasOtherOwner(returnPathOwners, candidate.path, entry.index)) return false;
+      const key = assetKeyOf(candidate);
+      return !entry.known.has(key) && !claimedKeys.has(key);
+    });
+    if (take) {
+      claimedKeys.add(assetKeyOf(take));
+      resolvedByIndex.set(entry.index, { redo: entry.redo, take, exact: false });
+    }
+  }
+
   const waiting: ActiveRedo[] = [];
   const arrived: Array<{ redo: ActiveRedo; take: T; exact: boolean }> = [];
-  for (const redo of redos) {
-    const exactTake = findArrivedRedoTake(redo, assets);
-    if (exactTake) {
-      arrived.push({ redo, take: exactTake, exact: true });
-      continue;
+  for (let i = 0; i < redos.length; i++) {
+    const hit = resolvedByIndex.get(i);
+    if (hit) {
+      arrived.push(hit);
+    } else {
+      const redo = redos[i];
+      waiting.push(claimedKeys.size ? { ...redo, knownKeys: mergeKnownKeys(redo.knownKeys, claimedKeys) } : redo);
     }
-    const known = new Set(redo.knownKeys);
-    const matchingCard = subjectCards.find((card) =>
-      (Boolean(redo.subjectId) && card.id === redo.subjectId)
-      || (Boolean(redo.parentTake) && card.takes.some((take) => assetKeyOf(take) === redo.parentTake)),
-    );
-    const fallbackTake = matchingCard?.takes.find((take) =>
-      !take.manifest?.pruned && !known.has(assetKeyOf(take)),
-    );
-    if (fallbackTake) arrived.push({ redo, take: fallbackTake, exact: false });
-    else waiting.push(redo);
   }
   return { waiting, arrived };
 }

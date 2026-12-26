@@ -243,18 +243,159 @@ test("active redo arrival matching and auto-select merge keep earlier takes inta
     sentAt: 1001,
   };
   const resolved = resolveActiveRedos([redo, pendingRedo], [baseTake, exactTake]);
-  assert.deepEqual(resolved.waiting, [pendingRedo]);
+  assert.deepEqual(resolved.waiting, [{
+    ...pendingRedo,
+    knownKeys: [...pendingRedo.knownKeys, "generated:art/hero/knight_v2.png"],
+  }]);
   assert.deepEqual(resolved.arrived, [{ redo, take: exactTake, exact: true }]);
 
   // Fallback: a metadata-less take arriving for the same subject card clears waiting without exact highlight.
   const legacyTake = { path: "art/other-case/knight_v3.png", manifest: { source: "generated" } };
   const subjectCards = [{ id: "hero-knight", takes: [baseTake, legacyTake] }];
   const fallbackResolved = resolveActiveRedos([redo, pendingRedo], [baseTake, legacyTake], subjectCards);
-  assert.deepEqual(fallbackResolved.waiting, [pendingRedo]);
+  assert.deepEqual(fallbackResolved.waiting, [{
+    ...pendingRedo,
+    knownKeys: [...pendingRedo.knownKeys, "generated:art/other-case/knight_v3.png"],
+  }]);
   assert.deepEqual(fallbackResolved.arrived, [{ redo, take: legacyTake, exact: false }]);
 
   // Merging the arrived take appends it without dropping earlier takes or duplicating.
   const merged = mergeArrivedTakeKeys(["generated:art/hero/knight.png"], "generated:art/hero/knight_v2.png");
   assert.deepEqual(merged, ["generated:art/hero/knight.png", "generated:art/hero/knight_v2.png"]);
   assert.deepEqual(mergeArrivedTakeKeys(merged, "generated:art/hero/knight_v2.png"), merged);
+});
+
+test("resolveActiveRedos claims each arriving take at most once across passes and refreshes", () => {
+  const baseA = { path: "art/hero/knight_v1.png", manifest: { source: "generated" } };
+  const baseB = { path: "art/hero/knight_alt_v1.png", manifest: { source: "generated" } };
+
+  // 1) Same card, different parents: A's take resolves only A; B stays waiting across refreshes until B arrives.
+  const redoA = {
+    subjectId: "hero-knight",
+    subjectTitle: "Knight",
+    parentTake: "generated:art/hero/knight_v1.png",
+    returnPath: "art/hero/knight_v2.png",
+    knownKeys: ["generated:art/hero/knight_v1.png", "generated:art/hero/knight_alt_v1.png"],
+    sentAt: 1000,
+  };
+  const redoB = {
+    subjectId: "hero-knight",
+    subjectTitle: "Knight",
+    parentTake: "generated:art/hero/knight_alt_v1.png",
+    returnPath: "art/hero/knight_alt_v2.png",
+    knownKeys: ["generated:art/hero/knight_v1.png", "generated:art/hero/knight_alt_v1.png"],
+    sentAt: 2000,
+  };
+  const takeA = {
+    path: "art/hero/knight_v2.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight_v1.png" },
+  };
+  const takeB = {
+    path: "art/hero/knight_alt_v2.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight_alt_v1.png" },
+  };
+  const card1 = [{ id: "hero-knight", takes: [baseA, baseB, takeA] }];
+  const diff1 = resolveActiveRedos([redoA, redoB], [baseA, baseB, takeA], card1);
+  assert.deepEqual(diff1.arrived, [{ redo: redoA, take: takeA, exact: true }]);
+  assert.equal(diff1.waiting.length, 1);
+  assert.equal(diff1.waiting[0].returnPath, redoB.returnPath);
+  assert.ok(diff1.waiting[0].knownKeys.includes("generated:art/hero/knight_v2.png"));
+
+  const diff2 = resolveActiveRedos(diff1.waiting, [baseA, baseB, takeA], card1);
+  assert.deepEqual(diff2.arrived, []);
+  assert.equal(diff2.waiting.length, 1);
+
+  const card1WithB = [{ id: "hero-knight", takes: [baseA, baseB, takeA, takeB] }];
+  const diff3 = resolveActiveRedos(diff2.waiting, [baseA, baseB, takeA, takeB], card1WithB);
+  assert.deepEqual(diff3.arrived, [{ redo: diff2.waiting[0], take: takeB, exact: true }]);
+  assert.deepEqual(diff3.waiting, []);
+
+  // 2) Same card, same parent, different returnPaths: newer B's exact returnPath beats older A's parentTake match.
+  const sameParentA = {
+    subjectId: "hero-knight",
+    subjectTitle: "Knight",
+    parentTake: "generated:art/hero/knight_v1.png",
+    returnPath: "art/hero/knight_v2.png",
+    knownKeys: ["generated:art/hero/knight_v1.png"],
+    sentAt: 1000,
+  };
+  const sameParentB = {
+    subjectId: "hero-knight",
+    subjectTitle: "Knight",
+    parentTake: "generated:art/hero/knight_v1.png",
+    returnPath: "art/hero/knight_v3.png",
+    knownKeys: ["generated:art/hero/knight_v1.png"],
+    sentAt: 2000,
+  };
+  const exactForB = {
+    path: "art/hero/knight_v3.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight_v1.png" },
+  };
+  const exactForA = {
+    path: "art/hero/knight_v2.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight_v1.png" },
+  };
+  const card2 = [{ id: "hero-knight", takes: [baseA, exactForB] }];
+  const same1 = resolveActiveRedos([sameParentA, sameParentB], [baseA, exactForB], card2);
+  assert.deepEqual(same1.arrived, [{ redo: sameParentB, take: exactForB, exact: true }]);
+  assert.equal(same1.waiting.length, 1);
+  assert.equal(same1.waiting[0].returnPath, sameParentA.returnPath);
+  assert.ok(same1.waiting[0].knownKeys.includes("generated:art/hero/knight_v3.png"));
+
+  const same2 = resolveActiveRedos(same1.waiting, [baseA, exactForB], card2);
+  assert.deepEqual(same2.arrived, []);
+  assert.equal(same2.waiting.length, 1);
+
+  const card2WithA = [{ id: "hero-knight", takes: [baseA, exactForB, exactForA] }];
+  const same3 = resolveActiveRedos(same2.waiting, [baseA, exactForB, exactForA], card2WithA);
+  assert.deepEqual(same3.arrived, [{ redo: same2.waiting[0], take: exactForA, exact: true }]);
+  assert.deepEqual(same3.waiting, []);
+
+  // Also when a parentTake-only match (neither returnPath) arrives, oldest sentAt wins once and holds on refresh.
+  const altTake = {
+    path: "art/hero/knight_surprise.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight_v1.png" },
+  };
+  const card2Alt = [{ id: "hero-knight", takes: [baseA, altTake] }];
+  const alt1 = resolveActiveRedos([sameParentB, sameParentA], [baseA, altTake], card2Alt);
+  assert.deepEqual(alt1.arrived, [{ redo: sameParentA, take: altTake, exact: true }]);
+  assert.equal(alt1.waiting.length, 1);
+  assert.equal(alt1.waiting[0].returnPath, sameParentB.returnPath);
+  const alt2 = resolveActiveRedos(alt1.waiting, [baseA, altTake], card2Alt);
+  assert.deepEqual(alt2.arrived, []);
+  assert.equal(alt2.waiting.length, 1);
+
+  // 3) Two redos and one take without metadata: oldest sentAt clears (exact: false), second waits across refresh, then clears when its take arrives.
+  const noMeta1 = { path: "art/other-case/knight_first.png", manifest: { source: "generated" } };
+  const noMeta2 = { path: "art/other-case/knight_second.png", manifest: { source: "generated" } };
+  const card3 = [{ id: "hero-knight", takes: [baseA, baseB, noMeta1] }];
+  // Pass redoB (sentAt 2000) before redoA (sentAt 1000) to confirm oldest sentAt wins regardless of array order.
+  const fb1 = resolveActiveRedos([redoB, redoA], [baseA, baseB, noMeta1], card3);
+  assert.deepEqual(fb1.arrived, [{ redo: redoA, take: noMeta1, exact: false }]);
+  assert.equal(fb1.waiting.length, 1);
+  assert.equal(fb1.waiting[0].returnPath, redoB.returnPath);
+  assert.ok(fb1.waiting[0].knownKeys.includes("generated:art/other-case/knight_first.png"));
+
+  const fb2 = resolveActiveRedos(fb1.waiting, [baseA, baseB, noMeta1], card3);
+  assert.deepEqual(fb2.arrived, []);
+  assert.equal(fb2.waiting.length, 1);
+
+  const card3WithSecond = [{ id: "hero-knight", takes: [baseA, baseB, noMeta1, noMeta2] }];
+  const fb3 = resolveActiveRedos(fb2.waiting, [baseA, baseB, noMeta1, noMeta2], card3WithSecond);
+  assert.deepEqual(fb3.arrived, [{ redo: fb2.waiting[0], take: noMeta2, exact: false }]);
+  assert.deepEqual(fb3.waiting, []);
+
+  // 4) Fallback skips a take whose manifest.parentTake or path belongs to another open redo even when that other redo already knows it.
+  const foreignParentTake = {
+    path: "art/hero/knight_side.png",
+    manifest: { source: "scratch", parentTake: "generated:art/hero/knight_v1.png" },
+  };
+  const knownByA = {
+    ...redoA,
+    knownKeys: [...redoA.knownKeys, "generated:art/hero/knight_v2.png", "scratch:art/hero/knight_side.png"],
+  };
+  const card4 = [{ id: "hero-knight", takes: [baseA, baseB, takeA, foreignParentTake] }];
+  const skip = resolveActiveRedos([knownByA, redoB], [baseA, baseB, takeA, foreignParentTake], card4);
+  assert.deepEqual(skip.arrived, []);
+  assert.equal(skip.waiting.length, 2);
 });
