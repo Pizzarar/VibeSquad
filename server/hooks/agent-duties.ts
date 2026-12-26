@@ -1294,7 +1294,7 @@ function severityFromWord(word: string): FindingSeverity {
 }
 
 function clipFindingLine(text: string, max = FINDING_LINE_MAX): string {
-  const clean = text.replace(/\s+/g, " ").trim();
+  const clean = sanitizeReviewCardText(text, [], true, { redactPaths: false });
   if (clean.length <= max) return clean;
   return clean.slice(0, max - 1).trimEnd() + "…";
 }
@@ -1315,7 +1315,7 @@ function isPathOnlyFinding(line: string): boolean {
  * Extract structured review findings lines (bullets that name a severity, or H1/M1/L1 headings with their file:line)
  * from a reviewer's report, stopping at post-findings sections such as "What checked out" / "Not checked".
  */
-export function extractReviewFindings(text: string): ReviewFindingLine[] {
+export function extractReviewFindings(text: string, opts?: { repoRoots?: string[] }): ReviewFindingLine[] {
   const lines = String(text ?? "").split(/\r?\n/);
   const out: ReviewFindingLine[] = [];
   let inFence = false;
@@ -1325,7 +1325,10 @@ export function extractReviewFindings(text: string): ReviewFindingLine[] {
 
   const flush = () => {
     if (!lastFinding) return;
-    out.push({ severity: lastFinding.severity, text: clipFindingLine(lastFinding.raw) });
+    const cleaned = sanitizeReviewCardText(lastFinding.raw, opts?.repoRoots ?? [], true, {
+      redactPaths: opts?.repoRoots !== undefined,
+    });
+    out.push({ severity: lastFinding.severity, text: clipFindingLine(cleaned) });
     lastFinding = null;
     awaitingSubBullet = false;
   };
@@ -1675,14 +1678,19 @@ const CARD_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x
 const CARD_CTRL_NON_NL_RE = /(?!\n)[\p{Cc}\p{Cf}]/gu;
 const CARD_CTRL_ALL_RE = /[\p{Cc}\p{Cf}]/gu;
 
-function sanitizeReviewCardText(text: string, repoRoots: string[], singleLine = false): string {
+function sanitizeReviewCardText(
+  text: string,
+  repoRoots: string[],
+  singleLine = false,
+  opts: { redactPaths?: boolean } = {},
+): string {
   let s = String(text ?? "").replace(CARD_ANSI_ESCAPE_RE, "");
   if (singleLine) {
     s = s.replace(/\s+/g, " ").replace(CARD_CTRL_ALL_RE, "").trim();
   } else {
     s = s.replace(/\r\n?/g, "\n").replace(/\t/g, " ").replace(CARD_CTRL_NON_NL_RE, "");
   }
-  return redactHostPathTokens(s, { repoRoots });
+  return opts.redactPaths === false ? s : redactHostPathTokens(s, { repoRoots });
 }
 
 /**
@@ -1713,9 +1721,8 @@ export function buildReviewMediumsCard(input: {
   ) || "unknown";
   const rangeKey = base ? `${base}..${tip.toLowerCase()}` : tip.toLowerCase();
   const rangeDisplay = base ? `${base.slice(0, 12)}..${tip.slice(0, 12)}` : tip;
-  const mediums = extractReviewFindings(input.workerText)
+  const mediums = extractReviewFindings(input.workerText, { repoRoots })
     .filter((f) => f.severity === "M")
-    .map((f) => ({ ...f, text: sanitizeReviewCardText(f.text, repoRoots, true) }))
     .filter((f) => f.text.length > 0);
   const mediumsBlock = mediums.length
     ? formatFindingsWithinBudget(mediums, REVIEW_FINDINGS_MAX, {
@@ -9775,9 +9782,20 @@ ${detail}` : text, refs: [d.setId] };
             body += b.text;
             wakeFinals.push({ worker: b.worker, hash: b.hash });
           }
-          const hasReviewVerdict = last.type === "done" && Boolean(entryVerdict(last));
+          let isReviewerDone = false;
+          if (last.type === "done") {
+            if (entryVerdict(last) || /^(?:UNVERIFIED\b[^:\n]*:\s*)?NO-VERDICT:/.test(String(last.text ?? ""))) {
+              isReviewerDone = true;
+            } else if (last.text.includes("\n")) {
+              const subjectId = String(last.refs?.[0] ?? last.agent ?? "").trim();
+              if (subjectId && subjectId !== "plugin" && subjectId !== "you" && subjectId !== "vibesquad-server") {
+                const subject = await snap(paseo, subjectId).catch(() => null);
+                if (subject && isReviewerAgent(subject)) isReviewerDone = true;
+              }
+            }
+          }
           let wakeSummary = last.text;
-          if (hasReviewVerdict) {
+          if (isReviewerDone) {
             const wakeLines = last.text.split(/\r?\n/);
             const wakeHead = wakeLines[0] ?? last.text;
             const findingLineCount = wakeLines.slice(1).filter((l) => l.trim() && !/^\(\.{3}\s/.test(l.trim())).length;
