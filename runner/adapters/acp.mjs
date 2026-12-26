@@ -304,7 +304,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact = false }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact = false, resendRules }) {
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
@@ -756,7 +756,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               replaying = false;
             }
           }
-          if (s) pendingSystem = ''; // the restored session already has its system prompt
+          const keepRules = typeof resendRules === 'boolean' ? resendRules : afterCompact;
+          if (s) { if (!keepRules) pendingSystem = ''; } // the restored session already has its system prompt unless compaction dropped it
           else {
             emit('resume_fallback', { sessionId: resume, reason });
             const primer = (await history?.()) ?? ''; // async: the runner reads the log in yielding slices (idea-307)
@@ -1154,6 +1155,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         ready, // the session handshake: a prompt-less resume reads `starting` until it resolves
         steerable,
         get configPending() { return configuring || effortChanges.length > 0; },
+        get rulesPending() { return sessionReady && Boolean(pendingSystem); },
         validateEffort(effort, targetModel) {
           if (!sessionReady || stopped || lifetime.signal.aborted) throw new Error(`${name}: no live session ready to change thinking level`);
           // A restart refreshes model-specific config options after selecting the target model.

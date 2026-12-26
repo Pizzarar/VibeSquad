@@ -522,3 +522,230 @@ test("L2: late or repeated completed marker in a normal turn does not emit a sec
   const compEvents = runner.timeline(id).filter((e) => e.type === "compacted");
   assert.deepEqual(compEvents.map((e) => e.trigger), ["manual", "auto", "auto"]);
 });
+
+test("compact -> park -> resume (antigravity-cli) sends original rules once on first real turn after resume", async () => {
+  const { runner, prompts } = makeHarness("antigravity-cli", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 20 } } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30 } } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 25 } } }),
+  ]);
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "after resume");
+  await settle();
+  runner.send(id, "turn after that");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter resume`);
+  assert.equal(prompts[3], "turn after that");
+});
+
+test("plain park -> resume sends no rules", async () => {
+  const { runner, prompts } = makeHarness("antigravity-cli", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 20 } } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 220, outputTokens: 20 } } }),
+  ]);
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "after plain park");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "after plain park");
+});
+
+test("compact -> real turn (with or without usage) -> park -> resume sends no rules", async () => {
+  for (const [label, realTurnUsage] of [
+    ["with usage", { inputTokens: 120, outputTokens: 30 }],
+    ["without usage", undefined],
+  ]) {
+    const { runner, prompts } = makeHarness("antigravity-cli", [
+      (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 20 } } }),
+      (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } }),
+      (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", ...(realTurnUsage ? { usage: realTurnUsage } : {}) } }),
+      (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    ]);
+    const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+    await settle();
+    runner.send(id, "/compact");
+    await settle();
+    runner.send(id, "real turn after compact");
+    await settle();
+    runner.park(id);
+    await settle();
+    runner.send(id, "after park");
+    await settle();
+
+    assert.equal(prompts[0], `${RULES}\n\nturn 1`, label);
+    assert.equal(prompts[1], "/compact", label);
+    assert.equal(prompts[2], `${RULES}\n\nreal turn after compact`, label);
+    assert.equal(prompts[3], "after park", label);
+  }
+});
+
+test("unmeasured compact -> park -> resume (antigravity-cli) still sends rules once", async () => {
+  const { runner, prompts } = makeHarness("antigravity-cli", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "after resume");
+  await settle();
+  runner.send(id, "next turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter resume`);
+  assert.equal(prompts[3], "next turn");
+});
+
+test("opencode automatic compaction -> park -> resume sends rules once on next real turn", async () => {
+  const { runner, prompts } = makeHarness("opencode", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 20 } } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "opencode", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "turn that auto-compacts");
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "after resume");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "turn that auto-compacts");
+  assert.equal(prompts[2], `${RULES}\n\nafter resume`);
+  assert.equal(prompts[3], "later turn");
+});
+
+test("compact -> park -> resume followed by /compact keeps /compact bare and sends rules on next real turn", async () => {
+  const { runner, prompts } = makeHarness("antigravity-cli", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 20 } } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } }),
+    // Cancelled so this second /compact cannot re-arm rules itself: only the first resume preserving pendingSystem keeps them.
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "cancelled" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "real turn");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], "/compact");
+  assert.equal(prompts[3], `${RULES}\n\nreal turn`);
+  assert.equal(prompts[4], "later turn");
+});
+
+test("legacy parked event without resendRules falls back to afterCompact (usage.compacted)", async () => {
+  const { adapter, prompts } = makeHarness("antigravity-cli", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const handle = adapter.start({
+    id: "rn-legacy-after-compact",
+    cwd: ".",
+    resume: "S",
+    afterCompact: true,
+    systemPrompt: RULES,
+    env: {},
+    emit() {},
+    onExit() {},
+  });
+  await handle.ready;
+  handle.send("after legacy resume");
+  await settle();
+  handle.send("second turn");
+  await settle();
+  handle.kill();
+
+  assert.equal(prompts[0], `${RULES}\n\nafter legacy resume`);
+  assert.equal(prompts[1], "second turn");
+});
+
+test("compact -> park -> failed resume (primer path) sends rules plus primer once", async () => {
+  const PRIMER = "HISTORY_RECAP_PRIMER\n- Prior context.";
+  const prompts = [];
+  const adapter = createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+          else if (m.method === "session/resume") child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "session gone" } });
+          else if (m.method === "session/new") child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S-new" } });
+          else if (m.method === "session/prompt") {
+            prompts.push(m.params.prompt.map((p) => p.text ?? "").join(""));
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const handle = adapter.start({
+    id: "rn-primer-after-compact",
+    cwd: ".",
+    resume: "S-old",
+    afterCompact: true,
+    resendRules: true,
+    history: async () => PRIMER,
+    systemPrompt: RULES,
+    env: {},
+    emit() {},
+    onExit() {},
+  });
+  await handle.ready;
+  handle.send("continue");
+  await settle();
+  handle.send("later");
+  await settle();
+  handle.kill();
+
+  assert.equal(prompts[0], `${RULES}\n\n${PRIMER}\n\ncontinue`);
+  assert.equal(prompts[1], "later");
+});
