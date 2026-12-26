@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
+import { clearVerdicts, recordVerdict } from "./helpers/recorded-verdict.mjs";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, readRunActivity, reviewScope } from "../server/review-writer-evidence.mjs";
 import {
   CLAUDE_CROSS_LABEL,
@@ -2405,18 +2406,29 @@ const windowRun = (base, cwd, fromMs, toMs, extra = {}) => ({ ...base, cwd, crea
 /** Round 1 has no writer run (unknown provenance); the fix delta is Claude's. origin/master = root. */
 function fixDeltaRepo(repo) {
   git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  const root = git(repo, ["rev-parse", "HEAD"]);
   git(repo, ["checkout", "-q", "-b", UNIT]);
   const round1 = commitFile(repo, "storage.ts", T0);
   const fix = commitFile(repo, "storage.ts", T0 + 30 * MIN);
-  return { round1, fix, claude: windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 35 * MIN) };
+  return { round1, fix, root, claude: windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 35 * MIN) };
+}
+
+/** idea-3177: a delta narrows only on a recorded PASS of its base for this branch, reviewed from the fork. */
+async function withBasePass(repo, opts, fn) {
+  recordVerdict(repo, { branch: UNIT, ...opts });
+  try {
+    return await fn();
+  } finally {
+    clearVerdicts();
+  }
 }
 
 test("idea-3146/3162 (a): a fix-delta reviewRange skips commits at or below its base", withRepo(async ({ repo }) => {
-  const { round1, fix, claude } = fixDeltaRepo(repo);
+  const { round1, fix, root, claude } = fixDeltaRepo(repo);
   const full = { branch: UNIT };
   await assert.rejects(promiseWriters(repo, full, await inspectReview(repo, full), [claude]), /Unexplained Tier A/);
   const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
-  const review = await inspectReview(repo, labels);
+  const review = await withBasePass(repo, { tip: round1, base: root }, () => inspectReview(repo, labels));
   assert.equal(review.narrowed, true);
   assert.equal(review.base, round1);
   assert.equal(review.tip, fix);
@@ -2438,10 +2450,10 @@ test("idea-3162: a reviewRange equal to the full branch is not narrowed (full-pr
 }));
 
 test("idea-3162: an unknown-provenance commit inside the range still refuses", withRepo(async ({ repo }) => {
-  const { round1, claude } = fixDeltaRepo(repo);
+  const { round1, root, claude } = fixDeltaRepo(repo);
   const unowned = commitFile(repo, "unowned.txt", T0 + 60 * MIN);
   const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
-  const review = await inspectReview(repo, labels);
+  const review = await withBasePass(repo, { tip: round1, base: root }, () => inspectReview(repo, labels));
   assert.equal(review.narrowed, true);
   await assert.rejects(promiseWriters(repo, labels, review, [claude]), error =>
     /Unexplained Tier A/.test(error.message) && error.message.includes(unowned.slice(0, 8)));
@@ -2489,6 +2501,114 @@ test("idea-3162: aliases that disagree, unsafe refs, unresolvable ends and empty
     assert.equal(review.base, root);
   }
 }));
+
+// ---- idea-3177: a delta narrows the writer scope only when its base has a binding PASS on this branch from the fork
+
+/** Gemini wrote round 1 (fork..round1); Claude the fix delta. */
+function geminiRoundRepo(repo) {
+  const out = fixDeltaRepo(repo);
+  return { ...out, gemini: windowRun(GEMINI, repo, T0 - 5 * MIN, T0 + 5 * MIN) };
+}
+
+test("idea-3177: a delta whose base has its own PASS on this branch narrows; its writers are the delta's only", withRepo(async ({ repo }) => {
+  const { round1, fix, root, claude, gemini } = geminiRoundRepo(repo);
+  const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
+  const full = await inspectReview(repo, labels);
+  assert.deepEqual([full.narrowed, full.base], [undefined, root]);
+  assert.deepEqual(await promiseWriters(repo, labels, full, [claude, gemini]), ["claude", "gemini"]);
+  // Round 1 (Gemini's) stays in the full scope: Claude's run alone cannot explain it.
+  await assert.rejects(promiseWriters(repo, labels, full, [claude]), /Unexplained Tier A/);
+  await withBasePass(repo, { tip: round1, base: root }, async () => {
+    const review = await inspectReview(repo, labels);
+    assert.deepEqual([review.narrowed, review.base, review.tip], [true, round1, fix]);
+    assert.deepEqual(await promiseWriters(repo, labels, review, [claude]), ["claude"]);
+  });
+  // The PASS line may name the range itself instead of a stamped base.
+  await withBasePass(repo, { tip: round1, line: `PASS 0/0/0 ${root.slice(0, 9)}..${round1}` }, async () => {
+    assert.equal((await inspectReview(repo, labels)).narrowed, true);
+  });
+}));
+
+test("idea-3177: no PASS, a later FAIL, another branch, another tip, a narrower or unreadable base: the full range", withRepo(async ({ repo }) => {
+  const { round1, fix, root, claude, gemini } = geminiRoundRepo(repo);
+  const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
+  const fullScope = async (why) => {
+    const review = await inspectReview(repo, labels);
+    assert.deepEqual([review.narrowed, review.base, review.range], [undefined, root, [`${root}..${fix}`]], why);
+    assert.deepEqual(await promiseWriters(repo, labels, review, [claude, gemini]), ["claude", "gemini"], why);
+  };
+  await fullScope("no PASS on record");
+  const t = (min) => new Date(T0 + min * MIN).toISOString();
+  recordVerdict(repo, { tip: round1, branch: UNIT, base: root, ts: t(1) });
+  recordVerdict(repo, { tip: round1, branch: UNIT, base: root, verdict: "FAIL", ts: t(2), reviewer: "rn-later" });
+  try { await fullScope("a FAIL newer than the PASS"); } finally { clearVerdicts(); }
+  await withBasePass(repo, { tip: round1, branch: "other-branch", base: root }, () => fullScope("PASS for another branch"));
+  await withBasePass(repo, { tip: fix, base: root }, () => fullScope("PASS on another tip"));
+  await withBasePass(repo, { tip: round1 }, () => fullScope("PASS with no reviewed base"));
+  await withBasePass(repo, { tip: round1, base: round1 }, () => fullScope("PASS reviewed from its own tip"));
+  // Another commit between fork and round 1 that the base PASS (reviewed from that commit) never covered.
+  const narrower = withRepo(async ({ repo: r2 }) => {
+    git(r2, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    const fork = git(r2, ["rev-parse", "HEAD"]);
+    git(r2, ["checkout", "-q", "-b", UNIT]);
+    const early = commitFile(r2, "auth.ts", T0 - 10 * MIN);
+    const mid = commitFile(r2, "storage.ts", T0);
+    commitFile(r2, "storage.ts", T0 + 30 * MIN);
+    const l2 = { branch: UNIT, reviewRange: `${mid}..HEAD` };
+    await withBasePass(r2, { tip: mid, base: early }, async () => {
+      const review = await inspectReview(r2, l2);
+      assert.deepEqual([review.narrowed, review.base], [undefined, fork]);
+    });
+    await withBasePass(r2, { tip: mid, base: fork }, async () => assert.equal((await inspectReview(r2, l2)).narrowed, true));
+    // `early` lands: a PASS reviewed from the older fork (an ancestor of today's fork, same base tip) still covers it.
+    git(r2, ["update-ref", "refs/remotes/origin/master", early]);
+    await withBasePass(r2, { tip: mid, base: fork }, async () => assert.equal((await inspectReview(r2, l2)).narrowed, true));
+  });
+  await narrower();
+}));
+
+test("idea-3177: admission and verifyReview agree: verifyReview keeps the full range, a narrowed delta never attests the tip", withRepo(async ({ repo }) => {
+  const { round1, fix, root, claude, gemini } = geminiRoundRepo(repo);
+  const agents = [claude, gemini];
+  const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
+  const full = await inspectReview(repo, { branch: UNIT });
+  const writers = await promiseWriters(repo, { branch: UNIT }, full, agents);
+  assert.deepEqual(writers, ["claude", "gemini"]);
+  // No base PASS: admission's scope is verifyReview's scope (the same base and range), so the same writers bind both.
+  const admitted = await inspectReview(repo, labels);
+  const verified = await inspectReview(repo, { "vs.review-branch": UNIT, branch: UNIT }, fix);
+  assert.deepEqual([admitted.base, admitted.range], [verified.base, verified.range]);
+  const codex = { ...CLAUDE, id: "rn-codex1", provider: "codex", model: "gpt-6.2-sol" };
+  await verifyReview(repo, fix, { ...codex, labels: reviewStamp(full, writers) }, async () => agents);
+  await assert.rejects(verifyReview(repo, fix, { ...GEMINI, labels: reviewStamp(full, writers) }, async () => agents),
+    /reviewer-ineligible=gemini/);
+  await withBasePass(repo, { tip: round1, base: root }, async () => {
+    // With the base PASS admission narrows to Claude's delta, but verifyReview still rechecks the full range and every writer:
+    // the delta stamp never attests the tip, and Gemini (a writer of the base) is still no full-promise reviewer.
+    const delta = await inspectReview(repo, labels);
+    assert.equal(delta.narrowed, true);
+    const deltaWriters = await promiseWriters(repo, labels, delta, [claude]);
+    assert.deepEqual(deltaWriters, ["claude"]);
+    const again = await inspectReview(repo, { "vs.review-branch": UNIT, branch: UNIT }, fix);
+    assert.deepEqual([again.base, again.range], [verified.base, verified.range]);
+    await assert.rejects(verifyReview(repo, fix, { ...GEMINI, labels: { ...reviewStamp(delta, deltaWriters), reviewRange: labels.reviewRange } },
+      async () => agents), /full-promise/);
+    await assert.rejects(verifyReview(repo, fix, { ...GEMINI, labels: reviewStamp(delta, deltaWriters) }, async () => agents), /full-promise/);
+    await assert.rejects(verifyReview(repo, fix, { ...GEMINI, labels: reviewStamp(full, writers) }, async () => agents),
+      /reviewer-ineligible=gemini/);
+  });
+}));
+
+test("idea-3177: a reviewer's runner record verdict carries its stamped branch and reviewed base", async () => {
+  const { runnerRecordVerdict } = await import("../server/verdict.mjs");
+  const tip = "a".repeat(40);
+  const agent = { id: "rn-r", provider: "codex", model: "gpt-6", title: "Review",
+    labels: { profile: "Review", "vs.review-branch": UNIT, "vs.review-base": "B".repeat(40), "vs.review-tip": tip } };
+  const v = runnerRecordVerdict({ agent, lastMessage: `PASS 0/0/0 ${tip}`, tip });
+  assert.deepEqual([v?.verdict, v?.branch, v?.reviewBase], ["PASS", UNIT, "b".repeat(40)]);
+  const bare = runnerRecordVerdict({ agent: { ...agent, labels: { profile: "Review" } }, lastMessage: `PASS 0/0/0 ${tip}`, tip });
+  assert.deepEqual([bare?.verdict, "branch" in bare, "reviewBase" in bare], ["PASS", false, false]);
+});
 
 /** A Claude unit merged into master (--no-ff) and pushed: origin/master = the merge. */
 function postMergeRepo(repo, root) {
@@ -2564,11 +2684,13 @@ test("rn-6bb883c49166 H1 (a): an earlier auth commit + a later docs-only delta s
   // No mainline at all: no fork can be resolved. The delta alone is docs-only.
   git(repo, ["branch", "-q", "-D", "master"]);
   assert.equal((await reviewScope(repo, git(repo, ["rev-parse", "HEAD"]))).base, "");
-  const noFork = await inspectReview(repo, labels);
-  assert.deepEqual([noFork.narrowed, noFork.elevated, noFork.base], [true, true, auth]);
-  assert.notEqual(noFork.stakes, "normal");
+  // idea-3177: with no fork no base PASS can cover the branch up to the delta base, so it is not narrowed; the whole-history
+  // scan still elevates (the throw below is the elevated no-fork refusal), even with a recorded PASS on `auth`.
+  await withBasePass(repo, { tip: auth, base: `${auth}~1` }, () =>
+    assert.rejects(inspectReview(repo, labels), /verifiable full branch base/));
   git(repo, ["update-ref", "refs/remotes/origin/master", `${auth}~1`]);
-  const withFork = await inspectReview(repo, labels);
+  const fork = git(repo, ["rev-parse", `${auth}~1`]);
+  const withFork = await withBasePass(repo, { tip: auth, base: fork }, () => inspectReview(repo, labels));
   assert.deepEqual([withFork.narrowed, withFork.elevated], [true, true]);
   assert.notEqual(withFork.stakes, "normal");
 }));
@@ -2626,12 +2748,9 @@ test("idea-3177: no fork: a Tier A path changed only in a merge resolution eleva
   // Neither parent touches auth.ts: only the merge resolution does.
   assert.equal(git(repo, ["log", "--format=", "--name-only", "HEAD", "--"]).includes("auth.ts"), false);
   await assert.rejects(inspectReview(repo, { branch: UNIT, stakes: "normal" }), /verifiable full branch base/);
-  const delta = await inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${merge}..HEAD` });
-  assert.deepEqual([delta.narrowed, delta.elevated], [true, true]);
-  assert.notEqual(delta.stakes, "normal");
-  // The delta that holds the merge itself (base before it) elevates through its own diff too.
-  const own = await inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${before}..HEAD` });
-  assert.deepEqual([own.narrowed, own.elevated], [true, true]);
+  // idea-3177: with no fork a delta is never narrowed (no base PASS can cover the branch up to it); it stays elevated.
+  await assert.rejects(inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${merge}..HEAD` }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${before}..HEAD` }), /verifiable full branch base/);
 }));
 
 // Merge u3: on a landed tip master's idea-3148 rules apply (a24c10305): a label range is judged on its own only when no

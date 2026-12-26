@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { recordVerdict } from "./helpers/recorded-verdict.mjs";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { attestedVerdict, evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
@@ -1225,6 +1226,8 @@ test("rn-6bb883c49166 H1: a narrowed normal-stakes Review carries the hook-only 
   const { repo, agents } = evFixture(env);
   const tip = evCommit(repo, "notes.txt", EV_T0 + 30 * EV_MIN);
   const deltaBase = evGit(repo, ["rev-parse", "HEAD~1"]);
+  // idea-3177: the delta narrows only on a recorded PASS of its base for this branch, reviewed from the fork.
+  recordVerdict(repo, { tip: deltaBase, branch: EV_UNIT, base: evGit(repo, ["rev-parse", "master"]) });
   for (const provider of ["opencode", "codex"]) {
     const h = harness();
     try {
@@ -2399,6 +2402,8 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
       assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
     }
     // idea-3162: a caller's delta narrows admission, keeps its range label and never attests the full promise.
+    // idea-3177: only once its base has a recorded PASS on this branch covering the fork..base part.
+    recordVerdict(repo, { tip: evGit(repo, ["rev-parse", "HEAD~1"]), branch: EV_UNIT, base });
     const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
       labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
     });
@@ -2505,6 +2510,8 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
   evCommit(repo, "file-lock.ts", EV_T0 + 5 * EV_MIN);
   evGit(repo, ["checkout", "-q", EV_UNIT]);
   evGit(repo, ["merge", "-q", "--no-ff", "-m", "fold side branch", "unit-side"], EV_T0 + 30 * EV_MIN);
+  // idea-3177: the delta narrows only on a recorded PASS of its base for this branch, reviewed from the fork.
+  recordVerdict(repo, { tip: evGit(repo, ["rev-parse", "HEAD~1"]), branch: EV_UNIT, base: evGit(repo, ["rev-parse", "master"]) });
   const h = harness();
   try {
     await h.attachPaseo(agents);

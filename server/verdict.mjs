@@ -797,9 +797,12 @@ export function attestedVerdict({ worker, workerText }) {
         review_writers: stamp.writers.length ? stamp.writers.map((w) => canonicalFamily(w) || w).join("+") : null,
       }
     : {};
+  // idea-3177: the stamped reviewed base, so a later delta Review can tell whether this PASS covers the whole branch.
+  const reviewBase = cleanStr(worker?.labels?.["vs.review-base"]);
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...(reviewBase && { review_base: reviewBase }),
     ...pairMeta,
     findings: reviewFindings(workerText, match.verdict),
   };
@@ -819,7 +822,9 @@ export function entryVerdict(entry) {
   const v = parseVerdictLine(line);
   if (v?.verdict === "PASS" && !typedReview({ line, verdict: v })) return null;
   if (!v) return null;
-  const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v };
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v,
+    ...(text(att.branch) && { branch: text(att.branch) }), ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
   if (att.mode !== "pair") return base;
   const writers = typeof att.review_writers === "string" && att.review_writers.trim()
     ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)
@@ -854,6 +859,8 @@ export function recordedVerdictsForTip(entries, tip, { resolve } = {}) {
       ts: e.ts ?? null,
       agent: e.agent ?? null,
       reviewer: r.reviewer,
+      ...(r.branch && { branch: r.branch }),
+      ...(r.reviewBase && { reviewBase: r.reviewBase }),
       ...(r.mode === "pair"
         ? { mode: "pair", reviewerFamily: r.reviewerFamily, writers: r.writers, reviewBase: r.reviewBase, reviewTip: r.reviewTip }
         : {}),
@@ -1044,7 +1051,12 @@ export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = nul
       }
     : {};
   const when = ts == null || ts === "" ? null : new Date(typeof ts === "number" ? ts : Date.parse(ts));
-  const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner", ...pairFields });
+  // idea-3177: the reviewer's stamped branch and reviewed base, as on an attested log entry.
+  const labelText = (key) => (typeof agent?.labels?.[key] === "string" ? agent.labels[key].trim() : "");
+  const branch = labelText("vs.review-branch") || labelText("branch");
+  const reviewBase = labelText("vs.review-base").toLowerCase();
+  const stampFields = { ...(branch && { branch }), ...(reviewBase && { reviewBase }) };
+  const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner", ...stampFields, ...pairFields });
   const fail = mine.find((x) => x.verdict.verdict === "FAIL");
   if (fail) return out("FAIL", fail.line);
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: t });

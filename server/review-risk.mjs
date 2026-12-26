@@ -4,6 +4,7 @@ import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
+import { parseVerdictLine } from "./verdict.mjs";
 
 /** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
@@ -35,7 +36,10 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   const scope = await reviewScope(cwd, tip, historicalRef);
   // idea-3162/3148: admission only. vs verdict (expectedTip) always rechecks the full promise.
   const delta = expectedTip ? null : await deltaReviewRange(cwd, labels, tip);
-  const narrowed = Boolean(delta && (delta.base !== scope.base || delta.tip !== tip));
+  // idea-3177: narrow only when the range base already has a binding PASS on this branch covering the branch up to it;
+  // otherwise earlier, never-reviewed commits (and their writer families) stay in scope.
+  const narrowed = Boolean(delta && (delta.base !== scope.base || delta.tip !== tip)) &&
+    await basePassCovers(cwd, { base: delta.base, branch, fork: historicalRef ? (await reviewScope(cwd, tip, "")).base : scope.base });
   if (narrowed) {
     const range = [`${delta.base}..${delta.tip}`];
     let names = "";
@@ -86,6 +90,32 @@ export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) =
   const origin = await resolve("refs/remotes/origin/master");
   if (origin && await git("merge-base", "--is-ancestor", tip, origin) === "") return null;
   return { base, tip };
+}
+
+/**
+ * idea-3177: true only when the newest recorded verdict on exactly `base` (the merge gate's reader, push-guard
+ * recordedVerdicts over this repo's own Squad logs and reviewer runner records) is a PASS recorded for `branch` whose reviewed
+ * base is the branch's `fork` or an ancestor of it (coversStampedBase), so that PASS covers fork..base. A later FAIL, a PASS
+ * for another branch or another tip, a PASS with no readable reviewed base, no provable fork, or any read error: false.
+ */
+export async function basePassCovers(cwd, { base, branch, fork }) {
+  if (!cwd || !branch || !/^[0-9a-f]{40,64}$/.test(String(base ?? "")) || !/^[0-9a-f]{40,64}$/.test(String(fork ?? ""))) return false;
+  try {
+    const guard = await import("./push-guard.mjs");
+    const { loadTeamsRegistry } = await import("./identity.mjs");
+    const squads = await guard.repoSquads({ cwd, teams: loadTeamsRegistry() });
+    if (!squads.length) return false;
+    const recorded = await guard.recordedVerdicts({ tips: [base], home: guard.verdictHome(), squads,
+      resolve: guard.resolveInRepo({ cwd }), tipTime: guard.commitTimeInRepo({ cwd }) });
+    const v = recorded(base);
+    if (v?.verdict !== "PASS" || v.mode === "pair" || v.branch !== branch) return false;
+    const reviewedBase = v.reviewBase || parseVerdictLine(v.line)?.base || "";
+    const from = reviewedBase && /^[0-9a-f]{7,64}$/.test(reviewedBase)
+      ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${reviewedBase}^{commit}`]))?.trim() ?? "" : "";
+    return Boolean(from) && from.startsWith(reviewedBase) && await coversStampedBase(cwd, from, fork);
+  } catch {
+    return false;
+  }
 }
 
 async function reviewPaths(git, tip, base, range) {
