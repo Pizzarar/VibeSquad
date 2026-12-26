@@ -16,7 +16,8 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
   if (specifier === "./skyZonesLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const skyZonesFor = () => ({ overlord: { member: null } });"))}`;
   if (specifier === "./pixel") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const inkFor = () => '#000';"))}`;
   if (specifier === "./phoneBack") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const isPhoneBackPop = () => false;"))}`;
-  if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const opensHere = () => true;"))}`;
+  if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const fetchTryOptions = async () => []; export const startTryOption = async () => {}; export const stopTryOption = async () => ({ stopped: true }); export const TRY_RELAY_UNAVAILABLE_MESSAGE = '';"))}`;
+  if (specifier === "./TryFrameStage") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const TRY_FRAME_SANDBOX = 'allow-scripts allow-forms allow-pointer-lock'; export const useTryFrameHref = () => ({ href: null, pending: false, relay: false }); export const useTrySaveVault = () => ({ resetProjectSave: async () => {} }); export const TrySandboxedFrame = () => null;"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });

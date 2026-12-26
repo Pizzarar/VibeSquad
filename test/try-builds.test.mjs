@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,13 @@ import { listPreviews, plainSubject, startPreview, stopPreview } from "../server
 import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-hits.mjs";
 import { buildReturnDigest } from "../server/return-digest.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
-import { fixedCards, listTryOptions, startTryBuild } from "../server/try-builds.mjs";
+import { fixedCards, listTryOptions, startTryBuild, stopTryBuild } from "../server/try-builds.mjs";
+import { buildGodotWeb } from "../server/try-godot.mjs";
+import { cancelActivePreviewBuild } from "../server/branch-preview.mjs";
+import { pinFile } from "../server/preview-read.mjs";
+import { ensureLocalToken, LOCAL_TOKEN_HEADER } from "../server/local-token.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { createServer } from "node:http";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub-fin-try");
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
@@ -142,10 +148,11 @@ test("finished work comes from the newest main branch, and the same work is list
   git(repoRoot, "checkout", "-q", "-b", "open-work");
   commit("Merge pull request #7 from Org/open-work");
   git(repoRoot, "branch", "open-work-copy");
-  const titles = (await listTryOptions(scope)).map(({ ref, title, landed }) => [ref, title, landed]);
-  assert.deepEqual(titles[0], ["origin/master", "Second page", true]);
-  assert.equal(titles.length, 2, "two branches on one commit are one row");
-  assert.match(titles[1][1], /^Open work/);
+  const titles = (await listTryOptions(scope)).map(({ ref, title, landed, behindBase }) => [ref, title, landed, behindBase]);
+  assert.deepEqual(titles[0], ["origin/master", "Second page", true, undefined]);
+  assert.deepEqual(titles[1], ["master", "First page", undefined, 1], "stale local mainline is shown with behindBase count");
+  assert.equal(titles.length, 3, "origin/master, stale local master, and one deduplicated open-work row");
+  assert.match(titles[2][1], /^Open work/);
 
   await (await startTryBuild({ ...scope, root, build, ref: "origin/master", refresh: true })).done;
   assert.deepEqual((await listTryOptions(scope)).map(({ ref, state }) => [ref, state])[0], ["origin/master", "running"]);
@@ -207,6 +214,328 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     assert.doesNotMatch(w, /LEAKED_HOST_SECRET_999/, "server log must never leak raw error message");
     assert.doesNotMatch(w, /raw secret/, "server log must never leak raw error message");
   }
+});
+
+test("stopTryBuild cancels an in-progress build (killing only its owned process group) and stops a running preview while keeping its pin", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-stop-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "stop-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "feat: base app");
+  git(repoRoot, "checkout", "-q", "-b", "feature-stop");
+  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat: stoppable work");
+  const scope = { project, repoRoot, home };
+
+  // 1. Cancel an in-progress build: kills owned detached child group, leaves unrelated child alive, sets no failed state.
+  const unrelatedChild = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: base, detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-unrelatedChild.pid, "SIGKILL"); } catch {} });
+  let buildChildPid = null;
+  let signalAborted = false;
+  let buildStarted;
+  const startedPromise = new Promise(resolve => { buildStarted = resolve; });
+  const slowBuild = async (cwd, ctx) => {
+    const child = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd, detached: true, stdio: "ignore" });
+    buildChildPid = child.pid;
+    buildStarted();
+    await new Promise(resolve => {
+      const done = () => { signalAborted = true; resolve(); };
+      if (ctx.signal.aborted) return done();
+      ctx.signal.addEventListener("abort", done, { once: true });
+      child.once("exit", resolve);
+    });
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  };
+
+  const started = await startTryBuild({ ...scope, root, ref: "feature-stop", build: slowBuild });
+  assert.equal(started.state, "building");
+  await startedPromise;
+  const buildingOpt = (await listTryOptions(scope)).find(item => item.ref === "feature-stop");
+  assert.equal(buildingOpt.state, "building");
+  assert.ok(buildingOpt.startedAt && Number.isFinite(Date.parse(buildingOpt.startedAt)), "building option reports startedAt");
+
+  assert.deepEqual(cancelActivePreviewBuild(project, "nonexistent"), { cancelled: false, killedGroups: 0 });
+  const cancelRes = await stopTryBuild({ ...scope, root, ref: "feature-stop" });
+  assert.equal(cancelRes.stopped, true);
+  assert.equal(cancelRes.cancelled, true);
+  assert.equal(cancelRes.killedGroups, 1, "should kill the build's owned detached process group");
+  assert.equal(signalAborted, true, "build AbortSignal should fire");
+  await started.done;
+
+  // Unrelated child must still be alive.
+  let unrelatedAlive = true;
+  try { process.kill(unrelatedChild.pid, 0); } catch { unrelatedAlive = false; }
+  assert.equal(unrelatedAlive, true, "cancelActivePreviewBuild must never kill unrelated child groups");
+  if (buildChildPid) {
+    // Wait briefly for kernel exit/reap (a SIGKILLed child can briefly appear as Z to kill(pid, 0)).
+    const deadline = Date.now() + 1000;
+    let buildChildRunning = true;
+    while (Date.now() < deadline && buildChildRunning) {
+      try {
+        process.kill(buildChildPid, 0);
+        const stat = execFileSync("ps", ["-p", String(buildChildPid), "-o", "stat="], { encoding: "utf8" }).trim();
+        if (!stat || stat.startsWith("Z")) buildChildRunning = false;
+        else await new Promise(resolve => setTimeout(resolve, 20));
+      } catch { buildChildRunning = false; }
+    }
+    assert.equal(buildChildRunning, false, "cancelled build's process group must be stopped");
+  }
+
+  const afterCancel = (await listTryOptions(scope)).find(item => item.ref === "feature-stop");
+  assert.equal(afterCancel.state, "ready", "cancelled build returns to ready, not failed");
+  assert.equal(afterCancel.error, undefined);
+
+  // 2. HTTP route checks: owner-only (403), bad ref (400), stops running preview keeping pin file.
+  writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: project, name: "Stop Demo", paths: [repoRoot], lanes: [] }] }));
+  await (await startTryBuild({ ...scope, root, ref: "feature-stop", build })).done;
+  const runningBefore = listPreviews(project, { home });
+  assert.equal(runningBefore.length, 1);
+  assert.equal(runningBefore[0].running, true);
+  const pinFilePath = pinFile(project, "feature-stop", home);
+  assert.equal(existsSync(pinFilePath), true, "pin file created");
+
+  const mw = createVibesquadMiddleware(base, { homeDir: home, repoRoot, tryPreview: { root } });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const url = `http://127.0.0.1:${srv.address().port}/__vibesquad/try-builds`;
+
+  const token = ensureLocalToken();
+  const ownerHeaders = { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token };
+
+  const nonOwner = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project, ref: "feature-stop", stop: true }),
+  });
+  assert.equal(nonOwner.status, 403, "non-owner cannot stop previews");
+
+  const badRef = await fetch(url, {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({ project, ref: "--upload-pack=x", stop: true }),
+  });
+  assert.equal(badRef.status, 400, "invalid ref rejected");
+
+  const stopOk = await fetch(url, {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({ project, ref: "feature-stop", stop: true }),
+  });
+  assert.equal(stopOk.status, 200);
+  const stopJson = await stopOk.json();
+  assert.equal(stopJson.ok, true);
+  assert.equal(stopJson.stopped, true);
+  assert.equal(listPreviews(project, { home }).length, 0, "running record removed");
+  assert.equal(existsSync(pinFilePath), true, "pin file preserved after stop");
+});
+
+test("listTryOptions search reaches past the newest 12 using literal substring matching only", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-search-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "search-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  let day = 1;
+  const commit = message => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message],
+    { cwd: repoRoot, env: { ...process.env, GIT_COMMITTER_DATE: `2026-01-${String(day++).padStart(2, "0")}T00:00:00Z` } });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  commit("feat: base app");
+
+  for (let i = 1; i <= 15; i++) {
+    git(repoRoot, "checkout", "-q", "-b", i === 1 ? "ancient-lantern-fix" : `recent-branch-${String(i).padStart(2, "0")}`, "master");
+    commit(i === 1 ? "fix: lantern glow in cave" : `feat: recent change ${i}`);
+  }
+  const scope = { project, repoRoot, home };
+  const defaultList = await listTryOptions(scope);
+  assert.equal(defaultList.length, 13, "master + 12 newest branches by default");
+  assert.equal(defaultList.some(item => item.ref === "ancient-lantern-fix"), false, "oldest branch hidden without search");
+
+  // Search by ref and by title reaches past the 12 cap.
+  const byRef = await listTryOptions({ ...scope, query: "lantern" });
+  assert.deepEqual(byRef.map(item => item.ref), ["ancient-lantern-fix"]);
+  assert.ok(Number.isFinite(Date.parse(byRef[0].updatedAt)), "updatedAt age present");
+  assert.equal(byRef[0].state, "ready");
+
+  const byTitle = await listTryOptions({ ...scope, query: "GLOW IN CAVE" });
+  assert.deepEqual(byTitle.map(item => item.ref), ["ancient-lantern-fix"]);
+
+  // Literal substring only: regex metacharacters and git-flag-like strings must match nothing literally, never error.
+  assert.deepEqual(await listTryOptions({ ...scope, query: "--all" }), []);
+  assert.deepEqual(await listTryOptions({ ...scope, query: ".*" }), []);
+  assert.deepEqual(await listTryOptions({ ...scope, query: "recent-branch-[0-9]" }), []);
+
+  // Build one and verify state=running shows up in search results.
+  await (await startTryBuild({ ...scope, root, ref: "ancient-lantern-fix", build })).done;
+  const builtSearch = await listTryOptions({ ...scope, query: "ancient-lantern" });
+  assert.equal(builtSearch[0].state, "running");
+  assert.ok(builtSearch[0].versionId);
+
+  // Verify HTTP ?q= parameter forwards literal query.
+  writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: project, name: "Search Demo", paths: [repoRoot], lanes: [] }] }));
+  const mw = createVibesquadMiddleware(base, { homeDir: home, repoRoot, tryPreview: { root } });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const token = ensureLocalToken();
+  const resp = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/try-builds?project=${project}&q=lantern`, {
+    headers: { [LOCAL_TOKEN_HEADER]: token },
+  });
+  assert.equal(resp.status, 200);
+  const json = await resp.json();
+  assert.deepEqual(json.options.map(item => item.ref), ["ancient-lantern-fix"]);
+});
+
+test("stopTryBuild cancels a real bwrap Godot build without signaling parent pgrp or leaving scratch", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-bwrap-cancel-"));
+  const repoRoot = join(base, "repo");
+  const root = join(base, "scratch");
+  const home = join(base, "home");
+  const binDir = join(base, "bin");
+  const tplRoot = join(base, "templates");
+  const project = "bwrap-cancel-demo";
+  for (const dir of [repoRoot, root, home, binDir, join(tplRoot, "4.8.dev7")]) mkdirSync(dir, { recursive: true });
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(tplRoot, "4.8.dev7", "web_nothreads_release.zip"), "PK-fake-release");
+  writeFileSync(join(tplRoot, "4.8.dev7", "web_nothreads_debug.zip"), "PK-fake-debug");
+  const enginePath = join(binDir, "Godot_v4.8-dev7_linux.x86_64");
+  const readyFile = join(repoRoot, "marker");
+  // Stub engine writes a marker file inside the sandboxed checkout and sleeps (simulating long import/export).
+  // Also spawns a detached grandchild inside the bwrap PID namespace.
+  writeFileSync(enginePath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+if (process.argv.includes("--version")) { console.log("4.8.dev7.official"); process.exit(0); }
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+gc.unref();
+fs.writeFileSync("bwrap-started", String(process.pid));
+setInterval(() => {}, 1000);
+`);
+  chmodSync(enginePath, 0o755);
+
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "project.godot"), '[application]\nconfig/name="Demo"\nconfig/features=PackedStringArray("4.8")\n');
+  git(repoRoot, "add", "project.godot");
+  git(repoRoot, "commit", "-q", "-m", "feat: godot init");
+  git(repoRoot, "checkout", "-q", "-b", "slow-export");
+  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat: slow export");
+
+  const scope = { project, repoRoot, home };
+  let bwrapSpawned = false;
+  const godotBuild = (cwd, ctx) => buildGodotWeb(cwd, ctx, {
+    engineDirs: [binDir],
+    templatesRoot: tplRoot,
+    timeoutMs: 30_000,
+  });
+
+  const started = await startTryBuild({ ...scope, root, ref: "slow-export", build: godotBuild });
+  assert.equal(started.state, "building");
+
+  // Wait until the stub engine inside bwrap creates bwrap-started in the scratch worktree.
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !bwrapSpawned) {
+    try {
+      const entries = readdirSync(root, { recursive: true });
+      if (entries.some(e => String(e).endsWith("bwrap-started"))) bwrapSpawned = true;
+    } catch {}
+    if (!bwrapSpawned) await new Promise(r => setTimeout(r, 40));
+  }
+  assert.equal(bwrapSpawned, true, "stub Godot engine should have started inside bwrap");
+  assert.equal(existsSync(readyFile), false);
+
+  const cancelRes = await stopTryBuild({ ...scope, root, ref: "slow-export" });
+  assert.equal(cancelRes.stopped, true);
+  assert.equal(cancelRes.cancelled, true);
+  // bwrap is NOT detached (shares parent pgrp), so findOwnedBuildGroups must NOT signal any group (never signal ourselves!).
+  assert.equal(cancelRes.killedGroups, 0, "must not signal non-detached bwrap/parent process group");
+  await started.done;
+
+  // Verify no preview record or half-made scratch build remains.
+  assert.equal(listPreviews(project, { home }).length, 0, "no preview record after cancelled bwrap build");
+  const leftoverWorktrees = existsSync(root)
+    ? readdirSync(root, { recursive: true }).filter(e => String(e).endsWith("bwrap-started"))
+    : [];
+  assert.deepEqual(leftoverWorktrees, [], "scratch worktree cleaned after cancelled bwrap build");
+
+  // Verify no bwrap/stub process holding this scratch path remains alive.
+  const survivors = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const cmd = readFileSync(`/proc/${name}/cmdline`, "utf8");
+      if (cmd.includes(root) && Number(name) !== process.pid) survivors.push(name);
+    } catch {}
+  }
+  assert.deepEqual(survivors, [], "no bwrap or Godot process should remain after cancel");
+
+  const afterCancel = (await listTryOptions(scope)).find(item => item.ref === "slow-export");
+  assert.equal(afterCancel.state, "ready", "GODOT_BUILD_CANCELLED leaves branch ready, not failed");
+  assert.equal(afterCancel.error, undefined);
+});
+
+test("behind local main lists origin/main first with behindBase count using existing refs only", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-behind-main-"));
+  const repoRoot = join(base, "repo");
+  const home = join(base, "home");
+  const project = "behind-main-demo";
+  for (const dir of [repoRoot, home]) mkdirSync(dir, { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const commitAt = (message, iso) => execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message],
+    { cwd: repoRoot, env: { ...process.env, GIT_COMMITTER_DATE: iso, GIT_AUTHOR_DATE: iso } },
+  );
+
+  git(repoRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(repoRoot, "vite.config.js"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.js");
+  commitAt("feat: old local base", "2026-12-01T12:00:00Z");
+  const localMainSha = git(repoRoot, "rev-parse", "main");
+
+  // Advance origin/main by 3 commits while leaving local main pointing at the old commit.
+  commitAt("feat: upstream one", "2026-12-10T12:00:00Z");
+  commitAt("feat: upstream two", "2026-12-15T12:00:00Z");
+  commitAt("feat: upstream newest", "2026-12-25T07:00:00Z");
+  git(repoRoot, "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(repoRoot, "update-ref", "refs/heads/main", localMainSha);
+
+  // Add a broken remote URL to prove listTryOptions never runs git fetch.
+  git(repoRoot, "remote", "add", "origin", "file:///nonexistent-remote-must-not-fetch");
+
+  const options = await listTryOptions({ project, repoRoot, home });
+  assert.equal(options.length, 2, "origin/main newest + stale local main");
+  assert.equal(options[0].ref, "origin/main");
+  assert.equal(options[0].landed, true);
+  assert.equal(options[0].behindBase, undefined);
+  assert.equal(options[0].updatedAt, "2026-12-25T07:00:00Z");
+
+  assert.equal(options[1].ref, "main");
+  assert.equal(options[1].landed, undefined);
+  assert.equal(options[1].behindBase, 3);
+  assert.equal(options[1].updatedAt, "2026-12-01T12:00:00Z");
+
+  // When local main catches up to origin/main, only one landed row is returned.
+  git(repoRoot, "update-ref", "refs/heads/main", "refs/remotes/origin/main");
+  const caughtUp = await listTryOptions({ project, repoRoot, home });
+  assert.equal(caughtUp.length, 1, "no duplicate row once local main matches origin/main");
+  assert.equal(caughtUp[0].landed, true);
+  assert.equal(caughtUp[0].behindBase, undefined);
 });
 
 test("H1: Godot mainline never falls through to vite on missing/symlink/dir project.godot, and non-regular project.godot is refused on any mainline", async t => {
