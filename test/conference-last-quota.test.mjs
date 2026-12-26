@@ -759,3 +759,109 @@ test("L3: recordGuestQuotaRefusal keeps fault family scope and unconfirmed-balan
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("review lows: pretty-printed Gemini daily-quota message line and confirmed quota followed by connection drop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-review-lows-"));
+  const cappedPath = join(dir, "capped-providers.json");
+  const capOpts = {
+    disabledProviders: [],
+    cappedProvidersPath: cappedPath,
+    useDiskCaps: true,
+    guestCliVersion: () => "codex-cli 0.177.3",
+    usageProviders: [usageAt("antigravity-cli", 98), usageAt("claude", 98), usageAt("codex", 98)],
+  };
+  const prettyDailyQuota = [
+    "{",
+    '  "error": {',
+    '    "code": 429,',
+    '    "message": "Quota exceeded for quota metric \'Generate Content API requests per day\' of service \'generativelanguage.googleapis.com\'.",',
+    '    "status": "RESOURCE_EXHAUSTED"',
+    "  }",
+    "}",
+  ].join("\n");
+  const prettyGeneric429 = [
+    "{",
+    '  "error": {',
+    '    "code": 429,',
+    '    "message": "Resource has been exhausted (e.g. check quota).",',
+    '    "status": "RESOURCE_EXHAUSTED"',
+    "  }",
+    "}",
+  ].join("\n");
+  const prettyRetryMetric = [
+    "{",
+    '  "error": {',
+    '    "code": 429,',
+    '    "message": "Quota exceeded for quota metric \'Generate Content API requests per day\', retrying in 5s",',
+    '    "status": "RESOURCE_EXHAUSTED"',
+    "  }",
+    "}",
+  ].join("\n");
+
+  try {
+    await withFakeHome(dir, async () => {
+      // 1) Pretty-printed Gemini daily-quota "message": line IS caught (both directly and via real CLI stderr).
+      assert.equal(classifyGuestQuotaError("antigravity-cli", prettyDailyQuota)?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+      const gemDaily = await runGuestSeat(
+        { provider: "antigravity-cli", model: "gemini-4-neon" },
+        {
+          prompt: "hello",
+          capOpts: withLastQuota(capOpts),
+          baseHome: dir,
+          spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr: prettyDailyQuota })),
+        },
+      );
+      assert.equal(gemDaily.ok, false);
+      assert.equal(gemDaily.errorCode, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(gemDaily.error, GUEST_QUOTA_EXHAUSTED_ERROR);
+
+      // 2) Retry fragments and generic boilerplate "message": lines stay null.
+      for (const [label, stderr] of [
+        ["generic 429 json", prettyGeneric429],
+        ["generic 429 json + ECONNRESET", `${prettyGeneric429}\nError: read ECONNRESET`],
+        ["retry inside message", prettyRetryMetric],
+        ["daily quota followed by retrying", `${prettyDailyQuota}\nRetrying in 2s (attempt 1/3)`],
+        ["daily quota followed by 429", `${prettyDailyQuota}\nerror: 429 Too Many Requests`],
+        ["429 followed by socket hang up", "error: 429 Too Many Requests\nsocket hang up"],
+        ["daily quota followed by ECONNREFUSED", `${prettyDailyQuota}\nError: connect ECONNREFUSED`],
+        ["other JSON property still skipped", '{\n  "status": "RESOURCE_EXHAUSTED",\n  "note": "Quota exceeded for quota metric foo"\n}'],
+      ]) {
+        assert.equal(classifyGuestQuotaError("antigravity-cli", stderr), null, `direct must stay null: ${label}`);
+        const res = await runGuestSeat(
+          { provider: "antigravity-cli", model: "gemini-4-neon" },
+          {
+            prompt: "hello",
+            capOpts: withLastQuota(capOpts),
+            baseHome: dir,
+            spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr })),
+          },
+        );
+        assert.equal(res.errorCode, undefined, `runGuestSeat must stay non-quota: ${label}`);
+      }
+
+      // 3) Confirmed usage-limit line followed by connection-closed / socket hang up still counts.
+      for (const [provider, model, stderr] of [
+        ["claude", "claude-sonnet-5-5", `${CLAUDE_SAMPLE}\nsocket hang up`],
+        ["codex", "gpt-6.2-sol", `${CODEX_PLACEHOLDER}\nError: read ECONNRESET`],
+        ["antigravity-cli", "gemini-4-neon", `${AGY_INDIVIDUAL_SAMPLE}\nconnection closed`],
+        ["antigravity-cli", "gemini-4-neon", `${prettyDailyQuota}\nsocket hang up`],
+      ]) {
+        assert.equal(classifyGuestQuotaError(provider, stderr)?.code, GUEST_QUOTA_EXHAUSTED_CODE, `direct drop: ${provider}`);
+        const res = await runGuestSeat(
+          { provider, model },
+          {
+            prompt: "hello",
+            capOpts: withLastQuota(capOpts),
+            baseHome: dir,
+            spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr })),
+          },
+        );
+        assert.equal(res.errorCode, GUEST_QUOTA_EXHAUSTED_CODE, `runGuestSeat drop: ${provider}`);
+        assert.equal(res.error, GUEST_QUOTA_EXHAUSTED_ERROR);
+      }
+      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

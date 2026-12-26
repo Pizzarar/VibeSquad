@@ -185,3 +185,57 @@ for (const vw of [390, 1280]) {
     }
   });
 }
+
+test("timed-out finalizer reads 'Ran out of time after 20 minutes' with Retry Finalizer button", async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+
+  const room = makeRoom();
+  room.id = "room-timeout";
+  room.title = "Timeout check";
+  room.rounds[0].replies[1] = {
+    seatIndex: 1,
+    seat: room.lineup[1],
+    status: "timeout",
+    text: "",
+    timeoutMs: 1_200_000,
+    error: "Ran out of time after 20 minutes",
+    usage: { inputTokens: 0, outputTokens: 0, costUsd: null },
+  };
+  const roomSummary = {
+    id: room.id, title: room.title, lineup: room.lineup, finalizer: room.finalizer,
+    slate: room.slate, slateFlagged: room.slateFlagged, archived: false, roundCount: 1, status: "done",
+  };
+
+  await page.route("**/__vibesquad/**", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+    if (url.pathname === "/__vibesquad/conference/rooms") return route.fulfill({ json: { ok: true, rooms: [roomSummary] } });
+    if (url.pathname === `/__vibesquad/conference/rooms/${room.id}`) return route.fulfill({ json: { ok: true, room } });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**/api/**", route => {
+    const p = new URL(route.request().url()).pathname;
+    if (p === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+    if (p === "/api/agents") return route.fulfill({ json: { agents: [] } });
+    if (p === "/api/state" || p === "/api/status") return route.fulfill({ json: { ok: true, scheduler: { projects: {}, work: [] } } });
+    return route.fulfill({ json: { ok: true } });
+  });
+
+  try {
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&view=conference&room=${room.id}`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="conf-reply"]');
+    const timedReply = page.locator('[data-testid="conf-reply"][data-model="gpt-5.4"]');
+    assert.match(await timedReply.innerText(), /Ran out of time after 20 minutes/i);
+    assert.match(await page.locator(".conf-mock-slate-sub").innerText(), /ran out of time after 20 minutes/i);
+    const retryBtn = page.getByTestId("conf-retry-finalizer-btn");
+    assert.equal(await retryBtn.isVisible(), true);
+    assert.match(await retryBtn.innerText(), /Try the last seat again/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});

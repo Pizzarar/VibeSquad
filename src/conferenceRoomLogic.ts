@@ -18,6 +18,24 @@ export function plainSeatReason(reason?: string): string {
   return text;
 }
 
+/** Plain-language explanation for a timed-out seat (new replies include timeoutMs/error; older rooms fall back). */
+export function plainTimeoutText(reply: { error?: string; timeoutMs?: number }): string {
+  const err = reply.error?.trim() ?? "";
+  if (/^Ran out of time\b/i.test(err)) return err;
+  const ms = reply.timeoutMs;
+  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+    if (ms >= 60_000) {
+      const minutes = Math.round(ms / 60_000);
+      return `Ran out of time after ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+    }
+    if (ms >= 1000) {
+      const seconds = Math.round(ms / 1000);
+      return `Ran out of time after ${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+    }
+  }
+  return "Ran out of time";
+}
+
 /** Why a model gave no answer, in one plain clause. The full message stays in the opened reply. */
 export function plainReplyError(error?: string, quotaExhausted?: boolean): string {
   if (quotaExhausted === true) return "usage limit reached";
@@ -210,7 +228,7 @@ export function roomTranscript(room: Room): string {
     if (round.images?.length) out.push(`Images: ${round.images.map(image => image.name).join(", ")}`);
     for (const reply of round.replies) {
       out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
-        : `_No answer: ${reply.error || (reply.status === "timeout" ? "timed out" : "failed")}_`);
+        : `_No answer: ${reply.status === "timeout" ? plainTimeoutText(reply) : (reply.error || "failed")}_`);
     }
     if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
   });

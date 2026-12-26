@@ -28,7 +28,7 @@ import { publicRelayEndpoint } from "./relay-link.mjs";
 import { loadUserSettings, normalizeRelaySettings } from "./user-settings.mjs";
 import { EventEmitter } from "node:events";
 import { GUEST_TIMEOUT_MS } from "./council-ask.mjs";
-import { MAX_LINEUP_SEATS, SEAT_TIMEOUT_MS } from "./conference-room.mjs";
+import { FINALIZER_TIMEOUT_MS, MAX_LINEUP_SEATS, SEAT_TIMEOUT_MS } from "./conference-room.mjs";
 
 const KEY_POLL_MS = 10_000;
 const GUEST_RESPONSE_GRACE_MS = 30_000;
@@ -39,7 +39,10 @@ export function relayGuestTimeout(method, path) {
   const pathname = path.split("?", 1)[0];
   if (pathname === "/__vibesquad/council/ask") return GUEST_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
   if (/^\/__vibesquad\/conference\/(?:rooms\/)?[\w-]+\/round$/.test(pathname)) {
-    return MAX_LINEUP_SEATS * SEAT_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
+    return (MAX_LINEUP_SEATS - 1) * SEAT_TIMEOUT_MS + FINALIZER_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
+  }
+  if (/^\/__vibesquad\/conference\/(?:rooms\/)?[\w-]+\/retry-finalizer$/.test(pathname)) {
+    return FINALIZER_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
   }
   if (/^\/__vibesquad\/git\/[\w-]+(?:\/[\w-]+)*$/.test(pathname)) {
     return GIT_WRITE_TIMEOUT_MS;

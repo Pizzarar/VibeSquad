@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainReplyError, plainRoomError, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -134,4 +134,22 @@ test("visibleUnavailableSeats hides unprobed models when same family can join, k
   // 5) Seat already in lineup never disappears, even when unprobed and sibling is available.
   const kept = visibleUnavailableSeats(withAvail, [{ provider: "codex", model: "gpt-5.4" }]);
   assert.ok(kept.some(s => s.model === "gpt-5.4"), "lineup seat must remain visible");
+});
+
+test("plainTimeoutText and transcript format timed-out seats in plain words", () => {
+  assert.equal(plainTimeoutText({ error: "Ran out of time after 20 minutes", timeoutMs: 1_200_000 }), "Ran out of time after 20 minutes");
+  assert.equal(plainTimeoutText({ timeoutMs: 600_000 }), "Ran out of time after 10 minutes");
+  assert.equal(plainTimeoutText({ timeoutMs: 60_000 }), "Ran out of time after 1 minute");
+  assert.equal(plainTimeoutText({ timeoutMs: 5_000 }), "Ran out of time after 5 seconds");
+  assert.equal(plainTimeoutText({}), "Ran out of time");
+  const md = roomTranscript({
+    title: "T",
+    slate: "",
+    rounds: [{
+      owner: "Go",
+      status: "done",
+      replies: [{ seat: { label: "Gemini 4 Carbon" }, status: "timeout", text: "", timeoutMs: 1_200_000, error: "Ran out of time after 20 minutes" }],
+    }],
+  });
+  assert.match(md, /_No answer: Ran out of time after 20 minutes_/);
 });

@@ -24,7 +24,21 @@ export const MAX_ROOM_DOCS_CHARS = 400_000;
 export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = council.MAX_OUTPUT_CHARS;
 export const MAX_LINEUP_SEATS = 8;
-export const SEAT_TIMEOUT_MS = council.GUEST_TIMEOUT_MS;
+export const SEAT_TIMEOUT_MS = 10 * 60_000;
+export const FINALIZER_TIMEOUT_MS = 20 * 60_000;
+
+export function formatSeatTimeoutError(timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return "Ran out of time";
+  if (timeoutMs >= 60_000) {
+    const minutes = Math.round(timeoutMs / 60_000);
+    return `Ran out of time after ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  }
+  if (timeoutMs >= 1000) {
+    const seconds = Math.round(timeoutMs / 1000);
+    return `Ran out of time after ${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+  }
+  return "Ran out of time";
+}
 export const PREAMBLE = [
   "You are a guest in a conference room relay. Answer the owner's pitch directly. No actions.",
   council.GUEST_REPLY_RULES,
@@ -335,7 +349,9 @@ function replyImages(result, count) {
 // Race cancellation even if the runner doesn't settle on abort.
 async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, images = null) {
   const started = Date.now();
-  const timeoutMs = opts.timeoutMs ?? SEAT_TIMEOUT_MS;
+  const timeoutMs = isFinalizer
+    ? (opts.finalizerTimeoutMs ?? opts.timeoutMs ?? FINALIZER_TIMEOUT_MS)
+    : (opts.timeoutMs ?? SEAT_TIMEOUT_MS);
   const timer = new AbortController();
   const signal = AbortSignal.any([stop, timer.signal]);
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
@@ -369,7 +385,10 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
     seatIndex, seat, toolsAllowed: seat.toolsAllowed, status, text: council.enforceGuestOutputCeiling(block.text),
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
-  if (status === "error") {
+  if (status === "timeout") {
+    reply.timeoutMs = timeoutMs;
+    reply.error = formatSeatTimeoutError(timeoutMs);
+  } else if (status === "error") {
     const errorCode = result?.errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
       ? council.GUEST_QUOTA_EXHAUSTED_CODE
       : parsedErrorCode === council.GUEST_QUOTA_EXHAUSTED_CODE

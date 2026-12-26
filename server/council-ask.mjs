@@ -309,6 +309,10 @@ export const GUEST_QUOTA_EXHAUSTED_ERROR = "usage limit reached";
 const GUEST_STDERR_CLASSIFY_BYTES = 4096;
 const MAX_QUOTA_TTL_MS = 7 * 86_400_000;
 const JSON_PROPERTY_LINE_RE = /^"(?:[^"\\]|\\.)*"\s*:/;
+const JSON_MESSAGE_LINE_RE = /^"message"\s*:\s*("(?:[^"\\]|\\.)*")\s*,?$/;
+const RETRY_FRAGMENT_RE = /\b(?:retrying|retry\s+(?:in|after)|attempt\s+\d+)\b/i;
+const GENERIC_QUOTA_EXAMPLE_RE = /resource has been exhausted\s*\(\s*e\.g\.\s*check quota\s*\)/i;
+const CONNECTION_DROP_LINE_RE = /\b(?:ECONNRESET|EPIPE|socket hang up|connection (?:reset|closed|aborted))\b/i;
 const NON_QUOTA_TERMINAL_FAILURE_RE = /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|socket hang up|connection (?:reset|refused|closed|aborted))\b/i;
 
 function classifySingleGuestQuotaLine(family, line, { subtype } = {}) {
@@ -318,6 +322,7 @@ function classifySingleGuestQuotaLine(family, line, { subtype } = {}) {
     { family },
   );
   if (!fault) {
+    if (CONNECTION_DROP_LINE_RE.test(line)) return { stop: false, hit: null };
     if (NON_QUOTA_TERMINAL_FAILURE_RE.test(line)) return { stop: true, hit: null };
     return { stop: false, hit: null };
   }
@@ -342,13 +347,27 @@ function classifySingleGuestQuotaLine(family, line, { subtype } = {}) {
 }
 
 function classifyQuotaLines(family, lines, opts) {
+  let sawConnectionDrop = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line || line.length > PROVIDER_ERROR_MAX_CHARS) continue;
-    if (JSON_PROPERTY_LINE_RE.test(line)) continue;
+    if (JSON_PROPERTY_LINE_RE.test(line)) {
+      const m = JSON_MESSAGE_LINE_RE.exec(line);
+      if (!m) continue;
+      let value;
+      try { value = JSON.parse(m[1]); } catch { continue; }
+      if (typeof value !== "string" || RETRY_FRAGMENT_RE.test(value) || GENERIC_QUOTA_EXAMPLE_RE.test(value)) continue;
+      const { stop, hit } = classifySingleGuestQuotaLine(family, value, opts);
+      if (hit) return hit;
+      if (stop) return null;
+      continue;
+    }
+    if (RETRY_FRAGMENT_RE.test(line)) return null;
+    if (sawConnectionDrop && GENERIC_QUOTA_EXAMPLE_RE.test(line)) continue;
     const { stop, hit } = classifySingleGuestQuotaLine(family, line, opts);
     if (hit) return hit;
     if (stop) return null;
+    if (CONNECTION_DROP_LINE_RE.test(line)) sawConnectionDrop = true;
   }
   return null;
 }
