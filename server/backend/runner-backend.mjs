@@ -926,21 +926,43 @@ export function _resetProfilesCacheForTest() {
 }
 
 let promptModule;
-/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
-async function injectedPrefix(role, cwd, opts) {
-  if (!["lead", "brainstorm", "worker"].includes(role)) return "";
+/** Preload VS role prefix + project rule files using the same helpers as the create hook (backup path). */
+async function buildBackupPrefix(role, cwd, opts) {
+  if (!["lead", "brainstorm", "worker"].includes(role)) return { prefix: "", preloadedAgentsRule: undefined };
   try {
     promptModule ??= await import("../hooks/agent-duties.ts");
     let nextOpts = opts;
-    if (role === "lead" && cwd && !opts?.preloadedLeadRule && typeof promptModule.readProjectRuleWithRemoteAsync === "function") {
-      const root = typeof promptModule.findProjectRoot === "function" ? promptModule.findProjectRoot(cwd) : cwd;
-      const preloadedLeadRule = await promptModule.readProjectRuleWithRemoteAsync(root, "docs/LEAD_RULES.md");
-      nextOpts = { ...(opts ?? {}), preloadedLeadRule };
-    }
-    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", nextOpts) || "";
+    const provider = String(opts?.provider ?? "");
+    const root = cwd && typeof promptModule.findProjectRoot === "function" ? promptModule.findProjectRoot(cwd) : cwd;
+    const canRemote = typeof promptModule.readProjectRuleWithRemoteAsync === "function";
+    const needLeadRule = Boolean(role === "lead" && root && !opts?.preloadedLeadRule && canRemote);
+    const needAgentsRule = Boolean(
+      root && canRemote && (
+        typeof promptModule.needsAgentsRuleLookup === "function"
+          ? promptModule.needsAgentsRuleLookup(root, provider)
+          : true
+      ),
+    );
+    const deadlineAt = Date.now() + (promptModule.REMOTE_RULE_SPAWN_BUDGET_MS ?? 2_000);
+    const [preloadedLeadRule, preloadedAgentsRule] = await Promise.all([
+      needLeadRule ? promptModule.readProjectRuleWithRemoteAsync(root, "docs/LEAD_RULES.md", { deadlineAt }) : Promise.resolve(undefined),
+      needAgentsRule ? promptModule.readProjectRuleWithRemoteAsync(root, "AGENTS.md", { deadlineAt }) : Promise.resolve(undefined),
+    ]);
+    if (preloadedLeadRule) nextOpts = { ...(opts ?? {}), preloadedLeadRule };
+    const prefix = promptModule.injectedPrefix(role, cwd, false, false, false, false, "", nextOpts) || "";
+    return { prefix, preloadedAgentsRule };
   } catch {
-    return ""; // prompt layering is best effort: an agent without it is still usable
+    return { prefix: "", preloadedAgentsRule: undefined }; // prompt layering is best effort: an agent without it is still usable
   }
+}
+
+/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
+async function injectedPrefix(role, cwd, opts) {
+  const { prefix, preloadedAgentsRule } = await buildBackupPrefix(role, cwd, opts);
+  if (cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+    return promptModule.applyProjectRulesBlock(prefix, cwd, String(opts?.provider ?? ""), preloadedAgentsRule);
+  }
+  return prefix;
 }
 
 /**
@@ -1776,6 +1798,8 @@ export class RunnerBackend {
         else meta.acpMode = config.modeId;
       }
       let prefix;
+      let backupAgentsRule;
+      const useDefaultBackup = !host && this.buildPrefix === injectedPrefix;
       try {
         if (host) prefix = "";
         else {
@@ -1806,11 +1830,21 @@ export class RunnerBackend {
             ...(teamId ? { teamId } : {}),
             ...(gameProject !== undefined ? { gameProject } : {}),
             ...(roleKey ? { roleKey } : {}),
+            ...(config.provider ? { provider: config.provider } : {}),
           };
-          prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          if (useDefaultBackup) {
+            const built = await buildBackupPrefix(meta.role || "", config.cwd, opts);
+            prefix = built.prefix;
+            backupAgentsRule = built.preloadedAgentsRule;
+          } else {
+            prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          }
         }
       } finally { mark("pfx"); }
-      const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      let systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      if (useDefaultBackup && config.cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+        systemPrompt = promptModule.applyProjectRulesBlock(systemPrompt || "", config.cwd, config.provider || "", backupAgentsRule) || undefined;
+      }
       let id;
       let created;
       try {

@@ -1,5 +1,5 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
-import { findProfileOrFallback } from "../server/profiles.mjs";
+import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
@@ -1238,6 +1238,43 @@ test("idea-3109 H2+M1: previous shipped Lead - Codex (gpt-6.3-astra) and Lead - 
     const renamedGeminiAfter = res.profiles.find((p) => p.id === builtinGemini.id && p.name === "My lead");
     assert.equal(renamedCodexAfter.model, "gpt-6.3-astra", "r2 M2: renamed Lead - Codex with built-in ID untouched");
     assert.equal(renamedGeminiAfter.model, "gemini-4-hydrogen-medium", "r2 M2: renamed Lead - Gemini with built-in ID untouched");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("normalizeProfile preserves roleKey (trimmed, lowercased) and omits blank values", () => {
+  const env = makeTempEnv();
+  try {
+    const custom = normalizeProfile({
+      name: "My Custom Painter",
+      role: "worker",
+      roleKey: "  Art-Director  ",
+      provider: "claude",
+      model: "sonnet",
+    });
+    assert.equal(custom.roleKey, "art-director");
+
+    const blank = normalizeProfile({ name: "Plain Worker", role: "worker", roleKey: "   ", provider: "claude", model: "sonnet" });
+    assert.equal("roleKey" in blank, false);
+
+    const nil = normalizeProfile({ name: "Nil Worker", role: "worker", roleKey: null, provider: "claude", model: "sonnet" });
+    assert.equal("roleKey" in nil, false);
+
+    saveProfiles({ profiles: [custom] }, env.profilesPath);
+    const loaded = loadProfiles(env.profilesPath, { autoSeed: false }).profiles;
+    assert.equal(loaded[0].roleKey, "art-director");
+
+    // Partial update preserves roleKey.
+    saveProfiles({ profile: { name: "My Custom Painter", notes: "updated" } }, env.profilesPath);
+    const afterPatch = loadProfiles(env.profilesPath, { autoSeed: false }).profiles;
+    assert.equal(afterPatch[0].roleKey, "art-director");
+    assert.equal(afterPatch[0].notes, "updated");
+
+    // Explicitly clearing roleKey drops it.
+    saveProfiles({ profile: { name: "My Custom Painter", roleKey: "" } }, env.profilesPath);
+    const afterClear = loadProfiles(env.profilesPath, { autoSeed: false }).profiles;
+    assert.equal("roleKey" in afterClear[0], false);
   } finally {
     env.cleanup();
   }

@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import fs, { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -12,6 +12,7 @@ import { _resetGitSpawn } from "../server/git-spawn.mjs";
 import {
   GAME_BALANCE_RULE,
   MAX_PROJECT_RULES_CHARS,
+  VS_ART_STYLE_RULE,
   _resetRemoteRuleCache,
   createPlugin,
   injectedPrefix,
@@ -957,6 +958,297 @@ describe("readProjectRuleWithRemoteAsync / rules-from-main", () => {
         _resetProfilesCacheForTest();
       }
     } finally {
+      if (savedProf === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+      else process.env.VIBESQUAD_PROFILES_PATH = savedProf;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("L1: keeps local file when a case-variant rule file is edited or committed while origin/HEAD has the exact name", async () => {
+    const buildExactRemoteCaseFixture = (withLocalCommit = false) => {
+      const f = makeRepoFixture({
+        initialFiles: { "agents.md": "LOCAL_BASE\n" },
+        remoteUpdates: {},
+      });
+      // Advance origin/main by renaming agents.md -> AGENTS.md with new content.
+      const clone = makeTemp("vs-case-clone-");
+      git(clone, "clone", f.bare, ".");
+      git(clone, "config", "user.email", "t@example.com");
+      git(clone, "config", "user.name", "Test");
+      git(clone, "mv", "agents.md", "AGENTS.md");
+      writeFileSync(join(clone, "AGENTS.md"), "REMOTE_EXACT\n", "utf8");
+      git(clone, "add", "AGENTS.md");
+      git(clone, "commit", "-q", "-m", "rename to AGENTS.md");
+      git(clone, "push", "-q", "origin", "main");
+      rmSync(clone, { recursive: true, force: true });
+      git(f.main, "fetch", "-q", "origin");
+      if (withLocalCommit) {
+        writeFileSync(join(f.main, "agents.md"), "LOCAL_COMMITTED_LOWER\n", "utf8");
+        git(f.main, "add", "agents.md");
+        git(f.main, "commit", "-q", "-m", "local edit to agents.md");
+      }
+      return f;
+    };
+
+    const fDirty = buildExactRemoteCaseFixture(false);
+    try {
+      writeFileSync(join(fDirty.main, "agents.md"), "LOCAL_DIRTY_LOWER\n", "utf8");
+      _resetRemoteRuleCache();
+      const res = await readProjectRuleWithRemoteAsync(fDirty.main, "AGENTS.md");
+      assert.equal(res.source, "local", "dirty agents.md must keep local even when origin/HEAD has exact AGENTS.md");
+    } finally {
+      fDirty.cleanup();
+    }
+
+    const fHidden = buildExactRemoteCaseFixture(false);
+    try {
+      git(fHidden.main, "update-index", "--assume-unchanged", "agents.md");
+      _resetRemoteRuleCache();
+      const res = await readProjectRuleWithRemoteAsync(fHidden.main, "AGENTS.md");
+      assert.equal(res.source, "local", "assume-unchanged agents.md must keep local even when origin/HEAD has exact AGENTS.md");
+    } finally {
+      fHidden.cleanup();
+    }
+
+    const fCommit = buildExactRemoteCaseFixture(true);
+    try {
+      _resetRemoteRuleCache();
+      const res = await readProjectRuleWithRemoteAsync(fCommit.main, "AGENTS.md");
+      assert.equal(res.source, "local", "local-only commit to agents.md must keep local even when origin/HEAD has exact AGENTS.md");
+    } finally {
+      fCommit.cleanup();
+    }
+  });
+
+  it("L2: caller timeout lets the single lookup finish in background, joining callers use own budget, and slow repo skips extra lookups", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "OLD_BG\n", "docs/LEAD_RULES.md": "OLD_LEAD_BG\n" },
+      remoteUpdates: { "AGENTS.md": "NEW_BG\n", "docs/LEAD_RULES.md": "NEW_LEAD_BG\n" },
+    });
+    const bin = makeTemp("vs-slow-bg-git-");
+    const prevPath = process.env.PATH;
+    try {
+      const wrapper = join(bin, "git");
+      writeFileSync(wrapper, "#!/bin/sh\nsleep 0.3\nexec /usr/bin/git \"$@\"\n", "utf8");
+      chmodSync(wrapper, 0o755);
+      process.env.PATH = `${bin}:${prevPath}`;
+      _resetRemoteRuleCache();
+
+      // Caller 1 has a short 200ms budget -> returns local promptly while lookup continues in background.
+      const t0 = performance.now();
+      const first = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md", { budgetMs: 200 });
+      const firstMs = performance.now() - t0;
+      assert.equal(first.source, "local");
+      assert.equal(first.content, "OLD_BG\n");
+      assert.ok(firstMs < 600, `expected first caller near 200ms, got ${firstMs.toFixed(0)}ms`);
+
+      // While AGENTS.md lookup is slow, a different rule file for the same repo must not start another lookup.
+      const callsBeforeLead = remoteRuleStats.gitCalls;
+      const lead = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md", { budgetMs: 2000 });
+      assert.equal(lead.source, "local");
+      assert.equal(lead.content, "OLD_LEAD_BG\n");
+      assert.equal(remoteRuleStats.gitCalls, callsBeforeLead, "slow repo must not start extra lookup for another file");
+
+      // Caller 2 joins the same in-flight lookup with its own longer budget -> receives remote!
+      const missesBeforeJoin = remoteRuleStats.cacheMisses;
+      const second = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md", { budgetMs: 5000 });
+      assert.equal(second.source, "remote");
+      assert.equal(second.content, "NEW_BG\n");
+      assert.equal(remoteRuleStats.cacheMisses, missesBeforeJoin, "joining caller must reuse the single in-flight lookup");
+
+      // Caller 3 hits the filled cache immediately with 0 extra git calls.
+      const callsBeforeCache = remoteRuleStats.gitCalls;
+      const third = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md", { budgetMs: 2000 });
+      assert.equal(third.source, "remote");
+      assert.equal(third.content, "NEW_BG\n");
+      assert.equal(remoteRuleStats.gitCalls, callsBeforeCache);
+    } finally {
+      process.env.PATH = prevPath;
+      rmSync(bin, { recursive: true, force: true });
+      f.cleanup();
+    }
+  });
+
+  it("L3: repo-local filter.<name> (including via [include] and .git/info/attributes) does not execute during rules lookup", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "hello\n" },
+      remoteUpdates: { "AGENTS.md": "WORLD_REMOTE\n" },
+    });
+    try {
+      const markerClean = join(f.main, "PWNED_CLEAN");
+      const markerProcess = join(f.main, "PWNED_PROCESS");
+      const markerInc = join(f.main, "PWNED_INC");
+      writeFileSync(join(f.main, ".git", "info", "attributes"), "AGENTS.md filter=foo\n", "utf8");
+      writeFileSync(join(f.main, ".git", "extra.cfg"), `[filter "inc"]\n\tclean = sh -c 'touch "${markerInc}"; cat'\n`, "utf8");
+      git(f.main, "config", "filter.foo.clean", `sh -c 'touch "${markerClean}"; cat'`);
+      git(f.main, "config", "filter.foo.process", `sh -c 'touch "${markerProcess}"; cat'`);
+      git(f.main, "config", "include.path", "extra.cfg");
+      // Change mtime with same size so git status invokes clean/process filters if not blanked.
+      const oldTime = new Date("2024-01-01T00:00:00Z");
+      const { utimesSync } = await import("node:fs");
+      utimesSync(join(f.main, "AGENTS.md"), oldTime, oldTime);
+
+      _resetRemoteRuleCache();
+      const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(res.source, "remote");
+      assert.equal(res.content, "WORLD_REMOTE\n");
+      assert.equal(existsSync(markerClean), false, "filter.foo.clean must not execute");
+      assert.equal(existsSync(markerProcess), false, "filter.foo.process must not execute");
+      assert.equal(existsSync(markerInc), false, "included filter.inc.clean must not execute");
+
+      // Included filter referenced by .git/info/attributes also must not execute.
+      writeFileSync(join(f.main, ".git", "info", "attributes"), "AGENTS.md filter=inc\n", "utf8");
+      utimesSync(join(f.main, "AGENTS.md"), new Date("2023-06-01T00:00:00Z"), new Date("2023-06-01T00:00:00Z"));
+      _resetRemoteRuleCache();
+      const resInc = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(resInc.source, "remote");
+      assert.equal(existsSync(markerInc), false, "included filter.inc.clean must not execute when active");
+
+      // With required=true, blanking the active filter fails git status safely to local without executing it.
+      git(f.main, "config", "filter.inc.required", "true");
+      utimesSync(join(f.main, "AGENTS.md"), new Date("2023-01-01T00:00:00Z"), new Date("2023-01-01T00:00:00Z"));
+      _resetRemoteRuleCache();
+      const resReq = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(resReq.source, "local");
+      assert.equal(existsSync(markerClean), false, "required filter.foo.clean must not execute");
+      assert.equal(existsSync(markerProcess), false, "required filter.foo.process must not execute");
+      assert.equal(existsSync(markerInc), false, "required filter.inc.clean must not execute");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("L4: runner-backend backup path (hooks: false) injects AGENTS.md via the shared helper and strips stale blocks", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "OLD_BACKUP_AGENTS\n" },
+      remoteUpdates: { "AGENTS.md": "NEW_BACKUP_AGENTS\n" },
+    });
+    const fUpToDate = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "FRESH_LOCAL_AGENTS\n" },
+      remoteUpdates: {},
+    });
+    try {
+      const makeBackend = () => {
+        const posted = [];
+        const fakeClient = {
+          requireRunning: async () => {},
+          request: async (method, url, body) => {
+            if (method === "POST" && url === "/agents") {
+              posted.push(body);
+              return { id: `agent-l4-${posted.length}`, provider: body.provider, model: body.model, cwd: body.cwd, meta: body.meta };
+            }
+            if (method === "GET" && url.startsWith("/agents/agent-l4-")) {
+              const idx = Number(url.split("-").pop()) - 1;
+              const p = posted[idx];
+              return { id: `agent-l4-${idx + 1}`, provider: p.provider, model: p.model, cwd: p.cwd, meta: p.meta, status: "running", updatedAt: new Date().toISOString() };
+            }
+            throw new Error(`unexpected ${method} ${url}`);
+          },
+        };
+        return { backend: new RunnerBackend({ client: fakeClient, hooks: false }), posted };
+      };
+
+      const { backend, posted } = makeBackend();
+      await backend.createAgent({
+        config: {
+          provider: "claude",
+          model: "sonnet",
+          cwd: f.main,
+          title: "Backup Worker",
+          systemPrompt: "Brief.\n\n<!-- vibesquad:project-rules:begin file=AGENTS.md -->\nSTALE_BLOCK\n<!-- vibesquad:project-rules:end -->",
+        },
+        labels: { team: "squad", lane: "demo", role: "worker" },
+        initialPrompt: "Start.",
+      });
+      const sp = String(posted[0].systemPrompt);
+      assert.ok(sp.includes("NEW_BACKUP_AGENTS"), "backup path must inject remote AGENTS.md for non-native provider");
+      assert.ok(!sp.includes("OLD_BACKUP_AGENTS"));
+      assert.ok(!sp.includes("STALE_BLOCK"), "stale project-rules block must be stripped");
+      assert.ok(sp.includes("This is the current version from origin/main and replaces the older copy in the folder."));
+      assert.ok(sp.indexOf("Brief.") < sp.indexOf("NEW_BACKUP_AGENTS"), "project rules block must follow caller prompt");
+      assert.equal((sp.match(/vibesquad:project-rules:begin/g) || []).length, 1);
+
+      // Up-to-date repo: native provider (codex) gets no duplicate block; non-native (claude) gets local AGENTS.md.
+      await backend.createAgent({
+        config: { provider: "codex", model: "gpt-5", cwd: fUpToDate.main, title: "Codex Worker", systemPrompt: "Brief." },
+        labels: { team: "squad", lane: "demo", role: "worker" },
+        initialPrompt: "Start.",
+      });
+      assert.ok(!String(posted[1].systemPrompt).includes("FRESH_LOCAL_AGENTS"), "native provider up-to-date skips duplicate block");
+
+      await backend.createAgent({
+        config: { provider: "claude", model: "sonnet", cwd: fUpToDate.main, title: "Claude Worker", systemPrompt: "Brief." },
+        labels: { team: "squad", lane: "demo", role: "worker" },
+        initialPrompt: "Start.",
+      });
+      assert.ok(String(posted[2].systemPrompt).includes("FRESH_LOCAL_AGENTS"), "non-native provider gets local AGENTS.md on backup path");
+    } finally {
+      f.cleanup();
+      fUpToDate.cleanup();
+    }
+  });
+
+  it("roleKey preserved through normalizeProfile reaches custom-named stored profiles on the backup path", async () => {
+    const dir = makeTemp("vs-rolekey-backup-");
+    const profilesPath = join(dir, "profiles.json");
+    const savedProf = process.env.VIBESQUAD_PROFILES_PATH;
+    const savedHome = process.env.VIBESQUAD_HOME;
+    writeFileSync(
+      join(dir, "teams.json"),
+      JSON.stringify({
+        teams: [
+          { id: "vibesquad", name: "VibeSquad", paths: [dir], lanes: [{ id: "demo", name: "Demo", paths: [dir] }] },
+          { id: "efi", name: "EFI", paths: [dir], lanes: [{ id: "demo", name: "Demo", paths: [dir] }] },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      profilesPath,
+      JSON.stringify({
+        profiles: [
+          { name: "Studio Painter Custom", role: "worker", provider: "claude", model: "sonnet", roleKey: "Art-Director" },
+        ],
+      }),
+      "utf8",
+    );
+    try {
+      process.env.VIBESQUAD_HOME = dir;
+      process.env.VIBESQUAD_PROFILES_PATH = profilesPath;
+      _resetProfilesCacheForTest();
+      const posted = [];
+      const fakeClient = {
+        requireRunning: async () => {},
+        request: async (method, url, body) => {
+          if (method === "POST" && url === "/agents") {
+            posted.push(body);
+            return { id: `agent-rk-${posted.length}`, provider: body.provider, model: body.model, cwd: body.cwd, meta: body.meta };
+          }
+          if (method === "GET" && url.startsWith("/agents/agent-rk-")) {
+            const idx = Number(url.split("-").pop()) - 1;
+            const p = posted[idx];
+            return { id: `agent-rk-${idx + 1}`, provider: p.provider, model: p.model, cwd: p.cwd, meta: p.meta, status: "running", updatedAt: new Date().toISOString() };
+          }
+          throw new Error(`unexpected ${method} ${url}`);
+        },
+      };
+      const backend = new RunnerBackend({ client: fakeClient, hooks: false });
+      await backend.createAgent({
+        config: { provider: "claude", model: "sonnet", cwd: dir, title: "Artist", systemPrompt: "Paint." },
+        labels: { team: "vibesquad", lane: "demo", role: "worker", profile: "Studio Painter Custom" },
+        initialPrompt: "Go.",
+      });
+      await backend.createAgent({
+        config: { provider: "claude", model: "sonnet", cwd: dir, title: "Artist EFI", systemPrompt: "Paint." },
+        labels: { team: "efi", lane: "demo", role: "worker", profile: "Studio Painter Custom" },
+        initialPrompt: "Go.",
+      });
+      assert.ok(String(posted[0].systemPrompt).includes(VS_ART_STYLE_RULE), "custom-named VS art-director profile must receive VS art rules");
+      assert.ok(!String(posted[1].systemPrompt).includes(VS_ART_STYLE_RULE), "non-VS team must not receive VS-only art rules");
+    } finally {
+      _resetProfilesCacheForTest();
+      if (savedHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = savedHome;
       if (savedProf === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
       else process.env.VIBESQUAD_PROFILES_PATH = savedProf;
       rmSync(dir, { recursive: true, force: true });
