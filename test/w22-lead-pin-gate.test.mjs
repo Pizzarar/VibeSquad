@@ -7,7 +7,8 @@ import path from "node:path";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
-import { ROUTE_OVERRIDE_LABEL } from "../server/spawn-route.mjs";
+import { ROUTE_OVERRIDE_LABEL, parseRouteOverride, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { resolveRoute } from "../server/role-route.mjs";
 import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 
 const now = Date.now();
@@ -159,4 +160,69 @@ test("M1: untrusted caller cannot pin a role=lead spawn via non-lead profiles (B
   );
   assert.equal(overlordPin.config.provider, "claude");
   assert.equal(overlordPin.config.model, "claude-opus-5-5");
+});
+
+test("L1: model override with leading provider prefix strips the prefix instead of doubling it, while preserving vendor/model ids", async (t) => {
+  // parseRouteOverride promotes non-vendor provider prefix from model and strips it.
+  assert.deepEqual(parseRouteOverride("model=claude/claude-sonnet-5-5"), {
+    provider: "claude",
+    model: "claude-sonnet-5-5",
+  });
+  assert.deepEqual(parseRouteOverride("provider=claude model=claude/claude-sonnet-5-5"), {
+    provider: "claude",
+    model: "claude-sonnet-5-5",
+  });
+  // Vendor-prefixed OpenCode Go model IDs must stay intact.
+  assert.deepEqual(parseRouteOverride("model=opencode-go/kimi-k3.1-pro"), {
+    provider: "",
+    model: "opencode-go/kimi-k3.1-pro",
+  });
+
+  // Direct resolveRoute / roleSpawnProfile also strip redundant provider prefix.
+  const direct = resolveRoute({ role: "Lead", explicit: { model: "claude/claude-sonnet-5-5" } });
+  assert.equal(direct.provider, "claude");
+  assert.equal(direct.model, "claude-sonnet-5-5");
+
+  const rp = roleSpawnProfile("Lead", { override: { model: "claude/claude-sonnet-5-5" } });
+  assert.equal(rp.profile.provider, "claude");
+  assert.equal(rp.profile.model, "claude-sonnet-5-5");
+
+  // Hook-level: Overlord on Lead, lead, Brainstorm, Lead - Claude, Lead - Codex.
+  const { vsHome } = withHookEnv(t);
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const hOverlord = makeHookHarness({ dispatchSlots, reviewCaller: overlordCaller });
+  t.after(() => hOverlord.stop?.());
+
+  const leadLabels = { role: "lead", team: "vibesquad", lane: "vibesquad" };
+  for (const profile of ["Lead", "lead", "Lead - Claude"]) {
+    const out = await hOverlord.spawn(
+      {},
+      { labels: { ...leadLabels, profile, [ROUTE_OVERRIDE_LABEL]: "model=claude/claude-sonnet-5-5" } },
+    );
+    assert.equal(out.config.provider, "claude", `${profile} provider`);
+    assert.equal(out.config.model, "claude-sonnet-5-5", `${profile} model must not double provider prefix`);
+  }
+
+  const brainOut = await hOverlord.spawn(
+    { title: "VibeSquad" },
+    {
+      labels: {
+        role: "brainstorm",
+        team: "vibesquad",
+        lane: "vibesquad",
+        profile: "Brainstorm",
+        [ROUTE_OVERRIDE_LABEL]: "model=claude/claude-sonnet-5-5",
+      },
+    },
+  );
+  assert.equal(brainOut.config.provider, "claude");
+  assert.equal(brainOut.config.model, "claude-sonnet-5-5");
+
+  // Lead - Codex must ignore a claude/claude-sonnet-5-5 override rather than launching codex/claude/claude-sonnet-5-5.
+  const codexOut = await hOverlord.spawn(
+    {},
+    { labels: { ...leadLabels, profile: "Lead - Codex", [ROUTE_OVERRIDE_LABEL]: "model=claude/claude-sonnet-5-5" } },
+  );
+  assert.equal(codexOut.config.provider, "codex");
+  assert.equal(codexOut.config.model, "gpt-6.2-sol");
 });

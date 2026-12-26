@@ -3,7 +3,7 @@
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
 import { isRemovedLane, laneCodesForTeam, UNASSIGNED_TEAM_ID } from "./identity.mjs";
 import { routeProviderFamily } from "./stakes-ladder.mjs";
-import { lineageOfModel, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { lineageOfModel, PROVIDERS, ROUTE_POOLS, providerOfAlias } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
 
 /**
@@ -53,6 +53,28 @@ export function routeOverrideLabel({ provider, model } = {}) {
   return [p && !/\s/.test(p) ? `provider=${p}` : "", m && !/\s/.test(m) ? `model=${m}` : ""].filter(Boolean).join(" ");
 }
 
+/**
+ * Strip a redundant leading provider prefix from a non-vendor model id
+ * (e.g. "claude/claude-sonnet-5-5" -> { provider: "claude", model: "claude-sonnet-5-5" }),
+ * while preserving vendor-prefixed ids (e.g. "opencode-go/kimi-k3.1-pro", "deepseek/...").
+ */
+export function stripProviderModelPrefix(provider, model) {
+  let prov = String(provider ?? "").trim();
+  let mod = String(model ?? "").trim();
+  while (mod) {
+    const slash = mod.indexOf("/");
+    if (slash <= 0) break;
+    const head = mod.slice(0, slash);
+    const rest = mod.slice(slash + 1);
+    if (!rest) break;
+    const headProv = providerOfAlias(head);
+    if (!headProv || PROVIDERS[headProv]?.vendorModelIds) break;
+    if (!prov) prov = headProv;
+    mod = rest;
+  }
+  return { provider: prov, model: mod };
+}
+
 /** ROUTE_OVERRIDE_LABEL value -> `{provider, model}` (blank parts ""), or null when it names neither. */
 export function parseRouteOverride(raw) {
   const out = { provider: "", model: "" };
@@ -60,7 +82,8 @@ export function parseRouteOverride(raw) {
     const m = /^(provider|model)=(\S+)$/.exec(part);
     if (m) out[m[1]] = m[2];
   }
-  return out.provider || out.model ? out : null;
+  if (!out.provider && !out.model) return null;
+  return out.model ? stripProviderModelPrefix(out.provider, out.model) : out;
 }
 
 export const OVERRIDE_REASON = "vs.override-reason";
