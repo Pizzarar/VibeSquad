@@ -6334,10 +6334,20 @@ export function main(argv) {
   }
 }
 
+/** idea-2678: ignore EPIPE when a downstream reader closes early; keep all other stdout errors visible. */
+export function installStdoutEpipeGuard(stream = process.stdout) {
+  if (typeof stream?.on !== "function") return;
+  stream.on("error", (err) => {
+    if (err?.code === "EPIPE") return;
+    throw err;
+  });
+}
+
 const invokedArg = process.argv[1] ? path.resolve(process.argv[1]) : "";
 const selfFile = path.resolve(import.meta.filename);
 const invokedBase = path.basename(invokedArg, path.extname(invokedArg)).toLowerCase();
 if (invokedArg === selfFile || invokedBase === "vs") {
+  installStdoutEpipeGuard(process.stdout);
   const warning = staleWarning();
   if (warning) process.stderr.write(`${warning}
 `);
