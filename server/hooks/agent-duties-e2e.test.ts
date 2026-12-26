@@ -2677,7 +2677,7 @@ test(
       mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
       const line = (agent: string, text: string, ts = old) => JSON.stringify({ agent, ts, type: "done", text, refs: [agent] }) + "\n";
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
-        line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
+        line("failed", "FAIL: red") + line("boundary", "FAIL: red", new Date(cutoff).toISOString()) + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
       const expected = ["failed", "missing-report", "missing-dir", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
@@ -4483,6 +4483,91 @@ test(
 );
 
 test(
+  "idea-3141 A: worker finished just before restart is delivered once and archived; second restart sends nothing more; non-completed PASS prose is not archived",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const finishedAt = new Date(now - 13_000).toISOString();
+    const promptAt = new Date(now - 60_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-restart", {
+        id: "w-restart",
+        title: "w-restart",
+        cwd: join(briefRoot, "w-restart"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+      }],
+      ["w-pass-prose", {
+        id: "w-pass-prose",
+        title: "w-pass-prose",
+        cwd: join(briefRoot, "w-pass-prose"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+      }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-restart", [
+        { item: { type: "user_message", text: "build fix" } },
+        { item: { type: "assistant_message", text: "PASS: fixed and verified" }, turnEnd: true },
+      ]],
+      // Contains the word PASS, but was cut off before turnEnd (no completion).
+      ["w-pass-prose", [
+        { item: { type: "user_message", text: "build fix" } },
+        { item: { type: "assistant_message", text: "I expect this to PASS once tests finish" }, turnEnd: false },
+        { item: { type: "tool_call", name: "bash" } },
+      ]],
+    ]);
+    const h1 = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h1.onTurnEnded(agents.get("lead-1"));
+      await h1.sweepDoneWorkersReport({ apply: true, now });
+      await wait(150);
+      const doneEntries = readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-restart"));
+      assert.equal(doneEntries.length, 1, "one [done] entry written for w-restart");
+      assert.equal(h1.sent.filter((s) => s.to === "lead-1" && s.text.includes("PASS: fixed and verified")).length, 1, "lead notified once");
+      assert.ok(h1.archivedIds.includes("w-restart"), "w-restart archived after delivery");
+      assert.equal(agents.get("w-restart").labels["vs.auto-archived"], "1");
+      assert.equal(agents.get("w-pass-prose").archivedAt, undefined, "non-completed PASS prose must not archive");
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-pass-prose")).length, 0);
+    } finally {
+      h1.stop?.();
+    }
+
+    // Second restart: fresh harness must not log or send again.
+    const h2 = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h2.onTurnEnded(agents.get("lead-1"));
+      await h2.sweepDoneWorkersReport({ apply: true, now: now + 60_000 });
+      await wait(150);
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-restart")).length, 1, "no duplicate [done] after second restart");
+      assert.equal(h2.sent.length, 0, "no second wake after second restart");
+    } finally {
+      h2.stop?.();
+    }
+  }),
+);
+
+test(
   "idea-3141 review L2: delivered done archives only e.agent when refs is exactly [e.agent]",
   withEnv(async ({ vsHome, briefRoot }) => {
     const mk = (id: string) => ({
@@ -4529,6 +4614,70 @@ test(
 );
 
 test(
+  "idea-3141 A: if lead already got the report via a delivered watch, log silently with no second wake",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const promptAt = new Date(now - 120_000).toISOString();
+    const finishedAt = new Date(now - 60_000).toISOString();
+    const deliveredAt = new Date(now - 30_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-watch-done", {
+        id: "w-watch-done",
+        title: "w-watch-done",
+        cwd: join(briefRoot, "w-watch-done"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+      }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-watch-done", [
+        { item: { type: "user_message", text: "do work" } },
+        { item: { type: "assistant_message", text: "PASS: done via watch" }, turnEnd: true },
+      ]],
+    ]);
+    writeFileSync(
+      join(vsHome, "watches.json"),
+      JSON.stringify({
+        version: 1,
+        sets: [{
+          id: "w-abc12345",
+          owner: "lead-1",
+          team: "vibesquad",
+          lane: "vibesquad",
+          createdAt: promptAt,
+          firedAt: deliveredAt,
+          stallMin: 15,
+          items: [{ kind: "agent", ref: "w-watch-done", state: "done", doneAt: finishedAt, final: "PASS: done via watch" }],
+          pings: [{ key: "done", at: deliveredAt, deliveredAt, text: "done", finalRefs: ["w-watch-done"] }],
+        }],
+      }),
+    );
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      await h.sweepDoneWorkersReport({ apply: true, now });
+      await wait(150);
+      assert.equal(h.sent.length, 0, "lead already got report via watch: no second wake");
+      const doneEntries = readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-watch-done"));
+      assert.equal(doneEntries.length, 1, "one [done] entry recorded durably");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
   "idea-1587: spawnDigest leaves a short server trace on empty/suppressed text without writing to team log or chat",
   withEnv(async ({ vsHome, briefRoot }) => {
     const workerEmpty = { id: "w-empty", title: "Implement", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", job: "implement" } };
@@ -4558,6 +4707,382 @@ test(
       assert.ok(captured.some((m) => m.includes("w-supp") && /suppressed|skipped/i.test(m)), `expected suppressed-text trace, got: ${JSON.stringify(captured)}`);
     } finally {
       console.log = origLog;
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 A: FAIL report recovered after restart is delivered to live lead and stays unarchived",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const promptAt = new Date(now - 60_000).toISOString();
+    const finishedAt = new Date(now - 13_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-fail-rec", {
+        id: "w-fail-rec",
+        title: "w-fail-rec",
+        cwd: join(briefRoot, "w-fail-rec"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+      }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-fail-rec", [
+        { item: { type: "user_message", text: "fix tests" } },
+        { item: { type: "assistant_message", text: "FAIL 1/0/0 deadbeef\nH1: broken guard" }, turnEnd: true },
+      ]],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      await h.sweepDoneWorkersReport({ apply: true, now });
+      await wait(150);
+      const doneEntries = readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-fail-rec"));
+      assert.equal(doneEntries.length, 1, "FAIL [done] logged");
+      assert.match(doneEntries[0].text, /FAIL/);
+      assert.equal(h.sent.filter((s) => s.to === "lead-1" && s.text.includes("FAIL 1/0/0 deadbeef")).length, 1, "FAIL delivered to lead");
+      assert.equal(agents.get("w-fail-rec").archivedAt, undefined, "FAIL worker must stay unarchived after delivery");
+      assert.deepEqual(h.archivedIds, []);
+
+      // Later sweep past grace: still kept as fail, no re-delivery.
+      const laterRep = await h.sweepDoneWorkersReport({ apply: true, now: now + 60 * 60_000 });
+      await wait(100);
+      assert.equal(agents.get("w-fail-rec").archivedAt, undefined, "FAIL worker stays unarchived past grace");
+      assert.ok(laterRep.kept.fail.some((x: any) => x.id === "w-fail-rec"));
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-fail-rec")).length, 1);
+      assert.equal(h.sent.length, 1, "no duplicate FAIL wake");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 A: burst of 60 old workers (>4h) logs silently without waking live or retired leads and applies archive rules",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const promptAt = new Date(now - 7 * 3600_000).toISOString();
+    const finishedAt = new Date(now - 6 * 3600_000).toISOString();
+    const dirtyCwds = new Set<string>();
+    const agents = new Map<string, any>([
+      ["lead-live", { id: "lead-live", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["lead-old", { id: "lead-old", title: "Lead (old)", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead" } }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>();
+    for (let i = 0; i < 60; i++) {
+      const id = `w-old-${String(i).padStart(2, "0")}`;
+      const cwd = join(briefRoot, id);
+      agents.set(id, {
+        id,
+        title: id,
+        cwd,
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+      });
+      if (i >= 50 && i < 55) {
+        timelineByAgent.set(id, [{ item: { type: "assistant_message", text: "FAIL: still red" }, turnEnd: true }]);
+      } else {
+        timelineByAgent.set(id, [{ item: { type: "assistant_message", text: "PASS: done" }, turnEnd: true }]);
+      }
+      if (i >= 55) dirtyCwds.add(cwd);
+    }
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      sweepArchiveBatchSize: 25,
+      sweepArchiveBatchPauseMs: 0,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async (cwd?: string) => Boolean(cwd && dirtyCwds.has(cwd)),
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-live"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      await wait(150);
+      assert.equal(h.sent.length, 0, "burst of old workers must not wake live or retired leads");
+      const doneEntries = readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.some((r: string) => r.startsWith("w-old-")));
+      assert.equal(doneEntries.length, 60, "each old worker logged once");
+      assert.equal(rep.archive.length, 50, "50 clean merged PASS workers archived");
+      assert.equal(rep.kept.fail.length, 5, "5 FAIL workers kept");
+      assert.equal(rep.kept.dirty.length, 5, "5 dirty workers kept");
+
+      // Re-run sweep: zero new [done] entries, zero wakes.
+      await h.sweepDoneWorkersReport({ apply: true, now: now + 60_000 });
+      await wait(100);
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.some((r: string) => r.startsWith("w-old-"))).length, 60);
+      assert.equal(h.sent.length, 0);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 B: interrupted workers stay at 47 h and archive at 49 h (never deleting folders); dirty, open-ask, permission, watch, queued and parked-continuation stay",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const at47h = new Date(now - 47 * 3600_000).toISOString();
+    const at49h = new Date(now - 49 * 3600_000).toISOString();
+    const wtKeep = join(briefRoot, "wt-keep-folder");
+    mkdirSync(wtKeep, { recursive: true });
+    writeFileSync(join(wtKeep, "file.txt"), "keep");
+    const dirtyCwds = new Set([join(briefRoot, "w-int-dirty")]);
+
+    const mk = (id: string, at: string, extra: any = {}) => {
+      const { labels: extraLabels, ...rest } = extra;
+      return {
+        id,
+        title: id,
+        cwd: join(briefRoot, id),
+        status: "idle",
+        createdAt: at,
+        lastPromptAt: at,
+        lastProgressAt: at,
+        updatedAt: at,
+        ...rest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...(extraLabels ?? {}) },
+      };
+    };
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      // 47 h interrupted -> MUST stay
+      ["w-47-empty", mk("w-47-empty", at47h)],
+      ["w-47-stopped", mk("w-47-stopped", at47h)],
+      ["w-47-progress", mk("w-47-progress", at47h)],
+      // 49 h interrupted, all guards clear -> MUST archive
+      ["w-49-empty", mk("w-49-empty", at49h, { cwd: wtKeep })],
+      ["w-49-stopped", mk("w-49-stopped", at49h, { cwd: join(briefRoot, "gone-folder-does-not-exist") })],
+      ["w-49-progress", mk("w-49-progress", at49h)],
+      // 49 h interrupted with blockers -> MUST stay
+      ["w-int-dirty", mk("w-int-dirty", at49h)],
+      ["w-int-ask", mk("w-int-ask", at49h)],
+      ["w-int-perm", mk("w-int-perm", at49h, { pendingPermissions: [{ id: "p1", toolName: "bash" }] })],
+      ["w-int-watch", mk("w-int-watch", at49h)],
+      ["w-int-queued", mk("w-int-queued", at49h, { queued: { ahead: 1 } })],
+      ["w-int-cont", mk("w-int-cont", at49h)],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-47-empty", []],
+      ["w-47-stopped", [{ item: { type: "assistant_message", text: "This session stopped unexpectedly." }, turnEnd: true }]],
+      ["w-47-progress", [{ item: { type: "assistant_message", text: "Still running tests..." }, turnEnd: true }]],
+      ["w-49-empty", []],
+      ["w-49-stopped", [{ item: { type: "assistant_message", text: "This session stopped unexpectedly." }, turnEnd: true }]],
+      ["w-49-progress", [{ item: { type: "assistant_message", text: "Let me check the file.\nRunning tests now..." }, turnEnd: true }]],
+      ["w-int-dirty", []],
+      ["w-int-ask", []],
+      ["w-int-perm", []],
+      ["w-int-watch", []],
+      ["w-int-queued", []],
+      ["w-int-cont", []],
+    ]);
+    const logDir = join(vsHome, "teams", "vibesquad");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, "log.jsonl"),
+      JSON.stringify({ ts: at49h, agent: "w-int-ask", lane: "vibesquad", type: "needs-you", text: "Need owner input?" }) + "\n",
+    );
+    writeFileSync(
+      join(vsHome, "watches.json"),
+      JSON.stringify({
+        version: 1,
+        sets: [{
+          id: "w-watch-b",
+          owner: "lead-1",
+          team: "vibesquad",
+          lane: "vibesquad",
+          createdAt: at49h,
+          stallMin: 15,
+          items: [{ kind: "agent", ref: "w-int-watch", state: "waiting", phase: "pending" }],
+          pings: [],
+        }],
+      }),
+    );
+    writeFileSync(
+      join(vsHome, "context-resume-pending.json"),
+      JSON.stringify({ "w-int-cont": { deadId: "w-int-cont", why: "soft", createdAt: now - 3600_000 } }),
+    );
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      isWorktreeDirty: async (cwd?: string) => Boolean(cwd && dirtyCwds.has(cwd)),
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((x: any) => x.id).sort(), ["w-49-empty", "w-49-progress", "w-49-stopped"]);
+      for (const id of ["w-47-empty", "w-47-stopped", "w-47-progress", "w-int-dirty", "w-int-ask", "w-int-perm", "w-int-watch", "w-int-queued", "w-int-cont"]) {
+        assert.equal(agents.get(id).archivedAt, undefined, `${id} must stay live`);
+      }
+      assert.equal(existsSync(join(wtKeep, "file.txt")), true, "archiving must never delete worktree files");
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs?.includes("w-47-stopped") || e.refs?.includes("w-49-stopped"))).length, 0, "stopped unexpectedly must never be digested as PASS");
+      assert.ok(rep.kept.dirty.some((x: any) => x.id === "w-int-dirty"));
+      assert.ok(rep.kept["needs-attention"].some((x: any) => x.id === "w-int-ask"));
+      assert.ok(rep.kept["needs-attention"].some((x: any) => x.id === "w-int-perm"));
+      assert.ok(rep.kept.watched.some((x: any) => x.id === "w-int-watch"));
+      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-queued"));
+      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-cont"));
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 Art Director: kept while Painter is live; follows rule A (delivered once and archived) once Painter is archived",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const promptAt = new Date(now - 60_000).toISOString();
+    const finishedAt = new Date(now - 13_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "art", role: "lead" } }],
+      ["p-live", { id: "p-live", title: "Painter Live", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "art", role: "worker", profile: "Art Painter", job: "hero-a" } }],
+      ["d-live", {
+        id: "d-live",
+        title: "Director Live",
+        cwd: join(briefRoot, "d-live"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "art", role: "worker", profile: "Art Director", job: "hero-a" },
+      }],
+      ["p-arch", { id: "p-arch", title: "Painter Archived", cwd: briefRoot, status: "idle", archivedAt: promptAt, labels: { team: "vibesquad", lane: "art", role: "worker", profile: "Art Painter", job: "hero-b" } }],
+      ["d-done", {
+        id: "d-done",
+        title: "Director Done",
+        cwd: join(briefRoot, "d-done"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "art", role: "worker", profile: "Art Director", job: "hero-b" },
+      }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["d-live", [{ item: { type: "assistant_message", text: "PASS: gallery looks good" }, turnEnd: true }]],
+      ["d-done", [{ item: { type: "assistant_message", text: "PASS: final art approved" }, turnEnd: true }]],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      leadWakeCooldownMs: 10,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      await wait(150);
+      assert.ok(rep.kept["duet-partner"].some((x: any) => x.id === "d-live"), "Director with live Painter stays");
+      assert.equal(agents.get("d-live").archivedAt, undefined);
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("d-live")).length, 0);
+
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("d-done")).length, 1, "Director with archived Painter gets [done]");
+      assert.equal(h.sent.filter((s) => s.to === "lead-1" && s.text.includes("PASS: final art approved")).length, 1, "lead notified once for finished Director");
+      assert.ok(h.archivedIds.includes("d-done"), "Director with archived Painter archives after delivery");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 A/B guards: dry run writes nothing; no-live-lead keeps recent report; unreadable timeline or pending-resume fails closed",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const promptAt = new Date(now - 60_000).toISOString();
+    const finishedAt = new Date(now - 13_000).toISOString();
+    const at49h = new Date(now - 49 * 3600_000).toISOString();
+    const agents = new Map<string, any>([
+      ["w-recent-nolead", {
+        id: "w-recent-nolead",
+        title: "w-recent-nolead",
+        cwd: join(briefRoot, "w-recent-nolead"),
+        status: "idle",
+        createdAt: promptAt,
+        lastPromptAt: promptAt,
+        lastProgressAt: finishedAt,
+        updatedAt: finishedAt,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+      }],
+      ["w-49-unknown-tl", {
+        id: "w-49-unknown-tl",
+        title: "w-49-unknown-tl",
+        cwd: join(briefRoot, "w-49-unknown-tl"),
+        status: "idle",
+        createdAt: at49h,
+        lastPromptAt: at49h,
+        lastProgressAt: at49h,
+        updatedAt: at49h,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+      }],
+      ["w-49-corrupt-cont", {
+        id: "w-49-corrupt-cont",
+        title: "w-49-corrupt-cont",
+        cwd: join(briefRoot, "w-49-corrupt-cont"),
+        status: "idle",
+        createdAt: at49h,
+        lastPromptAt: at49h,
+        lastProgressAt: at49h,
+        updatedAt: at49h,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+      }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-recent-nolead", [{ item: { type: "assistant_message", text: "PASS: waiting for lead" }, turnEnd: true }]],
+      ["w-49-corrupt-cont", []],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async () => false,
+    });
+    const origRef = h.paseo.agents.ref.bind(h.paseo.agents);
+    h.paseo.agents.ref = (id: string) => {
+      const r = origRef(id);
+      if (id === "w-49-unknown-tl") {
+        return { ...r, timeline: { refetch: async () => { throw new Error("timeline down"); } } };
+      }
+      return r;
+    };
+    try {
+      await h.onTurnEnded(agents.get("w-recent-nolead"), { kind: "cancelled" }); // hand paseo handle without triggering digest
+      // 1. Dry run: writes zero log entries, sends zero wakes, archives nothing.
+      const dry = await h.sweepDoneWorkersReport({ apply: false, now });
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 0);
+      assert.equal(h.sent.length, 0);
+      assert.ok(dry.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"), "unreadable timeline fails closed");
+
+      // 2. Corrupt context-resume-pending.json + no live lead for recent report: everything kept safely.
+      writeFileSync(join(vsHome, "context-resume-pending.json"), "{not-json");
+      const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+      await wait(100);
+      assert.equal(applied.archive.length, 0, "nothing archived when guards fail closed or lead missing");
+      assert.ok(applied.kept["no-done-report"].some((x: any) => x.id === "w-recent-nolead"));
+      assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"));
+      assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-corrupt-cont"));
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 0);
+      assert.equal(h.sent.length, 0);
+    } finally {
       h.stop?.();
     }
   }),

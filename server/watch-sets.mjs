@@ -118,6 +118,54 @@ export function openWatchScope({ home } = {}) {
   }
 }
 
+/**
+ * idea-3141: agent refs whose report was already delivered by a watch ping (`deliveredAt` set), mapped to the
+ * deliveries ({ at: doneAt or deliveredAt ms, final?: trimmed final text }). Returns null if watches.json is unreadable/corrupt.
+ * Only full-final deliveries (`ping.finalRefs` includes the ref) and FAIL completion pings count; overflowed finals never do.
+ */
+export function deliveredWatchFinals({ home } = {}) {
+  try {
+    const doc = readDoc(watchesPath({ home }));
+    const out = new Map();
+    const record = (ref, entry) => {
+      const k = String(ref ?? "").trim();
+      if (!k) return;
+      let list = out.get(k);
+      if (!list) out.set(k, (list = []));
+      list.push(entry);
+    };
+    for (const s of doc.sets) {
+      if (!Array.isArray(s?.pings) || !Array.isArray(s?.items)) continue;
+      const itemsByRef = new Map();
+      for (const it of s.items) {
+        if (it?.kind === "agent" && it.ref) itemsByRef.set(String(it.ref), it);
+      }
+      for (const p of s.pings) {
+        const deliveredMs = timeOf(p?.deliveredAt);
+        if (!Number.isFinite(deliveredMs)) continue;
+        const refSet = new Set(Array.isArray(p.finalRefs) ? p.finalRefs.map(String) : []);
+        for (const ref of refSet) {
+          const it = itemsByRef.get(ref);
+          const doneMs = timeOf(it?.doneAt);
+          const finalText = typeof it?.final === "string" && it.final.trim() ? it.final.trim() : undefined;
+          record(ref, { at: Number.isFinite(doneMs) ? doneMs : deliveredMs, ...(finalText ? { final: finalText } : {}) });
+        }
+        if (p.key === "done") {
+          for (const [ref, it] of itemsByRef) {
+            if (it.state !== "fail" || refSet.has(ref)) continue;
+            const doneMs = timeOf(it.doneAt);
+            if (!Number.isFinite(doneMs)) continue;
+            record(ref, { at: doneMs });
+          }
+        }
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 const iso = (ms) => new Date(ms).toISOString();
 const timeOf = (v) => (typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN);
 
