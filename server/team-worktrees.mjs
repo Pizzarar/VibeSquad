@@ -404,23 +404,28 @@ export function resolveWorktreeBase(
   const originHeadName = symOrigin.startsWith("origin/") ? symOrigin.slice("origin/".length) : "";
   const curBranch = tryGit(git, ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot)?.trim() ?? "";
 
-  // idea-2001/2037: a stale origin/HEAD (Back-Room-Games: origin/HEAD -> origin/tui-b7f, diverged from the real `main`,
+  // idea-2001/2037/2321: a stale origin/HEAD (Back-Room-Games: origin/HEAD -> origin/tui-b7f, diverged from the real `main`,
   // which lives on a second remote `local` and has no origin counterpart) must not beat the main checkout's own
   // branch. Skip origin/HEAD only when the checked-out branch is not on origin AND is plausibly the real default:
-  // it is named main/master, or it exists on another remote. An unpushed feature branch checked out over an
-  // origin default of `dev` therefore never hijacks the default, and VibeSquad (checkout master == origin/HEAD) is untouched.
+  // it is named main/master, or it is another remote's HEAD target. A feature branch checked out over an
+  // origin default of `dev` (even if also pushed to a fork remote) therefore never hijacks the default.
   const headTargetSha = originHeadName ? commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`) : null;
-  const onOtherRemote = (name) =>
-    (tryGit(git, ["for-each-ref", "--format=%(refname)", "refs/remotes"], repoRoot) ?? "")
+  const onOtherRemoteDefault = (name) =>
+    (tryGit(git, ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/*/HEAD"], repoRoot) ?? "")
       .split(/\r?\n/)
-      .some((r) => r.startsWith("refs/remotes/") && !r.startsWith("refs/remotes/origin/") && r.split("/").slice(3).join("/") === name);
+      .some((line) => {
+        const [ref, sym] = line.trim().split("\t");
+        if (!ref || ref === "refs/remotes/origin/HEAD" || !sym) return false;
+        const remote = ref.slice("refs/remotes/".length, -"/HEAD".length);
+        return !!remote && sym === `refs/remotes/${remote}/${name}`;
+      });
   const originHeadStale =
     !!headTargetSha &&
     !!curBranch &&
     curBranch !== originHeadName &&
     !!commitOf(`refs/heads/${curBranch}`) &&
     !commitOf(`refs/remotes/origin/${curBranch}`) &&
-    (curBranch === "main" || curBranch === "master" || onOtherRemote(curBranch));
+    (curBranch === "main" || curBranch === "master" || onOtherRemoteDefault(curBranch));
 
   let defaultBranch = null;
   if (headTargetSha && !originHeadStale) {

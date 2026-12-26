@@ -122,3 +122,63 @@ for (const strayMaster of [false, true]) {
     }
   });
 }
+
+// idea-2321: a feature branch pushed to a fork (not the fork's HEAD) must not hijack origin/HEAD -> dev.
+test("idea-2321: origin default dev + feature checkout also on a fork remote -> origin/dev wins", () => {
+  const root = base();
+  try {
+    const origin = join(root, "origin.git");
+    const fork = join(root, "fork.git");
+    const repo = join(root, "repo");
+    g(root, "init", "-q", "--bare", "-b", "dev", origin);
+    g(root, "init", "-q", "--bare", "-b", "dev", fork);
+    g(root, "init", "-q", "-b", "dev", repo);
+    commit(repo, "c1");
+    g(repo, "remote", "add", "origin", origin);
+    g(repo, "remote", "add", "fork", fork);
+    g(repo, "push", "-q", "origin", "dev");
+    g(repo, "push", "-q", "fork", "dev");
+    g(repo, "checkout", "-q", "-b", "feat-x");
+    commit(repo, "f1");
+    g(repo, "push", "-q", "fork", "feat-x");
+    g(repo, "fetch", "-q", "--all");
+    g(repo, "remote", "set-head", "origin", "dev");
+    g(repo, "remote", "set-head", "fork", "dev");
+    const r = resolveWorktreeBase(repo);
+    assert.equal(r.defaultBranch, "dev");
+    assert.equal(r.baseRef, "origin/dev");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Companion case: a non-main/master branch that IS another remote's HEAD still beats stale origin/HEAD.
+test("idea-2321: non-main branch that is another remote's HEAD target still wins over stale origin/HEAD", () => {
+  const root = base();
+  try {
+    const origin = join(root, "origin.git");
+    const upstream = join(root, "upstream.git");
+    const repo = join(root, "repo");
+    g(root, "init", "-q", "--bare", "-b", "tui", origin);
+    g(root, "init", "-q", "--bare", "-b", "trunk", upstream);
+    g(root, "init", "-q", "-b", "tui", repo);
+    commit(repo, "c1");
+    g(repo, "remote", "add", "origin", origin);
+    g(repo, "remote", "add", "upstream", upstream);
+    g(repo, "checkout", "-q", "-b", "trunk");
+    commit(repo, "k1");
+    g(repo, "push", "-q", "upstream", "trunk");
+    g(repo, "checkout", "-q", "tui");
+    commit(repo, "t1");
+    g(repo, "push", "-q", "origin", "tui");
+    g(repo, "checkout", "-q", "trunk");
+    g(repo, "fetch", "-q", "--all");
+    g(repo, "remote", "set-head", "origin", "tui");
+    g(repo, "remote", "set-head", "upstream", "trunk");
+    const r = resolveWorktreeBase(repo);
+    assert.equal(r.defaultBranch, "trunk");
+    assert.equal(r.baseRef, "trunk");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
