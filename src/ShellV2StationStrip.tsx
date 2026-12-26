@@ -160,7 +160,7 @@ export function applyStationStripPop({
   }
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen, onExitOverview }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, navGen = 0, mockBar, onNeedsProject, onStationOpen, onExitOverview }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -174,6 +174,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   overview?: boolean;
   /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
   overviewRequest?: number;
+  /** App's popstate generation: clears transient overview-launched Try in lockstep with BoringShellV2/BoringAde. */
+  navGen?: number;
   /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
   onNeedsProject?: () => void;
   /** New look: called when a station is opened so Home/Decide/Return exit and the URL tracks the station. */
@@ -273,17 +275,16 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [tryPanelFromOverview, setTryPanelFromOverview] = useState(false);
   const tryPanelFromOverviewRef = useRef(tryPanelFromOverview);
   tryPanelFromOverviewRef.current = tryPanelFromOverview;
-  // Clear a transient overview-launched plain Try monitor when browser Back/Forward navigates away.
+  // Clear a transient overview-launched plain Try monitor on App's navGen (after consumeOverviewBackPop, before applyStationStripPop).
+  const navGen0 = useRef(navGen);
   useLayoutEffect(() => {
-    const onPop = () => {
-      if (!tryPanelFromOverviewRef.current) return;
-      tryPanelFromOverviewRef.current = false;
-      setTryPanelFromOverview(false);
-      if (!isMock && selectionRef.current?.id === "try") commitSelection(undefined);
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [isMock, commitSelection]);
+    if (!navGen || navGen === navGen0.current) return;
+    navGen0.current = navGen;
+    if (!tryPanelFromOverviewRef.current) return;
+    tryPanelFromOverviewRef.current = false;
+    setTryPanelFromOverview(false);
+    if (!isMock && selectionRef.current?.id === "try") commitSelection(undefined);
+  }, [navGen, isMock, commitSelection]);
   const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
   if (overviewRequest !== seenOverviewRequest) {
