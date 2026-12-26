@@ -194,7 +194,7 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     assert.match(r.body.pairIpUrl ?? "", new RegExp(`^https://${LAN_IP.replace(/\./g, "\\.")}:4180/pair\\?code=`));
     assert.equal(r.body.lanCaUrl, `http://${LAN_IP}:4180/ca.crt`);
     assert.equal(r.body.lanDesktopInstallerUrl, `https://${LAN_IP}:4180/VibeSquad-setup.exe`);
-    assert.equal(r.body.lanAndroidApkUrl, `https://${LAN_IP}:4180/VibeSquad.apk`);
+    assert.equal(r.body.lanAndroidApkUrl, `http://${LAN_IP}:4180/VibeSquad.apk`);
     assert.ok(r.body.lanQrSvg);
     assert.equal(r.body.lanCertAction, "meshnet-ip-changed");
     assert.match(r.body.lanCertNextStep ?? "", /Meshnet address changed/i);
