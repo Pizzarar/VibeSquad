@@ -284,3 +284,22 @@ test('forced park wake: a lock still busy past bgWakeRetryMs logs a dropped 409;
     assert.equal(h2.sends.length, 1);
   } finally { h2.runner.shutdown(); }
 });
+
+test('idea-3532: archive cancels a pending forced-park wake so it never delivers after archive+unarchive', async () => {
+  const h = fakeHarness({ parkHoldMaxMs: 60, bgWakeRetryMs: 500 });
+  let release = null;
+  try {
+    onParkForced(h.runner, () => { release ??= acquireWorktreeRunLock(h.runner.worktreeRunLockDir); });
+    const id = h.create();
+    h.work.set(h.pidOf(id), SHELL);
+    h.endTurn(id);
+    await until(() => types(h.runner, id).includes('park-forced'));
+    await tick(60); // retry timer armed
+    h.runner.archive(id);
+    release?.();
+    release = null;
+    h.runner.unarchive(id);
+    await tick(400);
+    assert.equal(h.sends.length, 1, 'stale forced-park wake must not fire after archive+unarchive');
+  } finally { release?.(); h.runner.shutdown(); }
+});
