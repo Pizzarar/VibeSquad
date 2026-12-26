@@ -461,6 +461,10 @@ html:root .dr-root button.dr-browse-tile {
   color: var(--dr-reject, #ff68a8);
 }
 
+.dr-browse-status[data-status="redo"] {
+  color: var(--dr-redo, #c4a3ff);
+}
+
 .dr-browse-copies {
   padding: 0 4px;
   background: var(--dr-control);
@@ -613,6 +617,10 @@ html:root .dr-root .dr-browse-quick button {
   color: var(--dr-reject, #ff68a8);
 }
 
+.dr-sort-badge[data-status="redo"] {
+  color: var(--dr-redo, #c4a3ff);
+}
+
 .dr-sort-top-tools {
   flex: none;
   display: flex;
@@ -735,6 +743,11 @@ html[data-theme="light"] .dr-root .dr-sort-badge[data-status="removed"],
 html[data-theme="light"] .dr-root .dr-sort-btn-remove,
 html[data-theme="light"] .dr-root .dr-bulk-remove {
   color: var(--dr-reject, #a52034);
+}
+
+html[data-theme="light"] .dr-root .dr-browse-status[data-status="redo"],
+html[data-theme="light"] .dr-root .dr-sort-badge[data-status="redo"] {
+  color: var(--dr-redo, #5b36a8);
 }
 
 /* Touch devices: show corner checkbox cleanly */

@@ -1,11 +1,12 @@
 import { assetStatus, type BoardAsset } from "./darkroomBoard.ts";
 import { assetKey, type SkippedFolder } from "./darkroomLogic.ts";
 
-export type SortFilter = "review" | "kept" | "removed" | "all";
+export type SortFilter = "review" | "kept" | "removed" | "redo" | "all";
 export const SORT_FILTER_OPTIONS: ReadonlyArray<{ id: SortFilter; label: string }> = [
   { id: "review", label: "To review" },
   { id: "kept", label: "Kept" },
   { id: "removed", label: "Removed" },
+  { id: "redo", label: "Redo" },
   { id: "all", label: "Everything" },
 ];
 
@@ -31,6 +32,7 @@ export type FolderGroup = {
   reviewCount: number;
   keptCount: number;
   removedCount: number;
+  redoCount: number;
 };
 
 export type SelectionState = {
@@ -83,9 +85,10 @@ export function isExplicitlyRemoved(asset: BoardAsset, verdicts: Readonly<Record
   return asset.manifest?.pruned === true || isRemovedVerdict(rawVerdictOf(asset, verdicts));
 }
 
-export function classifySortStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>>): "review" | "kept" | "removed" {
+export function classifySortStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>>): "review" | "kept" | "removed" | "redo" {
   if (isExplicitlyRemoved(asset, verdicts)) return "removed";
   const v = rawVerdictOf(asset, verdicts);
+  if (v === "REDO") return "redo";
   if (isKeptVerdict(v) || asset.manifest?.promotedTo) return "kept";
   if (v === "NEEDS_REVIEW" || v === "WIP") return "review";
   if (asset.manifest?.source === "scratch" || asset.manifest?.source === "repo-scratch") return "review";
@@ -181,13 +184,15 @@ export function countByFilter(entries: readonly DedupedAsset[], verdicts: Readon
   let review = 0;
   let kept = 0;
   let removed = 0;
+  let redo = 0;
   for (const entry of entries) {
     const status = classifySortStatus(entry.asset, verdicts);
     if (status === "removed") removed++;
+    else if (status === "redo") redo++;
     else if (status === "kept") kept++;
     else review++;
   }
-  return { review, kept, removed, all: entries.length };
+  return { review, kept, removed, redo, all: entries.length };
 }
 
 export function matchesSearch(entry: DedupedAsset, rawQuery: string, verdicts: Readonly<Record<string, string>>): boolean {
@@ -246,6 +251,7 @@ export function groupEntriesByFolder(
         reviewCount: 0,
         keptCount: 0,
         removedCount: 0,
+        redoCount: 0,
       };
       map.set(id, group);
     }
@@ -253,6 +259,7 @@ export function groupEntriesByFolder(
     group.count++;
     const status = classifySortStatus(entry.asset, verdicts);
     if (status === "removed") group.removedCount++;
+    else if (status === "redo") group.redoCount++;
     else if (status === "kept") group.keptCount++;
     else group.reviewCount++;
   }
@@ -293,9 +300,10 @@ export function defaultCollapsedGroups(groups: readonly FolderGroup[], totalItem
   return collapsed;
 }
 
-export function pickDefaultSortFilter(counts: Record<SortFilter, number>, totalItems: number): SortFilter {
+export function pickDefaultSortFilter(counts: Partial<Record<SortFilter, number>> & { review: number }, totalItems: number): SortFilter {
   if (totalItems >= LARGE_PROJECT_THRESHOLD && counts.review > 0) return "review";
   if (counts.review > 0) return "review";
+  if ((counts.redo ?? 0) > 0) return "redo";
   return "all";
 }
 

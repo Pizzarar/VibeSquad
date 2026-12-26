@@ -23,6 +23,7 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
+const MEDIA_FILES_MAX = 200_000;
 export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
@@ -349,7 +350,8 @@ export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), medi
       execFile("git", LS_FILES_ARGS, { cwd, windowsHide: true, timeout: SEARCH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (err, stdout) => ok(err ? null : stdout));
     } catch { ok(null); }
   }).then(async (out) => {
-    const value = out ? { ...parseLsFiles(out.toString("utf8"), FILES_MAX, accepts), source: "git" } : { ...walkFiles(cwd, FILES_MAX, accepts), source: "walk" };
+    const limit = media ? MEDIA_FILES_MAX : FILES_MAX;
+    const value = out ? { ...parseLsFiles(out.toString("utf8"), limit, accepts), source: "git" } : { ...walkFiles(cwd, limit, accepts), source: "walk" };
     if (media && (timestamps || fingerprints)) Object.assign(value, await readMediaTimes(cwd, value.files, fingerprints));
     fileCache.set(key, { at: now, value });
     if (fileCache.size > 32) fileCache.delete(fileCache.keys().next().value);

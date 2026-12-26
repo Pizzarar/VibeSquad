@@ -12,7 +12,7 @@ import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } fro
 const DEFAULT_PAGE_SIZE = 2000;
 const MAX_PAGE_SIZE = 2000;
 const MAX_MUTATION_ITEMS = 2000;
-const MAX_VISITS = 20_000;
+const MAX_VISITS = 250_000;
 const MAX_DEPTH = 32;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MANIFEST_BUDGET = 16 * 1024 * 1024;
@@ -458,8 +458,27 @@ function commitJson({ tmp, target }) {
   }
 }
 
-const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED", "REMOVED"]);
+const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED", "REMOVED", "REDO"]);
 const isValidVerdict = (verdict) => verdict === null || verdictValues.has(verdict);
+
+function safeFailurePath(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.slice(0, 300);
+}
+
+function safeFailureSource(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.slice(0, 40);
+}
+
+function classifyItemError(error) {
+  const code = error?.code;
+  if (code === "ENOENT") return "file not found";
+  if (code === "EACCES" || code === "EPERM") return "not readable";
+  if (error?.message === "Metadata too large") return "metadata too large";
+  if (error?.message === "Invalid manifest" || error?.message === "Invalid verdicts") return "metadata unreadable";
+  return "invalid or missing asset";
+}
 
 function updateAssetBatch(home, cwd, { project, items, verdict: defaultVerdict }) {
   requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_MUTATION_ITEMS);
@@ -468,79 +487,154 @@ function updateAssetBatch(home, cwd, { project, items, verdict: defaultVerdict }
   let stateRoot;
   let state;
   let stateChanged = false;
-  const generatedRootCache = { ready: false, root: null };
-  const scratchRootCache = { ready: false, root: null };
+  const stateItems = [];
+  const generatedRootCache = { ready: false, root: null, error: null };
+  const scratchRootCache = { ready: false, root: null, error: null };
+  const failed = [];
+  let succeededCount = 0;
 
-  // Preflight every item before staging or committing anything.
+  const failItem = (item, error) => {
+    failed.push({
+      source: safeFailureSource(item?.source),
+      path: safeFailurePath(item?.path),
+      error,
+    });
+  };
+
+  // Validate each item independently with the same confinement checks so a bad
+  // or missing item never prevents the rest of the batch from applying.
   for (const item of items) {
-    requireValid(item && typeof item === "object");
+    if (!item || typeof item !== "object") {
+      failItem(item, "invalid item");
+      continue;
+    }
     const { source, path } = item;
     const verdict = item.verdict === undefined ? defaultVerdict : item.verdict;
-    requireValid(isValidVerdict(verdict));
-    requireValid(["project", "scratch", "generated"].includes(source));
-    let root;
-    if (source === "project") root = cwd;
-    else if (source === "generated") {
-      if (!generatedRootCache.ready) {
-        generatedRootCache.root = mutationRoot(home, "generated", project);
-        generatedRootCache.ready = true;
-      }
-      root = generatedRootCache.root;
-    } else {
-      if (!scratchRootCache.ready) {
-        scratchRootCache.root = mutationRoot(home, "scratch", project);
-        scratchRootCache.ready = true;
-      }
-      root = scratchRootCache.root;
+    if (!isValidVerdict(verdict)) {
+      failItem(item, "invalid status");
+      continue;
     }
-    const stat = mediaStat(root, path);
-    if (source === "generated") {
-      const [lane, unit, ...file] = path.split("/");
-      requireValid(file.length);
-      const dir = lane + "/" + unit;
-      if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget), changed: false });
-      const record = units.get(dir);
-      const entry = record.manifest?.entries.get(file.join("/"));
-      requireValid(entry && (stat || entry.pruned === true));
-      if (verdict === null) {
-        if ("verdict" in entry) {
-          delete entry.verdict;
+    if (!["project", "scratch", "generated"].includes(source)) {
+      failItem(item, "invalid source");
+      continue;
+    }
+    let root;
+    try {
+      if (source === "project") root = cwd;
+      else if (source === "generated") {
+        if (!generatedRootCache.ready) {
+          generatedRootCache.ready = true;
+          try { generatedRootCache.root = mutationRoot(home, "generated", project); }
+          catch (err) { generatedRootCache.error = classifyItemError(err); }
+        }
+        if (generatedRootCache.error) { failItem(item, generatedRootCache.error); continue; }
+        root = generatedRootCache.root;
+      } else {
+        if (!scratchRootCache.ready) {
+          scratchRootCache.ready = true;
+          try { scratchRootCache.root = mutationRoot(home, "scratch", project); }
+          catch (err) { scratchRootCache.error = classifyItemError(err); }
+        }
+        if (scratchRootCache.error) { failItem(item, scratchRootCache.error); continue; }
+        root = scratchRootCache.root;
+      }
+      const stat = mediaStat(root, path);
+      if (source === "generated") {
+        const [lane, unit, ...file] = path.split("/");
+        if (!file.length) { failItem(item, "invalid path"); continue; }
+        const dir = lane + "/" + unit;
+        if (!units.has(dir)) {
+          try {
+            units.set(dir, { root, manifest: manifestFor(root, dir, budget), changed: false, items: [], unchangedCount: 0 });
+          } catch (err) {
+            units.set(dir, { root, error: classifyItemError(err), items: [], unchangedCount: 0 });
+          }
+        }
+        const record = units.get(dir);
+        if (record.error) { failItem(item, record.error); continue; }
+        const entry = record.manifest?.entries.get(file.join("/"));
+        if (!entry || (!stat && entry.pruned !== true)) {
+          failItem(item, !stat ? "file not found" : "missing manifest entry");
+          continue;
+        }
+        if (verdict === null) {
+          if ("verdict" in entry) {
+            delete entry.verdict;
+            record.changed = true;
+            record.items.push(item);
+          } else {
+            record.unchangedCount++;
+          }
+        } else if (entry.verdict !== verdict) {
+          entry.verdict = verdict;
           record.changed = true;
+          record.items.push(item);
+        } else {
+          record.unchangedCount++;
         }
-      } else if (entry.verdict !== verdict) {
-        entry.verdict = verdict;
-        record.changed = true;
-      }
-    } else {
-      requireValid(stat);
-      if (!stateRoot) {
-        stateRoot = mutationRoot(home, "generated", project, true);
-        state = readVerdicts(stateRoot);
-      }
-      const key = source + ":" + path;
-      if (verdict === null) {
-        if (key in state) {
-          delete state[key];
+      } else {
+        if (!stat) { failItem(item, "file not found"); continue; }
+        if (!stateRoot) {
+          stateRoot = mutationRoot(home, "generated", project, true);
+          state = readVerdicts(stateRoot);
+        }
+        const key = source + ":" + path;
+        if (verdict === null) {
+          if (key in state) {
+            delete state[key];
+            stateChanged = true;
+            stateItems.push(item);
+          } else {
+            succeededCount++;
+          }
+        } else if (state[key] !== verdict) {
+          state[key] = verdict;
           stateChanged = true;
+          stateItems.push(item);
+        } else {
+          succeededCount++;
         }
-      } else if (state[key] !== verdict) {
-        state[key] = verdict;
-        stateChanged = true;
       }
+    } catch (err) {
+      failItem(item, classifyItemError(err));
     }
   }
 
-  const staged = [];
-  try {
-    for (const [dir, { root, manifest, changed }] of units) {
-      if (changed) staged.push(stageJson(root, dir + "/manifest.json", manifest.data));
+  for (const [dir, record] of units) {
+    if (record.error) continue;
+    succeededCount += record.unchangedCount;
+    if (!record.changed) continue;
+    let staged;
+    try {
+      staged = stageJson(record.root, dir + "/manifest.json", record.manifest.data);
+      commitJson(staged);
+      staged = undefined;
+      succeededCount += record.items.length;
+    } catch (err) {
+      if (staged) discardTemp(staged.tmp);
+      const reason = classifyItemError(err);
+      for (const item of record.items) failItem(item, reason);
     }
-    if (stateChanged && stateRoot) staged.push(stageJson(stateRoot, STATE, state));
-    while (staged.length) commitJson(staged.pop());
-  } finally {
-    for (const { tmp } of staged) discardTemp(tmp);
   }
-  return { ok: true, updatedCount: items.length };
+
+  if (stateChanged && stateRoot) {
+    let staged;
+    try {
+      staged = stageJson(stateRoot, STATE, state);
+      commitJson(staged);
+      staged = undefined;
+      succeededCount += stateItems.length;
+    } catch (err) {
+      if (staged) discardTemp(staged.tmp);
+      const reason = classifyItemError(err);
+      for (const item of stateItems) failItem(item, reason);
+    }
+  }
+
+  if (succeededCount === 0 && failed.length > 0) {
+    return { ok: false, error: "Could not update these pictures.", failed };
+  }
+  return { ok: true, updatedCount: succeededCount, ...(failed.length ? { failed } : {}) };
 }
 
 function updateAsset(home, cwd, action, body) {
@@ -634,7 +728,7 @@ export async function handleDarkroomMutation(req, res, roots, sendJson, readBody
     const home = darkroomHome();
     // Keep read-modify-rename synchronous so concurrent requests cannot lose edits.
     const result = action === "prune" ? pruneAssets(home, body) : updateAsset(home, c.cwd, action, body);
-    return sendJson(res, 200, result);
+    return sendJson(res, result?.ok === false ? 400 : 200, result);
   } catch (error) {
     return fail(error.status === 413 ? 413 : 400, "Invalid Darkroom request or inaccessible asset");
   } finally {

@@ -199,7 +199,7 @@ export function DarkroomSortMode({
   }, []);
 
   const folderLabel = current ? (current.template ? TEMPLATES_GROUP_LABEL : current.folder) : "";
-  const statusLabel = status === "kept" ? "Kept" : status === "removed" ? "Removed" : "To review";
+  const statusLabel = status === "kept" ? "Kept" : status === "removed" ? "Removed" : status === "redo" ? "Redo" : "To review";
   const currentDims = current && dims?.key === current.key ? dims : null;
 
   return (

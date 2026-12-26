@@ -176,7 +176,7 @@ function VirtualFolderGrid({
                   <strong>{entry.asset.name}</strong>
                   <span className="dr-browse-meta">
                     <span className="dr-browse-status" data-status={status}>
-                      {status === "kept" ? "Kept" : status === "removed" ? "Removed" : "To review"}
+                      {status === "kept" ? "Kept" : status === "removed" ? "Removed" : status === "redo" ? "Redo" : "To review"}
                     </span>
                     {entry.duplicateCount > 1 && (
                       <span className="dr-browse-copies">{entry.duplicateCount} copies</span>
@@ -359,6 +359,14 @@ export function DarkroomBrowseView({
       return entry ? [entry] : [];
     }),
     [selection.selectedKeys, entriesByKey],
+  );
+  const selectedHasRemoved = useMemo(
+    () => selectedEntries.some((e) => classifySortStatus(e.asset, verdicts) === "removed"),
+    [selectedEntries, verdicts],
+  );
+  const selectedHasNonRemoved = useMemo(
+    () => selectedEntries.some((e) => classifySortStatus(e.asset, verdicts) !== "removed"),
+    [selectedEntries, verdicts],
   );
 
   const skippedWarning = formatSkippedWarning(skippedFolders, filesTruncated);
@@ -601,19 +609,33 @@ export function DarkroomBrowseView({
       {selectedEntries.length > 0 && (
         <div className="dr-bulk-bar" role="toolbar" aria-label="Selected pictures" data-testid="dr-bulk-bar">
           <strong>{selectedEntries.length} selected</strong>
-          <button
-            type="button"
-            className="mock-b1"
-            disabled={!canSend || busy || DEMO}
-            onClick={() => {
-              if (filter === "removed") onBatchRestore(selectedEntries);
-              else onBatchKeep(selectedEntries);
-              setSelection(emptySelection());
-            }}
-          >
-            {filter === "removed" ? "Restore" : "Keep"}
-          </button>
-          {filter !== "removed" && (
+          {(filter === "removed" || selectedHasRemoved) && (
+            <button
+              type="button"
+              className="mock-b1"
+              disabled={!canSend || busy || DEMO}
+              onClick={() => {
+                onBatchRestore(selectedEntries);
+                setSelection(emptySelection());
+              }}
+            >
+              Restore
+            </button>
+          )}
+          {filter !== "removed" && selectedHasNonRemoved && (
+            <button
+              type="button"
+              className="mock-b1"
+              disabled={!canSend || busy || DEMO}
+              onClick={() => {
+                onBatchKeep(selectedEntries);
+                setSelection(emptySelection());
+              }}
+            >
+              Keep
+            </button>
+          )}
+          {filter !== "removed" && selectedHasNonRemoved && (
             <button
               type="button"
               className="mock-b2 dr-bulk-remove"
@@ -709,7 +731,7 @@ export function DarkroomBrowseView({
         <div className="dr-browse-scroll" ref={setCombinedScrollRef} data-testid="dr-browse-scroll">
           {!groups.length ? (
             <p className="dr-browse-empty">
-              {search ? "No matching pictures." : filter === "removed" ? "Nothing removed." : filter === "kept" ? "Nothing kept yet." : filter === "review" ? "Nothing left to review." : "No pictures found."}
+              {search ? "No matching pictures." : filter === "removed" ? "Nothing removed." : filter === "redo" ? "Nothing marked for redo." : filter === "kept" ? "Nothing kept yet." : filter === "review" ? "Nothing left to review." : "No pictures found."}
             </p>
           ) : (
             groups.map((group) => {

@@ -22,7 +22,7 @@ import {
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
-import { fetchAllBoardAssets, mutateBoardStatusBatch, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
+import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -30,6 +30,7 @@ import {
   SORT_FILTER_OPTIONS,
   buildUndoEntry,
   clampSortCursor,
+  countByFilter,
   dedupeAssets,
   filterSortEntries,
   formatSkippedWarning,
@@ -1848,7 +1849,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const browseScrollPos = useRef(0);
   const initialModePicked = useRef(false);
   const initialFilterPicked = useRef(false);
-  const returnToSortAfterRedo = useRef<{ advance: boolean; fromKey: string } | null>(null);
+  const returnToSortAfterRedo = useRef<{ advance: boolean; fromKey: string; entry: DedupedAsset } | null>(null);
   const [image, setImage] = useState<HTMLImageElement>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
@@ -1997,13 +1998,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   useEffect(() => {
     if (initialFilterPicked.current || !index || !generatedIndex) return;
     initialFilterPicked.current = true;
-    const review = sortDeduped.filter((e) => {
-      const s = assetStatus(e.asset, verdicts);
-      return !isExplicitlyRemoved(e.asset, verdicts) && s === "Needs Review";
-    }).length;
-    const kept = sortDeduped.filter((e) => !isExplicitlyRemoved(e.asset, verdicts) && assetStatus(e.asset, verdicts) === "Good").length;
-    const removed = sortDeduped.filter((e) => isExplicitlyRemoved(e.asset, verdicts)).length;
-    setBrowseFilter(pickDefaultSortFilter({ review, kept, removed, all: sortDeduped.length }, sortDeduped.length));
+    setBrowseFilter(pickDefaultSortFilter(countByFilter(sortDeduped, verdicts), sortDeduped.length));
   }, [index, generatedIndex, sortDeduped, verdicts]);
   const lastUndo = undoStack[undoStack.length - 1];
   const pendingUndoKey = useRef<string | null>(null);
@@ -2033,14 +2028,32 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return next;
     });
     try {
-      await mutateBoardStatusBatch(cwd, undo.items.map((item) => ({ asset: item.asset, verdict })));
-      setUndoStack((stack) => pushUndo(stack, undo));
-      setSortNotice(`${label}: ${entries.length}.`);
-      if (sortOpen && stayCursor) {
-        if (browseFilter === "all") {
-          setSortCursor((c) => clampSortCursor(c + 1, sortEntries.length));
-        } else {
-          setSortCursor((c) => clampSortCursor(c, Math.max(1, sortEntries.length - 1)));
+      const result = await mutateBoardStatusBatch(cwd, undo.items.map((item) => ({ asset: item.asset, verdict })));
+      const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
+      const succeededItems = failedKeys.size
+        ? undo.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
+        : undo.items;
+      if (failedKeys.size) {
+        // Revert only the failed items; the rest stay applied.
+        setChanges((current) => {
+          const next = new Map(current);
+          for (const item of undo.items) {
+            const key = assetKey(item.asset);
+            if (failedKeys.has(key)) next.set(key, { ...next.get(key), verdict: item.before });
+          }
+          return next;
+        });
+        setSortError(formatBatchFailures(result.failed, succeededItems.length));
+      }
+      if (succeededItems.length) {
+        setUndoStack((stack) => pushUndo(stack, { ...undo, items: succeededItems }));
+        if (!failedKeys.size) setSortNotice(`${label}: ${entries.length}.`);
+        if (sortOpen && stayCursor) {
+          if (browseFilter === "all") {
+            setSortCursor((c) => clampSortCursor(c + 1, sortEntries.length));
+          } else {
+            setSortCursor((c) => clampSortCursor(c, Math.max(1, sortEntries.length - 1)));
+          }
         }
       }
     } catch (err) {
@@ -2074,13 +2087,30 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return next;
     });
     try {
-      await mutateBoardStatusBatch(cwd, entry.items.map((item) => ({ asset: item.asset, verdict: item.before as VerdictValue })));
-      setUndoStack(rest);
-      setSortNotice(`Undid ${entry.label.toLowerCase()}.`);
-      if (sortOpen && entry.items[0]) {
-        const key = assetKey(entry.items[0].asset);
-        setSortKeyAnchor(key);
-        pendingUndoKey.current = key;
+      const result = await mutateBoardStatusBatch(cwd, entry.items.map((item) => ({ asset: item.asset, verdict: item.before as VerdictValue })));
+      const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
+      const succeededItems = failedKeys.size
+        ? entry.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
+        : entry.items;
+      if (failedKeys.size) {
+        setChanges((current) => {
+          const next = new Map(current);
+          for (const item of entry.items) {
+            const key = assetKey(item.asset);
+            if (failedKeys.has(key)) next.set(key, { ...next.get(key), verdict: item.after });
+          }
+          return next;
+        });
+        setSortError(formatBatchFailures(result.failed, succeededItems.length));
+      }
+      if (succeededItems.length) {
+        setUndoStack(rest);
+        if (!failedKeys.size) setSortNotice(`Undid ${entry.label.toLowerCase()}.`);
+        if (sortOpen && succeededItems[0]) {
+          const key = assetKey(succeededItems[0].asset);
+          setSortKeyAnchor(key);
+          pendingUndoKey.current = key;
+        }
       }
     } catch (err) {
       setChanges((current) => {
@@ -2113,7 +2143,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     });
   };
   const openRedoFromSort = (entry: DedupedAsset) => {
-    returnToSortAfterRedo.current = { advance: true, fromKey: entry.key };
+    returnToSortAfterRedo.current = { advance: true, fromKey: entry.key, entry };
     setSortOpen(false);
     openSubject({ title: entry.asset.name, takes: entry.copies }, entry.asset);
   };
@@ -2180,6 +2210,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       await sendMessage(stageAgent.id, assembleNewTakeBrief(subject.title, asset, tweak));
       setTweak("");
       setFeedback({ message: "New take requested from " + (stageAgent.title || stageAgent.id) + "." });
+      const pendingRedo = returnToSortAfterRedo.current;
+      if (pendingRedo && pendingRedo.entry.asset.manifest?.source !== "repo-scratch" && !pendingRedo.entry.asset.manifest?.pruned) {
+        void applyVerdictBatch([pendingRedo.entry], "REDO", "Redo");
+      }
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : "Could not send the brief.", error: true });
     } finally {
@@ -2212,7 +2246,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       setFeedback({ message: "Drag a box on the image to mark a fix." });
       return;
     }
-    if (dispatchControls.current?.sendFixes()) setFeedback(undefined);
+    if (dispatchControls.current?.sendFixes()) {
+      setFeedback(undefined);
+      const pendingRedo = returnToSortAfterRedo.current;
+      if (pendingRedo && pendingRedo.entry.asset.manifest?.source !== "repo-scratch" && !pendingRedo.entry.asset.manifest?.pruned) {
+        void applyVerdictBatch([pendingRedo.entry], "REDO", "Redo");
+      }
+    }
     else setFeedback({ message: artAgent ? "Choose an Art Agent under Send to." : "No painter is here. Check who gets it under Send to, then press the Send button below it." });
   };
   const needsButton = needsYou > 0 && onNeedsYou && (
@@ -2268,7 +2308,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Removed")}
         onBatchRestore={(entries) => void applyVerdictBatch(entries, "NEEDS_REVIEW", "Restored")}
         onBatchRedo={async (entries, note) => {
-          await applyVerdictBatch(entries, "NEEDS_REVIEW", note ? `Redo (${note})` : "Redo");
+          await applyVerdictBatch(entries, "REDO", note ? `Redo (${note})` : "Redo");
         }}
         onUndo={() => void undoLastSortAction()}
         onStartSort={startSort}
