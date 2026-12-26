@@ -3521,7 +3521,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
           }
         }
-        const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
+        const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model);
+        const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
         if (normalizeStakes(stakesRaw) === "mechanical" && (
@@ -3918,7 +3919,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
-          const found = roleNameHit(requestedProfileName, roles);
+          const found = roleNameHit(requestedProfileName, roles, { override: routeOverride });
           if (found) {
             const args = {
               lane: routeLane,

@@ -549,9 +549,10 @@ test(
 );
 
 test(
-  "H1 override: old names + aliases ignore the override label (today's walk, unchanged); no label = no change",
+  "H1 override: old names + aliases ignore the override label (today's walk, unchanged); bare Lead/Brainstorm honor it (idea-2980/2981)",
   withEnv(async () => {
-    const names = [...GOLDEN.map((g) => g.name), ...Object.keys(LEGACY_PROFILE_ALIASES)];
+    const bareCoordinators = new Set(["Lead", "Brainstorm"]);
+    const names = [...GOLDEN.map((g) => g.name), ...Object.keys(LEGACY_PROFILE_ALIASES)].filter((n) => !bareCoordinators.has(n));
     for (const caps of [[], [C]]) {
       const h = harness({ cappedProviders: capMap(caps) });
       try {
@@ -564,6 +565,13 @@ test(
             assert.deepEqual(landed(out), todayHook(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
             assert.doesNotMatch(String(out.labels[ROUTE_LABEL]), /reason=override/, name);
           }
+        }
+        // idea-2980/2981: bare Lead / Brainstorm with an explicit override honor the pin (not dropped to legacy walk).
+        for (const name of bareCoordinators) {
+          const out = await h.spawn({ provider: "claude" }, { labels: LABELS(name, { stakes: "normal", ...OV(A, "gemini-4-neon") }) });
+          assert.equal(landed(out).provider, A, `${name} caps=[${caps}] honors override provider`);
+          assert.equal(landed(out).model, "gemini-4-neon", `${name} caps=[${caps}] honors override model`);
+          assert.match(String(out.labels[ROUTE_LABEL]), /reason=override/, `${name} caps=[${caps}] stamps reason=override`);
         }
       } finally {
         h.stop?.();

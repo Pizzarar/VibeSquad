@@ -134,10 +134,19 @@ export function liveRoles(profiles, profilesPath) {
   return buildRolesFromProfiles(Array.isArray(profiles) ? profiles : []).roles;
 }
 
-/** A spawn hint that names a ROLE (not an old profile name or alias): {key, role}. null otherwise. */
-export function roleNameHit(hint, roles = ROLE_TABLE) {
+/** A spawn hint that names a ROLE (not an old profile name or alias): {key, role}. null otherwise.
+ * idea-2980/2981: when `override` carries an explicit provider or model, a bare legacy coordinator alias
+ * ("Lead" / "Brainstorm") also hits its role so the explicit pick reaches resolveRoute instead of being dropped. */
+export function roleNameHit(hint, roles = ROLE_TABLE, { override } = {}) {
   const found = lookupRole(hint, { roles });
-  return found && !found.legacy ? { key: found.key, role: found.role } : null;
+  if (!found) return null;
+  if (!found.legacy) return { key: found.key, role: found.role };
+  const hasOverride = Boolean(String(override?.provider ?? "").trim() || String(override?.model ?? "").trim());
+  const bare = String(hint ?? "").trim().toLowerCase();
+  if (hasOverride && found.legacy.alias && (found.key === "lead" || found.key === "brainstorm") && bare === found.key) {
+    return { key: found.key, role: found.role };
+  }
+  return null;
 }
 
 /**
@@ -258,7 +267,7 @@ export function reviewTierARefusal(name, model) {
  */
 export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, uiPhase = false, override, disallowOverrideHop = false, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowSameFamily = false, allowPair = false, authorizedReviewPins = [], profilesPath, now, lookup, advertisedModels } = {}) {
   let table = roles ?? ROLE_TABLE;
-  const found0 = roleNameHit(hint, table);
+  const found0 = roleNameHit(hint, table, { override });
   // Check owner limits before any provider walk, including a capped override.
   // A quota cap may change providers. A studio cap terminates the request.
   // idea-3135 r2 M2: presence, not truthiness (false/0/NaN are supplied refs the gate refuses).
@@ -333,7 +342,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       },
     };
   }
-  const found = roleNameHit(hint, table);
+  const found = roleNameHit(hint, table, { override });
   const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, advertisedModels, callerModel: override ? undefined : callerModel, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
   const ovModelRaw = String(override?.model ?? "").trim();
   const pinCovered = (model) => reviewPinCovers(authorizedReviewPins, model);
@@ -859,7 +868,7 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  */
 export function roleSpawnConfig(name, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, uiPhase, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowPair = false, now = Date.now() } = {}) {
   const roles = liveRoles(profiles, profilesPath);
-  const found = roleNameHit(name, roles);
+  const found = roleNameHit(name, roles, { override });
   if (!found) return null;
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
   const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: found.key, now, softThreshold, softThresholds, env });
