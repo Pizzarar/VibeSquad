@@ -8,7 +8,7 @@
 // written through csv_safe, rows written by Python's csv.writer (QUOTE_MINIMAL, "\n" line ends, UTF-8 BOM). Only the
 // rows we mark are re-serialized; every other byte of the file is kept, so a mark never reflows the sheet.
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit, defaultBranch } from "./git-read.mjs";
@@ -447,15 +447,424 @@ async function commitIn(wt, branch, { reason = "" } = {}) {
   return { committed: await git(wt, ["rev-parse", "HEAD"]), subject, counts: n, lost: lost.length, write: w.missing ? "missing" : "ok", pending: 0 };
 }
 
+export const APPLY_TOOL_TIMEOUT_MS = 60_000;
+export const APPLY_TOOL_MAX_OUTPUT = 64 * 1024;
+
+/**
+ * Run a project tool with an argument list (no shell), a strict timeout, and an output byte cap.
+ * Drains stdout/stderr past the cap so the child never blocks on a full pipe.
+ */
+export function runReviewTool(cwd, args, { pythons = ["python3", "python"], timeoutMs = APPLY_TOOL_TIMEOUT_MS, maxOutputBytes = APPLY_TOOL_MAX_OUTPUT } = {}) {
+  return new Promise((resolve) => {
+    const tryAt = (k) => {
+      if (k >= pythons.length) return resolve({ ok: false, missing: true, timedOut: false, truncated: false, code: null, out: "" });
+      const child = spawn(pythons[k], args, { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      const chunks = [];
+      let bytes = 0;
+      let truncated = false;
+      let timedOut = false;
+      let settled = false;
+      let killTimer = null;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(killTimer);
+        resolve(res);
+      };
+      const onData = (buf) => {
+        if (bytes >= maxOutputBytes) { truncated = true; return; }
+        const remain = maxOutputBytes - bytes;
+        if (buf.length > remain) {
+          chunks.push(buf.subarray(0, remain));
+          bytes = maxOutputBytes;
+          truncated = true;
+        } else {
+          chunks.push(buf);
+          bytes += buf.length;
+        }
+      };
+      child.stdout?.on("data", onData);
+      child.stderr?.on("data", onData);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1500);
+        killTimer.unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+      child.on("error", (err) => {
+        if (err && err.code === "ENOENT") {
+          clearTimeout(timer);
+          clearTimeout(killTimer);
+          settled = true;
+          return tryAt(k + 1);
+        }
+        finish({ ok: false, missing: false, timedOut, truncated, code: null, out: Buffer.concat(chunks).toString("utf8") || String(err?.message ?? err) });
+      });
+      child.on("close", (code) => {
+        const out = Buffer.concat(chunks).toString("utf8");
+        finish({ ok: !timedOut && code === 0, missing: false, timedOut, truncated, code: typeof code === "number" ? code : null, out });
+      });
+    };
+    tryAt(0);
+  });
+}
+
+const stripStoryTodo = (s) => String(s ?? "").replace(/^STORY-TODO:\s*/, "");
+
+/** Count OWNER-OK rows in a sheet that carry an edit ready for review_pack --apply. */
+export function countApplyable(text) {
+  const { header, records } = splitRecords(text);
+  let count = 0;
+  for (const rec of records) {
+    const r = toObj(header, rec.cells);
+    const st = csvUnsafe(r.status).trim();
+    if (st !== "OWNER-OK") continue;
+    const rw = csvUnsafe(r.owner_rewrite).trim();
+    const cur = csvUnsafe(r.current_text);
+    if (rw !== "" || (r.source === "data" && stripStoryTodo(cur) !== cur)) count++;
+  }
+  return count;
+}
+
+const hasReviewTool = (dir) => Boolean(dir && fs.existsSync(path.join(dir, "tools/review_pack.py")));
+
+function resolveInsideWorktree(wt, rel) {
+  const relStr = String(rel ?? "").trim();
+  if (!relStr || path.isAbsolute(relStr)) return null;
+  const root = path.resolve(wt);
+  const full = path.resolve(root, relStr);
+  if (full !== root && !full.startsWith(root + path.sep)) return null;
+  if (!fs.existsSync(full)) return null;
+  try {
+    const realRoot = fs.realpathSync.native(root);
+    const realFull = fs.realpathSync.native(full);
+    if (realFull !== realRoot && !realFull.startsWith(realRoot + path.sep)) return null;
+    return realFull;
+  } catch {
+    return null;
+  }
+}
+
+function getAtPath(obj, segs) {
+  let cur = obj;
+  for (const seg of segs) {
+    if (cur == null || typeof cur !== "object") return { ok: false };
+    if (Array.isArray(cur)) {
+      if (typeof seg !== "number" || !Number.isInteger(seg) || seg < 0 || seg >= cur.length) return { ok: false };
+      cur = cur[seg];
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return { ok: false };
+      cur = cur[seg];
+    }
+  }
+  return typeof cur === "string" ? { ok: true, value: cur } : { ok: false };
+}
+
+function computeApplyDigest(head, sheetBuf, dataFileBufs) {
+  const h = createHash("sha256");
+  h.update("head\0");
+  h.update(String(head));
+  h.update("\0sheet\0");
+  h.update(sheetBuf);
+  for (const [rel, buf] of [...dataFileBufs.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    h.update("\0file\0");
+    h.update(rel);
+    h.update("\0");
+    h.update(buf);
+  }
+  return h.digest("hex");
+}
+
+function parseToolRefusals(out) {
+  const refused = [];
+  const aborted = new Map();
+  for (const rawLine of String(out ?? "").split(/\r?\n/)) {
+    const rm = /^\s*REFUSED\s+(\S+)\s+(\[.*\]):\s*(.+)$/.exec(rawLine);
+    if (rm) {
+      refused.push({ file: rm[1], dataPath: normDataPath(rm[2]), reason: rm[3].trim() });
+      continue;
+    }
+    const am = /^\s*ABORT\s+(\S+):\s*(.+)$/.exec(rawLine);
+    if (am) aborted.set(am[1], am[2].trim());
+  }
+  return { refused, aborted };
+}
+
+async function previewIn(wt, branch, toolOpts = {}) {
+  if (!hasReviewTool(wt)) {
+    return {
+      branch, exists: true, hasTool: false,
+      reason: "This project does not have tools/review_pack.py.",
+      digest: null, changes: [], skipped: [],
+      counts: { files: 0, changes: 0, skipped: 0 },
+    };
+  }
+  const sheetPath = path.join(wt, SHEET);
+  const sheetBuf = fs.readFileSync(sheetPath);
+  const sheetText = sheetBuf.toString("utf8");
+  const { header, records } = splitRecords(sheetText);
+  const changes = [];
+  const skipped = [];
+  const jsonCache = new Map(); // rel -> { ok, value, buf }
+  const dataFileBufs = new Map();
+
+  for (const rec of records) {
+    const r = toObj(header, rec.cells);
+    const st = csvUnsafe(r.status).trim();
+    if (st !== "OWNER-OK") continue;
+    const rawRewrite = csvUnsafe(r.owner_rewrite);
+    const cur = csvUnsafe(r.current_text);
+    const hasTyped = rawRewrite.trim() !== "";
+    const isTodoStrip = !hasTyped && r.source === "data" && stripStoryTodo(cur) !== cur;
+    if (!hasTyped && !isTodoStrip) continue;
+    const after = hasTyped ? stripStoryTodo(rawRewrite) : stripStoryTodo(cur);
+    const baseItem = {
+      file: String(r.file ?? ""),
+      line: String(r.line ?? ""),
+      dataPath: String(r.data_path ?? ""),
+      id: String(r.id ?? ""),
+      speaker: String(r.speaker ?? ""),
+      before: cur,
+      after,
+    };
+    if (r.source !== "data") {
+      skipped.push({ ...baseItem, reason: "Code file (not JSON data) — must be updated in code" });
+      continue;
+    }
+    let segs;
+    try {
+      segs = JSON.parse(r.data_path);
+      if (!Array.isArray(segs)) throw new Error("not array");
+    } catch {
+      skipped.push({ ...baseItem, reason: "Row has an invalid data path" });
+      continue;
+    }
+    let parsed = jsonCache.get(r.file);
+    if (!parsed) {
+      const full = resolveInsideWorktree(wt, r.file);
+      if (!full) {
+        parsed = { ok: false, reason: "Target file not found in the review worktree" };
+      } else {
+        try {
+          const buf = fs.readFileSync(full);
+          parsed = { ok: true, value: JSON.parse(buf.toString("utf8")), buf };
+        } catch {
+          parsed = { ok: false, reason: "Target file is not valid JSON" };
+        }
+      }
+      jsonCache.set(r.file, parsed);
+    }
+    if (!parsed.ok) {
+      skipped.push({ ...baseItem, reason: parsed.reason });
+      continue;
+    }
+    const found = getAtPath(parsed.value, segs);
+    if (!found.ok) {
+      skipped.push({ ...baseItem, reason: "Path not found in the data file" });
+      continue;
+    }
+    if (found.value !== cur) {
+      skipped.push({ ...baseItem, reason: "Text in the data file changed since this row was exported" });
+      continue;
+    }
+    dataFileBufs.set(r.file, parsed.buf);
+    changes.push(baseItem);
+  }
+
+  // Dry-run the project's own review tool (no --yes) so tool-specific refusals or missing python are caught before apply.
+  const dry = await runReviewTool(wt, ["tools/review_pack.py", "--apply", SHEET], toolOpts);
+  if (dry.missing) {
+    return {
+      branch, exists: true, hasTool: false,
+      reason: "Python was not found on this machine.",
+      digest: null, changes: [], skipped: [],
+      counts: { files: 0, changes: 0, skipped: 0 },
+    };
+  }
+  if (dry.timedOut) {
+    throw new MarkError("Preview timed out while running the project's review tool.", 504);
+  }
+  const { refused, aborted } = parseToolRefusals(dry.out);
+  if (refused.length || aborted.size) {
+    const refMap = new Map(refused.map((x) => [`${x.file}\0${x.dataPath}`, x.reason]));
+    const kept = [];
+    for (const ch of changes) {
+      const why = refMap.get(`${ch.file}\0${normDataPath(ch.dataPath)}`) ?? aborted.get(ch.file);
+      if (why) skipped.push({ ...ch, reason: why });
+      else kept.push(ch);
+    }
+    changes.length = 0;
+    changes.push(...kept);
+  } else if (!dry.ok) {
+    throw new MarkError(`review_pack --apply preview failed (exit ${dry.code ?? "?"}): ${tail(dry.out) || "no output"}`, 409);
+  }
+
+  const head = await git(wt, ["rev-parse", "HEAD"]);
+  const activeBufs = new Map();
+  for (const ch of changes) {
+    const b = dataFileBufs.get(ch.file);
+    if (b) activeBufs.set(ch.file, b);
+  }
+  const digest = computeApplyDigest(head, sheetBuf, activeBufs);
+  const files = [...new Set(changes.map((c) => c.file))].sort();
+  return {
+    branch,
+    exists: true,
+    hasTool: true,
+    digest,
+    changes,
+    skipped,
+    counts: { files: files.length, changes: changes.length, skipped: skipped.length },
+  };
+}
+
+async function statusEntries(wt) {
+  const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall"]);
+  if (!r.ok) return [];
+  const entries = [];
+  const parts = r.out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const file = entry.slice(3);
+    entries.push({ xy, file });
+    if (xy[0] === "R" || xy[0] === "C") i++; // skip original path in -z rename/copy
+  }
+  return entries;
+}
+
+async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
+  const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
+  if (curHead && headBefore && curHead !== headBefore) {
+    await runGit(wt, ["reset", "--hard", "-q", headBefore]);
+  } else {
+    await runGit(wt, ["reset", "-q", "HEAD"]);
+  }
+  const dirty = await statusEntries(wt);
+  const trackedToRestore = [];
+  for (const { xy, file } of dirty) {
+    if (xy === "??") {
+      if (!preUntracked.has(file)) {
+        const full = resolveInsideWorktree(wt, file);
+        if (full) fs.rmSync(full, { recursive: true, force: true });
+      }
+    } else {
+      trackedToRestore.push(file);
+    }
+  }
+  if (trackedToRestore.length) {
+    await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore]);
+  }
+  for (const [rel, buf] of savedBuffers.entries()) {
+    const root = path.resolve(wt);
+    const full = path.resolve(root, rel);
+    if (full.startsWith(root + path.sep)) {
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, buf);
+    }
+  }
+}
+
+async function applyIn(wt, branch, expectedDigest, toolOpts = {}) {
+  if (typeof expectedDigest !== "string" || !/^[0-9a-f]{64}$/.test(expectedDigest)) {
+    throw new MarkError("Preview the changes first before applying.", 400);
+  }
+  const preview = await previewIn(wt, branch, toolOpts);
+  if (!preview.hasTool) {
+    throw new MarkError(preview.reason || "This project does not have tools/review_pack.py.", 409);
+  }
+  if (preview.digest !== expectedDigest) {
+    throw new MarkError("Your edits or the game files changed after you previewed. Preview again before applying.", 409);
+  }
+  if (!preview.changes.length) {
+    throw new MarkError("There are no ready edits to put into the game files.", 409);
+  }
+
+  // Snapshot the worktree before any tool runs so rollback puts it back byte-for-byte, keeping uncommitted marks.
+  const headBefore = await git(wt, ["rev-parse", "HEAD"]);
+  const preStatus = await statusEntries(wt);
+  const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
+  const savedBuffers = new Map();
+  for (const { xy, file } of preStatus) {
+    if (xy === "??") continue;
+    const full = resolveInsideWorktree(wt, file);
+    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+  }
+  const sheetFull = resolveInsideWorktree(wt, SHEET);
+  if (sheetFull && !savedBuffers.has(SHEET)) savedBuffers.set(SHEET, fs.readFileSync(sheetFull));
+
+  try {
+    const applied = await runReviewTool(wt, ["tools/review_pack.py", "--apply", SHEET, "--yes"], toolOpts);
+    if (applied.timedOut) {
+      throw new MarkError("Putting edits into the game files timed out. Nothing was changed; your saved marks are kept.", 504);
+    }
+    if (!applied.ok) {
+      throw new MarkError(`review_pack --apply --yes failed (exit ${applied.code ?? "?"}): ${tail(applied.out) || "no output"}. Nothing was changed; your saved marks are kept.`, 409);
+    }
+
+    const written = await runReviewTool(wt, ["tools/review_pack.py", "--write"], toolOpts);
+    if (written.timedOut) {
+      throw new MarkError("Updating the review pack timed out. Nothing was changed; your saved marks are kept.", 504);
+    }
+    if (!written.ok) {
+      throw new MarkError(`review_pack --write failed (exit ${written.code ?? "?"}): ${tail(written.out) || "no output"}. Nothing was changed; your saved marks are kept.`, 409);
+    }
+
+    const previewedFiles = new Set(preview.changes.map((c) => c.file));
+    const postStatus = await statusEntries(wt);
+    const toCommit = postStatus
+      .map((e) => e.file)
+      .filter((f) => previewedFiles.has(f) || f === SHEET || f.startsWith(`${REVIEW_DIR}/`));
+    const changedDataFiles = [...new Set(toCommit.filter((f) => previewedFiles.has(f)))].sort();
+    if (!changedDataFiles.length) {
+      throw new MarkError("The review tool did not change any game files. Nothing was committed; your saved marks are kept.", 409);
+    }
+
+    await git(wt, ["add", "--", ...toCommit]);
+    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+      throw new MarkError("Nothing changed to commit. Your saved marks are kept.", 409);
+    }
+    const n = preview.changes.length;
+    const nf = changedDataFiles.length;
+    const subject = `storybook apply ${branch.replace(/^storybook\/review-/, "")}: ${n} edit${n === 1 ? "" : "s"} in ${nf} file${nf === 1 ? "" : "s"}`;
+    const body = [
+      "Applied OWNER-OK rewrites from VibeSquad Storybook on the review branch.",
+      `Changed game files: ${changedDataFiles.join(", ")}`,
+      "Ran tools/review_pack.py --apply docs/review/text_review.csv --yes and --write.",
+    ].join("\n");
+    await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
+    const committed = await git(wt, ["rev-parse", "HEAD"]);
+    return {
+      branch,
+      committed,
+      subject,
+      files: changedDataFiles,
+      allCommittedFiles: [...new Set(toCommit)].sort(),
+      appliedCount: n,
+      skippedCount: preview.skipped.length,
+      pending: await pendingRows(wt),
+    };
+  } catch (err) {
+    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    throw err;
+  }
+}
+
 export const AUTO_COMMIT_MS = 10 * 60 * 1000;
 
 /**
  * Marks API core, bound to one project repo. All writes are serialized per repo.
- *   get()          -> {branch, exists, head, pending, marks, autoCommitError?}
- *   set(marks)     -> {branch, results, pending}       (creates today's worktree on first write)
- *   commit()       -> {branch, committed, subject, counts, lost, write: "ok"|"missing"}  (a failed review_pack --write throws 409)
+ *   get()            -> {branch, exists, head, pending, marks, hasApplyTool, applyableCount, autoCommitError?}
+ *   set(marks)       -> {branch, results, pending, marks, hasApplyTool, applyableCount}
+ *   commit()         -> {branch, committed, subject, counts, lost, write: "ok"|"missing"}
+ *   previewApply()   -> {branch, exists, hasTool, digest, changes, skipped, counts, reason?}
+ *   apply(digest)    -> {branch, committed, subject, files, allCommittedFiles, appliedCount, skippedCount, pending}
  */
-export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COMMIT_MS, ...o } = {}) {
+export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COMMIT_MS, toolTimeoutMs = APPLY_TOOL_TIMEOUT_MS, toolMaxOutputBytes = APPLY_TOOL_MAX_OUTPUT, pythons, ...o } = {}) {
+  const toolOpts = { timeoutMs: toolTimeoutMs, maxOutputBytes: toolMaxOutputBytes, ...(pythons ? { pythons } : {}) };
   const session = () => sessions.get(lockKey(repo));
   // Auto-commit commits whatever branch the session resolves to when it fires (after midnight that is still the branch
   // the marks were written on), and keeps its failure for the next get() so the owner sees it.
@@ -479,12 +888,19 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       const s = session();
       if (!ses.path) {
         if (s) s.autoError = null;
-        return { branch: ses.branch, exists: false, head: null, pending: 0, marks: [] };
+        return { branch: ses.branch, exists: false, head: null, pending: 0, marks: [], hasApplyTool: hasReviewTool(repo), applyableCount: 0 };
       }
       const pending = await pendingRows(ses.path);
       if (!pending && s) s.autoError = null;
       const ae = autoError();
-      return { branch: ses.branch, exists: true, head: await git(ses.path, ["rev-parse", "HEAD"]), pending, marks: listMarks(readSheet(ses.path)), ...(ae ? { autoCommitError: ae } : {}) };
+      const sheetText = readSheet(ses.path);
+      return {
+        branch: ses.branch, exists: true, head: await git(ses.path, ["rev-parse", "HEAD"]),
+        pending, marks: listMarks(sheetText),
+        hasApplyTool: hasReviewTool(ses.path),
+        applyableCount: countApplyable(sheetText),
+        ...(ae ? { autoCommitError: ae } : {}),
+      };
     }),
     set: (marks) => {
       if (!Array.isArray(marks) || !marks.length) return Promise.reject(new MarkError("marks must be a non-empty array"));
@@ -506,7 +922,13 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
         const s = session();
         if (s) s.autoError = null;
         schedule();
-        return { branch: ses.branch, results: res.results, changed: res.changed, pending: await pendingRows(ses.path), marks: listMarks(res.text), created: ses.created, baseline: ses.baseline ?? null };
+        return {
+          branch: ses.branch, results: res.results, changed: res.changed,
+          pending: await pendingRows(ses.path), marks: listMarks(res.text),
+          hasApplyTool: hasReviewTool(ses.path),
+          applyableCount: countApplyable(res.text),
+          created: ses.created, baseline: ses.baseline ?? null,
+        };
       });
     },
     commit: () => locked(repo, async () => {
@@ -515,6 +937,26 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       if (!ses.path) { if (s) s.autoError = null; return { branch: ses.branch, committed: null, pending: 0 }; }
       clearTimeout(s?.timer);
       const out = { branch: ses.branch, ...(await commitIn(ses.path, ses.branch)) };
+      if (s) s.autoError = null;
+      return out;
+    }),
+    previewApply: () => locked(repo, async () => {
+      const ses = await ensureSession(repo, { ...o, now: now(), create: false });
+      if (!ses.path) {
+        return {
+          branch: ses.branch, exists: false, hasTool: hasReviewTool(repo),
+          digest: null, changes: [], skipped: [],
+          counts: { files: 0, changes: 0, skipped: 0 },
+        };
+      }
+      return previewIn(ses.path, ses.branch, toolOpts);
+    }),
+    apply: (digest) => locked(repo, async () => {
+      const ses = await ensureSession(repo, { ...o, now: now(), create: false });
+      if (!ses.path) throw new MarkError("No active review session.", 409);
+      const s = session();
+      clearTimeout(s?.timer);
+      const out = await applyIn(ses.path, ses.branch, digest, toolOpts);
       if (s) s.autoError = null;
       return out;
     }),

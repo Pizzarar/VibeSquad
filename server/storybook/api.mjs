@@ -360,8 +360,8 @@ export function handleStorybookRoute(req, res, deps = {}) {
   return true;
 }
 
-// ── V6 owner marks: GET /api/storybook/:p/marks, POST /api/storybook/:p/marks, POST /api/storybook/:p/marks/commit ──
-const MARKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/marks(\/commit)?\/?$/;
+// ── V6 owner marks: GET/POST /api/storybook/:p/marks, POST .../commit, .../apply-preview, .../apply ──
+const MARKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/marks(\/(?:commit|apply-preview|apply))?\/?$/;
 const MARKS_BODY_MAX = 2 * 1024 * 1024;
 const marksApis = new Map(); // repoPath -> marksFor(repo)
 
@@ -405,8 +405,8 @@ export function handleStorybookMarksRoute(req, res, deps = {}) {
     res.setHeader("cache-control", "no-store");
     res.end(JSON.stringify(body));
   };
-  const isCommit = Boolean(m[2]);
-  const allowed = isCommit ? ["POST"] : ["GET", "POST"];
+  const sub = m[2] ?? "";
+  const allowed = sub ? ["POST"] : ["GET", "POST"];
   if (!allowed.includes(req.method)) { res.setHeader("allow", allowed.join(", ")); send(405, { error: "method not allowed" }); return true; }
   let repoPath = null;
   (async () => {
@@ -421,7 +421,12 @@ export function handleStorybookMarksRoute(req, res, deps = {}) {
       const out = await api.get();
       return out?.autoCommitError ? { ...out, autoCommitError: scrubPaths(out.autoCommitError, repoPath) } : out;
     }
-    if (isCommit) return api.commit();
+    if (sub === "/commit") return api.commit();
+    if (sub === "/apply-preview") return api.previewApply();
+    if (sub === "/apply") {
+      const body = await readJsonBody(req, 16384);
+      return api.apply(body?.digest);
+    }
     const body = await readJsonBody(req);
     return api.set(body?.marks);
   })().then((out) => send(200, out), (e) => {

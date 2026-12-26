@@ -236,3 +236,51 @@ test("V7 minor 5: first mark of a session shows 'Setting up…' on MarksBar and 
   assert.match(css, /\.sb-root \.sb-mbtn\.sb-mbtn-busy\b/);
   assert.match(css, /\.sb-root \.sb-marksbar-starting\b/);
 });
+
+test("sb-apply-to-game client: button gating, plain summaries, modal markup, and >=12px CSS", () => {
+  // Disabled with plain reasons when no session, no tool, or 0 ready edits
+  const noSession = M.applyButtonState({ exists: false, hasApplyTool: true, applyableCount: 0, marks: [] }, false, false);
+  assert.equal(noSession.disabled, true);
+  assert.match(noSession.reason, /Start a review/);
+
+  const noTool = M.applyButtonState({ exists: true, hasApplyTool: false, applyableCount: 2, marks: [] }, false, false);
+  assert.equal(noTool.disabled, true);
+  assert.match(noTool.reason, /no review tool/i);
+
+  const nothingReady = M.applyButtonState({ exists: true, hasApplyTool: true, applyableCount: 0, marks: [] }, false, false);
+  assert.equal(nothingReady.disabled, true);
+  assert.match(nothingReady.reason, /No approved edits/);
+
+  const ready = M.applyButtonState({ exists: true, hasApplyTool: true, applyableCount: 2, marks: [] }, false, false);
+  assert.equal(ready.disabled, false);
+  assert.equal(ready.count, 2);
+
+  // Preview heading and post-apply summary plainly state files, side branch, and not in main game yet
+  assert.equal(
+    M.applyPreviewHeading({ branch: "storybook/review-2026-12-26", counts: { files: 1, changes: 2, skipped: 0 } }),
+    "2 edits in 1 game file on side branch storybook/review-2026-12-26",
+  );
+  const summary = M.applyResultSummary({
+    branch: "storybook/review-2026-12-26",
+    committed: "1234567890abcdef",
+    subject: "storybook apply",
+    files: ["data/questlines.json", "data/traders.json"],
+    appliedCount: 2,
+    skippedCount: 0,
+    pending: 0,
+  });
+  assert.match(summary, /data\/questlines\.json, data\/traders\.json/);
+  assert.match(summary, /side branch storybook\/review-2026-12-26/);
+  assert.match(summary, /not in the main game yet/i);
+
+  // UI contains the required button label, preview modal, and CSS has no font-size under 12px
+  const tsx = fs.readFileSync(new URL("../src/StorybookMarks.tsx", import.meta.url), "utf8");
+  assert.match(tsx, /Put edits into the game files/);
+  assert.match(tsx, /data-testid="sb-apply-modal"/);
+  assert.match(tsx, /data-testid="sb-apply-confirm"/);
+  assert.match(tsx, /data-testid="sb-apply-result"/);
+  const applyCss = fs.readFileSync(new URL("../src/StorybookApply.css", import.meta.url), "utf8");
+  for (const m of applyCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
+    assert.ok(Number(m[1]) >= 12, `font-size ${m[1]}px must be at least 12px`);
+  }
+});
