@@ -49,7 +49,8 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, coversFull, coversServer, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { runnerRestartNeeded } from "./runner-closure.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -160,6 +161,7 @@ export const FIRING_DRAIN_MAX_MS = 15 * 60_000;
 export function requestHoldsDrain(req, now = Date.now()) {
   if (!req || TERMINAL.has(req.state)) return false;
   if (req.state === "queued" || req.state === "chained") return false; // idea-674: nothing is held (no drain, no asks) before the window opens
+  if (req.mode === "server-only") return false; // Calm Restarts U3: zero-drain server-only fast path never holds runner drain
   if (req.state !== "firing") return true;
   if (req.launch) return false;
   const fired = Date.parse(req.firedAt ?? "");
@@ -270,7 +272,7 @@ export function suiteStartBlocker(home, now = Date.now()) {
  * or "owner"; team/lane are where restart-feedback lines are logged.
  * Returns the affected request, including a chained successor when the current tip is frozen.
  */
-export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", window = false, urgent = false, reason = "", windows, now = Date.now(), env = process.env, stamp = undefined } = {}) {
+export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", window = false, urgent = false, forceFull = false, reason = "", windows, now = Date.now(), env = process.env, stamp = undefined } = {}) {
   if (scope !== "all" && scope !== "team") throw new Error("vs restart request: scope must be all or team");
   const t = String(tip ?? "").trim();
   if (!TIP_RE.test(t)) throw new Error(`vs restart request: <tip> must be a commit or branch name (letters, digits, . _ / -), got ${JSON.stringify(String(tip ?? ""))}`);
@@ -278,6 +280,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
   if (!Number.isInteger(min) || min < 1 || min > MAX_DEADLINE_MIN) throw new Error(`vs restart request: --deadline must be whole minutes, 1-${MAX_DEADLINE_MIN}`);
   const need = String(needs ?? "").trim();
   if (need && !/^[\w,.\s-]{1,120}$/.test(need)) throw new Error("vs restart request: --needs takes Live-Needs tokens (e.g. server-restart,runner-restart)");
+  const wantForceFull = Boolean(forceFull);
   // idea-1370 / idea-1406 / Calm Restarts S3 (RC1): if the runtime build-stamp commit differs from the requested tip,
   // mark `req.autoBuild = true` (never mutating `req.needs`) so the restart never fires on a stale runtime while keeping
   // caller-declared `req.needs` distinguishable from auto-triggered builds.
@@ -301,9 +304,10 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     }
     // idea-2631: a second request for the same target commit already being restarted to (ready/firing)
     // joins the in-flight request instead of chaining a second full drain, unless it needs more (build,
-    // runner-restart, wider scope) or targets a different commit.
+    // runner-restart, wider scope, or --force-full over an in-flight server-only) or targets a different commit.
     const buildCovered = !autoBuild || needsBuild(current?.needs) || Boolean(current?.autoBuild);
-    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && buildCovered && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
+    const modeCovered = !wantForceFull || current?.mode !== "server-only";
+    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && buildCovered && modeCovered && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
       recordExtraRequester(current, by);
       event(current, at, `joined by ${by} (same tip ${t}, already ${current.state})`);
       if (why) event(current, at, `reason from ${by} for ${t}: ${why}`);
@@ -312,7 +316,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     const cooldown = window || urgent ? null : cooldownEnd(doc.lastSuccessfulFinishedAt, now);
     let req = chain ? current.next : active ? current : null;
     if (req) {
-      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, autoBuild, scope, at });
+      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, autoBuild, forceFull: wantForceFull, scope, at });
       const holdingCooldown = !urgent && (cooldown !== null || now < Date.parse(req.cooldownUntil));
       if (req.state === "queued" && !window && !holdingCooldown) {
         req.promotedAt = at;
@@ -334,7 +338,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
       req = {
         id: `rr-${at.replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(2).toString("hex")}`,
         tip: t, tips: [t], requestedBy: by, team: String(team ?? ""), lane: String(lane ?? ""),
-        needs: need, ...(autoBuild ? { autoBuild: true } : {}), scope, createdAt: at, deadlineMin: min,
+        needs: need, ...(autoBuild ? { autoBuild: true } : {}), ...(wantForceFull ? { forceFull: true } : {}), scope, createdAt: at, deadlineMin: min,
         asked: {}, drained: {}, gone: {}, held: null,
         urgent: !window, // legacy JSON field for immediate requests
       };
@@ -421,7 +425,7 @@ function recordExtraRequester(req, by) {
   if (!req.requesters.includes(by)) req.requesters.push(by);
 }
 
-function foldInto(cur, { tip, by, team, needs, autoBuild = false, scope, at }) {
+function foldInto(cur, { tip, by, team, needs, autoBuild = false, forceFull = false, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
   if (!cur.tips.includes(tip)) cur.tips.push(tip);
@@ -429,9 +433,10 @@ function foldInto(cur, { tip, by, team, needs, autoBuild = false, scope, at }) {
   recordExtraRequester(cur, by);
   const merged = mergeNeeds(cur.needs, needs);
   if (autoBuild && !needsBuild(merged)) cur.autoBuild = true;
+  if (forceFull) cur.forceFull = true;
   const widen = cur.scope === "team" && (scope === "all" || (team && team !== cur.team));
   if (widen) cur.scope = "all";
-  event(cur, at, `tip ${tip} folded in by ${by}${tip === before ? " (same tip)" : ` (was ${before})`}${merged !== cur.needs ? `, needs now ${merged}` : ""}${widen ? ", scope widened to all Squads" : ""}`);
+  event(cur, at, `tip ${tip} folded in by ${by}${tip === before ? " (same tip)" : ` (was ${before})`}${merged !== cur.needs ? `, needs now ${merged}` : ""}${forceFull ? ", force-full" : ""}${widen ? ", scope widened to all Squads" : ""}`);
   cur.needs = merged;
 }
 
@@ -442,7 +447,7 @@ export function abortRestartRequest(home, { by = "owner", reason = "", now = Dat
     if (!cur || TERMINAL.has(cur.state)) throw Object.assign(new Error("vs restart abort: no open restart request."), { code: "NONE", status: 409 });
     // idea-673: the CLI then aborts the fired script if it is still in its idle wait (controlWaitingScript).
     if (cur.state === "firing") throw Object.assign(new Error(`vs restart abort: ${cur.id} already fired vs restart at ${cur.firedAt}; it cannot be called back.`), { code: "FIRING", status: 409, req: cur });
-    abort(cur, iso(now), `aborted by ${by}${reason ? `: ${clean(reason, 200)}` : ""}`);
+    finishRequest(doc, cur, { state: "aborted", reason: `aborted by ${by}${reason ? `: ${clean(reason, 200)}` : ""}` }, { now, notify: false });
     return cur;
   });
 }
@@ -822,15 +827,126 @@ function planLeadWake(active, agent, verifiedTip, now, policy) {
   return { labels, context };
 }
 
-function abort(req, at, reason) {
-  if (req.next) {
-    abort(req.next, at, `cancelled because ${req.id} aborted`);
-    event(req, at, `cancelled chained restart ${req.next.id} (tip ${req.next.tip})`);
+/**
+ * Calm Restarts S5 (RC2): single terminal transition for every `state = "done"` and `state = "aborted"` in this module.
+ * - For `"done"`: requires a successful result record (never persists `done` before its result exists), runs stamp
+ *   verification + `reconcileRestartWithWork`, respects `reconcileFailed` (commitment reconciliation guard), updates
+ *   `doc.lastSuccessfulFinishedAt`, atomically promotes `req.next`, and calls `notifyClosed`.
+ * - For `"aborted"`: records optional `outcome.result`, cancels any chained `req.next` recursively via `finishRequest`,
+ *   sets `abortedAt`/`abortReason`, and calls `notifyClosed` (unless `notify: false`, e.g. CLI abort before loop tick).
+ */
+export function finishRequest(doc, req, outcome, ctx = {}) {
+  const {
+    now = Date.now(),
+    actions = [],
+    asleep = null,
+    leads = null,
+    requesterWatched = false,
+    requester = true,
+    notify = true,
+    stamp = null,
+    workRecords = [],
+    reconcileFailed = false,
+  } = ctx;
+  const at = iso(now);
+  const targetState = outcome?.state;
+
+  if (targetState === "done") {
+    if (reconcileFailed) {
+      return { actions, successor: null, blocked: "reconcile-failed" };
+    }
+    const r = outcome?.result;
+    if (!r || typeof r !== "object" || r.ok !== true) {
+      return finishRequest(doc, req, {
+        state: "aborted",
+        reason: "cannot complete restart without a successful result record",
+      }, ctx);
+    }
+    // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
+    // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
+    // to the synced sha instead of re-resolving local refs at done time.
+    const workCheck = reconcileRestartWithWork(req, workRecords, { stamp });
+    if (workCheck.stampMismatch) {
+      const got = workCheck.stampCommit.slice(0, 7);
+      const want = workCheck.expectedTip.slice(0, 7);
+      return finishRequest(doc, req, {
+        state: "aborted",
+        result: {
+          file: r.file ?? null,
+          ok: false,
+          degraded: true,
+          stampCommit: workCheck.stampCommit,
+          expectedTip: workCheck.expectedTip,
+          finishedAt: r.finishedAt ?? null,
+        },
+        reason: `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`,
+      }, ctx);
+    }
+    if (!workCheck.ok) {
+      const details = cleanHead(workCheck.mismatches.map(w => w.workId + "=" + (w.verificationSha || "missing")).join(", "), 600);
+      return finishRequest(doc, req, {
+        state: "aborted",
+        result: { ...workCheck, file: r.file ?? null, degraded: true, finishedAt: r.finishedAt ?? null },
+        reason: `${DONE_TEXT} FAILED (work verificationSha mismatch: ${details}; tip ${workCheck.expectedTip}, stamp ${workCheck.stampCommit ?? "missing"})`,
+      }, ctx);
+    }
+    // Never persist `done` before its result record is populated on `req`.
+    req.result = {
+      file: r.file ?? null,
+      ok: true,
+      finishedAt: r.finishedAt ?? null,
+      ...(typeof r.mode === "string" ? { mode: r.mode } : {}),
+      ...(typeof r.serverRestarted === "boolean" ? { serverRestarted: r.serverRestarted } : {}),
+      ...(typeof r.runnerRestarted === "boolean" ? { runnerRestarted: r.runnerRestarted } : {}),
+    };
+    // idea-1856: leads the script's D3 done broadcast reached (scripts/restart-runtime.mjs doneBroadcast) are not told twice.
+    const told = (Array.isArray(r.doneBroadcast?.sent) ? r.doneBroadcast.sent : []).filter((x) => x?.ok && x.leadId).map((x) => String(x.leadId));
+    if (told.length) req.result.doneBroadcastLeads = told;
+    req.state = "done";
+    req.doneAt = at;
+    event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
+    if (doc && Number.isFinite(Date.parse(req.result?.finishedAt))) {
+      doc.lastSuccessfulFinishedAt = req.result.finishedAt;
+    }
+    // Commit both sides of the handoff under the same lock. A crash leaves either the firing
+    // parent with its successor or the successor as current, ready to start after any cooldown.
+    let successor = null;
+    if (doc && req.next) {
+      successor = req.next;
+      delete req.next;
+      archive(doc);
+      doc.current = successor;
+      // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
+      successor.previousResult = req.result?.file ?? null;
+      successor.chainedAt = successor.createdAt;
+      successor.createdAt = at;
+      const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, now);
+      if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", now);
+      else {
+        startDrain(successor, now);
+        event(successor, at, `draining after ${req.id} completed`);
+      }
+    }
+    if (notify !== false) notifyClosed(req, at, actions, asleep, leads, { requesterWatched, requester });
+    return { actions, successor };
   }
-  req.state = "aborted";
-  req.abortedAt = at;
-  req.abortReason = reason;
-  event(req, at, reason);
+
+  if (targetState === "aborted") {
+    const reason = String(outcome?.reason ?? "aborted");
+    if (outcome?.result !== undefined) req.result = outcome.result;
+    if (req.next) {
+      finishRequest(null, req.next, { state: "aborted", reason: `cancelled because ${req.id} aborted` }, { now, notify: false });
+      event(req, at, `cancelled chained restart ${req.next.id} (tip ${req.next.tip})`);
+    }
+    req.state = "aborted";
+    req.abortedAt = at;
+    req.abortReason = reason;
+    event(req, at, reason);
+    if (notify !== false) notifyClosed(req, at, actions, asleep, leads, { requesterWatched, requester });
+    return { actions, successor: null };
+  }
+
+  throw new Error(`finishRequest: unsupported terminal state ${JSON.stringify(targetState)}`);
 }
 const leadName = (l) => `${l.lane} lead ${l.leadId}${l.title ? ` (${l.title})` : ""}`;
 const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => (w.pid != null ? `pid ${w.pid}: ${w.cmd}` : w.cmd)).join(", ")})` : h.agentId)).join(", ");
@@ -869,20 +985,25 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS, deferFire = false } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS, deferFire = false, doc = null, onSuccessor = null, reconcileFailed = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
   req.drained ??= {};
   req.gone ??= {};
+  const finishCtx = () => ({ now, actions, asleep, leads, requesterWatched, stamp, workRecords, reconcileFailed });
+  const finish = (outcome) => {
+    const res = finishRequest(doc, req, outcome, finishCtx());
+    if (res.successor && typeof onSuccessor === "function") onSuccessor(res.successor);
+    return actions;
+  };
   const close = () => notifyClosed(req, at, actions, asleep, leads, { requesterWatched });
   if (TERMINAL.has(req.state)) return close();
   if (req.state === "queued") {
     // Nothing happens before the scheduled time: no asks, held list or running deadline.
     const win = Date.parse(queuedUntil(req) ?? "");
     if (!Number.isFinite(win)) {
-      abort(req, at, `queued request has no valid ${req.cooldownUntil ? "cooldownUntil" : "windowAt"}: nothing was asked, nothing fired; request again`);
-      return close();
+      return finish({ state: "aborted", reason: `queued request has no valid ${req.cooldownUntil ? "cooldownUntil" : "windowAt"}: nothing was asked, nothing fired; request again` });
     }
     if (now < win) return actions;
     const min = Number.isInteger(req.deadlineMin) && req.deadlineMin >= 1 ? req.deadlineMin : DEFAULT_DEADLINE_MIN;
@@ -911,8 +1032,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       }
       req.suite = suite;
       if (now >= Date.parse(req.deadline)) {
-        abort(req, at, `deadline passed with ${suiteDescription(suite)} still running, nothing fired`);
-        return close();
+        return finish({ state: "aborted", reason: `deadline passed with ${suiteDescription(suite)} still running, nothing fired` });
       }
       if (req.state === "ready") return actions;
     } else delete req.suite;
@@ -926,8 +1046,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       }
       req.conferences = liveConfs;
       if (now >= Date.parse(req.deadline)) {
-        abort(req, at, `deadline passed with ${conferenceDescription(liveConfs)} still running, nothing fired`);
-        return close();
+        return finish({ state: "aborted", reason: `deadline passed with ${conferenceDescription(liveConfs)} still running, nothing fired` });
       }
       if (req.state === "ready") return actions;
     } else delete req.conferences;
@@ -1061,8 +1180,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     const past = now >= Date.parse(req.deadline);
     if (req.state === "requested") {
       if (!past) return actions;
-      abort(req, at, "deadline passed before the runner listed any lead: no drain asks went out, nothing fired");
-      return close();
+      return finish({ state: "aborted", reason: "deadline passed before the runner listed any lead: no drain asks went out, nothing fired" });
     }
     const pend = pendingLeads(req);
     const deferredRemaining = Object.entries(req.asked).some(([id, a]) => a.askDeferred && !req.drained[id] && !req.gone[id]);
@@ -1117,52 +1235,44 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
 
   if (req.state === "firing") {
     if (req.launch && req.launch.ok === false) {
-      abort(req, at, `vs restart did not launch: ${req.launch.error}`);
-    } else {
-      const fired = Date.parse(req.firedAt ?? "") || now;
-      const r = matchingResult(results, req, now);
-      if (r?.ok) {
-        // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
-        // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
-        // to the synced sha instead of re-resolving local refs at done time.
-        const workCheck = reconcileRestartWithWork(req, workRecords, { stamp });
-        if (workCheck.stampMismatch) {
-          const got = workCheck.stampCommit.slice(0, 7);
-          const want = workCheck.expectedTip.slice(0, 7);
-          req.result = {
+      return finish({ state: "aborted", reason: `vs restart did not launch: ${req.launch.error}` });
+    }
+    const fired = Date.parse(req.firedAt ?? "") || now;
+    const r = matchingResult(results, req, now);
+    if (r?.ok) {
+      if (!resultCoversRequest(r, req)) {
+        const want = effectiveRequestMode(req);
+        const got = typeof r.mode === "string" ? r.mode : "unknown";
+        return finish({
+          state: "aborted",
+          result: {
             file: r.file ?? null,
             ok: false,
-            degraded: true,
-            stampCommit: workCheck.stampCommit,
-            expectedTip: workCheck.expectedTip,
+            mode: got,
+            ...(typeof r.serverRestarted === "boolean" ? { serverRestarted: r.serverRestarted } : {}),
+            ...(typeof r.runnerRestarted === "boolean" ? { runnerRestarted: r.runnerRestarted } : {}),
             finishedAt: r.finishedAt ?? null,
-          };
-          abort(req, at, `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`);
-        } else if (!workCheck.ok) {
-          req.result = { ...workCheck, file: r.file ?? null, degraded: true, finishedAt: r.finishedAt ?? null };
-          const details = cleanHead(workCheck.mismatches.map(w => w.workId + "=" + (w.verificationSha || "missing")).join(", "), 600);
-          abort(req, at, `${DONE_TEXT} FAILED (work verificationSha mismatch: ${details}; tip ${workCheck.expectedTip}, stamp ${workCheck.stampCommit ?? "missing"})`);
-        } else {
-          req.state = "done";
-          req.doneAt = at;
-          req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
-          // idea-1856: leads the script's D3 done broadcast reached (scripts/restart-runtime.mjs doneBroadcast) are not told twice.
-          const told = (Array.isArray(r.doneBroadcast?.sent) ? r.doneBroadcast.sent : []).filter((x) => x?.ok && x.leadId).map((x) => String(x.leadId));
-          if (told.length) req.result.doneBroadcastLeads = told;
-          event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
-        }
-      } else if (r) {
-        req.result = { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null };
-        abort(req, at, r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
-          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`);
-      } else if (progress && progress.alive === false) {
-        // idea-653: the script that ran this fire has exited and left no result (a crash, a kill): nothing will finish it.
-        abort(req, at, `the vs restart script (pid ${progress.pid}) exited without a result (last phase: ${progress.phase ?? "?"} at ${progress.at ?? "?"}); nothing was restarted after that point. See its log in ~/.vibesquad/logs, then request again`);
-      } else if (now - fired > FIRING_TIMEOUT_MS) {
-        abort(req, at, `no restart result within ${FIRING_TIMEOUT_MS / 3600_000}h of the fire`);
+          },
+          reason: `restart result ${r.file ? path.basename(r.file) : "(inline)"} (mode ${got}) does not cover ${want} restart`,
+        });
       }
+      return finish({ state: "done", result: r });
     }
-    if (TERMINAL.has(req.state)) return close();
+    if (r) {
+      return finish({
+        state: "aborted",
+        result: { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null },
+        reason: r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
+          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`,
+      });
+    }
+    if (progress && progress.alive === false) {
+      // idea-653: the script that ran this fire has exited and left no result (a crash, a kill): nothing will finish it.
+      return finish({ state: "aborted", reason: `the vs restart script (pid ${progress.pid}) exited without a result (last phase: ${progress.phase ?? "?"} at ${progress.at ?? "?"}); nothing was restarted after that point. See its log in ~/.vibesquad/logs, then request again` });
+    }
+    if (now - fired > FIRING_TIMEOUT_MS) {
+      return finish({ state: "aborted", reason: `no restart result within ${FIRING_TIMEOUT_MS / 3600_000}h of the fire` });
+    }
   }
   return actions;
 }
@@ -1374,10 +1484,15 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   const when = req.state === "chained" ? `drains after ${req.afterId} succeeds${req.bypassCooldown ? "" : " and its cooldown ends"}, deadline ${req.deadlineMin} min from drain start` : queued
     ? `${queueLabel(req)} ${queuedUntil(req)} (${windowCountdown(queuedUntil(req), now)}), drain deadline ${req.deadlineMin} min after the ${req.cooldownUntil ? "cooldown ends" : "window opens"}`
     : `deadline ${req.deadline}${TERMINAL.has(req.state) ? "" : ` (${mins(req.deadline) >= 0 ? `in ${mins(req.deadline)} min` : `${-mins(req.deadline)} min ago`})`}`;
-  const lines = [`restart request ${req.id}: ${req.state} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, by ${req.requestedBy}${req.scope === "team" ? `, ${req.team} Squad only` : ", all Squads"}, created ${req.createdAt}, ${when})`];
+  const modeTag = req.mode ? `, mode ${req.mode}` : req.forceFull ? ", force-full" : "";
+  const lines = [`restart request ${req.id}: ${req.state} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}${modeTag}, by ${req.requestedBy}${req.scope === "team" ? `, ${req.team} Squad only` : ", all Squads"}, created ${req.createdAt}, ${when})`];
+  if (req.state === "chained") lines.push(`  chained: abort or failure of ${req.afterId} cancels this request`);
   if (queued) lines.push(`  queued: no lead is asked and the runner holds nothing until the ${req.cooldownUntil ? "cooldown ends" : "window opens"} (vs restart abort cancels it; request again with --urgent to drain now)`);
   if (Array.isArray(req.tips) && req.tips.length > 1) lines.push(`  batched tips: ${req.tips.join(", ")} (restarting to ${req.tip})`);
   if (req.reason || req.urgentReason) lines.push(`  reason: ${req.reason || req.urgentReason}`);
+  if (req.mode === "server-only") lines.push("  mode: server-only (zero-drain fast path; runner stays live, no lead drain asks)");
+  else if (req.mode === "full" && req.modeReason) lines.push(`  mode: full (${req.modeReason})`);
+  else if (!req.mode && req.forceFull) lines.push("  mode: full (--force-full)");
   if (req.next) lines.push(`  next: ${req.next.id} (${req.next.state}, tip ${req.next.tip}, needs ${req.next.needs || "none"})`);
   if (req.promotedAt) lines.push(`  promoted from ${req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `the ${req.windowAt} window`} at ${req.promotedAt}`);
   else if (req.cooldownUntil && req.requestedAt) lines.push(`  cooldown ended at ${req.cooldownUntil}; drain started ${req.requestedAt}`);
@@ -1399,18 +1514,22 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.held?.gone?.length) lines.push(`  held by a gone owner (counted drainable): ${req.held.gone.map((u) => `${heldLine([u])} (${u.reason})`).join("; ")}`);
   if (req.held?.unresolved?.length) lines.push(`  held with no lead resolved: ${req.held.unresolved.map((u) => `${heldLine([u])} (${u.reason})`).join("; ")}`);
   // idea-674 review L1: a queued request reads no held list by design (held stays null until the window opens).
-  if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained") lines.push("  runner held list: unknown (runner unreachable or older)");
+  // Calm Restarts U3: a server-only request skips runner drain and lead asks by design (held stays null).
+  if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained" && req.mode !== "server-only") lines.push("  runner held list: unknown (runner unreachable or older)");
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
-  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
+  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs before drain/classification");
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
-  if (req.result?.file) lines.push(`  result: ${req.result.file}`);
+  if (req.result?.file) lines.push(`  result: ${req.result.file}${req.result.mode ? ` (mode ${req.result.mode})` : ""}`);
   if (req.wake) {
     const reasons = formatSkippedReasons(req.wake.skipped);
     lines.push(`  wake: ${(req.wake.woken ?? []).length} woken, ${(req.wake.skipped ?? []).length} skipped${reasons ? ` (${reasons})` : ""}`);
   }
   if (req.abortReason) lines.push(`  aborted: ${req.abortReason}`);
+  if (req.state === "aborted" && !req.notifiedAt) {
+    lines.push(Object.keys(req.asked ?? {}).length ? "  abort notice: the server tells the asked leads to lift their hold" : "  abort notice: no lead had been asked yet, so none is messaged");
+  }
   for (const e of (req.events ?? []).slice(-6)) lines.push(`  ${e.at}  ${e.text}`);
   return lines.join("\n");
 }
@@ -1420,6 +1539,106 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
 /** idea-398: does the request's --needs list carry the Live-Needs `build` token? */
 export function needsBuild(needs) {
   return String(needs ?? "").toLowerCase().split(/[\s,]+/).includes("build");
+}
+
+/** Calm Restarts U3: does the request's --needs list explicitly request `runner-restart`? */
+export function needsRunnerRestart(needs) {
+  return String(needs ?? "").toLowerCase().split(/[\s,]+/).includes("runner-restart");
+}
+
+/** Calm Restarts U3: effective restart mode for a request (pre-upgrade requests without `mode` default to `"full"`). */
+export function effectiveRequestMode(req) {
+  return req?.mode === "server-only" ? "server-only" : "full";
+}
+
+/** Calm Restarts U3: does a successful restart record cover the request's mode? */
+export function resultCoversRequest(r, req) {
+  if (!r || r.ok !== true || r.dryRun) return false;
+  return effectiveRequestMode(req) === "server-only" ? coversServer(r) : coversFull(r);
+}
+
+/** Solid465 U1 L3: detect transient `sync.lock` contention so a chained successor defers/retries instead of aborting. */
+export const MAX_SYNC_LOCK_DEFERS = 8;
+export function isSyncLockContention(reason) {
+  const s = String(reason ?? "");
+  if (/another sync holds the runtime lock/i.test(s)) return true;
+  if (/sync\.lock/i.test(s) && /(?:timed?\s*out|waiting for lock|held by|busy|ELOCKTIMEOUT)/i.test(s)) return true;
+  return false;
+}
+
+/**
+ * Calm Restarts U3: fail-closed check for whether a restart request qualifies for the zero-drain `--server-only` fast path.
+ * Returns `{ eligible: true, targetSha, bootCommit, closureSize }` or `{ eligible: false, reason }`.
+ */
+export function evaluateServerOnlyEligibility({
+  req,
+  syncResult = null,
+  runnerHealth = null,
+  stamp = null,
+  runtimeDir = null,
+  platform = process.platform,
+  runnerCheck = runnerRestartNeeded,
+  repoRoot = null,
+} = {}) {
+  if (req?.forceFull === true) return { eligible: false, reason: "force-full requested" };
+  if (platform === "win32") return { eligible: false, reason: "win32 platform requires full restart" };
+  if (needsRunnerRestart(req?.needs)) return { eligible: false, reason: "request explicitly needs runner-restart" };
+  const bootCommit = typeof runnerHealth?.bootCommit === "string" ? runnerHealth.bootCommit.trim() : "";
+  if (!bootCommit || !HEX_SHA_RE.test(bootCommit)) {
+    return { eligible: false, reason: "runner /health missing valid bootCommit" };
+  }
+  const targetSha = String(syncResult?.targetSha ?? syncResult?.commit ?? stamp?.commit ?? "").trim();
+  if (!targetSha || !HEX_SHA_RE.test(targetSha)) {
+    return { eligible: false, reason: "missing valid targetSha" };
+  }
+  const rawTip = String(req?.tip ?? "").trim();
+  if (HEX_SHA_RE.test(rawTip) && !tipMatches(rawTip, targetSha)) {
+    return { eligible: false, reason: `targetSha ${targetSha.slice(0, 7)} does not match requested tip ${rawTip}` };
+  }
+  if (syncResult && syncResult.pending !== undefined) {
+    if (!syncResult.pending || typeof syncResult.pending !== "object" || Array.isArray(syncResult.pending)) {
+      return { eligible: false, reason: "sync pending is malformed" };
+    }
+    const pendingRunner = syncResult.pending["runner-restart"];
+    if (pendingRunner !== undefined && (!Array.isArray(pendingRunner) || pendingRunner.length > 0)) {
+      return { eligible: false, reason: `pending["runner-restart"] is non-empty (${Array.isArray(pendingRunner) ? pendingRunner.length : "invalid"})` };
+    }
+  } else {
+    if (runtimeDir) {
+      const liveNeedsFile = path.join(runtimeDir, "live-needs.json");
+      if (fs.existsSync(liveNeedsFile)) {
+        let liveNeeds = null;
+        try { liveNeeds = JSON.parse(fs.readFileSync(liveNeedsFile, "utf8")); } catch { liveNeeds = "corrupt"; }
+        if (!liveNeeds || typeof liveNeeds !== "object" || liveNeeds === "corrupt") {
+          return { eligible: false, reason: "live-needs.json is unreadable or malformed" };
+        }
+        const pendingRunner = liveNeeds.pending?.["runner-restart"];
+        if (pendingRunner !== undefined && (!Array.isArray(pendingRunner) || pendingRunner.length > 0)) {
+          return { eligible: false, reason: `pending["runner-restart"] is non-empty (${Array.isArray(pendingRunner) ? pendingRunner.length : "invalid"})` };
+        }
+      }
+    }
+    const liveRunner = syncResult?.live?.needs?.["runner-restart"];
+    if (Array.isArray(liveRunner) && liveRunner.length > 0) {
+      return { eligible: false, reason: `live["runner-restart"] is non-empty (${liveRunner.length})` };
+    }
+  }
+  const effectiveRepo = repoRoot ?? (typeof stamp?.repo === "string" && stamp.repo.trim() ? stamp.repo.trim() : null);
+  let closure;
+  try {
+    closure = runnerCheck(bootCommit, targetSha, effectiveRepo ? { repoRoot: effectiveRepo } : {});
+  } catch (e) {
+    return { eligible: false, reason: `runnerRestartNeeded threw: ${clean(e?.message ?? e, 160)}` };
+  }
+  if (!closure || closure.needed !== false) {
+    return { eligible: false, reason: `runner restart needed: ${clean(closure?.reason ?? "unknown", 160)}` };
+  }
+  return {
+    eligible: true,
+    targetSha: targetSha.toLowerCase(),
+    bootCommit: bootCommit.toLowerCase(),
+    closureSize: closure.closureSize ?? null,
+  };
 }
 
 /**
@@ -1692,14 +1911,15 @@ export function requesterHasRestartWatch(req, { home } = {}) {
   }
 }
 
-/** idea-695 / Calm Restarts S2 & S3: `vs restart` args for a request's fire: `--requester <id>`, `--request-id <req.id>`, and `--expected-commit <targetSha>`. */
+/** idea-695 / Calm Restarts S2, S3 & U3: `vs restart` args for a request's fire: optional `--server-only`, `--requester <id>`, `--request-id <req.id>`, and `--expected-commit <targetSha>`. */
 export function fireArgs(req) {
   const args = [];
+  if (req?.mode === "server-only") args.push("--server-only");
   const by = String(req?.requestedBy ?? "");
   if (by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by)) args.push("--requester", by);
   const id = String(req?.id ?? "");
   if (id && REQUEST_ID_RE.test(id)) args.push("--request-id", id);
-  const expectedCommit = String(req?.sync?.targetSha ?? req?.sync?.commit ?? "").trim();
+  const expectedCommit = String(req?.sync?.targetSha ?? req?.sync?.commit ?? req?.targetSha ?? "").trim();
   if (expectedCommit && /^[0-9a-f]{7,40}$/i.test(expectedCommit)) args.push("--expected-commit", expectedCommit.toLowerCase());
   return args;
 }
@@ -1720,6 +1940,9 @@ export function createRestartRequestLoop({
   updateLeadLabels = null,
   slotPressure, warmSessionMinIdleMs,
   heldList = async () => null,
+  runnerHealth = async () => null,
+  runnerCheck = runnerRestartNeeded,
+  platform = process.platform,
   runVs = (args) => runVsAsync(args),
   // idea-695: the fire names the request's requester, so its own held work does not hold or defer the restart it asked for.
   fire = (req) => runVsAsync(["restart", ...fireArgs(req)], { timeoutMs: 120_000 }),
@@ -1841,6 +2064,61 @@ export function createRestartRequestLoop({
 
   const logArgs = (req, text) => ["log", "restart-feedback", fitLog(text, FEEDBACK_MAX), ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])];
 
+  /** Abort a request after a non-transient sync refusal, emitting sync-refused, needs-you, and lead/requester notices. */
+  async function abortOnSyncRefusal(req, s, preStamp, asleep, leads) {
+    let lag = null;
+    try { lag = await runtimeLag(req); } catch {}
+    const failed = { ...s, ok: false, note: notUpdatedNote({ sha: lag?.sha ?? preStamp?.commit ?? null, behind: lag?.behind ?? null, tip: req.tip, reason: s?.reason ?? "unknown" }) };
+    const text = syncFeedbackText(req, failed);
+    const gotSha = (lag?.sha ?? preStamp?.commit ?? null);
+    const gotShort = gotSha ? String(gotSha).slice(0, 7) : "?";
+    const wantShort = /^[0-9a-f]{13,40}$/i.test(String(req.tip ?? "")) ? String(req.tip).slice(0, 7) : String(req.tip ?? "?");
+    let closeActions = [];
+    let syncRequesters = [];
+    await mutateAsync(home, (doc) => {
+      if (doc.current?.id !== req.id) return;
+      const nowMs = now();
+      const at = iso(nowMs);
+      const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(failed.reason ?? "unknown", 240)}`;
+      doc.current.sync = { ok: false, at, reason: clean(failed.reason ?? "unknown", 300), note: failed.note };
+      syncRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
+      const fin = finishRequest(doc, doc.current, {
+        state: "aborted",
+        reason: failReason,
+        result: { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at },
+      }, { now: nowMs, actions: [], asleep, leads, requester: false }); // requesters get the needs-you below
+      closeActions = fin.actions;
+    });
+    log(text);
+    const lr = await runVs(logArgs(req, text)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!lr?.ok) log(`restart-request ${req.id}: sync log failed: ${lr?.error}`);
+    const ny = notUpdatedNeedsYouText(req, failed.note);
+    const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
+    const closeSent = new Set();
+    for (const whoRaw of syncRequesters) {
+      const who = String(whoRaw ?? "");
+      if (!who || who === "owner" || closeSent.has(who)) continue;
+      closeSent.add(who);
+      const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
+    }
+    for (const ca of closeActions) {
+      if (ca.kind === "send") {
+        if (!ca.resolved) {
+          const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
+          if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
+          ca.leadId = to;
+        }
+        if (closeSent.has(ca.leadId)) continue;
+        closeSent.add(ca.leadId);
+      }
+      const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
+    }
+    await releaseDrain();
+  }
+
   /** idea-871: the id a notice for asked lead `id` goes to: itself while it is a current lead; else its lane's current lead; else itself (no lead at all: today's behaviour). */
   async function currentLeadFor(id, asked) {
     try {
@@ -1901,7 +2179,152 @@ export function createRestartRequestLoop({
       if (projectPause(wake, pauseReg, id).paused) asleep.add(id);
     }
     const scanAt = now();
-    if (open && due) {
+    // Calm Restarts U3 (Phase 2): mode-aware zero-drain `--server-only` fast path.
+    // Before asking leads or calling POST /drain/request, check if a newly due `requested` (or due `queued`) request
+    // qualifies for `--server-only`: not `--force-full`, POSIX (not win32), no explicit `runner-restart` in `req.needs`,
+    // runner /health reachable with valid `bootCommit`, locked sync (when needed) returns empty `pending["runner-restart"]`,
+    // and `runnerRestartNeeded(bootCommit, targetSha)` returns `needed === false`. Fail closed to `full` on any error.
+    if (open && due && (cur.state === "requested" || cur.state === "queued") && !cur.mode) {
+      const queuedValid = cur.state !== "queued" || Number.isFinite(Date.parse(queuedUntil(cur) ?? ""));
+      if (queuedValid) {
+        let preDisqualify = null;
+        if (cur.forceFull === true) preDisqualify = "force-full requested";
+        else if (platform === "win32") preDisqualify = "win32 platform requires full restart";
+        else if (needsRunnerRestart(cur.needs)) preDisqualify = "request explicitly needs runner-restart";
+        let health = null;
+        if (!preDisqualify) {
+          try { health = await runnerHealth(); } catch { health = null; }
+          const bc = typeof health?.bootCommit === "string" ? health.bootCommit.trim() : "";
+          if (!bc || !HEX_SHA_RE.test(bc)) preDisqualify = "runner /health missing valid bootCommit";
+        }
+        if (preDisqualify) {
+          await mutateAsync(home, (doc) => {
+            if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
+            doc.current.mode = "full";
+            doc.current.modeReason = preDisqualify;
+            event(doc.current, iso(now()), `mode: full (${preDisqualify})`);
+            cur = doc.current;
+          });
+        } else {
+          let preStamp = null;
+          try { preStamp = stampOf(); } catch { preStamp = null; }
+          let autoBuild = Boolean(cur.autoBuild);
+          if (!needsBuild(cur.needs) && !autoBuild) {
+            const tipsToCheck = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
+            const mismatch = tipsToCheck
+              .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
+              .find((x) => x.check.checked && !x.check.match);
+            if (mismatch) {
+              autoBuild = true;
+              await mutateAsync(home, (doc) => {
+                if (!doc.current || doc.current.id !== cur.id) return;
+                doc.current.autoBuild = true;
+                event(doc.current, iso(now()), `marked autoBuild before mode check (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
+                cur = doc.current;
+              });
+            }
+          }
+          let syncRes = null;
+          if (needsBuild(cur.needs) || autoBuild) {
+            try { syncRes = await sync(cur); } catch (e) { syncRes = { ok: false, reason: String(e?.message ?? e) }; }
+            if (!syncRes?.ok) {
+              const defers = Number(cur.syncLockDefers) || 0;
+              const deadlineMs = Date.parse(cur.deadline ?? "");
+              const canDefer = isSyncLockContention(syncRes?.reason)
+                && defers < MAX_SYNC_LOCK_DEFERS
+                && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
+              if (canDefer) {
+                const nextDefers = defers + 1;
+                await mutateAsync(home, (doc) => {
+                  if (!doc.current || doc.current.id !== cur.id) return;
+                  doc.current.syncLockDefers = nextDefers;
+                  event(doc.current, iso(now()), `sync deferred: sync.lock busy (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+                });
+                log(`restart-request ${cur.id}: sync deferred on sync.lock (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+                return { state: cur.state, actions: [], deferred: "sync-lock" };
+              }
+              await abortOnSyncRefusal(cur, syncRes, preStamp, asleep, null);
+              return { state: "aborted", actions: [] };
+            }
+            const syncText = syncFeedbackText(cur, syncRes);
+            await mutateAsync(home, (doc) => {
+              if (!doc.current || doc.current.id !== cur.id) return;
+              const at = iso(now());
+              const warnings = Array.isArray(syncRes.warnings) ? syncRes.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
+              const targetSha = syncRes.targetSha ?? syncRes.commit ?? null;
+              const baseSha = syncRes.baseSha ?? null;
+              doc.current.sync = {
+                ok: true,
+                at,
+                commit: targetSha,
+                ...(baseSha ? { baseSha } : {}),
+                ...(targetSha ? { targetSha } : {}),
+                forTip: doc.current.tip,
+                forTips: Array.isArray(doc.current.tips) && doc.current.tips.length ? [...doc.current.tips] : [doc.current.tip],
+                built: Boolean(syncRes.built),
+                ...(warnings.length ? { warnings } : {}),
+              };
+              delete doc.current.syncLockDefers;
+              event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
+              for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
+              cur = doc.current;
+            });
+            log(syncText);
+            const lr = await runVs(logArgs(cur, syncText)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+            if (!lr?.ok) log(`restart-request ${cur.id}: sync log failed: ${lr?.error}`);
+          }
+          const elig = evaluateServerOnlyEligibility({
+            req: cur,
+            syncResult: syncRes,
+            runnerHealth: health,
+            stamp: preStamp,
+            runtimeDir: runtimeDirOf(env),
+            platform,
+            runnerCheck,
+            repoRoot: syncRepoRoot(env) ?? rootDir,
+          });
+          await mutateAsync(home, (doc) => {
+            if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
+            // If a concurrent fold added a new tip while sync ran, leave mode unset so the next tick re-syncs & re-evaluates.
+            const curTips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
+            const docTips = Array.isArray(doc.current.tips) && doc.current.tips.length ? doc.current.tips : [doc.current.tip];
+            if (doc.current.tip !== cur.tip || docTips.length !== curTips.length || docTips.some((t) => !curTips.includes(t))) {
+              cur = doc.current;
+              return;
+            }
+            const ms = now();
+            const at = iso(ms);
+            // Re-check forceFull and needs under lock in case a concurrent fold changed them while sync ran.
+            if (elig.eligible && doc.current.forceFull !== true && !needsRunnerRestart(doc.current.needs)) {
+              if (doc.current.state === "queued") {
+                const min = Number.isInteger(doc.current.deadlineMin) && doc.current.deadlineMin >= 1 ? doc.current.deadlineMin : DEFAULT_DEADLINE_MIN;
+                doc.current.state = "requested";
+                if (doc.current.cooldownUntil) doc.current.urgent = true;
+                doc.current.requestedAt = at;
+                doc.current.deadline = iso(ms + min * 60_000);
+              }
+              doc.current.mode = "server-only";
+              doc.current.targetSha = elig.targetSha;
+              doc.current.modeReason = "runner unchanged";
+              doc.current.state = "ready";
+              doc.current.readyAt = at;
+              doc.current.readyReason = "server-only";
+              event(doc.current, at, `server-only fast path: skipping lead drain and runner drain (${elig.bootCommit.slice(0, 7)} -> ${elig.targetSha.slice(0, 7)})`);
+            } else {
+              const reason = doc.current.forceFull === true ? "force-full requested"
+                : needsRunnerRestart(doc.current.needs) ? "request explicitly needs runner-restart"
+                : elig.reason;
+              doc.current.mode = "full";
+              doc.current.modeReason = reason;
+              event(doc.current, at, `mode: full (${reason})`);
+            }
+            cur = doc.current;
+          });
+        }
+      }
+    }
+    const skipDrainInputs = cur.mode === "server-only" && cur.state === "ready";
+    if (open && due && !skipDrainInputs) {
       let agents = null;
       try { agents = await listAgents(); } catch (e) { log(`restart-request: agent list failed: ${e?.message ?? e}`); }
       if (Array.isArray(agents)) {
@@ -2020,32 +2443,16 @@ export function createRestartRequestLoop({
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
       const conferences = open && queueDue(req, ms) ? conferencesOf(ms) : null;
+      let promotedSuccessor = null;
       // S1 (RC3): when a runner drain is wired, pause at `ready` until drain admission succeeds so `firing` is never
       // persisted on disk before a 409 gate-closed check.
-      const actions = stepRequest(req, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: Boolean(drain) });
-      if (req.state === "done" && Number.isFinite(Date.parse(req.result?.finishedAt))) {
-        doc.lastSuccessfulFinishedAt = req.result.finishedAt;
-      }
-      // Commit both sides of the handoff under the same lock. A crash leaves either the firing
-      // parent with its successor or the successor as current, ready to start after any cooldown.
-      if (req.state === "done" && req.next) {
-        const successor = req.next;
-        delete req.next;
-        archive(doc);
-        doc.current = successor;
-        // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
-        successor.previousResult = req.result?.file ?? null;
-        successor.chainedAt = successor.createdAt;
-        successor.createdAt = iso(ms);
-        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, ms);
-        if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", ms);
-        else {
-          startDrain(successor, ms);
-          event(successor, iso(ms), `draining after ${req.id} completed`);
-        }
-        return { req, actions, successor };
-      }
-      return { req, actions };
+      // S5 (RC2): terminal transitions, doc.lastSuccessfulFinishedAt, and req.next promotion all happen inside finishRequest().
+      const actions = stepRequest(req, {
+        suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp,
+        requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: Boolean(drain) && req.mode !== "server-only",
+        doc, reconcileFailed, onSuccessor: (s) => { promotedSuccessor = s; },
+      });
+      return promotedSuccessor ? { req, actions, successor: promotedSuccessor } : { req, actions };
     });
     let req = steppedReq;
     const actions = [...steppedActions];
@@ -2103,81 +2510,68 @@ export function createRestartRequestLoop({
           }
         }
         // idea-398 / idea-1406 (Hub4 #4): --needs build (or req.autoBuild) syncs (and rebuilds in a clean ~/.cache worktree) first.
-        // If sync fails/refuses: NEVER fire vs restart (no half restart; old runtime keeps serving). Log loudly,
-        // emit needs-you + restart-done FAILED with both shas, notify prompted leads, and release the drain.
-        if (needsBuild(req.needs) || autoBuild) {
+        // If sync already succeeded for the exact current tip(s) during U3 pre-drain classification and the stamp still matches,
+        // skip the redundant re-sync. On transient sync.lock contention (Solid465 U1 L3), defer cleanly back to `ready` instead of aborting.
+        const reqTips = Array.isArray(req.tips) && req.tips.length ? req.tips : [req.tip];
+        const stampMatchesSynced = !preStamp?.commit || !req.sync?.targetSha || tipMatches(preStamp.commit, req.sync.targetSha);
+        const alreadySyncedForTip = Boolean(
+          req.sync?.ok
+          && req.sync.forTip === req.tip
+          && Array.isArray(req.sync.forTips)
+          && req.sync.forTips.length === reqTips.length
+          && reqTips.every((t) => req.sync.forTips.includes(t))
+          && stampMatchesSynced,
+        );
+        if ((needsBuild(req.needs) || autoBuild) && !alreadySyncedForTip) {
           let s;
           try { s = await sync(req); } catch (e) { s = { ok: false, reason: String(e?.message ?? e) }; }
-          let lag = null;
           if (!s?.ok) {
-            try { lag = await runtimeLag(req); } catch {}
-            s = { ...s, ok: false, note: notUpdatedNote({ sha: lag?.sha ?? preStamp?.commit ?? null, behind: lag?.behind ?? null, tip: req.tip, reason: s?.reason ?? "unknown" }) };
+            const defers = Number(req.syncLockDefers) || 0;
+            const deadlineMs = Date.parse(req.deadline ?? "");
+            const canDefer = isSyncLockContention(s?.reason)
+              && defers < MAX_SYNC_LOCK_DEFERS
+              && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
+            if (canDefer) {
+              const nextDefers = defers + 1;
+              await mutateAsync(home, (doc) => {
+                if (doc.current?.id !== req.id || doc.current.launch) return;
+                doc.current.state = "ready";
+                delete doc.current.firedAt;
+                doc.current.syncLockDefers = nextDefers;
+                event(doc.current, iso(now()), `sync deferred before fire: sync.lock busy (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+              });
+              log(`restart-request ${req.id}: sync deferred on sync.lock before fire (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+              return { state: "ready", actions: [], deferred: "sync-lock" };
+            }
+            await abortOnSyncRefusal(req, s, preStamp, asleep, leads);
+            continue; // Hub4 #4: never fire vs restart after a sync refusal (no half restart; old runtime keeps serving)
           }
           const text = syncFeedbackText(req, s);
-          const gotSha = (lag?.sha ?? preStamp?.commit ?? null);
-          const gotShort = gotSha ? String(gotSha).slice(0, 7) : "?";
-          const wantShort = /^[0-9a-f]{13,40}$/i.test(String(req.tip ?? "")) ? String(req.tip).slice(0, 7) : String(req.tip ?? "?");
-          let closeActions = [];
-          let syncRequesters = [];
           await mutateAsync(home, (doc) => {
             if (doc.current?.id !== req.id) return;
             const at = iso(now());
-            if (s?.ok) {
-              const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
-              const targetSha = s.targetSha ?? s.commit ?? null;
-              const baseSha = s.baseSha ?? null;
-              doc.current.sync = {
-                ok: true,
-                at,
-                commit: targetSha,
-                ...(baseSha ? { baseSha } : {}),
-                ...(targetSha ? { targetSha } : {}),
-                built: Boolean(s.built),
-                ...(warnings.length ? { warnings } : {}),
-              };
-              req.sync = doc.current.sync;
-              event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
-              for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
-            } else {
-              doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
-              doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
-              const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
-              abort(doc.current, at, failReason);
-              syncRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
-              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // requesters get the needs-you below
-            }
+            const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
+            const targetSha = s.targetSha ?? s.commit ?? null;
+            const baseSha = s.baseSha ?? null;
+            doc.current.sync = {
+              ok: true,
+              at,
+              commit: targetSha,
+              ...(baseSha ? { baseSha } : {}),
+              ...(targetSha ? { targetSha } : {}),
+              forTip: doc.current.tip,
+              forTips: Array.isArray(doc.current.tips) && doc.current.tips.length ? [...doc.current.tips] : [doc.current.tip],
+              built: Boolean(s.built),
+              ...(warnings.length ? { warnings } : {}),
+            };
+            delete doc.current.syncLockDefers;
+            req.sync = doc.current.sync;
+            event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
+            for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
           });
           log(text);
           const lr = await runVs(logArgs(req, text)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
           if (!lr?.ok) log(`restart-request ${req.id}: sync log failed: ${lr?.error}`);
-          if (!s?.ok) {
-            const ny = notUpdatedNeedsYouText(req, s.note);
-            const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-            if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
-            const closeSent = new Set();
-            for (const whoRaw of syncRequesters) {
-              const who = String(whoRaw ?? "");
-              if (!who || who === "owner" || closeSent.has(who)) continue;
-              closeSent.add(who);
-              const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-              if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
-            }
-            for (const ca of closeActions) {
-              if (ca.kind === "send") {
-                if (!ca.resolved) {
-                  const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
-                  if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
-                  ca.leadId = to;
-                }
-                if (closeSent.has(ca.leadId)) continue;
-                closeSent.add(ca.leadId);
-              }
-              const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-              if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
-            }
-            await releaseDrain();
-            continue; // Hub4 #4: never fire vs restart after a sync refusal (no half restart; old runtime keeps serving)
-          }
         }
         let r;
         try { r = await fire(req); } catch (e) { r = { ok: false, error: String(e?.message ?? e) }; }
@@ -2273,6 +2667,7 @@ export async function startRestartRequestLoop({
     listAgentsWithArchived: () => backend.listAgents({ filter: { includeArchived: true } }),
     getAgentsByIds: (ids) => Promise.all(ids.map((id) => backend.fetchAgent(id).then((r) => r?.agent ?? null, () => null))),
     heldList: async () => heldListFromHealth(await backend.rc.request("GET", "/health", undefined, { restartWait: false })),
+    runnerHealth: () => backend.rc.request("GET", "/health", undefined, { restartWait: false }),
     drain: {
       set: (req) => backend.rc.request("POST", "/drain/request", requestDrainBody(req), { restartWait: false }),
       clear: (id) => backend.rc.request("DELETE", "/drain/request", { id }, { restartWait: false }),

@@ -1397,10 +1397,12 @@ test("D1: a lead lookup that fails still defers cleanly and names every holder a
   } finally { await w.cleanup(); }
 });
 
-test("D2 guard: a rerun within 30 min of a deferral is refused, listing the pending leads, until each logged restart-feedback 'drained restart'", async () => {
-  const { commandRestart } = await import("../cli/vs.mjs");
+test("D2 guard: a rerun within 30 min of a deferral is refused by restartRuntime, listing the pending leads, until each logged restart-feedback 'drained restart'", async () => {
   const { drainGuard } = await import("../server/restart-coord.mjs");
   const home = mkdtempSync(path.join(os.tmpdir(), "vs-drain-"));
+  const runnerHome = path.join(home, "runner");
+  const cfgDir = path.join(home, "cfg");
+  mkdirSync(runnerHome, { recursive: true });
   const now = Date.parse("2026-11-12T10:00:00.000Z");
   const iso = (msAgo) => new Date(now - msAgo).toISOString();
   const lead = (leadId, lane, heldAgents) => ({ team: "efi", lane, leadId, leadTitle: null, heldAgents, ask: "x" });
@@ -1409,27 +1411,32 @@ test("D2 guard: a rerun within 30 min of a deferral is refused, listing the pend
     mkdirSync(path.join(home, "teams", "efi"), { recursive: true });
     writeFileSync(path.join(home, "teams", "efi", "log.jsonl"), JSON.stringify({ ts: iso(msAgo), agent, lane: "godot", type: "metric", text, refs: [] }) + "\n", { flag: "a" });
   };
-  const teams = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }] }];
-  const run = async (flags = {}) => {
-    const seen = [];
-    const orig = process.stdout.write.bind(process.stdout);
-    process.stdout.write = () => true;
-    try { return { code: await commandRestart(flags, { spawnFn: (exe, args) => { seen.push(args); return 7; }, env: { VIBESQUAD_HOME: home }, teams, hasOwnerProof: () => true, now: () => now }), seen }; } finally { process.stdout.write = orig; }
+  const run = async (extra = {}) => {
+    let curNow = now;
+    return restartRuntime(
+      { ...parseArgs(["--no-wait", "--no-resume", "--stop-timeout", "1", "--boot-timeout", "1"]), home: runnerHome, port: 49911, configDir: cfgDir, outDir: home, runtimeDir: path.resolve(import.meta.dirname, ".."), ...extra },
+      { now: () => curNow, sleep: async (ms) => { curNow += ms; }, pidAlive: () => false, procInfo: () => null, listenerPid: () => null, spawnDetached: () => 7, httpCall: async () => { throw new Error("offline"); } },
+      { ...process.env, VIBESQUAD_HOME: home },
+      () => {},
+    );
   };
   try {
     assert.deepEqual(drainGuard(home, { now }).pending, [], "no restart history: go");
     writeResult(10 * 60000, { deferred: { held: 2, heldAgents: ["rn-a", "rn-b"], running: 0, leads: [lead("rn-lead-godot", "godot", ["rn-a"]), lead("rn-lead-ui", "ui", ["rn-b"])], unresolved: [] } });
-    await assert.rejects(run(), (e) => /refused: the last restart deferred 10 min ago/.test(e.message) && /godot lead rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui \[holds rn-b\]/.test(e.message) && /No timer retries/.test(e.message), "both leads pending");
+    let r = await run();
+    assert.equal(r.ok, false);
+    assert.ok(r.drainGuardRefused && /refused: the last restart deferred 10 min ago/.test(r.errors[0]) && /godot lead rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui \[holds rn-b\]/.test(r.errors[0]) && /No timer retries/.test(r.errors[0]), "both leads pending");
     logDrain("rn-lead-godot", 20 * 60000); // before the deferral: does not count
     logDrain("rn-lead-godot", 5 * 60000, "restart-feedback: restart-done"); // not a drain
     logDrain("rn-someone-else", 4 * 60000);
-    await assert.rejects(run(), /rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui/, "a stale drain, another text or another agent never counts");
+    r = await run();
+    assert.ok(r.drainGuardRefused && /rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui/.test(r.errors[0]), "a stale drain, another text or another agent never counts");
     logDrain("rn-lead-godot", 3 * 60000);
-    await assert.rejects(run(), (e) => !/rn-lead-godot/.test(e.message) && /ui lead rn-lead-ui \[holds rn-b\]/.test(e.message), "only the still-pending lead is listed");
+    r = await run();
+    assert.ok(r.drainGuardRefused && !/rn-lead-godot/.test(r.errors[0]) && /ui lead rn-lead-ui \[holds rn-b\]/.test(r.errors[0]), "only the still-pending lead is listed");
     logDrain("rn-lead-ui", 2 * 60000);
-    const ok = await run();
-    assert.equal(ok.code, 0, "every named lead drained: proceeds");
-    assert.equal(ok.seen.length, 1);
+    r = await run();
+    assert.equal(r.drainGuardRefused, undefined, "every named lead drained: passes drain guard");
     // the window: 30 min after the deferral the guard lapses (history, not a live ask)
     rmSync(path.join(home, "teams"), { recursive: true, force: true });
     assert.equal(drainGuard(home, { now }).pending.length, 2);
@@ -1500,19 +1507,35 @@ test("D2 guard R2 M2: a drain by the lane's CURRENT live lead counts (named lead
     assert.deepEqual(g.pending, [], "the lane's current lead drained: go");
     assert.deepEqual(g.skipped.map((l) => l.lane), ["ui"]);
     assert.deepEqual(guard({ agents: null }).pending.map((l) => l.leadId), ["rn-lead-old", "rn-lead-ui"], "without the agent list the successor's drain is not provable");
-    // through vs restart: the runner list is read lazily from the restart's home; it proceeds and prints the skipped lane
-    const out = [];
-    const seenEnv = [];
-    const orig = process.stdout.write.bind(process.stdout);
-    process.stdout.write = (s) => { out.push(String(s)); return true; };
-    let code;
-    try {
-      code = await commandRestart({}, { spawnFn: () => 7, env: { VIBESQUAD_HOME: home }, teams: [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }] }], hasOwnerProof: () => true, now: () => now,
-        listAgents: (env) => { seenEnv.push(env.VIBESQUAD_HOME); return agents; }, drainGuard: (h, o) => drainGuard(h, { ...o, teams: EFI_TEAMS }) });
-    } finally { process.stdout.write = orig; }
-    assert.equal(code, 0);
-    assert.deepEqual(seenEnv, [home], "the agent list is read from the restart's own VibeSquad home");
-    assert.ok(out.some((s) => /drain guard skipped \(no live lead in the lane any more\): efi\/ui/.test(s)), out.join(""));
+    // through restartRuntime (S4): the runner agent list is read from the live runner; it proceeds and logs the skipped lane
+    const runnerHome = path.join(home, "runner");
+    mkdirSync(runnerHome, { recursive: true });
+    const runnerPid = 5101;
+    writeFileSync(path.join(runnerHome, "runner.json"), JSON.stringify({ pid: runnerPid, port: 49912, startedAt: now - 1000, lockStartedAt: now - 1000 }));
+    writeFileSync(path.join(runnerHome, "runner.lock"), JSON.stringify({ pid: runnerPid, startedAt: now - 1000 }));
+    writeFileSync(path.join(runnerHome, "token"), "tok-m2");
+    const logs = [];
+    let curNow = now;
+    const rr = await restartRuntime(
+      { ...parseArgs(["--no-wait", "--no-resume", "--stop-timeout", "1", "--boot-timeout", "1"]), home: runnerHome, port: 49913, configDir: path.join(home, "cfg"), outDir: home, runtimeDir: path.resolve(import.meta.dirname, ".."), teams: EFI_TEAMS },
+      {
+        now: () => curNow,
+        sleep: async (ms) => { curNow += ms; },
+        pidAlive: (p) => p === runnerPid,
+        procInfo: (p) => (p === runnerPid ? { pid: p, ppid: 1, cmd: "node runner/server.mjs" } : null),
+        listenerPid: () => null,
+        spawnDetached: () => 7,
+        httpCall: async (url) => {
+          if (url.endsWith("/health")) return { status: 200, body: { ok: true, pid: runnerPid, running: 0 } };
+          if (url.endsWith("/agents?full=1")) return { status: 200, body: { agents } };
+          throw new Error("offline");
+        },
+      },
+      { ...process.env, VIBESQUAD_HOME: home },
+      (l) => logs.push(l),
+    );
+    assert.equal(rr.drainGuardRefused, undefined);
+    assert.ok(logs.some((s) => /drain guard skipped \(no live lead in the lane any more\): efi\/ui/.test(s)), logs.join("\n"));
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -1559,25 +1582,45 @@ test("R2 L2: the WMI child restores VIBESQUAD_PORT from --port, and D3's vs log/
   } finally { await w.cleanup(); }
 });
 
-test("--kill-background needs the owner's per-run OK: an Overlord or any agent shell is refused; the owner's shell passes and overrides the drain guard", async () => {
+test("--kill-background needs the owner's per-run OK: an Overlord or any agent shell is refused; the owner's shell passes and overrides the drain guard in restartRuntime", async () => {
   const { commandRestart, assertKillBackgroundOwner } = await import("../cli/vs.mjs");
   const teams = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }, { id: "bug-chaser" }] }];
-  const pending = () => ({ pending: [{ team: "efi", lane: "godot", leadId: "rn-l", leadTitle: null, heldAgents: ["rn-a"] }], deferral: { finishedAt: new Date().toISOString() } });
-  const none = () => ({ pending: [] });
   const run = async (flags, opts) => {
     const orig = process.stdout.write.bind(process.stdout);
     process.stdout.write = () => true;
     try { return await commandRestart(flags, { spawnFn: () => 9, teams, ...opts }); } finally { process.stdout.write = orig; }
   };
   const overlord = { identity: { role: "lead", lane: "vibesquad", team: { id: "vibesquad" } }, env: { VS_AGENT_ID: "rn-abcdef123456" } };
-  assert.equal(await run({}, { ...overlord, hasOwnerProof: () => false, drainGuard: none }), 0, "the Overlord may restart");
-  await assert.rejects(run({ killBackground: true }, { ...overlord, hasOwnerProof: () => false, drainGuard: none }), /--kill-background: needs the owner's per-run OK; only the owner's shell may pass it \(an Overlord may not\)/);
-  await assert.rejects(run({ killBackground: true }, { ...overlord, hasOwnerProof: () => true, drainGuard: none }), /owner's per-run OK/, "an agent shell is never the owner, whatever the proof says");
-  assert.equal(await run({ killBackground: true }, { env: {}, hasOwnerProof: () => true, drainGuard: pending }), 0, "owner's shell: allowed, and it overrides a pending drain");
-  await assert.rejects(run({}, { env: {}, hasOwnerProof: () => true, drainGuard: pending }), /refused/, "without it the owner is guarded too");
+  assert.equal(await run({}, { ...overlord, hasOwnerProof: () => false }), 0, "the Overlord may restart");
+  await assert.rejects(run({ killBackground: true }, { ...overlord, hasOwnerProof: () => false }), /--kill-background: needs the owner's per-run OK; only the owner's shell may pass it \(an Overlord may not\)/);
+  await assert.rejects(run({ killBackground: true }, { ...overlord, hasOwnerProof: () => true }), /owner's per-run OK/, "an agent shell is never the owner, whatever the proof says");
+  assert.equal(await run({ killBackground: true }, { env: {}, hasOwnerProof: () => true }), 0, "owner's shell: allowed");
   assert.doesNotThrow(() => assertKillBackgroundOwner({}, () => true));
   assert.throws(() => assertKillBackgroundOwner({}, () => false), /owner's per-run OK/);
   assert.throws(() => assertKillBackgroundOwner({ VS_AGENT_TOKEN: "t" }, () => true), /owner's per-run OK/);
+  // D2 drain guard in restartRuntime: refused without --kill-background, overridden with --kill-background
+  const home = mkdtempSync(path.join(os.tmpdir(), "vs-kb-"));
+  try {
+    const now = Date.parse("2026-11-12T10:00:00.000Z");
+    const defAt = new Date(now - 5 * 60000).toISOString();
+    writeFileSync(path.join(home, `restart-${defAt.replace(/[:.]/g, "-")}.json`), JSON.stringify({
+      startedAt: defAt, finishedAt: defAt, dryRun: false, ok: false, errors: [],
+      deferred: { held: 1, heldAgents: ["rn-a"], running: 0, leads: [{ team: "efi", lane: "godot", leadId: "rn-l", leadTitle: null, heldAgents: ["rn-a"] }], unresolved: [] },
+    }));
+    const runRt = (extra) => {
+      let curNow = now;
+      return restartRuntime(
+        { ...parseArgs(["--no-wait", "--no-resume", "--stop-timeout", "1", "--boot-timeout", "1"]), home: path.join(home, "runner"), port: 49914, configDir: path.join(home, "cfg"), outDir: home, runtimeDir: path.resolve(import.meta.dirname, ".."), ...extra },
+        { now: () => curNow, sleep: async (ms) => { curNow += ms; }, pidAlive: () => false, procInfo: () => null, listenerPid: () => null, spawnDetached: () => 9, httpCall: async () => { throw new Error("offline"); } },
+        { ...process.env, VIBESQUAD_HOME: home },
+        () => {},
+      );
+    };
+    const rRefused = await runRt({});
+    assert.ok(rRefused.drainGuardRefused && /refused/.test(rRefused.errors[0]), "without --kill-background restartRuntime is guarded");
+    const rOverride = await runRt({ killBackground: true });
+    assert.equal(rOverride.drainGuardRefused, undefined, "--kill-background overrides a pending drain");
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("D3 done broadcast: a successful restart after a deferral logs restart-feedback 'restart-done' per asked lane and sends each asked lead; then nothing more", async () => {

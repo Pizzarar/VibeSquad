@@ -275,20 +275,46 @@ test('drain guard: a named lead whose agents the runner no longer holds is accep
   }
 });
 
-test('vs restart passes the runner held list to the drain guard', async () => {
-  const { commandRestart } = await import('../cli/vs.mjs');
+test('restart-runtime passes the runner held list to the drain guard (S4: enforced in restart-runtime under lock)', async () => {
   const { home, now, drain } = deferredHome();
   drain('rn-cdc0bf03dfbf', 1);
   drain('rn-lead-ui', 1);
-  const teams = [{ id: 'vibesquad', name: 'VibeSquad', hub: 'vibesquad', lanes: [{ id: 'vibesquad' }] }];
-  const run = (heldList) => commandRestart({}, { spawnFn: () => 7, env: { VIBESQUAD_HOME: home }, teams, hasOwnerProof: () => true, now: () => now, heldList });
-  const orig = process.stdout.write.bind(process.stdout);
-  process.stdout.write = () => true;
-  try {
-    await assert.rejects(run(async () => ({ ids: ['rn-83342416653e'], work: {} })), /still holds rn-83342416653e/);
-    assert.equal(await run(async () => ({ ids: [], work: {} })), 0, 'nothing held: proceeds');
-    assert.equal(await run(async () => null), 0, 'runner unreachable: the old self-report rule (both drained)');
-  } finally { process.stdout.write = orig; }
+  const runnerHome = path.join(home, 'runner');
+  mkdirSync(runnerHome, { recursive: true });
+  const runnerPid = 4201;
+  writeFileSync(path.join(runnerHome, 'runner.json'), JSON.stringify({ pid: runnerPid, port: 49901, startedAt: now - 1000, lockStartedAt: now - 1000 }));
+  writeFileSync(path.join(runnerHome, 'runner.lock'), JSON.stringify({ pid: runnerPid, startedAt: now - 1000 }));
+  writeFileSync(path.join(runnerHome, 'token'), 'tok-held');
+  const runWithHealth = async (healthBody) => {
+    const alive = new Set(healthBody ? [runnerPid] : []);
+    let curNow = now;
+    return restartRuntime(
+      { ...parseArgs(['--no-wait', '--no-resume', '--stop-timeout', '1', '--boot-timeout', '1']), home: runnerHome, port: 49902, configDir: path.join(home, 'cfg'), outDir: home, runtimeDir: path.resolve(import.meta.dirname, '..') },
+      {
+        now: () => curNow,
+        sleep: async (ms) => { curNow += ms; },
+        pidAlive: (p) => alive.has(p),
+        procInfo: (p) => (alive.has(p) ? { pid: p, ppid: 1, cmd: 'node runner/server.mjs' } : null),
+        listenerPid: () => null,
+        httpCall: async (url) => {
+          if (url.endsWith('/health') && healthBody) return { status: 200, body: { ok: true, pid: runnerPid, running: 0, ...healthBody } };
+          if (url.endsWith('/agents?full=1')) return { status: 200, body: { agents: [] } };
+          throw new Error('offline');
+        },
+        spawnDetached: () => 4202,
+      },
+      { ...process.env, VIBESQUAD_HOME: home },
+      () => {},
+    );
+  };
+  const rHeld = await runWithHealth({ held: 1, heldAgents: ['rn-83342416653e'], heldWork: {} });
+  assert.equal(rHeld.ok, false);
+  assert.ok(rHeld.drainGuardRefused, 'still held by runner: refused by drain guard');
+  assert.match(rHeld.errors[0], /still holds rn-83342416653e/);
+  const rClear = await runWithHealth({ held: 0, heldAgents: [], heldWork: {} });
+  assert.equal(rClear.drainGuardRefused, undefined, 'nothing held: drain guard passes');
+  const rUnreachable = await runWithHealth(null);
+  assert.equal(rUnreachable.drainGuardRefused, undefined, 'runner unreachable: the old self-report rule (both drained)');
 });
 
 // ---- idea-1408: in-flight git push / git merge / gh pr create|merge gets a bounded critical grace (never held/deferred)

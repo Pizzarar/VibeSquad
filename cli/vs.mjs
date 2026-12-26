@@ -79,7 +79,6 @@ import {
   resolveWorktreeRootPath,
   whoCandidate,
 } from "../server/identity.mjs";
-import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } from "../server/restart-coord.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, providerModesView } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
@@ -450,6 +449,8 @@ export function parseArgs(argv) {
     "noForce",
     "noCheck",
     "killBackground",
+    "serverOnly",
+    "forceFull",
     "teamOnly",
     "urgent",
     "window",
@@ -849,8 +850,8 @@ Usage:
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
   vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (healthy self-handoff is refused; pass --reason if wedged; --profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
-  vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
-  vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
+  vs restart [--dry-run] [--server-only] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). --server-only bounces serve.mjs only (zero drain on POSIX when runner closure + pending["runner-restart"] are clean; promotes to full on win32 or when runner needs restart). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
+  vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. --force-full skips the server-only fast path and runs a full drain + runner restart. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
     Only if the owner asks, --window queues for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides). Window requests batch while queued and are refused during a drain or fire. An immediate request promotes queued tips.
     When draining, the server asks every live lead of every Squad (--team-only: yours only; the restart is machine-wide) to drain (naming held background work), marks each lead drained on vs log restart-feedback 'drained restart <tip>' (dead leads count as drained), then fires vs restart once (all drained, or the deadline with the laggards logged) and logs restart-done. No agent turn holds the timer
   ${buddyRestartUsage()}   restart a lane's Buddy via the brainstorm-restart path, or start its first one if it has none (lane lead: its own lane; Overlord: any lane in its Squad; hub Buddy: only a Buddy-less lane's first Buddy in its Squad; owner: any)
@@ -4369,27 +4370,22 @@ function assertSafeLaunchArg(a) {
  * (Win32_Process.Create: parented to the WMI service, hidden, and it does NOT inherit our env, so the relevant
  * VIBESQUAD_* values are passed as flags); elsewhere a detached child.
  */
-/**
- * The runner's held list as the drain guard's truth (ideas 228 + 229): GET /health { heldAgents, heldWork }, already checked
- * against live pids by the runner. Null when the runner is unreachable or predates heldAgents (the guard then keeps the
- * self-report rule). Agent shells send their own headers, never the admin bearer (authHeadersFor).
- */
-async function heldViaRunner(env = process.env, { timeoutMs = 5000 } = {}) {
-  try {
-    const { readDiscovery, runnerHome, authHeadersFor, agentCallerFromEnv } = await import("../server/backend/runner-client.mjs");
-    const disc = readDiscovery(runnerHome(env));
-    if (!disc) return null;
-    const r = await fetch(`http://127.0.0.1:${disc.port}/health`, { headers: authHeadersFor(agentCallerFromEnv(env), disc.token), signal: AbortSignal.timeout(timeoutMs) });
-    if (!r.ok) return null;
-    const h = await r.json();
-    return Array.isArray(h?.heldAgents) ? { ids: h.heldAgents, work: h.heldWork && typeof h.heldWork === "object" ? h.heldWork : {} } : null;
-  } catch {
-    return null;
-  }
-}
-
 /** First line restart-runtime appends to its --log (mirrors scripts/restart-runtime.mjs STARTED_LINE; not imported, see above). */
 export const RESTART_STARTED_LINE = "restart-runtime started";
+/** Machine-readable guard outcome line emitted by scripts/restart-runtime.mjs after its pre-stop guard phase (mirrors GUARD_OUTCOME_PREFIX). */
+export const RESTART_GUARD_PREFIX = "restart-runtime guard: ";
+
+function parseRestartGuardOutcome(text) {
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const idx = line.indexOf(RESTART_GUARD_PREFIX);
+    if (idx < 0) continue;
+    try {
+      const parsed = JSON.parse(line.slice(idx + RESTART_GUARD_PREFIX.length));
+      if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") return parsed;
+    } catch { /* ignore partial/garbled line */ }
+  }
+  return null;
+}
 
 /**
  * idea-355: a `vs restart` that could not get the script going leaves a failed restart-<ts>.json, the same file a real run
@@ -4404,18 +4400,66 @@ export function writeRestartLaunchFailure(vsHome, error, extra = {}) {
 }
 
 /**
- * idea-355: wait (up to timeoutMs) for the launched script to append RESTART_STARTED_LINE to its log. 'started', 'exited'
- * (its pid is gone and it never wrote the line: it never ran) or 'unconfirmed' (still alive, slow to boot).
+ * idea-355 / S4 M1 / Solid457 M1, L1: wait (up to timeoutMs) for the launched script to start and (when `waitForGuard`
+ * is true) report its pre-stop guard outcome. Returns:
+ * - `"started"`: script started (and guard passed when `waitForGuard` is true)
+ * - `{ status: "refused", reason, message, resultFile }`: pre-stop guard (e.g. D2 drainGuard) refused in the child
+ * - `"guard_pending"`: script wrote RESTART_STARTED_LINE and is still alive, but guard outcome did not arrive within timeoutMs
+ * - `"exited_before_guard"`: script wrote RESTART_STARTED_LINE and exited before writing a guard outcome
+ * - `"exited"`: pid exited without writing RESTART_STARTED_LINE
+ * - `"unconfirmed"`: pid is still alive after timeoutMs and never wrote RESTART_STARTED_LINE
  */
-export async function confirmRestartStarted(logFile, pid, { timeoutMs = 10000, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
-  const seen = () => { try { return fs.readFileSync(logFile, "utf8").includes(RESTART_STARTED_LINE); } catch { return false; } };
-  const end = now() + timeoutMs;
+export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+  const effectiveTimeoutMs = timeoutMs ?? (waitForGuard ? 30000 : 10000);
+  const readLog = () => { try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; } };
+  const check = (text) => {
+    const guard = parseRestartGuardOutcome(text);
+    if (guard) {
+      if (guard.ok === true) return "started";
+      return { status: "refused", reason: guard.reason ?? "refused", message: guard.message ?? "vs restart: refused", resultFile: guard.resultFile ?? null };
+    }
+    if (!waitForGuard && text.includes(RESTART_STARTED_LINE)) return "started";
+    return null;
+  };
+  const end = now() + effectiveTimeoutMs;
   for (;;) {
-    if (seen()) return "started";
-    if (!(Number.isInteger(pid) && pid > 0 && alive(pid))) return seen() ? "started" : "exited";
-    if (now() >= end) return "unconfirmed";
+    const text = readLog();
+    const res = check(text);
+    if (res) return res;
+    if (!(Number.isInteger(pid) && pid > 0 && alive(pid))) {
+      const after = readLog();
+      const afterRes = check(after);
+      if (afterRes) return afterRes;
+      return waitForGuard && after.includes(RESTART_STARTED_LINE) ? "exited_before_guard" : "exited";
+    }
+    if (now() >= end) {
+      return waitForGuard && text.includes(RESTART_STARTED_LINE) ? "guard_pending" : "unconfirmed";
+    }
     await sleep(250);
   }
+}
+
+async function findChildRestartResultFile(vsHome, logFile, { requestId = null, sinceMs = 0 } = {}) {
+  let coord;
+  try { coord = await import("../server/restart-coord.mjs"); } catch { return null; }
+  try {
+    const logText = fs.readFileSync(logFile, "utf8");
+    const matches = [...logText.matchAll(/^result:\s*(.+)$/gm)];
+    const last = matches.at(-1)?.[1]?.trim();
+    if (last) {
+      const resolved = coord.resolveContainedRestartFile(vsHome, last);
+      if (resolved?.file) return resolved.file;
+    }
+  } catch { /* log unreadable */ }
+  try {
+    const records = coord.listRestartRecords(vsHome, { max: 10 });
+    for (const r of records) {
+      if (!r || !r.file || !r.rec || r.rec.launchFailed) continue;
+      if (requestId && r.rec.requestId === requestId) return r.file;
+      if (!requestId && r.mtimeMs >= sinceMs - 1000) return r.file;
+    }
+  } catch { /* home unreadable */ }
+  return null;
 }
 
 /** The owner's log lane for restart-feedback lines: the vibesquad Squad's hub lane (else the first hub lane). */
@@ -4471,7 +4515,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
           : `extend to ${new Date(ctl.extendUntil).toISOString()} written for vs restart pid ${ctl.pid}; it reads it on its next 2 s poll (vs restart status shows the new wait deadline).\n`);
       return 0;
     }
-    process.stdout.write(req.state === "queued" ? `${req.id} (queued for ${req.cooldownUntil ?? req.windowAt}): the drain now runs ${req.deadlineMin} min after the ${req.cooldownUntil ? "cooldown" : "window"}.\n` : `${req.id} (${req.state}): deadline now ${req.deadline}.\n`);
+    process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;
   }
   if (sub === "abort") {
@@ -4488,47 +4532,21 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
           : `abort written for vs restart pid ${res.ctl.pid}; it reads it on its next 2 s poll and stops nothing (vs restart status).\n`);
       return 0;
     }
-    // idea-674: a request aborted while still queued never asked anyone, so nobody is messaged.
-    process.stdout.write(Object.keys(req.asked ?? {}).length ? `${req.id} aborted; the server tells the asked leads to lift their hold.\n` : `${req.id} aborted; no lead had been asked yet, so none is messaged.\n`);
+    process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;
   }
-  if (flags._.length !== 2) throw new Error('usage: vs restart request <tip> [--deadline <min>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent]');
+  if (flags._.length !== 2) throw new Error('usage: vs restart request <tip> [--deadline <min>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full]');
   if (flags.reason !== undefined && !String(flags.reason).trim()) throw new Error("vs restart request: --reason needs text");
   const where = caller?.owner === false && caller.team ? { team: caller.team, lane: caller.lane } : ownerHubLane(teams);
   const deadlineMin = flags.deadline === undefined ? rr.DEFAULT_DEADLINE_MIN : /^\d+$/.test(String(flags.deadline)) ? Number(flags.deadline) : NaN;
   if (flags.window && env.VS_RESTART_WINDOWS && !rr.parseRestartWindows(env.VS_RESTART_WINDOWS)) process.stderr.write(`vs restart request: warning: VS_RESTART_WINDOWS=${JSON.stringify(String(env.VS_RESTART_WINDOWS).slice(0, 80))} is not a comma list of HH:MM UTC times; using the default windows ${rr.DEFAULT_WINDOWS_UTC.join(", ")}Z\n`);
-  let prev = null;
-  try { prev = rr.readRestartRequest(vsHome); } catch { prev = null; } // display only: the create below is the locked truth
-  const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), urgent: Boolean(flags.urgent), reason: flags.reason ?? "", env, now: now() });
-  if (req.state === "chained") {
-    process.stdout.write(`${rr.formatRequestStatus(req, now())}\nAbort or failure of ${req.afterId} cancels this request. Progress: vs restart status\n`);
-    return 0;
-  }
-  const folded = prev?.id === req.id && prev?.state === "queued";
-  const who = req.scope === "team" ? ` of Squad ${req.team}` : " of every Squad (the restart is machine-wide; --team-only limits it to yours)";
-  const tips = Array.isArray(req.tips) && req.tips.length > 1 ? ` Batched tips: ${req.tips.join(", ")}.` : "";
-  if (req.state === "queued") {
-    if (req.cooldownUntil) {
-      process.stdout.write(`${rr.formatRequestStatus(req, now())}\nProgress: vs restart status\n`);
-      return 0;
-    }
-    process.stdout.write(`${req.id} ${folded ? "updated: folded into the queued request" : "queued"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}) for the restart window ${req.windowAt} (${rr.windowCountdown(req.windowAt, now())}).${tips} ` +
-      `Nothing happens before then: no lead is asked and no background work is held; further --window requests fold into this one. At the window the server sends the drain ask to every live lead${who}, ` +
-      `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or ${req.deadlineMin} min after the window, naming who did not), and logs restart-done. ` +
-      `To drain now: vs restart request ${req.tip} --urgent. No timer to hold: end your turn. Progress: vs restart status\n`);
-    return 0;
-  }
-  if (prev?.id === req.id && !folded) {
-    process.stdout.write(`${req.id} folded into active drain (tip ${req.tip}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} Existing drain acknowledgments still count. Progress: vs restart status\n`);
-    return 0;
-  }
-  const queuedFor = req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `window ${req.windowAt}`;
-  process.stdout.write(`${req.id} ${folded ? `promoted the queued request (${queuedFor}) to drain NOW` : "draining NOW"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} The server sends the drain ask to every live lead${who} within ~${rr.TICK_MS / 1000}s, ` +
-    `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or at the deadline, naming who did not), and logs restart-done. No timer to hold: end your turn. Progress: vs restart status\n`);
+  const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), urgent: Boolean(flags.urgent), forceFull: Boolean(flags.forceFull), reason: flags.reason ?? "", env, now: now() });
+  // Calm Restarts S5 (RC7): all CLI request replies format through rr.formatRequestStatus() so copy never contradicts the state machine.
+  process.stdout.write(`${rr.formatRequestStatus(req, now())}\nProgress: vs restart status\n`);
   return 0;
 }
 
-export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, drainGuard = restartDrainGuard, listAgents = listAgentsViaRunner, heldList = heldViaRunner, now = Date.now, confirmStart = spawnFn ? null : confirmRestartStarted } = {}) {
+export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, confirmStart = spawnFn ? null : (logFile, pid) => confirmRestartStarted(logFile, pid, { waitForGuard: true }) } = {}) {
   if (flags.timeout !== undefined && !/^[1-9]\d{0,6}$/.test(String(flags.timeout))) throw new Error("vs restart: --timeout must be a positive integer (seconds)");
   const caller = flags.dryRun ? null : await assertRestartCaller(identity, teams, env, { ...(hasOwnerProof ? { hasOwnerProof } : {}), ...(verify ? { verify } : {}) });
   if (flags.killBackground && !flags.dryRun) assertKillBackgroundOwner(env, hasOwnerProof ?? ownerProofFromEnv);
@@ -4548,20 +4566,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   const homeDir = (() => { try { return os.homedir(); } catch { return ""; } })();
   if (!env.VIBESQUAD_HOME && !homeDir) throw new Error("vs restart: no home directory (USERPROFILE/HOME unset) and no VIBESQUAD_HOME: cannot find ~/.vibesquad");
   const vsHome = env.VIBESQUAD_HOME || path.join(homeDir, ".vibesquad");
-  // D2 retry guard (docs/PLAN_COORDINATED_DRAIN.md): within 30 min of a deferral, every lead it named must have logged
-  // restart-feedback 'drained restart' first. --kill-background (owner only, above) is the owner's override.
-  if (!flags.dryRun && !flags.killBackground) {
-    // R2 M2: the runner's agent list (the `vs who lead` source) lets a drain by the lane's current lead count, and skips
-    // a lane with no live lead any more; read lazily, only when a named lead has not drained.
-    // Ideas 228 + 229: the runner's held list (pid-checked) is the truth; a 'drained' log alone does not settle a lead.
-    let held = null;
-    try { held = await heldList(env); } catch { held = null; }
-    const g = drainGuard(vsHome, { now: now(), agents: () => listAgents(env), held });
-    if (g.pending.length) throw new Error(drainGuardMessage(g, now()));
-    const skip = drainSkippedNote(g.skipped);
-    if (skip) process.stdout.write(`vs restart: drain guard ${skip}
-`);
-  }
+  // Calm Restarts S4 (RC5): D2 drainGuard is enforced once inside scripts/restart-runtime.mjs under restart-runtime.lock.
   // idea-370: a plain `vs restart` while a server-side request is open (requested/draining/ready) is not blocked, only flagged:
   // the request's drain asks and its single fire are the intended path (vs restart status / vs restart abort).
   if (!flags.dryRun) {
@@ -4585,6 +4590,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (env.VIBESQUAD_DESKTOP_CONFIG_DIR?.trim()) args.push("--config-dir", env.VIBESQUAD_DESKTOP_CONFIG_DIR.trim());
   if (env.VIBESQUAD_PORT && /^\d+$/.test(env.VIBESQUAD_PORT)) args.push("--port", env.VIBESQUAD_PORT);
   if (flags.dryRun) args.push("--dry-run");
+  if (flags.serverOnly) args.push("--server-only");
   if (flags.noForce) args.push("--no-force");
   if (flags.killBackground) args.push("--kill-background");
   if (flags.timeout) args.push("--wait-timeout", String(flags.timeout));
@@ -4608,6 +4614,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   };
   // A real launch heads the log (tests inject spawnFn and must not write into the owner's ~/.vibesquad/logs).
   if (!spawnFn) { try { fs.appendFileSync(logFile, `[${new Date().toISOString()}] vs restart (cli pid ${process.pid}, cwd ${process.cwd()}): launching ${script}\n`); } catch (e) { throw launchFail(`cannot write the restart log (${e.code || e.message})`); } }
+  const launchedAtMs = Date.now();
   let pid = null;
   if (spawnFn) pid = spawnFn(process.execPath, args);
   else if (process.platform === "win32") {
@@ -4630,10 +4637,29 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (!Number.isInteger(pid) || pid <= 0) throw launchFail(`the detached launch returned no pid (${JSON.stringify(pid)})`);
   if (confirmStart) {
     const st = await confirmStart(logFile, pid);
+    if (st && typeof st === "object" && st.status === "refused") {
+      const parts = [st.message || "vs restart: refused", `log: ${logFile}`];
+      if (st.resultFile) parts.push(`result: ${st.resultFile}`);
+      throw new Error(parts.join("\n"));
+    }
+    if (st === "exited_before_guard") {
+      const childResult = await findChildRestartResultFile(vsHome, logFile, { requestId, sinceMs: launchedAtMs });
+      if (childResult) {
+        throw new Error(`vs restart: restart script pid ${pid} exited before guard result\nlog: ${logFile}\nresult: ${childResult}`);
+      }
+      throw launchFail(`restart script pid ${pid} exited before guard result`);
+    }
     if (st === "exited") throw launchFail(`restart script pid ${pid} exited without starting (it never wrote "${RESTART_STARTED_LINE}" to the log)`);
+    if (st === "guard_pending") {
+      process.stdout.write(`vs restart: pid ${pid} started, but its pre-stop guard outcome has not been logged yet (still probing); check the log/result below.\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      return 0;
+    }
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);
   }
-  process.stdout.write(`restart launched (pid ${pid}); it waits for the runner to go idle (no open turns, no background work), then restarts runner + server. If background work outlasts the wait it defers instead (exit 4, nothing stopped).
+  const modeNote = flags.serverOnly
+    ? "requested --server-only (zero-drain server bounce when eligible; promotes to full if runner restart is needed)"
+    : "it waits for the runner to go idle (no open turns, no background work), then restarts runner + server. If background work outlasts the wait it defers instead (exit 4, nothing stopped)";
+  process.stdout.write(`restart launched (pid ${pid}); ${modeNote}.
 log: ${logFile}
 result: ${vsHome}/restart-<ts>.json (also check: vs restart --dry-run)
 `);

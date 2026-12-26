@@ -113,11 +113,12 @@ export function withoutRequester(h, requester) {
 }
 
 export function parseArgs(argv) {
-  const o = { dryRun: false, wait: true, force: true, resume: true, killBackground: false, waitTimeoutSec: 600, stopTimeoutSec: 30, resumeVerifySec: 90, bootTimeoutSec: bootDefault(process.env.VS_RESTART_BOOT_TIMEOUT), criticalGraceSec: criticalGraceDefault(process.env.VS_RESTART_CRITICAL_GRACE) };
+  const o = { dryRun: false, serverOnly: false, wait: true, force: true, resume: true, killBackground: false, waitTimeoutSec: 600, stopTimeoutSec: 30, resumeVerifySec: 90, bootTimeoutSec: bootDefault(process.env.VS_RESTART_BOOT_TIMEOUT), criticalGraceSec: criticalGraceDefault(process.env.VS_RESTART_CRITICAL_GRACE) };
   const val = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') o.dryRun = true;
+    else if (a === '--server-only') o.serverOnly = true;
     else if (a === '--no-wait') o.wait = false;
     else if (a === '--no-force') o.force = false;
     else if (a === '--no-resume') o.resume = false;
@@ -543,7 +544,9 @@ export function runVs(args, env = process.env) {
 const loadCoord = () => import('../server/restart-coord.mjs');
 // runner.lock helpers (bootingHolder/readLock/RUNNER_BOOT_MAX_MS, idea-260), lazy like coord: the static imports stay Node built-ins.
 const loadLock = () => import('../runner/lock.mjs');
-const defaultDeps = { coord: loadCoord, lock: loadLock, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
+const loadClosure = () => import('../server/runner-closure.mjs');
+const loadFileLock = () => import('../server/file-lock.mjs');
+const defaultDeps = { coord: loadCoord, lock: loadLock, runnerRestartNeeded: null, withSyncLock: null, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
 
 // ---- detection -----------------------------------------------------------------------------------------------------
 function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
@@ -562,27 +565,23 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
-/** The runner as discovery files + a live probe describe it right now (re-run before acting on it). */
+/** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
 export async function detectRunner(home, d = defaultDeps) {
-  const disc = readJson(path.join(home, 'runner.json'));
-  let token = null;
-  try { token = readFileSync(path.join(home, 'token'), 'utf8').trim(); } catch { /* no runner token */ }
-  const runner = { home, port: disc?.port ?? null, pid: disc?.pid ?? null, token, alive: false, health: null, parent: null, cmd: null };
-  if (runner.pid) {
-    // A pid from runner.json may have been recycled by an unrelated process: alive only if it is the runner. Only a command
-    // line that positively is something else counts as recycled; an unreadable one is confirmed through /health (idea-328).
-    const id = await runnerIdentity(runner, d);
-    runner.identity = id.state;
-    runner.isRunner = id.state === 'runner';
-    runner.alive = runner.isRunner;
-    runner.staleDiscovery = id.state === 'recycled';
-    runner.parent = id.pi?.ppid ?? null;
-    runner.cmd = id.pi?.cmd ?? null;
-    if (id.health) runner.health = id.health;
-    if (id.state === 'unknown') { runner.portClosed = !!id.portClosed; runner.healthOutcomes = id.healthOutcomes ?? []; }
-  }
-  if (runner.alive && !runner.health) runner.health = (await probeRunnerHealth(runner, d)).body;
-  return runner;
+  let coord = null;
+  try { coord = await d.coord(); } catch { coord = null; }
+  const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
+  let bootMaxMs;
+  try {
+    const lockLib = await d.lock();
+    if (Number.isFinite(lockLib?.RUNNER_BOOT_MAX_MS)) bootMaxMs = lockLib.RUNNER_BOOT_MAX_MS;
+  } catch { /* use detectRunnerState default */ }
+  return detectFn(home, {
+    alive: d.pidAlive,
+    procInfo: d.procInfo,
+    probeHealth: (r) => probeRunnerHealth(r, d),
+    now: d.now(),
+    ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
+  });
 }
 
 // idea-344 (2be31012 restart): with loop lag at lagMax 1981ms a single 3s /health window missed a live runner, which was
@@ -591,6 +590,8 @@ export async function detectRunner(home, d = defaultDeps) {
 export const HEALTH_TIMEOUTS_MS = [3000, 5000, 5000];
 /** First line a launched restart-runtime appends to its --log (cli/vs.mjs RESTART_STARTED_LINE mirrors it, idea-355). */
 export const STARTED_LINE = 'restart-runtime started';
+/** Machine-readable guard outcome line emitted after the pre-stop guard phase (cli/vs.mjs RESTART_GUARD_PREFIX mirrors it, S4 M1). */
+export const GUARD_OUTCOME_PREFIX = 'restart-runtime guard: ';
 const HEALTH_BACKOFF_MS = [1000, 2000];
 /** idea-375: how long a restart whose waited-on runner vanished polls runner.json for a supervisor-started replacement. */
 export const REPLACEMENT_WAIT_MS = 10000;
@@ -968,7 +969,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     } catch { /* best effort */ }
     result.plan = {
       detected: {
-        runner: { pid: det.runner.pid, alive: det.runner.alive, identity: det.runner.identity ?? null, port: det.runner.port, parentPid: det.runner.parent, cmd: det.runner.cmd, health: det.runner.health, hasToken: !!det.runner.token },
+        runner: { pid: det.runner.pid, alive: det.runner.alive, state: det.runner.state ?? null, booting: !!det.runner.booting, ...(det.runner.lockPid ? { lockPid: det.runner.lockPid } : {}), identity: det.runner.identity ?? null, port: det.runner.port, parentPid: det.runner.parent, cmd: det.runner.cmd, health: det.runner.health, hasToken: !!det.runner.token },
         server: { pid: det.server.pid, port: det.server.port, cmd: det.server.cmd, isServe: det.server.isServe, parentPid: det.server.parent, health: det.server.health },
         runningAgents: agents.filter((a) => a.status === 'running').map(brief),
         heldAgents: det.runner.health?.heldAgents ?? [],
@@ -978,11 +979,16 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         ...(det.systemd ? { systemd: det.systemd } : {}),
       },
       steps: [
+        ...(opts.serverOnly ? [
+          (d.platform === 'win32' || d.serverStopMode === 'tree-kill')
+            ? `server-only requested: promoted to full on ${d.platform} (${d.serverStopMode}) before drain guard`
+            : 'server-only requested: under sync.lock verify build-stamp.json, runner bootCommit, empty pending["runner-restart"], and runnerRestartNeeded=false (else promote to full before drain guard)',
+        ] : []),
         ...(opts.expectedCommit ? [`verify build-stamp.json matches --expected-commit ${opts.expectedCommit.slice(0, 7)}`] : []),
         `touch ${path.join(det.configDir, 'server.restarting')} (refreshed every 30s)`,
         ...(opts.wait ? [`drain: runner POST /drain (ttl ${Math.round(drainTtlMs(opts) / 1000)}s): new background work is refused while waiting; cleared at the end`] : []),
         opts.wait ? `wait for runner /health running:0 and held:0${opts.requester ? ` (not counting requester ${opts.requester}'s own held work)` : ''} (timeout ${opts.waitTimeoutSec}s; then running turns are cut and recorded, and held background work ${opts.killBackground ? 'is killed (--kill-background)' : 'defers the restart (nothing stopped, exit 4)'})` : 'skip waiting (--no-wait)',
-        det.runner.alive ? `stop runner pid ${det.runner.pid} via POST /shutdown (token-authed, keeps agents resumable: no exit events), force after ${opts.stopTimeoutSec}s${opts.force ? '' : ' (disabled: --no-force)'}` : det.runner.identity === 'unknown' && det.runner.pid ? `runner pid ${det.runner.pid} alive, identity unknown: stop only via token /shutdown (never killed by pid)` : 'runner not running: nothing to stop',
+        det.runner.alive ? `stop runner pid ${det.runner.pid} via POST /shutdown (token-authed, keeps agents resumable: no exit events), force after ${opts.stopTimeoutSec}s${opts.force ? '' : ' (disabled: --no-force)'}` : det.runner.booting ? `runner pid ${det.runner.lockPid} booting (holds runner.lock, runner.json not yet published)` : det.runner.identity === 'unknown' && det.runner.pid ? `runner pid ${det.runner.pid} alive, identity unknown: stop only via token /shutdown (never killed by pid)` : 'runner not running: nothing to stop',
         det.systemd?.refuse ? `REFUSE: ${det.systemd.refuse}` : det.server.pid ? (det.server.isServe ? `stop server pid ${det.server.pid}: ${d.serverStopMode === 'tree-kill' ? 'taskkill /T /F (serve.mjs has no state to flush)' : det.systemd?.use && det.systemd.mainPid === det.server.pid ? `systemctl --user stop ${det.systemd.unit} (KillMode=process: the main pid only); a failed stop aborts the restart (no SIGTERM: Restart= would race the relaunch)` : `SIGTERM, force after ${opts.stopTimeoutSec}s`}; then sweep any runner it respawned` : `REFUSE: pid ${det.server.pid} on port ${det.server.port} is not a serve.mjs process`) : `server not running on port ${det.server.port}: nothing to stop`,
         det.systemd?.use
           ? `start server: systemctl --user start ${det.systemd.unit} (systemd user unit, ${det.systemd.reason}; unit env + drop-ins apply, code from the unit WorkingDirectory ${det.systemd.workingDirectory ?? '(unset)'}${det.systemd.serverStartsRunner ? '; it boots the runner' : '; unit sets VIBESQUAD_START_RUNNER off: runner started directly below'}); if systemctl fails or the server is not healthy in time: systemctl --user stop ${det.systemd.unit}, free the port (a serve.mjs is stopped, anything else aborts), then detached ${det.serverLaunch.node} ${det.serverLaunch.args.join(' ')} (cwd ${det.serverLaunch.cwd}), logged loudly`
@@ -1004,16 +1010,25 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const takeLock = () => {
     try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: d.now() }), { flag: 'wx' }); return true; } catch { return false; }
   };
+  const emitGuardOutcome = (payload) => {
+    log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
+  };
+
   if (!takeLock()) {
     const holder = readJson(lockFile);
     if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
       step('abort', { reason: `another restart is running (pid ${holder.pid})` });
+      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
       result.errors.push('already running');
       result.alreadyRunning = true;
       return result;
     }
     rmSync(lockFile, { force: true });
-    if (!takeLock()) { result.errors.push('could not take restart lock'); return result; }
+    if (!takeLock()) {
+      emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
+      result.errors.push('could not take restart lock');
+      return result;
+    }
   }
   // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
   const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });
@@ -1099,23 +1114,455 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     det = await detect(opts, d, env);
     result.oldHash = det.runner.health?.hash ?? null;
     const stampDir = (det.systemd?.use && det.systemd.workingDirectory) ? det.systemd.workingDirectory : det.serverLaunch?.cwd;
-    const stampCommit = stampDir ? readJson(path.join(stampDir, 'build-stamp.json'))?.commit : null;
-    if (typeof stampCommit === 'string' && stampCommit.trim()) result.targetCommit = stampCommit.trim();
     for (const w of det.systemd?.warnings ?? []) warn(w); // forge-host R1: show failed, KillMode, WorkingDirectory, EnvironmentFiles
     // R1 M1: the server is the MainPID of a unit without KillMode=process: stopping it would take the unit's whole cgroup down
     // (runner, agents, this script). Refuse before the marker, the drain or any stop: nothing has been touched.
-    if (det.systemd?.refuse) { result.relaunch = { mode: 'refused', unit: det.systemd.unit, detection: det.systemd }; fail('server stop', det.systemd.refuse); throw new Error('abort'); }
-    // Calm Restarts S3 (RC1/RC4): verify build-stamp.json matches --expected-commit before touching the marker, drain, or processes.
-    if (opts.expectedCommit) {
-      result.expectedCommit = opts.expectedCommit;
-      const got = typeof stampCommit === 'string' ? stampCommit.trim().toLowerCase() : '';
-      const want = opts.expectedCommit.toLowerCase();
-      const matched = Boolean(got) && (got === want || got.startsWith(want) || want.startsWith(got));
-      if (!matched) {
-        fail('expected-commit', new Error(`build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`));
-        throw new Error('abort');
+    if (det.systemd?.refuse) {
+      result.relaunch = { mode: 'refused', unit: det.systemd.unit, detection: det.systemd };
+      emitGuardOutcome({ ok: false, reason: 'systemd-refused', message: `vs restart: refused: ${det.systemd.refuse}`, resultFile });
+      fail('server stop', det.systemd.refuse);
+      throw new Error('abort');
+    }
+
+    // Shared helpers used by both --server-only and full restart paths.
+    const notServeMsg = (pid, pi) => (pi?.unknown
+      ? `pid ${pid} on port ${det.port}: command line could not be read (process query failed or timed out); refusing to touch it`
+      : `pid ${pid} on port ${det.port} is not serve.mjs; refusing to touch it`);
+    const stopProc = async (label, pid, graceful) => {
+      await graceful();
+      const end = d.now() + opts.stopTimeoutSec * 1000;
+      while (d.pidAlive(pid) && d.now() < end) await d.sleep(250);
+      if (!d.pidAlive(pid)) { step(`${label} stopped gracefully`, { pid }); return true; }
+      if (!opts.force) { fail(`${label} stop`, `pid ${pid} still alive after ${opts.stopTimeoutSec}s and --no-force`); return false; }
+      d.killHard(pid);
+      result.forced.push({ label, pid, reason: 'graceful stop timed out' });
+      await d.sleep(500);
+      step(`${label} force-killed`, { pid, alive: d.pidAlive(pid) });
+      return !d.pidAlive(pid);
+    };
+    const sysd = det.systemd;
+    const stopServerGracefully = async (pid) => {
+      if (sysd?.use && sysd.killMode === 'process') { // R1 M1: detection already refuses other modes; never stop a cgroup-killing unit
+        const now = systemdShow(d.systemd, sysd.unit);
+        // A failed show cannot clear the pid: the detection's MainPID still counts (SIGTERMing it is the L1 race).
+        if (now.ok ? (Number(now.props.MainPID) || 0) === pid : sysd.mainPid === pid) {
+          const r = await ctlLong(['stop', `${sysd.unit}.service`]);
+          if (r.status === 0) { step('server stop via systemd', { unit: sysd.unit, pid }); return; }
+          const after = systemdShow(d.systemd, sysd.unit);
+          const state = after.ok ? `${after.props.ActiveState ?? '?'}${after.props.SubState ? `/${after.props.SubState}` : ''}, MainPID ${Number(after.props.MainPID) || 0}` : after.error;
+          if (after.ok && !ACTIVE_STATES.has(after.props.ActiveState) && !(Number(after.props.MainPID) || 0) && !d.pidAlive(pid)) {
+            step('server stop via systemd (systemctl reported a failure, unit now inactive)', { unit: sysd.unit, pid, status: r.status, error: r.stderr, state });
+            return;
+          }
+          step('SYSTEMCTL STOP FAILED, not signalling the unit MainPID', { unit: sysd.unit, pid, status: r.status, error: r.stderr, state });
+          fail('server stop', `systemctl --user stop ${sysd.unit}.service failed (${r.stderr || `exit ${r.status}`}); unit now: ${state}. pid ${pid} is the unit's MainPID: a SIGTERM/SIGKILL exits nonzero and Restart= would start it again while this restart starts its own server on port ${det.port}, so nothing was signalled and nothing is started. The server is ${d.pidAlive(pid) ? `still up (pid ${pid}, under ${sysd.unit}.service)` : 'down; the unit owns its restart'}. Check systemctl --user status ${sysd.unit}, then restart again`);
+          throw new Error('abort');
+        }
+      }
+      d.termGracefully(pid);
+    };
+    const stopServerOnly = async () => {
+      const cur = d.listenerPid(det.port);
+      if (!cur) { step('server not running', { port: det.port }); return; }
+      const info = d.procInfo(cur);
+      if (!info || !/serve\.mjs/.test(info.cmd ?? '')) { fail('server stop', notServeMsg(cur, info)); throw new Error('abort'); }
+      if (d.serverStopMode === 'tree-kill') {
+        const again = d.procInfo(cur); // re-verify immediately before the kill: the pid may have been reused
+        if (!again || !/serve\.mjs/.test(again.cmd ?? '')) { fail('server stop', `pid ${cur} changed identity before the kill`); throw new Error('abort'); }
+        d.killHard(cur);
+        await d.sleep(500);
+        result.serverStop = 'tree-kill';
+        step('server tree-killed', { pid: cur, alive: d.pidAlive(cur) });
+      } else if (!(await stopProc('server', cur, () => stopServerGracefully(cur)))) throw new Error('server did not stop');
+      if (d.pidAlive(cur)) { fail('server stop', `pid ${cur} still alive`); throw new Error('server did not stop'); }
+    };
+    const bootMs = opts.runnerBootMs ?? bootDefault(String(opts.bootTimeoutSec ?? '')) * 1000; // restartRuntime may be called without parseArgs: never NaN
+    const slowNote = (label) => (el) => [`${label} slow start (${Math.round(el / 1000)} s)`, { seconds: Math.round(el / 1000) }];
+    const bootWait = async (label, until, probe, isDead, note = slowNote(label)) => {
+      const t0 = d.now(); let delay = 500; let nextNote = 15000;
+      for (;;) {
+        const h = await probe(); if (h) return h;
+        if (isDead()) return 'died';
+        const el = d.now() - t0;
+        if (d.now() >= until) return null;
+        if (el >= nextNote) { step(...note(el)); nextNote += 15000; }
+        await d.sleep(delay); delay = Math.min(Math.round(delay * 1.5), 5000);
+      }
+    };
+    const startServerAndWait = async () => {
+      const healthy = async () => { for (const s of ['http', 'https']) { try { if ((await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 })).status === 200) return true; } catch { /* next */ } } return false; };
+      let spawnedServerPid = null;
+      let serverLogFile = null;
+      let serverLogOffset = 0;
+      let serverExit = null;
+      let serverDeathReason = null;
+      readLiveServerPid(path.join(det.configDir, 'server.pid'), { info: (p) => d.procInfo?.(p) ?? null }); // drop a stale pid file left by an earlier launch (idea-373)
+      const startDetached = () => {
+        const sl = det.serverLaunch;
+        serverLogFile = sl.logFile;
+        serverLogOffset = (() => { try { return statSync(sl.logFile).size; } catch { return 0; } })();
+        serverExit = null;
+        serverDeathReason = null;
+        const pid = d.spawnDetached(sl.node, sl.args, { cwd: sl.cwd, env: { ...repairShellEnv(stripAgentEnv(env), { regQuery: d.regQuery, exists: d.exists, which: d.which, log }), ...sl.env }, logFile: sl.logFile, onExit: (ev) => { serverExit = ev; } }); // never as an agent (X1b)
+        try { mkdirSync(det.configDir, { recursive: true }); writeFileSync(path.join(det.configDir, 'server.pid'), String(pid)); } catch { /* desktop pid file is best effort */ }
+        spawnedServerPid = pid;
+        step('server started', { pid, cwd: sl.cwd, log: sl.logFile });
+      };
+      if (sysd) result.relaunch = { mode: null, unit: sysd.unit, detection: sysd };
+      const fallBack = (what, detail) => {
+        result.relaunch.mode = 'detached-fallback';
+        result.relaunch.fallback = { what, ...detail };
+        step('SYSTEMD RELAUNCH FAILED, detached fallback', { unit: sysd.unit, what, ...detail });
+        warn(`${what}; falling back to a detached server launch (NOT supervised by ${sysd.unit}.service: unit env/drop-ins and Restart= do not apply). Re-adopt the unit: ${READOPT_HINT}`);
+        startDetached();
+      };
+      const freePortForFallback = async (what, unitMain) => {
+        const stop = await ctlLong(['stop', `${sysd.unit}.service`]);
+        const unitStop = stop.status === 0 ? 'ok' : `failed (${stop.stderr || `exit ${stop.status}`})`;
+        const after = systemdShow(d.systemd, sysd.unit); // Restart= may have cycled the MainPID since the start
+        const mainNow = after.ok ? Number(after.props.MainPID) || null : null;
+        for (const pid of [...new Set([unitMain, mainNow, d.listenerPid(det.port)])]) {
+          if (pid == null || !d.pidAlive(pid)) continue;
+          const listening = d.listenerPid(det.port) === pid;
+          const pi = d.procInfo(pid);
+          if (pi && /serve\.mjs/.test(pi.cmd ?? '')) {
+            step('stopping the unit server before the fallback', { pid, listening, unitStop });
+            if (!(await stopProc('unit server', pid, () => d.termGracefully(pid)))) { fail('server start', `${what}; unit server pid ${pid} did not stop; not starting a second server on port ${det.port}`); throw new Error('abort'); }
+          } else if (listening) { fail('server start', `${what}; ${notServeMsg(pid, pi)}: port ${det.port} is taken, no fallback possible`); throw new Error('abort'); }
+        }
+        const lpNow = d.listenerPid(det.port);
+        if (lpNow != null && d.pidAlive(lpNow)) { fail('server start', `${what}; port ${det.port} still held by pid ${lpNow} after the unit stop; not starting a second server`); throw new Error('abort'); }
+        return { unitStop, stopOk: stop.status === 0 };
+      };
+      const fallBackFreed = async (what, detail, unitMain) => {
+        const { unitStop, stopOk } = await freePortForFallback(what, unitMain);
+        fallBack(what, { ...detail, unitStop });
+        if (!stopOk) warn(`systemctl --user stop ${sysd.unit}.service ${unitStop}: the unit may still be active and retry its own start (Restart=); check systemctl --user status ${sysd.unit}`);
+      };
+      if (await healthy()) {
+        step('server already up, not starting another', { port: det.port });
+        if (sysd) result.relaunch.mode = 'already-up';
+      } else if (sysd?.use) {
+        serverLogFile = det.serverLaunch?.logFile ?? null;
+        serverLogOffset = (() => { try { return serverLogFile ? statSync(serverLogFile).size : 0; } catch { return 0; } })();
+        serverExit = null;
+        serverDeathReason = null;
+        const r = await ctlLong(['start', `${sysd.unit}.service`]);
+        const now = systemdShow(d.systemd, sysd.unit);
+        let pid = now.ok ? Number(now.props.MainPID) || null : null;
+        let keptAfterNull = null;
+        if (r.status === null) {
+          const st = now.ok ? now.props.ActiveState : null;
+          if (now.ok && ['active', 'activating', 'reloading'].includes(st) && pid) keptAfterNull = `unit ${st}, MainPID ${pid}`;
+          else if (await healthy()) {
+            const lp = d.listenerPid(det.port) ?? null;
+            const li = lp != null ? d.procInfo(lp) : null;
+            if (lp != null && li && /serve\.mjs/.test(li.cmd ?? '')) {
+              if (!(pid && d.pidAlive(pid))) pid = lp;
+              keptAfterNull = `server answers /api/health on port ${det.port} (${now.ok ? `unit ${st}` : now.error})`;
+            } else warn(`systemctl --user start ${sysd.unit}.service returned no status (${r.stderr || 'no exit code'}) and port ${det.port} answers /api/health, but ${lp == null ? 'its listener pid is unknown' : notServeMsg(lp, li)}: not adopted as the unit server; treating the start as failed`);
+          }
+        }
+        if (r.status === 0 || keptAfterNull) {
+          result.relaunch.mode = 'systemd';
+          if (pid) { spawnedServerPid = pid; try { mkdirSync(det.configDir, { recursive: true }); writeFileSync(path.join(det.configDir, 'server.pid'), String(pid)); } catch { /* best effort */ } }
+          if (keptAfterNull) {
+            result.relaunch.startNoStatus = { error: r.stderr, kept: keptAfterNull };
+            warn(`systemctl --user start ${sysd.unit}.service returned no status (${r.stderr || 'no exit code'}), but ${keptAfterNull}: kept the unit server, no detached fallback`);
+          }
+          step('server started via systemd', { unit: sysd.unit, pid, activeState: now.ok ? now.props.ActiveState : null, ...(keptAfterNull ? { startStatus: null, kept: keptAfterNull } : {}) });
+        } else await fallBackFreed(`systemctl --user start ${sysd.unit}.service failed`, { status: r.status, error: r.stderr }, null);
+      } else {
+        startDetached();
+        if (sysd) result.relaunch.mode = 'detached';
+      }
+      let serverT0 = d.now();
+      const serverBootMs = opts.serverBootMs ?? bootMs;
+      let adoptedListener = false;
+      const serverDead = () => {
+        const isSystemd = result.relaunch?.mode === 'systemd' && Boolean(sysd?.unit);
+        if (spawnedServerPid == null && !isSystemd) return false;
+        const alive = spawnedServerPid != null && d.pidAlive(spawnedServerPid);
+        if (!alive || serverExit) {
+          const lp = d.listenerPid(det.port);
+          if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
+            step('server launcher exited, tracking listener', { launcher: spawnedServerPid, pid: lp });
+            spawnedServerPid = lp; adoptedListener = true; serverExit = null; serverDeathReason = null;
+            try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
+            return false;
+          }
+          let sdExit = null;
+          let sdReason = null;
+          if (isSystemd) {
+            const show = systemdShow(d.systemd, sysd.unit);
+            if (show.ok) {
+              const activeState = show.props.ActiveState;
+              const subState = show.props.SubState;
+              const resProp = show.props.Result;
+              const execStatus = Number(show.props.ExecMainStatus);
+              if (activeState === 'failed' || subState === 'failed' || subState === 'auto-restart' || activeState === 'inactive') {
+                if (Number.isFinite(execStatus) && execStatus > 0) sdExit = { code: execStatus, signal: null };
+                const detail = [resProp && resProp !== 'success' ? resProp : '', sdExit ? `exit code ${sdExit.code}` : ''].filter(Boolean).join(', ');
+                sdReason = `systemd unit ${activeState}/${subState}${detail ? ` (${detail})` : ''}`;
+              }
+            }
+          }
+          const preListenReason = readPreListenDeathReason(serverLogFile, serverLogOffset, serverExit ?? sdExit);
+          if (preListenReason) {
+            serverDeathReason = preListenReason;
+            return true;
+          }
+          if (sdReason) {
+            serverDeathReason = sdReason;
+            return true;
+          }
+        }
+        if (d.now() - serverT0 <= 3000 || alive) return false;
+        return adoptedListener;
+      };
+      let sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+      if (sres !== true && result.relaunch?.mode === 'systemd') {
+        const what = sres === 'died'
+          ? `systemd-started server${spawnedServerPid != null ? ` ${spawnedServerPid}` : ''} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
+          : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
+        const unitMain = spawnedServerPid;
+        spawnedServerPid = null; adoptedListener = false;
+        await fallBackFreed(what, {}, unitMain);
+        serverT0 = d.now();
+        sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+      }
+      if (sres !== true) {
+        fail('server start', sres === 'died'
+          ? `server process ${spawnedServerPid} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
+          : `not healthy after ${Math.round(serverBootMs / 1000)}s`);
+        throw new Error('server not healthy');
+      }
+      if (spawnedServerPid != null && !adoptedListener) {
+        const lp = d.listenerPid(det.port);
+        if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
+          step('server launcher handed off, tracking listener', { launcher: spawnedServerPid, pid: lp });
+          spawnedServerPid = lp; adoptedListener = true;
+          try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
+        }
+      }
+      result.serverRestarted = true;
+      step('server healthy');
+      if (result.relaunch?.mode === 'systemd' || (result.relaunch?.mode === 'already-up' && sysd.use)) {
+        const now = systemdShow(d.systemd, sysd.unit);
+        const lp = d.listenerPid(det.port);
+        result.relaunch.after = now.ok ? { activeState: now.props.ActiveState, mainPid: Number(now.props.MainPID) || 0, listenerPid: lp, mainIsListener: (Number(now.props.MainPID) || 0) === lp } : { error: now.error };
+        step('systemd unit after start', result.relaunch.after);
+        if (now.ok && !result.relaunch.after.mainIsListener) {
+          if (result.relaunch.mode === 'systemd') result.relaunch.mode = 'systemd-unadopted';
+          warn(`${sysd.unit}.service MainPID ${result.relaunch.after.mainPid} (${result.relaunch.after.activeState}) is not the listener on port ${det.port} (pid ${lp}): the server is not supervised by the unit. Check systemctl --user status ${sysd.unit}, then re-adopt: ${READOPT_HINT}`);
+        }
+      }
+    };
+
+    const verifyStampAndExpectedCommit = () => {
+      const stampObj = stampDir ? readJson(path.join(stampDir, 'build-stamp.json')) : null;
+      const stampCommit = typeof stampObj?.commit === 'string' && stampObj.commit.trim() ? stampObj.commit.trim() : null;
+      if (stampCommit) result.targetCommit = stampCommit;
+      if (opts.expectedCommit) {
+        result.expectedCommit = opts.expectedCommit;
+        const got = stampCommit ? stampCommit.toLowerCase() : '';
+        const want = opts.expectedCommit.toLowerCase();
+        const matched = Boolean(got) && (got === want || got.startsWith(want) || want.startsWith(got));
+        if (!matched) {
+          const msg = `build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`;
+          emitGuardOutcome({ ok: false, reason: 'expected-commit', message: `vs restart: refused: ${msg}`, resultFile });
+          fail('expected-commit', new Error(msg));
+          throw new Error('abort');
+        }
+      }
+      return { stampObj, stampCommit };
+    };
+
+    // Calm Restarts U1 (Phase 2): zero-drain --server-only mode.
+    // On win32 / tree-kill, unconditionally promote to full BEFORE D2 drainGuard.
+    // Otherwise, under sync.lock + restart-runtime.lock, verify build-stamp.json, live healthy runner,
+    // valid bootCommit, empty pending["runner-restart"], and runnerRestartNeeded(bootCommit, targetCommit) === false.
+    // Fail closed: any check failure promotes to full BEFORE D2 drainGuard and releases sync.lock.
+    let effectiveMode = opts.serverOnly ? 'server-only' : 'full';
+    let stampVerified = false;
+    let serverOnlyDone = false;
+    const promoteToFull = (reason) => {
+      if (effectiveMode !== 'server-only') return;
+      effectiveMode = 'full';
+      result.mode = 'full';
+      result.promotedFrom = 'server-only';
+      result.promotionReason = reason;
+      step('server-only promoted to full', { reason });
+    };
+    if (effectiveMode === 'server-only' && (d.platform === 'win32' || d.serverStopMode === 'tree-kill')) {
+      promoteToFull(`platform ${d.platform} / serverStopMode ${d.serverStopMode} requires full restart`);
+    }
+    if (effectiveMode === 'server-only') {
+      const runUnderSyncLock = async (fn) => {
+        if (!stampDir) throw new Error('no runtime dir for sync.lock');
+        if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, fn);
+        const { withFileLock } = await loadFileLock();
+        return withFileLock(path.join(stampDir, 'sync'), fn, { timeoutMs: opts.syncLockTimeoutMs ?? 30_000, staleMs: Infinity });
+      };
+      let serverOnlyCommitted = false;
+      const SERVER_ONLY_FATAL = new Set(['abort', 'server not healthy', 'server did not stop', 'runner changed during server-only restart']);
+      try {
+        await runUnderSyncLock(async () => {
+          const { stampObj, stampCommit } = verifyStampAndExpectedCommit();
+          stampVerified = true;
+
+          // Re-detect runner under sync.lock + restart-runtime.lock so bootCommit/pid/health cannot be stale from lock wait.
+          det.runner = await detectRunner(det.home, d);
+          if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
+
+          // Fail-closed eligibility checks for staying in server-only:
+          if (!det.runner.alive || !det.runner.health || !Number.isInteger(det.runner.pid) || det.runner.pid <= 0) {
+            promoteToFull('runner is not live and healthy');
+            return;
+          }
+          const rawBootCommit = typeof det.runner.health.bootCommit === 'string' ? det.runner.health.bootCommit.trim() : '';
+          if (!rawBootCommit || !EXPECTED_COMMIT_RE.test(rawBootCommit)) {
+            promoteToFull('runner /health missing valid bootCommit');
+            return;
+          }
+          if (!stampCommit || !EXPECTED_COMMIT_RE.test(stampCommit)) {
+            promoteToFull('runtime build-stamp.json missing valid commit');
+            return;
+          }
+          const liveNeedsFile = stampDir ? path.join(stampDir, 'live-needs.json') : null;
+          if (liveNeedsFile && existsSync(liveNeedsFile)) {
+            let liveNeeds = null;
+            try { liveNeeds = JSON.parse(readFileSync(liveNeedsFile, 'utf8')); } catch { liveNeeds = 'corrupt'; }
+            if (!liveNeeds || typeof liveNeeds !== 'object' || liveNeeds === 'corrupt') {
+              promoteToFull('live-needs.json is unreadable or malformed');
+              return;
+            }
+            const pendingRunner = liveNeeds.pending?.['runner-restart'];
+            if (pendingRunner !== undefined && (!Array.isArray(pendingRunner) || pendingRunner.length > 0)) {
+              promoteToFull(`pending["runner-restart"] is non-empty (${Array.isArray(pendingRunner) ? pendingRunner.length : 'invalid'})`);
+              return;
+            }
+          }
+          let checkFn = d.runnerRestartNeeded;
+          if (typeof checkFn !== 'function') {
+            try { checkFn = (await loadClosure()).runnerRestartNeeded; } catch (e) {
+              promoteToFull(`cannot load runner-closure: ${e?.message ?? e}`);
+              return;
+            }
+          }
+          const repoRoot = opts.repoRoot
+            ?? (typeof stampObj?.repo === 'string' && stampObj.repo.trim() ? stampObj.repo.trim() : null)
+            ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+          let closureCheck;
+          try {
+            closureCheck = checkFn(rawBootCommit, stampCommit, { repoRoot });
+          } catch (e) {
+            closureCheck = { needed: true, failClosed: true, reason: `runnerRestartNeeded threw: ${e?.message ?? e}` };
+          }
+          if (!closureCheck || closureCheck.needed !== false) {
+            promoteToFull(`runner restart needed: ${closureCheck?.reason ?? 'unknown'}`);
+            return;
+          }
+          step('server-only closure check passed', { bootCommit: rawBootCommit.slice(0, 7), targetCommit: stampCommit.slice(0, 7), closureSize: closureCheck.closureSize ?? null });
+
+          // Preflight listener identity before emitting guard ok or touching the marker.
+          const pre = d.listenerPid(det.port);
+          if (pre) {
+            const pi = d.procInfo(pre);
+            if (!pi || !/serve\.mjs/.test(pi.cmd ?? '')) {
+              const msg = notServeMsg(pre, pi);
+              emitGuardOutcome({ ok: false, reason: 'server-not-serve', message: `vs restart: refused: ${msg}`, resultFile });
+              fail('server stop', msg);
+              throw new Error('abort');
+            }
+          }
+
+          serverOnlyCommitted = true;
+          result.mode = 'server-only';
+          emitGuardOutcome({ ok: true, mode: 'server-only' });
+          touchMarker();
+          markerTimer = setInterval(touchMarker, 30000);
+          markerTimer.unref?.();
+          step('marker touched', { file: markerFile, mode: 'server-only' });
+          progress('restarting', { mode: 'server-only' });
+
+          const initialRunnerPid = det.runner.pid;
+          await stopServerOnly();
+          await startServerAndWait();
+
+          const runnerAfter = await detectRunner(det.home, d);
+          const runnerPidUnchanged = runnerAfter.alive
+            && runnerAfter.pid === initialRunnerPid
+            && runnerAfter.health?.pid === initialRunnerPid
+            && d.pidAlive(initialRunnerPid);
+          if (!runnerPidUnchanged) {
+            fail('verify', `server-only restart expected runner pid ${initialRunnerPid} unchanged and healthy, got pid=${runnerAfter.pid ?? 'none'} alive=${runnerAfter.alive} healthPid=${runnerAfter.health?.pid ?? 'none'}`);
+            throw new Error('runner changed during server-only restart');
+          }
+          result.runnerRestarted = false;
+          result.newHash = runnerAfter.health?.hash ?? result.oldHash;
+          result.runnerPid = initialRunnerPid;
+          step('verified (server-only)', { runnerPid: initialRunnerPid, runnerUnchanged: true, hash: result.newHash, serverHealthy: true });
+          await reconcilePilotCommitments(det, d, result, step, [], { baseHome: vsHome(env) });
+          result.ok = result.errors.length === 0;
+          serverOnlyDone = true;
+        });
+      } catch (e) {
+        if (serverOnlyCommitted || SERVER_ONLY_FATAL.has(e?.message)) throw e;
+        promoteToFull(`sync.lock failed: ${e?.message ?? e}`);
       }
     }
+
+    if (!serverOnlyDone) {
+      // Calm Restarts S3 (RC1/RC4): verify build-stamp.json matches --expected-commit before touching the marker, drain, or processes.
+      if (!stampVerified) verifyStampAndExpectedCommit();
+      // Calm Restarts S4 (RC5): single D2 retry guard enforced under restart-runtime.lock (deleted from cli/vs.mjs).
+    // Within DRAIN_WINDOW_MS (30 min) of a deferral, every lead it named must have cleared (per live runner /health
+    // heldAgents) or logged `restart-feedback: drained restart`. --kill-background (owner-only) overrides.
+    if (!opts.killBackground) {
+      let guardCoord = null;
+      try { guardCoord = await d.coord(); } catch { guardCoord = null; }
+      if (!guardCoord?.drainGuard) {
+        try { guardCoord = await loadCoord(); } catch { guardCoord = null; }
+      }
+      if (guardCoord?.drainGuard) {
+        const h = det.runner.health;
+        // Fail closed (minimal r3 M3): missing or inconsistent heldAgents is NEVER treated as empty.
+        const held = (h && typeof h === 'object' && Array.isArray(h.heldAgents)
+          && (typeof h.held !== 'number' || h.held === h.heldAgents.length))
+          ? { ids: h.heldAgents, work: h.heldWork && typeof h.heldWork === 'object' && !Array.isArray(h.heldWork) ? h.heldWork : {} }
+          : null;
+        // Fetch GET /agents?full=1 lazily only when an active deferral exists within DRAIN_WINDOW_MS.
+        let guardAgents = null;
+        const activeDeferral = guardCoord.deferralChain?.(confHome, { now: d.now(), maxAgeMs: guardCoord.DRAIN_WINDOW_MS });
+        if (activeDeferral && det.runner.health) {
+          try {
+            const r = await runnerCall(det, d, 'GET', '/agents?full=1', 10000);
+            if (r.status === 200) guardAgents = agentList(r.body);
+          } catch { guardAgents = null; }
+        }
+        const g = guardCoord.drainGuard(confHome, {
+          now: d.now(),
+          agents: guardAgents,
+          held,
+          ...(opts.teams ? { teams: opts.teams } : {}),
+        });
+        if (g.pending.length) {
+          const msg = guardCoord.drainGuardMessage(g, d.now());
+          result.drainGuardRefused = { pending: g.pending, skipped: g.skipped, cleared: g.cleared, since: g.since ?? null };
+          step('refused: drain guard', { pending: g.pending.map((l) => l.leadId), skipped: g.skipped.map((l) => l.leadId) });
+          result.errors.push(msg);
+          emitGuardOutcome({ ok: false, reason: 'drain-guard', message: msg, resultFile });
+          throw new Error('abort');
+        }
+        const skip = guardCoord.drainSkippedNote?.(g.skipped);
+        if (skip) {
+          step('drain guard skipped', { note: skip, skipped: g.skipped.map((l) => `${l.team}/${l.lane}`) });
+          log(`vs restart: drain guard ${skip}`);
+        }
+      }
+    }
+    emitGuardOutcome({ ok: true });
     // 1. marker
     touchMarker();
     markerTimer = setInterval(touchMarker, 30000);
@@ -1393,7 +1840,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       let lockLib = null;
       try { lockLib = await d.lock(); } catch { /* no booting-holder check: the short window only */ }
       const bootMax = lockLib?.RUNNER_BOOT_MAX_MS ?? 0;
-      const bootingReplacement = () => { const b = lockLib?.bootingHolder(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs: bootMax }); return b && b.pid !== waited ? b : null; };
+      const bootingReplacement = () => {
+        if (det.runner.booting && det.runner.lock && det.runner.lock.pid !== waited) return det.runner.lock;
+        const b = lockLib?.bootingHolder(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs: bootMax });
+        return b && b.pid !== waited ? b : null;
+      };
       const waitMs = opts.replacementWaitMs ?? REPLACEMENT_WAIT_MS;
       let end = d.now() + waitMs;
       let bootingPid = null;
@@ -1419,8 +1870,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         step('runner exited before stop', { pid: waited, reason, replacement: det.runner.alive ? det.runner.pid : null });
         if (det.runner.alive) { step('runner replaced during restart, adopting', { oldPid: waited, pid: det.runner.pid }); await moveDrain(waited); }
         else {
-          const h = lockLib?.readLock(path.join(det.home, 'runner.lock'));
-          const stuck = h && Number.isInteger(h.pid) && h.pid !== waited && d.pidAlive(h.pid) ? h.pid : null;
+          const stuck = det.runner.lockPid && det.runner.lockPid !== waited ? det.runner.lockPid : null;
           det.runner.goneNote = stuck
             ? `the runner this restart waited on (pid ${waited}) exited on its own; replacement pid ${stuck} holds runner.lock but did not publish within its boot max (${Math.round(bootMax / 1000)}s): the server tree-kill takes it down`
             : `the runner this restart waited on (pid ${waited}) exited on its own; no replacement published within ${waitMs / 1000}s`;
@@ -1429,9 +1879,6 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
     // Preflight: refuse before anything is stopped if the server port belongs to something that is not serve.mjs. An unreadable
     // command line (procInfo unknown, after its retries) also aborts here, before the runner is touched (idea-148).
-    const notServeMsg = (pid, pi) => (pi?.unknown
-      ? `pid ${pid} on port ${det.port}: command line could not be read (process query failed or timed out); refusing to touch it`
-      : `pid ${pid} on port ${det.port} is not serve.mjs; refusing to touch it`);
     const pre = d.listenerPid(det.port);
     if (pre) {
       const pi = d.procInfo(pre);
@@ -1450,25 +1897,13 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
 
     // 3. stop the runner (keep-resumable: no exit events, so step 7 can resume the agents it cut)
-    const stopProc = async (label, pid, graceful) => {
-      await graceful();
-      const end = d.now() + opts.stopTimeoutSec * 1000;
-      while (d.pidAlive(pid) && d.now() < end) await d.sleep(250);
-      if (!d.pidAlive(pid)) { step(`${label} stopped gracefully`, { pid }); return true; }
-      if (!opts.force) { fail(`${label} stop`, `pid ${pid} still alive after ${opts.stopTimeoutSec}s and --no-force`); return false; }
-      d.killHard(pid);
-      result.forced.push({ label, pid, reason: 'graceful stop timed out' });
-      await d.sleep(500);
-      step(`${label} force-killed`, { pid, alive: d.pidAlive(pid) });
-      return !d.pidAlive(pid);
-    };
     const clearRunnerFiles = (pid) => {
       for (const f of ['runner.json', 'runner.lock']) {
         const info = readJson(path.join(det.home, f));
         if (info && info.pid === pid) rmSync(path.join(det.home, f), { force: true }); // only that dead runner's files
       }
     };
-    const notRunningNote = (r) => (r.goneNote ? { note: r.goneNote } : r.staleDiscovery ? { note: `runner.json names pid ${r.pid}, which is not a runner (recycled); left alone` } : {});
+    const notRunningNote = (r) => (r.goneNote ? { note: r.goneNote } : r.booting ? { note: `runner.lock holder pid ${r.lockPid} is booting (runner.json not yet published)` } : r.staleDiscovery ? { note: `runner.json names pid ${r.pid}, which is not a runner (recycled); left alone` } : {});
     // idea-344: runner.json names a LIVE pid whose command line cannot be read and whose /health stayed silent through the
     // lag-tolerant retries. That used to be "treated as gone", and the server tree-kill then took a lagging runner down hard.
     // Safe path, never a kill by pid: (a) nothing listens on the runner's port -> it is not serving as the runner (a lagging
@@ -1538,52 +1973,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     if (atStopConf.length > 0) deferForConferences(atStopConf);
     if (!(await stopRunner())) throw new Error('runner did not stop');
 
-    // 4. stop the server. serve.mjs has no state to flush: its only exit hooks (onServerExit: terminals.mjs, workspace-scripts.mjs)
-    // kill child processes, and a tree kill (/T /F) does exactly that; everything else it persists is written as it changes.
-    // So no graceful step on Windows (a plain taskkill never works on headless node.exe); POSIX still gets SIGTERM first.
-    // The runner went first, so the supervisor inside this server may have respawned one: swept below.
-    // forge-host R: the unit's own MainPID is stopped through systemd (an explicit stop is never auto-restarted; serve.mjs
-    // exits 128 on SIGTERM, which Restart=on-failure would restart). An orphan in its cgroup (not the MainPID) gets SIGTERM.
-    // idea-666 L1: a failed `systemctl stop` of the MainPID is never followed by a SIGTERM (or the stopProc SIGKILL): the nonzero
-    // exit would be restarted by Restart= after RestartSec, racing this restart's own start (and its detached fallback) for the
-    // port. Re-check the unit: inactive with the pid gone means the stop took effect anyway (go on); anything else aborts loudly
-    // with the server left as systemd has it (one server at most, never two).
-    const sysd = det.systemd;
-    const stopServerGracefully = async (pid) => {
-      if (sysd?.use && sysd.killMode === 'process') { // R1 M1: detection already refuses other modes; never stop a cgroup-killing unit
-        const now = systemdShow(d.systemd, sysd.unit);
-        // A failed show cannot clear the pid: the detection's MainPID still counts (SIGTERMing it is the L1 race).
-        if (now.ok ? (Number(now.props.MainPID) || 0) === pid : sysd.mainPid === pid) {
-          const r = await ctlLong(['stop', `${sysd.unit}.service`]);
-          if (r.status === 0) { step('server stop via systemd', { unit: sysd.unit, pid }); return; }
-          const after = systemdShow(d.systemd, sysd.unit);
-          const state = after.ok ? `${after.props.ActiveState ?? '?'}${after.props.SubState ? `/${after.props.SubState}` : ''}, MainPID ${Number(after.props.MainPID) || 0}` : after.error;
-          if (after.ok && !ACTIVE_STATES.has(after.props.ActiveState) && !(Number(after.props.MainPID) || 0) && !d.pidAlive(pid)) {
-            step('server stop via systemd (systemctl reported a failure, unit now inactive)', { unit: sysd.unit, pid, status: r.status, error: r.stderr, state });
-            return;
-          }
-          step('SYSTEMCTL STOP FAILED, not signalling the unit MainPID', { unit: sysd.unit, pid, status: r.status, error: r.stderr, state });
-          fail('server stop', `systemctl --user stop ${sysd.unit}.service failed (${r.stderr || `exit ${r.status}`}); unit now: ${state}. pid ${pid} is the unit's MainPID: a SIGTERM/SIGKILL exits nonzero and Restart= would start it again while this restart starts its own server on port ${det.port}, so nothing was signalled and nothing is started. The server is ${d.pidAlive(pid) ? `still up (pid ${pid}, under ${sysd.unit}.service)` : 'down; the unit owns its restart'}. Check systemctl --user status ${sysd.unit}, then restart again`);
-          throw new Error('abort');
-        }
-      }
-      d.termGracefully(pid);
-    };
-    const cur = d.listenerPid(det.port);
-    if (!cur) step('server not running', { port: det.port });
-    else {
-      const info = d.procInfo(cur);
-      if (!info || !/serve\.mjs/.test(info.cmd ?? '')) { fail('server stop', notServeMsg(cur, info)); throw new Error('abort'); }
-      if (d.serverStopMode === 'tree-kill') {
-        const again = d.procInfo(cur); // re-verify immediately before the kill: the pid may have been reused
-        if (!again || !/serve\.mjs/.test(again.cmd ?? '')) { fail('server stop', `pid ${cur} changed identity before the kill`); throw new Error('abort'); }
-        d.killHard(cur);
-        await d.sleep(500);
-        result.serverStop = 'tree-kill';
-        step('server tree-killed', { pid: cur, alive: d.pidAlive(cur) });
-      } else if (!(await stopProc('server', cur, () => stopServerGracefully(cur)))) throw new Error('server did not stop');
-      if (d.pidAlive(cur)) { fail('server stop', `pid ${cur} still alive`); throw new Error('server did not stop'); }
-    }
+    // 4. stop the server (shared helper handles systemd, POSIX SIGTERM, and Windows tree-kill).
+    await stopServerOnly();
     // Sweep: a runner the old server respawned in the gap holds no work, but it must not outlive the restart (or block ours).
     const stray = await detectRunner(det.home, d);
     if (stray.alive && stray.pid !== det.runner.pid) {
@@ -1596,215 +1987,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // present after the start was written by the new runner. Pid inequality is not freshness (the OS can reuse a pid).
     rmSync(path.join(det.home, 'runner.json'), { force: true });
     // 5. start the server (same launch as the desktop app); it boots the runner
-    const healthy = async () => { for (const s of ['http', 'https']) { try { if ((await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 })).status === 200) return true; } catch { /* next */ } } return false; };
-    let spawnedServerPid = null;
-    let serverLogFile = null;
-    let serverLogOffset = 0;
-    let serverExit = null;
-    let serverDeathReason = null;
-    readLiveServerPid(path.join(det.configDir, 'server.pid'), { info: (p) => d.procInfo?.(p) ?? null }); // drop a stale pid file left by an earlier launch (idea-373)
-    const startDetached = () => {
-      const sl = det.serverLaunch;
-      serverLogFile = sl.logFile;
-      serverLogOffset = (() => { try { return statSync(sl.logFile).size; } catch { return 0; } })();
-      serverExit = null;
-      serverDeathReason = null;
-      const pid = d.spawnDetached(sl.node, sl.args, { cwd: sl.cwd, env: { ...repairShellEnv(stripAgentEnv(env), { regQuery: d.regQuery, exists: d.exists, which: d.which, log }), ...sl.env }, logFile: sl.logFile, onExit: (ev) => { serverExit = ev; } }); // never as an agent (X1b)
-      try { mkdirSync(det.configDir, { recursive: true }); writeFileSync(path.join(det.configDir, 'server.pid'), String(pid)); } catch { /* desktop pid file is best effort */ }
-      spawnedServerPid = pid;
-      step('server started', { pid, cwd: sl.cwd, log: sl.logFile });
-    };
-    // forge-host R: the relaunch mode is recorded in the result file (relaunch.mode: systemd | systemd-unadopted (started, but
-    // the unit's MainPID is not the listener) | detached | detached-fallback | already-up | refused (R1 M1, set above)). A systemctl
-    // failure falls back to the detached launch, loudly: the server is never left down unless something else holds its port.
-    if (sysd) result.relaunch = { mode: null, unit: sysd.unit, detection: sysd };
-    const fallBack = (what, detail) => {
-      result.relaunch.mode = 'detached-fallback';
-      result.relaunch.fallback = { what, ...detail };
-      step('SYSTEMD RELAUNCH FAILED, detached fallback', { unit: sysd.unit, what, ...detail });
-      warn(`${what}; falling back to a detached server launch (NOT supervised by ${sysd.unit}.service: unit env/drop-ins and Restart= do not apply). Re-adopt the unit: ${READOPT_HINT}`);
-      startDetached();
-    };
-    // R1 M2: before ANY detached fallback (start failed, or started but never healthy) stop the unit: it ends a Restart= loop,
-    // cancels a start job still queued (a timed-out `systemctl start`, status null) and frees the port (detection guarantees
-    // KillMode=process: the main pid only). A failed stop (bus error, timeout) can leave the unit's serve.mjs alive and holding the
-    // port, and the detached launch would then die on EADDRINUSE: a serve.mjs (the MainPID seen at start, the MainPID now, or
-    // whoever listens) is stopped like any server; anything else listening aborts (nothing to fall back to). If the unit stayed
-    // active, Restart= may try again after RestartSec: the detached server holds the port by then and that retry fails (warned).
-    // Returns the unitStop text for the fallback record; throws 'abort' (after fail()) when the port cannot be freed.
-    const freePortForFallback = async (what, unitMain) => {
-      const stop = await ctlLong(['stop', `${sysd.unit}.service`]);
-      const unitStop = stop.status === 0 ? 'ok' : `failed (${stop.stderr || `exit ${stop.status}`})`;
-      const after = systemdShow(d.systemd, sysd.unit); // Restart= may have cycled the MainPID since the start
-      const mainNow = after.ok ? Number(after.props.MainPID) || null : null;
-      for (const pid of [...new Set([unitMain, mainNow, d.listenerPid(det.port)])]) {
-        if (pid == null || !d.pidAlive(pid)) continue;
-        const listening = d.listenerPid(det.port) === pid;
-        const pi = d.procInfo(pid);
-        if (pi && /serve\.mjs/.test(pi.cmd ?? '')) {
-          step('stopping the unit server before the fallback', { pid, listening, unitStop });
-          if (!(await stopProc('unit server', pid, () => d.termGracefully(pid)))) { fail('server start', `${what}; unit server pid ${pid} did not stop; not starting a second server on port ${det.port}`); throw new Error('abort'); }
-        } else if (listening) { fail('server start', `${what}; ${notServeMsg(pid, pi)}: port ${det.port} is taken, no fallback possible`); throw new Error('abort'); }
-      }
-      const lpNow = d.listenerPid(det.port);
-      if (lpNow != null && d.pidAlive(lpNow)) { fail('server start', `${what}; port ${det.port} still held by pid ${lpNow} after the unit stop; not starting a second server`); throw new Error('abort'); }
-      return { unitStop, stopOk: stop.status === 0 };
-    };
-    const fallBackFreed = async (what, detail, unitMain) => {
-      const { unitStop, stopOk } = await freePortForFallback(what, unitMain);
-      fallBack(what, { ...detail, unitStop });
-      if (!stopOk) warn(`systemctl --user stop ${sysd.unit}.service ${unitStop}: the unit may still be active and retry its own start (Restart=); check systemctl --user status ${sysd.unit}`);
-    };
-    if (await healthy()) {
-      step('server already up, not starting another', { port: det.port });
-      if (sysd) result.relaunch.mode = 'already-up';
-    } else if (sysd?.use) {
-      serverLogFile = det.serverLaunch?.logFile ?? null;
-      serverLogOffset = (() => { try { return serverLogFile ? statSync(serverLogFile).size : 0; } catch { return 0; } })();
-      serverExit = null;
-      serverDeathReason = null;
-      const r = await ctlLong(['start', `${sysd.unit}.service`]);
-      const now = systemdShow(d.systemd, sysd.unit);
-      let pid = now.ok ? Number(now.props.MainPID) || null : null;
-      // idea-666 L2: no exit status (systemctl timed out or was killed) does not mean the start failed: the job may have run.
-      // Re-check the unit and the port before discarding the unit server for a detached fallback: a unit active/activating
-      // with a live MainPID, or a server already answering /api/health, is kept (the boot wait and the after-check below then
-      // judge it like any systemd start; a never-healthy one still gets the stop + fallback).
-      let keptAfterNull = null;
-      if (r.status === null) {
-        const st = now.ok ? now.props.ActiveState : null;
-        if (now.ok && ['active', 'activating', 'reloading'].includes(st) && pid) keptAfterNull = `unit ${st}, MainPID ${pid}`;
-        else if (await healthy()) {
-          // Only a serve.mjs listener is kept (the identity check preflight, the stop and freePortForFallback make). Anything
-          // else answering on the port is not adopted: the start counts as failed and freePortForFallback, seeing a foreign
-          // listener, aborts before any detached launch, so this path can never add a second server.
-          const lp = d.listenerPid(det.port) ?? null;
-          const li = lp != null ? d.procInfo(lp) : null;
-          if (lp != null && li && /serve\.mjs/.test(li.cmd ?? '')) {
-            if (!(pid && d.pidAlive(pid))) pid = lp;
-            keptAfterNull = `server answers /api/health on port ${det.port} (${now.ok ? `unit ${st}` : now.error})`;
-          } else warn(`systemctl --user start ${sysd.unit}.service returned no status (${r.stderr || 'no exit code'}) and port ${det.port} answers /api/health, but ${lp == null ? 'its listener pid is unknown' : notServeMsg(lp, li)}: not adopted as the unit server; treating the start as failed`);
-        }
-      }
-      if (r.status === 0 || keptAfterNull) {
-        result.relaunch.mode = 'systemd';
-        if (pid) { spawnedServerPid = pid; try { mkdirSync(det.configDir, { recursive: true }); writeFileSync(path.join(det.configDir, 'server.pid'), String(pid)); } catch { /* best effort */ } }
-        if (keptAfterNull) {
-          result.relaunch.startNoStatus = { error: r.stderr, kept: keptAfterNull };
-          warn(`systemctl --user start ${sysd.unit}.service returned no status (${r.stderr || 'no exit code'}), but ${keptAfterNull}: kept the unit server, no detached fallback`);
-        }
-        step('server started via systemd', { unit: sysd.unit, pid, activeState: now.ok ? now.props.ActiveState : null, ...(keptAfterNull ? { startStatus: null, kept: keptAfterNull } : {}) });
-      } else await fallBackFreed(`systemctl --user start ${sysd.unit}.service failed`, { status: r.status, error: r.stderr }, null);
-    } else {
-      startDetached();
-      if (sysd) result.relaunch.mode = 'detached';
-    }
-    // Post-start waits poll with backoff up to --boot-timeout (VS_RESTART_BOOT_TIMEOUT, default 120s): a slow boot (the runner resumes
-    // the agents the restart cut; X1b waits 45s by design) is reported as "slow start (N s)", never failed. Fail only if the process
-    // died or the deadline passed. Exit codes unchanged (any fail -> the same nonzero as before).
-    const bootMs = opts.runnerBootMs ?? bootDefault(String(opts.bootTimeoutSec ?? '')) * 1000; // restartRuntime may be called without parseArgs: never NaN
-    const slowNote = (label) => (el) => [`${label} slow start (${Math.round(el / 1000)} s)`, { seconds: Math.round(el / 1000) }];
-    const bootWait = async (label, until, probe, isDead, note = slowNote(label)) => {
-      const t0 = d.now(); let delay = 500; let nextNote = 15000;
-      for (;;) {
-        const h = await probe(); if (h) return h;
-        if (isDead()) return 'died';
-        const el = d.now() - t0;
-        if (d.now() >= until) return null;
-        if (el >= nextNote) { step(...note(el)); nextNote += 15000; }
-        await d.sleep(delay); delay = Math.min(Math.round(delay * 1.5), 5000);
-      }
-    };
-    let serverT0 = d.now();
-    const serverBootMs = opts.serverBootMs ?? bootMs;
-    // The spawned pid may be a launcher that hands off to the real server and exits 0: a clean exit alone is not death.
-    // Adopt whoever listens on the port as the server pid (and rewrite server.pid). Before any listener was seen, keep
-    // waiting on a clean exit (the handoff may still be booting) until the deadline; a non-zero exit / signal or
-    // SERVER_LOCK_HELD / SERVER_LOCK_REAP_TIMEOUT in the new log output fails fast (idea-3651). Once a listener was
-    // adopted, its death with no live listener left is real death (fail fast).
-    let adoptedListener = false;
-    const serverDead = () => {
-      const isSystemd = result.relaunch?.mode === 'systemd' && Boolean(sysd?.unit);
-      if (spawnedServerPid == null && !isSystemd) return false;
-      const alive = spawnedServerPid != null && d.pidAlive(spawnedServerPid);
-      if (!alive || serverExit) {
-        const lp = d.listenerPid(det.port);
-        if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
-          step('server launcher exited, tracking listener', { launcher: spawnedServerPid, pid: lp });
-          spawnedServerPid = lp; adoptedListener = true; serverExit = null; serverDeathReason = null;
-          try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
-          return false;
-        }
-        let sdExit = null;
-        let sdReason = null;
-        if (isSystemd) {
-          const show = systemdShow(d.systemd, sysd.unit);
-          if (show.ok) {
-            const activeState = show.props.ActiveState;
-            const subState = show.props.SubState;
-            const resProp = show.props.Result;
-            const execStatus = Number(show.props.ExecMainStatus);
-            if (activeState === 'failed' || subState === 'failed' || subState === 'auto-restart' || activeState === 'inactive') {
-              if (Number.isFinite(execStatus) && execStatus > 0) sdExit = { code: execStatus, signal: null };
-              const detail = [resProp && resProp !== 'success' ? resProp : '', sdExit ? `exit code ${sdExit.code}` : ''].filter(Boolean).join(', ');
-              sdReason = `systemd unit ${activeState}/${subState}${detail ? ` (${detail})` : ''}`;
-            }
-          }
-        }
-        // idea-3651: fail fast when the replacement serve exits pre-listen (non-zero exit, SERVER_LOCK_* on stderr, or failed systemd unit).
-        const preListenReason = readPreListenDeathReason(serverLogFile, serverLogOffset, serverExit ?? sdExit);
-        if (preListenReason) {
-          serverDeathReason = preListenReason;
-          return true;
-        }
-        if (sdReason) {
-          serverDeathReason = sdReason;
-          return true;
-        }
-      }
-      if (d.now() - serverT0 <= 3000 || alive) return false;
-      return adoptedListener;
-    };
-    let sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
-    if (sres !== true && result.relaunch?.mode === 'systemd') {
-      // The unit started but its server never answered (bad ExecStart, crash loop under Restart=): stop the unit and free the
-      // port (freePortForFallback), then the detached launch, as on a start failure.
-      const what = sres === 'died'
-        ? `systemd-started server${spawnedServerPid != null ? ` ${spawnedServerPid}` : ''} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
-        : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
-      const unitMain = spawnedServerPid;
-      spawnedServerPid = null; adoptedListener = false;
-      await fallBackFreed(what, {}, unitMain);
-      serverT0 = d.now();
-      sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
-    }
-    if (sres !== true) {
-      fail('server start', sres === 'died'
-        ? `server process ${spawnedServerPid} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
-        : `not healthy after ${Math.round(serverBootMs / 1000)}s`);
-      throw new Error('server not healthy');
-    }
-    // A launcher that handed off and went healthy inside serverDead's 3s guard never got adopted: do it on success too (idea-217).
-    if (spawnedServerPid != null && !adoptedListener) {
-      const lp = d.listenerPid(det.port);
-      if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
-        step('server launcher handed off, tracking listener', { launcher: spawnedServerPid, pid: lp });
-        spawnedServerPid = lp; adoptedListener = true;
-        try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
-      }
-    }
-    result.serverRestarted = true;
-    step('server healthy');
-    if (result.relaunch?.mode === 'systemd' || (result.relaunch?.mode === 'already-up' && sysd.use)) { // the done check: unit active, MainPID == the listener
-      const now = systemdShow(d.systemd, sysd.unit);
-      const lp = d.listenerPid(det.port);
-      result.relaunch.after = now.ok ? { activeState: now.props.ActiveState, mainPid: Number(now.props.MainPID) || 0, listenerPid: lp, mainIsListener: (Number(now.props.MainPID) || 0) === lp } : { error: now.error };
-      step('systemd unit after start', result.relaunch.after);
-      if (now.ok && !result.relaunch.after.mainIsListener) { // R1 L: up, but not under the unit: say so in the mode and the warnings
-        if (result.relaunch.mode === 'systemd') result.relaunch.mode = 'systemd-unadopted'; // already-up stays already-up (warned)
-        warn(`${sysd.unit}.service MainPID ${result.relaunch.after.mainPid} (${result.relaunch.after.activeState}) is not the listener on port ${det.port} (pid ${lp}): the server is not supervised by the unit. Check systemctl --user status ${sysd.unit}, then re-adopt: ${READOPT_HINT}`);
-      }
-    }
+    await startServerAndWait();
 
     let seenPid = null; let directPid = null; let directAt = 0;
     const fresh = async () => {
@@ -1822,10 +2005,22 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // wait it out up to RUNNER_BOOT_MAX_MS from its lock time, never start another; start one directly only with no live holder.
     let lockLib = null;
     try { lockLib = await d.lock(); } catch (e) { step('runner lock helpers unavailable', { error: e.message, note: 'no booting-holder check: direct start after the grace window' }); }
+    let lockStateReader = null;
+    try { lockStateReader = (await d.coord())?.readRunnerLockState ?? (await loadCoord()).readRunnerLockState; } catch { lockStateReader = null; }
     const runnerLockFile = path.join(det.home, 'runner.lock');
     const bootMaxMs = lockLib?.RUNNER_BOOT_MAX_MS ?? 0;
-    const booting = () => (lockLib ? lockLib.bootingHolder(det.home, { alive: d.pidAlive, now: d.now() }) : null);
-    const liveHolder = () => { const h = lockLib?.readLock(runnerLockFile); return h && Number.isInteger(h.pid) && d.pidAlive(h.pid) ? h : null; };
+    const readLockState = () => (lockStateReader ? lockStateReader(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs }) : null);
+    const booting = () => {
+      const s = readLockState();
+      if (s) return s.booting ? s : null;
+      return lockLib ? lockLib.bootingHolder(det.home, { alive: d.pidAlive, now: d.now() }) : null;
+    };
+    const liveHolder = () => {
+      const s = readLockState();
+      if (s) return s.alive && !s.recycled ? s : null;
+      const h = lockLib?.readLock(runnerLockFile);
+      return h && Number.isInteger(h.pid) && d.pidAlive(h.pid) ? h : null;
+    };
     const secsSince = (t) => Math.max(0, Math.round((d.now() - (t ?? d.now())) / 1000));
     const runnerNote = (el) => {
       const b = booting();
@@ -1923,6 +2118,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
     if (result.ok) {
       await doneBroadcast(d, outDir, result, step, pendingDone);
+    }
     }
   } catch (e) {
     if (e.message !== 'abort' && !result.errors.length) fail('restart', e);

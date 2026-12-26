@@ -13,7 +13,7 @@ import { toAgent } from "./backend/runner-backend.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { effectiveAgentRole, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
-import { pidAlive } from "../runner/lock.mjs";
+import { pidAlive, publishedBy, readLock, RUNNER_BOOT_MAX_MS } from "../runner/lock.mjs";
 import { shellCmdTail } from "../runner/background.mjs";
 import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -408,7 +408,14 @@ export function matchRestartResult(results, req, { now = Date.now(), slackMs = 6
   const fired = Date.parse(req.firedAt ?? "") || now;
   // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
   const floor = Math.max(fired - slackMs, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
-  return eligible.find((r) => !(typeof r.requestId === "string" && r.requestId) && (Date.parse(r.startedAt ?? "") || 0) >= floor) ?? null;
+  const wantServerOnly = req.mode === "server-only";
+  return eligible.find((r) => {
+    if (typeof r.requestId === "string" && r.requestId) return false;
+    if ((Date.parse(r.startedAt ?? "") || 0) < floor) return false;
+    // Calm Restarts U3: an unbound server-only record never completes a full (or pre-upgrade) request.
+    if (r.ok === true) return wantServerOnly ? coversServer(r) : coversFull(r);
+    return true;
+  }) ?? null;
 }
 
 /**
@@ -524,7 +531,9 @@ export function drainGuard(vsHome, { now = Date.now(), agents = null, teams = nu
     if (list === undefined) {
       let got = null;
       try { got = typeof agents === "function" ? agents() : agents; } catch { got = null; }
-      list = Array.isArray(got) && got.length ? got : null;
+      list = Array.isArray(got) && got.length
+        ? got.map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a))
+        : null;
       if (list) reg = teams ?? loadTeamsRegistry();
     }
     if (list) {
@@ -1042,4 +1051,185 @@ export async function admitRunnerDrain({
       try { await rediscover(); } catch { /* rediscovery failure retries until deadline */ }
     }
   }
+}
+
+/**
+ * Calm Restarts S4 (RC5): unified runner detection combining `runner.json` and `runner.lock` so a booting
+ * runner (holding a live `runner.lock` before publishing `runner.json`, or while `runner.json` is stale)
+ * is never treated as absent.
+ */
+export const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(String(cmd ?? ""));
+
+function readJsonFile(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect `<home>/runner.lock` and classify the lock holder.
+ * Returns `null` when no valid lock exists, otherwise:
+ * `{ pid, startedAt, alive, published, booting, wedged, recycled, stale, cmd, parent }`.
+ */
+export function readRunnerLockState(home, {
+  alive = pidAlive,
+  procInfo = null,
+  now = Date.now(),
+  bootMaxMs = RUNNER_BOOT_MAX_MS,
+  published = null,
+  existingPid = null,
+  existingProcInfo = undefined,
+} = {}) {
+  const info = readLock(path.join(home, "runner.lock"));
+  if (!info || !Number.isInteger(info.pid) || info.pid <= 0) return null;
+  const startedAt = Number.isFinite(info.startedAt) ? info.startedAt : null;
+  if (!alive(info.pid)) {
+    return { pid: info.pid, startedAt, alive: false, published: false, booting: false, wedged: false, recycled: false, stale: true, cmd: null, parent: null };
+  }
+  const hasExisting = existingPid === info.pid && existingProcInfo !== undefined;
+  const pi = hasExisting ? existingProcInfo : (typeof procInfo === "function" ? procInfo(info.pid) : null);
+  if (!hasExisting && typeof procInfo === "function" && !pi) {
+    return { pid: info.pid, startedAt, alive: false, published: false, booting: false, wedged: false, recycled: false, stale: true, cmd: null, parent: null };
+  }
+  if (pi && pi.cmd && !isRunnerCmd(pi.cmd)) {
+    return { pid: info.pid, startedAt, alive: true, published: false, booting: false, wedged: false, recycled: true, stale: true, cmd: pi.cmd, parent: pi.ppid ?? null };
+  }
+  const isPublished = typeof published === "boolean" ? published : publishedBy(home, info);
+  const hasValidStart = startedAt !== null && startedAt > 0;
+  const ageMs = hasValidStart ? Math.max(0, now - startedAt) : Infinity;
+  const booting = !isPublished && hasValidStart && ageMs < bootMaxMs;
+  const wedged = !isPublished && !booting;
+  return { pid: info.pid, startedAt: hasValidStart ? startedAt : null, alive: true, published: isPublished, booting, wedged, recycled: false, stale: false, cmd: pi?.cmd ?? null, parent: pi?.ppid ?? null };
+}
+
+/**
+ * Unified runner detection (`runner.json` + live `runner.lock` PID).
+ * States:
+ * - `"running"`: `runner.json` names a live confirmed runner (`alive: true, present: true`).
+ * - `"unknown"`: `runner.json` names a live PID with unreadable cmdline and unconfirmed `/health` (`alive: false, present: true`).
+ * - `"booting"`: no confirmed published runner, and a live `runner.lock` holder is within `bootMaxMs` (`alive: false, booting: true, present: true`).
+ * - `"wedged"`: no confirmed published runner, and a live `runner.lock` holder has exceeded `bootMaxMs` (`alive: false, wedged: true, present: true`).
+ * - `"absent"`: neither a live published runner nor a live non-recycled `runner.lock` holder (`alive: false, present: false`).
+ */
+export async function detectRunnerState(home, {
+  alive = pidAlive,
+  procInfo = null,
+  probeHealth = null,
+  now = Date.now(),
+  bootMaxMs = RUNNER_BOOT_MAX_MS,
+} = {}) {
+  const disc = readJsonFile(path.join(home, "runner.json"));
+  let token = null;
+  try { token = fs.readFileSync(path.join(home, "token"), "utf8").trim(); } catch { /* no runner token */ }
+  const runner = {
+    home,
+    port: disc?.port ?? null,
+    pid: disc?.pid ?? null,
+    token,
+    alive: false,
+    present: false,
+    booting: false,
+    wedged: false,
+    state: "absent",
+    health: null,
+    parent: null,
+    cmd: null,
+    lock: null,
+    lockPid: null,
+    lockStartedAt: null,
+  };
+
+  // Detect PID reuse where runner.json belongs to a dead predecessor with the same PID as a booting lock holder.
+  const rawLock = readLock(path.join(home, "runner.lock"));
+  const samePidUnpublished = Boolean(
+    disc && Number.isInteger(disc.pid)
+    && rawLock && rawLock.pid === disc.pid
+    && Number.isFinite(rawLock.startedAt)
+    && Number.isFinite(disc.lockStartedAt)
+    && disc.lockStartedAt !== rawLock.startedAt,
+  );
+
+  let discPi = undefined;
+  if (runner.pid && !samePidUnpublished) {
+    let id;
+    if (typeof procInfo === "function") {
+      const pi = procInfo(runner.pid);
+      discPi = pi;
+      if (!pi) {
+        id = { state: "gone", pi: null };
+      } else if (pi.cmd) {
+        id = { state: isRunnerCmd(pi.cmd) ? "runner" : "recycled", pi };
+      } else if (typeof probeHealth === "function") {
+        const probe = await probeHealth(runner);
+        if (probe?.body && probe.body.pid === runner.pid) id = { state: "runner", pi, health: probe.body, via: "health" };
+        else if (!alive(runner.pid)) id = { state: "gone", pi: null };
+        else id = { state: "unknown", pi, portClosed: Boolean(probe?.refused), healthOutcomes: probe?.outcomes ?? [] };
+      } else {
+        id = alive(runner.pid) ? { state: "unknown", pi, portClosed: false, healthOutcomes: [] } : { state: "gone", pi: null };
+      }
+    } else if (!alive(runner.pid)) {
+      id = { state: "gone", pi: null };
+    } else if (typeof probeHealth === "function") {
+      const probe = await probeHealth(runner);
+      if (probe?.body && probe.body.pid === runner.pid) id = { state: "runner", pi: null, health: probe.body, via: "health" };
+      else if (!alive(runner.pid)) id = { state: "gone", pi: null };
+      else id = { state: "unknown", pi: null, portClosed: Boolean(probe?.refused), healthOutcomes: probe?.outcomes ?? [] };
+    } else {
+      id = { state: "runner", pi: null };
+    }
+    runner.identity = id.state;
+    runner.isRunner = id.state === "runner";
+    runner.alive = runner.isRunner;
+    runner.staleDiscovery = id.state === "recycled";
+    runner.parent = id.pi?.ppid ?? null;
+    runner.cmd = id.pi?.cmd ?? null;
+    if (id.health) runner.health = id.health;
+    if (id.state === "unknown") {
+      runner.portClosed = !!id.portClosed;
+      runner.healthOutcomes = id.healthOutcomes ?? [];
+    }
+  } else if (samePidUnpublished) {
+    runner.identity = "gone";
+    runner.isRunner = false;
+    runner.staleDiscovery = true;
+  }
+
+  if (runner.alive && !runner.health && typeof probeHealth === "function") {
+    runner.health = (await probeHealth(runner))?.body ?? null;
+  }
+
+  const lock = readRunnerLockState(home, {
+    alive,
+    procInfo,
+    now,
+    bootMaxMs,
+    existingPid: runner.pid,
+    existingProcInfo: discPi,
+  });
+  runner.lock = lock;
+  if (lock && lock.alive && !lock.recycled) {
+    runner.lockPid = lock.pid;
+    runner.lockStartedAt = lock.startedAt;
+  }
+
+  if (runner.alive) {
+    runner.state = "running";
+    runner.present = true;
+  } else if (runner.identity === "unknown") {
+    runner.state = "unknown";
+    runner.present = true;
+  } else if (lock && lock.alive && !lock.recycled && !lock.published) {
+    runner.present = true;
+    runner.booting = lock.booting;
+    runner.wedged = lock.wedged;
+    runner.state = lock.booting ? "booting" : "wedged";
+  } else {
+    runner.state = "absent";
+    runner.present = false;
+  }
+
+  return runner;
 }
