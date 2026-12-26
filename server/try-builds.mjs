@@ -133,6 +133,9 @@ function plainFailure(error) {
   if (code === "GODOT_BUILD_CANCELLED") {
     return "The build was stopped.";
   }
+  if (code === "GODOT_DISK_LIMIT") {
+    return "The build used too much disk space and was stopped.";
+  }
   if (code === "GODOT_SANDBOX_UNAVAILABLE") {
     return "The build sandbox (bubblewrap) is not available on this computer.";
   }

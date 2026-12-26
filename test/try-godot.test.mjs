@@ -688,3 +688,103 @@ test("L3: bubblewrap disables nested user namespaces inside the sandbox", async 
   const res = JSON.parse(readFileSync(report, "utf8"));
   assert.notEqual(res.status, 0, "nested unshare -U must fail when --disable-userns is enabled");
 });
+
+test("M3: tmpfs --size cap, scratch disk cap, systemd MemoryMax, abort signal kill, and missing systemd-run fallback", async (t) => {
+  const { proj, binDir, tplRoot, outside } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+
+  // 1) tmpfs --size cap enforced inside sandbox
+  const tmpfsReport = join(proj, ".tmpfs.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      let errCode = null;
+      try {
+        fs.writeFileSync("/tmp/fill.bin", Buffer.alloc(4 * 1024 * 1024, 0x41));
+      } catch (e) {
+        errCode = e.code || String(e);
+      }
+      fs.writeFileSync("/work/.tmpfs.json", JSON.stringify({ errCode }));
+      const outHtml = args[args.length - 1];
+      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, tmpfsBytes: 1024 * 1024 });
+  assert.equal(JSON.parse(readFileSync(tmpfsReport, "utf8")).errCode, "ENOSPC", "/tmp tmpfs must enforce --size cap");
+
+  // 2) Missing systemd-run still builds with other limits and warns only once
+  const warns = [];
+  t.mock.method(console, "warn", (...args) => { warns.push(args.join(" ")); });
+  const noSystemd = join(outside, "no-such-systemd-run");
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, systemdRunPath: noSystemd, tmpfsBytes: 1024 * 1024 });
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, systemdRunPath: noSystemd, tmpfsBytes: 1024 * 1024 });
+  assert.equal(warns.filter((w) => /systemd-run/.test(w)).length, 1, "missing systemd-run warning must be logged once");
+
+  // 3) Scratch disk cap kills build and detached grandchild with GODOT_DISK_LIMIT
+  const diskMarker = join(proj, ".disk-gc-survived");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.disk-gc-survived", "yes"), 400)'], { detached: true, stdio: "ignore" });
+      gc.unref();
+      fs.writeFileSync("/work/blob.bin", Buffer.alloc(512 * 1024, 0x58));
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    }),
+    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
+  );
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(existsSync(diskMarker), false, "detached grandchild must be killed when disk cap trips");
+  rmSync(join(proj, "blob.bin"), { force: true });
+
+  // 4) AbortSignal stops a build running inside systemd-run scope and kills detached grandchild
+  const abortMarker = join(proj, ".abort-gc-survived");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.abort-gc-survived", "yes"), 400)'], { detached: true, stdio: "ignore" });
+      gc.unref();
+      setInterval(() => {}, 1000);
+    }
+  `);
+  const ac = new AbortController();
+  const abortTimer = setTimeout(() => ac.abort(), 250);
+  try {
+    await assert.rejects(
+      buildGodotWeb(proj, { signal: ac.signal }, { engineDirs: [binDir], templatesRoot: tplRoot, timeoutMs: 5000 }),
+      { code: "GODOT_BUILD_CANCELLED", message: "The build was stopped." },
+    );
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(existsSync(abortMarker), false, "detached grandchild must be killed when AbortSignal fires");
+
+  // 5) systemd-run MemoryMax stops a runaway allocator
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const chunks = [];
+      while (true) chunks.push(Buffer.alloc(16 * 1024 * 1024, 0x77));
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, memoryMax: "64M", timeoutMs: 10_000 }),
+    (err) => err?.code === "GODOT_EXPORT_FAILED",
+  );
+});

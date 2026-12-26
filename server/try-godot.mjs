@@ -13,7 +13,7 @@
 // We deliberately do NOT share a per-project .godot/ import cache across branches because one branch's import scripts
 // could poison another branch's cache. Every write inside the managed copy refuses symlinks and uses
 // O_CREAT|O_EXCL|O_NOFOLLOW temp files + atomic rename. Raw Godot output is never forwarded to the UI or server logs.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
@@ -44,6 +44,8 @@ import { gitExecOffLoop } from "./git-spawn.mjs";
 import { PreviewError } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
+const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
+const SYSTEMCTL_PATH = "/usr/bin/systemctl";
 const SANDBOX_WORK = "/work";
 const SANDBOX_HOME = "/vs-home";
 const SANDBOX_ENGINE = "/opt/godot/engine";
@@ -52,6 +54,14 @@ const SANDBOX_TPL_RELEASE = `${SANDBOX_TPL_DIR}/web_nothreads_release.zip`;
 const SANDBOX_TPL_DEBUG = `${SANDBOX_TPL_DIR}/web_nothreads_debug.zip`;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const CAPTURE_EDGE_BYTES = 64 * 1024;
+// Caps chosen with generous headroom from a measured real headless import + web export (~29.5 s total):
+//   import: 18.0 s, 1536 MB peak RAM, 29 peak tasks, 291 MB scratch + 3.4 MB private HOME
+//   export: 11.5 s,  821 MB peak RAM, 28 peak tasks, 342 MB scratch + 3.4 MB private HOME
+const DEFAULT_MEMORY_MAX = "4G"; // ~2.7x measured 1.5 GB peak
+const DEFAULT_TASKS_MAX = 128; // ~4.4x measured 29 peak tasks
+const DEFAULT_TMPFS_BYTES = 512 * 1024 * 1024; // 512 MB cap on sandbox /tmp tmpfs
+const DEFAULT_MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024; // ~6x measured 345 MB scratch + HOME peak
+const DEFAULT_DISK_CHECK_INTERVAL_MS = 3000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024; // 1 GB total raw output cap
 const DEFAULT_MAX_GZIP_FILE_BYTES = 128 * 1024 * 1024; // 128 MB per-file .gz cap
 const DEFAULT_MAX_GZIP_TOTAL_BYTES = 512 * 1024 * 1024; // 512 MB total .gz cap
@@ -653,7 +663,7 @@ function prepareGodotHome(cwdReal, externalHome = null) {
   }
 }
 
-function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
+function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes = DEFAULT_TMPFS_BYTES }) {
   const args = [
     "--unshare-all",
     "--unshare-user",
@@ -664,6 +674,7 @@ function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTp
     "--clearenv",
     "--proc", "/proc",
     "--dev", "/dev",
+    "--size", String(tmpfsBytes),
     "--tmpfs", "/tmp",
   ];
 
@@ -717,7 +728,7 @@ function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTp
       throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
     }
     if (gitStat.isDirectory()) {
-      args.push("--tmpfs", `${SANDBOX_WORK}/.git`);
+      args.push("--size", "65536", "--tmpfs", `${SANDBOX_WORK}/.git`);
     } else if (gitStat.isFile()) {
       args.push("--ro-bind-data", "3", `${SANDBOX_WORK}/.git`);
       maskGitFile = true;
@@ -757,13 +768,52 @@ function assertBwrapAvailable(bwrapPath) {
   }
 }
 
+const systemdProbeCache = new Map();
+let warnedNoSystemd = false;
+
+function systemdHostEnv() {
+  const env = { PATH: "/usr/bin:/bin" };
+  if (process.env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+  if (process.env.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS;
+  return env;
+}
+
+function canUseSystemdScope(systemdRunPath) {
+  if (process.platform !== "linux" || !systemdRunPath) return false;
+  if (systemdProbeCache.has(systemdRunPath)) return systemdProbeCache.get(systemdRunPath);
+  let ok = false;
+  try {
+    const st = statSync(systemdRunPath);
+    if (st.isFile()) {
+      accessSync(systemdRunPath, FS.X_OK);
+      const r = spawnSync(
+        systemdRunPath,
+        ["--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "TasksMax=16", "--", "/usr/bin/true"],
+        { env: systemdHostEnv(), stdio: "ignore", timeout: 5000 },
+      );
+      ok = r.status === 0;
+    }
+  } catch {
+    ok = false;
+  }
+  systemdProbeCache.set(systemdRunPath, ok);
+  if (!ok && !warnedNoSystemd) {
+    warnedNoSystemd = true;
+    console.warn("[vibesquad] systemd-run --user --scope is not available; building Godot with tmpfs and disk limits only.");
+  }
+  return ok;
+}
+
 /**
- * Run a single Godot command inside bubblewrap. Because bwrap creates a new PID namespace (--unshare-all) and runs with
- * --die-with-parent, killing bwrap or having it exit kills every descendant (including detached/setsid processes).
- * We always wait for bwrap itself to exit/close before returning. Never falls back to running unboxed.
+ * Run a single Godot command inside bubblewrap, wrapped in a systemd user scope when available for MemoryMax /
+ * MemorySwapMax=0 / TasksMax limits. Because bwrap creates a new PID namespace (--unshare-all) and runs with
+ * --die-with-parent, killing bwrap (and the scope when active) kills every descendant (including detached/setsid
+ * processes). We always wait for bwrap itself to exit/close before returning. Never falls back to running unboxed.
  */
 function runGodotInBwrap({
   bwrapPath = BWRAP_PATH,
+  systemdRunPath = SYSTEMD_RUN_PATH,
+  systemctlPath = SYSTEMCTL_PATH,
   cwdReal,
   homeReal,
   engineReal,
@@ -773,25 +823,53 @@ function runGodotInBwrap({
   timeoutMs,
   signal,
   captureEdgeBytes = CAPTURE_EDGE_BYTES,
+  memoryMax = DEFAULT_MEMORY_MAX,
+  tasksMax = DEFAULT_TASKS_MAX,
+  tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
+  diskCheckIntervalMs = DEFAULT_DISK_CHECK_INTERVAL_MS,
 }) {
   assertBwrapAvailable(bwrapPath);
-  const { args, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs });
+  const { args: bwrapArgs, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes });
+
+  const initialDisk = sumDirectoryBytes(cwdReal, { skipGitDir: true }) + sumDirectoryBytes(homeReal);
+  if (initialDisk > maxScratchBytes) {
+    return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, bwrapFailed: false, stdout: "", stderr: "" });
+  }
+
+  const useScope = canUseSystemdScope(systemdRunPath);
+  const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
+  const spawnBin = useScope ? systemdRunPath : bwrapPath;
+  const spawnArgs = useScope
+    ? [
+      "--user", "--scope", "--quiet", "--collect",
+      `--unit=${unitName}`,
+      "-p", `MemoryMax=${memoryMax}`,
+      "-p", "MemorySwapMax=0",
+      "-p", `TasksMax=${tasksMax}`,
+      "--",
+      bwrapPath,
+      ...bwrapArgs,
+    ]
+    : bwrapArgs;
+  // bwrap --clearenv wipes the sandbox env; systemd-run only needs XDG_RUNTIME_DIR / DBUS to reach the user manager.
+  const spawnEnv = useScope ? systemdHostEnv() : {};
 
   return new Promise((resolveRun) => {
     if (signal?.aborted) {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, bwrapFailed: false, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, diskExceeded: false, bwrapFailed: false, stdout: "", stderr: "" });
     }
     const stdio = maskGitFile ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
     let child;
     try {
-      child = spawn(bwrapPath, args, {
+      child = spawn(spawnBin, spawnArgs, {
         cwd: cwdReal,
-        env: {},
+        env: spawnEnv,
         stdio,
         shell: false,
       });
     } catch {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, bwrapFailed: true, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, bwrapFailed: true, stdout: "", stderr: "" });
     }
     if (maskGitFile && child.stdio?.[3]) {
       child.stdio[3].on("error", () => {});
@@ -805,36 +883,61 @@ function runGodotInBwrap({
 
     let timedOut = false;
     let cancelled = false;
+    let diskExceeded = false;
     let spawnError = false;
+    let exited = false;
     let done = false;
 
-    const killBwrap = () => {
-      if (!child.pid) return;
-      try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+    const killSandbox = () => {
+      if (!exited && child.pid) {
+        try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      if (unitName && !exited) {
+        try {
+          const killer = spawn(systemctlPath, ["--user", "kill", "-s", "SIGKILL", `${unitName}.scope`], {
+            env: systemdHostEnv(),
+            stdio: "ignore",
+            shell: false,
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch { /* best effort alongside PID kill */ }
+      }
     };
 
     const closed = new Promise((r) => child.once("close", r));
     const timer = setTimeout(() => {
       timedOut = true;
-      killBwrap();
+      killSandbox();
     }, timeoutMs);
+    const diskTimer = setInterval(() => {
+      if (done || diskExceeded) return;
+      const used = sumDirectoryBytes(cwdReal, { skipGitDir: true }) + sumDirectoryBytes(homeReal);
+      if (used > maxScratchBytes) {
+        diskExceeded = true;
+        killSandbox();
+      }
+    }, Math.max(50, diskCheckIntervalMs));
+    diskTimer.unref?.();
     const onAbort = () => {
       cancelled = true;
-      killBwrap();
+      killSandbox();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const finish = async (code, exitSignal) => {
       if (done) return;
       done = true;
+      exited = true;
       clearTimeout(timer);
+      clearInterval(diskTimer);
       signal?.removeEventListener("abort", onAbort);
       // Wait for bwrap itself to exit and close stdio before any post-build check.
       await closed;
       const stdout = outCap.toString();
       const stderr = errCap.toString();
-      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && /^bwrap:\s/m.test(stderr));
-      resolveRun({ code, signal: exitSignal, timedOut, cancelled, bwrapFailed, stdout, stderr });
+      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && !diskExceeded && /^bwrap:\s/m.test(stderr));
+      resolveRun({ code, signal: exitSignal, timedOut, cancelled, diskExceeded, bwrapFailed, stdout, stderr });
     };
 
     child.once("error", () => {
@@ -847,7 +950,7 @@ function runGodotInBwrap({
   });
 }
 
-function sumDirectoryBytes(rootDir) {
+function sumDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
   let total = 0;
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -860,6 +963,7 @@ function sumDirectoryBytes(rootDir) {
       try { st = lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
+        if (skipGitDir && dir === rootDir && entry.name === ".git") continue;
         stack.push(full);
       } else if (st.isFile()) {
         total += st.size;
@@ -1099,14 +1203,25 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     const timeoutMsg = formatTimeoutMessage(timeoutMs);
     const deadline = Date.now() + timeoutMs;
     const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
+    const systemdRunPath = opts.systemdRunPath !== undefined ? opts.systemdRunPath : SYSTEMD_RUN_PATH;
+    const systemctlPath = opts.systemctlPath ?? SYSTEMCTL_PATH;
     const signal = opts.signal ?? ctx?.signal;
     const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
       ? opts.captureEdgeBytes
       : CAPTURE_EDGE_BYTES;
+    const resourceOpts = {
+      memoryMax: opts.memoryMax ?? DEFAULT_MEMORY_MAX,
+      tasksMax: Number.isInteger(opts.tasksMax) && opts.tasksMax > 0 ? opts.tasksMax : DEFAULT_TASKS_MAX,
+      tmpfsBytes: Number.isFinite(opts.tmpfsBytes) && opts.tmpfsBytes > 0 ? Math.trunc(opts.tmpfsBytes) : DEFAULT_TMPFS_BYTES,
+      maxScratchBytes: Number.isFinite(opts.maxScratchBytes) && opts.maxScratchBytes > 0 ? opts.maxScratchBytes : DEFAULT_MAX_SCRATCH_BYTES,
+      diskCheckIntervalMs: Number.isFinite(opts.diskCheckIntervalMs) && opts.diskCheckIntervalMs > 0 ? opts.diskCheckIntervalMs : DEFAULT_DISK_CHECK_INTERVAL_MS,
+    };
 
     // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
     const importRes = await runGodotInBwrap({
       bwrapPath,
+      systemdRunPath,
+      systemctlPath,
       cwdReal,
       homeReal,
       engineReal,
@@ -1116,9 +1231,13 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
       timeoutMs: Math.max(1, deadline - Date.now()),
       signal,
       captureEdgeBytes,
+      ...resourceOpts,
     });
     if (importRes.cancelled) {
       throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (importRes.diskExceeded) {
+      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
     }
     if (importRes.timedOut) {
       throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
@@ -1144,6 +1263,8 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     // Step 2: headless single-threaded web release export inside bubblewrap.
     const exportRes = await runGodotInBwrap({
       bwrapPath,
+      systemdRunPath,
+      systemctlPath,
       cwdReal,
       homeReal,
       engineReal,
@@ -1153,9 +1274,13 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
       timeoutMs: remaining,
       signal,
       captureEdgeBytes,
+      ...resourceOpts,
     });
     if (exportRes.cancelled) {
       throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (exportRes.diskExceeded) {
+      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
     }
     if (exportRes.timedOut) {
       throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
