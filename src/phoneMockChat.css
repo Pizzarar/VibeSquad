@@ -117,7 +117,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin: 0 0 3px;
+  min-height: 28px;
+  margin: 0 0 4px;
   font-family: "DotGothic16", monospace;
   letter-spacing: 0.08em;
   font-size: 15px;
@@ -387,9 +388,11 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-stop-btn {
   order: 4;
   margin-inline-start: auto;
+  margin-inline-end: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn {
   order: 5;
+  margin-inline-end: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row :is(.composer-stop-label, .composer-interrupt-label) {
   display: inline;
@@ -602,9 +605,11 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   gap: 4px 8px;
   margin-top: 6px;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button {
-  min-height: 36px;
-  padding: 0 10px;
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat :is(.send-error, .late-send-notice) > button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--bg);

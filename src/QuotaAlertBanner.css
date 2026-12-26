@@ -146,23 +146,22 @@ html[data-vibe="boring"] body .phone-quota-strip + .phone-cockpit .phone-bar {
   padding-top: 4px;
 }
 
-html[data-skin="final-mock"] .phone-quota-strip {
-  background: var(--panel, #120d22);
-  background-image: linear-gradient(var(--st-attn-bg, #ffc46c1a), var(--st-attn-bg, #ffc46c1a));
-  color: var(--st-attn, #ffc15e);
-  border-bottom-color: var(--st-attn, #ffc15e);
-  border-bottom-color: color-mix(in srgb, var(--st-attn, #ffc15e) 55%, transparent);
+.phone-quota-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
 }
 
 .phone-quota-trigger {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  flex: 1 1 auto;
   height: 44px;
   min-width: 0;
   min-height: 44px;
-  padding: 0 max(8px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
+  padding: 0 6px 0 max(10px, env(safe-area-inset-left));
   border: 0;
   background: transparent;
   color: inherit;
@@ -175,7 +174,29 @@ html[data-skin="final-mock"] .phone-quota-strip {
   cursor: pointer;
 }
 
-.phone-quota-trigger:focus-visible {
+.phone-quota-dismiss {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 env(safe-area-inset-right, 0px) 0 0;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.phone-quota-trigger:focus-visible,
+.phone-quota-dismiss:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: -2px;
 }

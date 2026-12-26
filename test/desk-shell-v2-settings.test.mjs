@@ -103,7 +103,7 @@ for (const width of [320, 390]) {
       assert.ok(await bar.evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 32));
       assert.deepEqual(await cockpit.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab")
         .evaluateAll(tabs => tabs.map(tab => tab.firstChild.textContent)),
-        ["Home", "Chat", "Try", "Needs you"]);
+        ["Home", "Chat", "Timeline", "Try", "Needs you"]);
       const dialog = await checkSettings(page, bar.getByRole("button", { name: "Settings", exact: true }), width, true);
       assert.equal(await dialog.getByTestId("settings-search").evaluate(el => el === document.activeElement), false);
       assert.ok(await dialog.getByTestId("ui-scale-slider").isVisible());

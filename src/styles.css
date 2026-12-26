@@ -2235,6 +2235,179 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
 .tl-md { max-width: 100%; min-width: 0; }
 .tl-table { display: block; max-width: 100%; min-width: 0; overflow-x: auto; border-collapse: collapse; overflow-wrap: normal; word-break: normal; }
 .tl-table th, .tl-table td { overflow-wrap: normal; word-break: normal; white-space: normal; padding: 4px 8px; vertical-align: top; text-align: left; }
+/* Phone chat message actions: header ⋯ button (>=44px touch target, visually small) + bottom sheet. */
+.tl-msg-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  margin: 0 0 4px;
+}
+.tl-msg-menu-btn {
+  flex: none;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -12px -10px -4px auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  text-shadow: none;
+  letter-spacing: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+button.tl-msg-menu-btn:hover,
+button.tl-msg-menu-btn:active,
+button.tl-msg-menu-btn:focus:not(:focus-visible) {
+  background: transparent;
+  color: var(--text);
+  outline: none;
+  box-shadow: none;
+}
+button.tl-msg-menu-btn:focus-visible {
+  background: transparent;
+  color: var(--text);
+  outline: none !important;
+  box-shadow: none;
+}
+button.tl-msg-menu-btn:focus-visible .tl-msg-menu-glyph {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.tl-msg-menu-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 20px;
+  border-radius: 4px;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  text-shadow: none;
+}
+.phone-msg-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.48);
+}
+.phone-msg-menu-sheet {
+  width: 100%;
+  max-height: 80dvh;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: var(--panel);
+  color: var(--text);
+  border-top: 1px solid var(--line);
+  border-radius: 12px 12px 0 0;
+  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.35);
+}
+.phone-msg-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.phone-msg-menu-meta {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.phone-msg-menu-meta > strong {
+  font-size: 15px;
+  line-height: 1.25;
+  color: var(--text);
+}
+.phone-msg-menu-preview {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-msg-menu-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -6px -6px -6px 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-hi, var(--bg));
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.phone-msg-menu-actions {
+  display: grid;
+  gap: 8px;
+}
+.phone-msg-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-hi, var(--bg));
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.phone-msg-menu-item:active {
+  background: var(--well, var(--bg));
+}
+.phone-msg-menu-item:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+html[data-skin="final-mock"] .phone-msg-menu-sheet,
+html[data-skin="final-mock"] .phone-msg-menu-close,
+html[data-skin="final-mock"] .phone-msg-menu-item {
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-msg-menu-meta > strong {
+  font-family: "DotGothic16", var(--arcade), monospace;
+  letter-spacing: 0.08em;
+  font-weight: 400;
+  text-shadow: 0.5px 0 currentColor;
+}
+html[data-skin="final-mock"] .tl-msg-menu-glyph {
+  border-radius: 0;
+}
+
 .tl-assistant[data-selected="true"], .tl-user[data-selected="true"] { padding-top: 40px; }
 
 /* ---- Unit BF-P3: Topic Brainstorms in the Sidebar & Soft Cap ---------------------- */
@@ -3801,6 +3974,40 @@ html, body, #root { overflow-x: hidden; }
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 60;
   padding: var(--sp-2) 14px; background: var(--panel); border: 1px solid var(--emerald); color: var(--text);
   box-shadow: var(--bevel), 0px 2px 0 var(--shadow-hard); font-size: 13px;
+}
+.pin-toast.is-actionable {
+  display: flex; align-items: stretch; gap: 0; padding: 0;
+  max-width: min(420px, calc(100vw - 24px));
+  border-color: var(--st-attn, var(--amber));
+}
+.pin-toast-btn {
+  display: flex; flex-direction: column; justify-content: center; gap: 2px;
+  min-height: 44px; min-width: 0; flex: 1 1 auto;
+  padding: 8px 10px 8px 14px; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.pin-toast-btn:focus-visible, .pin-toast-close:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+.pin-toast-msg {
+  font-weight: 700; line-height: 1.25; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.pin-toast-detail {
+  font-size: 12px; line-height: 1.3; color: var(--muted, var(--text-2));
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pin-toast-close {
+  flex: none; align-self: center; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 44px; height: 44px; min-height: 44px; border: 0; border-left: 1px solid var(--line);
+  background: transparent; color: var(--muted, var(--text-2)); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+}
+@media (max-width: 600px) {
+  .pin-toast {
+    bottom: var(--phone-toast-bottom, calc(64px + env(safe-area-inset-bottom, 0px)));
+    max-width: calc(100vw - 24px);
+    box-sizing: border-box;
+  }
+  .pin-toast.is-actionable { width: calc(100vw - 24px); }
 }
 
 /* ADE Batch G: command palette, context menu, shortcut sheet, wide Focus mode */
@@ -6004,6 +6211,20 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 
 /* usa-57: phone Usage view (<=600px): full-screen, one-column limit cards, tables scroll inside their own box, no page-level sideways scroll */
 .phone-usage-btn { min-height: 44px; width: 100%; }
+.phone-usage-btn.has-quota-warn { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-usage-warn-badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--st-attn, var(--amber));
+  background: var(--st-attn-bg, transparent);
+  color: var(--st-attn, var(--amber));
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+html[data-skin="final-mock"] .phone-usage-warn-badge { border-radius: 2px; }
 .phone-crunch-btn { min-height: 44px; width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 0; }
 .phone-crunch-btn .phone-crunch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .phone-crunch-btn .phone-crunch-label { flex: 0 0 auto; white-space: pre; }
@@ -6558,6 +6779,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-health-word.warn { color: var(--amber); }
 .phone-health-word.bad { color: var(--hot-pink); }
 .phone-more {
+  position: relative;
   min-width: 44px;
   min-height: 44px;
   border: 1px solid var(--line);
@@ -6567,6 +6789,28 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font-size: 22px;
   line-height: 1;
 }
+.phone-more-warn-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  border: 1px solid var(--st-attn, var(--amber));
+  background: var(--panel, #120d22);
+  color: var(--st-attn, var(--amber));
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .phone-bug-slot { display: inline-flex; align-items: center; }
 .phone-squad-menu, .phone-drawer {
   position: absolute;
@@ -6585,7 +6829,127 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   flex-direction: column;
   gap: 8px;
 }
-.phone-squad-menu { left: 8px; right: auto; }
+.phone-squad-menu {
+  left: 8px;
+  right: 8px;
+  /* Never overlap the bottom tab bar; keep sort controls pinned and scroll the project list inside itself. */
+  max-height: calc(100% - var(--phone-bar-bottom, calc(61px + var(--phone-safe-top, 0px))) - var(--phone-tabs-height, calc(56px + env(safe-area-inset-bottom, 0px))) - 8px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.phone-squad-sort {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex: none;
+}
+.phone-squad-sort-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: center;
+}
+.phone-squad-sort-btn[aria-pressed="true"] {
+  border-color: var(--violet);
+  background: var(--violet-dim);
+  color: var(--text);
+}
+.phone-squad-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.phone-squad-active-group,
+.phone-squad-folder-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.phone-squad-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.phone-squad-folder-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-hi);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-align: left;
+}
+.phone-squad-folder[data-asleep] .phone-squad-folder-toggle {
+  color: var(--muted);
+  background: transparent;
+}
+.phone-squad-folder-caret {
+  flex: none;
+  width: 1em;
+  text-align: center;
+}
+.phone-squad-folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-squad-folder-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.phone-squad-folder-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.phone-squad-folder-toggle .phone-badge {
+  margin-left: auto;
+}
+.phone-squad-folder-empty {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.phone-squad-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 .phone-more.is-open { position: relative; z-index: 20; }
 .phone-drawer-backdrop { position: fixed; inset: 0; z-index: 19; background: transparent; }
 .phone-drawer {
@@ -6596,19 +6960,51 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-drawer > * { flex-shrink: 0; }
 .phone-squad-opt {
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 6px 12px;
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
   color: var(--text);
   font: inherit;
+  line-height: 1.2;
   text-align: left;
 }
+.phone-squad-opt-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .phone-squad-opt.on { border-color: var(--violet); background: var(--violet-dim); }
+.phone-squad-opt .phone-badge { flex-shrink: 0; }
+.phone-squad-move {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-hi);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  text-align: center;
+}
+.phone-squad-move:disabled { opacity: 1; background: var(--panel); border-color: var(--u4-edge); border-style: dashed; color: var(--muted); cursor: default; }
 .phone-lanes { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow-y: auto; }
 .phone-lanes-head { font-size: 0.75rem; letter-spacing: 0.08em; color: var(--muted, #8a8a9a); }
 .phone-lane-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--text); font: inherit; text-align: left; }
