@@ -3257,6 +3257,85 @@ test('idea-3711: autonomy.bySquad maps backfilled lane merges and canonicalizes 
   assert.equal(vsRow.mergedUnits, 1, 'autonomy.bySquad credits backfilled usage merge to vibesquad');
 });
 
+test('w18-followups M3: Squad filter uses backfilled lane (prefix, ledger, and attributed run)', () => {
+  const { home, laneCodes } = setupAutonomyHome();
+  const atMs = (s) => T0 + s * 1000;
+
+  // 1. Prefix-backfilled merge (`unit-usa-3`, no (@usa) tag)
+  const prefixGit = (args) => {
+    if (args[0] === 'rev-parse') return 'm3\n';
+    if (args[0] === 'log') return [
+      L('m3', 'm2 b3', sec(atMs(300)), "Merge branch 'unit-usa-3'"),
+      L('b3', 'm2', sec(atMs(290)), 'feat: u3'),
+      L('m2', 'm1 b2', sec(atMs(200)), "Merge branch 'unit-e2' (@gam)"),
+      L('b2', 'm1', sec(atMs(190)), 'feat: e2 (@gam)'),
+      L('m1', 'a1 b1', sec(atMs(100)), "Merge branch 'unit-e1' (@gam)"),
+      L('b1', 'a1', sec(atMs(90)), 'feat: e1 (@gam) review r1'),
+      L('a1', 'root', sec(T0), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const vsPrefix = getUsage({ home, git: prefixGit, laneCodes, squad: 'vibesquad' });
+  assert.deepEqual(vsPrefix.merged.units.map((x) => x.unit), ['unit-usa-3'], 'vibesquad filter includes prefix-backfilled merge');
+  assert.equal(vsPrefix.merged.units[0].lane, 'usage');
+  assert.equal(vsPrefix.merged.units[0].laneSource, 'unit-prefix');
+  const efiPrefix = getUsage({ home, git: prefixGit, laneCodes, squad: 'efi' });
+  assert.deepEqual(efiPrefix.merged.units.map((x) => x.unit).sort(), ['unit-e1', 'unit-e2'], 'efi filter excludes vibesquad prefix-backfilled merge');
+
+  // 2. Ledger-backfilled merge (no tag, no prefix, only ledger row for sha)
+  const ledgerPath = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+  fs.writeFileSync(ledgerPath, JSON.stringify({
+    kind: 'unit', sha: 'm4', unit: 'unit-plain-4', lane: 'usage', laneSource: 'run', squad: 'vibesquad',
+    mergedAt: new Date(atMs(320)).toISOString(),
+  }) + '\n');
+  const ledgerGit = (args) => {
+    if (args[0] === 'rev-parse') return 'm4\n';
+    if (args[0] === 'log') return [
+      L('m4', 'm2 b4', sec(atMs(320)), "Merge branch 'unit-plain-4'"),
+      L('b4', 'm2', sec(atMs(310)), 'feat: u4'),
+      L('m2', 'm1 b2', sec(atMs(200)), "Merge branch 'unit-e2' (@gam)"),
+      L('b2', 'm1', sec(atMs(190)), 'feat: e2 (@gam)'),
+      L('m1', 'a1 b1', sec(atMs(100)), "Merge branch 'unit-e1' (@gam)"),
+      L('b1', 'a1', sec(atMs(90)), 'feat: e1 (@gam) review r1'),
+      L('a1', 'root', sec(T0), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const vsLedger = getUsage({ home, git: ledgerGit, laneCodes, squad: 'vibesquad' });
+  assert.deepEqual(vsLedger.merged.units.map((x) => x.unit), ['unit-plain-4'], 'vibesquad filter includes ledger-backfilled merge');
+  const efiLedger = getUsage({ home, git: ledgerGit, laneCodes, squad: 'efi' });
+  assert.deepEqual(efiLedger.merged.units.map((x) => x.unit).sort(), ['unit-e1', 'unit-e2'], 'efi filter excludes ledger-backfilled merge');
+
+  // 3. Run-backfilled merge (no tag, no prefix, no ledger row, only attributed implementer run)
+  fs.rmSync(ledgerPath, { force: true });
+  writeAgent(home, 'rn-m5-impl', [
+    { ts: atMs(250), type: 'created', provider: 'claude', model: 'claude-sonnet-4-5', cwd: '/wt/unit-mystery-5', meta: { lane: 'usage', role: 'worker', profile: 'Implement - Sonnet', labels: { team: 'vibesquad' } } },
+    { ts: atMs(315), type: 'turn_done', costUsd: 0.5, inputTokens: 10, outputTokens: 5 },
+  ]);
+  const runGit = (args) => {
+    if (args[0] === 'rev-parse') return 'm5\n';
+    if (args[0] === 'log') return [
+      L('m5', 'm2 b5', sec(atMs(330)), "Merge branch 'unit-mystery-5'"),
+      L('b5', 'm2', sec(atMs(310)), 'feat: u5'),
+      L('m2', 'm1 b2', sec(atMs(200)), "Merge branch 'unit-e2' (@gam)"),
+      L('b2', 'm1', sec(atMs(190)), 'feat: e2 (@gam)'),
+      L('m1', 'a1 b1', sec(atMs(100)), "Merge branch 'unit-e1' (@gam)"),
+      L('b1', 'a1', sec(atMs(90)), 'feat: e1 (@gam) review r1'),
+      L('a1', 'root', sec(T0), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const vsRun = getUsage({ home, git: runGit, laneCodes, squad: 'vibesquad' });
+  assert.deepEqual(vsRun.merged.units.map((x) => x.unit), ['unit-mystery-5'], 'vibesquad filter includes run-backfilled merge');
+  assert.equal(vsRun.merged.units[0].laneSource, 'run');
+  const efiRun = getUsage({ home, git: runGit, laneCodes, squad: 'efi' });
+  assert.deepEqual(efiRun.merged.units.map((x) => x.unit).sort(), ['unit-e1', 'unit-e2'], 'efi filter excludes run-backfilled merge');
+});
+
 test('usa-24: review prompt carries the Autonomy by squad block', () => {
   const { home, git, laneCodes } = setupAutonomyHome();
   const prompt = buildUsageReviewPrompt(getUsage({ home, git, laneCodes }), { home });

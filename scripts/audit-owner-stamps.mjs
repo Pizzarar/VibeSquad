@@ -388,12 +388,18 @@ const MERGE_REF_CANDIDATES = ['origin/master', 'origin/main', 'master', 'main', 
 const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:origin\/)?(?:main|master)'|(?:origin\/)?(?:main|master)(?=[\s:,(]|$))/i;
 
 export function parseMergeBranch(subject) {
-  const s = String(subject ?? '');
+  let s = String(subject ?? '').trim();
+  // Strip leading tags such as `[batch]` or `(@usa usa-108)`.
+  s = s.replace(/^(?:(?:\[[^\]]+\]|\(@[^)]+\))\s+)+/, '');
   if (BACK_MERGE_RE.test(s)) return null;
   return /^Merge branch '([^']+)'/i.exec(s)?.[1]
     ?? /^Merge remote-tracking branch 'origin\/([^']+)'/i.exec(s)?.[1]
+    ?? /^Merge commit '([^']+)'/i.exec(s)?.[1]
+    ?? /^Merge commit ([0-9a-f]{7,40})(?=[\s:,(]|$)/i.exec(s)?.[1]
+    ?? /^Merge @[A-Za-z0-9._-]+\s+([A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/i.exec(s)?.[1]
+    ?? /^Merge @[A-Za-z0-9._-]+(?:\s+[^(\s]+)*\s+\(([A-Za-z0-9][A-Za-z0-9._/-]*)\)(?=[:\s,]|$)/i.exec(s)?.[1]
     ?? /^Merge (unit-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/.exec(s)?.[1]
-    ?? /^Merge ([A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9._-]*[A-Za-z0-9])(?=:|\s+\()/.exec(s)?.[1]
+    ?? /^Merge ([A-Za-z0-9][A-Za-z0-9._/-]*-[A-Za-z0-9._/-]*[A-Za-z0-9])(?=:|\s+\(|\s+(?:\+\s*)?[0-9a-f]{7,40}\s+into\b|\s+into\b)/i.exec(s)?.[1]
     ?? /^Merge pull request #\d+ from [^/\s]+\/(\S*[^\s.,:;)])/.exec(s)?.[1]
     ?? null;
 }
