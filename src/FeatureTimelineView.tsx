@@ -6,7 +6,7 @@ import { UnknownNote } from "./WorkingSignal";
 import { comingStateLabel, type AgentError, type ComingRow, type FeatureRow, type FeatureTimeline } from "./featureTimelineLogic";
 import type { WorkState } from "./quietFold";
 import { explainCode } from "./timelineBoardLogic";
-import { dismissLocal, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
+import { SESSION_ONLY_DISMISS_NOTICE, dismissLocal, isAttentionStorageUnavailable, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
 import { isInboxLoadedOnce, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { bustUrl } from "./boringBusts";
 import { openAgent, featureTabId } from "./panes";
@@ -222,6 +222,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   // Opening Quiet brings its list on screen: it sits at the end of the list, often below the fold.
   useEffect(() => { if (quietOpen) quietRef.current?.scrollIntoView?.({ block: "nearest" }); }, [quietOpen]);
   useDismissRev();
+  const storageUnavailable = isAttentionStorageUnavailable();
   const known = live && timeline.known;
   const shown = timeline.shown.filter(row => !dismissedRow(row) && !nothingToTap(row));
   const quiet = [...timeline.quiet, ...timeline.shown.filter(row => !dismissedRow(row) && nothingToTap(row))].filter(row => !dismissedRow(row));
@@ -400,6 +401,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       {viewToggle}
     </header>
     {problems && problems.length > 0 && <div className="tl-notice" role="alert"><span>{problems.join(" ")}</span>{onRetry && <button type="button" onClick={onRetry}>Retry</button>}</div>}
+    {storageUnavailable && <div className="tl-notice" role="status" data-testid="fx-storage-notice"><span>{SESSION_ONLY_DISMISS_NOTICE}</span></div>}
     <div className="fx-body">
       <div className="fx-list" id="fx-list" role="region" tabIndex={-1} aria-label={`${LIST_LABEL[list]} list`} data-testid="fx-list">
         {list !== "now" && <div className="fx-sec">{LIST_LABEL[list]}{list === "coming" ? " · in order" : ""}</div>}

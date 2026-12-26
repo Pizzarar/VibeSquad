@@ -4523,6 +4523,7 @@ html[data-vibe="boring"] .inbox-card.highlighted {
 .attn-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; color: var(--cyan-t); }
 .attn-close { margin-left: auto; }
 .attn-err { color: var(--pink-t); margin-bottom: 6px; }
+.attn-notice { color: var(--amber-t); font-size: 11px; margin-bottom: 6px; padding: 4px 6px; border: 1px solid var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
 .attn-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .attn-row { border: 1px solid var(--line); padding: 6px; }
 .attn-row.attn-permission { border-color: var(--amber); }
@@ -7859,6 +7860,7 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .sidebar .boring-needs-menu { gap: 2px; }
 .sidebar .boring-needs-menu .boring-needs-menu-item { padding: 0 4px; }
 .sidebar .boring-needs-err { color: var(--pink-t); font-size: 11px; padding: 2px 4px; }
+.sidebar .boring-needs-notice { color: var(--amber-t); font-size: 11px; padding: 3px 6px; border: 1px solid var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
 .sidebar .boring-muted { margin: 0; padding: 2px 4px; font-size: 11px; color: var(--muted); }
 .sidebar .boring-idle-toggle { align-self: flex-start; min-height: 22px; padding: 2px 6px; border: 1px solid var(--line); background: var(--panel-hi); color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; box-shadow: var(--bevel); }
 .sidebar .boring-idle-toggle:hover { color: var(--text); }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { rootZoom } from "./pinMenuPlace";
 import {
@@ -11,7 +11,7 @@ import {
   type AttentionDeps,
   type AttentionItem,
 } from "./attentionItems";
-import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
+import { SESSION_ONLY_DISMISS_NOTICE, clearUnreadLocal, dismissLocal, isAttentionStorageUnavailable, snoozeLocal, subscribeAttentionLocal } from "./attentionLocal";
 import { respondToPermission } from "./PermissionCard";
 import { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou } from "./paseo";
 import { usePinFocus } from "./pinFocus";
@@ -96,6 +96,7 @@ function Popover({ view, anchor, onClose, onOpen }: { view: TeamView; anchor: DO
   const items = attentionItems(view.members);
   const [confirm, setConfirm] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const storageUnavailable = useSyncExternalStore(subscribeAttentionLocal, isAttentionStorageUnavailable, () => false);
   const [clearing, setClearing] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -131,6 +132,7 @@ function Popover({ view, anchor, onClose, onOpen }: { view: TeamView; anchor: DO
         </button>
       </div>
       {err && <div className="attn-err">{err}</div>}
+      {storageUnavailable && <div className="attn-notice" role="status" data-testid="attn-storage-notice">{SESSION_ONLY_DISMISS_NOTICE}</div>}
       <ul className="attn-rows">
         {items.map((i) => (
           <Row
