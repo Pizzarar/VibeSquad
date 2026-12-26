@@ -12,6 +12,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, test } from "node:test";
+import { ensureDist } from "../scripts/ui-overlap/env.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const LAN_IP = "127.0.0.2";
@@ -219,7 +220,8 @@ describe("real serve.mjs start with damaged ca.key and unusable leaf", () => {
     while (tempDirs.length) rmSync(tempDirs.pop(), { recursive: true, force: true });
   });
 
-  test("preserves tls files byte-for-byte, serves PC page without https links, blocks LAN listener, keeps refusal after restore until restart", { skip: !existsSync(join(REPO_ROOT, "dist", "index.html")) ? "dist/index.html not built" : false }, async () => {
+  test("preserves tls files byte-for-byte, serves PC page without https links, blocks LAN listener, keeps refusal after restore until restart", async () => {
+    await ensureDist();
     const baseDir = mkdtempSync(join(tmpdir(), "vs-real-start-"));
     tempDirs.push(baseDir);
     const vsHome = join(baseDir, "vs-home");
@@ -346,7 +348,8 @@ describe("real serve.mjs start with damaged ca.key and unusable leaf", () => {
     }
   });
 
-  test("reports LAN listening state before server.listen so startup requests never get dead links", { skip: !existsSync(join(REPO_ROOT, "dist", "index.html")) ? "dist/index.html not built" : false }, async () => {
+  test("reports LAN listening state before server.listen so startup requests never get dead links", async () => {
+    await ensureDist();
     for (const lanEnabled of [true, false]) {
       const baseDir = mkdtempSync(join(tmpdir(), `vs-real-startup-gate-${lanEnabled ? "on" : "off"}-`));
       tempDirs.push(baseDir);

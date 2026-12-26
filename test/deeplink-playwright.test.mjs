@@ -66,7 +66,9 @@ async function serveFakeRunner() {
     if (p === "/__vibesquad/first-run/status") return (res.statusCode = 404), res.end();
     if (p.startsWith("/__vibesquad/") || p.startsWith("/api/")) return json({ ok: true });
     let file = path.join(distDir, p === "/" ? "index.html" : decodeURIComponent(p));
-    if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(distDir, "index.html");
+    let isFile = false;
+    try { isFile = fs.statSync(file).isFile(); } catch {}
+    if (!isFile) file = path.join(distDir, "index.html");
     res.setHeader("content-type", MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream");
     fs.createReadStream(file).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
   });
