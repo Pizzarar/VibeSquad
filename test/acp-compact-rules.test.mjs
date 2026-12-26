@@ -464,7 +464,7 @@ test("M1: failed resume followed by /compact keeps history recap primer on synth
   }
 });
 
-test("L2: late or repeated completed marker in a normal turn suppresses the second compacted event but still re-arms rules; real auto compaction still works", async () => {
+test("L2: late or repeated completed marker in a normal turn suppresses the second compacted event; only no-start auto re-arms rules", async () => {
   const { runner, prompts } = makeHarness("opencode", [
     (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
     // Manual /compact turn with completed marker.
@@ -473,18 +473,18 @@ test("L2: late or repeated completed marker in a normal turn suppresses the seco
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     },
-    // Next normal turn gets a late/repeated completed marker (no started).
+    // Next normal turn gets a stale manual marker and a second auto completed marker (no started).
     (c, m) => {
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     },
-    // Follow-up turn still gets re-armed rules (even though the repeated/late markers suppressed the event).
+    // Follow-up turn gets re-armed rules from the auto marker, and receives only a stale manual marker.
     (c, m) => {
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     },
-    // Real automatic compaction in a normal turn (no started, reason: auto) still works.
+    // No rules re-armed from the stale manual marker; real automatic compaction (no started, reason: auto) still works.
     (c, m) => {
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
@@ -516,9 +516,41 @@ test("L2: late or repeated completed marker in a normal turn suppresses the seco
   assert.equal(prompts[1], "/compact");
   assert.equal(prompts[2], `${RULES}\n\nafter compact`);
   assert.equal(prompts[3], `${RULES}\n\nnormal clean`);
-  assert.equal(prompts[4], `${RULES}\n\nreal auto 1`);
+  assert.equal(prompts[4], "real auto 1");
   assert.equal(prompts[5], `${RULES}\n\nafter auto 1 + real auto 2`);
   assert.equal(prompts[6], `${RULES}\n\nafter auto 2`);
   const compEvents = runner.timeline(id).filter((e) => e.type === "compacted");
   assert.deepEqual(compEvents.map((e) => e.trigger), ["manual", "auto", "auto"]);
+});
+
+test("M1: stale manual marker right after /compact (while compactReArmed is true) does not re-arm rules", async () => {
+  const { runner, prompts } = makeHarness("opencode", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } });
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Stale manual marker only, right after /compact while compactReArmed is true.
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "opencode", cwd: ".", prompt: "t1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "after compact");
+  await settle();
+  runner.send(id, "bare turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nt1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter compact`);
+  assert.equal(prompts[3], "bare turn");
+  const compEvents = runner.timeline(id).filter((e) => e.type === "compacted");
+  assert.deepEqual(compEvents.map((e) => e.trigger), ["manual"]);
 });

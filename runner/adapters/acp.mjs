@@ -579,7 +579,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactReArmed = false;
               } else if (c?.status === 'completed' && !compactSeen) {
                 if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) {
-                  if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+                  // Re-arm only for a repeated auto compaction (no start marker), never for a stale manual marker.
+                  if (compactReArmed && c.reason !== 'manual' && initialSystem && !pendingSystem) pendingSystem = initialSystem;
                   break;
                 }
                 compactSeen = true;
