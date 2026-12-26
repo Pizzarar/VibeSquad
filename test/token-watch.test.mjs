@@ -1272,3 +1272,121 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
     assert.equal(calls.length, 1, "shutdown must clear cooldown retry timer");
   }
 });
+
+test("w21-restart-lows (1): restartBuddy throw or ok:false retries once after backoff, then stops with one visible warning", async (t) => {
+  const rootDir = makeRoot();
+
+  // Case A: throws once, succeeds on the single retry
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartRetryMs: 40,
+      restartBuddy: async (body) => {
+        calls.push(body.agentId);
+        if (calls.length === 1) throw new Error("transient runner error");
+        return { ok: true, newAgentId: "rn-b-ok" };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-throw-ok"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 2, "must retry once after throw");
+    r.usage(b.id, 170_000);
+    await tick();
+    assert.equal(calls.length, 2, "must not restart again after retry succeeds");
+  }
+
+  // Case B: returns ok:false twice -> retries ONCE, then stops and logs one visible warning
+  {
+    const r = makeRunner();
+    const calls = [];
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warns.push(args.join(" "));
+    t.after(() => { console.warn = origWarn; });
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartRetryMs: 40,
+      restartBuddy: async (body) => {
+        calls.push(body.agentId);
+        return { ok: false, reason: "agent-list-unavailable", error: "runner busy" };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-fail2"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 2, "must retry once after ok:false");
+    r.usage(b.id, 175_000);
+    await new Promise((res) => setTimeout(res, 100));
+    assert.equal(calls.length, 2, "must stop after the single retry");
+    const retryWarns = warns.filter((m) => m.includes("rn-b-fail2") && /failed after retry/i.test(m));
+    assert.equal(retryWarns.length, 1, `expected exactly one visible failure warning, got: ${JSON.stringify(warns)}`);
+  }
+});
+
+test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/archived or restart partly succeeded", async (t) => {
+  const rootDir = makeRoot();
+
+  // Case A: partial success (returns ok:false with newAgentId) -> treated as done, no retry
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartRetryMs: 40,
+      restartBuddy: async (body) => {
+        calls.push(body.agentId);
+        return { ok: false, newAgentId: "rn-b-partial-new", error: "retire log failed" };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-partial"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "partial restart with newAgentId must be treated as done (no retry)");
+  }
+
+  // Case B: another live Buddy appears for the same lane before backoff elapses -> no retry
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartRetryMs: 50,
+      restartBuddy: async (body) => {
+        calls.push(body.agentId);
+        throw new Error("boom");
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-dup1"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    const other = { ...buddy("rn-b-dup2"), labels: { role: "brainstorm", team: "t", lane: "l" } };
+    r.agents.set(other.id, other);
+    r.emit({ kind: "agent", agent: { ...other } });
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "must not retry when another live Buddy already owns the lane");
+  }
+});

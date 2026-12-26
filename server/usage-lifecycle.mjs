@@ -21,17 +21,21 @@ function parseBuddyRestartMeta(text) {
   const body = text.slice("brainstorm-restart".length);
   const arrowIdx = body.indexOf(" -> spawning fresh ");
   const header = arrowIdx >= 0 ? body.slice(0, arrowIdx) : body;
+  const isNewFormat = /^\s+cause=/i.test(header);
   let structured;
-  if (/^\s+cause=/i.test(header)) {
+  if (isNewFormat) {
     structured = header.split(/\s*\(/, 1)[0];
   } else if (/^\s*\(/.test(header)) {
-    structured = header.replace(/^\s*\(.*\)/, "");
+    const trimmed = header.replace(/^\s*\(.*\)(?=\s+(?:cause|role)=)/i, "");
+    structured = trimmed !== header ? trimmed : header.replace(/^\s*\(.*\)/, "");
   } else {
     structured = header;
   }
   structured = structured.replace(/\breason=\S+/gi, "");
-  const role = /\brole=([a-z0-9_-]+)/i.exec(structured)?.[1]?.toLowerCase() ?? null;
-  const cause = /\bcause=([a-z0-9_-]+)/i.exec(structured)?.[1]?.toLowerCase() ?? null;
+  const roleMatches = [...structured.matchAll(/\brole=([a-z0-9_-]+)/gi)];
+  const causeMatches = [...structured.matchAll(/\bcause=([a-z0-9_-]+)/gi)];
+  const role = (isNewFormat ? roleMatches[0] : roleMatches.at(-1))?.[1]?.toLowerCase() ?? null;
+  const cause = (isNewFormat ? causeMatches[0] : causeMatches.at(-1))?.[1]?.toLowerCase() ?? null;
   return { cause, role };
 }
 

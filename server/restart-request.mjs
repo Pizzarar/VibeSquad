@@ -876,6 +876,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       const ask = (l, a) => {
         delete a.quiet;
         delete a.holdoff;
+        delete a.holdoffSince;
         delete a.askDeferred;
         a.promptedAt = at;
         actions.push({ kind: "ask", leadId: l.leadId, text: requestAskText(req, l, req.held?.byLead?.[l.leadId], now) });
@@ -885,6 +886,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           ask(l, a);
           waveAsks++;
         } else {
+          if (a.holdoff) a.holdoffSince ??= a.holdoff;
           delete a.holdoff;
           a.quiet = true;
           a.askDeferred = at;
@@ -892,6 +894,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       };
       const autoDrain = (l, a) => {
         delete a.holdoff;
+        delete a.holdoffSince;
         delete a.askDeferred;
         a.auto = at;
         req.drained[l.leadId] = at;
@@ -934,8 +937,14 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
             delete a.askDeferred;
             autoDrain(l, a);
           } else if (verdict?.unprobedOnly) {
-            delete a.askDeferred;
-            a.holdoff = at;
+            const since = a.holdoffSince ?? a.askDeferred;
+            if (now - Date.parse(since) < UNPROBED_ASK_GRACE_MS) {
+              delete a.askDeferred;
+              a.holdoff = since;
+            } else if (waveOpen && waveAsks < cap) {
+              ask(l, a);
+              waveAsks++;
+            }
           } else if (waveOpen && waveAsks < cap) {
             ask(l, a);
             waveAsks++;
@@ -974,6 +983,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       // A lead that logged its own drain took a turn on it: it gets the close notice to lift its hold, like an asked lead.
       delete req.asked[id].quiet;
       delete req.asked[id].holdoff;
+      delete req.asked[id].holdoffSince;
       delete req.asked[id].askDeferred;
       if (req.drained[id]) continue; // duplicates (or already auto-drained) change nothing else
       req.drained[id] = ts;
