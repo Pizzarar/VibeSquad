@@ -4922,6 +4922,8 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
             window.__caseResult = null;
             if (!p) return;
             const onFirstScroll = () => {
+              const ds = document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state");
+              if (!ds || ds === "idle" || ds === "done" || ds === "failed" || ds === "cancelled") return;
               if (p.scrollTop < 2) return;
               p.removeEventListener("scroll", onFirstScroll);
               let meta = { ok: false };
