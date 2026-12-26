@@ -1801,8 +1801,12 @@ function resolveLanCertAction({
   return "unverified";
 }
 
+const TLS_RENEW_COMMAND = "vs tls renew";
+const RE_PAIR_AFTER_RESTART = "Phones already paired will need to pair again after the restart.";
+const TLS_CMD_LEAD = "Run this command in a terminal on this PC, then restart VibeSquad:";
+
 /** Owner-only next-step guidance for an uncovered, disabled, non-listening, or refused direct pairing address. */
-function buildLanCertNextStep({
+export function buildLanCertNextStep({
   covered,
   meshnetIp,
   meshnetUncovered = false,
@@ -1822,40 +1826,31 @@ function buildLanCertNextStep({
     const relay = hasRelay ? " Use the relay link below for now." : "";
     return `Direct pairing is off. In Settings, turn on ${LAN_SETTING_LABEL}.${relay}`;
   }
-  if (action === "meshnet-ip-changed" || action === "meshnet-new" || action === "meshnet-uncovered") {
-    const alt =
-      hasLan && hasRelay
-        ? " Use Home Wi-Fi or the relay link below for now."
-        : hasLan
-          ? " Use Home Wi-Fi for now."
-          : hasRelay
-            ? " Use the relay link below for now."
-            : "";
-    if (action === "meshnet-new") {
-      return `Meshnet pairing starts after VibeSquad is restarted on this PC (phones paired over home Wi-Fi must then pair again).${alt}`;
-    }
-    if (action === "meshnet-uncovered") {
-      return `This PC's certificate doesn't cover its Meshnet address, so the Meshnet link won't work. Restart VibeSquad on this PC; if this message stays, run vs tls renew and restart VibeSquad (phones must pair again).${alt}`;
-    }
-    return `This PC's Meshnet address changed, so the Meshnet link won't work. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`;
+  const meshAlt =
+    hasLan && hasRelay
+      ? "Use Home Wi-Fi or the relay link below for now."
+      : hasLan
+        ? "Use Home Wi-Fi for now."
+        : hasRelay
+          ? "Use the relay link below for now."
+          : null;
+  if (action === "meshnet-ip-changed") {
+    return [`${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, "This PC's Meshnet address changed, so the Meshnet link won't work.", RE_PAIR_AFTER_RESTART, meshAlt]
+      .filter(Boolean)
+      .join(" ");
   }
-  if (action === "ca-key-problem") {
-    const scope = tlsRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
-    const relay = hasRelay ? " Use the relay link below for now." : "";
-    return `This PC's phone security key is damaged, so new phones ${scope}. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again.${relay} (If you have a backup of ca.key, restore it instead and restart VibeSquad; your phones may stay paired.)`;
+  if (action === "meshnet-uncovered") {
+    return [`${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, "This PC's certificate doesn't cover its Meshnet address, so the Meshnet link won't work.", RE_PAIR_AFTER_RESTART, meshAlt]
+      .filter(Boolean)
+      .join(" ");
   }
-  if (action === "restart-listener") {
-    if (hasLan && !hasMeshnet) {
-      const alt = hasRelay ? " Use Home Wi-Fi or the relay link below for now." : " Use Home Wi-Fi for now.";
-      return `Restart VibeSquad on this PC to start Meshnet pairing.${alt}`;
-    }
-    if (hasMeshnet && !hasLan) {
-      const alt = hasRelay ? " Use NordVPN Meshnet or the relay link below for now." : " Use NordVPN Meshnet for now.";
-      return `Restart VibeSquad on this PC to start Home Wi-Fi pairing.${alt}`;
-    }
-    return hasRelay
-      ? "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now."
-      : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
+  if (action === "meshnet-new") {
+    return ["Meshnet pairing starts after VibeSquad is restarted on this PC.", RE_PAIR_AFTER_RESTART, meshAlt]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (hasMeshnet) {
+    return "Home Wi-Fi pairing isn't available on this PC right now. Use NordVPN Meshnet instead.";
   }
   if (action === "turn-on-meshnet") {
     return hasRelay
@@ -1864,13 +1859,29 @@ function buildLanCertNextStep({
   }
   if (action === "restart") {
     return hasRelay
-      ? "Home Wi-Fi pairing needs a VibeSquad restart on this PC. Use the relay link below for now."
-      : "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.";
+      ? ["Home Wi-Fi pairing needs a VibeSquad restart on this PC.", RE_PAIR_AFTER_RESTART, "Use the relay link below for now."].join(" ")
+      : ["Restart VibeSquad on this PC, then reopen this window.", RE_PAIR_AFTER_RESTART].join(" ");
   }
-  if (tlsRefused) {
+  if (action === "restart-listener") {
+    if (hasLan && !hasMeshnet) {
+      const alt = hasRelay ? "Use Home Wi-Fi or the relay link below for now." : "Use Home Wi-Fi for now.";
+      return `Restart VibeSquad on this PC to start Meshnet pairing. ${alt}`;
+    }
     return hasRelay
-      ? "Direct pairing isn't available right now. Use the relay link below for now."
-      : "Phone pairing isn't available right now because this PC's pairing setup couldn't be started. Run vs tls show on this PC to check it, or run vs tls renew (phones will need to pair again).";
+      ? "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now."
+      : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
+  }
+  if (action === "ca-key-problem") {
+    const scope = tlsRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
+    return [
+      `${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`,
+      `This PC's phone security key is damaged, so new phones ${scope}.`,
+      RE_PAIR_AFTER_RESTART,
+      hasRelay ? "Use the relay link below for now." : null,
+      "(If you have a backup of ca.key, restore it instead and restart VibeSquad; your phones may stay paired.)",
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
   return hasRelay
     ? "Home Wi-Fi pairing isn't available right now. Use the relay link below for now."

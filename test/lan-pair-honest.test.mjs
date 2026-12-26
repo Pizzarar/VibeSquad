@@ -517,7 +517,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(lanOnly.body.lanCertAction, "restart");
     assert.equal(
       lanOnly.body.lanCertNextStep,
-      "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.",
+      "Restart VibeSquad on this PC, then reopen this window. Phones already paired will need to pair again after the restart.",
     );
 
     const lanOnlyHtml = renderModal({
@@ -953,7 +953,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       assert.match(body.lanCertNextStep ?? "", /ca\.key/i, `mode=${mode} must mention ca.key`);
       assert.match(body.lanCertNextStep ?? "", /backup/i, `mode=${mode} must mention backup`);
       assert.match(body.lanCertNextStep ?? "", /vs tls renew/i, `mode=${mode} must mention vs tls renew`);
-      assert.match(body.lanCertNextStep ?? "", /pair your phones again/i, `mode=${mode} must warn phones must pair again`);
+      assert.match(body.lanCertNextStep ?? "", /Phones already paired will need to pair again after the restart\./, `mode=${mode} must warn phones must pair again`);
       assert.match(body.lanCertNextStep ?? "", /may stay paired/i, `mode=${mode} must soften stay-paired claim`);
       assert.ok(!JSON.stringify(body).includes(home), `mode=${mode} must not leak home path`);
       assert.ok(readFileSync(crtPath).equals(caBefore), `mode=${mode} must keep ca.crt untouched`);
@@ -1071,7 +1071,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     assert.equal(noRelay.body.lanCertAction, "ca-key-problem");
     assert.match(noRelay.body.error, /backup of ca\.key, restore it instead/i);
     assert.match(noRelay.body.error, /vs tls renew/i);
-    assert.match(noRelay.body.error, /pair your phones again/i);
+    assert.match(noRelay.body.error, /Phones already paired will need to pair again after the restart\./);
     assert.match(noRelay.body.error, /restart VibeSquad/i);
     assert.match(noRelay.body.error, /can't pair directly/i);
     const noRelayStr = JSON.stringify(noRelay.body);

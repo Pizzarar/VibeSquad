@@ -286,7 +286,7 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     assert.equal(r.body.lanCertAction, "meshnet-new");
     const step = r.body.lanCertNextStep ?? "";
     assert.match(step, /Meshnet pairing starts after VibeSquad is restarted on this PC/i);
-    assert.match(step, /home Wi-Fi must then pair again/i);
+    assert.match(step, /Phones already paired will need to pair again after the restart\./);
     assert.match(step, /Use Home Wi-Fi for now/i);
     assert.doesNotMatch(step, /changed/i);
     assert.doesNotMatch(step, /vs tls renew/i);
@@ -343,7 +343,7 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     assert.equal(r.body.lanCertAction, "meshnet-new");
     const step = r.body.lanCertNextStep ?? "";
     assert.match(step, /Meshnet pairing starts after VibeSquad is restarted on this PC/i);
-    assert.match(step, /home Wi-Fi must then pair again/i);
+    assert.match(step, /Phones already paired will need to pair again after the restart\./);
     assert.doesNotMatch(step, /changed/i);
     assert.doesNotMatch(step, /vs tls renew/i);
     assert.doesNotMatch(step, /`/);
@@ -425,10 +425,10 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
         const step = r.body.lanCertNextStep ?? "";
         assert.doesNotMatch(step, /changed/i, corrupt);
         assert.match(step, /doesn't cover its Meshnet address/i, corrupt);
+        assert.match(step, /Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew\./, corrupt);
         assert.match(step, /Restart VibeSquad/i, corrupt);
-        assert.match(step, /if this message stays/i, corrupt);
         assert.match(step, /vs tls renew/i, corrupt);
-        assert.match(step, /phones must pair again/i, corrupt);
+        assert.match(step, /Phones already paired will need to pair again after the restart\./, corrupt);
         assert.doesNotMatch(step, /`/, corrupt);
 
         const html = renderModal(r.body, "owner", "lan");
@@ -702,6 +702,42 @@ describe("idea-3784: actually listening direct addresses", () => {
     for (const msg of [modalNoRelay, modalRelay, phoneNoRelay]) {
       assert.match(msg, /NordVPN Meshnet/i);
       assert.match(msg, /restart VibeSquad/i);
+    }
+  });
+
+  test("server buildLanCertNextStep matches window formatLanCertNotice across all lanCertAction states", () => {
+    const actions = [
+      "lan-off",
+      "turn-on-meshnet",
+      "meshnet-ip-changed",
+      "meshnet-new",
+      "meshnet-uncovered",
+      "restart",
+      "restart-listener",
+      "ca-key-problem",
+      "unverified",
+    ];
+    assert.equal(auth.buildLanCertNextStep({ action: null }), null);
+    for (const action of actions) {
+      for (const hasMeshnet of [false, true]) {
+        for (const hasLan of [false, true]) {
+          for (const hasRelay of [false, true]) {
+            for (const tlsRefused of [false, true]) {
+              const label = `action=${action} hasMeshnet=${hasMeshnet} hasLan=${hasLan} hasRelay=${hasRelay} tlsRefused=${tlsRefused}`;
+              const serverText = auth.buildLanCertNextStep({ action, hasMeshnet, hasLan, hasRelay, tlsRefused });
+              const windowText = formatLanCertNotice({
+                lanCertAction: action,
+                hasMeshnet,
+                hasLan,
+                hasRelay,
+                directRefused: tlsRefused,
+                surface: "modal",
+              });
+              assert.equal(serverText, windowText, label);
+            }
+          }
+        }
+      }
     }
   });
 });
