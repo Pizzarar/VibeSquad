@@ -104,7 +104,7 @@ test("idea-2628: MCP handoff_lead surfaces redacted pool reason from server and 
         error: "No eligible pool for lead: {\"claude\":\"over-quota\"} Bearer sk-live-999999999999999999 -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
       })),
       "handoff_lead",
-      {},
+      { reason: "wedged" },
     ),
     (err) => {
       assert.match(err.message, /No eligible pool for lead:/);
@@ -146,7 +146,7 @@ test("idea-2628: MCP handoff_lead surfaces redacted pool reason from server and 
     },
   };
   await assert.rejects(
-    callTool(inProcCtx, "handoff_lead", {}),
+    callTool(inProcCtx, "handoff_lead", { reason: "wedged" }),
     (err) => {
       assert.match(err.message, /handoff failed:/);
       assert.match(err.message, /No eligible pool for dispatch|request failed|host path/i);
@@ -164,7 +164,7 @@ test("idea-2628: MCP handoff_lead surfaces redacted pool reason from server and 
         error: `could not retire the old lead: open '${hostPath}' failed Bearer sk-live-999999999999999999`,
       })),
       "handoff_lead",
-      {},
+      { reason: "wedged" },
     ),
     (err) => {
       assert.match(err.message, /handoff failed:/);

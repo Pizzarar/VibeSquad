@@ -79,6 +79,7 @@ test("swap runs the Classic sequence once, holds Switching, then settles and mov
   assert.equal(S.calls[1][1], f.agent.id);
   assert.equal(S.calls[1][2].labels.role, "former-lead");
   assert.deepEqual([S.calls[2][1], S.calls[2][2].labels["vs.parent"]], [f.worker.agent.id, `new-${f.agent.id}`]);
+  assert.match(S.calls[4][1], /\(trigger=owner\)/, "idea-3851: app-started handoff logs trigger=owner, not trigger=self");
   assert.equal(M.getDraft(`new-${f.agent.id}:draft`), "typed, not sent");
   assert.equal(M.getDraft(`${f.agent.id}:draft`), "");
 });
