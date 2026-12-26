@@ -604,3 +604,33 @@ test("L2: head+tail capture keeps first and last 64 KB so a late script error is
     },
   );
 });
+
+test("M2: runGrouped never signals a negative process group after the leader exits, and kills verified group members on timeout", async (t) => {
+  const { proj } = makeWorkspace(t);
+  const groupSignals = [];
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, sig) => {
+    if (pid < 0) groupSignals.push({ pid, sig });
+    return realKill(pid, sig);
+  });
+
+  // Case 1: leader exits normally -> zero negative-PID signals (cannot hit a recycled PID)
+  const ok = await runGrouped([process.execPath, "-e", "process.exit(0)"], { cwd: proj, env: process.env, timeoutMs: 5000 });
+  assert.equal(ok.code, 0);
+  assert.deepEqual(groupSignals, [], "must never call process.kill(-pid) after leader has exited");
+
+  // Case 2: leader + grandchild timed out while leader is alive -> both killed
+  const marker = join(proj, ".gc-lived");
+  const timed = await runGrouped(
+    [
+      process.execPath,
+      "-e",
+      `const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "alive"), 300)'], { stdio: "ignore" }); setInterval(() => {}, 1000);`,
+    ],
+    { cwd: proj, env: process.env, timeoutMs: 150 },
+  );
+  assert.equal(timed.timedOut, true);
+  assert.ok(groupSignals.length >= 1, "group kill fires while leader is verified alive");
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(existsSync(marker), false, "grandchild must be dead after timeout");
+});
