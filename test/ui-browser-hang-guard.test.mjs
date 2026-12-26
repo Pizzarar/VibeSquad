@@ -563,4 +563,20 @@ test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage close
   await b2.close();
   assert.equal(raw2.closed, true);
   await assert.rejects(() => b2.newContext(), /has been closed/, "intentional close never relaunches");
+
+  // closeBrowser() (graceful and force-kill paths) also marks the wrapper closed so newContext() never relaunches.
+  const launchesBefore = seenOpts.length;
+  const b3 = await wrapped.chromium.launch({ headless: true });
+  const raw3 = made.at(-1);
+  await closeBrowser(b3);
+  assert.equal(raw3.closed, true);
+  await assert.rejects(() => b3.newContext(), /has been closed/, "closeBrowser() marks wrapper closed");
+
+  const b4 = await wrapped.chromium.launch({ headless: true });
+  const raw4 = made.at(-1);
+  raw4.process = () => ({ pid: 0, stdio: [], unref() {} });
+  raw4.connected = false;
+  await closeBrowser(b4, { force: true });
+  await assert.rejects(() => b4.newContext(), /has been closed/, "force closeBrowser() marks wrapper closed");
+  assert.equal(seenOpts.length, launchesBefore + 2, "neither closeBrowser path triggers a relaunch");
 });

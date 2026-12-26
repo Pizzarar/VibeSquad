@@ -74,8 +74,9 @@ export async function gitDirsFs(cwd, { env = process.env } = {}) {
   return unsureToNull(async () => {
     let dir = path.resolve(cwd);
     for (let i = 0; i < 8; i++) {
-      // Stop at GIT_CEILING_DIRECTORIES so a stray/enclosing .git in a temp root never leaks into subdirs (idea-3632).
-      if (ceiling.has(norm(dir))) return null;
+      // Stop at GIT_CEILING_DIRECTORIES on parent dirs only (git never excludes the starting directory itself) so a
+      // stray/enclosing .git in a temp root never leaks into subdirs (idea-3632).
+      if (i > 0 && ceiling.has(norm(dir))) return null;
       const dotGit = path.join(dir, ".git");
       let st = null;
       try {

@@ -138,6 +138,7 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
 }
 
 const RAW_BROWSER = Symbol("vsRawBrowser");
+const MARK_BROWSER_CLOSED = Symbol("vsMarkBrowserClosed");
 export const MAX_CRASH_RELAUNCHES = 2;
 
 /**
@@ -213,6 +214,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     return new Proxy(initial, {
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
+        if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
         if (p === "close") return (...a) => { callerClosed = true; return current.close(...a); };
         if (p === "newContext") return async (...a) => {
           const active = await ensureConnected();
@@ -553,6 +555,7 @@ function forceKillProc(proc) {
  * and any new ChildProcess handles captured across `chromium.launch`.
  */
 export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS, force = false, extraProcs = [] } = {}) {
+  browser?.[MARK_BROWSER_CLOSED]?.();
   const target = browser?.[RAW_BROWSER] ?? browser;
   if (!target && !extraProcs.length) return;
   // A disposed Playwright channel can throw while resolving its internal process handle.

@@ -249,7 +249,16 @@ test("idea-3632: gitDirsFs ignores a stray empty .git dir (no HEAD) and respects
   assert.ok(await gitDirsFs(child, { env: {} }), "without ceiling, enclosing real .git is found");
   const ceil = path.join(base, "sub");
   assert.equal(await gitDirsFs(child, { env: { GIT_CEILING_DIRECTORIES: ceil } }), null, "ceiling stops upward walk");
-  assert.equal(await gitDirsFs(base, { env: { GIT_CEILING_DIRECTORIES: base } }), null, "ceiling dir itself is skipped");
+  assert.equal(
+    (await gitDirsFs(base, { env: { GIT_CEILING_DIRECTORIES: base } }))?.gitDir,
+    path.join(base, ".git"),
+    "git never excludes the starting directory itself",
+  );
+  assert.equal(
+    (await gitDirsFs(ceil, { env: { GIT_CEILING_DIRECTORIES: ceil } }))?.gitDir,
+    path.join(base, ".git"),
+    "ceiling on the starting directory does not block walking past it to an enclosing repo",
+  );
 
   // A repo created INSIDE a subdir below the ceiling is still found.
   fs.mkdirSync(path.join(child, ".git"), { recursive: true });
