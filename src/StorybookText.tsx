@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   applyLiveUnreviewed, wordDiff, groupRows, filterRows, type ReviewGroup, searchEntities, speakerEntityKey,
-  rowSubtitle, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass,
+  describeRowLocation, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass,
   flattenReviewBlocks, findNextUncheckedEntry, findNextUncheckedIndex, countHiddenSearchMatches, formatReviewCountSummary,
   readAutoAdvance, writeAutoAdvance, readReviewMode, readSavedReviewMode, writeReviewMode, type ReviewMode,
   computeVirtualWindow, estimateRowOffset,
@@ -1243,6 +1243,7 @@ function Row({ r, groupLabel, idx, active = false, renderChip, renderActions, ol
   const sp = !inOwnGroup && r.speakerRef ? idx.get(r.speakerRef.kind, r.speakerRef.id) : null;
   const showSpeaker = !inOwnGroup && Boolean(sp || (r.speaker && r.kind === "line"));
   const st = r.status ? r.status.toLowerCase().replace(/[^a-z]+/g, "-") : "";
+  const loc = describeRowLocation(r, idx);
   const sug = matchedSuggestion?.suggestion ?? null;
   return (
     <li className={`sb-row${active ? " sb-row-active" : ""}`} data-sb-row={r.id} data-testid="sb-row" data-active={active ? "true" : undefined} tabIndex={-1}>
@@ -1297,7 +1298,7 @@ function Row({ r, groupLabel, idx, active = false, renderChip, renderActions, ol
       )}
       <div className="sb-row-foot">
         <span className="sb-row-meta">
-          <span className="sb-row-sub sb-mono">{rowSubtitle(r)}</span>
+          <span className="sb-row-sub" title={loc.title}>{loc.label}</span>
           {r.status && <span className={`sb-status sb-st-${st}`}>{r.status}</span>}
           {r.tooLong && <span className="sb-tag sb-cat-toolong" data-testid="sb-row-toolong" title="Check #18">Too long · {r.tooLong}</span>}
         </span>

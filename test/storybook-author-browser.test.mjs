@@ -62,6 +62,7 @@ const DEMO_FILES = {
       medic: {
         steps: [
           { id: "medic_1", title: "Clean Linen", story: "Drop off fresh cloth at the bay clinic.", task: { type: "deliver", item_id: "linen_roll", qty: 2 }, rep: 0.05 },
+          { id: "medic_2", title: "Bay Check", story: "Check the lantern oil in the clinic ward.", task: { type: "reach", location: "old_quay", qty: 1 }, rep: 0.05 },
         ],
       },
     },
@@ -76,6 +77,52 @@ const DEMO_FILES = {
   "docs/review/text_review.csv":
     "﻿group,source,file,line,data_path,id,current_text,where_seen,length_budget,tags,confidence,appendix,owner_rewrite,status,speaker,owner_note,reviewed_hash\n" +
     'Trader questlines,data,data/questlines.json,1,"[""questlines"", ""broker"", ""steps"", 1, ""story""]",broker_2,Clear the fog bell before tide turns.,quests,,,verify,,,DRAFT,Broker,,\n',
+  "tools/review_pack.py": [
+    "import csv, json, os, sys",
+    "def csv_unsafe(v):",
+    "    s = str(v or '')",
+    "    return s[1:] if len(s) >= 2 and s[0] == \"'\" and s[1] in '+-=@' else s",
+    "def load_rows(p):",
+    "    with open(p, 'r', encoding='utf-8-sig', newline='') as f:",
+    "        return list(csv.DictReader(f))",
+    "args = sys.argv[1:]",
+    "if args == ['--write']:",
+    "    os.makedirs('docs/review', exist_ok=True)",
+    "    with open('docs/review/TEXT_REVIEW.md', 'w', encoding='utf-8') as f:",
+    "        f.write('synthetic review pack\\n')",
+    "    sys.exit(0)",
+    "if len(args) >= 2 and args[0] == '--apply':",
+    "    csv_path = args[1]",
+    "    do_write = '--yes' in args[2:]",
+    "    applied = 0",
+    "    for r in load_rows(csv_path):",
+    "        if csv_unsafe(r.get('status')).strip() != 'OWNER-OK':",
+    "            continue",
+    "        rw = csv_unsafe(r.get('owner_rewrite'))",
+    "        if not rw.strip() or r.get('source') != 'data':",
+    "            continue",
+    "        rel = r.get('file', '')",
+    "        segs = json.loads(r.get('data_path', '[]'))",
+    "        with open(rel, 'r', encoding='utf-8') as f:",
+    "            doc = json.load(f)",
+    "        cur = doc",
+    "        for k in segs[:-1]:",
+    "            cur = cur[k]",
+    "        key = segs[-1]",
+    "        if cur.get(key) != csv_unsafe(r.get('current_text')):",
+    "            print(f'REFUSED {rel} {json.dumps(segs)}: changed')",
+    "            continue",
+    "        if do_write:",
+    "            cur[key] = rw",
+    "            with open(rel, 'w', encoding='utf-8') as f:",
+    "                json.dump(doc, f, indent=2)",
+    "                f.write('\\n')",
+    "        applied += 1",
+    "        print(f'APPLY {rel} {json.dumps(segs)}')",
+    "    print(f'applied={applied}')",
+    "    sys.exit(0)",
+    "sys.exit(0)",
+  ].join("\n") + "\n",
 };
 
 function buildDemoSnapshot(dataRoot, { ref = "origin/main", sha = "0123456789abcdef0123456789abcdef01234567", availableRefs = ["origin/main"] } = {}) {
@@ -773,8 +820,9 @@ test("desktop 1280px: C1-C10, compact controls, scroll-margin-top, focus, derive
     assert.equal(await page.getByTestId("sb-focus-chrome-toggle").getAttribute("aria-expanded"), "false", "desktop focus chrome stays folded");
     assert.equal(await deskMarksBar.getByTestId("sb-apply-open").isVisible(), true, "desktop apply action visible in focus mode");
     await assertInViewport(deskMarksBar.getByTestId("sb-apply-open"), "desktop focus apply button");
-    assert.equal(await deskMarksBar.getByTestId("sb-author-undo").isVisible(), true, "desktop author Undo visible in focus mode");
-    await assertInViewport(deskMarksBar.getByTestId("sb-author-undo"), "desktop focus author Undo");
+    // D: finished step banner from Quests tab must NOT linger in Review's session bar.
+    assert.equal(await deskMarksBar.getByTestId("sb-author-result").count(), 0, "finished step banner must not linger in Review session bar");
+    assert.equal(await deskMarksBar.getByTestId("sb-author-undo").count(), 0, "finished step Undo must not linger in Review session bar");
     const deskFocusMetrics = await page.evaluate(() => {
       const sc = document.querySelector(".sb-mock-tabs-scroll") ?? document.querySelector(".sb-root") ?? document.documentElement;
       return {
@@ -792,6 +840,100 @@ test("desktop 1280px: C1-C10, compact controls, scroll-margin-top, focus, derive
   } finally {
     refetchDelayMs = 0;
     failNextRefetch = false;
+    await ctx.close();
+  }
+});
+
+test("regressions A & F: add in one arc then move in another shows one banner; Put edits dialog opens, cancels, and confirms", { ...T, skip: unavailable }, async () => {
+  const { ctx, page } = await openContext({ width: 1280, height: 800, theme: "dark", mobile: false });
+  try {
+    await openStorybookQuests(page, false);
+    // Load the existing review copy via ref selector so edits operate directly on it.
+    await page.getByTestId("sb-ref-select").selectOption(REVIEW_BRANCH);
+    await page.getByTestId("sb-arc-medic").waitFor();
+    await page.getByTestId("sb-arc-step-night_signal").waitFor();
+
+    // A: add a step to broker, then move a step in medic -> exactly ONE banner, inside medic's moved step row.
+    await page.getByTestId("sb-author-add-step-broker").click();
+    const addForm = page.getByTestId("sb-author-add-step-form-broker");
+    await addForm.getByLabel("Step title").fill("Signal Check");
+    await addForm.getByRole("button", { name: "Save step" }).click();
+    await page.getByTestId("sb-arc-step-signal_check").waitFor();
+
+    const medicUp = page.locator('[data-testid="sb-author-step-controls-medic_2"] [aria-label="Move Bay Check up"]');
+    await medicUp.click();
+    await page.waitForFunction(() => {
+      const ids = [...document.querySelectorAll('[data-testid="sb-arc-medic"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
+      return ids[0] === "medic_2" && ids[1] === "medic_1";
+    });
+    const allArcBanners = page.locator('[data-testid="sb-arcs"] [data-testid="sb-author-result"]');
+    assert.equal(await allArcBanners.count(), 1, "A: only one step banner across all arcs");
+    assert.equal(await page.locator('[data-testid="sb-arc-broker"] [data-testid="sb-author-result"]').count(), 0, "A: broker arc must not show medic move banner");
+    assert.equal(await page.locator('[data-testid="sb-arc-step-medic_2"] [data-testid="sb-author-result"]').count(), 1, "A: banner shown on moved medic step row");
+    assert.match(await page.locator('[data-testid="sb-arc-step-medic_2"] [data-testid="sb-author-result"]').innerText(), /Moved "Bay Check" up/);
+
+    // Undo medic move so fixture stays tidy.
+    await page.locator('[data-testid="sb-arc-step-medic_2"] [data-testid="sb-author-undo"]').click();
+    await page.waitForFunction(() => {
+      const ids = [...document.querySelectorAll('[data-testid="sb-arc-medic"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
+      return ids[0] === "medic_1" && ids[1] === "medic_2";
+    });
+
+    // F: edit broker_2 story line in Review -> open "Put edits into the game files", cancel (no write), reopen & confirm (writes review copy only).
+    const beforeMain = fs.readFileSync(path.join(fakeClone, "data/questlines.json"), "utf8");
+    const wtQlPath = path.join(wtPath(), "data/questlines.json");
+    const beforeWt = fs.readFileSync(wtQlPath, "utf8");
+    const newStory = "Hold the fog bell lantern steady.";
+
+    await page.getByRole("tab", { name: /^Review/ }).click();
+    await page.getByTestId("sb-focus-view").waitFor();
+    await page.getByTestId("sb-mode-list").click();
+    const row = page.locator('[data-testid="sb-row"]').filter({ hasText: "Clear the fog bell before tide turns." });
+    if (!(await row.isVisible().catch(() => false))) {
+      const groups = page.locator(".sb-tgroup-head");
+      const nGroups = await groups.count();
+      for (let i = 0; i < nGroups; i++) {
+        await groups.nth(i).click();
+        if (await row.isVisible().catch(() => false)) break;
+      }
+    }
+    await row.locator('[data-testid="sb-mark"] .sb-mbtn-edit').click();
+    const form = row.getByTestId("sb-mark-form");
+    await form.locator("textarea").fill(newStory);
+    await form.getByRole("button", { name: "Save edit" }).click();
+    await row.locator('[data-testid="sb-mark"][data-mark="edit"]').waitFor();
+
+    const marksBar = page.getByTestId("sb-marksbar");
+    const applyOpenBtn = marksBar.getByTestId("sb-apply-open");
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="sb-apply-open"]');
+      return Boolean(btn && !btn.disabled);
+    });
+    await applyOpenBtn.click();
+
+    const modal = page.getByTestId("sb-apply-modal");
+    await modal.waitFor();
+    await modal.getByTestId("sb-apply-summary").waitFor();
+    assert.match(await modal.getByTestId("sb-apply-summary").innerText(), /1 edit in 1 game file/);
+    assert.match(await modal.getByTestId("sb-apply-changes").innerText(), new RegExp(newStory));
+
+    // Cancel must close the modal and leave game files untouched.
+    await modal.getByTestId("sb-apply-cancel").click();
+    await modal.waitFor({ state: "hidden" });
+    assert.equal(fs.readFileSync(wtQlPath, "utf8"), beforeWt, "F: cancel must not modify review copy JSON");
+    assert.equal(fs.readFileSync(path.join(fakeClone, "data/questlines.json"), "utf8"), beforeMain, "F: cancel must not modify main checkout");
+
+    // Reopen and Confirm must apply into the review copy only.
+    await applyOpenBtn.click();
+    await modal.waitFor();
+    await modal.getByTestId("sb-apply-confirm").click();
+    await modal.waitFor({ state: "hidden" });
+    const applyResult = marksBar.getByTestId("sb-apply-result");
+    await applyResult.waitFor();
+    assert.match(await applyResult.innerText(), /data\/questlines\.json/);
+    assert.match(fs.readFileSync(wtQlPath, "utf8"), new RegExp(newStory), "F: confirm writes new text to review copy");
+    assert.equal(fs.readFileSync(path.join(fakeClone, "data/questlines.json"), "utf8"), beforeMain, "F: main checkout remains untouched");
+  } finally {
     await ctx.close();
   }
 });

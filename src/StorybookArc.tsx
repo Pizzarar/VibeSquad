@@ -197,7 +197,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
   const stepRefs = useRef<Record<string, HTMLLIElement | null>>({});
   const removedBannerRef = useRef<HTMLLIElement | null>(null);
-  const lastAddTraderRef = useRef<string | null>(null);
+  const lastAddRef = useRef<{ trader: string; slot: string } | null>(null);
   const playPart = useMemo(() => (arc ? partitionPlayOrder(arc, idx) : null), [arc, idx]);
   const [addingFor, setAddingFor] = useState<string | null>(null);
   const [movedStep, setMovedStep] = useState<{ id: string; n: number } | null>(null);
@@ -251,6 +251,21 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
     el.focus({ preventScroll: true });
   }, [removedSlot, arc]);
   useEffect(() => {
+    const pending = lastAddRef.current;
+    if (!pending) return;
+    if (!marks?.lastAuthor && !marks?.authorError && !marks?.authorBusy) {
+      lastAddRef.current = null;
+      return;
+    }
+    if (marks?.authorSlot && marks.authorSlot !== pending.slot) {
+      lastAddRef.current = null;
+      return;
+    }
+    if (byTrader.some((a) => a.steps.some((st) => `step:${st.id}` === pending.slot))) {
+      lastAddRef.current = null;
+    }
+  }, [marks?.lastAuthor, marks?.authorError, marks?.authorBusy, marks?.authorSlot, byTrader]);
+  useEffect(() => {
     if (!focusStepBanner) return;
     const el = stepRefs.current[focusStepBanner.id]?.querySelector<HTMLElement>('[data-testid="sb-author-result"]');
     if (!el) return;
@@ -277,11 +292,14 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
             title={`Clear story line from ${stepMeta.stepTitle} (${stepMeta.stepId}) on the review branch`}
             disabled={authorDisabled}
             testId={`sb-author-remove-story-${stepMeta.stepId}`}
-            onConfirm={() => void marks!.author!(
-              { action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId },
-              `step:${stepMeta.stepId}`,
-              { label: stepMeta.stepTitle, id: stepMeta.stepId, target: "quest-story" },
-            ).then((res) => { if (res) setFocusStepBanner((prev) => ({ id: stepMeta.stepId, n: (prev?.n ?? 0) + 1 })); })}
+            onConfirm={() => {
+              lastAddRef.current = null;
+              void marks!.author!(
+                { action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId },
+                `step:${stepMeta.stepId}`,
+                { label: stepMeta.stepTitle, id: stepMeta.stepId, target: "quest-story" },
+              ).then((res) => { if (res) setFocusStepBanner((prev) => ({ id: stepMeta.stepId, n: (prev?.n ?? 0) + 1 })); });
+            }}
           />
         )}
         {actions && <div className="sb-arc-actions">{actions(l)}</div>}
@@ -455,8 +473,9 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                   existingIds={allStepIds}
                   busy={authorDisabled}
                   onSave={async (p) => {
-                    lastAddTraderRef.current = a.trader;
-                    const res = await marks!.author!(p, `step:${p.id}`, { label: p.title, traderName: a.display, id: p.id });
+                    const slot = `step:${p.id}`;
+                    lastAddRef.current = { trader: a.trader, slot };
+                    const res = await marks!.author!(p, slot, { label: p.title, traderName: a.display, id: p.id });
                     if (res && !res.refreshFailed) {
                       setMovedStep((prev) => ({ id: p.id, n: (prev?.n ?? 0) + 1 }));
                     }
@@ -469,7 +488,13 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                 m={marks}
                 match={(s) =>
                   s === `arc:${a.trader}` ||
-                  Boolean(s && s.startsWith("step:") && lastAddTraderRef.current === a.trader && !a.steps.some((st) => `step:${st.id}` === s))
+                  Boolean(
+                    s &&
+                    lastAddRef.current?.trader === a.trader &&
+                    lastAddRef.current.slot === s &&
+                    !a.steps.some((st) => `step:${st.id}` === s) &&
+                    !byTrader.some((other) => other.trader !== a.trader && other.steps.some((st) => `step:${st.id}` === s)),
+                  )
                 }
               />
               {batch && batch([...a.steps.flatMap((s) => s.lines.map((l) => l.id)), ...a.reactions].map((id) => idx.get("line", id)).filter((x): x is SbEntity => Boolean(x)), a.display)}
@@ -536,34 +561,43 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                               <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" data-step-id={s.id}
                                 aria-label={`Move ${stepTitle} up`} title={`Move "${stepTitle}" (${s.id}) up`}
                                 disabled={authorDisabled || stepIdx === 0}
-                                onClick={() => void marks!.author!(
-                                  { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" },
-                                  `step:${s.id}`,
-                                  { label: stepTitle, traderName: a.display, id: s.id, direction: "up" },
-                                ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↑</button>
+                                onClick={() => {
+                                  lastAddRef.current = null;
+                                  void marks!.author!(
+                                    { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" },
+                                    `step:${s.id}`,
+                                    { label: stepTitle, traderName: a.display, id: s.id, direction: "up" },
+                                  ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); });
+                                }}>↑</button>
                               <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" data-step-id={s.id}
                                 aria-label={`Move ${stepTitle} down`} title={`Move "${stepTitle}" (${s.id}) down`}
                                 disabled={authorDisabled || stepIdx === a.steps.length - 1}
-                                onClick={() => void marks!.author!(
-                                  { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" },
-                                  `step:${s.id}`,
-                                  { label: stepTitle, traderName: a.display, id: s.id, direction: "down" },
-                                ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↓</button>
+                                onClick={() => {
+                                  lastAddRef.current = null;
+                                  void marks!.author!(
+                                    { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" },
+                                    `step:${s.id}`,
+                                    { label: stepTitle, traderName: a.display, id: s.id, direction: "down" },
+                                  ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); });
+                                }}>↓</button>
                               <ConfirmRemoveButton
                                 label="Remove"
                                 confirmText={removeStepConfirm}
                                 title={`Remove "${stepTitle}" (${s.id}) on the review branch`}
                                 disabled={authorDisabled}
                                 testId={`sb-author-remove-step-${s.id}`}
-                                onConfirm={() => void marks!.author!(
-                                  { action: "quest-step-remove", trader: a.trader, id: s.id },
-                                  remSlot,
-                                  { label: stepTitle, traderName: a.display, id: s.id },
-                                ).then((res) => {
-                                  if (res) {
-                                    setRemovedSlot((prev) => ({ trader: a.trader, slot: remSlot, afterStepId: prevId, n: (prev?.n ?? 0) + 1 }));
-                                  }
-                                })}
+                                onConfirm={() => {
+                                  lastAddRef.current = null;
+                                  void marks!.author!(
+                                    { action: "quest-step-remove", trader: a.trader, id: s.id },
+                                    remSlot,
+                                    { label: stepTitle, traderName: a.display, id: s.id },
+                                  ).then((res) => {
+                                    if (res) {
+                                      setRemovedSlot((prev) => ({ trader: a.trader, slot: remSlot, afterStepId: prevId, n: (prev?.n ?? 0) + 1 }));
+                                    }
+                                  });
+                                }}
                               />
                             </span>
                           )}

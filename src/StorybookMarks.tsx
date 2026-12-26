@@ -11,7 +11,7 @@ export type AuthorBeforeResult = { proceed: true } | { proceed: false; switched?
 export type UseMarksOptions = {
   onAuthorCommitted?: (branch: string, committedSha: string) => Promise<AuthorSyncResult>;
   onBeforeAuthor?: (targetBranch: string | null) => Promise<AuthorBeforeResult>;
-  onRefreshSnapshot?: () => Promise<void> | void;
+  onRefreshSnapshot?: () => Promise<boolean | void> | boolean | void;
   refreshBusy?: boolean;
 };
 
@@ -45,6 +45,7 @@ export type MarksApi = {
   author?: (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   undoAuthor?: () => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   authorBusy?: boolean;
+  authorUndoing?: boolean;
   authorStale?: boolean;
   authorRefreshError?: string | null;
   authorUndoBlockedReason?: string | null;
@@ -79,6 +80,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const [applyError, setApplyError] = useState<string | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResult | null>(null);
   const [authorBusy, setAuthorBusy] = useState(false);
+  const [authorUndoing, setAuthorUndoing] = useState(false);
   const [authorStale, setAuthorStale] = useState(false);
   const authorStaleRef = useRef(false);
   authorStaleRef.current = authorStale;
@@ -102,7 +104,15 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const onRefreshSnapshotRef = useRef(opts?.onRefreshSnapshot);
   onRefreshSnapshotRef.current = opts?.onRefreshSnapshot;
   const refreshSnapshot = useCallback(() => {
-    void onRefreshSnapshotRef.current?.();
+    const forUrl = cur.current;
+    const p = onRefreshSnapshotRef.current?.();
+    if (p && typeof (p as Promise<unknown>).then === "function") {
+      void (p as Promise<boolean | void>).then((ok) => {
+        if (cur.current === forUrl && ok === true) setAuthorError(null);
+      });
+    } else if (p === true) {
+      setAuthorError(null);
+    }
   }, []);
   const authorUrl = `/api/storybook/${encodeURIComponent(projectId)}/author`;
   // The project this hook is bound to right now: a response for a project the owner has since switched away from is dropped.
@@ -122,7 +132,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     // project switch: nothing of the previous project's session may show while this one loads
     setState(EMPTY); setError(null); setLastCommit(null); setBusy(false); setStarting(false); setSiblingOks(new Set());
     setApplyBusy(false); setApplyPreview(null); setApplyError(null); setLastApply(null);
-    setAuthorBusy(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
+    setAuthorBusy(false); setAuthorUndoing(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
     setAuthorError(null); setAuthorSlot(null); setLastAuthor(null); setLastAuthorMeta(null); setAuthorSwitchedNotice(false);
     void reload(url);
   }, [url, reload]);
@@ -209,6 +219,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const clearAuthorStale = useCallback(() => {
     setAuthorStale(false);
     setAuthorRefreshError(null);
+    setAuthorError(null);
   }, []);
   const dismissAuthorStatus = useCallback(() => {
     setAuthorError(null);
@@ -220,7 +231,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   }, []);
   const author = useCallback(async (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => {
     if (authorStaleRef.current) return null;
-    setAuthorBusy(true); setAuthorError(null); setAuthorSwitchedNotice(false);
+    setAuthorBusy(true); setAuthorUndoing(payload.action === "undo"); setAuthorError(null); setAuthorSwitchedNotice(false);
     if (slot !== undefined) setAuthorSlot(slot);
     else if (payload.action !== "undo") setAuthorSlot(null);
     if (payload.action !== "undo") setAuthorUndoBlockedReason(null);
@@ -267,7 +278,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
       if (cur.current === url) setAuthorError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
-      if (cur.current === url) setAuthorBusy(false);
+      if (cur.current === url) { setAuthorBusy(false); setAuthorUndoing(false); }
     }
   }, [authorUrl, url, reload]);
   const undoAuthor = useCallback(async () => {
@@ -292,7 +303,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setBusy(true);
     try { await reload(url); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
-  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus };
+  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorUndoing, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus };
 }
 
 
@@ -458,7 +469,8 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
   const isWarn = Boolean(
     m.authorStale ||
     (m.lastAuthor.lostCount && m.lastAuthor.lostCount > 0) ||
-    (m.lastAuthor.marksCommitted?.lost && m.lastAuthor.marksCommitted.lost > 0),
+    (m.lastAuthor.marksCommitted?.lost && m.lastAuthor.marksCommitted.lost > 0) ||
+    (typeof m.lastAuthor.result?.codeRefWarning === "string" && m.lastAuthor.result.codeRefWarning),
   );
   const undoBlocked = m.lastAuthor.action !== "undo" ? (m.authorUndoBlockedReason ?? null) : null;
   const canUndo = m.lastAuthor.action !== "undo" && !undoBlocked && Boolean(m.undoAuthor);
@@ -494,7 +506,7 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
           disabled={Boolean(m.authorBusy || m.authorStale)}
           onClick={() => void m.undoAuthor!()}
         >
-          {m.authorBusy ? "Undoing…" : "Undo"}
+          {m.authorUndoing ? "Undoing…" : "Undo"}
         </button>
       )}
       {undoBlocked && (
@@ -620,11 +632,14 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
     return () => window.removeEventListener("keydown", onKey);
   }, [applyOpen, m.applyBusy, m.clearApplyPreview]);
 
+  const showsAuthorBanner = Boolean(
+    (m.lastAuthor || m.authorError) &&
+    (!m.authorSlot || m.authorSlot === "marksbar" || (focusFolded && m.authorStale)),
+  );
   const hasActivity = Boolean(
     m.starting ||
     m.state.exists ||
-    m.lastAuthor ||
-    m.authorError ||
+    showsAuthorBanner ||
     m.authorStale ||
     m.lastCommit ||
     m.lastApply ||
@@ -694,7 +709,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
           />
         </div>
       )}
-      <AuthorResultBanner m={m} match={(s) => focusFolded || !s || s === "marksbar"} />
+      <AuthorResultBanner m={m} match={(s) => !s || s === "marksbar" || (Boolean(focusFolded) && Boolean(m.authorStale))} />
       {m.lastCommit && <span className="sb-marksbar-ok" data-testid="sb-last-commit">{m.lastCommit}</span>}
       {m.lastCommit && canMarkSeen && onMarkSeen && (
         <button type="button" className="sb-mbtn sb-marksbar-seen" data-testid="sb-marksbar-seen" disabled={seenBusy} title="Record this snapshot as seen so future sessions show only what changed in the game" onClick={onMarkSeen}>

@@ -378,6 +378,13 @@ export function authorResultSummary(r: AuthorResult | null | undefined, meta?: A
   }
   const phrase = plainActionPhrase(r.action, r.result, meta, r.subject, false);
   const parts = [`${phrase} in ${where} — main game untouched.`];
+  if (typeof r.result?.dependencyNote === "string" && r.result.dependencyNote.trim()) {
+    const plainDep = r.result.dependencyNote.trim().replace(/" \([a-z0-9][a-z0-9_-]{0,63}\)/g, '"');
+    parts.push(plainDep);
+  }
+  if (typeof r.result?.codeRefWarning === "string" && r.result.codeRefWarning.trim()) {
+    parts.push(r.result.codeRefWarning.trim());
+  }
   if (r.marksCommitted?.committed) {
     const mcLost = r.marksCommitted.lost ?? 0;
     if (mcLost > 0) {
@@ -421,6 +428,12 @@ export function authorResultTooltip(r: AuthorResult | null | undefined, meta?: A
   const lines = [r.subject, `${r.branch} (${short})`];
   const rawId = meta?.id ?? (typeof r.result?.id === "string" ? r.result.id : "");
   if (rawId) lines.push(`ID: ${rawId}`);
+  if (typeof r.result?.dependencyNote === "string" && r.result.dependencyNote.trim()) {
+    lines.push(r.result.dependencyNote.trim());
+  }
+  if (Array.isArray(r.result?.codeRefFiles) && r.result.codeRefFiles.length > 0) {
+    lines.push(`Also mentioned in: ${r.result.codeRefFiles.join(", ")}`);
+  }
   if (r.reverted) lines.push(`Reverted commit: ${String(r.reverted).slice(0, 8)}`);
   if (r.marksCommitted?.committed) {
     const mcLost = r.marksCommitted.lost ?? 0;

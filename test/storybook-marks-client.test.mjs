@@ -336,6 +336,42 @@ test("sb-author-branch items 2 & 5: plain title summary, tooltip carries id+bran
   assert.match(undoText, /Undone: moved "Pier Watch" up in your review copy/);
   assert.doesNotMatch(undoText, /broker_2/);
   assert.doesNotMatch(undoText, /storybook\/review-/);
+
+  // G + H: dependencyNote strips raw ids in visible banner; codeRefWarning appears; tooltip keeps raw note + files.
+  const remRes = {
+    branch: "storybook/review-2026-12-26",
+    committed: "1234567890abcdef",
+    subject: "storybook author 2026-12-26: remove quest step broker_2 from broker",
+    action: "quest-step-remove",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "ok",
+    result: {
+      trader: "broker",
+      id: "broker_2",
+      count: 2,
+      dependencyNote: '"Evening Ledger" (broker_3) now comes after "Lantern Parts" (broker_1) instead of "Pier Watch" (broker_2).',
+      codeRefHits: 2,
+      codeRefIncomplete: true,
+      codeRefFiles: ["scripts/hook.gd"],
+      codeRefWarning: "Heads up: also mentioned in 2 other places in game files (couldn't check everything).",
+    },
+  };
+  const remText = M.authorResultSummary(remRes, { label: "Pier Watch", id: "broker_2" });
+  assert.match(remText, /"Evening Ledger" now comes after "Lantern Parts" instead of "Pier Watch"\./);
+  assert.match(remText, /Heads up: also mentioned in 2 other places/);
+  assert.match(remText, /couldn't check everything/);
+  assert.doesNotMatch(remText, /broker_1|broker_2|broker_3/);
+  const remTip = M.authorResultTooltip(remRes, { label: "Pier Watch", id: "broker_2" });
+  assert.match(remTip, /scripts\/hook\.gd/);
+  assert.match(remTip, /broker_3/);
+});
+
+test("C: Undo button says Undoing… only while authorUndoing is true", () => {
+  const tsx = fs.readFileSync(new URL("../src/StorybookMarks.tsx", import.meta.url), "utf8");
+  assert.match(tsx, /m\.authorUndoing \? "Undoing…" : "Undo"/);
+  assert.doesNotMatch(tsx, /m\.authorBusy \? "Undoing…" : "Undo"/);
+  assert.match(tsx, /setAuthorUndoing\(payload\.action === "undo"\)/);
 });
 
 test("C9: deriveStepId builds valid, unique ids from titles", () => {
