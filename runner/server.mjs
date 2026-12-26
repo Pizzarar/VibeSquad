@@ -470,7 +470,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         return json(res, 202, { ok: true, ...r });
       }
       if (parts[2] === 'archive' && req.method === 'POST') {
-        if (!scoped(res, caller, 'archive', id)) return;
+        if (caller.kind === 'agent') {
+          const target = runner.status(id);
+          if (!target) return json(res, 404, { error: 'no such agent' });
+          if (!agentMay(caller, 'archive', target)) {
+            const predCheck = runner.canArchiveDirectPredecessor?.(caller, id) ?? null;
+            if (!predCheck?.allowed) {
+              return forbid(res, predCheck?.reason ? `${caller.id} may not archive ${id}: ${predCheck.reason}` : `${caller.id} may not archive ${id}`);
+            }
+          }
+        }
         runner.archive(id);
         return json(res, 202, { ok: true });
       }
