@@ -366,7 +366,7 @@ export function createDiskAlarm({
     try {
       await log("metric", `autosweep kicked: ${reason}`);
       const res = await autosweep();
-      if (res?.skipped) {
+      if (res?.skipped || res?.queued) {
         lastSweepRetry = true;
         return { retry: true };
       }

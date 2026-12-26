@@ -543,16 +543,18 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
   let stopped = false;
   let queuedForce = false; // an alarm trigger that arrived mid-tick runs once after it, never alongside it
   const run = (opts = {}) => {
-    if (stopped) return;
+    if (stopped) return { skipped: "stopped" };
     if (running) {
-      if (opts.forceScratch || opts.backlog)
+      if (opts.forceScratch || opts.backlog) {
         queuedForce = { forceScratch: Boolean(opts.forceScratch || queuedForce?.forceScratch), backlog: Boolean(opts.backlog || queuedForce?.backlog) };
-      return;
+        return { queued: true };
+      }
+      return { skipped: "sweep-busy" };
     }
     running = true;
-    sweep
-      .tick(opts)
-      .catch((e) => console.warn(`[vibesquad] worktree-autosweep: ${e?.message ?? e}`))
+    const p = sweep.tick(opts);
+    // Attach logging/cleanup without masking `p`'s rejection from callers that await trigger() (e.g. disk alarm).
+    p.catch((e) => console.warn(`[vibesquad] worktree-autosweep: ${e?.message ?? e}`))
       .finally(() => {
         running = false;
         if (!stopped && queuedForce) {
@@ -561,6 +563,7 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
           run(next);
         }
       });
+    return p;
   };
   run(); // baseline the tips at start
   const t = setInterval(() => run(), tickMs);
