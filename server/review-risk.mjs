@@ -5,6 +5,7 @@ import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairRevie
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
+/** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
   const git = (...args) => defaultGit(cwd, args);
   let tip = expectedTip;
@@ -375,6 +376,17 @@ export function reviewStamp(review, writers) {
 }
 
 /**
+ * idea-3791: the stamped base covers today's recomputed base when it is that base, or a strict ancestor of it (part of the
+ * reviewed range has since landed upstream, so the reviewed range is a superset of what is left). The tip is checked
+ * separately and must be identical. A stamped base after today's base (a narrower range) or off its history never covers it.
+ */
+async function coversStampedBase(cwd, stampedBase, base) {
+  if (!base || typeof stampedBase !== "string" || !/^[0-9a-f]{40,64}$/.test(stampedBase)) return false;
+  if (stampedBase === base) return true;
+  return (await defaultGit(cwd, ["merge-base", "--is-ancestor", stampedBase, base])) === "";
+}
+
+/**
  * `reviewed`: the commit the review was stamped for. It defaults to `tip`. It may differ only when the caller has already proved
  * that the review of `reviewed` covers `tip` (idea-2834 L1: `vs verdict` via server/review-equivalence.mjs reviewCoversTip,
  * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
@@ -399,7 +411,7 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
     }
     stamped = await inspectReview(cwd, scopeLabels, reviewed);
   }
-  if (labels["vs.review-tip"] !== reviewed || labels["vs.review-base"] !== stamped.base ||
+  if (labels["vs.review-tip"] !== reviewed || !(await coversStampedBase(cwd, labels["vs.review-base"], stamped.base)) ||
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
   // idea-2834/2817: look writers up from the reviewed unit, never the caller.

@@ -2573,6 +2573,39 @@ test("rn-6bb883c49166 H1 (a): an earlier auth commit + a later docs-only delta s
   assert.notEqual(withFork.stakes, "normal");
 }));
 
+// idea-3791 (Hub73 12-25, e4d3aad95 after 1d62d6084 landed): a finished Tier A review stamped base B..tip must stay valid once
+// part of B..tip lands on origin/master (today's base moves forward), as long as the tip is identical. A narrower stamp
+// (base after today's base) is still refused.
+test("idea-3791: a stamped base that is an ancestor of today's base, same tip, still verifies; narrower never does", withRepo(async ({ repo, root }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", root]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const first = commitFile(repo, "auth.ts", T0);
+  const second = commitFile(repo, "storage.ts", T0 + MIN);
+  const tip = commitFile(repo, "tip.txt", T0 + 2 * MIN);
+  const agents = [{ ...CLAUDE, cwd: repo, createdAt: new Date(T0 - MIN).toISOString(), updatedAt: new Date(T0 + 3 * MIN).toISOString() }];
+  const labels = { branch: UNIT };
+  const review = await inspectReview(repo, labels);
+  assert.equal(review.base, root);
+  const writers = await promiseWriters(repo, labels, review, agents);
+  const reviewer = { ...GEMINI, labels: reviewStamp(review, writers) };
+  await verifyReview(repo, tip, reviewer, async () => agents);
+  // `first` lands upstream: today's base is `first`, the stamp still says `root`.
+  git(repo, ["update-ref", "refs/remotes/origin/master", first]);
+  assert.equal((await inspectReview(repo, { ...labels, "vs.review-base": root }, tip)).base, first);
+  await verifyReview(repo, tip, reviewer, async () => agents);
+  // A narrower stamp (base after today's base) is refused, and so is a stamp for another tip.
+  const narrow = { ...reviewer, labels: { ...reviewer.labels, "vs.review-base": second } };
+  await assert.rejects(verifyReview(repo, tip, narrow, async () => agents), /full-promise|verifiable full branch base|narrows/);
+  const later = commitFile(repo, "later.txt", T0 + 4 * MIN);
+  await assert.rejects(verifyReview(repo, later, reviewer, async () => agents), /full-promise/);
+  // A base that is not an ancestor of today's base (off the branch) is refused.
+  git(repo, ["checkout", "-q", "-b", "off", root]);
+  const off = commitFile(repo, "off.txt", T0 + 5 * MIN);
+  git(repo, ["checkout", "-q", UNIT]);
+  const offStamp = { ...reviewer, labels: { ...reviewer.labels, "vs.review-base": off } };
+  await assert.rejects(verifyReview(repo, tip, offStamp, async () => agents), /full-promise|verifiable full branch base/);
+}));
+
 // idea-3177 (Sol rn-66b1eab8a0dd on 512b6659): with no fork the fallback scans the tip's history with `git log --name-only`,
 // which lists no paths for merge commits. A Tier A path changed only in a merge resolution must still elevate.
 test("idea-3177: no fork: a Tier A path changed only in a merge resolution elevates (full and delta scope)", withRepo(async ({ repo }) => {
