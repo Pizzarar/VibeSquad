@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { clearUsageCache, getUsage, getUsageExport, buildLedgerSnapshot, usageToMarkdown } from '../server/providers-catalog.mjs';
-import { buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage, STAGE_KEYS } from '../server/usage-stages.mjs';
+import { buildRestartAncestorMap, buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage, STAGE_KEYS } from '../server/usage-stages.mjs';
 
 const base = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), '.cache', 'vs-test-tmp', 'usa-129');
 fs.mkdirSync(base, { recursive: true });
@@ -192,4 +192,51 @@ test('e2e: the JSON export carries stageTimes / reviewerFamilyOutcome / verdictF
   assert.deepEqual(p.reviewerFamilyOutcome.map((r) => [r.family, r.verdict]), [['claude', 'PASS']]);
   assert.equal(p.verdictFormatFails, 2); // plain + UNVERIFIED-prefixed
   assert.equal(exp.merged.units.find((x) => x.unit === 'unit-q').verdictFormatFails, null);
+});
+
+// ---- idea-2901 (M): stageTimes.live matches batch-pushed sibling units via in-memory ancestry & branchShas (no per-row git spawns)
+test('idea-2901: buildRestartAncestorMap matches sibling units in a batch push and picks earliest post-merge restart', () => {
+  const shaA = '1'.repeat(40);
+  const shaB = '2'.repeat(40);
+  const shaC = '3'.repeat(40);
+  const sideB = '4'.repeat(40);
+  const parents = new Map([
+    [shaC, [shaB]],
+    [shaB, [shaA, sideB]],
+    [shaA, []],
+    [sideB, []],
+  ]);
+  const restarts = restartDoneList({
+    history: [
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [shaC.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 90 * MIN), tips: [shaA.slice(0, 8)] },
+    ],
+  });
+  const anc = buildRestartAncestorMap(restarts, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts, restartAncestors: anc }).stageTimes.live, iso(T0 + 90 * MIN), 'earlier restart wins for unit A');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, restarts, restartAncestors: anc }).stageTimes.live, iso(T0 + 120 * MIN), 'batch tip C makes sibling B live');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, branchShas: [shaB, sideB], restarts: restartDoneList({ history: [{ state: 'done', doneAt: iso(T0 + 80 * MIN), tips: [sideB.slice(0, 8)] }] }) }).stageTimes.live, iso(T0 + 80 * MIN), 'direct branchShas tip match');
+});
+
+test('idea-2901 e2e: batch push restart naming only the latest merge sets live on sibling units without extra git calls', () => {
+  const h = tmp();
+  const dir = path.join(h, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(h, 'restart-request.json'), JSON.stringify({
+    version: 1,
+    history: [{ state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [SHA('a').slice(0, 8)] }], // names unit-p only; unit-q is its ancestor
+  }));
+  const batchMerges = [
+    { m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN },
+    { m: 'f', b: 'e', unit: 'unit-q', ms: T0 + 50 * MIN },
+  ];
+  let gitCalls = 0;
+  const countingGit = (args) => { gitCalls += 1; return gitFor(batchMerges)(args); };
+  clearUsageCache();
+  const u = getUsage({ home: h, git: countingGit, laneCodes: { usa: 'usage' }, usageReview: { suppressSchedule: true }, now: () => T0 + 5 * 86400_000 });
+  const p = u.merged.units.find((x) => x.unit === 'unit-p');
+  const q = u.merged.units.find((x) => x.unit === 'unit-q');
+  assert.equal(p.stageTimes.live, iso(T0 + 120 * MIN));
+  assert.equal(q.stageTimes.live, iso(T0 + 120 * MIN), 'sibling ancestor unit-q marked live by batch restart on unit-p');
+  assert.ok(gitCalls <= 10, `expected no per-row git spawns, got ${gitCalls}`);
 });

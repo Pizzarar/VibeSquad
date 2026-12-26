@@ -24,7 +24,7 @@ import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { buildAcceptedUnitAccounting, ACCOUNTING_VERSION } from "./usage-accounting.mjs";
 import { buildLifecyclePerDay, lifecyclePromptLines, lifecycleMetricOf, LIFECYCLE_METRICS } from "./usage-lifecycle.mjs";
-import { buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage } from "./usage-stages.mjs";
+import { buildRestartAncestorMap, buildUnitStageFields, indexStageLogEntries, restartDoneList, stageCoverage } from "./usage-stages.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -1536,6 +1536,8 @@ function* mergedUnitsSteps(tips, raw, numstatRaw) {
   // A unit's sha is never excluded (mainline and side are disjoint), so the two sets never overlap.
   units.excluded = excluded;
   units.logTokens = logSubjectTokens(commits.values()); // usa-128 r2: every name the log's subjects mention (merged-under-another-name / plain-commit evidence)
+  units.commitParents = new Map(); // idea-2901: in-memory parent DAG for restart-tip ancestry matching (no per-row git spawns)
+  for (const c of commits.values()) units.commitParents.set(c.sha.toLowerCase(), c.parents.map((p) => p.toLowerCase()));
   return units;
 }
 
@@ -1693,6 +1695,8 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   out.excluded = excluded; // usa-54: non-unit merges across every repo, for the ledger re-fold
   out.gitSource = gitSource; // idea-2787: integration ref + sha used for merge walk, LOC walk and cache key
   out.logTokens = new Set(); for (const r of repos) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
+  out.commitParents = new Map();
+  for (const r of repos) for (const [sha, parents] of repoHeadCheck.get(normRepoKey(r.root))?.units?.commitParents ?? []) out.commitParents.set(sha, parents);
   return out;
 }
 
@@ -6091,6 +6095,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const merged = [];
   yield;
   const stageSources = readStageSources(home); // usa-129
+  const restartAncestors = buildRestartAncestorMap(stageSources.restarts, (mergedSrc ?? mergedRawAll).commitParents ?? null); // idea-2901
   yield;
   const stageAgentById = new Map(agents.map((a) => [a.agentId, a]));
   const fixUnits = new Set();
@@ -6160,7 +6165,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       const fams = new Set([...unitRevRuns.values()].filter((r) => v.reviewer && r.profile === v.reviewer).map(famOf)); // attested lines name a profile: only a single-family match counts
       if (fams.size === 1 && !fams.has(null)) reviewerFamilies.set(v.reviewer, [...fams][0]);
     }
-    const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts });
+    const stageFields = buildUnitStageFields({ sha: u.sha, branchShas: u.branchShas, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts, restartAncestors });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
     const unitSq = backfilledSquadOf(u, { lane: unitLane });

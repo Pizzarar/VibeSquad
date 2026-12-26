@@ -52,9 +52,40 @@ export function restartDoneList(doc) {
   })).sort((a, b) => a.doneAtMs - b.doneAtMs);
 }
 
+/** Expand each done restart's tip prefix(es) through the in-memory commitParents DAG (Map<sha, parents[]>).
+ * Returns Map<sha, doneAtMs[]> (sorted ascending) with zero git spawns per unit. */
+export function buildRestartAncestorMap(restarts, commitParents) {
+  const out = new Map();
+  if (!Array.isArray(restarts) || !restarts.length || !(commitParents instanceof Map) || !commitParents.size) return out;
+  const tipMatches = new Map(); // tip prefix -> matching full shas
+  const keys = [...commitParents.keys()];
+  const resolveTip = (t) => {
+    if (tipMatches.has(t)) return tipMatches.get(t);
+    const hits = commitParents.has(t) ? [t] : keys.filter((k) => k.startsWith(t));
+    tipMatches.set(t, hits);
+    return hits;
+  };
+  for (const r of restarts) {
+    if (!r || !Number.isFinite(r.doneAtMs) || !Array.isArray(r.tips) || !r.tips.length) continue;
+    const seen = new Set();
+    const stack = [];
+    for (const t of r.tips) for (const full of resolveTip(String(t).toLowerCase())) if (!seen.has(full)) { seen.add(full); stack.push(full); }
+    while (stack.length) {
+      const cur = stack.pop();
+      let list = out.get(cur);
+      if (!list) { list = []; out.set(cur, list); }
+      if (!list.length || list[list.length - 1] !== r.doneAtMs) list.push(r.doneAtMs);
+      for (const p of commitParents.get(cur) ?? []) if (!seen.has(p) && commitParents.has(p)) { seen.add(p); stack.push(p); }
+    }
+  }
+  for (const list of out.values()) list.sort((a, b) => a - b);
+  return out;
+}
+
 /**
  * @param {object} p
  * @param {string|null} p.sha merge sha
+ * @param {Array<string>} [p.branchShas] merge + side commit shas exclusive to the unit
  * @param {number|null} p.mergedAtMs
  * @param {string|null} p.squad  @param {string|null} p.lane
  * @param {object|null} p.implementer { createdAt, lastTs, ended }
@@ -64,8 +95,9 @@ export function restartDoneList(doc) {
  * @param {Set<string>} p.reviewerIds all reviewer runs attributed to the unit
  * @param {{handoffs:Map,noVerdict:Map}|null} p.logIndex null = team logs unreadable
  * @param {Array} p.restarts restartDoneList()
+ * @param {Map<string,number[]>|null} [p.restartAncestors] buildRestartAncestorMap(restarts, commitParents)
  */
-export function buildUnitStageFields({ sha = null, mergedAtMs = null, squad = null, lane = null, implementer = null, verdicts = [], tip = null, tipPass = null, reviewerFamilies = new Map(), reviewerIds = new Set(), logIndex = null, restarts = [] } = {}) {
+export function buildUnitStageFields({ sha = null, branchShas = [], mergedAtMs = null, squad = null, lane = null, implementer = null, verdicts = [], tip = null, tipPass = null, reviewerFamilies = new Map(), reviewerIds = new Set(), logIndex = null, restarts = [], restartAncestors = null } = {}) {
   const startMs = num(implementer?.createdAt);
   let plan = null;
   if (startMs !== null && lane && logIndex) {
@@ -86,8 +118,12 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, squad = nu
   if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = review !== null ? Math.min(implementer.lastTs, review) : implementer.lastTs;
   let live = null;
   const s = typeof sha === "string" ? sha.toLowerCase() : "";
+  const okTime = (ms) => Number.isFinite(ms) && (mergedAtMs === null || ms >= mergedAtMs);
   if (s) {
-    const hit = restarts.find((r) => r.tips.some((t) => s.startsWith(t)) && (mergedAtMs === null || r.doneAtMs >= mergedAtMs));
+    const ancHits = restartAncestors?.get(s) ?? [];
+    for (const ms of ancHits) if (okTime(ms) && (live === null || ms < live)) live = ms;
+    const candidates = [s, ...(Array.isArray(branchShas) ? branchShas.map((x) => String(x).toLowerCase()).filter((x) => x && x !== s) : [])];
+    const hit = restarts.find((r) => okTime(r.doneAtMs) && (live === null || r.doneAtMs < live) && r.tips.some((t) => candidates.some((c) => c.startsWith(t))));
     if (hit) live = hit.doneAtMs;
   }
   const stageTimes = { plan_done: iso(plan), impl_done: iso(impl), review_done: iso(review), tests_done: null, tryable: null, live: iso(live) };
