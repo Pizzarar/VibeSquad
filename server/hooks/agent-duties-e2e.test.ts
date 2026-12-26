@@ -186,6 +186,8 @@ function harness(
     usageProviders?: any[];
     leadWakeCooldownMs?: number;
     unitBranchState?: (cwd: string | undefined) => Promise<{ unit: string; merged: boolean }>;
+    isWorktreeDirty?: (cwd: string | undefined) => Promise<boolean>;
+    onSend?: (id: string, text: string, opts?: { serverPing?: boolean }) => Promise<void> | void;
     /** Test hook for flushWake's snap(): null -> null snapshot, a string -> the agent with that status. */
     snapStatusOverride?: (id: string) => string | null | undefined;
     sweepArchiveBatchSize?: number;
