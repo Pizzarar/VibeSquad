@@ -231,9 +231,16 @@ function openRestartRequest(raw) {
   }
   let target = doc && typeof doc === "object" ? doc.current : null;
   if (!target || typeof target !== "object" || typeof target.id !== "string" || !OPEN_REQUEST_STATES.has(target.state)) return null;
-  // idea-2529: when a restart request is chained on current.next, bind to the latest open chained request.
+  // idea-2529: when a restart request is chained on current.next, bind to the latest open/chained successor.
+  // "chained" is accepted on the next hop only (doc.current must still be in OPEN_REQUEST_STATES).
   const seen = new Set([target]);
-  while (target.next && typeof target.next === "object" && !seen.has(target.next) && typeof target.next.id === "string" && OPEN_REQUEST_STATES.has(target.next.state)) {
+  while (
+    target.next &&
+    typeof target.next === "object" &&
+    !seen.has(target.next) &&
+    typeof target.next.id === "string" &&
+    (target.next.state === "chained" || OPEN_REQUEST_STATES.has(target.next.state))
+  ) {
     seen.add(target.next);
     target = target.next;
   }

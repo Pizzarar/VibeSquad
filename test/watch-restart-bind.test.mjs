@@ -617,45 +617,161 @@ test("idea-3752: finished restart watch labels runner hash explicitly (not bare 
   }
 });
 
-test("idea-2529 L1: vs watch add --restart binds to doc.current.next when a restart request is chained", async () => {
+test("idea-2529 L1: vs watch add --restart binds to real chained doc.current.next, stays bound after promotion, and sees abort", async () => {
+  // 1. Chained successor created by real createRestartRequest while parent is firing; watch binds to successor,
+  //    ignores parent's restart record, stays bound after real promotion to doc.current, and completes on successor's record.
   const sb = sandbox();
   try {
-    const nextReq = {
-      id: "rr-20261212204000-next",
-      createdAt: "2026-12-12T20:40:00.000Z",
-      requestedAt: "2026-12-12T20:40:00.000Z",
-      deadline: "2026-12-12T21:10:00.000Z",
+    const t0 = at("20:20:00");
+    const stamp = { commit: TIP };
+    const { engine, delivered, clock } = engineFor(sb, t0);
+    const loop = requestLoop(sb, clock, stamp);
+    const parent = createRestartRequest(sb.home, {
+      tip: STALE.slice(0, 8),
+      requestedBy: "rn-ove",
+      team: "vibesquad",
+      lane: "vibesquad",
+      needs: "server-restart",
       urgent: true,
-      state: "queued",
-    };
-    const firingCur = req45a3({ state: "firing", firedAt: "2026-12-12T20:21:41.765Z", next: nextReq });
-    writeReqs(sb, firingCur);
-    const { id } = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }] }, { home: sb.home, now: at("20:40:05") });
+      now: t0,
+      stamp,
+    });
+    await loop.tick();
+    clock.t = t0 + MIN;
+    drainLog(sb.home, "rn-bug", STALE.slice(0, 8), clock.t);
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home).state, "firing");
+
+    clock.t = t0 + 2 * MIN;
+    const successor = createRestartRequest(sb.home, {
+      tip: TIP.slice(0, 8),
+      requestedBy: "rn-ove",
+      team: "vibesquad",
+      lane: "vibesquad",
+      needs: "build,server-restart",
+      urgent: true,
+      now: clock.t,
+      stamp,
+    });
+    assert.equal(successor.state, "chained", "real createRestartRequest writes next with state 'chained'");
+    assert.equal(readRestartRequest(sb.home).next?.id, successor.id);
+
+    const { id } = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart", ref: "" }] }, { home: sb.home, now: clock.t + 5_000 });
     assert.deepEqual(
       itemsOf(sb, id).map((i) => [i.request, i.requestAt]),
-      [["rr-20261212204000-next", "2026-12-12T20:40:00.000Z"]],
-      "chained watch must bind to doc.current.next, not doc.current",
+      [[successor.id, successor.createdAt]],
+      "chained watch must bind to real doc.current.next (state 'chained'), not doc.current",
     );
 
-    const { engine, delivered, clock } = engineFor(sb, at("20:40:06"));
-    // Even after doc.current finishes with 45a3's record, the watch bound to nextReq stays waiting.
-    writeRec(sb, REC_45A3, rec45a3);
-    writeReqs(sb, req45a3Done(), []);
-    // Note: still chained inside firingCur before promotion.
-    writeReqs(sb, { ...firingCur, state: "firing", next: nextReq });
-    clock.t = at("20:40:20");
+    // Parent finishes: loop promotes successor from current.next to current.
+    const parentStart = t0 + MIN + 5_000;
+    const parentFin = t0 + 3 * MIN;
+    okRec(sb, parentStart, parentFin, STALE);
+    clock.t = parentFin + 5_000;
     await engine.tick();
-    assert.equal(delivered.length, 0, "current's restart record must not finish a watch bound to current.next");
+    assert.equal(delivered.length, 0, "parent's restart record must not finish a watch bound to chained successor");
     assert.equal(engine.get(id).items[0].state, "waiting");
 
-    // Once current.next is promoted and finishes with its own record, the watch completes.
-    writeReqs(sb, { ...nextReq, state: "done", firedAt: "2026-12-12T20:41:00.000Z", sync: { ok: true }, doneAt: "2026-12-12T20:43:22.074Z", result: { file: `/h/.vibesquad/${REC_DD6C}`, ok: true, finishedAt: recDd6c.finishedAt } }, [req45a3Done()]);
-    writeRec(sb, REC_DD6C, { ...recDd6c, startedAt: "2026-12-12T20:41:05.000Z", finishedAt: "2026-12-12T20:43:07.562Z" });
-    clock.t = at("20:43:25");
+    await loop.tick();
+    const promoted = readRestartRequest(sb.home);
+    assert.equal(promoted.id, successor.id, "successor is promoted to doc.current");
+    assert.equal(promoted.next, undefined);
+    assert.notEqual(promoted.state, "chained");
+
+    // Still bound after promotion; parent finishing does not trigger it.
+    await engine.tick();
+    assert.equal(delivered.length, 0, "watch bound to promoted successor must stay waiting");
+    assert.equal(engine.get(id).items[0].state, "waiting");
+    assert.equal(engine.get(id).items[0].request, successor.id);
+
+    // Drive promoted successor through drain -> firing -> done.
+    clock.t += MIN;
+    drainLog(sb.home, "rn-bug", TIP.slice(0, 8), clock.t);
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home).state, "firing");
+    const succStart = clock.t + 5_000;
+    const succFin = clock.t + 2 * MIN;
+    okRec(sb, succStart, succFin, TIP);
+    clock.t = succFin + 5_000;
+    await loop.tick();
     await engine.tick();
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /rr-20261212204000-next/);
+    assert.match(delivered[0].text, new RegExp(successor.id));
+    assert.doesNotMatch(delivered[0].text, new RegExp(parent.id));
   } finally {
     sb.cleanup();
+  }
+
+  // 2. Bound chained id is still found after abort (parent abort cascades to next).
+  const sb2 = sandbox();
+  try {
+    const t0 = at("20:20:00");
+    const stamp = { commit: STALE };
+    const { engine, delivered, clock } = engineFor(sb2, t0);
+    const loop = requestLoop(sb2, clock, stamp);
+    const parent = createRestartRequest(sb2.home, {
+      tip: STALE.slice(0, 8),
+      requestedBy: "rn-ove",
+      team: "vibesquad",
+      lane: "vibesquad",
+      needs: "server-restart",
+      urgent: true,
+      now: t0,
+      stamp,
+    });
+    await loop.tick();
+    clock.t = t0 + MIN;
+    drainLog(sb2.home, "rn-bug", STALE.slice(0, 8), clock.t);
+    await loop.tick();
+    assert.equal(readRestartRequest(sb2.home).state, "firing");
+
+    clock.t = t0 + 2 * MIN;
+    const successor = createRestartRequest(sb2.home, {
+      tip: TIP.slice(0, 8),
+      requestedBy: "rn-ove",
+      team: "vibesquad",
+      lane: "vibesquad",
+      needs: "build,server-restart",
+      urgent: true,
+      now: clock.t,
+      stamp,
+    });
+    assert.equal(successor.state, "chained");
+    const { id } = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart", ref: "" }] }, { home: sb2.home, now: clock.t + 5_000 });
+    assert.equal(itemsOf(sb2, id)[0].request, successor.id);
+
+    // Parent fails -> loop aborts parent and cascades abort to chained successor.
+    const parentStart = t0 + MIN + 5_000;
+    const parentFin = t0 + 3 * MIN;
+    writeRec(sb2, restartName(parentStart), {
+      startedAt: new Date(parentStart).toISOString(),
+      finishedAt: new Date(parentFin).toISOString(),
+      ok: false,
+      dryRun: false,
+      errors: ["boom"],
+      cutAgents: [],
+      resumedAgents: [],
+      newHash: STALE,
+    });
+    clock.t = parentFin + 5_000;
+    await loop.tick();
+    assert.equal(readRestartRequest(sb2.home).state, "aborted");
+    assert.equal(readRestartRequest(sb2.home).next?.state, "aborted");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, new RegExp(`restart request ${successor.id} aborted`));
+    assert.match(delivered[0].text, new RegExp(`cancelled because ${parent.id} aborted`));
+  } finally {
+    sb2.cleanup();
+  }
+
+  // 3. "chained" is accepted only on the next hop, never on doc.current itself.
+  const sb3 = sandbox();
+  try {
+    writeReqs(sb3, req45a3({ state: "chained" }));
+    const { id } = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }] }, { home: sb3.home, now: at("20:40:05") });
+    assert.equal(itemsOf(sb3, id)[0].request, undefined, "doc.current with state 'chained' must not bind");
+  } finally {
+    sb3.cleanup();
   }
 });
