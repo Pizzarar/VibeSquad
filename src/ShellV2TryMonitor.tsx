@@ -8,37 +8,39 @@ import { subscribeBugsHits } from "./shellV2BugsHits";
 import { openOneChat } from "./openOneChat";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
+import { isRelaySessionActive } from "./relayFetchShim";
 import {
-  agoText, buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds,
-  markKeepRef, opensHere, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
-  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, tagTryPoint, TryHitError,
+  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds,
+  markKeepRef, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark, resolveTryFrameUrl,
+  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
-function useTryFrameHref(projectId: string, build: TryBuild | null | undefined, enabled = true): { href: string | null; pending: boolean } {
+function useTryFrameHref(projectId: string, build: TryBuild | null | undefined, enabled = true): { href: string | null; pending: boolean; relay: boolean } {
   const versionId = build?.versionId ?? "";
   const rawHref = build?.href ?? "";
-  const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref));
+  const relay = Boolean(enabled && build && isLoopbackHref(rawHref) && isRelaySessionActive());
+  const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref) && !relay);
   const [resolved, setResolved] = useState<{ key: string; href: string | null } | null>(null);
   const key = `${projectId}:${versionId}:${rawHref}`;
 
   useEffect(() => {
-    if (!needsFrame) return;
+    if (!needsFrame || !build) return;
     const abort = new AbortController();
-    void fetchTryFrameUrl(projectId, versionId, abort.signal).then(url => {
+    void resolveTryFrameUrl(projectId, build, window.location.hostname, abort.signal).then(result => {
       if (abort.signal.aborted) return;
-      const fallback = opensHere(rawHref, window.location.hostname) ? rawHref : null;
-      setResolved({ key, href: url ?? fallback });
+      setResolved({ key, href: result.href });
     });
     return () => abort.abort();
-  }, [needsFrame, projectId, versionId, rawHref, key]);
+  }, [needsFrame, projectId, versionId, rawHref, key, build]);
 
-  if (!enabled || !build) return { href: null, pending: false };
-  if (!needsFrame) return { href: rawHref, pending: false };
-  if (resolved?.key === key) return { href: resolved.href, pending: false };
-  return { href: null, pending: true };
+  if (!enabled || !build) return { href: null, pending: false, relay: false };
+  if (relay) return { href: null, pending: false, relay: true };
+  if (!needsFrame) return { href: rawHref, pending: false, relay: false };
+  if (resolved?.key === key) return { href: resolved.href, pending: false, relay: false };
+  return { href: null, pending: true, relay: false };
 }
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
@@ -257,7 +259,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       <header className="shell-v2-try-header">
         <h2>Try</h2>
         <span className="shell-v2-try-meta" title={build.label}>{build.label}</span>
-        <a href={frameHref ?? build.href} target="_blank" rel="noopener noreferrer">Open build</a>
+        {!frameTarget.relay && <a href={frameHref ?? build.href} target="_blank" rel="noopener noreferrer">Open build</a>}
         <button type="button" disabled={loading || sending} onClick={() => { setTagging(false); setTag(null); refresh(); }}>Refresh</button>
         <div className="shell-v2-try-size" role="group" aria-label="Preview size">
           <button type="button" aria-pressed={!phone} disabled={sending} onClick={() => { if (phone) setTag(null); setPhone(false); }}>Desktop</button>
@@ -266,6 +268,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         {close && <button type="button" onClick={close}>Close Try</button>}
       </header>
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
+      {frameTarget.relay && <p className="shell-v2-try-feedback" role="status">{TRY_RELAY_UNAVAILABLE_MESSAGE}</p>}
       <div className="shell-v2-try-stage">
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
           {frameHref && <iframe key={revision} src={frameHref} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
@@ -858,7 +861,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       <button type="button" className="mock-t" disabled={locked || rebuilding} title={rebuilding ? "Wait for the newer build" : lockTitle} onClick={() => restart()}>Restart</button>
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
-      <a className="mock-t" href={frameTarget.href ?? build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>
+      {!frameTarget.relay && <a className="mock-t" href={frameTarget.href ?? build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>}
       {reportHits && <span className="try-mock-hint">{talks ? "Holds still while you mark" : "Keeps running while you mark"}</span>}
     </StationSubbar>
     <div className="try-mock-main">
@@ -885,7 +888,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               <button type="button" onClick={() => setPutOff(nextFixes.join())}>Later</button>
             </>}
           </div>}
-          {!loads && <p className="try-mock-elsewhere" role="status">This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it.</p>}
+          {!loads && <p className="try-mock-elsewhere" role="status">{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>}
           {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} error={startError} onStart={item => void onStart(item)}
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>

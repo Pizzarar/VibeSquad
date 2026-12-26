@@ -13,6 +13,7 @@ import { withTryPlace } from "./try-place.mjs";
 
 export const TRY_FRAME_PREFIX = "/__vibesquad/try-frame";
 const TOKEN_PATH_RE = /^\/__vibesquad\/try-frame\/([A-Za-z0-9_-]{24,64})(\/.*)?$/;
+const TRY_FRAME_ASSET_URL_RE = /^\/__vibesquad\/try-frame\/[A-Za-z0-9_-]{24,64}\//;
 const VERSION_ID_RE = /^pv_[a-z0-9_-]{6,32}$/;
 
 const DEFAULT_TTL_MS = 2 * 60 * 60_000; // 2 hours
@@ -253,6 +254,20 @@ export function rewriteCssForTryFrame(css, basePath) {
 
 export function isTryFrameAssetPath(path) {
   return typeof path === "string" && path.startsWith(TRY_FRAME_PREFIX + "/");
+}
+
+/**
+ * Strict pre-auth matcher for cookie-less try-frame asset requests.
+ * Allows ONLY GET/HEAD whose raw request-target starts with `/__vibesquad/try-frame/<24..64 base64url chars>/`
+ * and contains no query string, fragment, percent-encoding, backslash, double slash, dot segment, or control chars.
+ */
+export function isTryFrameAssetRequest(req) {
+  if (!req || (req.method !== "GET" && req.method !== "HEAD")) return false;
+  const raw = req.url;
+  if (typeof raw !== "string" || !TRY_FRAME_ASSET_URL_RE.test(raw)) return false;
+  if (/[?#%\\\u0000-\u0020\u007f]/.test(raw) || raw.includes("//")) return false;
+  if (raw.split("/").some(seg => seg === "." || seg === "..")) return false;
+  return true;
 }
 
 function acceptsGzip(req) {

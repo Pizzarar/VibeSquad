@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
-  reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
+  reopenTryMark, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -202,4 +202,39 @@ test("fetchTryFrameUrl mints a try-frame URL and returns null on refusal or non-
   assert.equal(okUrl, "/__vibesquad/try-frame/tok123/");
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => new Response(null, { status: 404 })), null);
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => Response.json({ ok: true, url: "https://evil.example/" })), null);
+});
+
+test("resolveTryFrameUrl does not mint in relay mode and returns relay status for loopback builds", async () => {
+  const { signal } = new AbortController();
+  const loopbackBuild = { versionId: "pv_aaaaaa", label: "Build A", href: "http://127.0.0.1:4199/" };
+  const externalBuild = { versionId: "pv_bbbbbb", label: "Build B", href: "https://preview.example/b" };
+  let calls = 0;
+  const fakeFetch = async () => {
+    calls += 1;
+    return Response.json({ ok: true, url: "/__vibesquad/try-frame/tok123/" });
+  };
+
+  assert.match(TRY_RELAY_UNAVAILABLE_MESSAGE, /relay/i);
+  assert.deepEqual(
+    await resolveTryFrameUrl("Studio", loopbackBuild, "relay.example", signal, { relay: true, request: fakeFetch }),
+    { href: null, reason: "relay" },
+  );
+  assert.equal(calls, 0, "relay mode must never mint a try-frame token");
+
+  assert.deepEqual(
+    await resolveTryFrameUrl("Studio", externalBuild, "relay.example", signal, { relay: true, request: fakeFetch }),
+    { href: "https://preview.example/b", reason: "ok" },
+  );
+  assert.equal(calls, 0);
+
+  assert.deepEqual(
+    await resolveTryFrameUrl("Studio", loopbackBuild, "phone.example", signal, { relay: false, request: fakeFetch }),
+    { href: "/__vibesquad/try-frame/tok123/", reason: "ok" },
+  );
+  assert.equal(calls, 1);
+
+  assert.deepEqual(
+    await resolveTryFrameUrl("Studio", loopbackBuild, "phone.example", signal, { relay: false, request: async () => new Response(null, { status: 404 }) }),
+    { href: null, reason: "unavailable" },
+  );
 });

@@ -27,6 +27,7 @@ import {
   setRelayStatus,
 } from "./vibesquad-api.mjs";
 import { startRelayFromSettings } from "./relay-wiring.mjs";
+import { createTryFrameStore, isTryFrameAssetRequest } from "./try-frame.mjs";
 import { createDeviceRoutes, installDeviceShutdown } from "./device-routes.mjs";
 import {
   authenticate,
@@ -348,9 +349,13 @@ function renderMissingDistHtml() {
 
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
 // Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
+// Share one try-frame token store between the API middleware (POST mint) and handleMeshnetHttps (cookie-less asset serving).
+let tryFrameStore = null;
+const getTryFrame = () => (tryFrameStore ??= createTryFrameStore());
 let api = null;
 const getApi = () => (api ??= createVibesquadMiddleware(rootDir, {
   getBootId: () => getServerLockState().bootId,
+  tryFrame: getTryFrame(),
 }));
 // @and P3 phone pane: /__vibesquad/device/* has its own owner-only gate (server/device-routes.mjs deviceGate) and runs
 // before the api middleware. Its WebSocket is wired only on the loopback server and the meshnet HTTPS server below.
@@ -397,7 +402,7 @@ export function httpsTargetHost(hostHeader, { port: p = port, meshnetHost = "", 
   return `${meshnetHost || meshnetIp || "localhost"}:${p}`;
 }
 
-export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls() } = {}) {
+export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls(), tryFrame = getTryFrame() } = {}) {
   const target = (req) => httpsTargetHost(req.headers.host, { port: p, meshnetHost, meshnetIp });
   const handleMeshnetHttp = (req, res) => {
     const path = (req.url ?? "").split("?")[0];
@@ -467,6 +472,10 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     // lookup, then owner-only auth), so they go before the generic authenticate() and its 401.
     const device = deviceRoutes.handleHttp(req, res);
     if (device) return device;
+    // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
+    // Route ONLY exact GET/HEAD asset paths straight to tryFrame so unknown/expired tokens end in its own 404
+    // and can never read cookies, set cookies, or fall through to any other route.
+    if (isTryFrameAssetRequest(req)) return tryFrame.handleAssetRequest(req, res, req.url);
     const dev = authenticate(req);
     if (!dev) return originRefusal(req) ? sendCrossSiteRefused(req, res) : sendUnpaired(req, res); // X1-E4b L4: cookie write off-site
     return handle(req, res);

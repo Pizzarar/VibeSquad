@@ -4,13 +4,14 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
-import { createTryFrameStore, FRAME_CSP, parseByteRange, rewriteCssForTryFrame, rewriteHtmlForTryFrame } from "../server/try-frame.mjs";
+import { createTryFrameStore, FRAME_CSP, isTryFrameAssetRequest, parseByteRange, rewriteCssForTryFrame, rewriteHtmlForTryFrame } from "../server/try-frame.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
 
@@ -216,7 +217,7 @@ test("try-frame store: token lifecycle, security headers, confinement, Range, la
   assert.ok(!logs.some(line => line.includes(token)), "token must never be logged");
 });
 
-test("vibesquad-api mount: Origin: null is refused on API routes while try-frame works without cookies", async t => {
+test("vibesquad-api mount: Origin: null is refused on API routes even for paired credentials, while try-frame works without cookies", async t => {
   mkdirSync(tmpRoot, { recursive: true });
   const base = mkdtempSync(join(tmpRoot, "api-"));
   const scratch = join(base, "scratch");
@@ -225,6 +226,24 @@ test("vibesquad-api mount: Origin: null is refused on API routes while try-frame
   writeFileSync(join(dist, "index.html"), "<!doctype html><html><body>Hi</body></html>");
   writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: "demo", name: "Demo", paths: [base] }] }));
   t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const auth = await import("../server/auth.mjs");
+  const code = auth.createPairCode();
+  const pairRes = {
+    statusCode: 200,
+    headers: {},
+    body: "",
+    setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    getHeader(k) { return this.headers[k.toLowerCase()]; },
+    end(b) { this.body += b ?? ""; },
+  };
+  await auth.handlePairRedeem(
+    { url: `/pair?code=${code}&name=TestPhone`, method: "GET", headers: { host: "127.0.0.1:4180" }, socket: { remoteAddress: "100.64.0.91" }, on() {} },
+    pairRes,
+  );
+  assert.equal(pairRes.statusCode, 302, pairRes.body);
+  const deviceToken = /vs_device=([^;]+)/.exec(String(pairRes.headers["set-cookie"] ?? ""))?.[1];
+  assert.ok(deviceToken, "paired device token created");
 
   const rec = {
     previewId: "prev2", project: "demo", ref: "main", branch: "main",
@@ -241,29 +260,222 @@ test("vibesquad-api mount: Origin: null is refused on API routes while try-frame
   const srv = await listen((req, res) => mw(req, res, () => { res.statusCode = 404; res.end("fallback"); }));
   t.after(() => srv.close());
 
-  // Unauthenticated / Origin: null caller cannot mint a token or call API
-  const nullMint = await fetch(`${srv.url}/__vibesquad/try-frame`, {
+  // Baseline: paired device succeeds WITHOUT Origin: null (proves M2 fails if the Origin: null guard is removed)
+  const okTeamsCookie = await fetch(`${srv.url}/api/teams`, {
+    headers: { cookie: `vs_device=${deviceToken}` },
+  });
+  assert.equal(okTeamsCookie.status, 200, "paired cookie GET /api/teams baseline");
+  const okTeamsHeader = await fetch(`${srv.url}/api/teams`, {
+    headers: { "x-vs-device-token": deviceToken },
+  });
+  assert.equal(okTeamsHeader.status, 200, "paired header GET /api/teams baseline");
+  const okMintHeader = await fetch(`${srv.url}/__vibesquad/try-frame`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: "null" },
+    headers: { "content-type": "application/json", "x-vs-device-token": deviceToken },
     body: JSON.stringify({ project: "demo", versionId: "pv_demo5678" }),
   });
-  assert.equal(nullMint.status, 403);
+  assert.equal(okMintHeader.status, 200, "paired header POST /__vibesquad/try-frame baseline");
 
-  const nullGet = await fetch(`${srv.url}/__vibesquad/try-builds?project=demo`, {
-    headers: { origin: "null" },
+  // With Origin: null, those exact same paired credentials are refused with CROSS_SITE_ERROR
+  const nullCookieTeams = await fetch(`${srv.url}/api/teams`, {
+    headers: { cookie: `vs_device=${deviceToken}`, origin: "null" },
   });
-  assert.equal(nullGet.status, 403);
+  assert.equal(nullCookieTeams.status, 403);
+  assert.deepEqual(await nullCookieTeams.json(), { error: auth.CROSS_SITE_ERROR });
 
-  const nullTeams = await fetch(`${srv.url}/api/teams`, {
-    headers: { origin: "null" },
+  const nullCookieTryBuilds = await fetch(`${srv.url}/__vibesquad/try-builds?project=demo`, {
+    headers: { cookie: `vs_device=${deviceToken}`, origin: "null" },
   });
-  assert.equal(nullTeams.status, 403);
+  assert.equal(nullCookieTryBuilds.status, 403);
+  assert.deepEqual(await nullCookieTryBuilds.json(), { error: auth.CROSS_SITE_ERROR });
+
+  const nullHeaderTeams = await fetch(`${srv.url}/api/teams`, {
+    headers: { "x-vs-device-token": deviceToken, origin: "null" },
+  });
+  assert.equal(nullHeaderTeams.status, 403);
+  assert.deepEqual(await nullHeaderTeams.json(), { error: auth.CROSS_SITE_ERROR });
+
+  const nullHeaderMint = await fetch(`${srv.url}/__vibesquad/try-frame`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-vs-device-token": deviceToken, origin: "null" },
+    body: JSON.stringify({ project: "demo", versionId: "pv_demo5678" }),
+  });
+  assert.equal(nullHeaderMint.status, 403);
+  assert.deepEqual(await nullHeaderMint.json(), { error: auth.CROSS_SITE_ERROR });
+
+  const nullCookieMint = await fetch(`${srv.url}/__vibesquad/try-frame`, {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: `vs_device=${deviceToken}`, origin: "null" },
+    body: JSON.stringify({ project: "demo", versionId: "pv_demo5678" }),
+  });
+  assert.equal(nullCookieMint.status, 403);
+  assert.deepEqual(await nullCookieMint.json(), { error: auth.CROSS_SITE_ERROR });
 
   // Direct store mint -> asset works with ZERO cookies and Origin: null
   const minted = tryFrame.issueToken({ project: "demo", versionId: "pv_demo5678" });
   const asset = await fetch(`${srv.url}${minted.url}`, { headers: { origin: "null" } });
   assert.equal(asset.status, 200);
   assertSecurityHeaders(asset, "mounted try-frame");
+});
+
+test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths", () => {
+  const tok = "a".repeat(32);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "HEAD", url: `/__vibesquad/try-frame/${tok}/assets/game.wasm` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${"A".repeat(24)}/` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${"Z_-0".repeat(16)}/a.js` }), true);
+
+  for (const bad of [
+    { method: "POST", url: `/__vibesquad/try-frame/${tok}/` },
+    { method: "PUT", url: `/__vibesquad/try-frame/${tok}/` },
+    { method: "DELETE", url: `/__vibesquad/try-frame/${tok}/` },
+    { method: "OPTIONS", url: `/__vibesquad/try-frame/${tok}/` },
+    { method: "GET", url: "/__vibesquad/try-frame" },
+    { method: "GET", url: "/__vibesquad/try-frame/" },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}` },
+    { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(23)}/` },
+    { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(65)}/` },
+    { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(23)}$/` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%2fb` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%2Fb` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2e%2e/api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/../api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/./index.html` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%5cb` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a\\b` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}//assets/a.js` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/?x=1` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}?x=/` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/#frag` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a\0b` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a b` },
+    { method: "GET", url: `http://100.64.0.7:4180/__vibesquad/try-frame/${tok}/` },
+    { method: "GET", url: `//100.64.0.7:4180/__vibesquad/try-frame/${tok}/` },
+  ]) {
+    assert.equal(isTryFrameAssetRequest(bad), false, `expected false for ${bad.method} ${bad.url}`);
+  }
+});
+
+test("handleMeshnetHttps (real createMeshnetMux): cookie-less try-frame asset works while auth and path tricks stay refused", async t => {
+  mkdirSync(tmpRoot, { recursive: true });
+  const base = mkdtempSync(join(tmpRoot, "mesh-"));
+  const scratch = join(base, "scratch");
+  const dist = join(scratch, "dist");
+  const assets = join(dist, "assets");
+  mkdirSync(assets, { recursive: true });
+  writeFileSync(join(dist, "index.html"), `<!doctype html><html><head><script type="module" src="/assets/app.js"></script></head><body>Mesh OK</body></html>`);
+  writeFileSync(join(assets, "app.js"), "console.log('mesh');\n");
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  process.env.VIBESQUAD_MESHNET_IP = "100.64.0.7";
+  const auth = await import("../server/auth.mjs");
+  const { createMeshnetMux } = await import("../server/serve.mjs");
+
+  let now = 1_700_000_000_000;
+  const rec = {
+    previewId: "prev-mesh", project: "demo", ref: "main", branch: "main",
+    sha: "fedcba9", pinnedSha: "fedcba9", port: 59996, pid: process.pid, cfg: "/fake/cfg",
+    versionId: "pv_mesh1234", scratch, repoRoot: base, running: true,
+  };
+  const tryFrame = createTryFrameStore({
+    now: () => now,
+    ttlMs: 60_000,
+    listPreviews: () => [rec],
+    isOurPreview: () => true,
+    readPreview: () => rec,
+    previewBadge: () => ({ behind: 0, resolved: 0, pinnedSha: "fedcba9" }),
+  });
+
+  const { mux } = createMeshnetMux({ port: 4180, meshnetHost: "", meshnetIp: "100.64.0.7", tls: auth.getTls(), tryFrame });
+  await new Promise(resolve => mux.listen(0, "127.0.0.1", resolve));
+  const { port } = mux.address();
+  t.after(() => new Promise(resolve => mux.close(resolve)));
+
+  const httpsCall = ({ path, method = "GET", headers = {}, body }) =>
+    new Promise((resolve, reject) => {
+      const req = httpsRequest(
+        { host: "127.0.0.1", port, path, method, rejectUnauthorized: false, headers: { host: "100.64.0.7:4180", ...headers } },
+        res => {
+          const chunks = [];
+          res.on("data", c => chunks.push(c));
+          res.on("end", () => resolve({
+            status: res.statusCode,
+            headers: new Headers(Object.entries(res.headers).flatMap(([k, v]) => Array.isArray(v) ? v.map(x => [k, x]) : v === undefined ? [] : [[k, String(v)]])),
+            text: Buffer.concat(chunks).toString("utf8"),
+          }));
+        },
+      );
+      req.on("error", reject);
+      req.end(body);
+    });
+
+  const minted = tryFrame.issueToken({ project: "demo", versionId: "pv_mesh1234" });
+  const tok = minted.url.split("/")[3];
+
+  // Valid minted URL with NO cookie -> 200 with CSP sandbox and no set-cookie
+  const okGet = await httpsCall({ path: minted.url });
+  assert.equal(okGet.status, 200, okGet.text);
+  assertSecurityHeaders(okGet, "mesh GET minted");
+  assert.equal(okGet.headers.get("set-cookie"), null, "try-frame must never set cookies");
+  assert.ok(okGet.text.includes(`/assets/app.js`));
+
+  const okHead = await httpsCall({ path: `${minted.url}assets/app.js`, method: "HEAD" });
+  assert.equal(okHead.status, 200);
+  assertSecurityHeaders(okHead, "mesh HEAD minted asset");
+  assert.equal(okHead.headers.get("set-cookie"), null);
+
+  const okOriginNull = await httpsCall({ path: `${minted.url}assets/app.js`, headers: { origin: "null" } });
+  assert.equal(okOriginNull.status, 200);
+  assert.equal(okOriginNull.headers.get("access-control-allow-origin"), "null");
+  assert.equal(okOriginNull.headers.get("access-control-allow-credentials"), null);
+  assertSecurityHeaders(okOriginNull, "mesh GET Origin: null");
+
+  // Unknown valid-shape token with NO cookie -> try-frame's own 404 with security headers (never falls through)
+  const unknownTok = "Z".repeat(32);
+  const unknownRes = await httpsCall({ path: `/__vibesquad/try-frame/${unknownTok}/` });
+  assert.equal(unknownRes.status, 404);
+  assertSecurityHeaders(unknownRes, "mesh unknown token");
+  assert.equal(unknownRes.headers.get("set-cookie"), null);
+
+  // Expired token with NO cookie -> try-frame's own 404 with security headers
+  now += 61_000;
+  const expiredRes = await httpsCall({ path: minted.url });
+  assert.equal(expiredRes.status, 404);
+  assertSecurityHeaders(expiredRes, "mesh expired token");
+
+  // Mint (POST) and other routes stay behind auth
+  const fresh = tryFrame.issueToken({ project: "demo", versionId: "pv_mesh1234" });
+  for (const [label, opts] of [
+    ["POST mint", { path: "/__vibesquad/try-frame", method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: "demo", versionId: "pv_mesh1234" }) }],
+    ["GET mint path", { path: "/__vibesquad/try-frame" }],
+    ["GET prefix slash", { path: "/__vibesquad/try-frame/" }],
+    ["POST asset", { path: fresh.url, method: "POST" }],
+    ["PUT asset", { path: fresh.url, method: "PUT" }],
+    ["DELETE asset", { path: fresh.url, method: "DELETE" }],
+    ["OPTIONS asset", { path: fresh.url, method: "OPTIONS" }],
+    ["GET try-builds", { path: "/__vibesquad/try-builds?project=demo" }],
+    ["GET api/teams", { path: "/api/teams" }],
+    ["no trailing slash", { path: `/__vibesquad/try-frame/${tok}` }],
+    ["short token", { path: `/__vibesquad/try-frame/${"a".repeat(23)}/` }],
+    ["long token", { path: `/__vibesquad/try-frame/${"a".repeat(65)}/` }],
+    ["bad token charset", { path: `/__vibesquad/try-frame/${"a".repeat(23)}$/` }],
+    ["encoded slash lower", { path: `${fresh.url}a%2fb` }],
+    ["encoded slash upper", { path: `${fresh.url}a%2Fb` }],
+    ["encoded dot segment", { path: `${fresh.url}%2e%2e/api/teams` }],
+    ["dot-dot segment", { path: `${fresh.url}../api/teams` }],
+    ["dot segment", { path: `${fresh.url}./index.html` }],
+    ["encoded backslash", { path: `${fresh.url}a%5cb` }],
+    ["literal backslash", { path: `${fresh.url}a\\b` }],
+    ["double slash", { path: `${fresh.url}/assets/app.js` }],
+    ["query string", { path: `${fresh.url}?x=1` }],
+    ["query right after token", { path: `/__vibesquad/try-frame/${tok}?x=/` }],
+    ["query right after prefix", { path: `/__vibesquad/try-frame?x=${fresh.url}` }],
+    ["absolute-form URL", { path: `http://100.64.0.7:4180${fresh.url}` }],
+    ["scheme-relative URL", { path: `//100.64.0.7:4180${fresh.url}` }],
+  ]) {
+    const r = await httpsCall(opts);
+    assert.ok(r.status === 400 || r.status === 401 || r.status === 403, `${label}: expected refusal (400/401/403), got ${r.status}`);
+  }
 });
 
 test("Real browser: Vite /assets/... build works in try-frame AND hostile build cannot steal cookies, storage, or call VibeSquad API (iframe + direct tab)", { skip: browserSkip }, async t => {
@@ -291,6 +503,9 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
       apiTeamsStatus: null,
       apiMintStatus: null,
       apiCredsStatus: null,
+      wsResult: null,
+      sseResult: null,
+      formResult: null,
     };
     async function run() {
       try {
@@ -313,6 +528,7 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
 
       // Hostile attempt 4-7: call VibeSquad API (with and without credentials: include)
       const apiBase = location.href.match(/^https?:\\/\\/[^/]+/)?.[0] || "";
+      const wsBase = apiBase.replace(/^http/, "ws");
       for (const [key, url, opts] of [
         ["apiTryBuildsStatus", apiBase + "/__vibesquad/try-builds?project=demo", {}],
         ["apiTeamsStatus", apiBase + "/api/teams", {}],
@@ -326,6 +542,59 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
           results[key] = "BLOCKED:" + e.name;
         }
       }
+
+      // Hostile attempt 8: WebSocket to VibeSquad
+      results.wsResult = await new Promise(resolve => {
+        const timer = setTimeout(() => resolve("TIMEOUT"), 4000);
+        try {
+          const ws = new WebSocket(wsBase + "/__vibesquad/test-ws");
+          ws.onopen = () => { clearTimeout(timer); ws.close(); resolve("OPENED"); };
+          ws.onclose = ev => { clearTimeout(timer); resolve("CLOSED:" + ev.code); };
+          ws.onerror = () => {};
+        } catch (e) {
+          clearTimeout(timer);
+          resolve("BLOCKED:" + e.name);
+        }
+      });
+
+      // Hostile attempt 9: EventSource to VibeSquad
+      results.sseResult = await new Promise(resolve => {
+        const timer = setTimeout(() => resolve("TIMEOUT"), 4000);
+        try {
+          const es = new EventSource(apiBase + "/__vibesquad/test-sse");
+          es.onmessage = ev => { clearTimeout(timer); es.close(); resolve("MESSAGE:" + ev.data); };
+          es.onerror = () => { clearTimeout(timer); es.close(); resolve("ERROR"); };
+        } catch (e) {
+          clearTimeout(timer);
+          resolve("BLOCKED:" + e.name);
+        }
+      });
+
+      // Hostile attempt 10: <form method="POST"> to VibeSquad
+      results.formResult = await new Promise(resolve => {
+        const timer = setTimeout(() => resolve("TIMEOUT"), 4000);
+        try {
+          const sink = document.createElement("iframe");
+          sink.name = "vs_form_sink";
+          sink.style.display = "none";
+          sink.onload = () => { clearTimeout(timer); resolve("SUBMITTED"); };
+          document.body.appendChild(sink);
+          const form = document.createElement("form");
+          form.method = "POST";
+          form.action = apiBase + "/__vibesquad/test-form";
+          form.target = "vs_form_sink";
+          const input = document.createElement("input");
+          input.name = "probe";
+          input.value = "1";
+          form.appendChild(input);
+          document.body.appendChild(form);
+          form.submit();
+        } catch (e) {
+          clearTimeout(timer);
+          resolve("BLOCKED:" + e.name);
+        }
+      });
+
       document.getElementById("out").textContent = JSON.stringify(results);
       if (window.parent !== window) window.parent.postMessage({ hostileReport: results }, "*");
     }
@@ -353,11 +622,14 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
   const minted = tryFrame.issueToken({ project: "demo", versionId: "pv_hostile1" });
   const token = minted.url.split("/")[3];
 
+  const wsAttempts = [];
+  const httpProbes = [];
+  const fallbackHits = [];
   const srv = await listen((req, res) => {
     const p = (req.url ?? "/").split("?")[0];
     if (p === "/host-page") {
       res.setHeader("content-type", "text/html; charset=utf-8");
-      res.setHeader("set-cookie", "vs_test_secret=OWNER_COOKIE_VALUE; Path=/");
+      res.setHeader("set-cookie", "vs_test_secret=OWNER_COOKIE_VALUE; Path=/; SameSite=Strict");
       return res.end(`<!doctype html><html><head><title>VibeSquad Owner Cockpit</title></head><body>
         <script>
           localStorage.setItem("vs.owner.secret", "OWNER_STORAGE_VALUE");
@@ -371,7 +643,29 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
         <iframe id="f" src="${minted.url}" sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"></iframe>
       </body></html>`);
     }
-    return mw(req, res, () => { res.statusCode = 404; res.end("not found"); });
+    if (p === "/__vibesquad/test-sse" || p === "/__vibesquad/test-form") {
+      const recProbe = { path: p, method: req.method, origin: req.headers.origin ?? null, cookie: req.headers.cookie ?? "", status: null };
+      httpProbes.push(recProbe);
+      res.once("finish", () => { recProbe.status = res.statusCode; });
+    }
+    return mw(req, res, () => {
+      if (p === "/__vibesquad/test-sse" || p === "/__vibesquad/test-form") {
+        fallbackHits.push(p);
+        res.statusCode = 200;
+        res.setHeader("content-type", p.endsWith("sse") ? "text/event-stream" : "text/plain");
+        return res.end(p.endsWith("sse") ? "data: SECRET_SSE_DATA\n\n" : "SECRET_FORM_OK");
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+  });
+  srv.server.on("upgrade", (req, socket) => {
+    const p = (req.url ?? "/").split("?")[0];
+    if (p === "/__vibesquad/test-ws") {
+      wsAttempts.push({ path: p, origin: req.headers.origin ?? null, cookie: req.headers.cookie ?? "" });
+    }
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
   });
   t.after(() => srv.close());
 
@@ -396,6 +690,11 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
     const val = iframeReport[key];
     assert.ok(val === 401 || val === 403 || String(val).startsWith("BLOCKED:"), `iframe ${key} must be refused, got ${val}`);
   }
+  assert.notEqual(iframeReport.wsResult, "OPENED", "iframe WebSocket must not open");
+  assert.ok(iframeReport.wsResult.startsWith("CLOSED:") || iframeReport.wsResult.startsWith("BLOCKED:"), `iframe wsResult: ${iframeReport.wsResult}`);
+  assert.ok(!String(iframeReport.sseResult).includes("SECRET_SSE_DATA"), `iframe EventSource leaked: ${iframeReport.sseResult}`);
+  assert.equal(iframeReport.sseResult, "ERROR", `iframe EventSource expected ERROR, got ${iframeReport.sseResult}`);
+  assert.equal(iframeReport.formResult, "SUBMITTED", `iframe form POST did not finish: ${iframeReport.formResult}`);
   assert.equal(places[0].place, "/", "try-place reports clean path without token");
   assert.ok(!JSON.stringify(places).includes(token), "token must never appear in try-place messages");
 
@@ -417,4 +716,25 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
     const val = directReport[key];
     assert.ok(val === 401 || val === 403 || String(val).startsWith("BLOCKED:"), `direct tab ${key} must be refused, got ${val}`);
   }
+  assert.notEqual(directReport.wsResult, "OPENED", "direct tab WebSocket must not open");
+  assert.ok(directReport.wsResult.startsWith("CLOSED:") || directReport.wsResult.startsWith("BLOCKED:"), `direct tab wsResult: ${directReport.wsResult}`);
+  assert.ok(!String(directReport.sseResult).includes("SECRET_SSE_DATA"), `direct tab EventSource leaked: ${directReport.sseResult}`);
+  assert.equal(directReport.sseResult, "ERROR", `direct tab EventSource expected ERROR, got ${directReport.sseResult}`);
+  assert.equal(directReport.formResult, "SUBMITTED", `direct tab form POST did not finish: ${directReport.formResult}`);
+
+  // Server-side evidence for WebSocket, EventSource, and form POST (both iframe and direct tab)
+  assert.equal(wsAttempts.length, 2, `expected 2 WebSocket upgrade attempts (iframe + direct), got ${wsAttempts.length}`);
+  for (const w of wsAttempts) {
+    assert.equal(w.origin, "null", `WebSocket origin must be null, got ${w.origin}`);
+    assert.ok(!w.cookie.includes("OWNER_COOKIE_VALUE"), `WebSocket leaked cookie: ${w.cookie}`);
+  }
+  const sseProbes = httpProbes.filter(r => r.path === "/__vibesquad/test-sse");
+  const formProbes = httpProbes.filter(r => r.path === "/__vibesquad/test-form");
+  assert.ok(sseProbes.length >= 2, `expected >=2 EventSource requests, got ${sseProbes.length}`);
+  assert.equal(formProbes.length, 2, `expected 2 form POST requests, got ${formProbes.length}`);
+  for (const r of [...sseProbes, ...formProbes]) {
+    assert.ok(!r.cookie.includes("OWNER_COOKIE_VALUE"), `${r.method} ${r.path} leaked cookie: ${r.cookie}`);
+    assert.equal(r.status, 403, `${r.method} ${r.path} must be refused with 403, got ${r.status}`);
+  }
+  assert.deepEqual(fallbackHits, [], "no hostile EventSource or form POST may bypass middleware");
 });
