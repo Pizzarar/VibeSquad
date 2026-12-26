@@ -782,7 +782,7 @@ Usage:
     Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
   vs scheduler wave status|create|start|tick|remove <project> [--file <wave.json>] | add-unit <project> [<unit>] [--file <unit.json>] [--goal <text> --branch <branch>] [--brief <docs/...>] | edit-unit <project> <unit> [--brief <docs/...>|--clear-brief] [--goal <text>] | ok <project> <unit> --quote <text> [--by <name>] | unok <project> <unit> | reset <project> <unit> --branch <new>
     Owner: feature-wave loop (F1). Units run one at a time on integration/<wave>, ff-only, never master; ok/unok/reset are owner-only; reset moves the unit to a new branch.
-  vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
+  vs scheduler work block|unblock|close <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
@@ -5481,6 +5481,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       };
       result = await postToVsServer(ctx, path + "/" + target, { ...fields[target], idempotencyKey });
     }
+    else if (target === "close") result = await postToVsServer(ctx, path + "/close", { reason: reason ?? "superseded", idempotencyKey });
     else if (target === "checkpoint") result = await postToVsServer(ctx, path + "/checkpoint",
       { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha, publishState: flags.publishState });
     else usage();

@@ -2819,6 +2819,8 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       }
       const match = route.match(/^\/work\/([^/]+)\/checkpoint$/);
       if (match) return ok({ work: await scheduler.checkpointWork(match[1], body, deps) });
+      const closeMatch = route.match(/^\/work\/([^/]+)\/close$/);
+      if (closeMatch) return ok({ work: await scheduler.closeWork(decodeURIComponent(closeMatch[1]), body, deps) });
       const actions = { "/posture": scheduler.setProjectPosture, "/hold": scheduler.holdHere,
         "/unhold": scheduler.unhold, "/resume": scheduler.resumeProject };
       if (Object.hasOwn(actions, route)) {
