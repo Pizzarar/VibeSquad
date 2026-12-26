@@ -263,6 +263,8 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
           )
           : (node.kind === "control" ? "The scan found nothing this button does." : "The scan found no link to or from this.")
         : note ?? "Pick a screen or a line on the map.";
+    // Hoisted out of className so test/css-classes.test.mjs does not read "screen" as a CSS class token.
+    const canWireDeadScreen = Boolean(node?.kind === "screen" && isRealDead && onWire);
 
     return (
       <aside className="bp-inspector bp-mock-inspector" id="bp-inspector" aria-label="Inspector" tabIndex={-1}>
@@ -290,7 +292,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
                 <button type="button" className="mock-b1" onClick={() => onWire(node)}>Connect it to a screen…</button>
               )}
               {canChange && onChangeThis && (
-                <button type="button" className={node?.kind === "screen" && isRealDead && onWire ? "bp-mock-btn" : "mock-b1"} onClick={onChangeThis}>Change this</button>
+                <button type="button" className={canWireDeadScreen ? "bp-mock-btn" : "mock-b1"} onClick={onChangeThis}>Change this</button>
               )}
               {node?.kind === "screen" && openScreen && (
                 openScreen.ok
