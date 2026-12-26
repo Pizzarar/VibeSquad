@@ -812,3 +812,106 @@ test("Real browser: Vite /assets/... build works in try-frame AND hostile build 
   }
   assert.deepEqual(fallbackHits, [], "no hostile EventSource or form POST may bypass middleware");
 });
+
+test("Hub828 L3: relayed HTML/CSS responses skip rewrite and token/bridge injection while LAN responses rewrite", async t => {
+  mkdirSync(tmpRoot, { recursive: true });
+  const base = mkdtempSync(join(tmpRoot, "relay-rw-"));
+  const scratch = join(base, "scratch");
+  const dist = join(scratch, "dist");
+  const assets = join(dist, "assets");
+  mkdirSync(assets, { recursive: true });
+  const rawHtml = `<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"><script type="module" src="/assets/main.js"></script></head><body><img src="/assets/logo.png"></body></html>`;
+  const rawCss = `@import "/assets/base.css"; body { background: url(/assets/bg.png); }`;
+  writeFileSync(join(dist, "index.html"), rawHtml);
+  writeFileSync(join(assets, "app.css"), rawCss);
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const rec = {
+    previewId: "prev-rw", project: "demo", ref: "feat/rw", branch: "feat/rw",
+    sha: "abcdef1", pinnedSha: "abcdef1", port: 59998, pid: process.pid, cfg: "/fake/cfg",
+    versionId: "pv_relayrw1", scratch, repoRoot: base, running: true,
+  };
+  const store = createTryFrameStore({
+    listPreviews: () => [rec],
+    isOurPreview: () => true,
+    readPreview: () => rec,
+    previewBadge: () => ({ behind: 0 }),
+  });
+
+  // Route header flag -> simulated req.relayDevice so we test the exact branch in try-frame.mjs.
+  const srv = await listen((req, res) => {
+    const mode = req.headers["x-test-relay"];
+    if (mode === "device") req.relayDevice = { id: "dev-relay-1" };
+    else if (mode === "empty-obj") req.relayDevice = {};
+    store.handleAssetRequest(req, res, (req.url ?? "/").split("?")[0]);
+  });
+  t.after(() => srv.close());
+
+  const minted = store.issueToken({ project: "demo", versionId: "pv_relayrw1" });
+  assert.equal(minted.status, 200);
+  const token = minted.url.split("/")[3];
+  const basePath = `/__vibesquad/try-frame/${token}`;
+
+  // 1. Relayed HTML (iframe dest): served raw with no token, no prefixShim, no vsTry/vsTrySave.
+  const relHtml = await fetch(`${srv.url}${minted.url}`, {
+    headers: { "x-test-relay": "device", "sec-fetch-dest": "iframe", "accept-encoding": "identity" },
+  });
+  assert.equal(relHtml.status, 200);
+  assertSecurityHeaders(relHtml, "relayed HTML");
+  assert.equal(relHtml.headers.get("accept-ranges"), "bytes");
+  const relHtmlBody = await relHtml.text();
+  assert.equal(relHtmlBody, rawHtml);
+  assert.ok(!relHtmlBody.includes(token), "relayed HTML must not embed frame token");
+  assert.ok(!relHtmlBody.includes("vsTry"), "relayed HTML must not inject try-place bridge");
+  assert.ok(!relHtmlBody.includes("vsTrySave"), "relayed HTML must not duplicate vsTrySave");
+
+  // 2. Relayed CSS: served raw with no token or rewritten URLs.
+  const relCss = await fetch(`${srv.url}${minted.url}assets/app.css`, {
+    headers: { "x-test-relay": "device", "accept-encoding": "identity" },
+  });
+  assert.equal(relCss.status, 200);
+  assertSecurityHeaders(relCss, "relayed CSS");
+  const relCssBody = await relCss.text();
+  assert.equal(relCssBody, rawCss);
+  assert.ok(!relCssBody.includes(token), "relayed CSS must not embed frame token");
+
+  // 3. LAN HTML (framed): rewrites /assets/... URLs, injects prefixShim + vsTry bridge.
+  const lanHtml = await fetch(`${srv.url}${minted.url}`, {
+    headers: { "sec-fetch-dest": "iframe", "accept-encoding": "identity" },
+  });
+  assert.equal(lanHtml.status, 200);
+  assertSecurityHeaders(lanHtml, "LAN HTML iframe");
+  const lanHtmlBody = await lanHtml.text();
+  assert.ok(lanHtmlBody.includes(`src="${basePath}/assets/main.js"`));
+  assert.ok(lanHtmlBody.includes(`href="${basePath}/assets/app.css"`));
+  assert.ok(lanHtmlBody.includes(`src="${basePath}/assets/logo.png"`));
+  assert.ok(lanHtmlBody.includes("vsTry"), "LAN framed HTML injects try-place bridge");
+  assert.ok(lanHtmlBody.includes(basePath), "LAN framed HTML injects prefixShim basePath");
+
+  // 4. LAN HTML (direct document tab): rewrites URLs and injects prefixShim, omits vsTry bridge.
+  const lanDocHtml = await fetch(`${srv.url}${minted.url}`, {
+    headers: { "sec-fetch-dest": "document", "accept-encoding": "identity" },
+  });
+  assert.equal(lanDocHtml.status, 200);
+  assertSecurityHeaders(lanDocHtml, "LAN HTML document");
+  const lanDocBody = await lanDocHtml.text();
+  assert.ok(lanDocBody.includes(`src="${basePath}/assets/main.js"`));
+  assert.ok(!lanDocBody.includes("vsTrySave"), "LAN document HTML must not inject vsTrySave");
+
+  // 5. LAN CSS: rewrites @import and url(/assets/...).
+  const lanCss = await fetch(`${srv.url}${minted.url}assets/app.css`, {
+    headers: { "accept-encoding": "identity" },
+  });
+  assert.equal(lanCss.status, 200);
+  assertSecurityHeaders(lanCss, "LAN CSS");
+  const lanCssBody = await lanCss.text();
+  assert.ok(lanCssBody.includes(`@import "${basePath}/assets/base.css"`));
+  assert.ok(lanCssBody.includes(`url(${basePath}/assets/bg.png)`));
+
+  // 6. Empty relayDevice object (no .id) is treated as LAN, not relayed.
+  const emptyObjCss = await fetch(`${srv.url}${minted.url}assets/app.css`, {
+    headers: { "x-test-relay": "empty-obj", "accept-encoding": "identity" },
+  });
+  assert.equal(emptyObjCss.status, 200);
+  assert.ok((await emptyObjCss.text()).includes(`url(${basePath}/assets/bg.png)`));
+});

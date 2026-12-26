@@ -327,34 +327,40 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
   let registeredNewVersion = false;
   const forwardDemotions = [];
   const detached = !watchParent;
+  const buildAbort = new AbortController();
+  const onParentAbort = () => buildAbort.abort();
+  if (cancelSignal) cancelSignal.addEventListener("abort", onParentAbort, { once: true });
+  let scratchReal = null;
+  const activeEntry = { project, ref, scratchReal: null, controller: buildAbort, cancelled: Boolean(cancelSignal?.aborted) };
+  if (activeEntry.cancelled) buildAbort.abort();
+  const bKey = buildKey(project, ref);
+  let activeRegistered = false;
+  const throwIfCancelled = () => {
+    if (buildAbort.signal.aborted || activeEntry.cancelled) {
+      throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+    }
+  };
   try {
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
     else git(repoRoot, "worktree", "add", "--detach", "--force", sc.path, sha);
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
-    if (cancelSignal?.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+    throwIfCancelled();
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const buildAbort = new AbortController();
-    const onParentAbort = () => buildAbort.abort();
-    if (cancelSignal) cancelSignal.addEventListener("abort", onParentAbort, { once: true });
-    let scratchReal = null;
     try { scratchReal = realpathSync(sc.path); } catch { scratchReal = resolve(sc.path); }
-    const activeEntry = { project, ref, scratchReal, controller: buildAbort, cancelled: Boolean(cancelSignal?.aborted) };
-    if (activeEntry.cancelled) buildAbort.abort();
-    const bKey = buildKey(project, ref);
+    activeEntry.scratchReal = scratchReal;
     activeBuilds.set(bKey, activeEntry);
+    activeRegistered = true;
     const previewStateDir = stateDir(project, home);
     mkdirSync(previewStateDir, { recursive: true });
     const buildHome = mkdtempSync(join(previewStateDir, ".vs-home-"));
     let buildOut;
     try {
       const buildCtx = { project, ref, sha, repoRoot, buildHome, env: scrubbedEnv(buildHome), signal: buildAbort.signal };
-      if (buildAbort.signal.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+      throwIfCancelled();
       buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
-      if (buildAbort.signal.aborted || activeEntry.cancelled) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+      throwIfCancelled();
     } finally {
-      if (activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
-      if (cancelSignal) cancelSignal.removeEventListener("abort", onParentAbort);
       rmSync(buildHome, { recursive: true, force: true });
     }
     const customDist = typeof buildOut === "string" && buildOut.trim()
@@ -374,7 +380,9 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     if (!existsSync(join(dist, "index.html"))) {
       throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
     }
+    throwIfCancelled();
     const port = await freePort();
+    throwIfCancelled();
     mkdirSync(stateDir(project, home), { recursive: true });
     writeFileSync(cfg, JSON.stringify({
       project,
@@ -399,6 +407,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     if (typeof child.stdin?.unref === "function") child.stdin.unref();
     else child.stdin?._handle?.unref?.();
     child.unref();
+    throwIfCancelled();
     const url = `http://127.0.0.1:${port}/`;
     const pinned = readJson(pinFile(project, ref, home));
     const reuseVersion = pinned && shasMatch(pinned.pinnedSha, sha) ? pinned.versionId : null;
@@ -407,6 +416,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     // version, so a failure here cannot strand a ready build in the queue.
     const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
     const title = plainSubject(git(repoRoot, "log", "-1", "--format=%s", sha));
+    throwIfCancelled();
     // Publish the new stamp before the first ledger sweep so an old-SHA hit cannot promote in an
     // already-swept lane. The catch restores the old pin if any sweep fails.
     writeFileSync(pinPath, JSON.stringify({
@@ -427,6 +437,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
         onLaneDemoted: (entries) => forwardDemotions.push(...entries),
       },
     );
+    throwIfCancelled();
     // Register only after every failure-prone ledger sweep has committed; a failed refresh must not
     // leave a ready queued version whose runnable worktree is about to be deleted.
     if (reuseVersion) {
@@ -443,6 +454,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
         runnablePath: sc.path, launchScript: url, createdBy, meta: { preview: true, pinned: true, port, url, ...(title && { title }) } }, registerOpts)).versionId;
       registeredNewVersion = true;
     }
+    throwIfCancelled();
     const previewId = randomBytes(8).toString("hex");
     const rec = { previewId, project, ref, branch: ref, sha, pinnedSha: sha, pinnedAt, port, url, pid: child.pid, cfg, versionId, scratch: sc.path, repoRoot, startedAt: new Date().toISOString() };
     writeFileSync(pinPath, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, pinnedAt, versionId }, null, 2));
@@ -483,6 +495,9 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     rmSync(cfg, { force: true });
     cleanupScratch(repoRoot, sc.path);
     throw e;
+  } finally {
+    if (activeRegistered && activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
+    if (cancelSignal) cancelSignal.removeEventListener("abort", onParentAbort);
   }
 }
 

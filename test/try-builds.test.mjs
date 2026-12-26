@@ -631,3 +631,44 @@ test("H1: Godot mainline never falls through to vite on missing/symlink/dir proj
   git(badMainRoot, "commit", "-q", "-m", "chore: symlink mainline");
   assert.deepEqual(await listTryOptions({ project: "h1-bad", repoRoot: badMainRoot, home }), []);
 });
+
+test("startTryBuild stopped right as build completes refuses to publish preview state or pin", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-race-"));
+  const repoRoot = join(base, "repo");
+  const root = join(base, "scratch");
+  const home = join(base, "home");
+  const project = "race-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "feat: race base");
+  const scope = { project, repoRoot, home };
+
+  // Build hook returns normally, cancelling right after writing dist/index.html so the post-build
+  // publish checkpoints (waitReady / pin / version registration / stateFile) must observe the stop.
+  let enteredBuild;
+  const entered = new Promise(resolve => { enteredBuild = resolve; });
+  const cancelAtPublishBuild = async (cwd) => {
+    mkdirSync(join(cwd, "dist"), { recursive: true });
+    writeFileSync(join(cwd, "dist", "index.html"), "<!doctype html><head></head><h1>race</h1>");
+    enteredBuild();
+    await new Promise(resolve => setTimeout(resolve, 40));
+  };
+
+  const started = await startTryBuild({ ...scope, root, ref: "master", build: cancelAtPublishBuild });
+  await entered;
+  const stopRes = await stopTryBuild({ ...scope, root, ref: "master" });
+  assert.equal(stopRes.cancelled, true);
+  await started.done;
+
+  assert.equal(listPreviews(project, { home }).length, 0, "stopped preview must not be published");
+  assert.equal(existsSync(pinFile(project, "master", home)), false, "stopped preview must not leave a pin file");
+  const opts = await listTryOptions(scope);
+  assert.equal(opts[0]?.state, "ready", "stopped build returns cleanly to ready");
+});

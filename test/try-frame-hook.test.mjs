@@ -86,39 +86,61 @@ const source = readFileSync(new URL("../src/TryFrameStage.tsx", import.meta.url)
 const { code } = transformSync("TryFrameStage.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
 const logicHref = new URL("../src/shellV2TryMonitorLogic.ts", import.meta.url).href;
 
-async function loadUseTryFrameHref(runtime) {
+async function loadTryFrameStage(runtime) {
   const reactStub = `
     const rt = globalThis.__vsTryFrameHookRuntime;
     export const useState = (...a) => rt.hooks.useState(...a);
     export const useCallback = (...a) => rt.hooks.useCallback(...a);
     export const useMemo = (...a) => rt.hooks.useMemo(...a);
     export const useEffect = (...a) => rt.hooks.useEffect(...a);
+    export const useLayoutEffect = (...a) => rt.hooks.useEffect(...a);
     export const useRef = (v) => ({ current: v });
   `;
-  const relayStub = `export const isRelaySessionActive = () => Boolean(globalThis.__vsTryFrameRelay);`;
+  const relayStub = `
+    export const isRelaySessionActive = () => Boolean(globalThis.__vsTryFrameRelay);
+    export const hadRelaySession = () => Boolean(globalThis.__vsTryFrameRelaySeen);
+    export const isTryFrameUrl = (input, base) => {
+      try {
+        const u = new URL(String(input), base || "http://localhost/");
+        return /^\\/(?:__vibesquad\\/)?try-frame(?:\\/|$)/i.test(u.pathname.replace(/\\/{2,}/g, "/"));
+      } catch { return false; }
+    };
+  `;
+  const remoteSessionStub = `export const isRemote = () => Boolean(globalThis.__vsTryFrameRemote);`;
   const bridgeStub = `export const createTryRelayBridge = () => ({ destroy: () => {}, getStats: () => ({}) });`;
   const fetchStub = `export const DEFAULT_MAX_RELAY_REQUESTS = 6; export const createTryRelayRequestQueue = () => ({ acquire: async () => () => {}, run: (_k, _s, fn) => fn(), getStats: () => ({ active: 0, queued: 0, maxConcurrent: 6, maxObservedActive: 0 }) }); export const createTryRelayFetch = () => async () => ({ status: 200, headers: {}, body: null });`;
   const vaultStub = `
     export const createIndexedDbTrySaveStore = () => ({ delete: async () => {} });
-    export const createTrySaveHandler = () => ({ handleMessage: async () => {}, resetRateLimit: () => {} });
+    export const createTrySaveHandler = () => ({
+      handleMessage: async () => {},
+      resetRateLimit: () => {},
+      resetForReload: () => {},
+      beginReset: () => ({ commit: () => {}, rollback: () => {} }),
+    });
   `;
 
   globalThis.__vsTryFrameHookRuntime = runtime;
   globalThis.__vsTryFrameRelay = false;
+  globalThis.__vsTryFrameRelaySeen = false;
+  globalThis.__vsTryFrameRemote = false;
 
   const moduleCode = code
     .replace(/^\s*import\s+["']\.\/tryFrameStage\.css["'];?\s*$/m, "")
     .replace(/from "([^"]+)"/g, (_, specifier) => {
       if (specifier === "react") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(reactStub))}`;
       if (specifier === "./relayFetchShim") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(relayStub))}`;
+      if (specifier === "./remoteSession") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(remoteSessionStub))}`;
       if (specifier === "./tryRelayBridge") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(bridgeStub))}`;
       if (specifier === "./tryRelayFetch") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(fetchStub))}`;
       if (specifier === "./trySaveVault") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(vaultStub))}`;
       if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify(logicHref)}`;
       return `from ${JSON.stringify(import.meta.resolve(specifier))}`;
     });
-  const mod = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}#${Math.random()}`);
-  return mod.useTryFrameHref;
+  return await import(`data:text/javascript,${encodeURIComponent(moduleCode)}#${Math.random()}`);
+}
+
+async function loadUseTryFrameHref(runtime) {
+  return (await loadTryFrameStage(runtime)).useTryFrameHref;
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -301,4 +323,51 @@ test("useTryFrameHref keeps playing href mounted past expiry, refreshes on refre
   assert.equal(out.href, null);
   assert.equal(out.pending, false);
   assert.equal(out.relay, true);
+});
+
+test("Hub828 L4: TrySandboxedFrame fails closed (no iframe) if relay shim is missing/removed on a relay origin", async (t) => {
+  const realWindow = globalThis.window;
+  globalThis.window = { location: { href: "https://relay.example/", hostname: "relay.example" } };
+  const runtime = createHookRuntime();
+  t.after(() => {
+    runtime.unmount();
+    globalThis.window = realWindow;
+    delete globalThis.__vsTryFrameHookRuntime;
+    delete globalThis.__vsTryFrameRelay;
+    delete globalThis.__vsTryFrameRelaySeen;
+    delete globalThis.__vsTryFrameRemote;
+  });
+
+  const { shouldFailClosedTryFrame, TrySandboxedFrame } = await loadTryFrameStage(runtime);
+  const src = `/__vibesquad/try-frame/${"A".repeat(32)}/`;
+
+  // Pure decision helper checks
+  assert.equal(shouldFailClosedTryFrame({ src, relayActive: false, isRemoteBuild: true, relaySessionSeen: false, pageHref: "https://relay.example/" }), true);
+  assert.equal(shouldFailClosedTryFrame({ src, relayActive: false, isRemoteBuild: false, relaySessionSeen: true, pageHref: "https://relay.example/" }), true);
+  assert.equal(shouldFailClosedTryFrame({ src: "/__vibesquad/try-frame/short/", relayActive: true, isRemoteBuild: true, relaySessionSeen: true, pageHref: "https://relay.example/" }), true);
+  assert.equal(shouldFailClosedTryFrame({ src, relayActive: true, isRemoteBuild: true, relaySessionSeen: true, pageHref: "https://relay.example/" }), false);
+  assert.equal(shouldFailClosedTryFrame({ src, relayActive: false, isRemoteBuild: false, relaySessionSeen: false, pageHref: "http://127.0.0.1:4180/" }), false);
+  assert.equal(shouldFailClosedTryFrame({ src: "http://127.0.0.1:5173/", relayActive: false, isRemoteBuild: true, relaySessionSeen: true, pageHref: "https://relay.example/" }), false);
+
+  // Rendered element: remote build with shim missing -> unavailable div, NO iframe.
+  globalThis.__vsTryFrameRelay = false;
+  globalThis.__vsTryFrameRemote = true;
+  globalThis.__vsTryFrameRelaySeen = false;
+  const remoteNoShim = TrySandboxedFrame({ src, title: "Build" });
+  assert.equal(remoteNoShim.type, "div");
+  assert.equal(remoteNoShim.props["data-relay-state"], "unavailable");
+
+  // Rendered element: non-remote build after shim was uninstalled -> unavailable div, NO iframe.
+  globalThis.__vsTryFrameRemote = false;
+  globalThis.__vsTryFrameRelaySeen = true;
+  const uninstalledShim = TrySandboxedFrame({ src, title: "Build" });
+  assert.equal(uninstalledShim.type, "div");
+  assert.equal(uninstalledShim.props["data-relay-state"], "unavailable");
+
+  // Rendered element: normal LAN session (never remote, never had relay shim) -> renders DirectTrySandboxedFrame.
+  globalThis.__vsTryFrameRemote = false;
+  globalThis.__vsTryFrameRelaySeen = false;
+  const lanFrame = TrySandboxedFrame({ src, title: "Build" });
+  assert.equal(typeof lanFrame.type, "function");
+  assert.equal(lanFrame.type.name, "DirectTrySandboxedFrame");
 });

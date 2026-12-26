@@ -526,3 +526,110 @@ test("L1: compare window unload notifies callback without revoking main window s
   assert.equal(await handler.handleMessage({ source: mainWin, data: { vsTrySave: 1, op: "put", saveToken: mainToken, kv: { ok: "1" } } }), "saved");
   assert.equal(store.data.get("proj-cmp").kv.ok, "1");
 });
+
+test("Hub761/762: non-opaque origin is refused on save load and put", async () => {
+  const store = makeMemoryStore();
+  await store.put("proj-origin", { updatedAt: 1, kv: { secret: "keep" }, files: {} });
+  const win = makeFakeWindow();
+  const handler = createTrySaveHandler({
+    projectId: "proj-origin",
+    store,
+    getMainWindow: () => win,
+    requireSaveToken: false,
+  });
+
+  // Navigated off sandboxed try-frame origin (non-"null" origin) -> load and put both refused.
+  assert.equal(await handler.handleMessage({ source: win, origin: "https://evil.example", data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(await handler.handleMessage({ source: win, origin: "http://127.0.0.1:4180", data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(win.sent.length, 0, "non-opaque origin must never receive hydrated data");
+
+  // Opaque "null" origin loads normally.
+  assert.equal(await handler.handleMessage({ source: win, origin: "null", data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  assert.equal(win.sent.length, 1);
+
+  // Put from non-opaque origin is dropped.
+  assert.equal(await handler.handleMessage({ source: win, origin: "https://evil.example", data: { vsTrySave: 1, op: "put", kv: { secret: "pwned" } } }), "dropped");
+  assert.equal(store.data.get("proj-origin").kv.secret, "keep");
+
+  // Put from opaque "null" origin succeeds.
+  assert.equal(await handler.handleMessage({ source: win, origin: "null", data: { vsTrySave: 1, op: "put", kv: { secret: "updated" } } }), "saved");
+  assert.equal(store.data.get("proj-origin").kv.secret, "updated");
+});
+
+test("Hub767: beginReset blocks writes during delete and after commit until the reset frame loads", async () => {
+  const store = makeMemoryStore();
+  await store.put("proj-reset", { updatedAt: 1, kv: { score: "99" }, files: {} });
+  const oldWin = makeFakeWindow();
+  const newWin = makeFakeWindow();
+  let activeWin = oldWin;
+  let clock = 100_000;
+
+  const handler = createTrySaveHandler({
+    projectId: "proj-reset",
+    store,
+    getMainWindow: () => activeWin,
+    requireSaveToken: true,
+    now: () => clock,
+  });
+
+  // Initial frame hydrates and saves.
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const oldToken = oldWin.sent.at(-1).msg.saveToken;
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "100" } } }), "saved");
+
+  // Failed reset rolls back cleanly so the live frame keeps working.
+  const failedReset = handler.beginReset();
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "during-fail" } } }), "dropped");
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "load" } }), "dropped");
+  failedReset.rollback();
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "101" } } }), "saved");
+  assert.equal(store.data.get("proj-reset").kv.score, "101");
+
+  // Successful reset deletes storage and keeps writes blocked until the new frame finishes loading.
+  const reset = handler.beginReset();
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "during-delete" } } }), "dropped");
+  await store.delete("proj-reset");
+  reset.commit();
+
+  // Stale old-frame write (e.g. pagehide) right after delete is strictly dropped.
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: oldWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "stale-after-reset" } } }), "dropped");
+  assert.equal(store.data.has("proj-reset"), false);
+
+  // Even a new frame cannot write before sending op:load.
+  activeWin = newWin;
+  assert.equal(await handler.handleMessage({ source: newWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: oldToken, kv: { score: "too-early" } } }), "dropped");
+  assert.equal(store.data.has("proj-reset"), false);
+
+  // Once the reset frame loads, it receives an empty save and a fresh token that allows writes immediately.
+  assert.equal(await handler.handleMessage({ source: newWin, origin: "null", data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  assert.deepEqual(newWin.sent.at(-1).msg.kv, {});
+  const newToken = newWin.sent.at(-1).msg.saveToken;
+  assert.notEqual(newToken, oldToken);
+  assert.equal(await handler.handleMessage({ source: newWin, origin: "null", data: { vsTrySave: 1, op: "put", saveToken: newToken, kv: { score: "1" } } }), "saved");
+  assert.equal(store.data.get("proj-reset").kv.score, "1");
+});
+
+test("Hub767: resetForReload drops an in-flight pre-reset load", async () => {
+  const baseStore = makeMemoryStore();
+  await baseStore.put("proj-inflight-reset", { updatedAt: 1, kv: { old: "yes" }, files: {} });
+  let releaseGet;
+  const store = {
+    get: async (k) => {
+      await new Promise((resolve) => { releaseGet = resolve; });
+      return baseStore.get(k);
+    },
+    put: (k, v) => baseStore.put(k, v),
+    delete: (k) => baseStore.delete(k),
+  };
+  const win = makeFakeWindow();
+  const handler = createTrySaveHandler({ projectId: "proj-inflight-reset", store, getMainWindow: () => win });
+
+  const pendingLoad = handler.handleMessage({ source: win, origin: "null", data: { vsTrySave: 1, op: "load" } });
+  handler.resetForReload();
+  releaseGet();
+  assert.equal(await pendingLoad, "dropped");
+  assert.equal(win.sent.length, 0, "stale pre-reset load must not hydrate");
+});
