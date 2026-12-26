@@ -48,6 +48,7 @@ for (const theme of ["dark", "light"]) {
           return route.fulfill({ json: { ok: true, teams: registry, folders, revision: "test" } });
         }
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
+        case "/__vibesquad/runner/status": return route.fulfill({ json: { enabled: true } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
         case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: activeDecisions, agentsOk: true } });
         case "/__vibesquad/return":
@@ -64,7 +65,7 @@ for (const theme of ["dark", "light"]) {
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"})); window.EventSource = class { constructor() { this.readyState = 1; setTimeout(() => { if (this.readyState === 2) return; this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) }); }, 0); } close() { this.readyState = 2; } };`,
         defaultTimeout: 10_000,
       });
       const home = page.getByTestId("boring-home-view");

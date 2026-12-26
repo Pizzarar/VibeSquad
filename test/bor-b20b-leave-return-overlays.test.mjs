@@ -312,11 +312,13 @@ for (const theme of ["dark", "light"]) {
 
           landing = await openPage({
             ...options,
+            initScript: `${options.initScript}; window.EventSource = class { constructor() { this.readyState = 1; setTimeout(() => { if (this.readyState === 2) return; this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) }); }, 0); } close() { this.readyState = 2; } };`,
             url: baseUrl + "/",
             routes: null,
             routeHandlers: [
               [/\/(api|__vibesquad)\//, route => route.fulfill({ status: 404, json: {} })],
               ...options.routeHandlers,
+              ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
             ],
           });
           page = landing.page;
