@@ -318,7 +318,7 @@ export function PhoneDeployCard(props: {
 
   const cardRef = useRef<HTMLElement | null>(null);
   const branchInputRef = useRef<HTMLInputElement | null>(null);
-  const errorTitleRef = useRef<HTMLElement | null>(null);
+  const errorTitleRef = useRef<HTMLHeadingElement | null>(null);
   const progressRef = useRef<HTMLDivElement | null>(null);
   const doneRef = useRef<HTMLDivElement | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
