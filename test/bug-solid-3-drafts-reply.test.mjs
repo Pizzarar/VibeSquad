@@ -370,6 +370,32 @@ test("ContextAnswerForm: fromChat success clears an older draft held for that re
   assert.equal(walk(reopened, (n) => n.type === "textarea")[0].props.value, "", "older draft must be cleared after fromChat success");
 });
 
+test("ContextAnswerForm: failed mounted send shows 'Not sent, your text is kept.' before raw error", async () => {
+  const storage = makeStorage();
+  const page = await loadContextFormWithChat(storage);
+  globalThis.__foldReady = false;
+  const answer = {
+    requestId: 8,
+    agentId: "agent-err",
+    question: "Retry?",
+    send: async () => { throw new Error("runner offline"); },
+  };
+  const h = makeHookHarness();
+  globalThis.__h = h;
+  const render = () => { h.begin(); const t = page.form.AnswerForm({ answer }); h.flushEffects(); return t; };
+
+  let tree = render();
+  walk(tree, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "Keep me" } });
+  tree = render();
+  walk(tree, (n) => n.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = render();
+  const alert = walk(tree, (n) => n.props?.role === "alert")[0];
+  assert.ok(alert, "expected role=alert on failed send");
+  assert.equal(alert.props.children, "Not sent, your text is kept. runner offline");
+  assert.equal(walk(tree, (n) => n.type === "textarea")[0].props.value, "Keep me");
+});
+
 test("idea-2605: PinGrid QuickReply sends once on same-tick double submit and keeps text on failure after unmount", async () => {
   const storage = makeStorage();
   setupGlobals(storage);

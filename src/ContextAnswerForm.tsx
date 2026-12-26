@@ -114,7 +114,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
       const message = failure instanceof Error ? failure.message : String(failure);
       if (via !== undefined) addOneChatReceipt(via, `${CHIP_LABEL} · not sent (${message}): ${preview(reply)}`, "err");
       if (mounted.current) {
-        setError(message);
+        setError(message ? `Not sent, your text is kept. ${message}` : "Not sent, your text is kept.");
         if (via !== undefined) giveBack(reply);
       } else {
         const cur = getMemoryDraft(answer);
