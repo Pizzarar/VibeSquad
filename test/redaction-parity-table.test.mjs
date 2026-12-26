@@ -162,14 +162,14 @@ const CASES = [
   ["ok password reset", "password reset requested", null, "KKK"],
   ["ok xai reason codes", "xai-budget-exhausted xai-no-budget xai-model-unpriced xai-spend-unknown xai-usage-unavailable", null, "KKK"],
   // R5 H1 / array-split / L1 / L2 / audit cases
-  ["r5 H1 spawnargs eq", "spawnargs: [ 'auth', 'login', '--token=Qx7Rv2Lm9Tp4Zw' ]", "Qx7Rv2Lm9Tp4Zw", "HHH"],
-  ["r5 H1 Args eq", '"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]', "Qx7Rv2Lm9Tp4Zw", "HHH"],
-  ["r5 H1 Args eq keeps port", '"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]', null, "---"],
-  ["r5 H1 array sq", "['--token', 'Qx7Rv2Lm9Tp4Zw']", "Qx7Rv2Lm9Tp4Zw", "HHH"],
-  ["r5 H1 array dq", '["--password","Qx7Rv2Lm9Tp4Zw"]', "Qx7Rv2Lm9Tp4Zw", "HHH"],
+  ["r5 H1 spawnargs eq", "spawnargs: [ 'auth', 'login', '--token=Qx7Rv2Lm9Tp4Zw' ]", "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+  ["r5 H1 Args eq", '"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+  ["r5 H1 Args eq keeps port", '"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]', null, "---"], // gitleaks:allow
+  ["r5 H1 array sq", "['--token', 'Qx7Rv2Lm9Tp4Zw']", "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+  ["r5 H1 array dq", '["--password","Qx7Rv2Lm9Tp4Zw"]', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
   ["r5 H1 array esc", '[\\"--api-key\\",\\"Qx7Rv2Lm9Tp4Zw\\"]', "Qx7Rv2Lm9Tp4Zw", "HHH"],
   ["r5 H1 array chain", "['--token', '--password', 'Qx7Rv2Lm9Tp4Zw']", "Qx7Rv2Lm9Tp4Zw", "HHH"],
-  ["r5 H1 access-token flag", '["--access-token=Qx7Rv2Lm9Tp4Zw", "--port=80"]', "Qx7Rv2Lm9Tp4Zw", "HHH"],
+  ["r5 H1 access-token flag", '["--access-token=Qx7Rv2Lm9Tp4Zw", "--port=80"]', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
   ["r5 L1 jwt _sk-", tok("eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJf_", "sk", "-ABCDEFGH1234567890.fakesig12345"), "fakesig12345", "HHH"],
   ["r5 L1 jwt -sk-", tok("eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJmb28-", "sk", "-ABCDEFGH1234567890.fakesig12345"), "fakesig12345", "HHH"],
   ["r5 L2 ya29", tok("ya29", ".a0AfH6SMBxFAKEfake123456"), "a0AfH6SMBxFAKEfake123456", "HHH"],
@@ -581,13 +581,13 @@ const PARITY_CALLERS = [
 test("Solid298 regression cases (H1, M1, L1-L6) hide every secret fragment and preserve URL/email boundaries", () => {
   const mustHideAll = [
     // H1: quoted Cookie / Set-Cookie values across all three callers
-    ["H1 cookie dq", 'Cookie: a=b; token="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"],
-    ["H1 cookie sq", "Cookie: a=b; token='Qx7Rv2Lm9Tp4Zw'", "Qx7Rv2Lm9Tp4Zw", "HHH"],
-    ["H1 cookie session_token dq", 'Cookie: session_token="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"],
+    ["H1 cookie dq", 'Cookie: a=b; token="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+    ["H1 cookie sq", "Cookie: a=b; token='Qx7Rv2Lm9Tp4Zw'", "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+    ["H1 cookie session_token dq", 'Cookie: session_token="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
     ["H1 cookie sid dq", 'Cookie: sid="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"],
     ["H1 set-cookie dq semi", 'Set-Cookie: sid="Qx7Rv2;Lm9Tp4Zw"; Path=/; HttpOnly', "Qx7Rv2;Lm9Tp4Zw", "HHH"],
-    ["H1 set-cookie sq", "Set-Cookie: session_token='Qx7Rv2Lm9Tp4Zw'; Path=/", "Qx7Rv2Lm9Tp4Zw", "HHH"],
-    ["H1 cookie unclosed dq", 'Cookie: token="Qx7Rv2Lm9Tp4Zw', "Qx7Rv2Lm9Tp4Zw", "HHH"],
+    ["H1 set-cookie sq", "Set-Cookie: session_token='Qx7Rv2Lm9Tp4Zw'; Path=/", "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
+    ["H1 cookie unclosed dq", 'Cookie: token="Qx7Rv2Lm9Tp4Zw', "Qx7Rv2Lm9Tp4Zw", "HHH"], // gitleaks:allow
     ["H1 cookie tab sep", 'Cookie:\tsid="Qx7Rv2Lm9Tp4Zw"', "Qx7Rv2Lm9Tp4Zw", "HHH"],
     // M1: URL password with raw "@"
     ["M1 url raw @", `git clone ${URL_HTTPS}x-access-token:Qx7Rv2@Lm9Tp4Zw@github.com/o/r`, "Qx7Rv2@Lm9Tp4Zw", "HHH"],
@@ -997,11 +997,11 @@ test("boundary grid: every secret rule x 21 left contexts x matching right conte
 
   // Verify --port=80 survives next to redacted --api-key= and --token=.
   const argsOut = [
-    redactStderr('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'),
-    redactRosterText('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'),
-    redactErrorSecrets('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'),
-    redactRosterText('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw","--port=80"]'),
-    redactErrorSecrets('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw","--port=80"]'),
+    redactStderr('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'), // gitleaks:allow
+    redactRosterText('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'), // gitleaks:allow
+    redactErrorSecrets('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw", "--port=80"]'), // gitleaks:allow
+    redactRosterText('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw","--port=80"]'), // gitleaks:allow
+    redactErrorSecrets('"Args": ["--api-key=Qx7Rv2Lm9Tp4Zw","--port=80"]'), // gitleaks:allow
   ];
   for (const out of argsOut) {
     assert.ok(out.includes("--port=80"), `lost --port=80 in ${JSON.stringify(out)}`);
