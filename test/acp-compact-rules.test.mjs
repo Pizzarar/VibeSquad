@@ -464,7 +464,7 @@ test("M1: failed resume followed by /compact keeps history recap primer on synth
   }
 });
 
-test("L2: late or repeated completed marker in a normal turn does not emit a second compacted event or re-arm rules; real auto compaction still works", async () => {
+test("L2: late or repeated completed marker in a normal turn suppresses the second compacted event but still re-arms rules; real auto compaction still works", async () => {
   const { runner, prompts } = makeHarness("opencode", [
     (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
     // Manual /compact turn with completed marker.
@@ -479,7 +479,7 @@ test("L2: late or repeated completed marker in a normal turn does not emit a sec
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     },
-    // Clean normal turn (no re-armed rules, also ignores a late manual marker).
+    // Follow-up turn still gets re-armed rules (even though the repeated/late markers suppressed the event).
     (c, m) => {
       upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
       c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
@@ -515,8 +515,8 @@ test("L2: late or repeated completed marker in a normal turn does not emit a sec
   assert.equal(prompts[0], `${RULES}\n\nt1`);
   assert.equal(prompts[1], "/compact");
   assert.equal(prompts[2], `${RULES}\n\nafter compact`);
-  assert.equal(prompts[3], "normal clean");
-  assert.equal(prompts[4], "real auto 1");
+  assert.equal(prompts[3], `${RULES}\n\nnormal clean`);
+  assert.equal(prompts[4], `${RULES}\n\nreal auto 1`);
   assert.equal(prompts[5], `${RULES}\n\nafter auto 1 + real auto 2`);
   assert.equal(prompts[6], `${RULES}\n\nafter auto 2`);
   const compEvents = runner.timeline(id).filter((e) => e.type === "compacted");

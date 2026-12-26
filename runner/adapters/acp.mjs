@@ -578,7 +578,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactStarted = true;
                 compactReArmed = false;
               } else if (c?.status === 'completed' && !compactSeen) {
-                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) break;
+                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) {
+                  if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+                  break;
+                }
                 compactSeen = true;
                 compactStarted = false;
                 compactReArmed = true;
