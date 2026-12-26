@@ -1041,3 +1041,122 @@ test("idea-3723: API omits gitStatus when fresh and sends it when stale; default
   assert.equal(typeof staleBody.gitStatus?.asOf, "string");
   if (entry.fetchInFlight) await entry.fetchInFlight;
 });
+
+test("idea-3724 (1): loadPromiseGitInfo triggers background fetch even when refs/remotes/origin/master is missing", async (t) => {
+  const repo = makeGitRepo(t);
+  const promises = [makePromise()];
+  const cache = createTimelinePromisesGitCache();
+  let fetchCalls = 0;
+  let resolveFetch;
+  const fetchFn = () => {
+    fetchCalls++;
+    return new Promise((res) => { resolveFetch = res; });
+  };
+
+  let refSha = null;
+  const clock = Date.parse("2026-12-26T10:00:00.000Z");
+  const r1 = await loadPromiseGitInfo(repo, promises, {
+    gitFn: async () => "",
+    gitCache: cache,
+    now: () => clock,
+    fetchFn,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => null,
+    hasOriginRemoteFn: () => true,
+  });
+  assert.equal(fetchCalls, 1, "missing origin/master must still trigger background fetch");
+  assert.equal(r1.mergeTicks.size, 0);
+  assert.equal(r1.lastChangeByPathKey.size, 0);
+
+  // Concurrent read while fetch is in flight does not start a duplicate fetch.
+  await loadPromiseGitInfo(repo, promises, {
+    gitFn: async () => "",
+    gitCache: cache,
+    now: () => clock,
+    fetchFn,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => null,
+    hasOriginRemoteFn: () => true,
+  });
+  assert.equal(fetchCalls, 1);
+
+  resolveFetch(true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Once the fetch populates origin/master, the next read loads commits and is fresh.
+  refSha = "d".repeat(40);
+  const r2 = await loadPromiseGitInfo(repo, promises, {
+    gitFn: async (_cwd, args) => (args.includes("--merges") ? `\x1e${refSha}\x1f2026-12-26T09:59:00Z\x1fdemo/beta/b1\x1f` : ""),
+    gitCache: cache,
+    now: () => clock + 1_000,
+    fetchFn,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => null,
+    hasOriginRemoteFn: () => true,
+  });
+  assert.equal(fetchCalls, 1, "rate limit carried over from missing-ref fetch");
+  assert.equal(r2.gitStatus, null);
+  assert.equal(r2.mergeTicks.get("demo/beta/b1")?.commit, refSha);
+});
+
+test("idea-3724 (2): packed-refs mtime does not count as origin/master fetch time", (t) => {
+  const repo = makeGitRepo(t);
+  const sha = git(repo, ["rev-parse", "refs/remotes/origin/master"]);
+  // Pack refs so only packed-refs holds refs/remotes/origin/master (no loose ref, no FETCH_HEAD).
+  git(repo, ["pack-refs", "--all"]);
+  const gitDir = path.join(repo, ".git");
+  rmSync(path.join(gitDir, "FETCH_HEAD"), { force: true });
+  assert.equal(
+    readOriginRefFreshnessMs(repo, sha),
+    null,
+    "packed-refs mtime must not be reported as origin/master fetch freshness",
+  );
+});
+
+test("idea-3724 (3): background fetch is keyed by git common dir across linked worktrees", async (t) => {
+  const repo = makeGitRepo(t);
+  const wt = path.join(TEST_TMP_ROOT, `wt-3724-${process.pid}-${Date.now()}`);
+  t.after(() => {
+    try { git(repo, ["worktree", "remove", "--force", wt]); } catch {}
+    rmSync(wt, { recursive: true, force: true });
+  });
+  git(repo, ["worktree", "add", "--detach", wt, "HEAD"]);
+
+  const promises = [makePromise()];
+  const cache = createTimelinePromisesGitCache();
+  const sha = git(repo, ["rev-parse", "refs/remotes/origin/master"]);
+  let clock = Date.parse("2026-12-26T10:00:00.000Z");
+  const oldRefMs = clock - GIT_STALE_AFTER_MS - 60_000;
+  let fetchCalls = 0;
+  let resolveFetch;
+  const fetchFn = () => {
+    fetchCalls++;
+    return new Promise((res) => { resolveFetch = res; });
+  };
+  const baseOpts = {
+    gitFn: async () => "",
+    gitCache: cache,
+    now: () => clock,
+    fetchFn,
+    readRefShaFn: () => sha,
+    readRefFreshnessMsFn: () => oldRefMs,
+    hasOriginRemoteFn: () => true,
+  };
+
+  // First worktree triggers the fetch.
+  await loadPromiseGitInfo(repo, promises, baseOpts);
+  assert.equal(fetchCalls, 1);
+
+  // Linked worktree sharing the same common dir must NOT start a second fetch while in flight.
+  await loadPromiseGitInfo(wt, promises, baseOpts);
+  assert.equal(fetchCalls, 1, "linked worktree must share in-flight fetch via git common dir");
+
+  // After fetch succeeds, the linked worktree sees the fresh state and respects the shared rate limit.
+  resolveFetch(true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const rWt = await loadPromiseGitInfo(wt, promises, { ...baseOpts, now: () => clock + 1_000 });
+  assert.equal(fetchCalls, 1, "linked worktree must share fetch rate limit via git common dir");
+  assert.equal(rWt.gitStatus, null, "linked worktree must see lastFetchOkAt from shared fetch state");
+});
