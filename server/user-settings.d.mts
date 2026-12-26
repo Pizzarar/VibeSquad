@@ -15,3 +15,15 @@ export function readJsonFileWithBom(
   filePath: string,
   opts?: { label?: string; fallback?: any; recordWarning?: boolean; rewriteBom?: boolean; rewriteIfBom?: boolean },
 ): { ok: boolean; exists: boolean; data: any; value: any; error: string | null; hadBom: boolean };
+export function backupDamagedJsonFile(filePath: string): string | null;
+export function readJsonFileStrict(
+  filePath: string,
+  opts?: {
+    label?: string;
+    validate?: ((data: any) => boolean) | null;
+    code?: string;
+    backup?: boolean;
+    recordWarning?: boolean;
+    rewriteBom?: boolean;
+  },
+): { exists: boolean; data: any; hadBom: boolean };
