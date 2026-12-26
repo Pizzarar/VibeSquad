@@ -11,7 +11,7 @@ import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
 import {
   agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
   markKeepRef, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
-  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, TryHitError,
+  selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, stopTryOption, tagTryPoint, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
 import { TrySandboxedFrame, useTryFrameHref, useTrySaveVault } from "./TryFrameStage";
@@ -242,10 +242,14 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         {close && <button type="button" onClick={close}>Close Try</button>}
       </header>
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
-      {frameTarget.relay && <p className="shell-v2-try-feedback" role="status">{TRY_RELAY_UNAVAILABLE_MESSAGE}</p>}
+      {frameTarget.relay && !frameTarget.pending && !frameHref && (
+        <p className="shell-v2-try-feedback" role="status">
+          Couldn't open this build from here. <button type="button" onClick={frameTarget.retry}>Try again</button>
+        </p>
+      )}
       <div className="shell-v2-try-stage">
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
-          {frameHref && <TrySandboxedFrame key={revision} src={frameHref} title={build.label} inert={tagging} />}
+          {frameHref && <TrySandboxedFrame key={revision} src={frameHref} title={build.label} inert={tagging} expiresAt={frameTarget.expiresAt} onRetry={frameTarget.retry} />}
           {tagging && !sending && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
             aria-label="Tag a preview spot, or press Enter to tag the center"
             onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); } }} />}
@@ -978,15 +982,15 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             </>}
           </div>}
           {!loads && <div className="try-mock-elsewhere" role="status">
-            <p>{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
-            {!frameTarget.relay && <button type="button" className="mock-b2" onClick={() => { frameTarget.retry(); refresh(); }}>Try again</button>}
+            <p>{frameTarget.relay ? "Couldn't open this build from here. Check your connection and try again." : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
+            <button type="button" className="mock-b2" onClick={() => { frameTarget.retry(); refresh(); }}>Try again</button>
           </div>}
           {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} search={branchSearch} onSearch={onBranchSearch} onStart={item => void onStart(item)} onStop={item => void onStop(item)}
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>
               {frameTarget.href && <TrySandboxedFrame frameRef={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to, frameTarget.href)} title={build.label}
-                inert={holding} onLoad={() => {
+                inert={holding} expiresAt={frameTarget.expiresAt} onRetry={frameTarget.retry} onLoad={() => {
                   setSession(current => current.startedAt ? current : { ...current, startedAt: Date.now() });
                   if (sent.to) tell({ scroll: sent.to.scroll });
                 }} />}
@@ -1028,7 +1032,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               {compare && previous && <span className="try-mock-side">This build</span>}
             </div>
             {compare && previous && <div className="try-mock-screen" data-last="" data-phone={phone || undefined}>
-              {previousTarget.href && <TrySandboxedFrame frameRef={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} />}
+              {previousTarget.href && <TrySandboxedFrame frameRef={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} expiresAt={previousTarget.expiresAt} onRetry={previousTarget.retry} />}
               <span className="try-mock-side">Last build</span>
             </div>}
           </div>

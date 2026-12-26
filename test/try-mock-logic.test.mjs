@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  buildKeepRef, defaultMarkText, fetchTryFrameLink, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, formatPlayed, isLoopbackHref, isTryFrameEntryValid, keepTry, landedInBuild, listTryBuilds, markKeepRef, nextTryFrameCacheState, readTryMarks,
-  reopenTryMark, resolveTryFrameLink, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, shouldFetchTryFrame, stillCrop, stopTryOption, tagTryPoint, TRY_FRAME_EXPIRY_MARGIN_MS, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
+  buildKeepRef, decideRelayPlayTransition, defaultMarkText, extractTryFrameBasePath, fetchTryFrameLink, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions,
+  formatPlayed, formatRelayMegabytes, formatRelayProgress, isLoopbackHref, isRelayConnectionError, isRelayConnectionHttpStatus, isRelayTransferFailure,
+  isTryFrameEntryValid, keepTry,
+  landedInBuild, listTryBuilds, markKeepRef, nextTryFrameCacheState, parseTryBuildSizeFromHtml, probeTryBuildSize,
+  probeTrySandboxAvailable, readTryMarks, reopenTryMark, resolveTryFrameLink, resolveTryFrameUrl, sendTryHit, shapeFromDrag,
+  shapeSpot, shouldFetchTryFrame, stillCrop, stopTryOption, tagTryPoint, TRY_FRAME_EXPIRY_MARGIN_MS, TRY_RELAY_LARGE_BUILD_BYTES,
+  TRY_RELAY_STALL_MS, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -246,7 +252,7 @@ test("stopTryOption posts stop: true and surfaces plain errors", async () => {
   );
 });
 
-test("resolveTryFrameUrl does not mint in relay mode and returns relay status for loopback builds", async () => {
+test("resolveTryFrameUrl mints in relay mode and never falls back to loopback", async () => {
   const { signal } = new AbortController();
   const loopbackBuild = { versionId: "pv_aaaaaa", label: "Build A", href: "http://127.0.0.1:4199/" };
   const externalBuild = { versionId: "pv_bbbbbb", label: "Build B", href: "https://preview.example/b" };
@@ -256,29 +262,83 @@ test("resolveTryFrameUrl does not mint in relay mode and returns relay status fo
     return Response.json({ ok: true, url: "/__vibesquad/try-frame/tok123/" });
   };
 
-  assert.match(TRY_RELAY_UNAVAILABLE_MESSAGE, /relay/i);
+  assert.equal(TRY_RELAY_UNAVAILABLE_MESSAGE, "Couldn't open this build from here.");
+  assert.doesNotMatch(TRY_RELAY_UNAVAILABLE_MESSAGE, /\b(relay|sandbox|sandboxed)\b/i);
   assert.deepEqual(
     await resolveTryFrameUrl("Studio", loopbackBuild, "relay.example", signal, { relay: true, request: fakeFetch }),
-    { href: null, reason: "relay" },
+    { href: "/__vibesquad/try-frame/tok123/", reason: "ok" },
   );
-  assert.equal(calls, 0, "relay mode must never mint a try-frame token");
+  assert.equal(calls, 1, "relay mode mints a try-frame token for /try-sandbox");
+
+  assert.deepEqual(
+    await resolveTryFrameUrl("Studio", loopbackBuild, "127.0.0.1", signal, { relay: true, request: async () => new Response(null, { status: 404 }) }),
+    { href: null, reason: "unavailable" },
+  );
 
   assert.deepEqual(
     await resolveTryFrameUrl("Studio", externalBuild, "relay.example", signal, { relay: true, request: fakeFetch }),
     { href: "https://preview.example/b", reason: "ok" },
   );
-  assert.equal(calls, 0);
+  assert.equal(calls, 1);
 
   assert.deepEqual(
     await resolveTryFrameUrl("Studio", loopbackBuild, "phone.example", signal, { relay: false, request: fakeFetch }),
     { href: "/__vibesquad/try-frame/tok123/", reason: "ok" },
   );
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 
   assert.deepEqual(
     await resolveTryFrameUrl("Studio", loopbackBuild, "phone.example", signal, { relay: false, request: async () => new Response(null, { status: 404 }) }),
     { href: null, reason: "unavailable" },
   );
+});
+
+test("relay progress formatting, size probing, sandbox probe, and connection error helpers", async () => {
+  const { signal } = new AbortController();
+  assert.equal(TRY_RELAY_LARGE_BUILD_BYTES, 25 * 1024 * 1024);
+  assert.equal(extractTryFrameBasePath("/__vibesquad/try-frame/abcdefghijklmnopqrstuvwxyz012345/level2"), "/__vibesquad/try-frame/abcdefghijklmnopqrstuvwxyz012345");
+  assert.equal(extractTryFrameBasePath("https://example.com/"), null);
+  assert.equal(formatRelayMegabytes(38 * 1024 * 1024), "38 MB");
+  assert.equal(formatRelayProgress(12 * 1024 * 1024, 86 * 1024 * 1024), "12 of 86 MB");
+  assert.equal(formatRelayProgress(12 * 1024 * 1024, null), "12 MB");
+
+  const godotHtml = `<script>const GODOT_CONFIG = {"fileSizes":{"index.pck":29112,"index.wasm":39514754}};</script>`;
+  assert.deepEqual(parseTryBuildSizeFromHtml(godotHtml), { knownBytes: 39543866, assetPaths: [] });
+
+  const viteHtml = `<link rel="stylesheet" href="/assets/app.css"><script type="module" src="/assets/index.js"></script><script src="https://evil.example/a.js"></script>`;
+  assert.deepEqual(parseTryBuildSizeFromHtml(viteHtml), { knownBytes: null, assetPaths: ["assets/index.js", "assets/app.css"] });
+
+  assert.equal(await probeTrySandboxAvailable(signal, async () => new Response(null, { status: 200 })), "ok");
+  assert.equal(await probeTrySandboxAvailable(signal, async () => new Response(null, { status: 404 })), "unavailable");
+  assert.equal(await probeTrySandboxAvailable(signal, async () => new Response(null, { status: 503 })), "unavailable");
+  assert.equal(await probeTrySandboxAvailable(signal, async () => { throw new TypeError("Failed to fetch"); }), "error");
+
+  const probedGodot = await probeTryBuildSize("/__vibesquad/try-frame/tok123", signal, async (url) => {
+    assert.equal(url, "/__vibesquad/try-frame/tok123/index.html");
+    return new Response(godotHtml, { status: 200, headers: { "content-type": "text/html" } });
+  });
+  assert.equal(probedGodot.status, "ok");
+  assert.equal(probedGodot.totalBytes, 39543866 + godotHtml.length);
+
+  const headCalls = [];
+  const probedVite = await probeTryBuildSize("/__vibesquad/try-frame/tok123", signal, async (url, init) => {
+    if (init?.method === "HEAD") {
+      headCalls.push(url);
+      return new Response(null, { status: 200, headers: { "content-length": "1024" } });
+    }
+    return new Response(viteHtml, { status: 200 });
+  });
+  assert.equal(headCalls.length, 2);
+  assert.equal(probedVite.status, "ok");
+  assert.equal(probedVite.totalBytes, viteHtml.length + 2048);
+
+  const expired = await probeTryBuildSize("/__vibesquad/try-frame/tok123", signal, async () => new Response(null, { status: 404 }));
+  assert.deepEqual(expired, { status: "expired" });
+
+  assert.equal(isRelayConnectionError(new DOMException("aborted", "AbortError")), false);
+  assert.equal(isRelayConnectionError(new TypeError("Failed to fetch")), true);
+  assert.equal(isRelayConnectionError(new Error("relay closed mid-response")), true);
+  assert.equal(isRelayConnectionError(new Error("reconnect timed out")), true);
 });
 
 test("try-frame cache helpers reuse valid links, avoid caching failures, and refresh expired links", async () => {
@@ -342,4 +402,175 @@ test("try-frame cache helpers reuse valid links, avoid caching failures, and ref
   // 4. Missing expiresAt (legacy / local fallback) stays valid until explicit retry.
   const noExpiry = nextTryFrameCacheState(key, `${key}:0:0`, { href: "http://127.0.0.1:4199/", expiresAt: null }, t0);
   assert.equal(isTryFrameEntryValid(noExpiry.resolved, key, t0 + 24 * 60 * 60_000), true);
+});
+
+test("Major 1 helpers: play transition never treats dropped or stalled downloads as playing", () => {
+  const MB = 1024 * 1024;
+  assert.equal(TRY_RELAY_STALL_MS, 20_000);
+
+  // HTTP statuses
+  assert.equal(isRelayConnectionHttpStatus(502), true);
+  assert.equal(isRelayConnectionHttpStatus(503), true);
+  assert.equal(isRelayConnectionHttpStatus(504), true);
+  assert.equal(isRelayConnectionHttpStatus(404), false);
+  assert.equal(isRelayConnectionHttpStatus(200), false);
+  assert.equal(isRelayConnectionHttpStatus(206), false);
+  assert.equal(isRelayConnectionHttpStatus(401), false);
+  assert.equal(isRelayConnectionHttpStatus(403), false);
+
+  // Transfer error classification: transport aborts/timeouts fail; caller/parent/size-confirm aborts do not.
+  assert.equal(isRelayTransferFailure(new TypeError("Failed to fetch")), true);
+  assert.equal(isRelayTransferFailure(new DOMException("transport aborted", "AbortError")), true);
+  assert.equal(isRelayTransferFailure(new DOMException("timed out", "TimeoutError")), true);
+  assert.equal(isRelayTransferFailure(new DOMException("cancelled", "AbortError"), { requestAborted: true }), false);
+  assert.equal(isRelayTransferFailure(new TypeError("Failed to fetch"), { requestAborted: true }), false);
+  assert.equal(isRelayTransferFailure(new TypeError("Failed to fetch"), { parentAborted: true }), false);
+  assert.equal(isRelayTransferFailure(new DOMException("size confirm", "AbortError"), { sizeConfirmAbort: true }), false);
+  assert.equal(isRelayTransferFailure(null), false);
+
+  // 38 MB Godot build hanging at ~7 MB (openStreams=1, activeRequests=0): must NOT settle!
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 7 * MB,
+      bridgeTotalBytes: 38 * MB,
+      probedTotalBytes: 38 * MB,
+      activeRequests: 0,
+      openStreams: 1,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "wait",
+  );
+
+  // 38 MB Godot build where transfer failed at ~7 MB (openStreams=0): must NOT settle!
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 7 * MB,
+      bridgeTotalBytes: 38 * MB,
+      probedTotalBytes: 38 * MB,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 0,
+      hasTransferError: true,
+    }),
+    "wait",
+  );
+
+  // Silent short finish where opened streams announced 38 MB but only 7 MB loaded: must NOT settle!
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 7 * MB,
+      bridgeTotalBytes: 38 * MB,
+      probedTotalBytes: 38 * MB,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "wait",
+  );
+
+  // Queued pending requests block playing.
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 38 * MB,
+      bridgeTotalBytes: 38 * MB,
+      probedTotalBytes: 38 * MB,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 1,
+      hasTransferError: false,
+    }),
+    "wait",
+  );
+
+  // Build with no known total still reaches playing once idle with no error.
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 12_000,
+      bridgeTotalBytes: null,
+      probedTotalBytes: null,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "settle",
+  );
+
+  // Build that lists extra files it never downloads (probed=53 MB, requested=48 MB) still reaches playing.
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 48 * MB,
+      bridgeTotalBytes: 48 * MB,
+      probedTotalBytes: 53 * MB,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "settle",
+  );
+
+  // Godot AudioWorklet scripts briefly open right at 99%+ of known total still settle promptly.
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: true,
+      loadedBytes: 37.9 * MB,
+      bridgeTotalBytes: 38 * MB,
+      probedTotalBytes: 38 * MB,
+      activeRequests: 0,
+      openStreams: 2,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "settle",
+  );
+
+  // Never settles before seeing any bytes.
+  assert.equal(
+    decideRelayPlayTransition({
+      sawBytes: false,
+      loadedBytes: 0,
+      bridgeTotalBytes: null,
+      probedTotalBytes: null,
+      activeRequests: 0,
+      openStreams: 0,
+      pendingRequests: 0,
+      hasTransferError: false,
+    }),
+    "wait",
+  );
+});
+
+test("Major 2 plain words: no user-visible Try text mentions relay or sandbox", () => {
+  const tryFrameSrc = readFileSync(new URL("../src/TryFrameStage.tsx", import.meta.url), "utf8");
+  const monitorSrc = readFileSync(new URL("../src/ShellV2TryMonitor.tsx", import.meta.url), "utf8");
+  const phoneSrc = readFileSync(new URL("../src/ShellV2PhoneTabs.tsx", import.meta.url), "utf8");
+  const sandboxSrc = readFileSync(new URL("../src/trySandboxEntry.ts", import.meta.url), "utf8");
+
+  // Extract JSX text and user-facing strings from the TryFrameStage overlays / bar.
+  const jsxOverlaySection = tryFrameSrc.slice(tryFrameSrc.indexOf("return (\n    <div className=\"vs-try-relay-wrap\""));
+  for (const m of jsxOverlaySection.matchAll(/>([^<>{]+)</g)) {
+    const text = m[1].trim();
+    if (!text) continue;
+    assert.doesNotMatch(text, /\b(relay|sandbox|sandboxed)\b/i, `TryFrameStage visible text: "${text}"`);
+  }
+
+  for (const [name, src] of [
+    ["ShellV2TryMonitor.tsx", monitorSrc],
+    ["ShellV2PhoneTabs.tsx", phoneSrc],
+  ]) {
+    assert.doesNotMatch(src, /over the relay/i, `${name} must not say "over the relay"`);
+    assert.doesNotMatch(src, /Relay connection lost/i, `${name} must not say "Relay connection lost"`);
+    assert.doesNotMatch(src, /reset its own sandbox/i, `${name} must not say "reset its own sandbox"`);
+  }
+  assert.doesNotMatch(sandboxSrc, /sandboxed build/i, "trySandboxEntry.ts must use plain error text");
+  assert.doesNotMatch(TRY_RELAY_UNAVAILABLE_MESSAGE, /\b(relay|sandbox|sandboxed)\b/i);
 });

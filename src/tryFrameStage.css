@@ -1,0 +1,152 @@
+.vs-try-relay-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.vs-try-relay-wrap > iframe {
+  display: block;
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.vs-try-relay-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line, var(--border, #334155));
+  background: var(--panel, var(--surface-1, #161b22));
+  color: var(--text, var(--text-1, #f0f4f8));
+}
+
+.vs-try-relay-notice {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.3;
+  color: var(--text-2, var(--muted, var(--text, #cbd5e1)));
+}
+
+.vs-try-relay-bar-btn {
+  flex: none;
+  min-height: 44px;
+  min-width: 84px;
+  padding: 0 14px;
+}
+
+.vs-try-relay-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--bg, var(--surface-0, #0d1117));
+  color: var(--text, var(--text-1, #f0f4f8));
+}
+
+.vs-try-relay-card {
+  width: min(100%, 340px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  border-radius: 10px;
+  border: 1px solid var(--line, var(--border, #334155));
+  background: var(--panel, var(--surface-1, #161b22));
+  color: var(--text, var(--text-1, #f0f4f8));
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.vs-try-relay-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text, var(--text-1, #f0f4f8));
+}
+
+.vs-try-relay-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-2, var(--muted, var(--text, #cbd5e1)));
+}
+
+.vs-try-relay-progress {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--well, var(--surface-2, #253041));
+  border: 1px solid var(--line, var(--border, #334155));
+}
+
+.vs-try-relay-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--mint, var(--cyan, var(--accent, #22c55e)));
+  transition: width 120ms linear;
+}
+
+.vs-try-relay-progress-fill[data-indeterminate="true"] {
+  width: 35%;
+}
+
+.vs-try-relay-bytes {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text, var(--text-1, #f0f4f8));
+}
+
+.vs-try-relay-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.vs-try-relay-btn {
+  min-height: 44px;
+  min-width: 104px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line, var(--border, #475569));
+  background: var(--panel, var(--surface-2, #1e293b));
+  color: var(--text, var(--text-1, #f0f4f8));
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vs-try-relay-btn:focus-visible {
+  outline: 2px solid var(--cyan, var(--focus, #38bdf8));
+  outline-offset: 2px;
+}
+
+.vs-try-relay-btn-primary {
+  background: var(--mint, var(--accent, #22c55e));
+  border-color: var(--mint, var(--accent, #22c55e));
+  color: #07110b;
+}
+
+:root[data-theme="light"] .vs-try-relay-btn-primary {
+  background: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
+}

@@ -161,6 +161,105 @@ test("hostile-build defense: wrong source, oversized, too many entries, odd name
   assert.deepEqual([...new Uint8Array(hydrated.files["userfs/a.bin"])], [7, 8]);
 });
 
+test("rapid switch drops trailing put before load and stale saveToken on reused WindowProxy", async () => {
+  const store = makeMemoryStore();
+  const sharedWin = makeFakeWindow();
+  let clock = 50_000;
+
+  // Build A loads and receives saveToken A.
+  const handlerA = createTrySaveHandler({
+    projectId: "proj-a",
+    store,
+    getMainWindow: () => sharedWin,
+    requireSaveToken: true,
+    now: () => clock,
+  });
+  assert.equal(await handlerA.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const tokenA = sharedWin.sent.at(-1).msg.saveToken;
+  assert.ok(typeof tokenA === "string" && tokenA.length > 0);
+
+  // Switch rapidly to Build B on the exact same WindowProxy.
+  const handlerB = createTrySaveHandler({
+    projectId: "proj-b",
+    store,
+    getMainWindow: () => sharedWin,
+    requireSaveToken: true,
+    now: () => clock,
+  });
+  // Trailing put from A BEFORE B sends load must be dropped.
+  clock += 1000;
+  assert.equal(await handlerB.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "put", saveToken: tokenA, kv: { leaked: "1" } } }), "dropped");
+  assert.equal(store.data.has("proj-b"), false);
+
+  // Build B loads and gets a fresh saveToken B.
+  assert.equal(await handlerB.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const tokenB = sharedWin.sent.at(-1).msg.saveToken;
+  assert.notEqual(tokenB, tokenA);
+
+  // Delayed trailing put from A (with tokenA) AFTER B loaded must still be dropped!
+  clock += 1000;
+  assert.equal(await handlerB.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "put", saveToken: tokenA, kv: { leaked: "2" } } }), "dropped");
+  assert.equal(store.data.has("proj-b"), false);
+
+  // Put missing saveToken is dropped when requireSaveToken is true.
+  clock += 1000;
+  assert.equal(await handlerB.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "put", kv: { leaked: "3" } } }), "dropped");
+  assert.equal(store.data.has("proj-b"), false);
+
+  // Legitimate put with tokenB succeeds.
+  clock += 1000;
+  assert.equal(await handlerB.handleMessage({ source: sharedWin, data: { vsTrySave: 1, op: "put", saveToken: tokenB, kv: { own: "yes" } } }), "saved");
+  assert.equal(store.data.get("proj-b").kv.own, "yes");
+  assert.equal(store.data.get("proj-b").kv.leaked, undefined);
+});
+
+test("isSaveAllowed stops both save reads and writes on self-navigation/teardown (including mid-flight load)", async () => {
+  const baseStore = makeMemoryStore();
+  let releaseGet;
+  let blockNextGet = false;
+  const store = {
+    get: async (k) => {
+      if (blockNextGet) {
+        blockNextGet = false;
+        await new Promise((resolve) => { releaseGet = resolve; });
+      }
+      return baseStore.get(k);
+    },
+    put: (k, v) => baseStore.put(k, v),
+    delete: (k) => baseStore.delete(k),
+  };
+  const win = makeFakeWindow();
+  let allowed = true;
+  const handler = createTrySaveHandler({
+    projectId: "proj-gate",
+    store,
+    getMainWindow: () => win,
+    isSaveAllowed: () => allowed,
+    requireSaveToken: true,
+  });
+
+  // Normal load succeeds while allowed.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const token = win.sent.at(-1).msg.saveToken;
+
+  // Frame reloads itself -> allowed flips false -> both load and put are dropped.
+  allowed = false;
+  const sentBefore = win.sent.length;
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "put", saveToken: token, kv: { bad: "1" } } }), "dropped");
+  assert.equal(win.sent.length, sentBefore, "dropped load must not post hydrated back to frame");
+  assert.equal(baseStore.data.has("proj-gate"), false);
+
+  // Mid-flight load that was allowed when sent must still be dropped if frame reloads before store.get resolves.
+  allowed = true;
+  blockNextGet = true;
+  const pendingLoad = handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } });
+  allowed = false;
+  releaseGet();
+  assert.equal(await pendingLoad, "dropped");
+  assert.equal(win.sent.length, sentBefore, "mid-flight revoked load must not post hydrated");
+});
+
 test("try-place bridge checks event.source, hydrates localStorage + IDBFS, and flushes writes back to parent", async () => {
   const html = withTryPlace("<head></head><body></body>", { basePath: "/__vibesquad/try-frame/tok/" });
   const match = /<script>([\s\S]*?)<\/script>/.exec(html);

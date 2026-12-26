@@ -369,8 +369,229 @@ export async function stopTryOption(projectId: string, ref: string, request = fe
   return { stopped: result.stopped === true, ...(result.cancelled === true && { cancelled: true }) };
 }
 
-export const TRY_RELAY_UNAVAILABLE_MESSAGE =
-  "This build can't be shown over the relay yet. Open VibeSquad on your home network or the desktop app to play it.";
+export const TRY_RELAY_UNAVAILABLE_MESSAGE = "Couldn't open this build from here.";
+
+/** Ask before downloading a Try build over this size in a relay tab (mobile data guard). */
+export const TRY_RELAY_LARGE_BUILD_BYTES = 25 * 1024 * 1024;
+/** Show "The connection is slow" if no new bytes arrive for this long while loading. */
+export const TRY_RELAY_STALL_MS = 20_000;
+const MAX_SIZE_PROBE_ASSETS = 16;
+const TRY_FRAME_BASE_RE = /^(\/__vibesquad\/try-frame\/[A-Za-z0-9_-]{24,64})(?:\/.*)?$/;
+const RELAY_LOCAL_REF_RE = /^(?!\/)(?!\\)(?![a-zA-Z][a-zA-Z0-9+.-]*:)(?!.*(?:^|\/)\.\.(?:\/|$))[^?#\s"']+$/;
+
+/** Extract the minted `/__vibesquad/try-frame/<token>` base path from a frame URL, or null. */
+export function extractTryFrameBasePath(href: string | null | undefined): string | null {
+  if (typeof href !== "string") return null;
+  const match = TRY_FRAME_BASE_RE.exec(href.trim());
+  return match ? match[1] : null;
+}
+
+/** Format byte counts in plain megabytes, e.g. "38 MB" or "1.4 MB". */
+export function formatRelayMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 10) return `${Math.round(mb)} MB`;
+  if (mb >= 1) return `${mb.toFixed(1).replace(/\.0$/, "")} MB`;
+  if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** Plain loading progress string, e.g. "12 of 86 MB" or "12 MB". */
+export function formatRelayProgress(loadedBytes: number, totalBytes: number | null): string {
+  const loaded = Math.max(0, Number.isFinite(loadedBytes) ? loadedBytes : 0);
+  if (totalBytes !== null && Number.isFinite(totalBytes) && totalBytes > 0) {
+    const shownLoaded = Math.min(loaded, totalBytes);
+    const totalMb = totalBytes / (1024 * 1024);
+    const loadedMb = shownLoaded / (1024 * 1024);
+    if (totalMb >= 10) return `${Math.round(loadedMb)} of ${Math.round(totalMb)} MB`;
+    if (totalMb >= 1) {
+      return `${loadedMb.toFixed(1).replace(/\.0$/, "")} of ${totalMb.toFixed(1).replace(/\.0$/, "")} MB`;
+    }
+    const loadedKb = Math.round(shownLoaded / 1024);
+    const totalKb = Math.max(1, Math.round(totalBytes / 1024));
+    return `${loadedKb} of ${totalKb} KB`;
+  }
+  return formatRelayMegabytes(loaded);
+}
+
+/**
+ * Inspect a build's entry HTML for Godot's `GODOT_CONFIG.fileSizes` or referenced local assets.
+ * Pure and safe (never executes HTML/JS).
+ */
+export function parseTryBuildSizeFromHtml(html: string): { knownBytes: number | null; assetPaths: string[] } {
+  const text = typeof html === "string" ? html : "";
+  const fileSizesMatch = /"fileSizes"\s*:\s*(\{[^{}]*\})/.exec(text);
+  if (fileSizesMatch) {
+    try {
+      const parsed = JSON.parse(fileSizesMatch[1]) as Record<string, unknown>;
+      let sum = 0;
+      let count = 0;
+      for (const value of Object.values(parsed)) {
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+          sum += value;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        return { knownBytes: sum, assetPaths: [] };
+      }
+    } catch {
+      // Fall through to attribute probing.
+    }
+  }
+
+  const seen = new Set<string>();
+  const addAsset = (raw: string | undefined) => {
+    if (!raw || seen.size >= MAX_SIZE_PROBE_ASSETS) return;
+    const stripped = raw.split(/[?#]/, 1)[0].trim();
+    const rel = stripped.startsWith("/") && !stripped.startsWith("//") ? stripped.slice(1) : stripped;
+    if (!rel || !RELAY_LOCAL_REF_RE.test(rel)) return;
+    seen.add(rel);
+  };
+  for (const m of text.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) addAsset(m[1]);
+  for (const m of text.matchAll(/<link\b[^>]*\brel\s*=\s*["'](?:stylesheet|modulepreload|preload)["'][^>]*\bhref\s*=\s*["']([^"']+)["']/gi)) {
+    addAsset(m[1]);
+  }
+  for (const m of text.matchAll(/<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*\brel\s*=\s*["'](?:stylesheet|modulepreload|preload)["']/gi)) {
+    addAsset(m[1]);
+  }
+  return { knownBytes: null, assetPaths: [...seen] };
+}
+
+/** Check whether the relay server serves `/try-sandbox` yet (404/503 means not deployed). */
+export async function probeTrySandboxAvailable(
+  signal: AbortSignal,
+  request: typeof fetch = fetch,
+): Promise<"ok" | "unavailable" | "error"> {
+  try {
+    const res = await request("/try-sandbox", { method: "HEAD", cache: "no-store", signal });
+    if (res.status === 404 || res.status === 503) return "unavailable";
+    if (res.ok) return "ok";
+    return "error";
+  } catch {
+    return "error";
+  }
+}
+
+/** Probe a Try build's approximate download size without fetching large binaries. */
+export async function probeTryBuildSize(
+  basePath: string,
+  signal: AbortSignal,
+  request: typeof fetch = fetch,
+): Promise<{ status: "ok"; totalBytes: number | null } | { status: "expired" | "error" }> {
+  let htmlRes: Response;
+  try {
+    htmlRes = await request(`${basePath}/index.html`, { method: "GET", cache: "no-store", signal });
+  } catch {
+    return { status: "error" };
+  }
+  if (htmlRes.status === 401 || htmlRes.status === 403 || htmlRes.status === 404) {
+    return { status: "expired" };
+  }
+  if (!htmlRes.ok) return { status: "error" };
+
+  let html: string;
+  try {
+    html = await htmlRes.text();
+  } catch {
+    return { status: "error" };
+  }
+  const htmlBytes = new TextEncoder().encode(html).byteLength;
+  const parsed = parseTryBuildSizeFromHtml(html);
+  if (parsed.knownBytes !== null) {
+    return { status: "ok", totalBytes: parsed.knownBytes + htmlBytes };
+  }
+  if (!parsed.assetPaths.length) {
+    return { status: "ok", totalBytes: htmlBytes };
+  }
+
+  let total = htmlBytes;
+  let sawSize = true;
+  await Promise.all(parsed.assetPaths.map(async (rel) => {
+    try {
+      const res = await request(`${basePath}/${rel}`, { method: "HEAD", cache: "no-store", signal });
+      if (!res.ok) return;
+      const cl = res.headers.get("content-length");
+      if (cl && /^\d+$/.test(cl.trim())) {
+        const n = Number(cl.trim());
+        if (Number.isSafeInteger(n) && n >= 0) total += n;
+      } else {
+        sawSize = false;
+      }
+    } catch {
+      sawSize = false;
+    }
+  }));
+  return { status: "ok", totalBytes: sawSize ? total : (total > htmlBytes ? total : null) };
+}
+
+/** True when a thrown error from fetch/tryRelayFetch represents a lost relay connection (not user abort). */
+export function isRelayConnectionError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof DOMException && err.name === "AbortError") return false;
+  if (err instanceof Error) {
+    if (err.name === "AbortError") return false;
+    return /network|fetch|relay|reconnect|session ended|closed|timed? ?out|unreachable|socket/i.test(err.message);
+  }
+  return false;
+}
+
+/** True for HTTP gateway/transport failure statuses that indicate a dropped or timed-out connection. */
+export function isRelayConnectionHttpStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * True when an asset fetch error indicates a transport drop, timeout, or transport-initiated abort.
+ * Returns false for our own teardown aborts, size-confirmation aborts, and requests cancelled by the build.
+ */
+export function isRelayTransferFailure(
+  err: unknown,
+  opts: { parentAborted?: boolean; requestAborted?: boolean; sizeConfirmAbort?: boolean } = {},
+): boolean {
+  if (opts.parentAborted || opts.requestAborted || opts.sizeConfirmAbort || !err) return false;
+  if (isRelayConnectionError(err)) return true;
+  if (err instanceof DOMException || err instanceof Error) {
+    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  }
+  return false;
+}
+
+export type RelayPlayCheckInput = {
+  sawBytes: boolean;
+  loadedBytes: number;
+  /** Total bytes announced by streams the bridge actually opened (null if unknown). */
+  bridgeTotalBytes: number | null;
+  /** Estimated total bytes from probing index.html (may include files the build never requests). */
+  probedTotalBytes: number | null;
+  activeRequests: number;
+  openStreams: number;
+  pendingRequests?: number;
+  hasTransferError: boolean;
+};
+
+export type RelayPlayDecision = "settle" | "wait";
+
+/**
+ * Decide whether a loading build can transition to playing.
+ * Never transitions after a transfer failure or while an open/requested transfer is short of its known total.
+ * Builds with no known total, or that never request optional files listed in HTML, still settle once idle.
+ */
+export function decideRelayPlayTransition(input: RelayPlayCheckInput): RelayPlayDecision {
+  if (input.hasTransferError || !input.sawBytes) return "wait";
+  if (input.activeRequests > 0 || (input.pendingRequests ?? 0) > 0) return "wait";
+  if (input.openStreams === 0) {
+    if (input.bridgeTotalBytes !== null && input.bridgeTotalBytes > 0 && input.loadedBytes < input.bridgeTotalBytes * 0.99) {
+      return "wait";
+    }
+    return "settle";
+  }
+  const displayTotal = Math.max(input.bridgeTotalBytes ?? 0, input.probedTotalBytes ?? 0) || null;
+  if (displayTotal !== null && displayTotal > 0 && input.loadedBytes >= displayTotal * 0.99) {
+    return "settle";
+  }
+  return "wait";
+}
 
 /** Refresh try-frame links slightly before the server's TTL (2h) expires. */
 export const TRY_FRAME_EXPIRY_MARGIN_MS = 45_000;
@@ -454,7 +675,7 @@ export async function fetchTryFrameUrl(projectId: string, versionId: string, sig
   return link?.url ?? null;
 }
 
-/** Resolve the frame URL and its expiry timestamp (pure helper for relay gating + local fallback + cache expiry). */
+/** Resolve the frame URL and its expiry timestamp (pure helper for relay minting + local fallback + cache expiry). */
 export async function resolveTryFrameLink(
   projectId: string,
   build: TryBuild,
@@ -463,16 +684,16 @@ export async function resolveTryFrameLink(
   { relay = false, request = fetch }: { relay?: boolean; request?: typeof fetch } = {},
 ): Promise<TryFrameResolved> {
   if (!isLoopbackHref(build.href)) return { href: build.href, reason: "ok", expiresAt: null };
-  if (relay) return { href: null, reason: "relay", expiresAt: null };
   const link = await fetchTryFrameLink(projectId, build.versionId, signal, request);
   if (link) return { href: link.url, reason: "ok", expiresAt: link.expiresAt };
+  if (relay) return { href: null, reason: "unavailable", expiresAt: null };
   const fallback = opensHere(build.href, pageHost) ? build.href : null;
   return { href: fallback, reason: fallback ? "ok" : "unavailable", expiresAt: null };
 }
 
 /**
- * Resolve the frame URL for a build (pure helper for relay gating + local fallback).
- * In a relay tab, never mint a try-frame token — the relay static host doesn't serve try-frame URLs yet.
+ * Resolve the frame URL for a build (pure helper for relay minting + local fallback).
+ * In a relay tab, mints a try-frame URL to stream through `/try-sandbox` and never falls back to loopback.
  */
 export async function resolveTryFrameUrl(
   projectId: string,

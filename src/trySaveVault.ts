@@ -127,10 +127,11 @@ export function validateTrySavePayload(raw: unknown): TrySaveValidationResult {
 }
 
 /** Convert a stored snapshot into a structured-clone-safe hydrated message with fresh ArrayBuffer copies. */
-export function buildHydratedMessage(snapshot: TrySaveSnapshot | null, readOnly = false): {
+export function buildHydratedMessage(snapshot: TrySaveSnapshot | null, readOnly = false, saveToken?: string): {
   vsTrySave: 1;
   op: "hydrated";
   readOnly: boolean;
+  saveToken?: string;
   kv: Record<string, string>;
   files: Record<string, ArrayBuffer>;
 } {
@@ -146,7 +147,14 @@ export function buildHydratedMessage(snapshot: TrySaveSnapshot | null, readOnly 
       if (copy) files[k] = copy.buffer as ArrayBuffer;
     }
   }
-  return { vsTrySave: 1, op: "hydrated", readOnly, kv, files };
+  return { vsTrySave: 1, op: "hydrated", readOnly, ...(saveToken ? { saveToken } : {}), kv, files };
+}
+
+function makeSaveToken(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 /** Pure message controller for one mounted Try stage. Checks event.source strictly and isolates per-project key. */
@@ -155,16 +163,22 @@ export function createTrySaveHandler({
   store,
   getMainWindow,
   getCompareWindow = () => null,
+  isSaveAllowed = () => true,
+  requireSaveToken = false,
   now = () => Date.now(),
 }: {
   projectId: string;
   store: TrySaveStore;
   getMainWindow: () => { postMessage: (msg: unknown, targetOrigin: string) => void } | null | undefined;
   getCompareWindow?: () => { postMessage: (msg: unknown, targetOrigin: string) => void } | null | undefined;
+  isSaveAllowed?: (source: unknown) => boolean;
+  requireSaveToken?: boolean | ((source: unknown) => boolean);
   now?: () => number;
 }) {
   const projectKey = projectId.toLowerCase();
   let lastWriteAt = -Infinity;
+  let hydrated = false;
+  let activeSaveToken: string | null = null;
 
   return {
     resetRateLimit() {
@@ -178,18 +192,38 @@ export function createTrySaveHandler({
       const isMain = Boolean(mainWin && event.source === mainWin);
       const isCompare = Boolean(compareWin && event.source === compareWin);
       if (!isMain && !isCompare) return "ignored";
+      if (!isSaveAllowed(event.source)) return "dropped";
 
       // Parent ALWAYS picks project key; never trust any projectId/project field from the frame.
       if (data.op === "load") {
         const snapshot = await store.get(projectKey).catch(() => null);
-        const target = isMain ? mainWin : compareWin;
-        target?.postMessage(buildHydratedMessage(snapshot, !isMain), "*");
+        // Re-check after async store read in case the frame reloaded or switched builds mid-flight.
+        if (!isSaveAllowed(event.source)) return "dropped";
+        const currentTarget = isMain ? getMainWindow() : getCompareWindow();
+        if (currentTarget !== event.source) return "dropped";
+        if (isMain) {
+          hydrated = true;
+          activeSaveToken = makeSaveToken();
+          currentTarget?.postMessage(buildHydratedMessage(snapshot, false, activeSaveToken), "*");
+        } else {
+          currentTarget?.postMessage(buildHydratedMessage(snapshot, true), "*");
+        }
         return "hydrated";
       }
 
       if (data.op === "put") {
         // Compare iframe is strictly read-only.
         if (!isMain) return "dropped";
+        // Reject trailing puts from an unloading build before the new build has requested load.
+        if (!hydrated) return "dropped";
+        // Reject stale save tokens from a prior mount (even on a reused WindowProxy).
+        const msgToken = typeof data.saveToken === "string" ? data.saveToken : null;
+        const mustRequireToken = typeof requireSaveToken === "function" ? requireSaveToken(event.source) : requireSaveToken;
+        if (mustRequireToken) {
+          if (!activeSaveToken || msgToken !== activeSaveToken) return "dropped";
+        } else if (msgToken !== null && msgToken !== activeSaveToken) {
+          return "dropped";
+        }
         const ts = now();
         if (ts - lastWriteAt < TRY_SAVE_LIMITS.minWriteIntervalMs) return "dropped";
         const validated = validateTrySavePayload(data);
