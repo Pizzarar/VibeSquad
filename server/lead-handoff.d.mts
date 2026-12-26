@@ -140,7 +140,7 @@ export function resolveLeadProfile(
   profilesPath?: string,
   opts?:
     | string
-    | { requestedProfile?: string; lane?: string; cappedProviders?: unknown; cappedProvidersPath?: string; usageProviders?: any[] },
+    | { requestedProfile?: string; lane?: string; cappedProviders?: unknown; cappedProvidersPath?: string; usageProviders?: any[]; slots?: unknown },
 ): { profileName: string; profile: any; spawnCfg: any };
 export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
   evaluateLead(lead: any, options?: Record<string, any>): Promise<any>;

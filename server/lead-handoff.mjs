@@ -49,6 +49,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
+import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isModelCapUsage, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
@@ -1794,20 +1795,23 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const storedHit = profiles.some((p) => String(p?.name ?? "").toLowerCase() === desiredKey.toLowerCase());
   // Over-quota providers (usageProviders, >=95%) are skipped like capped ones, as the spawn hook does. Capped families
   // FIRST: isProviderOverQuota reads the first entry per family, so a live quota row must not shadow a `vs cap` (G2).
+  const slots = typeof opts === "object" && opts ? (opts.slots ?? null) : null;
+  slots?.refresh?.();
   const usageList = capUsageList(capOpts);
-  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList });
+  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList, ...(slots ? { slots } : {}) });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.
   const roleCfg = roleHit?.profile?.role === "lead" ? roleHit : null;
   if (roleCfg) {
-    // The role route already skipped capped/over-quota/soft-quota families; name them (the families walked before the landed one).
+    // The role route already skipped capped/over-quota/soft-quota/reserved families; name them (the families walked before the landed one).
     let failover = null;
     if (roleCfg.route?.reasons?.includes("failover")) {
       const landed = roleCfg.route.provider;
       const head = ROLE_PROVIDER_CHAINS.lead.slice(0, Math.max(0, ROLE_PROVIDER_CHAINS.lead.indexOf(landed)));
+      const exclusions = roleCfg.route.spill?.exclusions ?? {};
       const why = head
         .map((f) => {
           const q = isProviderOverQuota(f, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath });
-          return q.reason || (q.softOverQuota ? `${q.softReason} -> ${landed}` : null);
+          return q.reason || (q.softOverQuota ? `${q.softReason} -> ${landed}` : exclusions[f] || null);
         })
         .filter(Boolean);
       failover = { from: desiredKey, to: roleCfg.profileName, reason: why.join("; ") || roleCfg.route.softReason || "capped provider skipped" };
@@ -1828,8 +1832,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const bareLeadModel = rawLeadModel.split("/").pop();
   const leadModelCapped = Boolean(rawLeadModel && modelCaps.some((c) => capBlocksModel(c, rawLeadModel, leadPool) || (bareLeadModel && capBlocksModel(c, bareLeadModel, leadPool))));
   const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
-  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || leadModelCapped || isProfileDisabled(profile, profileOpts))) {
-    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane });
+  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || leadModelCapped || isProfileDisabled(profile, profileOpts) || slots)) {
+    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane, ...(slots ? { slots } : {}) });
     if (fo.refusal) throw fo.refusal;
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
@@ -2473,9 +2477,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const cwd = oldLead?.cwd || rootDir;
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
+    const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
     const { profileName, spawnCfg, failover, auto: autoProfile } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
+      slots: dispatchSlots,
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
       ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
       ...(liveQuota ? { usageProviders: liveQuota } : {}),

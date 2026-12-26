@@ -250,3 +250,31 @@ test("C (idea-2920, idea-2937): already fixed — mechanical Claude writer admit
   assert.equal(rRev.reviewWaits ?? null, null);
   assert.equal(rRev.route?.provider, "grok-sub");
 });
+
+// ---------------------------------------------------------------------------
+// Group C: handoff_lead leased Claude slot (idea-2634)
+// ---------------------------------------------------------------------------
+test("C (idea-2634): resolveLeadProfile does not count a lease-reserved Claude slot as free", () => {
+  const usage = [open("claude"), open("codex"), open("antigravity-cli")];
+  const freeSlots = { state: () => ({ count: 0 }) };
+  const leasedClaude = { state: (pool) => (pool === "claude" ? { count: 99 } : { count: 0 }) };
+
+  // Stored Lead - Claude profile: free -> stays Claude; leased -> fails over to Codex.
+  const freeStored = resolveLeadProfile({ labels: { profile: "Lead - Claude" } }, undefined, { usageProviders: usage, slots: freeSlots });
+  assert.equal(freeStored.profileName, "Lead - Claude");
+  assert.equal(freeStored.spawnCfg.provider, "claude");
+
+  const leasedStored = resolveLeadProfile({ labels: { profile: "Lead - Claude" } }, undefined, { usageProviders: usage, slots: leasedClaude });
+  assert.equal(leasedStored.profileName, "Lead - Codex");
+  assert.equal(leasedStored.spawnCfg.provider, "codex");
+  assert.ok(leasedStored.failover);
+
+  // Role-name "lead" profile: free -> stays claude; leased -> fails over to codex.
+  const freeRole = resolveLeadProfile({ labels: { profile: "lead" } }, undefined, { usageProviders: usage, slots: freeSlots });
+  assert.equal(freeRole.spawnCfg.provider, "claude");
+
+  const leasedRole = resolveLeadProfile({ labels: { profile: "lead" } }, undefined, { usageProviders: usage, slots: leasedClaude });
+  assert.equal(leasedRole.spawnCfg.provider, "codex");
+  assert.ok(leasedRole.failover);
+  assert.match(leasedRole.failover.reason, /reserved/);
+});
