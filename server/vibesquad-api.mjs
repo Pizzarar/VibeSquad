@@ -329,8 +329,9 @@ const AGENT_ID_STRICT = /^[A-Za-z0-9_-]{1,64}$/;
 // Test/DI hooks and server-derived values that must never be taken from an HTTP body. `cwd` and `labels`
 // are derived from the lane or the daemon's own agent record; the timing knobs would skip cooldowns.
 export const INTERNAL_BODY_KEYS = [
-  "baseHome", "readCompactOutcome", "profilesPath", "agentClient", "clientFactory", "oldAgent", "oldLead", "execSpawn", "teamsFilePath",
+  "baseHome", "readCompactOutcome", "agentsForTest", "profilesPath", "agentClient", "clientFactory", "oldAgent", "oldLead", "execSpawn", "teamsFilePath",
   "skipBackend", "agents", "cwd", "labels", "title", "forceNew", "cooldownMs", "emptyRetryMs", "backstopDelayMs",
+  "sharedSlots",
 ];
 
 export function sanitizeBody(body) {
@@ -2133,18 +2134,11 @@ async function handleLeadHandoff(req, res, rootDir, actionOverride) {
     // a takeover is confirmed by the successor itself. The owner keeps today's path.
     const caller = agentCaller(req);
     const body = bindCallerId(caller, await readCleanBody(req), "lead-handoff");
-    if (caller) {
-      delete body.usedTokens; // idea-3870: never trust body usedTokens from an agent caller
-      const isConfirm = actionOverride === "confirm" || body.action === "confirm" || Boolean(body.confirmSuccessorId);
-      const isRetire = (actionOverride ?? body.action) === "retire";
-      if (isConfirm) {
-        const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-        if (succ !== caller.id) throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
-      } else if (!isRetire) {
-        const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
-        if (!AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
-          throw forbidden(`lead-handoff: forbidden: agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
-        }
+    if (caller && (actionOverride === "confirm" || body.action === "confirm" || body.confirmSuccessorId)) {
+      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
+      if (succ !== caller.id) {
+        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${caller.id} target=${succ || "?"}`);
+        throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
       }
     }
     const result = await performLeadHandoffHttp(
