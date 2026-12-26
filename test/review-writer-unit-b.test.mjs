@@ -1110,3 +1110,236 @@ test("Solid287 M1: relative Gemini (agy) and Claude tool-edit paths resolve agai
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// =====================================================================================================================
+// Solid299 rn-bb5b23c0a0d9: L1 (external git-read paths), L2 (relative cd in other-repo runs),
+// L3 (symlinked run folders), L4 (interior .. path segments)
+// =====================================================================================================================
+
+test("Solid299 L1: redirects and edits to external files git reads count as writes; harmless files stay outside", withTempEnv(async ({ dir }) => {
+  const wt = "/vs-299-wt";
+  const mockFs = {
+    lstatSync(p) {
+      if (p === "/vs-299-ext/link-gitconfig" || p === "/vs-299-ext/link-custom-cfg") return { isSymbolicLink: () => true };
+      if ([wt, "/vs-299-ext", "/vs-299-ext/.config", "/vs-299-ext/.config/other", "/vs-299-ext/.claude", "/vs-299-ext/.claude/plans"].includes(p)) {
+        return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+      }
+      const e = new Error("ENOENT");
+      e.code = "ENOENT";
+      throw e;
+    },
+    readlinkSync(p) {
+      if (p === "/vs-299-ext/link-gitconfig") return "/vs-299-home/.gitconfig";
+      if (p === "/vs-299-ext/link-custom-cfg") return "/vs-299-custom/git-global.cfg";
+      throw new Error(`unexpected readlink ${p}`);
+    },
+    realpathSync(p) { return p; },
+  };
+  const customEnv = {
+    GIT_CONFIG_GLOBAL: "/vs-299-custom/git-global.cfg",
+    GIT_CONFIG_SYSTEM: "/vs-299-custom/git-system.cfg",
+    GIT_CONFIG: "/vs-299-custom/git-one.cfg",
+    XDG_CONFIG_HOME: "/vs-299-xdg",
+    GIT_TEMPLATE_DIR: "/vs-299-templates",
+    GIT_EXEC_PATH: "/vs-299-exec",
+  };
+  const opts = { cwd: wt, forbiddenRoots: [wt], fsOps: mockFs, env: customEnv };
+  const toolOpts = { redirectRoots: [wt], fsOps: mockFs, env: customEnv };
+
+  for (const target of [
+    "~/.gitconfig",
+    "/vs-299-home/.gitconfig",
+    "/vs-299-home/.config/git/config",
+    "/vs-299-home/.config/git/attributes",
+    "/vs-299-home/.config/git/ignore",
+    "/vs-299-home/.config/git/hooks/pre-commit",
+    "/etc/gitconfig",
+    "/etc/gitattributes",
+    "/etc/git/config",
+    "/vs-299-home/.gitattributes",
+    "/vs-299-home/.gitignore",
+    "/vs-299-home/.gitignore_global",
+    "/vs-299-home/.git-credentials",
+    "/vs-299-home/.git/config",
+    "/vs-299-home/.ssh/config",
+    "/vs-299-home/.gnupg/gpg.conf",
+    "/vs-299-home/bin/fsmonitor",
+    "/vs-299-custom/git-global.cfg",
+    "/vs-299-custom/git-system.cfg",
+    "/vs-299-custom/git-one.cfg",
+    "/vs-299-xdg/git/config",
+    "/vs-299-templates/hooks/pre-commit",
+    "/vs-299-exec/git-status",
+    "/vs-299-ext/link-gitconfig",
+    "/vs-299-ext/link-custom-cfg",
+  ]) {
+    assert.equal(shellMayWrite(`echo bad > ${target}`, opts), true, `redirect to ${target} must count as write`);
+  }
+  assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", name: "Write", input: { file_path: "/vs-299-home/.gitconfig" } }, wt, toolOpts), "write");
+  assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", name: "Write", input: { file_path: "/vs-299-custom/git-global.cfg" } }, wt, toolOpts), "write");
+
+  // Harmless external files remain allowed.
+  for (const ok of [
+    "/vs-299-ext/safe-audit.md",
+    "/vs-299-ext/.claude/plans/plan.md",
+    "/vs-299-ext/.config/other/settings.json",
+    "/vs-299-ext/.config/git-notes/summary.md",
+  ]) {
+    assert.equal(shellMayWrite(`echo ok > ${ok}`, opts), false, `redirect to ${ok} should stay outside`);
+  }
+
+  // loadRepoRedirectRoots includes absolute core.fsmonitor (with args) and core.hooksPath.
+  const repo = initRepoWithOrigin(dir, "FsMonRepo");
+  const fsmonScript = join(dir, "custom-fsmon.sh");
+  const hooksDir = join(dir, "custom-hooks");
+  writeFileSync(fsmonScript, "#!/bin/sh\n");
+  mkdirSync(hooksDir, { recursive: true });
+  git(repo, ["config", "core.fsmonitor", `${fsmonScript} --watch`]);
+  git(repo, ["config", "core.hooksPath", hooksDir]);
+  const roots = await loadRepoRedirectRoots(repo, defaultGit);
+  assert.ok(roots.includes(path.resolve(fsmonScript)), `expected core.fsmonitor script in roots: ${JSON.stringify(roots)}`);
+  assert.ok(roots.includes(path.resolve(hooksDir)), `expected core.hooksPath dir in roots: ${JSON.stringify(roots)}`);
+}));
+
+test("Solid299 L2: other-repo run touching this worktree via relative cd/pushd/env -C/redirect/Write stays as extra writer", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "solid299-l2";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const clone = initRepoWithOrigin(dir, "VibeSquad-clone");
+  const wt = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wt.path, "auth.ts", T0);
+  writeRunnerLog(runnerHome, "rn-299l2-gem", wt.path, T0 - 5 * MIN, T0 + 5 * MIN);
+  const gem = makeAgent("rn-299l2-gem", "antigravity-cli", "gemini-4-neon", wt.path, {
+    startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch,
+  });
+  git(clone, ["checkout", "-q", "-b", branch]);
+  const relWt = path.relative(clone, wt.path);
+  const relParts = relWt.split(path.sep);
+  const firstPart = relParts[0];
+  const restParts = relParts.slice(1).join(path.sep);
+  const labels = { branch, stakes: "tierA-security" };
+  const review = await inspectReview(wt.path, labels);
+
+  const keptCases = [
+    ["rel cd", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `cd ${relWt} && echo hi > auth.ts` } }],
+    ["chained rel cd", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `cd ${firstPart} && cd ${restParts} && echo hi > auth.ts` } }],
+    ["rel cd with $x fallback", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `cd ${relWt} && echo "$x" > auth.ts` } }],
+    ["rel pushd", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `pushd ${relWt} && echo hi > auth.ts` } }],
+    ["rel env -C", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `env -C ${relWt} echo hi > auth.ts` } }],
+    ["rel redirect", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `echo hi > ${relWt}/auth.ts` } }],
+    ["rel Write", { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Write", input: { file_path: `${relWt}/auth.ts` } }],
+  ];
+  for (const [idx, [label, call]] of keptCases.entries()) {
+    const id = `rn-299l2-hit-${idx}`;
+    writeRunnerLog(runnerHome, id, clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [call]);
+    const cl = makeAgent(id, "claude", "claude-opus-5-5", clone, {
+      startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+    });
+    assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, cl]), ["claude", "gemini"], label);
+  }
+
+  // Relative cd staying inside its own clone repo -> still dropped.
+  mkdirSync(join(clone, "sub"), { recursive: true });
+  writeRunnerLog(runnerHome, "rn-299l2-own", clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [
+    { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: "cd sub && echo hi > out.txt" } },
+  ]);
+  const clOwn = makeAgent("rn-299l2-own", "claude", "claude-opus-5-5", clone, {
+    startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+  });
+  assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, clOwn]), ["gemini"], "rel cd inside clone dropped");
+}));
+
+test("Solid299 L3: symlinked run folders resolve safely for both absolute and relative targets", () => {
+  const wtA = "/vs-l3r/worktrees/unit-a";
+  const wtB = "/vs-l3r/worktrees/unit-b";
+  const extDir = "/vs-l3r/ext/dir";
+  const symToProc = "/vs-l3r/sym-proc";
+  const symDangling = "/vs-l3r/sym-dangling";
+  const symLogTrap = "/vs-l3r/worktrees/sym-to-ext"; // physical ../outside looks safe, logical ../unit-b hits wtB!
+  const symPhysTrap = "/vs-l3r/ext/sym-to-wta";      // logical ../outside looks safe, physical ../unit-b hits wtB!
+  const dirEntry = { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+  const symEntry = { isSymbolicLink: () => true };
+  const mockFs = {
+    lstatSync(p) {
+      if ([symToProc, symDangling, symLogTrap, symPhysTrap].includes(p)) return symEntry;
+      if ([wtA, wtB, extDir, "/vs-l3r", "/vs-l3r/worktrees", "/vs-l3r/ext", "/vs-l3r/safe"].includes(p)) return dirEntry;
+      const e = new Error("ENOENT");
+      e.code = "ENOENT";
+      throw e;
+    },
+    readlinkSync(p) {
+      if (p === symToProc) return "/proc/self/cwd";
+      if (p === symDangling) return "/vs-l3r/does-not-exist";
+      if (p === symLogTrap) return extDir;
+      if (p === symPhysTrap) return wtA;
+      throw new Error(`unexpected readlink ${p}`);
+    },
+    realpathSync(p) { return p; },
+  };
+  const opts = { redirectRoots: [wtA, wtB], fsOps: mockFs };
+  const write = (fp) => ({ type: "tool", phase: "call", name: "Write", input: { file_path: fp } });
+  const agy = (rel) => ({ type: "tool", phase: "call", kind: "edit", name: `File ${rel}` });
+
+  // Absolute safe target from a symlink-to-/proc or dangling symlink cwd MUST fail closed ("write").
+  assert.equal(toolCallWriteEffect(write("/vs-l3r/safe/note.md"), symToProc, opts), "write", "abs target from sym->/proc cwd");
+  assert.equal(toolCallWriteEffect(write("/vs-l3r/safe/note.md"), symDangling, opts), "write", "abs target from dangling sym cwd");
+  // Logical .. divergence landing in wtB MUST fail closed ("write").
+  assert.equal(toolCallWriteEffect(agy("../unit-b/auth.ts"), symLogTrap, opts), "write", "logical .. hits wtB");
+  // Physical .. divergence landing in wtB MUST fail closed ("write").
+  assert.equal(toolCallWriteEffect(agy("../unit-b/auth.ts"), symPhysTrap, opts), "write", "physical .. hits wtB");
+  // Absolute target pointing inside real wtA from symlinked cwd pointing to wtA MUST fail closed ("write").
+  assert.equal(toolCallWriteEffect(write(`${wtA}/auth.ts`), symPhysTrap, opts), "write", "abs inside real cwd");
+  // Legitimate absolute safe target from a valid symlinked cwd pointing to wtA is allowed ("none").
+  assert.equal(toolCallWriteEffect(write("/vs-l3r/safe/note.md"), symPhysTrap, opts), "none", "abs safe target from valid sym cwd");
+});
+
+test("Solid299 L4: interior .. path segments fail closed even when resolving to an otherwise safe external path", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-299-l4-"));
+  try {
+    const realDir = realpathSync(dir);
+    const V = "/vs-l4";
+    const toReal = (p) => (typeof p === "string" && (p === V || p.startsWith(V + "/")) ? realDir + p.slice(V.length) : p);
+    const fromReal = (p) => (typeof p === "string" && (p === realDir || p.startsWith(realDir + "/")) ? V + p.slice(realDir.length) : p);
+    const fsOps = {
+      lstatSync: (p, o) => fs.lstatSync(toReal(p), o),
+      readlinkSync: (p, o) => {
+        const out = fs.readlinkSync(toReal(p), o);
+        return typeof out === "string" ? fromReal(out) : out;
+      },
+      realpathSync: (p, o) => {
+        const out = fs.realpathSync(toReal(p), o);
+        return typeof out === "string" ? fromReal(out) : out;
+      },
+    };
+    const wtRoot = join(dir, "home", ".vibesquad", "worktrees");
+    const wtA = join(wtRoot, "VibeSquad", "unit-a");
+    const scratch = join(dir, "home", ".vibesquad", "scratch", "VibeSquad", "u");
+    const scratchSub = join(dir, "home", ".vibesquad", "scratch", "sub");
+    for (const d of [wtA, scratch, scratchSub]) mkdirSync(d, { recursive: true });
+    const vWtA = fromReal(wtA);
+    const vWtRoot = fromReal(wtRoot);
+    const redirectOpts = { cwd: vWtA, forbiddenRoots: [vWtRoot, vWtA], fsOps };
+    const callOpts = { redirectRoots: [vWtRoot, vWtA], fsOps };
+
+    // Interior .. resolving to otherwise safe external scratch paths MUST be rejected (return false / "write").
+    for (const bad of [
+      "../../../scratch/VibeSquad/u/../u/notes.md",
+      "../../../scratch/sub/../notes.md",
+      `${V}/home/.vibesquad/scratch/sub/../notes.md`,
+      `${V}/home/.vibesquad/scratch/sub/..`,
+    ]) {
+      assert.equal(pathOutsideCwd(bad, vWtA, path.posix, redirectOpts), false, `interior .. rejected: ${bad}`);
+      assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", kind: "edit", name: `File ${bad}` }, vWtA, callOpts), "write", `agy interior .. rejected: ${bad}`);
+    }
+
+    // Contrast: leading-only .. (and leading .. with `.`) to the same safe external path stays allowed.
+    for (const good of [
+      "../../../scratch/VibeSquad/u/notes.md",
+      "../../.././scratch/VibeSquad/u/notes.md",
+    ]) {
+      assert.equal(pathOutsideCwd(good, vWtA, path.posix, redirectOpts), true, `leading .. allowed: ${good}`);
+      assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", kind: "edit", name: `File ${good}` }, vWtA, callOpts), "none", `agy leading .. allowed: ${good}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
