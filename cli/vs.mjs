@@ -838,7 +838,7 @@ Usage:
   vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider> | refresh [<pool>]]
-  vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   --category defaults to caller's VS_LANE; --scope team shows up to 2 recent team lessons on every spawn; retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
+  vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--team <team>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   --category defaults to caller's VS_LANE; --scope team requires --team or VS_TEAM and shows up to 2 recent team lessons on matching team spawns; retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
@@ -5381,7 +5381,11 @@ function commandLesson(flags) {
     }
     const rawCat = flags.category === undefined ? "" : String(flags.category).trim();
     const category = rawCat || String(process.env.VS_LANE ?? "").trim() || "general";
-    const team = scope === "team" ? String(flags.team ?? process.env.VS_TEAM ?? "").trim() : "";
+    const rawTeam = flags.team === true ? "" : (flags.team ?? process.env.VS_TEAM ?? "");
+    const team = scope === "team" ? String(rawTeam).trim() : "";
+    if (scope === "team" && !team) {
+      throw new Error('lesson add --scope team requires --team <team> or VS_TEAM');
+    }
     const cause = String(flags.cause ?? title).trim();
     if (!title || !rule) {
       throw new Error('lesson add needs title and rule: vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--cause <cause>]');

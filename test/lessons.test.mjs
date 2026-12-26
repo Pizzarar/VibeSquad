@@ -305,7 +305,43 @@ it("vs lesson add defaults category to VS_LANE and supports --scope team", async
     });
     assert.equal(r3.status, 0, r3.stderr);
     assert.equal(JSON.parse(r3.stdout).category, "general");
+
+    // M2: --scope team without --team or VS_TEAM must be refused.
+    const rNoTeam = spawnSync(process.execPath, [cliPath, "lesson", "add", "Orphan", "No team", "--scope", "team"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome },
+    });
+    assert.notEqual(rNoTeam.status, 0);
+    assert.match(rNoTeam.stderr, /--team|VS_TEAM/);
+
+    // M2: --team flag without a value must also be refused.
+    const rBoolTeam = spawnSync(process.execPath, [cliPath, "lesson", "add", "Orphan", "Bool team", "--scope", "team", "--team"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome },
+    });
+    assert.notEqual(rBoolTeam.status, 0);
+    assert.match(rBoolTeam.stderr, /--team|VS_TEAM/);
   } finally {
     rmSync(vsHome, { recursive: true, force: true });
   }
+});
+
+it("M2: normalize/append reject scope=team without team, and stored team lessons without team are hidden from everyone", () => {
+  const store = tempStore();
+  assert.throws(() => appendLesson(lesson({ scope: "team" }), { storePath: store }), /team is required/);
+  assert.throws(() => appendLesson(lesson({ scope: "team", team: "   " }), { storePath: store }), /team is required/);
+
+  // Simulate a legacy stored team lesson with no team field.
+  appendFileSync(
+    store,
+    JSON.stringify({ id: "orphan-team", category: "general", scope: "team", title: "Orphan team rule", cause: "legacy", rule: "must hide", createdAt: new Date(BASE_TS).toISOString() }) + "\n",
+    "utf8",
+  );
+  appendLesson(lesson({ id: "scoped-a", scope: "team", team: "squad-a", title: "Squad A rule" }), { storePath: store });
+
+  assert.deepEqual(readLessons({ storePath: store }).map((l) => l.id), ["scoped-a"]);
+  assert.deepEqual(readLessons({ scope: "team", storePath: store }), []);
+  assert.deepEqual(readLessons({ scope: "team", team: "squad-a", storePath: store }).map((l) => l.id), ["scoped-a"]);
+  assert.deepEqual(readLessons({ scope: "team", team: "squad-b", storePath: store }), []);
+  assert.doesNotMatch(renderLessonsDigest({ storePath: store }), /Orphan team rule/);
 });

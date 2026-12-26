@@ -89,6 +89,9 @@ export function normalizeLesson(entry) {
   if (entry.team != null && String(entry.team).trim() !== "") {
     normalized.team = String(entry.team).trim();
   }
+  if (normalized.scope === "team" && !normalized.team) {
+    throw new Error('lesson.team is required when lesson.scope is "team"');
+  }
   const refs = asStringArray(entry.refs, "refs");
   if (refs.length) normalized.refs = refs;
   const tags = asStringArray(entry.tags, "tags");
@@ -152,10 +155,14 @@ function matchesScope(entry, scope) {
   return String(entry.scope || "").toLowerCase() === String(scope).trim().toLowerCase();
 }
 
-function matchesTeam(entry, team) {
-  if (team == null || team === "") return true;
-  if (!entry.team) return true;
-  return String(entry.team).trim().toLowerCase() === String(team).trim().toLowerCase();
+function matchesTeam(entry, team, scope) {
+  const wantTeam = String(team ?? "").trim().toLowerCase();
+  const isTeamScoped = String(entry.scope ?? "").trim().toLowerCase() === "team";
+  const entryTeam = String(entry.team ?? "").trim().toLowerCase();
+  if (isTeamScoped && !entryTeam) return false;
+  if (wantTeam) return entryTeam ? entryTeam === wantTeam : false;
+  if (String(scope ?? "").trim().toLowerCase() === "team") return false;
+  return true;
 }
 
 function matchesQuery(entry, query) {
@@ -192,7 +199,7 @@ export function readLessons({ category, scope, team, query, limit = 50, storePat
       !retired.has(String(x.entry.id)) &&
       matchesCategory(x.entry, category) &&
       matchesScope(x.entry, scope) &&
-      matchesTeam(x.entry, team) &&
+      matchesTeam(x.entry, team, scope) &&
       matchesQuery(x.entry, query),
   );
   const cap = typeof limit === "number" && Number.isFinite(limit) && limit >= 0 ? Math.floor(limit) : 50;

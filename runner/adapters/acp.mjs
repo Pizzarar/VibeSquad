@@ -511,6 +511,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
+      let compactStarted = false; // a compaction-started marker arrived and has not yet completed
+      let compactReArmed = false; // a compaction already emitted/re-armed rules; ignore a late/repeated completed marker without a new start
       let compactHeld = null; // the usage_update held back during that prompt: applied if the prompt did not compact after all
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
 
@@ -572,9 +574,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
             case 'session_info_update': {
               const c = compactMarker(u);
-              if (c?.status === 'completed' && !compactSeen) {
+              if (c?.status === 'started') {
+                compactStarted = true;
+                compactReArmed = false;
+              } else if (c?.status === 'completed' && !compactSeen) {
+                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) break;
                 compactSeen = true;
-                if (initialSystem) pendingSystem = initialSystem;
+                compactStarted = false;
+                compactReArmed = true;
+                if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
                 emit('compacted', { before: ctxNow || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
               }
               break;
@@ -1016,11 +1024,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (after !== undefined) afterSource = 'transcript';
             }
             if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
-            if (initialSystem) pendingSystem = initialSystem;
+            if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+            compactReArmed = true;
+            compactStarted = false;
             ctxNow = 0;
             ctxPrev = null;
             if (after !== undefined) usage = { contextTokens: after, estimated: true, compacted: true };
           } else {
+            if (compactPrompt) compactStarted = false;
+            else if (!compactSeen && !compactStarted) compactReArmed = false;
             if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
             let estimated = false;
             if (!tok && ctxNow > 0 && ctxStart !== null) {
@@ -1058,6 +1070,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         } catch (e) {
           interruptMeter();
           compacting = false;
+          compactStarted = false;
           if (sentSystem && !pendingSystem) pendingSystem = sentSystem;
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });

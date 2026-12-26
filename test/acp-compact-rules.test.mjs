@@ -396,3 +396,129 @@ test("second /compact queued right behind the first stays bare /compact; rules l
   assert.equal(prompts[2], "/compact");
   assert.equal(prompts[3], `${RULES}\n\nafter double compact`);
 });
+
+test("M1: failed resume followed by /compact keeps history recap primer on synthesized and marker compaction", async () => {
+  const PRIMER = "HISTORY_RECAP_PRIMER\n- Did step A earlier.";
+  for (const [provider, compactHandler] of [
+    ["antigravity-cli", (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } })],
+    [
+      "opencode",
+      (c, m) => {
+        upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } });
+        upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+        c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      },
+    ],
+  ]) {
+    const prompts = [];
+    let turnIdx = 0;
+    const handlers = [compactHandler, (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } })];
+    const adapter = createAcpAdapter({
+      provider,
+      mcp: false,
+      resolved: { file: "/bin/fake", args: [] },
+      spawnImpl: () => {
+        const child = new EventEmitter();
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => child.emit("exit", null, "SIGTERM");
+        child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+        child.stdin.on("data", (d) => {
+          for (const l of String(d).split("\n").filter(Boolean)) {
+            const m = JSON.parse(l);
+            if (m.method === "initialize") {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+            } else if (m.method === "session/resume") {
+              child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "session gone" } });
+            } else if (m.method === "session/new") {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S-new" } });
+            } else if (m.method === "session/prompt") {
+              prompts.push(m.params.prompt.map((p) => p.text ?? "").join(""));
+              handlers[turnIdx++](child, m);
+            }
+          }
+        });
+        return child;
+      },
+    });
+    const handle = adapter.start({
+      id: `rn-m1-${provider}`,
+      cwd: ".",
+      resume: "S-old",
+      history: async () => PRIMER,
+      systemPrompt: RULES,
+      env: {},
+      emit() {},
+      onExit() {},
+    });
+    await handle.ready;
+    handle.send("/compact");
+    await settle();
+    handle.send("continue work");
+    await settle();
+    handle.kill();
+
+    assert.equal(prompts[0], "/compact", provider);
+    assert.equal(prompts[1], `${RULES}\n\n${PRIMER}\n\ncontinue work`, provider);
+  }
+});
+
+test("L2: late or repeated completed marker in a normal turn does not emit a second compacted event or re-arm rules; real auto compaction still works", async () => {
+  const { runner, prompts } = makeHarness("opencode", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    // Manual /compact turn with completed marker.
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } });
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Next normal turn gets a late/repeated completed marker (no started).
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Clean normal turn (no re-armed rules, also ignores a late manual marker).
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Real automatic compaction in a normal turn (no started, reason: auto) still works.
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Follow-up turn gets re-armed rules, and an immediate real auto compaction with started+completed still works.
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } });
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "opencode", cwd: ".", prompt: "t1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "after compact");
+  await settle();
+  runner.send(id, "normal clean");
+  await settle();
+  runner.send(id, "real auto 1");
+  await settle();
+  runner.send(id, "after auto 1 + real auto 2");
+  await settle();
+  runner.send(id, "after auto 2");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nt1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter compact`);
+  assert.equal(prompts[3], "normal clean");
+  assert.equal(prompts[4], "real auto 1");
+  assert.equal(prompts[5], `${RULES}\n\nafter auto 1 + real auto 2`);
+  assert.equal(prompts[6], `${RULES}\n\nafter auto 2`);
+  const compEvents = runner.timeline(id).filter((e) => e.type === "compacted");
+  assert.deepEqual(compEvents.map((e) => e.trigger), ["manual", "auto", "auto"]);
+});

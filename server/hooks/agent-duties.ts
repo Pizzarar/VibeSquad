@@ -158,7 +158,9 @@ import {
   capBlocksModel,
   catalogFallbacks,
   isCheapModelCap,
+  poolOfKey,
   poolOfRun,
+  providerOfRouteName,
   providerUsesThinkingSuffixes,
   registryRow,
   resolveModelRequest,
@@ -201,6 +203,8 @@ const MODEL_FAMILIES: Readonly<Partial<Record<string, {
 }>>> = registryModelFamilies;
 const PROVIDERS: Readonly<Partial<Record<string, {
   id: string;
+  cli?: string;
+  contextFiles?: readonly string[];
   featureValues?: Record<string, string>;
   legacyApprovalPolicies?: readonly string[];
   textOnlySeat?: boolean;
@@ -1891,7 +1895,7 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
         if (cleaned) {
           projectRules = [
             "## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win)",
-            cleaned,
+            neutraliseProjectRuleMarkers(cleaned),
           ].join("\n");
         }
       }
@@ -1915,34 +1919,35 @@ export const MAX_PROJECT_RULES_CHARS = 20_000;
 const PROJECT_RULES_END = "<!-- vibesquad:project-rules:end -->";
 const PROJECT_RULES_BLOCK_RE = /\n*<!-- vibesquad:project-rules:begin\b[^>]*-->[\s\S]*?<!-- vibesquad:project-rules:end -->\n*/g;
 
-function readProjectFileSafe(root: string, filename: string): { exists: boolean; content: string | null; unsafeSymlink: boolean } {
+function readProjectFileSafe(root: string, filename: string): { exists: boolean; content: string | null; unsafeSymlink: boolean; escapesRoot: boolean } {
   let realRoot: string;
   try {
     realRoot = fs.realpathSync(root);
   } catch {
-    return { exists: false, content: null, unsafeSymlink: false };
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
   }
   const candidate = path.join(root, filename);
   try {
     fs.lstatSync(candidate);
   } catch {
-    return { exists: false, content: null, unsafeSymlink: false };
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
   }
   let realTarget: string;
   try {
     realTarget = fs.realpathSync(candidate);
   } catch {
-    return { exists: true, content: null, unsafeSymlink: true };
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
   }
   const rel = path.relative(realRoot, realTarget);
   if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return { exists: true, content: null, unsafeSymlink: true };
+    const escapesRoot = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot };
   }
   try {
-    if (!fs.statSync(realTarget).isFile()) return { exists: true, content: null, unsafeSymlink: true };
-    return { exists: true, content: fs.readFileSync(realTarget, "utf8"), unsafeSymlink: false };
+    if (!fs.statSync(realTarget).isFile()) return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+    return { exists: true, content: fs.readFileSync(realTarget, "utf8"), unsafeSymlink: false, escapesRoot: false };
   } catch {
-    return { exists: true, content: null, unsafeSymlink: true };
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
   }
 }
 
@@ -1952,7 +1957,7 @@ function isOnlyAgentsImport(text: string): boolean {
 }
 
 function neutraliseProjectRuleMarkers(text: string): string {
-  return defangPromptFences(text).replace(/<!--(\s*vibesquad:project-rules:)/gi, "<!-- (project)$1");
+  return defangPromptFences(text).replace(/<!--(\s*vibesquad:)/gi, "<!-- (project)$1");
 }
 
 function clipHeadTailWithPointer(text: string, max: number, pointer: string): string {
@@ -1965,31 +1970,50 @@ function clipHeadTailWithPointer(text: string, max: number, pointer: string): st
   return clampHeadTail(text, max, marker);
 }
 
+const PROJECT_RULE_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] as const;
+
+function nativeContextFilesFor(provider: string): readonly string[] {
+  const id = String(provider ?? "").trim().toLowerCase();
+  if (!id) return [];
+  const source = id.split("/")[0].trim();
+  const poolKey = poolOfKey(id) || (source ? poolOfKey(source) : "");
+  const pool = poolKey && Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
+  const route =
+    pool?.runner ||
+    providerOfRouteName(source) ||
+    Object.keys(PROVIDERS).find((key) => PROVIDERS[key]?.cli === source) ||
+    "";
+  const row = route && Object.hasOwn(PROVIDERS, route) ? PROVIDERS[route] : undefined;
+  return Array.isArray(row?.contextFiles) ? row.contextFiles : [];
+}
+
 /**
  * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
- * - claude: only when there is no CLAUDE.md (CLAUDE.md importing @AGENTS.md counts as loading AGENTS.md).
- * - codex: only when there is no AGENTS.md.
- * - antigravity-cli and other ACP providers: AGENTS.md, else CLAUDE.md, else GEMINI.md.
+ * Reads native contextFiles from server/provider-registry.mjs:
+ * - If the project has any non-empty native file (or a symlink resolving outside the project, which the CLI
+ *   loads itself without VS reading its target), inject nothing.
+ * - Otherwise inject the first of AGENTS.md, CLAUDE.md, GEMINI.md the provider does not load natively
+ *   (skipping empty files, unsafe symlinks, and bare @AGENTS.md CLAUDE.md shims).
+ * - Providers without contextFiles in the registry still get the first available candidate.
  */
 export function projectRulesBlock(cwd: string, provider: string): string {
   const rawCwd = String(cwd ?? "").trim();
   if (!rawCwd) return "";
   const root = findProjectRoot(rawCwd);
-  const prov = String(provider ?? "").trim().toLowerCase();
+  const nativeFiles = nativeContextFilesFor(provider);
+  const nativeSet = new Set(nativeFiles.map((f) => f.replace(/\\/g, "/")));
 
-  let candidates: string[];
-  if (prov === "claude") {
-    const claudeMd = readProjectFileSafe(root, "CLAUDE.md");
-    if (claudeMd.exists && !claudeMd.unsafeSymlink) return "";
-    candidates = ["AGENTS.md", "GEMINI.md"];
-  } else if (prov === "codex") {
-    const agentsMd = readProjectFileSafe(root, "AGENTS.md");
-    if (agentsMd.exists && !agentsMd.unsafeSymlink) return "";
-    candidates = ["CLAUDE.md", "GEMINI.md"];
-  } else {
-    candidates = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+  for (const nativeName of nativeFiles) {
+    const res = readProjectFileSafe(root, nativeName);
+    if (!res.exists) continue;
+    // L4: a symlink resolving outside the project is loaded by the provider's CLI itself; never read its target.
+    if (res.escapesRoot) return "";
+    if (res.unsafeSymlink || res.content == null) continue;
+    // Empty / whitespace-only native files do not count as loaded.
+    if (res.content.trim()) return "";
   }
 
+  const candidates = PROJECT_RULE_CANDIDATES.filter((name) => !nativeSet.has(name));
   let pickedName = "";
   let pickedText = "";
   for (const name of candidates) {
@@ -2047,7 +2071,7 @@ export function laneBriefBlock(root: string, lane: string): string {
   return [
     `Lane brief for \`${lane}\`: read it before anything else; it is the Buddy handoff.`,
     briefBeginMarker(lane),
-    defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
+    neutraliseProjectRuleMarkers(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
 }
@@ -2063,7 +2087,7 @@ function directionLine(direction: TeamDef["direction"]): string {
     if (freeze.release) rules.push(`release=${freeze.release}`);
     if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
   }
-  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
+  return rules.length ? `Direction: ${neutraliseProjectRuleMarkers(rules.join(" ").replace(/\s+/g, " "))}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -2111,10 +2135,10 @@ export function laneArtifactBlock(root: string, lane: string): string {
     `Lane Artifact (docs/lanes/${safeLane}/ — durable source of truth across restarts & provider switches):`,
   ];
   if (spec) {
-    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${defangPromptFences(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
+    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${neutraliseProjectRuleMarkers(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
   }
   if (tasks) {
-    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${defangPromptFences(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
+    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${neutraliseProjectRuleMarkers(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
   }
   parts.push(`<!-- vibesquad:lane-artifact:end -->`);
   return parts.join("\n");
@@ -2146,9 +2170,11 @@ export function lessonsDigestBlock(
     ? readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir })
         .filter((l) => String(l.category ?? "").trim().toLowerCase() === lane && String(l.scope ?? "").trim().toLowerCase() !== "team")
     : [];
-  const teamLessons = readLessons({ scope: "team", team: team || undefined, limit: MAX_TEAM_LESSONS_DIGEST, storePath: opts.storePath, rootDir: opts.rootDir });
+  const teamLessons = team
+    ? readLessons({ scope: "team", team, limit: MAX_TEAM_LESSONS_DIGEST, storePath: opts.storePath, rootDir: opts.rootDir })
+    : [];
   const totalTeam = teamLessons.length
-    ? readLessons({ scope: "team", team: team || undefined, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir }).length
+    ? readLessons({ scope: "team", team, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir }).length
     : 0;
 
   const seen = new Set<string>();
@@ -2176,7 +2202,7 @@ export function lessonsDigestBlock(
   const lines: string[] = [];
   for (const l of picked) {
     const tag = l.scope === "team" ? "team" : l.category;
-    const line = `- [${tag}] ${l.title} — ${l.rule}`;
+    const line = neutraliseProjectRuleMarkers(`- [${tag}] ${l.title} — ${l.rule}`);
     if (line.length + 1 > budget) break;
     lines.push(line);
     budget -= line.length + 1;
