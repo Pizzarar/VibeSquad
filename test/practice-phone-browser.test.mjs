@@ -792,12 +792,12 @@ test("browser: short-window 900x420 header bar actions work without scrolling (i
         // 2. STOP_FAILED at 900x420: Stop practice phone is in header, uncovered, no scroll needed; pressing it retries & focuses visible Start practice phone.
         host.practice.stopFail = 1;
         await pane.getByTestId("phone-practice-stop-btn").click();
-        await page.waitForFunction(() => /stop failed/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
+        await page.waitForFunction(() => /stop not confirmed/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
         await waitFrames(page, 3);
         await assertBtnDirectlyClickable(page, "phone-practice-stop-btn", "Stop practice phone", "stop_failed 900x420");
         await assertBarClean(page, "stop_failed 900x420");
         const stopFailChip = (await pane.getByTestId("phone-header-status-chip").innerText()).trim();
-        assert.match(stopFailChip, /Stop failed/i);
+        assert.match(stopFailChip, /Stop not confirmed, retry/i);
         const stopFailFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
         assert.equal(stopFailFocus, "phone-practice-stop-btn", "focus should land on visible header Stop practice phone after stop_failed");
 

@@ -1580,14 +1580,14 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     }
     if (practice?.state === "stop_failed") {
       return {
-        text: hasContentBelow ? "Stop failed · below" : "Stop failed",
+        text: "Stop not confirmed, retry",
         tone: "err",
         title: practiceOverlayError || undefined,
       };
     }
     if (practice?.lastEvent === "exited" && phase === "no_device") {
       return {
-        text: hasContentBelow ? "Phone exited · below" : "Phone exited",
+        text: "Phone exited",
         tone: "warn",
         title: practiceOverlayError || undefined,
       };
@@ -1645,9 +1645,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           )}
         </select>
 
-        <span className={`pp-pill pp-pill-${pill.tone}`} data-testid="phone-status-pill">
-          {pill.text}
-        </span>
+        {!(phase === "ready" && (practice?.state === "stop_failed" || practice?.lastEvent === "exited")) && (
+          <span className={`pp-pill pp-pill-${pill.tone}`} data-testid="phone-status-pill">
+            {pill.text}
+          </span>
+        )}
 
         {isFake && (
           <span className="pp-pill pp-pill-fake" data-testid="phone-fake-badge">
