@@ -7,6 +7,7 @@ import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { withFileLock } from "./file-lock.mjs";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
 
 const MAX_ITEMS = 2000;
@@ -322,59 +323,25 @@ function commitJson({ tmp, target }) {
 
 const MANIFEST_LOCK_STALE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 5_000;
-const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function withUnitManifestLock(root, dir, fn) {
   if (!confinedStat(root, dir)?.isDirectory()) {
     throw new Error("Unit directory is inaccessible");
   }
-  const lockPath = join(root, dir, ".manifest.lock");
-  const deadline = Date.now() + MANIFEST_LOCK_WAIT_MS;
-  let held = null;
-  while (!held) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeFileSync(fd, `${process.pid}\n`);
-        held = fstatSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      let st;
-      try {
-        st = lstatSync(lockPath);
-      } catch (statErr) {
-        if (statErr?.code === "ENOENT") continue;
-        throw statErr;
-      }
-      if (st.isSymbolicLink()) {
-        throw new Error("Unit manifest lock path is a symlink");
-      }
-      if (!st.isFile()) {
-        throw new Error("Unit manifest lock path is invalid");
-      }
-      if (Date.now() - st.mtimeMs > MANIFEST_LOCK_STALE_MS) {
-        try { unlinkSync(lockPath); } catch (unlinkErr) {
-          if (unlinkErr?.code !== "ENOENT") throw unlinkErr;
-        }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for unit manifest lock");
-      }
-      await waitMs(15);
-    }
+  const lockBase = join(root, dir, ".manifest");
+  const st = lstatSync(`${lockBase}.lock`, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) {
+    throw new Error("Unit manifest lock path is a symlink");
   }
-  try {
-    return await fn();
-  } finally {
-    try {
-      const cur = lstatSync(lockPath);
-      if (cur.isFile() && cur.ino === held.ino && cur.dev === held.dev) unlinkSync(lockPath);
-    } catch { /* already gone */ }
+  if (st && !st.isFile()) {
+    throw new Error("Unit manifest lock path is invalid");
   }
+  return withFileLock(lockBase, fn, {
+    timeoutMs: MANIFEST_LOCK_WAIT_MS,
+    staleMs: MANIFEST_LOCK_STALE_MS,
+    checkProcessStart: true,
+    keepProvenLive: true,
+  });
 }
 
 async function withUnitManifestLocks(unitTargets, fn) {
