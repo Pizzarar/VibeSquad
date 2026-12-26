@@ -17,9 +17,10 @@ export {
   LIVE_SERVER_DEFAULT_PORT,
 } from "./live-server-guard.mjs";
 
-// Default preload behavior: scrub inherited live env, disable CLI model-drift probes, block local :4180,
-// and propagate the socket guard to spawned child node processes via NODE_OPTIONS.
+// Default preload behavior: scrub inherited live env, mark test run for grandchild guards, disable CLI model-drift
+// probes, block local :4180, and propagate the socket guard to spawned child node processes via NODE_OPTIONS.
 hermeticizeEnv(process.env);
+process.env.VS_TEST_RUN = "1";
 process.env.VS_NO_MODEL_DRIFT = "1";
 installLiveServerGuard();
 ensureChildGuardNodeOptions(process.env);

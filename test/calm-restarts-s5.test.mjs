@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -284,6 +285,17 @@ test("S4 M1: commandRestart throws refusal (non-zero, no 'restart launched', no 
   // Real detached child via actual `node cli/vs.mjs restart` against a home with an active un-drained deferral:
   // verifies real non-zero exit code, refusal on stderr, zero 'restart launched' on stdout, and single result record.
   const e2eHome = tmp("vs-s5-e2e-refuse-");
+  const e2eConfigDir = tmp("vs-s5-e2e-cfg-");
+  const e2eXdg = tmp("vs-s5-e2e-xdg-");
+  const e2ePort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const p = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(p));
+    });
+  });
   const tokPath = localTokenPath(e2eHome);
   mkdirSync(path.dirname(tokPath), { recursive: true });
   writeFileSync(tokPath, "a".repeat(64));
@@ -305,7 +317,16 @@ test("S4 M1: commandRestart throws refusal (non-zero, no 'restart launched', no 
       },
     }),
   );
-  const cleanEnv = { ...process.env, VIBESQUAD_HOME: e2eHome };
+  // Isolate from live port 4180, live systemd unit, and live desktop/user bus so this test can never touch the live service.
+  const cleanEnv = {
+    ...process.env,
+    VIBESQUAD_HOME: e2eHome,
+    VIBESQUAD_PORT: String(e2ePort),
+    VIBESQUAD_SYSTEMD_UNIT: "off",
+    VIBESQUAD_DESKTOP_CONFIG_DIR: e2eConfigDir,
+    XDG_RUNTIME_DIR: e2eXdg,
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(e2eXdg, "bus")}`,
+  };
   for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VS_ROLE", "VS_LANE", "VS_TEAM", "VS_ORD", "VS_PROFILE"]) delete cleanEnv[k];
   const cliPath = path.resolve(import.meta.dirname, "..", "cli", "vs.mjs");
   const cliRes = spawnSync(process.execPath, [cliPath, "restart"], { env: cleanEnv, encoding: "utf8", timeout: 15_000 });
