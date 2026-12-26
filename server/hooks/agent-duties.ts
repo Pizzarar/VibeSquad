@@ -19,6 +19,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 // config + env), so role comes from env VS_ROLE or the title convention and
 // team from cwd. Labels and parentage are handled in agent.created.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createInterface } from "node:readline";
 import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_DECISION_TTL_MS, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideLaneMatches, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
@@ -1253,6 +1254,212 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
 
 /** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
 export const INLINE_DIGEST_MAX = 200;
+/** Max length for a finished review's log entry when structured findings lines are appended. */
+export const REVIEW_FINDINGS_MAX = 1800;
+/** Max length for a single extracted review finding line. */
+const FINDING_LINE_MAX = 260;
+
+export type FindingSeverity = "H" | "M" | "L";
+export interface ReviewFindingLine {
+  severity: FindingSeverity;
+  text: string;
+}
+
+const FINDING_FILE_LINE_RE = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/;
+const FINDING_CODE_RE = /^\s*(?:[-*•]\s+|\d+\.\s+)?(?:#{1,6}\s+)?(?:\*{1,2}|_{1,2})?([CHML])(\d+)(?:\*{1,2}|_{1,2})?(?=\s*[:—–\-\[.]|\s+`|\s*$)(.*)$/;
+const FINDING_WORD_BULLET_RE = /^\s*[-*•]\s+(?:\*{1,2}|_{1,2})?(critical|high|major|medium|med|minor|low)(?:\*{1,2}|_{1,2})?(?:\s*[\[(][^\]\)]+[\])])?\s*(?:[—–:\-]\s*|\.\s+)(.+)$/i;
+const FINDING_WHERE_BULLET_RE = /^\s*[-*•]\s+(?:\*{1,2}|_{1,2})?where:?(?:\*{1,2}|_{1,2})?:?\s*(.+)$/i;
+const FINDING_PLAIN_BULLET_RE = /^\s*[-*•]\s+(.+)$/;
+const FINDING_STOP_SECTION_RE = /^(?:what\s+(?:checked\s+out|i\s+checked)|checked,?\s+no\s+(?:problem|issue)s?\s+found|answers?\s+to\s+(?:your\s+)?(?:checklist|questions?)|checks?\s+(?:i\s+)?ran|tests?(?:\s+and\s+typecheck)?|not\s+checked|unchanged|verified|no\s+issues?(?:\s+found)?|summary\s+of\s+checks)\b/i;
+const FINDING_START_SECTION_RE = /^(?:findings?|highs?|mediums?|lows?|criticals?|majors?|minors?|issues?|blockers?|bugs?|notes?\s+for\s+follow[- ]?up)\b/i;
+const SECTION_HEADER_LINE_RE = /^\s*(?:#{1,6}\s+(.+?)|(?:\*{2}|_{2})(.+?)(?:\*{2}|_{2})\s*:?|([A-Za-z][A-Za-z ,/()-]{1,48}):)\s*$/;
+const CODE_FENCE_RE = /^\s*(?:```|~~~)/;
+
+function sectionHeaderLabel(line: string): string | null {
+  const m = SECTION_HEADER_LINE_RE.exec(line);
+  if (!m) return null;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim().replace(/:$/, "").trim();
+}
+
+function severityFromWord(word: string): FindingSeverity {
+  const w = word.toLowerCase();
+  if (w === "critical" || w === "high" || w === "major") return "H";
+  if (w === "medium" || w === "med") return "M";
+  return "L";
+}
+
+function clipFindingLine(text: string, max = FINDING_LINE_MAX): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  return clean.slice(0, max - 1).trimEnd() + "…";
+}
+
+/** True when a numbered finding heading carries only its code/tag/paths and no prose description yet. */
+function isPathOnlyFinding(line: string): boolean {
+  const stripped = line
+    .replace(/`[^`]*`/g, " ")
+    .replace(/^\s*(?:[-*•]\s+|\d+\.\s+)?(?:#{1,6}\s+)?(?:\*{1,2}|_{1,2})?[CHML]\d+(?:\*{1,2}|_{1,2})?/, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\bvs\b/gi, " ")
+    .replace(/[^A-Za-z]+/g, " ")
+    .trim();
+  return stripped.length < 8;
+}
+
+/**
+ * Extract structured review findings lines (bullets that name a severity, or H1/M1/L1 headings with their file:line)
+ * from a reviewer's report, stopping at post-findings sections such as "What checked out" / "Not checked".
+ */
+export function extractReviewFindings(text: string): ReviewFindingLine[] {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const out: ReviewFindingLine[] = [];
+  let inFence = false;
+  let inNonFindingSection = false;
+  let lastFinding: { severity: FindingSeverity; raw: string; needsWhere: boolean; needsDesc: boolean } | null = null;
+  let awaitingSubBullet = false;
+
+  const flush = () => {
+    if (!lastFinding) return;
+    out.push({ severity: lastFinding.severity, text: clipFindingLine(lastFinding.raw) });
+    lastFinding = null;
+    awaitingSubBullet = false;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (CODE_FENCE_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (!line) {
+      awaitingSubBullet = false;
+      continue;
+    }
+
+    const header = sectionHeaderLabel(line);
+    if (header && !FINDING_CODE_RE.test(line) && !FINDING_WORD_BULLET_RE.test(line)) {
+      if (FINDING_STOP_SECTION_RE.test(header)) {
+        flush();
+        inNonFindingSection = true;
+        continue;
+      }
+      if (FINDING_START_SECTION_RE.test(header)) {
+        flush();
+        inNonFindingSection = false;
+        continue;
+      }
+    }
+
+    if (inNonFindingSection) continue;
+
+    if (awaitingSubBullet && lastFinding) {
+      const whereMatch = FINDING_WHERE_BULLET_RE.exec(line);
+      if (whereMatch && lastFinding.needsWhere) {
+        const whereText = whereMatch[1].trim().replace(/\.$/, "");
+        if (whereText) {
+          lastFinding.raw = `${lastFinding.raw} — Where: ${whereText}`;
+          lastFinding.needsWhere = !FINDING_FILE_LINE_RE.test(whereText);
+          continue;
+        }
+      }
+      if (lastFinding.needsDesc && !FINDING_CODE_RE.test(line) && !FINDING_WORD_BULLET_RE.test(line)) {
+        const bullet = FINDING_PLAIN_BULLET_RE.exec(line);
+        if (bullet && !FINDING_WHERE_BULLET_RE.test(line)) {
+          lastFinding.raw = `${lastFinding.raw} — ${bullet[1].trim()}`;
+          lastFinding.needsDesc = false;
+          if (FINDING_FILE_LINE_RE.test(bullet[1])) lastFinding.needsWhere = false;
+          continue;
+        }
+      }
+    }
+
+    const codeMatch = FINDING_CODE_RE.exec(line);
+    if (codeMatch) {
+      flush();
+      const severity: FindingSeverity = codeMatch[1] === "M" ? "M" : codeMatch[1] === "L" ? "L" : "H";
+      lastFinding = {
+        severity,
+        raw: line,
+        needsWhere: !FINDING_FILE_LINE_RE.test(line),
+        needsDesc: isPathOnlyFinding(line),
+      };
+      awaitingSubBullet = true;
+      continue;
+    }
+
+    const wordMatch = FINDING_WORD_BULLET_RE.exec(line);
+    if (wordMatch) {
+      flush();
+      lastFinding = {
+        severity: severityFromWord(wordMatch[1]),
+        raw: line,
+        needsWhere: !FINDING_FILE_LINE_RE.test(line),
+        needsDesc: false,
+      };
+      awaitingSubBullet = true;
+      continue;
+    }
+
+    if (!FINDING_PLAIN_BULLET_RE.test(line)) {
+      awaitingSubBullet = false;
+    }
+  }
+  flush();
+  return out;
+}
+
+function formatCutNotice(cut: { H: number; M: number; L: number }): string {
+  const parts: string[] = [];
+  if (cut.H) parts.push(`${cut.H} high${cut.H === 1 ? "" : "s"}`);
+  if (cut.M) parts.push(`${cut.M} medium${cut.M === 1 ? "" : "s"}`);
+  if (cut.L) parts.push(`${cut.L} low${cut.L === 1 ? "" : "s"}`);
+  return parts.length ? `(... ${parts.join(", ")} cut)` : "";
+}
+
+/**
+ * Format extracted findings lines within `maxRoom` chars.
+ * Drops lows first (from the end), then mediums, then highs, and appends a cut count note when any are dropped.
+ */
+export function formatFindingsWithinBudget(findings: ReviewFindingLine[], maxRoom: number): string {
+  if (!findings.length || maxRoom <= 0) return "";
+  const kept = findings.map((f) => ({ ...f }));
+  const cut = { H: 0, M: 0, L: 0 };
+
+  const render = (): string => {
+    const notice = formatCutNotice(cut);
+    const lines = kept.map((f) => f.text);
+    if (notice) lines.push(notice);
+    return lines.join("\n");
+  };
+
+  while (render().length > maxRoom && kept.length > 0) {
+    let dropIdx = -1;
+    for (const sev of ["L", "M", "H"] as FindingSeverity[]) {
+      for (let i = kept.length - 1; i >= 0; i--) {
+        if (kept[i].severity === sev) {
+          dropIdx = i;
+          break;
+        }
+      }
+      if (dropIdx >= 0) break;
+    }
+    if (dropIdx < 0) break;
+    if (kept.length === 1) {
+      const notice = formatCutNotice(cut);
+      const room = maxRoom - (notice ? notice.length + 1 : 0);
+      if (room >= 24) {
+        kept[0] = { ...kept[0], text: clipFindingLine(kept[0].text, room) };
+        break;
+      }
+    }
+    const [removed] = kept.splice(dropIdx, 1);
+    cut[removed.severity]++;
+  }
+
+  const result = render();
+  return result.length <= maxRoom ? result : formatCutNotice(cut).slice(0, maxRoom);
+}
 
 export interface InlineDigestWorker {
   id?: string;
@@ -1376,26 +1583,66 @@ function isNoWorkReport(text: string): boolean {
   return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done) )?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do|wrap up|hand over)|no new (?:task|work|assignment)(?: came with this message)?)[.!]?$/i.test(body);
 }
 
+const FILLER_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|i['’]?m\s+(?:going\s+to|now|still|currently|wrapping\s+up|checking|reading|running|working|looking|testing|building|investigating|waiting|starting))\b/i;
+
+function isFillerReportLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || INLINE_PURE_HEADING_RE.test(t)) return true;
+  if (statesVerdict(t) || failureVerdictLine(t) || isCompletedProgressLine(t)) return false;
+  if (/^[*_\s]*(?:BLOCKED|ERROR)\b/i.test(t)) return false;
+  if (FILLER_LEAD_IN_RE.test(t)) return true;
+  if (
+    PROGRESS_NOTE_LINE_RE.test(t) &&
+    !/\b(?:fixed|found|added|removed|updated|changed|committed|verified|confirmed|passed|failed|broken|caused|returns|throws)\b/i.test(t)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
+ * Deterministic inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
  * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
  *   with the R2 `reviewer=<profile> · <model>` stamp (and a brief 1-line snippet if room remains,
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
+ *   When `opts.includeFindings` is true, appends extracted findings lines up to `opts.maxChars`
+ *   (default `REVIEW_FINDINGS_MAX`), dropping lows first and reporting how many were cut.
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
- *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
+ *   otherwise skips pure markdown heading lines and leading filler narration and returns a clean
+ *   1-line summary (<= 200 chars), preferring verdict lines over prose. Infer failure from test
+ *   counts only for reports without a verdict.
  */
-export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null, opts?: { finalMessage?: string }): string | null {
-  const text = inlineDigestText(last, worker, opts);
-  if (!text || reportsFailure(text)) return text;
-  // rn-50c9aed38f39 M1 / idea-3584: any FAIL attempt in the body (except a strictly interior typed `FAIL H/M/L <sha-or-range>`
-  // audit row for non-reviewers) is never digested into a passing label. Reviewers still scan the full turn.
-  const scanText = isReviewerAgent(worker) ? String(last ?? "") : nonReviewerVerdictText(last);
-  const failLine = failureVerdictLine(scanText);
-  return failLine ? capDigestLine(failureDigestLabel(failLine)) : text;
+export function formatInlineDigest(
+  last: string,
+  worker?: InlineDigestWorker | null,
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+): string | null {
+  const reviewer = isReviewerAgent(worker);
+  const header = inlineDigestText(last, worker, opts);
+  if (!header) return null;
+  let safeHeader = header;
+  if (!reportsFailure(safeHeader)) {
+    // rn-50c9aed38f39 M1 / idea-3584: any FAIL attempt in the body (except a strictly interior typed `FAIL H/M/L <sha-or-range>`
+    // audit row for non-reviewers) is never digested into a passing label. Reviewers still scan the full turn.
+    const scanText = reviewer ? String(last ?? "") : nonReviewerVerdictText(last);
+    const failLine = failureVerdictLine(scanText);
+    if (failLine) safeHeader = capDigestLine(failureDigestLabel(failLine));
+  }
+  if (!opts?.includeFindings || !reviewer) return safeHeader;
+  const maxChars = opts.maxChars ?? REVIEW_FINDINGS_MAX;
+  const source = opts.finalMessage ? opts.finalMessage : last;
+  const findings = extractReviewFindings(source);
+  if (!findings.length) return safeHeader;
+  const room = maxChars - safeHeader.length - 1; // "\n"
+  const block = formatFindingsWithinBudget(findings, room);
+  return block ? `${safeHeader}\n${block}` : safeHeader;
 }
 
-function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts?: { finalMessage?: string }): string | null {
+function inlineDigestText(
+  last: string,
+  worker?: InlineDigestWorker | null,
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
   if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;
@@ -1420,6 +1667,9 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
       }).text;
       if (stamped.length > INLINE_DIGEST_MAX) {
         return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
+      }
+      if (opts?.includeFindings && extractReviewFindings(opts.finalMessage ? opts.finalMessage : raw).length) {
+        return stamped;
       }
       const verdictTrimmed = verdictLine.trim();
       const extra = displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
@@ -1448,7 +1698,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
   const bodyLines = substantive.length
     ? substantive
     : [lines[0].replace(/^#{1,6}\s*/, "").trim() || lines[0]];
-  const first = bodyLines[0];
+  const first = bodyLines.find((l) => !isFillerReportLine(l)) ?? bodyLines[0];
 
   if (!statesVerdict(raw) && isStillRunningLine(first) && bodyLines.length === 1) return null;
 
@@ -1819,15 +2069,20 @@ async function countBranchReviewFails(
   return failed.size;
 }
 
-export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
+export function appendLog(
+  team: string,
+  entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] },
+  opts?: { maxText?: number },
+): void {
   const file = logPath(team);
   if (isForbiddenRealHome(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const maxText = opts?.maxText ?? MAX_TEXT;
   const full: LogEntry = {
     ts: new Date().toISOString(),
     refs: [],
     ...entry,
-    text: entry.text.slice(0, MAX_TEXT),
+    text: entry.text.slice(0, maxText),
   };
   fs.appendFileSync(file, JSON.stringify(full) + "\n", "utf8");
 }
@@ -6586,7 +6841,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         model: entry.fromModel || null,
         labels: entry.labels,
       };
-      const text = formatInlineDigest(entry.rawLast, workerDesc);
+      const isRev = isReviewerAgent(workerDesc);
+      const text = formatInlineDigest(entry.rawLast, workerDesc, isRev ? { includeFindings: true } : undefined);
       if (!text) return;
       const teamId = teamIdOf(entry.where.team, currentTeams());
       try {
@@ -6596,7 +6852,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           type: "done",
           text,
           refs: [entry.deadId],
-        });
+        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid) persistDigestedTurn(entry.deadId, tid);
       } catch (e) {
         log(`context-resume fallback digest failed for ${entry.deadId}: ${e}`);
@@ -7576,9 +7832,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           model: fresh?.model ?? worker.model ?? null,
           labels,
         };
-        const parts = isReviewerAgent(workerDesc) ? await lastReviewTurnParts(paseo, workerId) : null;
+        const isRev = isReviewerAgent(workerDesc);
+        const parts = isRev ? await lastReviewTurnParts(paseo, workerId) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId);
-        const text = formatInlineDigest(last, workerDesc, parts ? { finalMessage: parts.final } : undefined);
+        const text = formatInlineDigest(last, workerDesc, {
+          ...(parts ? { finalMessage: parts.final } : {}),
+          ...(isRev ? { includeFindings: true } : {}),
+        });
         if (!text) {
           const reason = !last.trim() ? "empty assistant text" : "suppressed by inline digest";
           log(`inline digest skipped for ${workerId}${tid ? ` turn ${tid}` : ""}: ${reason}`);
@@ -7597,7 +7857,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           text,
           refs: [workerId],
           ...(verdict ? { verdict } : {}),
-        });
+        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
         log(`inline digest failed for ${workerId}: ${err}`);
@@ -7995,9 +8255,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    function entryReportsFailure(entry: LogEntry): boolean {
+      if (entryVerdict(entry)?.verdict === "PASS") return false;
+      return reportsFailure(entry.text);
+    }
+
     function noteWorkerDone(entry: LogEntry) {
       // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (reportsFailure(entry.text)) return;
+      if (entryReportsFailure(entry)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
       // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
@@ -8993,7 +9258,7 @@ ${detail}` : text, refs: [d.setId] };
       // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
       const deliveredWorkers = new Set<string>();
       for (const e of plainEntries) {
-        if (e.type !== "done" || reportsFailure(e.text)) continue;
+        if (e.type !== "done" || entryReportsFailure(e)) continue;
         const a = String(e.agent ?? "").trim();
         if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
         if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
@@ -9668,7 +9933,7 @@ ${detail}` : text, refs: [d.setId] };
               const parts = await lastReviewTurnParts(paseo, worker.id, true);
               if (!parts.full) return { kind: "interrupted", raw: parts.final || "" };
               if (isInterruptedMessage(parts.full)) return { kind: "interrupted", raw: parts.full };
-              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final });
+              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final, includeFindings: true });
               if (!digest) return { kind: "no-work", raw: parts.full };
               return { kind: "completed", raw: parts.full, digest, verdict: attestedVerdict({ worker, workerText: parts.full }) ?? undefined };
             }
@@ -10013,7 +10278,7 @@ ${detail}` : text, refs: [d.setId] };
                     ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
                     ...completedField,
                   };
-                  appendLog(teamId, entry);
+                  appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
                   logIndex.get(where.team)?.set(a.id, entry);
                   if (!deps.startWatcher) queueWake(teamId, entry);
                   keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
@@ -10037,7 +10302,7 @@ ${detail}` : text, refs: [d.setId] };
                   ...completedField,
                   silent: true,
                 };
-                appendLog(teamId, entry);
+                appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
                 logIndex.get(where.team)?.set(a.id, entry);
                 done = entry;
                 at = completedAt;
@@ -10109,7 +10374,7 @@ ${detail}` : text, refs: [d.setId] };
             }
             // FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. The
             // shared rule (rn-f1a71bf4c7cd L1) also reads a lowercase compact `verdict fail crit=1 ...` as a FAIL.
-            if (reportsFailure(done.text)) {
+            if (entryReportsFailure(done)) {
               keep("fail");
               continue;
             }

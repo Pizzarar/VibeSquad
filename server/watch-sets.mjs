@@ -26,7 +26,7 @@ import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
-import { VERDICT_PREFIX_SRC, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
 import { listRestartRecords } from "./restart-coord.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
@@ -1382,7 +1382,7 @@ export function createWatchEngine({
       const recentlyFired = (set) => set.firedAt && !set.cancelledAt && nowMs - timeOf(set.firedAt) <= COVER_AFTER_FIRE_MS;
       // A fired set only takes an entry that fireCovers() says is the already-delivered report of a done item.
       const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) && (!set.firedAt || fireCovers(set, i)));
-      const coverable = entry.type === "done" && !reportsFailure(entry.text);
+      const coverable = entry.type === "done" && (entryVerdict(entry)?.verdict === "PASS" || !reportsFailure(entry.text));
       for (const set of reload().sets.filter((x) => isOpen(x) || (coverable && recentlyFired(x)))) {
         if (Number.isFinite(ts) && ts < timeOf(set.createdAt)) continue;
         if (entry.agent === set.owner) continue; // the owner's own entries never wake it anyway
@@ -1441,7 +1441,7 @@ export function createWatchEngine({
     for (const id of setIds ?? []) {
       const set = cache.sets.find((s) => s.id === id);
       if (!set || (set.cancelledAt && !set.firedAt)) continue;
-      const coverable = entry.type === "done" && !reportsFailure(entry.text);
+      const coverable = entry.type === "done" && (entryVerdict(entry)?.verdict === "PASS" || !reportsFailure(entry.text));
       const ids = refsOf(entry);
       for (const item of set.items) {
         if (item.kind !== "agent" || !ids.includes(item.ref)) continue;
