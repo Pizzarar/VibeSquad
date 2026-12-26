@@ -72,7 +72,7 @@ export function parseChatDecisionFence(body) {
     if (!val) continue;
     if (key === "kind" && val.toLowerCase() === "answer") answer = true;
     else if (key === "kind" && /^(?:withdraw|withdrawn|cancel|cancelled|canceled|supersede|superseded)$/i.test(val)) withdrawn = true;
-    else if (key === "status" && /^(?:withdrawn|cancelled|canceled|superseded|closed|resolved)$/i.test(val)) withdrawn = true;
+    else if (key === "status" && /^(?:withdrawn|cancelled|canceled|superseded)$/i.test(val)) withdrawn = true;
     else if (key === "withdrawn" && /^(?:true|1|yes)$/i.test(val)) withdrawn = true;
     else if (key === "supersedes" && !supersedes) supersedes = val;
     else if (key === "summary" && !summary) summary = val;

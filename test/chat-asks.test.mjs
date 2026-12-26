@@ -31,7 +31,9 @@ import {
   alternativeText as uiAltText,
   approvalText as uiApprovalText,
   chatAskDismissKey as uiDismissKey,
+  chatDecisionStates as uiChatDecisionStates,
   decisionCardId as uiCardId,
+  decisionFromEntries as uiDecisionFromEntries,
   parseDecision as uiParseDecision,
   parseScopedChatAskId as uiParseScoped,
   scopedChatAskId as uiScopedId,
@@ -689,4 +691,49 @@ test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged m
   const homeSrc = readFileSync(join(process.cwd(), "src/BoringHome.tsx"), "utf8");
   assert.match(homeSrc, /buildLocalChatOffersByProject\([^)]*closedMirror|fallbackClosedMirrors/, "BoringHome fallback must pass closedMirrorRefsByProject");
   assert.match(homeSrc, /!chatAsksAuthoritative \|\| chatAsksOk/, "BoringHome fallback must honor chatAsksOk");
+});
+
+test("L2: status: closed/resolved never turns a real question into a withdrawal, and explicit withdraw markers also hide chat cards", () => {
+  // 1. A real question containing `status: closed` or `status: resolved` stays a real question.
+  const realWithClosed = parseChatDecisionFence("summary: Reopen closed ticket?\nstatus: closed\ndo: Reopen it\nalt: Leave closed");
+  assert.ok(realWithClosed && !realWithClosed.__withdraw, "real question with status: closed must not become a withdrawal");
+  assert.equal(realWithClosed.summary, "Reopen closed ticket?");
+  assert.equal(realWithClosed.action, "Reopen it");
+
+  const realWithResolved = parseChatDecisionFence("summary: Follow up on resolved item?\nstatus: resolved\nkind: answer");
+  assert.ok(realWithResolved && !realWithResolved.__withdraw, "real question with status: resolved must not become a withdrawal");
+  assert.equal(realWithResolved.kind, "answer");
+
+  // 2. Standalone status: closed / status: resolved must NOT withdraw an existing ask.
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const serverAfterClosed = chatAsksFromEvents("rn-l2", [
+    { type: "output", text: fence({ summary: "Keep open?", action: "Proceed" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+    { type: "output", text: fence({ status: "closed", summary: "Keep open?" }), ts: t0 + 20, seq: 3 },
+    { type: "turn_done", ts: t0 + 30, seq: 4 },
+  ]);
+  assert.equal(serverAfterClosed[0].withdrawn, false, "status: closed must not withdraw an open ask");
+
+  // 3. Explicit withdraw marker withdraws on BOTH server and browser chat cards.
+  const serverWithdrawn = chatAsksFromEvents("rn-l2", [
+    { type: "output", text: fence({ summary: "Old question?", action: "Proceed" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+    { type: "output", text: fence({ status: "withdrawn", summary: "Old question?" }), ts: t0 + 20, seq: 3 },
+    { type: "turn_done", ts: t0 + 30, seq: 4 },
+  ]);
+  assert.equal(serverWithdrawn[0].withdrawn, true, "explicit status: withdrawn closes server ask");
+
+  const entries = [
+    { item: { type: "assistant_message", text: fence({ summary: "Old question?", action: "Proceed" }) }, timestamp: new Date(t0).toISOString(), seqStart: 1 },
+    { item: { type: "assistant_message", text: fence({ status: "withdrawn", summary: "Old question?" }) }, timestamp: new Date(t0 + 20).toISOString(), seqStart: 2 },
+  ];
+  assert.deepEqual(uiChatDecisionStates("rn-l2", entries), [], "explicit withdraw removes offer from chatDecisionStates");
+  assert.equal(uiDecisionFromEntries("rn-l2", entries), null, "explicit withdraw hides pinned chat card");
+
+  const closedOnlyEntries = [
+    { item: { type: "assistant_message", text: fence({ summary: "Keep open?", kind: "answer" }) }, timestamp: new Date(t0).toISOString(), seqStart: 1 },
+    { item: { type: "assistant_message", text: fence({ status: "closed", summary: "Keep open?" }) }, timestamp: new Date(t0 + 20).toISOString(), seqStart: 2 },
+  ];
+  assert.equal(uiChatDecisionStates("rn-l2", closedOnlyEntries).length, 1, "status: closed does not withdraw chat card");
+  assert.equal(uiDecisionFromEntries("rn-l2", closedOnlyEntries)?.summary, "Keep open?");
 });
