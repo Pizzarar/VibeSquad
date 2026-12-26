@@ -2,6 +2,7 @@
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, runLogShowsGitCommit, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { parseHistoryWaiverStamp } from "./review-waiver.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 import { parseVerdictLine } from "./verdict.mjs";
@@ -192,21 +193,28 @@ async function describeUnexplained(cwd, commits, runs, stakes) {
   return lines.join("\n");
 }
 
-export async function promiseWriters(cwd, labels, review, agents, unitCwd = cwd) {
-  return (await promiseWriterEvidence(cwd, labels, review, agents, unitCwd)).families;
+export async function promiseWriters(cwd, labels, review, agents, unitCwd = cwd, opts = {}) {
+  return (await promiseWriterEvidence(cwd, labels, review, agents, unitCwd, opts)).families;
 }
 
+const SCAN_BASE_REFS = [
+  ["refs/remotes/origin/master", "origin/master"],
+  ["refs/remotes/origin/main", "origin/main"],
+  ["refs/heads/master", "master"],
+  ["refs/heads/main", "main"],
+];
+
 async function scanBaseRefOf(cwd, base) {
-  if (!base) return "";
-  for (const [ref, label] of [
-    ["refs/remotes/origin/master", "origin/master"],
-    ["refs/remotes/origin/main", "origin/main"],
-    ["refs/heads/master", "master"],
-    ["refs/heads/main", "main"],
-  ]) {
-    const sha = (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
-    if (sha === base) return label;
-    if (sha && (await defaultGit(cwd, ["merge-base", "--is-ancestor", base, sha])) === "") return label;
+  if (!/^[0-9a-f]{40,64}$/.test(String(base ?? ""))) return "";
+  // idea-3554: one git for-each-ref --contains call instead of up to 8 serial rev-parse + merge-base calls.
+  const out = await defaultGit(cwd, [
+    "for-each-ref", "--format=%(refname)", "--contains", base,
+    ...SCAN_BASE_REFS.map(([ref]) => ref),
+  ]);
+  if (!out) return "";
+  const hits = new Set(out.trim().split("\n").map(s => s.trim()).filter(Boolean));
+  for (const [ref, label] of SCAN_BASE_REFS) {
+    if (hits.has(ref)) return label;
   }
   return "";
 }
@@ -216,7 +224,7 @@ const cleanText = (v) => String(v ?? "").replace(/[\x00-\x1f\x7f]+/g, "").trim()
 // `cwd` is only the git context (linked worktrees share one object store and
 // ref namespace). `unitCwd` is the reviewed unit's own spawn directory: its
 // worktree name is one of the branch names writer runs are looked up by.
-export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd = cwd) {
+export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd = cwd, { waivedCommits = null, waivedWriters = [] } = {}) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
   const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
@@ -275,11 +283,11 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // idea-3392: a clean merge (tree == git's own merge of its parents) adds no hand-written change, so it needs no writer
   // run and names no writer: a lead's batch `merge --no-ff` of reviewed units. Writers still come from the non-merge
   // commits. A resolved, edited or octopus merge, or any git error, stays in the check (fail closed).
-  // idea-3572: skip a two-parent no-op merge M (tree(M) == tree(A), dropped parent D) only when:
+  // idea-3572 / idea-3573: skip a two-parent no-op merge M (tree(M) == tree(A), dropped parent D) only when:
   //   (1) M has exactly 2 parents (enforced by noopMergePairs);
-  //   (2') A is in the scanned commit set (`all`, built from `review.range`), covering every excluded base;
+  //   (2') A is in the scanned commit set (`all`, built from `review.range`), so A itself is in scope;
   //   (3') no commit in `D ^A` is reachable from any ref excluded by `review.range` (`rev-list --count D ^A` ==
-  //        `rev-list --count D ^A ...exclusions`).
+  //        `rev-list --count D ^A ...exclusions`), covering every excluded base.
   // Any missing/invalid base, unparseable range exclusion list, or git error fails closed (no skip). A itself remains in `commits`.
   const exclusions = rangeExclusions(review.range);
   const isSkippableNoopMerge = async (sha) => {
@@ -306,6 +314,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   const worktrees = await loadRunWorktrees(cwd, agents);
   const redirectRoots = await loadRepoRedirectRoots(cwd, defaultGit);
   const result = await cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
+    waivedCommits, waivedWriters,
     namesBranch: (run, names, opts) => runLogNamesBranch(run.id, names, opts),
     logCommitted: (run, madeCommits) => runLogShowsGitCommit(run.id, madeCommits),
     partitionRuns: async runs => {
@@ -411,6 +420,26 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
   return book.active(lookup) === waiver ? waiver : null;
 }
 
+// idea-2909: match an owner-granted per-commit writer-history waiver for unexplained Tier A commits.
+// Never waives reviewer independence; only covers the exact unexplained commit OIDs on this branch.
+export async function matchHistoryWaiver(book, { reviewCaller, labels, env, cwd, review, commits = [] }) {
+  const { team, lane } = labels ?? {};
+  if (!team || !lane || !cwd || !book?.hasPending?.()) return null;
+  if (!review?.elevated || !review.tip || !review.base || !review.branch) return null;
+  if (!Array.isArray(commits) || !commits.length) return null;
+  if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
+  const lookup = { kind: "writer-history", team, lane, branch: review.branch, commits };
+  const waiver = book.active(lookup);
+  if (!waiver) return null;
+  const caller = await reviewCaller?.();
+  if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
+      caller.team === team && caller.lane === lane))) return null;
+  const checkout = (await defaultGit(cwd, ["branch", "--show-current"]))?.trim();
+  if (checkout !== review.branch) return null;
+  if ([labels.branch, labels.unit].some(name => name && String(name).replace(/^origin\//, "") !== review.branch)) return null;
+  return book.active(lookup) === waiver ? waiver : null;
+}
+
 export function reviewStamp(review, writers) {
   return {
     stakes: review.stakes,
@@ -439,7 +468,7 @@ async function coversStampedBase(cwd, stampedBase, base) {
  * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
  * evidence are still checked on `tip`. Fail closed: a `reviewed` that is not an ancestor of `tip` refuses.
  */
-export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip } = {}) {
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip, historyWaiverAudit = undefined } = {}) {
   const labels = agent.labels ?? {};
   // idea-3583: a mode=pair reviewer can never stand alone, at any stakes (normal/mechanical return early below).
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
@@ -471,7 +500,16 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   // Admission ran in the review run's recorded cwd, so its worktree name (not
   // the merge worktree or main checkout this check runs in) names the unit.
   const unitCwd = typeof agent.cwd === "string" ? agent.cwd.trim() : "";
-  const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd);
+  let historyWaiverOpts = {};
+  if (labels["vs.review-history-waiver"]) {
+    const hw = parseHistoryWaiverStamp(labels["vs.review-history-waiver"]);
+    if (!hw || hw.branch !== review.branch || hw.tip !== reviewed ||
+        historyWaiverAudit?.(hw, stamped) !== true) {
+      throw new Error("Unverified Tier A writer-history waiver");
+    }
+    historyWaiverOpts = { waivedCommits: hw.commits, waivedWriters: hw.writers };
+  }
+  const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd, historyWaiverOpts);
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
   if (stamp?.mode === "waived") {

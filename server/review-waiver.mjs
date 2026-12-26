@@ -1,13 +1,19 @@
 // Only an owner request can mint a grant. Never replay the audit log, a
 // Decision Desk answer, a disk file or a spawn label as authorization.
 import { randomUUID } from "node:crypto";
+import { canonicalFamily } from "./provider-registry.mjs";
 
 export const REVIEW_WAIVER_TTL_MS = 7 * 24 * 60 * 60_000;
 const token = x => typeof x === "string" && /^[\w.-]+$/.test(x) && x !== "." && x !== "..";
+const oid = x => typeof x === "string" && /^[0-9a-f]{40,64}$/.test(x);
 const branchName = x => typeof x === "string" && /^[\w][\w./-]*$/.test(x) &&
   !x.startsWith("origin/") && !x.includes("..") && !x.includes("//") && !x.endsWith("/");
 // Lane slots have neither a branch nor a promise. Open and listed promises share one slot.
-export const reviewWaiverSlot = ({ team, lane, branch, promiseRef }) => JSON.stringify([team, lane, promiseRef ?? branch]);
+// idea-2909: writer-history waivers live in their own per-branch slot and never overlap independence waivers.
+export const reviewWaiverSlot = ({ team, lane, branch, promiseRef, kind }) =>
+  kind === "writer-history"
+    ? JSON.stringify([team, lane, "writer-history", branch])
+    : JSON.stringify([team, lane, promiseRef ?? branch]);
 const ownerHooks = new Map([["GET", "listReviewWaivers"], ["POST", "grantReviewWaiver"], ["DELETE", "revokeReviewWaivers"]]);
 function refuse(message, status = 400) {
   throw Object.assign(new Error(message), { status });
@@ -27,6 +33,53 @@ export async function ownerReviewWaiver(method, { caller, backend, readInput }) 
 export function reviewWaiverDecision(input) {
   const { team, lane, branch, promiseRef, reason } = input ?? {};
   if (!token(team) || !token(lane)) refuse("Unknown team or lane");
+  const isHistory = input?.kind === "writer-history" || input?.commits !== undefined || input?.commit !== undefined;
+  if (isHistory) {
+    if (input?.kind !== undefined && input.kind !== "writer-history") refuse("Unknown waiver kind");
+    if (promiseRef !== undefined) refuse("Writer-history waiver does not accept promiseRef");
+    if (input?.scope !== undefined && input.scope !== "branch") refuse("Writer-history waiver requires branch scope");
+    if (branch !== undefined && input.branches !== undefined) refuse("Ambiguous branch list");
+    const names = branch === undefined ? input.branches : [branch];
+    if (!Array.isArray(names) || names.length !== 1 || !branchName(names[0])) refuse("Name exactly one branch");
+    const b = names[0];
+    if (input.commit !== undefined && input.commits !== undefined) refuse("Ambiguous commit list");
+    const rawCommits = input.commit === undefined ? input.commits : [input.commit];
+    if (!Array.isArray(rawCommits) || !rawCommits.length || rawCommits.length > 20 ||
+        !rawCommits.every(oid) || new Set(rawCommits).size !== rawCommits.length)
+      refuse("Name 1 to 20 distinct full commit OIDs");
+    const commits = Object.freeze([...rawCommits]);
+    if (input.writer !== undefined && input.writers !== undefined) refuse("Ambiguous writer list");
+    const rawWriters = input.writer === undefined ? input.writers : [input.writer];
+    let writers = Object.freeze([]);
+    if (rawWriters !== undefined) {
+      if (!Array.isArray(rawWriters) || !rawWriters.length || rawWriters.length > 10)
+        refuse("Name 1 to 10 known writer families");
+      const parsed = [];
+      for (const w of rawWriters) {
+        const fam = typeof w === "string" ? canonicalFamily(w.trim().toLowerCase()) : "";
+        if (!fam) refuse("Unknown writer family");
+        if (!parsed.includes(fam)) parsed.push(fam);
+      }
+      writers = Object.freeze(parsed);
+    }
+    const { expiresInMs = REVIEW_WAIVER_TTL_MS, maxUses = 1 } = input;
+    if (!Number.isSafeInteger(expiresInMs) || expiresInMs < 3_600_000 || expiresInMs > REVIEW_WAIVER_TTL_MS)
+      refuse("expiresInMs must be between 1 hour and 7 days");
+    if (!Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 10) refuse("maxUses must be an integer from 1 to 10");
+    if (typeof reason !== "string" || !reason.trim() || /[\r\n]/.test(reason)) refuse("Give a single-line reason");
+    const shortCommits = commits.map(c => c.slice(0, 12)).join(",");
+    const target = `branch=${b} commits=${shortCommits}${writers.length ? ` writers=${writers.join("+")}` : ""}`;
+    const text = `review-history-waiver owner=owner ${target} reason=${reason.trim()}`;
+    if (text.length > 240) refuse("Waiver decision exceeds 240 characters");
+    return {
+      text,
+      scope: {
+        team, lane, kind: "writer-history", scope: "branch", branch: b, commits, writers,
+        expiresInMs, maxUses, target, reason: reason.trim(),
+      },
+    };
+  }
+  if (input?.kind !== undefined && input.kind !== "independence") refuse("Unknown waiver kind");
   if (branch !== undefined && input.branches !== undefined) refuse("Ambiguous branch list");
   const names = branch === undefined ? input.branches : [branch];
   const { scope: kind = promiseRef === undefined ? "branch" : "promise" } = input;
@@ -59,7 +112,14 @@ const uuid = x => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3
 
 // For a standing scope every contributing writer must be covered. Neither
 // the checkout name nor the Review request can supply missing writer labels.
-function covers(grant, { branch, team, lane, promiseRef, writerLabels }) {
+function covers(grant, { branch, team, lane, promiseRef, writerLabels, kind, commits }) {
+  if (grant.kind === "writer-history") {
+    if (kind !== "writer-history") return false;
+    if (!branchName(branch) || branch !== grant.branch || team !== grant.team || lane !== grant.lane) return false;
+    if (!Array.isArray(commits) || !commits.length || !commits.every(oid)) return false;
+    return commits.every(c => grant.commits.includes(c));
+  }
+  if (kind === "writer-history") return false;
   if (!branchName(branch) || (team !== undefined && team !== grant.team) || (lane !== undefined && lane !== grant.lane)) return false;
   if (writerLabels?.some(labels => labels?.team && labels.team !== grant.team)) return false;
   if (grant.branches) return grant.branches.includes(branch) && (!grant.promiseRef || promiseRef === grant.promiseRef);
@@ -106,8 +166,9 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
     return result;
   }
   function decision(grant, event, detail = "", refs = []) {
+    const prefix = grant.kind === "writer-history" ? "review-history-waiver" : "review-waiver";
     return { agent: "plugin", lane: grant.lane, type: "decision", refs: [grant.id, ...refs],
-      text: `review-waiver ${event} id=${grant.id}${detail}` };
+      text: `${prefix} ${event} id=${grant.id}${detail}` };
   }
 
   function current(scope) {
@@ -118,6 +179,14 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
   function active(scope) {
     if (closed) return null;
     pruneExpired();
+    if (scope?.kind === "writer-history") {
+      const grant = current({ team: scope.team, lane: scope.lane, branch: scope.branch, kind: "writer-history" });
+      if (grant?.usesLeft && covers(grant, scope)) {
+        issuedHere.add(grant);
+        return grant;
+      }
+      return null;
+    }
     const { team, lane, writerLabels } = scope;
     const ref = scope.promiseRef ?? writerLabels?.[0]?.["vs.promise-ref"];
     const candidates = [];
@@ -156,7 +225,8 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
       const waiver = Object.freeze({ ...scope, issued, expires: issued + scope.expiresInMs, id: randomUUID(),
         revision: randomUUID(), usesLeft: scope.maxUses, reservations: Object.freeze([]), reserved: false });
       issuedHere.add(waiver);
-      audit(team, { agent: "owner", lane, type: "decision", text, refs: [waiver.id] });
+      const grantRefs = waiver.kind === "writer-history" ? [waiver.id, ...waiver.commits] : [waiver.id];
+      audit(team, { agent: "owner", lane, type: "decision", text, refs: grantRefs });
       next.set(reviewWaiverSlot(waiver), waiver);
       return waiver;
     });
@@ -194,22 +264,35 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
       if (closed || !issuedHere.has(waiver) || !live?.usesLeft || live.id !== waiver.id || live.revision !== waiver.revision)
         refuse("Expired, unknown or already used review waiver", 403);
       if (!covers(live, request)) refuse("Wrong review chain", 403);
-      const metric = (event, reviewerId = "") => ({
-        agent: "plugin", lane: waiver.lane, type: "metric",
-        text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`.slice(0, 240),
-        refs: [waiver.id, base, tip, waiver.target, reviewerId, branch],
-      });
+      const prefix = waiver.kind === "writer-history" ? "review-history-waiver" : "review-waiver";
+      const metric = (event, reviewerId = "") => waiver.kind === "writer-history"
+        ? {
+            agent: "plugin", lane: waiver.lane, type: "metric",
+            text: `${prefix} ${event} branch=${branch}`.slice(0, 240),
+            refs: [waiver.id, base, tip, branch, reviewerId, (waiver.writers ?? []).join("+"), ...(request.commits ?? [])],
+          }
+        : {
+            agent: "plugin", lane: waiver.lane, type: "metric",
+            text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`.slice(0, 240),
+            refs: [waiver.id, base, tip, waiver.target, reviewerId, branch],
+          };
       const slot = reviewWaiverSlot(waiver);
       const reservation = randomUUID();
       const usesLeft = live.usesLeft - 1;
       const reservations = Object.freeze([...live.reservations, reservation]);
       next.set(slot, Object.freeze({ ...live, usesLeft, reservations, reserved: true }));
       audit(waiver.team, metric("reserved"));
-      const refs = [branch, base, tip, family];
-      const detail = ` family=${family} left=${usesLeft} ${base}..${tip} branch=`;
+      const refs = waiver.kind === "writer-history"
+        ? [branch, base, tip, ...(request.commits ?? [])]
+        : [branch, base, tip, family];
+      const detail = waiver.kind === "writer-history"
+        ? ` left=${usesLeft} ${base}..${tip} branch=`
+        : ` family=${family} left=${usesLeft} ${base}..${tip} branch=`;
       const used = decision(waiver, "used", detail + branch, refs);
       if (used.text.length > 240) {
-        const short = ` family=${family} left=${usesLeft} ${base.slice(0, 12)}..${tip.slice(0, 12)} branch=`;
+        const short = waiver.kind === "writer-history"
+          ? ` left=${usesLeft} ${base.slice(0, 12)}..${tip.slice(0, 12)} branch=`
+          : ` family=${family} left=${usesLeft} ${base.slice(0, 12)}..${tip.slice(0, 12)} branch=`;
         used.text = decision(waiver, "used", short + branch).text;
         if (used.text.length > 240) used.text = used.text.slice(0, 239) + "…";
       }
@@ -253,4 +336,52 @@ export function waiverAudited(rows, { id, reviewerId, review, family, branch, la
   if (!standing && target !== "branch=" + review.branch && !covered?.includes(review.branch)) return false;
   return records.some(r => r.type === "decision" && r.agent === "owner" &&
     r.text?.startsWith(`review-waiver mode=waived owner=owner ${target} reason=`));
+}
+
+export function formatHistoryWaiverStamp({ id, commits, writers = [], branch, tip }) {
+  const w = Array.isArray(writers) && writers.length ? writers.join("+") : "none";
+  return `id=${id} commits=${commits.join(",")} writers=${w} branch=${branch} tip=${tip}`;
+}
+
+export function parseHistoryWaiverStamp(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const m = /^id=([0-9a-f-]+) commits=([0-9a-f,]+) writers=([a-z0-9+_-]+) branch=([^\s]+) tip=([0-9a-f]{40,64})$/.exec(raw.trim());
+  if (!m) return null;
+  const [, id, commitsRaw, writersRaw, branch, tip] = m;
+  if (!uuid(id) || !branchName(branch)) return null;
+  const commits = commitsRaw.split(",");
+  if (!commits.length || commits.length > 20 || !commits.every(oid) || new Set(commits).size !== commits.length) return null;
+  const writers = writersRaw === "none" ? [] : writersRaw.split("+");
+  if (writers.some(w => !canonicalFamily(w))) return null;
+  return { id, commits, writers, branch, tip };
+}
+
+// idea-2909: verify that a spent owner writer-history waiver matches the
+// audited owner decision and server consumption metric for this review tip.
+// Preserves Tier A security review independence (never waives reviewer family).
+export function historyWaiverAudited(rows, { id, reviewerId, review, branch, labels, team, lane, commits, writers = [] }) {
+  if (!id || !reviewerId || labels?.team !== team || labels?.lane !== lane ||
+      branch.replace(/^origin\//, "") !== review.branch || !Array.isArray(commits) || !commits.length || !commits.every(oid)) {
+    return false;
+  }
+  const writersKey = Array.isArray(writers) ? writers.join("+") : "";
+  const records = rows.filter(r => r?.lane === lane && (r.team === undefined || r.team === team) && r.refs?.[0] === id);
+  const metric = `review-history-waiver used branch=${review.branch}`.slice(0, 240);
+  const used = records.find(r =>
+    r.type === "metric" && r.agent === "plugin" &&
+    r.refs[1] === review.base && r.refs[2] === review.tip &&
+    r.refs[3] === review.branch && r.refs[4] === reviewerId &&
+    r.refs[5] === writersKey && r.text === metric &&
+    commits.every(c => r.refs.slice(6).includes(c)));
+  if (!used) return false;
+  return records.some(r => {
+    if (r.type !== "decision" || r.agent !== "owner") return false;
+    if (!r.text?.startsWith(`review-history-waiver owner=owner branch=${review.branch} commits=`)) return false;
+    if (writersKey) {
+      if (!r.text.includes(` writers=${writersKey} reason=`)) return false;
+    } else if (r.text.includes(" writers=")) {
+      return false;
+    }
+    return commits.every(c => r.refs.slice(1).includes(c));
+  });
 }

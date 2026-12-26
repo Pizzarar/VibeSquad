@@ -971,12 +971,8 @@ export async function noopMergePairs(cwd, sha, git = defaultGit) {
   return pairs;
 }
 
-export async function noopMergeParents(cwd, sha, git = defaultGit) {
-  return (await noopMergePairs(cwd, sha, git)).map(p => p.matched);
-}
-
 export async function isNoopMerge(cwd, sha, git = defaultGit) {
-  return (await noopMergeParents(cwd, sha, git)).length > 0;
+  return (await noopMergePairs(cwd, sha, git)).length > 0;
 }
 
 export async function reviewFork(cwd, tip, git = defaultGit) {

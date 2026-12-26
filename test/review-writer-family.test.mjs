@@ -3258,8 +3258,60 @@ test("3427: a Claude run corroborated by its own credit is cross-resolved; credi
   const creditOnly = await run([]);
   assert.equal(creditOnly.unresolved, true);
   assert.equal(creditOnly.crossUnresolved, true, "no run: a trailer alone never grants");
+  // idea-3431: label-only (no recorded run) stays crossUnresolved.
+  const labelOnly = await resolveWriterFamilies({
+    labels: { ...labels, writer: "claude" }, cwd: repo, agents: [], perFamily: true,
+    rangeWriters: () => loadRangeWriterFamilies(repo, labels),
+  });
+  assert.equal(labelOnly.crossUnresolved, true, "label-only without a recorded run never corroborates credits");
   evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>\nCo-Authored-By: Gemini <bot@x>"], EV_T0 + 30 * EV_MIN);
   assert.equal((await run(claudeRun)).crossUnresolved, true, "a credit naming another family is not corroborated");
+  // idea-3431: unknown Co-Authored-By trailer stays crossUnresolved (and marks invalid) even with a recorded Claude run.
+  evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: MysteryBot <bot@x>"], EV_T0 + 30 * EV_MIN);
+  const unknownCoauthor = await run(claudeRun);
+  assert.equal(unknownCoauthor.crossUnresolved, true, "unknown co-author is never corroborated");
+  assert.ok(unknownCoauthor.invalid?.includes("Co-Authored-By"));
+}));
+
+test("idea-3431: hook-level UX Review spawn with peers capped allows credit-corroborated Claude run and refuses credit-only or extra-family", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const claudeRun = agents.filter((a) => a.id === "rn-ev-claude");
+  const claudeCredit = "Co-Authored-By: Claude Sonnet 5.5 <bot@x>";
+  // Date outside claudeRun's window (--date updates author date on --amend) so evidence falls back (explainedTip="")
+  // and loadRangeWriterFamilies reads Co-Authored-By credits alongside the recorded Claude run.
+  const outsideWindow = EV_T0 + 5 * 60 * EV_MIN;
+  const outsideDate = `@${Math.floor(outsideWindow / 1000)} +0000`;
+  evGit(repo, ["commit", "--amend", `--date=${outsideDate}`, "-m", "Change", "-m", claudeCredit], outsideWindow);
+  const uxLabels = () => LABELS("UX Review", { stakes: "normal", reviewRange: "master..HEAD" });
+
+  // 1. Recorded Claude run corroborated by Claude Co-Authored-By with peers capped -> UX Review admitted on Claude.
+  const h1 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h1.attachPaseo(claudeRun);
+    const out = await h1.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: uxLabels() });
+    assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude", JSON.stringify(out.config));
+  } finally { h1.stop?.(); }
+
+  // 2. Credit-only (no recorded run) -> UX Review refused when peers are capped.
+  const h2 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h2.attachPaseo([]);
+    await assert.rejects(
+      () => h2.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: uxLabels() }),
+      e => e?.code === "REVIEW_WAITS_WRITER_FAMILY",
+    );
+  } finally { h2.stop?.(); }
+
+  // 3. Extra-family credit (Claude + Gemini) with only Claude run -> UX Review refused when peers are capped.
+  evGit(repo, ["commit", "--amend", `--date=${outsideDate}`, "-m", "Change", "-m", `${claudeCredit}\nCo-Authored-By: Gemini <bot@x>`], outsideWindow);
+  const h3 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h3.attachPaseo(claudeRun);
+    await assert.rejects(
+      () => h3.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: uxLabels() }),
+      e => e?.code === "REVIEW_WAITS_WRITER_FAMILY",
+    );
+  } finally { h3.stop?.(); }
 }));
 
 test("idea-2719 / idea-3175: Review spawn at origin/master (0 commits ahead) stamps vs.review-evidence=non-code and refuses code verdict", withEnv(async env => {
