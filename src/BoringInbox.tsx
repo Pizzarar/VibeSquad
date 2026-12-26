@@ -355,7 +355,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   };
   return (
     <section className="boring-needs-you" data-testid="boring-needs-you" aria-label={doneOnly ? "Done recently" : "Needs you"}>
-      {!chat && overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
+      {!chat && !doneOnly && overlords.map(({ member }) => <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatDecisions} />)}
       {!doneOnly && <div className="boring-section-label boring-needs-head">
         <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}><UtilityIcon kind="needs-you" /> Needs you</span>
         {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}

@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type PointerEvent, type ReactNode } from "react";
 import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
-import { openDecideAt } from "./decideLink";
+import { openDecideAt, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
+import { buildLocalChatOffersByProject, useOpenChatAsks } from "./chatAskStore";
+import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
 import {
   buildHomePortfolio, buildProjectFeatureRows, computePortfolioSpend, computePromisedProgress,
@@ -104,7 +106,11 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
   const proposalCounts = useProposalCounts();
-  const fallbackCounts = computeDecideCounts({ decisions, views, folders, chatOffersByProject: new Map(), proposalCounts, decisionsKnown: true });
+  const serverChatAsks = useOpenChatAsks();
+  const rememberedChatAsks = useRememberedChatAsks();
+  useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const fallbackChatOffers = buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views);
+  const fallbackCounts = computeDecideCounts({ decisions, views, folders, chatOffersByProject: fallbackChatOffers, proposalCounts, decisionsKnown: true });
   const badgeCount = decideCount !== undefined ? decideCount : fallbackCounts.total;
   const countsByProject = decideCountsByProject ?? fallbackCounts.byProject;
   const moreTry = active.length - HOME_TRY_VISIBLE;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { updateAgent } from "./paseo";
 import { getPanes, pruneRestoredTabs } from "./panes";
@@ -7,6 +7,9 @@ import { planAgentRename, renameDraftFor } from "./renameAgent";
 import { UNASSIGNED, getFolders, saveTeams, type TeamDef, type TeamView } from "./teams";
 import { computeDecideCounts } from "./decideCounts";
 import { useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { useRememberedChatAsks } from "./decideLink";
+import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
 import { usePublishedAttention } from "./shellV2AttentionCounts";
 import {
@@ -77,15 +80,20 @@ export function useAttentionTitle(views: readonly TeamView[]) {
   // Prefer the published Shell v2 snapshot when present so unanswered chat offers are included too.
   const openDecisions = useOpenDecisions();
   const decisionsKnown = useDecisionKnown();
+  const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
+  const rememberedChatAsks = useRememberedChatAsks();
+  useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const proposalCounts = useProposalCounts();
   const published = usePublishedAttention();
   const local = computeDecideCounts({
     decisions: openDecisions,
     views,
     folders: getFolders(),
-    chatOffersByProject: new Map(),
+    chatOffersByProject: buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views),
     proposalCounts,
-    decisionsKnown,
+    decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
   });
   const count: number | null = published ? published.total : local.total;
   useEffect(() => {

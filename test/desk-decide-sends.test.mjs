@@ -66,6 +66,7 @@ stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const g
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
+stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = () => '';");
 stub("demoFlag.mjs", "export const DEMO = false;");

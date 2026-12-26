@@ -201,6 +201,7 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
   stub("attentionItems.mjs", "export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (x) => x;");
   stub("shellV2CockpitNeeds.mjs", "export const cockpitNeeds = () => []; export const cockpitNeedKinds = () => ({ offer: 0, attention: 0 }); export const usePublishedExtras = () => null;");
   stub("closedMirrors.mjs", "export const isClosedMirrorRef = () => false; export const offerSourceRefAmbiguity = () => ({ shared: new Set(), duplicateSummary: new Set() }); export const useClosedMirrorRefs = () => new Map(); export const useTeamLogs = () => new Map();");
+  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
   writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/([A-Za-z0-9_-]+)(?:\.ts)?"/g, 'from "./$1.mjs"'));
   stub("demoFlag.mjs", "export const DEMO = false;");
   stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
@@ -286,6 +287,7 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
   stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
   stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
   stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
+  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
   stub("chatContext.mjs", "export const openContextAnswer = () => {};");
   stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (x) => x;");
   stub("demoFlag.mjs", "export const DEMO = false;");

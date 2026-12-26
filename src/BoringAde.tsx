@@ -1,5 +1,5 @@
 import { type OpenSuccessor } from "./handoffDraft";
-import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
 import { reportStationSchedulerFresh, useRunnerLink } from "./WorkingSignal";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
@@ -62,8 +62,11 @@ import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, getDecideTarget, requestDecideHeadingFocus } from "./decideLink";
+import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, getDecideTarget, requestDecideHeadingFocus, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -1475,15 +1478,28 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
   const decisionsKnown = useDecisionKnown();
   const allOpenDecisions = useOpenDecisions();
+  const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
+  const rememberedChatAsks = useRememberedChatAsks();
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const allTeamIdsKey = allViews.map((v) => v.team.id).join("|");
+  const allTeamIds = useMemo(() => (allTeamIdsKey ? allTeamIdsKey.split("|") : []), [allTeamIdsKey]);
+  const logsByTeam = useTeamLogs(allTeamIds, { enabled: !shellV2 && allTeamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
+  const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, allOpenDecisions, logsByTeam);
   const publishedAttention = usePublishedAttention();
   const proposalCounts = useProposalCounts();
+  const localChatOffersByProject = useMemo(
+    () => buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, allViews, closedMirrorRefsByProject),
+    [serverChatAsks, rememberedChatAsks, allViews, closedMirrorRefsByProject, dismissedRev],
+  );
   const localDecideCounts = computeDecideCounts({
     decisions: allOpenDecisions,
     views: allViews,
     folders,
-    chatOffersByProject: new Map(),
+    chatOffersByProject: localChatOffersByProject,
     proposalCounts,
-    decisionsKnown,
+    decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
   });
   const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCounts.total) : localDecideCounts.total;
   const decideCountsByProject = publishedAttention?.counts ?? localDecideCounts.byProject;

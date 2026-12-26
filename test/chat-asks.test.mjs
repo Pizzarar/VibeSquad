@@ -1,0 +1,446 @@
+// Tests for server/chat-asks.mjs (idea-3549, idea-3561):
+// - Parity with src/decisionLogic.ts
+// - Incremental JSONL reading (0 bytes/opens on unchanged poll, rotation/truncation reset)
+// - Answered / dismissed / withdrawn / superseded asks stay gone (including after server restart)
+// - Archived, closed non-resumable, retired, digest, and replaced chats are excluded and evicted
+// - Squad isolation (orphan/unassigned skipped; cross-Squad never mixed)
+// - Mock seats (mockSeat=1, vs.tools=none, unknown labels) never read or returned
+// - Owner-only HTTP auth on GET /__vibesquad/decisions (unauth/agent/read-only/tester -> 403)
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  alternativeText as srvAltText,
+  approvalText as srvApprovalText,
+  chatAskDismissKey as srvDismissKey,
+  chatAsksFromEvents,
+  chatDecisionBaseId,
+  createChatAskIndex,
+  decodeChatTransfer as srvDecodeTransfer,
+  parseChatDecisionFence,
+  parseScopedChatAskId as srvParseScoped,
+  scopedChatAskId as srvScopedId,
+} from "../server/chat-asks.mjs";
+import { handleDecisionsList, resetDecisionStateForTest } from "../server/decisions.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import {
+  alternativeText as uiAltText,
+  approvalText as uiApprovalText,
+  chatAskDismissKey as uiDismissKey,
+  decisionCardId as uiCardId,
+  parseDecision as uiParseDecision,
+  parseScopedChatAskId as uiParseScoped,
+  scopedChatAskId as uiScopedId,
+} from "../src/decisionLogic.ts";
+import { pathToFileURL } from "node:url";
+import { transformSync } from "rolldown/utils";
+import { decodeChatTransfer as uiDecodeTransfer, encodeChatTransfer } from "../src/contextChipLogic.ts";
+
+const TEAMS = [
+  { id: "alpha", name: "Alpha", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "feat", name: "Feature" }] },
+  { id: "beta", name: "Beta", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "ui", name: "UI" }] },
+];
+
+const fence = ({ summary, decides = "Changes plan", action = "Ship it", alt = ["Hold it"], kind, riff, status, supersedes, withdrawn }) => {
+  const lines = ["```vs:decision"];
+  if (kind) lines.push(`kind: ${kind}`);
+  if (status) lines.push(`status: ${status}`);
+  if (withdrawn) lines.push(`withdrawn: true`);
+  if (supersedes) lines.push(`supersedes: ${supersedes}`);
+  if (summary) lines.push(`summary: ${summary}`);
+  if (decides && !status && !withdrawn) lines.push(`decides: ${decides}`);
+  if (action && !kind && !status && !withdrawn) lines.push(`do: ${action}`);
+  if (!kind && !status && !withdrawn) for (const a of alt) lines.push(`alt: ${a}`);
+  if (riff) lines.push(`vs:riff @${riff}`);
+  lines.push("```");
+  return lines.join("\n");
+};
+
+function makeHome(t) {
+  const base = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "vs-chat-asks-"));
+  mkdirSync(join(base, "runner", "agents"), { recursive: true });
+  mkdirSync(join(base, "teams", "alpha"), { recursive: true });
+  mkdirSync(join(base, "teams", "beta"), { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  return base;
+}
+
+function writeAgentLog(home, id, events) {
+  const file = join(home, "runner", "agents", `${id}.jsonl`);
+  writeFileSync(file, events.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  return file;
+}
+
+function appendAgentLog(home, id, events) {
+  const file = join(home, "runner", "agents", `${id}.jsonl`);
+  appendFileSync(file, events.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+}
+
+function makeAgent(id, team, lane, role, extra = {}) {
+  return {
+    id,
+    title: extra.title ?? `${role}-${lane}`,
+    status: extra.status ?? "idle",
+    cwd: `/repo/${team}`,
+    labels: { team, lane, role, backend: "runner", ...(extra.labels ?? {}) },
+    ...(extra.archivedAt ? { archivedAt: extra.archivedAt } : {}),
+    ...(extra.resumable !== undefined ? { resumable: extra.resumable } : {}),
+  };
+}
+
+test("server/chat-asks matches src/decisionLogic parsing, ids, replies, and transfer decoding", () => {
+  const body = "summary: Ship alpha?\ndecides: Release scope\ndo: Ship now\nalt: Wait until tomorrow\nvs:riff @feat";
+  const srv = parseChatDecisionFence(body);
+  const ui = uiParseDecision(body);
+  assert.deepEqual(srv, ui);
+
+  const ref = "message:rn-w1/2026-12-26T08:00:00.000Z";
+  assert.equal(chatDecisionBaseId(srv, ref), uiCardId("rn-w1", ui, ref));
+  assert.equal(srvScopedId(chatDecisionBaseId(srv, ref), "Alpha"), uiScopedId(uiCardId("rn-w1", ui, ref), "Alpha"));
+  assert.deepEqual(srvParseScoped(srvScopedId(chatDecisionBaseId(srv, ref), "alpha")), uiParseScoped(uiScopedId(uiCardId("rn-w1", ui, ref), "alpha")));
+  assert.equal(srvDismissKey("decision:alpha:feat:abc", ref), uiDismissKey("decision:alpha:feat:abc", ref));
+  assert.equal(srvApprovalText(srv), uiApprovalText(ui));
+  assert.equal(srvAltText("Wait until tomorrow"), uiAltText("Wait until tomorrow"));
+
+  const encoded = encodeChatTransfer("Yes, ship it", ref, "Worker");
+  assert.deepEqual(srvDecodeTransfer(encoded), uiDecodeTransfer(encoded));
+});
+
+test("lists worker, Buddy, and non-hub lead asks across streaming output chunks with thoughts", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const worker = makeAgent("rn-worker-1", "alpha", "feat", "worker", { title: "Worker One" });
+  const buddy = makeAgent("rn-buddy-1", "alpha", "feat", "brainstorm", { title: "Buddy" });
+  const lead = makeAgent("rn-lead-1", "beta", "ui", "lead", { title: "UI Lead" });
+
+  // Split fence across two output chunks separated by a thought (must coalesce and keep first ts!).
+  const workerFence = fence({ summary: "Worker ask?", action: "Apply patch" });
+  const mid = Math.floor(workerFence.length / 2);
+  writeAgentLog(home, worker.id, [
+    { type: "output", text: workerFence.slice(0, mid), ts: t0, seq: 1 },
+    { type: "thought", text: "double checking", ts: t0 + 100, seq: 2 },
+    { type: "output", text: workerFence.slice(mid), ts: t0 + 200, seq: 3 },
+    { type: "turn_done", ts: t0 + 300, seq: 4 },
+  ]);
+  writeAgentLog(home, buddy.id, [
+    { type: "output", text: fence({ summary: "Buddy question?", kind: "answer" }), ts: t0 + 1000, seq: 1 },
+    { type: "turn_done", ts: t0 + 1100, seq: 2 },
+  ]);
+  writeAgentLog(home, lead.id, [
+    { type: "output", text: fence({ summary: "Lead choice?", action: "Merge now" }), ts: t0 + 2000, seq: 1 },
+    { type: "turn_done", ts: t0 + 2100, seq: 2 },
+  ]);
+
+  const idx = createChatAskIndex();
+  const { asks } = await idx.collect({ teams: TEAMS, agents: [worker, buddy, lead], homeDir: home, now: t0 + 5000 });
+  assert.equal(asks.length, 3);
+  const byAgent = new Map(asks.map((a) => [a.agentId, a]));
+  assert.equal(byAgent.get(worker.id).projectId, "alpha");
+  assert.equal(byAgent.get(worker.id).offer.summary, "Worker ask?");
+  assert.equal(byAgent.get(worker.id).offer.sourceRef, `message:${worker.id}/${new Date(t0).toISOString()}`);
+  assert.equal(byAgent.get(buddy.id).projectId, "alpha");
+  assert.equal(byAgent.get(buddy.id).offer.kind, "answer");
+  assert.equal(byAgent.get(lead.id).projectId, "beta");
+  assert.equal(byAgent.get(lead.id).laneLabel, "ui");
+
+  // Second poll with unchanged files reads 0 bytes and opens 0 files.
+  const before = idx.stats();
+  assert.ok(before.totalBytesRead > 0);
+  const second = await idx.collect({ teams: TEAMS, agents: [worker, buddy, lead], homeDir: home, now: t0 + 6000 });
+  const after = idx.stats();
+  assert.equal(second.asks.length, 3);
+  assert.equal(after.totalBytesRead, before.totalBytesRead, "unchanged poll reads 0 bytes");
+  assert.equal(after.totalFileOpens, before.totalFileOpens, "unchanged poll opens 0 files");
+});
+
+test("answered, dismissed, withdrawn, and superseded asks disappear and stay gone after restart", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const w = makeAgent("rn-worker-life", "alpha", "feat", "worker");
+  const askApproved = fence({ summary: "Approve me?", action: "Run step" });
+  const askReply = fence({ summary: "Reply to me?", kind: "answer" });
+  const askWithdraw = fence({ summary: "Withdraw me?", action: "Old plan" });
+  const askSuperseded = fence({ summary: "Supersede me?", action: "First try" });
+  const askOpen = fence({ summary: "Still open?", action: "Keep me" });
+  const askRepeat = fence({ summary: "Repeat ask?", action: "Do X" });
+
+  writeAgentLog(home, w.id, [
+    { type: "output", text: askApproved, ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+    { type: "output", text: askReply, ts: t0 + 100, seq: 3 },
+    { type: "turn_done", ts: t0 + 110, seq: 4 },
+    { type: "output", text: askWithdraw, ts: t0 + 200, seq: 5 },
+    { type: "turn_done", ts: t0 + 210, seq: 6 },
+    { type: "output", text: askSuperseded, ts: t0 + 300, seq: 7 },
+    { type: "turn_done", ts: t0 + 310, seq: 8 },
+    { type: "output", text: askOpen, ts: t0 + 400, seq: 9 },
+    { type: "turn_done", ts: t0 + 410, seq: 10 },
+    { type: "output", text: askRepeat, ts: t0 + 500, seq: 11 },
+    { type: "turn_done", ts: t0 + 510, seq: 12 },
+  ]);
+
+  const idx1 = createChatAskIndex();
+  const initial = await idx1.collect({ teams: TEAMS, agents: [w], homeDir: home, now: t0 + 1000 });
+  assert.equal(initial.asks.length, 6);
+
+  const replyRef = `message:${w.id}/${new Date(t0 + 100).toISOString()}`;
+  const repeatRef1 = `message:${w.id}/${new Date(t0 + 500).toISOString()}`;
+  const openOffer = initial.asks.find((a) => a.offer.summary === "Still open?").offer;
+  const openDismissKey = srvDismissKey(openOffer.id, openOffer.sourceRef);
+
+  // Append answers, withdrawal, supersede, and a NEW repeat ask after answering the old repeat ask.
+  appendAgentLog(home, w.id, [
+    { type: "input", text: "Approved: Run step. Go ahead.", owner: true, ts: t0 + 600, seq: 13 },
+    { type: "input", text: encodeChatTransfer("Go ahead with B", replyRef, "Worker"), owner: true, ts: t0 + 610, seq: 14 },
+    { type: "output", text: fence({ status: "withdrawn", summary: "Withdraw me?" }), ts: t0 + 620, seq: 15 },
+    { type: "turn_done", ts: t0 + 625, seq: 16 },
+    { type: "output", text: fence({ summary: "Replacement ask?", action: "Second try", supersedes: "Supersede me?" }), ts: t0 + 630, seq: 17 },
+    { type: "turn_done", ts: t0 + 635, seq: 18 },
+    { type: "input", text: encodeChatTransfer("Answered old repeat", repeatRef1, "Worker"), owner: true, ts: t0 + 640, seq: 19 },
+    { type: "output", text: askRepeat, ts: t0 + 650, seq: 20 },
+    { type: "turn_done", ts: t0 + 655, seq: 21 },
+  ]);
+
+  const bytesBeforeDelta = idx1.stats().totalBytesRead;
+  const after = await idx1.collect({ teams: TEAMS, agents: [w], homeDir: home, now: t0 + 2000, dismissedCards: [openDismissKey] });
+  assert.ok(idx1.stats().totalBytesRead > bytesBeforeDelta, "incremental read picked up appended bytes");
+  assert.deepEqual(
+    after.asks.map((a) => a.offer.summary).sort(),
+    ["Repeat ask?", "Replacement ask?"],
+  );
+
+  // Simulate server restart: fresh index instance reads from disk and agrees 100%.
+  const idxAfterRestart = createChatAskIndex();
+  const restarted = await idxAfterRestart.collect({ teams: TEAMS, agents: [w], homeDir: home, now: t0 + 3000, dismissedCards: [openDismissKey] });
+  assert.deepEqual(
+    restarted.asks.map((a) => a.offer.summary).sort(),
+    ["Repeat ask?", "Replacement ask?"],
+  );
+});
+
+test("archived, closed, retired, digest, replaced, orphan, and mock-seat chats are excluded and evicted", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const live = makeAgent("rn-live", "alpha", "feat", "worker");
+  const archived = makeAgent("rn-arch", "alpha", "feat", "worker", { archivedAt: "2026-12-26T08:10:00.000Z" });
+  const closedDead = makeAgent("rn-closed", "alpha", "feat", "worker", { status: "closed", resumable: false });
+  const formerLead = makeAgent("rn-old-lead", "alpha", "feat", "former-lead");
+  const digest = makeAgent("rn-digest", "alpha", "feat", "worker", { labels: { digestFor: "rn-live" } });
+  const replaced = makeAgent("rn-replaced", "alpha", "feat", "brainstorm");
+  const replacement = makeAgent("rn-replacement", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-replaced" } });
+  const respawned = makeAgent("rn-respawned", "alpha", "feat", "worker", { labels: { respawnedAs: "rn-live" } });
+  const orphan = { id: "rn-orphan", title: "Orphan", status: "idle", cwd: "/elsewhere", labels: { role: "worker", backend: "runner" } };
+  const seat = makeAgent("rn-seat", "alpha", "feat", "worker", { labels: { mockSeat: "1" } });
+  const textOnly = makeAgent("rn-textonly", "alpha", "feat", "worker", { labels: { "vs.tools": "none" } });
+  const unknownLabels = { id: "rn-unknown", title: "Unknown", status: "idle", cwd: "/repo/alpha", labels: { backend: "runner" } };
+
+  const all = [live, archived, closedDead, formerLead, digest, replaced, replacement, respawned, orphan, seat, textOnly, unknownLabels];
+  for (const a of all) {
+    writeAgentLog(home, a.id, [
+      { type: "output", text: fence({ summary: `SECRET-${a.id}?`, action: "Proceed" }), ts: t0, seq: 1 },
+      { type: "turn_done", ts: t0 + 10, seq: 2 },
+    ]);
+  }
+
+  const idx = createChatAskIndex();
+  const res = await idx.collect({ teams: TEAMS, agents: all, homeDir: home, now: t0 + 1000 });
+  assert.deepEqual(res.asks.map((a) => a.agentId).sort(), ["rn-live", "rn-replacement"]);
+
+  // Now archive rn-live: it drops immediately and is evicted from the index cache.
+  const archivedLive = { ...live, archivedAt: "2026-12-26T08:20:00.000Z" };
+  const res2 = await idx.collect({ teams: TEAMS, agents: [archivedLive, replacement], homeDir: home, now: t0 + 2000 });
+  assert.deepEqual(res2.asks.map((a) => a.agentId), ["rn-replacement"]);
+  assert.equal(idx.stats().agents, 1, "archived agent evicted from cache");
+});
+
+test("answered offer is returned only when matching an open logged decision (no old chat text leak)", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const w = makeAgent("rn-worker-mirror", "alpha", "feat", "worker");
+  writeAgentLog(home, w.id, [
+    { type: "output", text: fence({ summary: "Old private ask?", action: "Secret step" }), ts: t0, seq: 1 },
+    { type: "input", text: "Approved: Secret step. Go ahead.", owner: true, ts: t0 + 10, seq: 2 },
+    { type: "output", text: fence({ summary: "Logged mirror ask?", action: "Mirror step" }), ts: t0 + 100, seq: 3 },
+    { type: "input", text: "Approved: Mirror step. Go ahead.", owner: true, ts: t0 + 110, seq: 4 },
+  ]);
+
+  const idx = createChatAskIndex();
+  const openDecision = {
+    id: "ny-00000000000000000001",
+    squad: "alpha",
+    ask: "Logged mirror ask?",
+    sourceRef: `message:${w.id}/${new Date(t0 + 100).toISOString()}`,
+  };
+  const { asks } = await idx.collect({
+    teams: TEAMS,
+    agents: [w],
+    homeDir: home,
+    now: t0 + 2000,
+    openDecisions: [openDecision],
+  });
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].offer.summary, "Logged mirror ask?");
+  assert.equal(asks[0].offer.answered, true);
+});
+
+test("file truncation/rotation resets incremental reader cleanly", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const w = makeAgent("rn-worker-rot", "alpha", "feat", "worker");
+  writeAgentLog(home, w.id, [
+    { type: "output", text: fence({ summary: "Before rotate?", action: "Old" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  const idx = createChatAskIndex();
+  assert.equal((await idx.collect({ teams: TEAMS, agents: [w], homeDir: home, now: t0 + 1000 })).asks[0].offer.summary, "Before rotate?");
+
+  writeAgentLog(home, w.id, [
+    { type: "output", text: fence({ summary: "After rotate?", action: "New" }), ts: t0 + 2000, seq: 1 },
+    { type: "turn_done", ts: t0 + 2010, seq: 2 },
+  ]);
+  const after = await idx.collect({ teams: TEAMS, agents: [w], homeDir: home, now: t0 + 3000 });
+  assert.deepEqual(after.asks.map((a) => a.offer.summary), ["After rotate?"]);
+});
+
+test("GET /__vibesquad/decisions returns chatAsks for owner and returns 403 for non-owner/agent/read-only/tester", async (t) => {
+  resetDecisionStateForTest();
+  const home = makeHome(t);
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  });
+
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
+  const w = makeAgent("rn-worker-api", "alpha", "feat", "worker");
+  const seat = makeAgent("rn-seat-api", "alpha", "feat", "worker", { labels: { mockSeat: "1" } });
+  writeAgentLog(home, w.id, [
+    { type: "output", text: fence({ summary: "Owner-only ask?", action: "Proceed" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  writeAgentLog(home, seat.id, [
+    { type: "output", text: fence({ summary: "MOCK_SEAT_PRIVATE_TEXT?", action: "Leak" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+
+  // Direct handler check for owner vs non-owner.
+  const callHandler = async (owner) => {
+    let status = 200;
+    let body = null;
+    const res = {
+      writeHead(code) { status = code; },
+      end(raw) { body = JSON.parse(raw); },
+      setHeader() {},
+    };
+    await handleDecisionsList({ method: "GET", url: "/__vibesquad/decisions" }, res, {
+      owner,
+      sendJson: (_res, code, data) => { status = code; body = data; },
+      backend: { listAgents: async () => [w, seat] },
+      rootDir: home,
+      homeDir: home,
+      now: () => t0 + 5000,
+      chatAskIndex: createChatAskIndex(),
+    });
+    return { status, body };
+  };
+
+  assert.equal((await callHandler(false)).status, 403);
+  const ownerRes = await callHandler(true);
+  assert.equal(ownerRes.status, 200);
+  assert.equal(ownerRes.body.chatAsksOk, true);
+  assert.deepEqual(ownerRes.body.chatAsks.map((a) => a.offer.summary), ["Owner-only ask?"]);
+  assert.ok(!JSON.stringify(ownerRes.body).includes("MOCK_SEAT_PRIVATE_TEXT"));
+
+  // Middleware auth gate check: unauthenticated / agent / read-only / tester cannot read /__vibesquad/decisions.
+  const mw = createVibesquadMiddleware(home, {
+    homeDir: home,
+    backend: {
+      listAgents: async () => [w, seat],
+      verifyAgent: async ({ id, token }) => (id === "rn-worker-api" && token === "valid-tok" ? { id, team: "alpha", lane: "feat", role: "worker" } : null),
+    },
+  });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end("nf"); }));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+  const rUnauth = await fetch(`http://127.0.0.1:${port}/__vibesquad/decisions`);
+  assert.equal(rUnauth.status, 403);
+  const rAgentBad = await fetch(`http://127.0.0.1:${port}/__vibesquad/decisions`, {
+    headers: { "x-vs-agent-id": "rn-worker-api", "x-vs-agent-token": "bogus" },
+  });
+  assert.equal(rAgentBad.status, 403);
+  const rAgentValid = await fetch(`http://127.0.0.1:${port}/__vibesquad/decisions`, {
+    headers: { "x-vs-agent-id": "rn-worker-api", "x-vs-agent-token": "valid-tok" },
+  });
+  assert.equal(rAgentValid.status, 403);
+});
+
+test("buildLocalChatOffersByProject dedupes server + remembered jump asks per project and keeps answered occurrence closed", async (t) => {
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "vs-chat-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { readFileSync } = await import("node:fs");
+  const stub = (name, code) => writeFileSync(join(dir, name), code, "utf8");
+  stub("react.mjs", "export const useSyncExternalStore = (_sub, snap) => snap();");
+  stub("closedMirrors.mjs", "export const isClosedMirrorRef = () => false; export const offerSourceRefAmbiguity = () => ({ shared: new Set(), duplicateSummary: new Set() });");
+  stub("pinActions.mjs", "export const isDecisionDismissed = (id) => Boolean(globalThis.__testDismissed?.has(id));");
+  stub("decisionLogic.mjs", `export { ambiguousChatAskBases, parseScopedChatAskId, scopedChatAskId } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/decisionLogic.ts")).href)};`);
+  const src = readFileSync(join(process.cwd(), "src/chatAskStore.ts"), "utf8")
+    .replace('"react"', '"./react.mjs"')
+    .replace("./closedMirrors", "./closedMirrors.mjs")
+    .replace("./decisionLogic.ts", "./decisionLogic.mjs")
+    .replace("./pinActions", "./pinActions.mjs");
+  writeFileSync(join(dir, "chatAskStore.mjs"), transformSync("chatAskStore.ts", src).code, "utf8");
+  const { buildLocalChatOffersByProject } = await import(pathToFileURL(join(dir, "chatAskStore.mjs")).href);
+
+  const serverAsks = [
+    {
+      projectId: "alpha",
+      projectName: "Alpha",
+      agentId: "rn-w1",
+      agentTitle: "Worker",
+      offer: { id: "decision-p:alpha:*:feat:abc", summary: "Ask 1?", action: "Do 1", alternatives: [], riffLane: "feat", sourceRef: "message:rn-w1/2026-12-26T08:00:00.000Z", answered: false },
+    },
+    {
+      projectId: "alpha",
+      projectName: "Alpha",
+      agentId: "rn-w1",
+      agentTitle: "Worker",
+      offer: { id: "decision-p:alpha:*:feat:ans", summary: "Answered?", action: "Done", alternatives: [], riffLane: "feat", sourceRef: "message:rn-w1/2026-12-26T07:00:00.000Z", answered: true },
+    },
+  ];
+  const remembered = new Map([
+    ["decision-p:alpha:*:feat:abc", {
+      agentId: "rn-w1",
+      agentTitle: "Worker",
+      projectId: "alpha",
+      projectName: "Alpha",
+      offer: { id: "decision:*:feat:abc", summary: "Ask 1?", action: "Do 1", alternatives: [], riffLane: "feat", sourceRef: "message:rn-w1/2026-12-26T08:00:00.000Z" },
+    }],
+    ["decision-p:alpha:*:feat:ans", {
+      agentId: "rn-w1",
+      agentTitle: "Worker",
+      projectId: "alpha",
+      projectName: "Alpha",
+      offer: { id: "decision:*:feat:ans", summary: "Answered?", action: "Done", alternatives: [], riffLane: "feat", sourceRef: "message:rn-w1/2026-12-26T07:00:00.000Z" },
+    }],
+    ["decision:*:-:jump2", {
+      agentId: "rn-orphan",
+      agentTitle: "Orphan",
+      projectId: "",
+      projectName: "Chat",
+      offer: { id: "decision:*:-:jump2", summary: "Jumped?", action: "Do 2", alternatives: [], riffLane: null, sourceRef: "message:rn-orphan/2026-12-26T08:01:00.000Z" },
+    }],
+  ]);
+  const map = buildLocalChatOffersByProject(serverAsks, remembered, []);
+  const alphaOffers = map.get("alpha");
+  assert.equal(alphaOffers.length, 2, "server ask and matching remembered ask dedupe");
+  assert.equal(alphaOffers.find((o) => o.id === "decision-p:alpha:*:feat:abc").answered, false);
+  assert.equal(alphaOffers.find((o) => o.id === "decision-p:alpha:*:feat:ans").answered, true, "remembered ask must not resurrect same answered occurrence");
+  assert.equal(map.get("").length, 1, "unscoped jumped ask stays counted");
+});

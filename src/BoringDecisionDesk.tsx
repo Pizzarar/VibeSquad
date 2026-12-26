@@ -10,6 +10,7 @@ import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
+import { resetServerChatAsksForTest, setServerChatAsks, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks, type ServerChatAsk } from "./chatAskStore";
 import type { DecideFeatureResult } from "./DecideFeatureWatch";
 import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
@@ -884,6 +885,7 @@ export function resetDecisionStoreForTest() {
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
   resetDecisionDraftsForTest();
   resetClosedMirrorsForTest();
+  resetServerChatAsksForTest();
 }
 
 /** The decisions feed answers in milliseconds; past this it counts as down. */
@@ -940,9 +942,14 @@ export async function refreshDecisions(): Promise<void> {
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
         return;
       }
-      const data = got.data as { items?: unknown; agentsOk?: unknown } | null;
+      const data = got.data as { items?: unknown; agentsOk?: unknown; chatAsks?: unknown; chatAsksOk?: unknown } | null;
       // A 200 without a list is not "nothing open": it reads as unknown.
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
+      if (Array.isArray(data.chatAsks)) {
+        setServerChatAsks(data.chatAsks as ServerChatAsk[], true, data.chatAsksOk !== false);
+      } else {
+        setServerChatAsks([], false, false);
+      }
       const agentsKnown = data.agentsOk !== false;
       const items = (data.items as DecisionItem[]).map((i) => (isOlderDecision(i, agentsKnown) ? { ...i, older: true } : i));
       const before = new Map(storeState.items.map((i) => [i.id, i]));
@@ -2492,6 +2499,7 @@ function OneDecideChatAskCard({
     forgetRememberedChatAsk(offer.id, offer.sourceRef);
     dismissDecision(dismissKey);
     forgetAskSend(sendKey);
+    void refreshDecisions();
   }, [agentId, offer, dismissKey, sendKey]);
 
   const send = async (text: string) => {
@@ -2545,6 +2553,7 @@ function OneDecideChatAskCard({
     forgetRememberedChatAsk(offer.id, offer.sourceRef);
     dismissDecision(dismissKey);
     forgetAskSend(sendKey);
+    void refreshDecisions();
   };
 
   const errDetail = err || (failed && sendState?.error ? sendState.error : "");
@@ -3285,6 +3294,9 @@ export function BoringDecisionDesk({
   }, []);
   const decideTarget = useDecideTarget();
   const rememberedChatAsks = useRememberedChatAsks();
+  const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
   const heldSectionRef = useRef<HTMLElement>(null);
   const heldHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -3319,11 +3331,17 @@ export function BoringDecisionDesk({
       list.push({ id: canonicalId, sourceRef, summary });
       rawOffersByProject.set(proj, list);
     };
-    for (const v of views) {
-      const proj = v.team.id.toLowerCase();
-      for (const member of chatAskMembersForView(v)) {
-        for (const offer of chatSnapshots[member.agent.id] ?? []) {
-          noteRawOffer(proj, offer.id, offer.sourceRef, offer.summary);
+    if (chatAsksAuthoritative) {
+      for (const entry of serverChatAsks) {
+        noteRawOffer(entry.projectId.toLowerCase(), entry.offer.id, entry.offer.sourceRef, entry.offer.summary);
+      }
+    } else {
+      for (const v of views) {
+        const proj = v.team.id.toLowerCase();
+        for (const member of chatAskMembersForView(v)) {
+          for (const offer of chatSnapshots[member.agent.id] ?? []) {
+            noteRawOffer(proj, offer.id, offer.sourceRef, offer.summary);
+          }
         }
       }
     }
@@ -3348,6 +3366,7 @@ export function BoringDecisionDesk({
       agentTitle: string,
       rawOffer: ChatDecisionState,
       laneLabel?: string,
+      fromRemembered = false,
     ) => {
       const proj = projectId.toLowerCase();
       const canonicalId = scopedChatAskId(rawOffer.id, proj);
@@ -3374,10 +3393,15 @@ export function BoringDecisionDesk({
       const projIndex = indexByProject.get(proj) ?? new Map<string, number>();
       const existingIdx = projIndex.get(canonicalId);
       if (existingIdx != null) {
-        // An unanswered newer ask with the same wording must win over an older answered occurrence.
-        if (list[existingIdx].answered && !offer.answered) {
-          list[existingIdx] = offer;
-          metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+        const existing = list[existingIdx];
+        // An unanswered newer ask with the same wording must win over an older answered occurrence,
+        // but a remembered jump ask must not resurrect the same answered occurrence.
+        if (existing.answered && !offer.answered) {
+          const sameOccurrence = fromRemembered && (!offer.sourceRef || !existing.sourceRef || existing.sourceRef === offer.sourceRef);
+          if (!sameOccurrence) {
+            list[existingIdx] = offer;
+            metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+          }
         }
         return;
       }
@@ -3390,16 +3414,25 @@ export function BoringDecisionDesk({
       }
     };
 
-    for (const v of views) {
-      const proj = v.team.id;
-      const projName = v.team.name || proj;
-      for (const member of chatAskMembersForView(v)) {
-        const offers = chatSnapshots[member.agent.id] ?? [];
-        const labels = (member.agent.labels ?? {}) as Record<string, string>;
-        const laneLabel = labels.lane && labels.lane !== "hub" && labels.lane !== "riffbot" ? labels.lane : undefined;
-        const agentTitle = cleanTitle(member.agent.title) || (member.kind === "lead" && !laneLabel ? "Overlord" : member.kind === "brainstorm" ? "Buddy" : "Worker");
-        for (const offer of offers) {
-          addOffer(proj, projName, member.agent.id, agentTitle, offer, laneLabel);
+    if (chatAsksAuthoritative) {
+      for (const entry of serverChatAsks) {
+        const view = views.find((v) => v.team.id.toLowerCase() === entry.projectId.toLowerCase());
+        const proj = view?.team.id ?? entry.projectId;
+        const projName = view?.team.name || entry.projectName || proj;
+        addOffer(proj, projName, entry.agentId, entry.agentTitle, entry.offer, entry.laneLabel);
+      }
+    } else {
+      for (const v of views) {
+        const proj = v.team.id;
+        const projName = v.team.name || proj;
+        for (const member of chatAskMembersForView(v)) {
+          const offers = chatSnapshots[member.agent.id] ?? [];
+          const labels = (member.agent.labels ?? {}) as Record<string, string>;
+          const laneLabel = labels.lane && labels.lane !== "hub" && labels.lane !== "riffbot" ? labels.lane : undefined;
+          const agentTitle = cleanTitle(member.agent.title) || (member.kind === "lead" && !laneLabel ? "Overlord" : member.kind === "brainstorm" ? "Buddy" : "Worker");
+          for (const offer of offers) {
+            addOffer(proj, projName, member.agent.id, agentTitle, offer, laneLabel);
+          }
         }
       }
     }
@@ -3417,11 +3450,12 @@ export function BoringDecisionDesk({
         saved.agentTitle || "Chat",
         { ...saved.offer, answered: false },
         saved.laneLabel,
+        true,
       );
     }
 
     return { offersByProject, metaById, ambiguousBaseIds, refAmbiguityByProject };
-  }, [views, chatSnapshots, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
+  }, [views, chatSnapshots, serverChatAsks, chatAsksAuthoritative, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
   useEffect(() => {
     if (!isOneDecide) return;
     setAmbiguousChatAskBases(chatCollection.ambiguousBaseIds);
@@ -3434,9 +3468,9 @@ export function BoringDecisionDesk({
       folders,
       chatOffersByProject,
       proposalCounts,
-      decisionsKnown: store.loaded && !store.error && !projectsError,
+      decisionsKnown: store.loaded && !store.error && !projectsError && (!chatAsksAuthoritative || chatAsksOk),
     }),
-    [store.items, store.loaded, store.error, projectsError, views, folders, chatOffersByProject, proposalCounts],
+    [store.items, store.loaded, store.error, projectsError, chatAsksAuthoritative, chatAsksOk, views, folders, chatOffersByProject, proposalCounts],
   );
   // Single per-project asleep ask count (logged asleep decisions + unlogged chat asks + waiting proposals)
   // used for asleep pills, aria-labels, the hidden-asleep summary line, and "Show them" target selection.
@@ -3523,8 +3557,9 @@ export function BoringDecisionDesk({
     () => views.flatMap((v) => chatAskMembersForView(v).map((m) => m.agent.id)),
     [views],
   );
-  const allChatsLoaded = observedChatIds.every((id) => chatStatuses[id]?.loaded);
-  const anyChatError = observedChatIds.some((id) => Boolean(chatStatuses[id]?.error));
+  const useBrowserChatFallback = store.loaded && !store.error && !chatAsksAuthoritative;
+  const allChatsLoaded = useBrowserChatFallback ? observedChatIds.every((id) => chatStatuses[id]?.loaded) : store.loaded && !store.error;
+  const anyChatError = useBrowserChatFallback ? observedChatIds.some((id) => Boolean(chatStatuses[id]?.error)) : chatAsksAuthoritative ? !chatAsksOk : false;
   // Forget remembered chat asks and prepared sends once answered, dismissed, or closed as a logged mirror.
   useEffect(() => {
     if (!isOneDecide) return;
@@ -5868,7 +5903,7 @@ export function BoringDecisionDesk({
 
   return (
     <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}${useMockLayout ? " is-mock-decide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
-      {isOneDecide && views.flatMap((v) =>
+      {isOneDecide && useBrowserChatFallback && views.flatMap((v) =>
         chatAskMembersForView(v).map((member) => (
           <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
         )),

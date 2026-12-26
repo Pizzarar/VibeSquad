@@ -1,0 +1,797 @@
+// Incremental server-side index of open unlogged `vs:decision` chat asks across live agents.
+//
+// Reads each live eligible agent's runner JSONL log (<VIBESQUAD_HOME>/runner/agents/<id>.jsonl)
+// incrementally by byte offset + file identity (dev/ino/headHash), so polling never re-reads
+// unchanged transcripts and a server restart rebuilds the exact open/answered/withdrawn/superseded
+// state straight from the immutable event log.
+//
+// Security / privacy invariants:
+// - Never reads mock seats (isSeatTranscript) or agents with unknown labels (!seatLabelsKnown).
+// - Never reads archived, retired (former-lead/former-brainstorm), closed non-resumable, digest,
+//   or replaced (respawnedAs / vs.restarted-from / vs.handoff-from) agents.
+// - Resolves every agent to a registry Squad via resolveAgentIdentity; orphan/unassigned agents
+//   are skipped so asks stay strictly inside their Squad.
+// - Callers (handleDecisionsList) enforce owner-only auth (isGatedRead + owner check).
+// - Validates agent IDs with RUNNER_ID_RE before touching the filesystem.
+import { createHash } from "node:crypto";
+import { open, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { isDigestAgent, isLiveAgent, resolveAgentIdentity } from "./identity.mjs";
+import { isSeatTranscript, seatLabelsKnown } from "../runner/seat-transcript.mjs";
+
+const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
+const DECISION_MARKER = "vs:decision";
+const DECISION_MAX_ALTS = 6;
+const FIELD_MAX = 240;
+const LANE_SLUG = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const HEAD_BYTES = 512;
+const CHUNK_BYTES = 64 * 1024;
+const MAX_LINE_BYTES = 2 * 1024 * 1024;
+const MAX_READ_BYTES_PER_AGENT = 32 * 1024 * 1024;
+const MAX_OFFERS_PER_AGENT = 500;
+const DEFAULT_LOOKBACK_MS = 14 * 24 * 3600 * 1000;
+
+const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+
+const clip = (s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, FIELD_MAX);
+const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+
+function parseRiffLane(raw) {
+  const v = String(raw ?? "").replace(/`/g, "").trim().replace(/^@/, "");
+  return LANE_SLUG.test(v) ? v : null;
+}
+
+/**
+ * Mirrors src/decisionLogic.ts parseDecision, plus explicit withdrawal/supersede markers
+ * (`status: withdrawn|cancelled|canceled|superseded`, `withdrawn: true`, `kind: withdraw`,
+ * `supersedes: <id>`). Returns `{ kind: "withdraw", ... }` for withdrawal blocks, a normal
+ * Decision object for ask blocks, or null otherwise.
+ */
+export function parseChatDecisionFence(body) {
+  let summary = "";
+  let decides = "";
+  let action = "";
+  let answer = false;
+  let withdrawn = false;
+  let supersedes = "";
+  let riffLane = null;
+  const alternatives = [];
+  for (const line of String(body ?? "").replace(/\r\n/g, "\n").split("\n")) {
+    const t = line.trim();
+    if (!t || /^```/.test(t)) continue;
+    const riff = /^(?:vs:riff|riff)\s*:?\s+(\S+)\s*$/i.exec(t);
+    if (riff) {
+      riffLane = parseRiffLane(riff[1]);
+      continue;
+    }
+    const f = /^([A-Za-z]+)\s*:\s*(.*)$/.exec(t);
+    if (!f) continue;
+    const key = f[1].toLowerCase();
+    const val = clip(f[2]);
+    if (!val) continue;
+    if (key === "kind" && val.toLowerCase() === "answer") answer = true;
+    else if (key === "kind" && /^(?:withdraw|withdrawn|cancel|cancelled|canceled|supersede|superseded)$/i.test(val)) withdrawn = true;
+    else if (key === "status" && /^(?:withdrawn|cancelled|canceled|superseded|closed|resolved)$/i.test(val)) withdrawn = true;
+    else if (key === "withdrawn" && /^(?:true|1|yes)$/i.test(val)) withdrawn = true;
+    else if (key === "supersedes" && !supersedes) supersedes = val;
+    else if (key === "summary" && !summary) summary = val;
+    else if (key === "decides" && !decides) decides = val;
+    else if ((key === "do" || key === "action" || key === "recommend") && !action) action = val;
+    else if ((key === "alt" || key === "alternative" || key === "option") && alternatives.length < DECISION_MAX_ALTS) alternatives.push(val);
+  }
+  if (withdrawn) {
+    if (!summary && !supersedes) return null;
+    return {
+      __withdraw: true,
+      summary,
+      supersedes,
+      riffLane,
+    };
+  }
+  if (!summary || (!action && !answer)) return null;
+  return {
+    summary,
+    ...(decides ? { decides } : {}),
+    action,
+    ...(answer ? { kind: "answer" } : {}),
+    alternatives: alternatives.filter((a) => a.toLowerCase() !== action.toLowerCase()),
+    riffLane,
+    ...(supersedes ? { __supersedes: supersedes } : {}),
+  };
+}
+
+/** Matches src/decisionLogic.ts decisionCardId (FNV-1a 32-bit, agent-free base id). */
+export function chatDecisionBaseId(d, sourceRef) {
+  const fields = [d.summary, ...(d.decides ? [d.decides] : []), d.action, ...(d.alternatives ?? [])];
+  if (d.kind === "answer" && sourceRef) fields.push(sourceRef);
+  const text = fields.join("\n").replace(/\s+/g, " ").trim().toLowerCase();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  }
+  return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
+}
+
+export function normalizeAskScope(scope) {
+  return String(scope ?? "").trim().toLowerCase();
+}
+
+/** Matches src/decisionLogic.ts scopedChatAskId (`decision-p:<encoded-scope>:<rest>`). */
+export function scopedChatAskId(baseId, scope) {
+  const raw = String(baseId ?? "");
+  if (!raw || raw.startsWith("decision-p:") || !raw.startsWith("decision:")) return raw;
+  const normScope = normalizeAskScope(scope);
+  if (!normScope) return raw;
+  return `decision-p:${encodeURIComponent(normScope)}:${raw.slice("decision:".length)}`;
+}
+
+/** Matches src/decisionLogic.ts parseScopedChatAskId. */
+export function parseScopedChatAskId(id) {
+  const raw = String(id ?? "");
+  if (!raw.startsWith("decision-p:")) return { baseId: raw, scope: null };
+  const rest = raw.slice("decision-p:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return { baseId: raw, scope: null };
+  let scope = rest.slice(0, sep);
+  try {
+    scope = decodeURIComponent(scope);
+  } catch {
+    // keep raw segment
+  }
+  return { baseId: `decision:${rest.slice(sep + 1)}`, scope: normalizeAskScope(scope) || null };
+}
+
+/** Matches src/decisionLogic.ts chatAskDismissKey. */
+export function chatAskDismissKey(canonicalId, sourceRef) {
+  const ref = String(sourceRef ?? "").trim();
+  return ref ? `${canonicalId}@${ref}` : canonicalId;
+}
+
+export function approvalText(d) {
+  return `Approved: ${d.action}. Go ahead.`;
+}
+
+export function alternativeText(alt) {
+  return `Not the recommended fix. Do this instead: ${alt}`;
+}
+
+export function decodeChatTransfer(text) {
+  const suffix = /\r?\n\[vs:transfer (.+)\]$/.exec(String(text ?? ""));
+  if (!suffix) return null;
+  try {
+    const data = JSON.parse(suffix[1]);
+    if (typeof data.sourceRef === "string" && parseMessageSource(data.sourceRef)) {
+      return {
+        sourceRef: data.sourceRef,
+        chat: typeof data.chat === "string" ? data.chat : undefined,
+        body: String(text).slice(0, suffix.index),
+      };
+    }
+  } catch {
+    // ignore malformed marker
+  }
+  return null;
+}
+
+function parseMessageSource(sourceRef) {
+  if (typeof sourceRef !== "string" || !sourceRef.startsWith("message:")) return null;
+  const id = sourceRef.slice("message:".length);
+  const slash = id.lastIndexOf("/");
+  if (slash <= 0 || !Number.isFinite(Date.parse(id.slice(slash + 1)))) return null;
+  return { agentId: id.slice(0, slash), timestamp: id.slice(slash + 1) };
+}
+
+function messageSourceRef(agentId, timestamp) {
+  if (!timestamp) return undefined;
+  return `message:${agentId}/${timestamp}`;
+}
+
+function isoFromMs(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function isChoiceReply(text) {
+  return text.startsWith("Approved: ") || text.startsWith("Not the recommended fix. Do this instead: ");
+}
+
+function isOwnerInputEvent(e) {
+  return e?.type === "input"
+    && typeof e.text === "string"
+    && e.text.trim().length > 0
+    && !e.senderId
+    && !e.serverPing
+    && !e.resume
+    && e.owner !== false
+    && e.origin !== "bg-wake";
+}
+
+function isAssistantBarrier(e) {
+  if (!e || typeof e !== "object") return false;
+  if (e.type === "input" || e.type === "tool" || e.type === "error" || e.type === "turn_done" || e.type === "exit") return true;
+  if (e.type === "status") return e.status === "idle" || e.status === "lost" || e.status === "parked";
+  return false;
+}
+
+/** Extract closed or complete `vs:decision` blocks from assistant text (nested fences skipped). */
+export function decisionsFromChatText(agentId, text, sourceRef, { allowUnclosed = true } = {}) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  let outer = null;
+  let block = null;
+  const out = [];
+  const pushBlock = (bodyLines) => {
+    const parsed = parseChatDecisionFence(bodyLines.join("\n"));
+    if (!parsed) return;
+    if (parsed.__withdraw) {
+      out.push(parsed);
+      return;
+    }
+    const { __supersedes, ...d } = parsed;
+    const id = chatDecisionBaseId(d, sourceRef);
+    out.push({
+      ...d,
+      id,
+      ...(sourceRef ? { sourceRef } : {}),
+      ...(__supersedes ? { __supersedes } : {}),
+    });
+  };
+  for (const line of lines) {
+    const f = /^\s{0,3}(`{3,}|~{3,})\s*(\S*)\s*$/.exec(line);
+    if (block) {
+      if (f && f[1][0] === "`" && f[1].length >= 3 && !f[2]) {
+        pushBlock(block);
+        block = null;
+      } else {
+        block.push(line);
+      }
+    } else if (outer) {
+      if (f && f[1][0] === outer.ch && f[1].length >= outer.len && !f[2]) outer = null;
+    } else if (f) {
+      if (f[1] === "```" && f[2].toLowerCase() === DECISION_MARKER) block = [];
+      else outer = { ch: f[1][0], len: f[1].length };
+    }
+  }
+  if (block && allowUnclosed) pushBlock(block);
+  return out;
+}
+
+function cleanAgentTitle(raw, fallback) {
+  const s = String(raw ?? "")
+    .replace(/\s*\([^)]*\)\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s || fallback;
+}
+
+/**
+ * Returns the set of agent ids that have been replaced by a live successor via
+ * `vs.restarted-from` or `vs.handoff-from`.
+ */
+export function replacedChatAgentIds(agents) {
+  const replaced = new Set();
+  for (const a of agents ?? []) {
+    if (!a?.id || !isLiveAgent(a)) continue;
+    const labels = a.labels ?? {};
+    for (const key of ["vs.restarted-from", "vs.handoff-from"]) {
+      const prev = typeof labels[key] === "string" ? labels[key].trim() : "";
+      if (prev && prev !== "start-brainstorm" && prev !== a.id) replaced.add(prev);
+    }
+  }
+  return replaced;
+}
+
+/** True when an agent's chat may be scanned and exposed to the owner in Decide. */
+export function isEligibleChatAskAgent(agent, replacedIds = new Set()) {
+  if (!agent?.id || !RUNNER_ID_RE.test(String(agent.id))) return false;
+  if (!isLiveAgent(agent)) return false;
+  if (isDigestAgent(agent)) return false;
+  if (isSeatTranscript(agent) || !seatLabelsKnown(agent)) return false;
+  const labels = agent.labels ?? {};
+  if (String(labels.respawnedAs ?? "").trim()) return false;
+  if (replacedIds.has(agent.id)) return false;
+  return true;
+}
+
+function createEmptyAgentState(file = "") {
+  return {
+    file,
+    dev: null,
+    ino: null,
+    offset: 0,
+    size: 0,
+    mtimeMs: -1,
+    headLen: 0,
+    headHash: "",
+    pendingLine: Buffer.alloc(0),
+    oversizedLine: false,
+    resets: 0,
+    lastBytesRead: 0,
+    currentAssistant: null, // { text, timestamp, tsMs, sourceRef, offerKeys: Set<string> }
+    offers: new Map(), // key -> { offer, answered, withdrawn, superseded, tsMs, seq }
+    offerOrderSeq: 0,
+  };
+}
+
+function offerKeyOf(offer) {
+  return offer.sourceRef ? `${offer.id}\u0000${offer.sourceRef}` : offer.id;
+}
+
+function pruneOffers(state) {
+  while (state.offers.size > MAX_OFFERS_PER_AGENT) {
+    const oldestKey = state.offers.keys().next().value;
+    state.offers.delete(oldestKey);
+  }
+}
+
+function matchesOfferRefOrSummary(rec, target) {
+  if (!rec || !target) return false;
+  const t = norm(target);
+  if (!t) return false;
+  if (norm(rec.offer.id) === t) return true;
+  if (rec.offer.sourceRef && norm(rec.offer.sourceRef) === t) return true;
+  if (norm(rec.offer.summary) === t) return true;
+  const parsed = parseScopedChatAskId(rec.offer.id);
+  if (norm(parsed.baseId) === t) return true;
+  return false;
+}
+
+function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, previousKeys }) {
+  const newKeys = new Set();
+  const prevAnswered = new Map();
+  if (previousKeys?.size) {
+    for (const k of previousKeys) {
+      const old = state.offers.get(k);
+      if (old?.answered) prevAnswered.set(k, true);
+      state.offers.delete(k);
+    }
+  }
+  for (const item of parsedList) {
+    if (item.__withdraw) {
+      for (const rec of state.offers.values()) {
+        if (rec.answered || rec.withdrawn || rec.superseded) continue;
+        if (
+          (item.supersedes && matchesOfferRefOrSummary(rec, item.supersedes)) ||
+          (item.summary && matchesOfferRefOrSummary(rec, item.summary))
+        ) {
+          rec.withdrawn = true;
+        }
+      }
+      continue;
+    }
+    const { __supersedes, ...offer } = item;
+    // Explicit supersedes removes the targeted prior open ask.
+    if (__supersedes) {
+      for (const rec of state.offers.values()) {
+        if (rec.answered || rec.withdrawn || rec.superseded) continue;
+        if (matchesOfferRefOrSummary(rec, __supersedes)) rec.superseded = true;
+      }
+    }
+    // Same canonical offer.id asked again while an older occurrence is still open -> newer supersedes older.
+    for (const [k, rec] of state.offers) {
+      if (rec.answered || rec.withdrawn || rec.superseded) continue;
+      if (rec.offer.id === offer.id && rec.offer.sourceRef !== offer.sourceRef) {
+        rec.superseded = true;
+        state.offers.set(k, rec);
+      }
+    }
+    const key = offerKeyOf(offer);
+    const wasAnswered = prevAnswered.get(key) === true;
+    state.offers.delete(key);
+    state.offers.set(key, {
+      offer,
+      answered: wasAnswered,
+      withdrawn: false,
+      superseded: false,
+      tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+      seq: Number.isFinite(seq) ? seq : ++state.offerOrderSeq,
+    });
+    newKeys.add(key);
+  }
+  pruneOffers(state);
+  return newKeys;
+}
+
+function flushAssistant(agentId, state, { allowUnclosed = true } = {}) {
+  const cur = state.currentAssistant;
+  if (!cur) return;
+  const parsed = decisionsFromChatText(agentId, cur.text, cur.sourceRef, { allowUnclosed });
+  cur.offerKeys = applyAssistantParsed(agentId, state, parsed, {
+    tsMs: cur.tsMs,
+    seq: cur.seqStart,
+    previousKeys: cur.offerKeys,
+  });
+  if (allowUnclosed) state.currentAssistant = null;
+}
+
+function ingestEvent(agentId, state, e) {
+  if (!e || typeof e !== "object") return;
+  if (e.type === "output") {
+    if (typeof e.text !== "string") return;
+    if (!state.currentAssistant) {
+      const tsMs = Number.isFinite(e.ts) ? e.ts : NaN;
+      const timestamp = isoFromMs(tsMs);
+      state.currentAssistant = {
+        text: e.text,
+        timestamp,
+        tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+        seqStart: Number.isFinite(e.seq) ? e.seq : 0,
+        sourceRef: messageSourceRef(agentId, timestamp),
+        offerKeys: new Set(),
+      };
+    } else {
+      state.currentAssistant.text += e.text;
+    }
+    return;
+  }
+  if (isAssistantBarrier(e)) {
+    flushAssistant(agentId, state, { allowUnclosed: true });
+  }
+  if (isOwnerInputEvent(e)) {
+    const text = e.text.trim();
+    const transfer = decodeChatTransfer(text);
+    if (!transfer && !isChoiceReply(text)) return;
+    const transferRef = transfer?.sourceRef;
+    const values = [...state.offers.values()].reverse();
+    const target = values.find((rec) => {
+      if (rec.answered || rec.withdrawn || rec.superseded) return false;
+      if (transferRef) return rec.offer.sourceRef === transferRef;
+      return approvalText(rec.offer) === text || rec.offer.alternatives.some((alt) => alternativeText(alt) === text);
+    });
+    if (target) target.answered = true;
+  }
+}
+
+/** Pure helper for unit tests: compute raw offer records from an event array. */
+export function chatAsksFromEvents(agentId, events) {
+  const state = createEmptyAgentState("");
+  for (const e of events ?? []) ingestEvent(agentId, state, e);
+  flushAssistant(agentId, state, { allowUnclosed: true });
+  return [...state.offers.values()].reverse();
+}
+
+function ingestLine(agentId, state, buf) {
+  if (!buf.length) return;
+  let line = buf.toString("utf8").trim();
+  if (!line) return;
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return;
+  }
+  ingestEvent(agentId, state, e);
+}
+
+async function hashFileHead(fh, len) {
+  if (len <= 0) return "";
+  const buf = Buffer.allocUnsafe(len);
+  let got = 0;
+  while (got < len) {
+    const { bytesRead } = await fh.read(buf, got, len - got, got);
+    if (bytesRead <= 0) break;
+    got += bytesRead;
+  }
+  return createHash("sha256").update(buf.subarray(0, got)).digest("hex");
+}
+
+function matchesDismissed(canonicalId, sourceRef, dismissedSet, allowLegacyBase) {
+  if (!dismissedSet || dismissedSet.size === 0) return false;
+  if (sourceRef && dismissedSet.has(chatAskDismissKey(canonicalId, sourceRef))) return true;
+  if (dismissedSet.has(canonicalId)) return true;
+  const { baseId } = parseScopedChatAskId(canonicalId);
+  if (baseId !== canonicalId) {
+    if (sourceRef && dismissedSet.has(chatAskDismissKey(baseId, sourceRef))) return true;
+    if (allowLegacyBase && dismissedSet.has(baseId)) return true;
+  }
+  return false;
+}
+
+function matchesLoggedDecision(decision, offer) {
+  if (!decision || !offer) return false;
+  const { baseId } = parseScopedChatAskId(offer.id);
+  const base = baseId !== offer.id ? baseId : null;
+  if (
+    decision.id === offer.id ||
+    decision.decisionId === offer.id ||
+    Boolean(decision.sourceIds?.includes(offer.id)) ||
+    Boolean(base && (decision.id === base || decision.decisionId === base || decision.sourceIds?.includes(base)))
+  ) {
+    return true;
+  }
+  if (decision.sourceRef && offer.sourceRef) {
+    return decision.sourceRef === offer.sourceRef;
+  }
+  const ask = norm(decision.ask);
+  const sum = norm(offer.summary);
+  if (!ask || !sum) return false;
+  return ask === sum;
+}
+
+function buildAmbiguousBaseIds(entries) {
+  const scopesByBase = new Map();
+  for (const { baseId, scope } of entries) {
+    if (!baseId || !scope) continue;
+    let scopes = scopesByBase.get(baseId);
+    if (!scopes) {
+      scopes = new Set();
+      scopesByBase.set(baseId, scopes);
+    }
+    scopes.add(scope);
+  }
+  const out = new Set();
+  for (const [baseId, scopes] of scopesByBase) {
+    if (scopes.size > 1) out.add(baseId);
+  }
+  return out;
+}
+
+/**
+ * Create an incremental in-memory chat-ask index.
+ * Calling `collect({ teams, agents, homeDir, ... })` stats each live eligible agent's JSONL log
+ * and reads ONLY newly appended bytes since the previous call (0 bytes read when unchanged).
+ */
+export function createChatAskIndex({
+  maxBytesPerAgent = MAX_READ_BYTES_PER_AGENT,
+  maxLineBytes = MAX_LINE_BYTES,
+  lookbackMs = DEFAULT_LOOKBACK_MS,
+} = {}) {
+  const states = new Map(); // agentId -> agent incremental state
+  let totalBytesRead = 0;
+  let totalFileOpens = 0;
+
+  async function syncAgent(agentId, file) {
+    let st;
+    try {
+      st = await stat(file);
+    } catch (e) {
+      if (e?.code === "ENOENT") {
+        states.delete(agentId);
+        return null;
+      }
+      return states.get(agentId) ?? null;
+    }
+    if (!st.isFile()) return null;
+
+    let state = states.get(agentId);
+    if (
+      state &&
+      state.file === file &&
+      state.dev === st.dev &&
+      state.ino === st.ino &&
+      state.size === st.size &&
+      state.mtimeMs === st.mtimeMs &&
+      state.offset === st.size
+    ) {
+      state.lastBytesRead = 0;
+      return state;
+    }
+
+    const fh = await open(file, "r");
+    totalFileOpens++;
+    try {
+      const headLen = Math.min(HEAD_BYTES, st.size);
+      const headHash = await hashFileHead(fh, headLen);
+      let rotated = false;
+      if (!state || state.file !== file || state.dev !== st.dev || state.ino !== st.ino || st.size < state.offset) {
+        rotated = Boolean(state);
+      } else if (state.headLen > 0 && st.size >= state.headLen) {
+        const prefixHash = state.headLen === headLen ? headHash : await hashFileHead(fh, state.headLen);
+        if (prefixHash !== state.headHash) rotated = true;
+      } else if (state.headLen === 0 && st.size > 0 && state.offset > 0) {
+        rotated = true;
+      }
+
+      if (!state || rotated) {
+        const prevResets = state?.resets ?? 0;
+        state = createEmptyAgentState(file);
+        state.resets = rotated ? prevResets + 1 : 0;
+        state.dev = st.dev;
+        state.ino = st.ino;
+        states.set(agentId, state);
+      }
+
+      const startOffset = state.offset;
+      const limit = Math.min(st.size, startOffset + maxBytesPerAgent);
+      let pos = startOffset;
+      let bytesReadTotal = 0;
+      const chunk = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(1, limit - startOffset)));
+
+      while (pos < limit) {
+        const want = Math.min(chunk.length, limit - pos);
+        const { bytesRead } = await fh.read(chunk, 0, want, pos);
+        if (bytesRead <= 0) break;
+        pos += bytesRead;
+        bytesReadTotal += bytesRead;
+        let lineStart = 0;
+        for (let i = 0; i < bytesRead; i++) {
+          if (chunk[i] === 0x0a) {
+            const slice = chunk.subarray(lineStart, i);
+            if (state.oversizedLine) {
+              // Oversized line finished: check if it started with a tool/error/turn_done barrier.
+              const headStr = state.pendingLine.toString("utf8");
+              if (/"type"\s*:\s*"(?:tool|error|turn_done|exit)"/.test(headStr)) {
+                flushAssistant(agentId, state, { allowUnclosed: true });
+              }
+              state.pendingLine = Buffer.alloc(0);
+              state.oversizedLine = false;
+            } else {
+              const full = state.pendingLine.length ? Buffer.concat([state.pendingLine, slice]) : slice;
+              state.pendingLine = Buffer.alloc(0);
+              if (full.length <= maxLineBytes) ingestLine(agentId, state, full);
+              else if (/"type"\s*:\s*"(?:tool|error|turn_done|exit)"/.test(full.subarray(0, 256).toString("utf8"))) {
+                flushAssistant(agentId, state, { allowUnclosed: true });
+              }
+            }
+            lineStart = i + 1;
+          }
+        }
+        if (lineStart < bytesRead) {
+          const tail = chunk.subarray(lineStart, bytesRead);
+          if (!state.oversizedLine) {
+            const nextLen = state.pendingLine.length + tail.length;
+            if (nextLen > maxLineBytes) {
+              state.pendingLine = Buffer.concat([state.pendingLine, tail]).subarray(0, 256);
+              state.oversizedLine = true;
+            } else {
+              state.pendingLine = state.pendingLine.length ? Buffer.concat([state.pendingLine, tail]) : Buffer.from(tail);
+            }
+          }
+        }
+      }
+
+      // Parse any completed fences in an in-progress streamed assistant message without discarding its buffer.
+      if (state.currentAssistant && bytesReadTotal > 0) {
+        flushAssistant(agentId, state, { allowUnclosed: false });
+      }
+
+      state.offset = pos;
+      state.size = st.size;
+      state.mtimeMs = st.mtimeMs;
+      state.headLen = headLen;
+      state.headHash = headHash;
+      state.lastBytesRead = bytesReadTotal;
+      totalBytesRead += bytesReadTotal;
+      return state;
+    } finally {
+      await fh.close();
+    }
+  }
+
+  /**
+   * Collect open chat asks across all eligible live agents.
+   * Returns `{ asks, scannedAgentIds }` where `asks` contains unanswered open asks plus
+   * `answered: true` offers ONLY when they match one of `openDecisions` (so logged mirrors
+   * stay suppressed without leaking unrelated old answered chat text).
+   */
+  async function collect({
+    teams = [],
+    agents = [],
+    homeDir = vsHome(),
+    now = Date.now(),
+    dismissedCards = [],
+    openDecisions = [],
+  } = {}) {
+    const replacedIds = replacedChatAgentIds(agents);
+    const eligible = [];
+    const eligibleIds = new Set();
+    for (const agent of agents ?? []) {
+      if (!isEligibleChatAskAgent(agent, replacedIds)) continue;
+      const who = resolveAgentIdentity(agent, { teams, cwd: agent.cwd });
+      if (who.isOrphan || !who.teamId) continue;
+      const team = (teams ?? []).find((t) => String(t?.id ?? "").toLowerCase() === String(who.teamId).toLowerCase());
+      const projectId = team?.id ? String(team.id) : String(who.teamId);
+      const projectName = team?.name ? String(team.name) : projectId;
+      eligible.push({ agent, who, projectId, projectName });
+      eligibleIds.add(agent.id);
+    }
+
+    // Evict archived, closed, retired, replaced, or mock-seat entries immediately so they never linger.
+    for (const cachedId of [...states.keys()]) {
+      if (!eligibleIds.has(cachedId)) states.delete(cachedId);
+    }
+
+    const agentsDir = join(homeDir, "runner", "agents");
+    const rawItems = [];
+    const scopeEntries = [];
+    const scannedAgentIds = [];
+
+    for (const entry of eligible) {
+      const { agent, who, projectId, projectName } = entry;
+      const file = join(agentsDir, `${agent.id}.jsonl`);
+      const state = await syncAgent(agent.id, file);
+      scannedAgentIds.push(agent.id);
+      if (!state || state.offers.size === 0) continue;
+
+      const labels = agent.labels ?? {};
+      const laneRaw = typeof labels.lane === "string" && labels.lane.trim() ? labels.lane.trim() : "";
+      const laneLabel = laneRaw && laneRaw !== "hub" && laneRaw !== "riffbot" ? laneRaw : undefined;
+      const roleFallback = who.role === "lead" && !laneLabel ? "Overlord" : who.role === "brainstorm" ? "Buddy" : who.role === "lead" ? "Lead" : "Worker";
+      const agentTitle = cleanAgentTitle(agent.title, roleFallback);
+
+      const records = [...state.offers.values()].reverse();
+      for (const rec of records) {
+        if (rec.withdrawn || rec.superseded) continue;
+        const baseId = rec.offer.id;
+        const canonicalId = scopedChatAskId(baseId, projectId);
+        scopeEntries.push({ baseId, scope: normalizeAskScope(projectId) });
+        rawItems.push({
+          projectId,
+          projectName,
+          ...(laneLabel ? { laneLabel } : {}),
+          agentId: agent.id,
+          agentTitle,
+          offer: {
+            ...rec.offer,
+            id: canonicalId,
+            answered: rec.answered,
+          },
+          ts: rec.tsMs,
+        });
+      }
+    }
+
+    const ambiguousBaseIds = buildAmbiguousBaseIds(scopeEntries);
+    const dismissedSet = new Set(Array.isArray(dismissedCards) ? dismissedCards.filter((x) => typeof x === "string" && x) : []);
+    const openDecisionsByProj = new Map();
+    for (const d of openDecisions ?? []) {
+      const p = normalizeAskScope(d?.squad);
+      if (!p) continue;
+      const list = openDecisionsByProj.get(p) ?? [];
+      list.push(d);
+      openDecisionsByProj.set(p, list);
+    }
+    const cutoff = Number.isFinite(lookbackMs) ? now - lookbackMs : -Infinity;
+
+    const asks = [];
+    const seenKeys = new Set();
+    for (const item of rawItems) {
+      const { baseId } = parseScopedChatAskId(item.offer.id);
+      const dismissed = matchesDismissed(
+        item.offer.id,
+        item.offer.sourceRef,
+        dismissedSet,
+        !ambiguousBaseIds.has(baseId),
+      );
+      const answered = item.offer.answered || dismissed;
+      if (answered) {
+        if (item.ts && item.ts < cutoff) continue;
+        const projDecisions = openDecisionsByProj.get(normalizeAskScope(item.projectId));
+        if (!projDecisions?.some((d) => matchesLoggedDecision(d, item.offer))) continue;
+      }
+      const dedupeKey = `${normalizeAskScope(item.projectId)}\u0000${item.offer.id}\u0000${answered ? "1" : "0"}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      asks.push({
+        ...item,
+        offer: { ...item.offer, answered },
+      });
+    }
+
+    return { asks, scannedAgentIds };
+  }
+
+  return {
+    collect,
+    stats: () => ({
+      agents: states.size,
+      totalBytesRead,
+      totalFileOpens,
+    }),
+    reset() {
+      states.clear();
+      totalBytesRead = 0;
+      totalFileOpens = 0;
+    },
+  };
+}
+
+let defaultChatAskIndex = createChatAskIndex();
+
+export async function collectOpenChatAsks(opts) {
+  const index = opts?.index ?? defaultChatAskIndex;
+  return index.collect(opts);
+}
+
+export function resetChatAskIndexForTest() {
+  defaultChatAskIndex.reset();
+}

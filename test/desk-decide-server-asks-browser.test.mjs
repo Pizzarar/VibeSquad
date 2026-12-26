@@ -1,0 +1,302 @@
+// Browser test for idea-3549 & idea-3561:
+// - Opening Decide directly lists server-indexed vs:decision asks from worker, Buddy, and non-hub lead chats
+//   WITHOUT fetching every agent's transcript into the browser (0 timeline requests).
+// - An ask already logged as a needs-you is shown ONCE, not twice.
+// - Shell v2 header badge, top-nav badge, rail badge, Classic top-bar badge, and Decide page all agree.
+// - Answering a chat ask from Decide sends to the chat that asked and removes the card and decrements counts.
+// - Screenshots captured at 1440x900 and 390x844 when VS_DECIDE_SHOT_DIR is set.
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const SHOT_DIR = process.env.VS_TEST_SHOT_DIR || process.env.VS_TEST_DECIDE_SHOT_DIR || "";
+
+const REGISTRY = {
+  folders: [],
+  teams: [
+    {
+      id: "alpha",
+      name: "Alpha",
+      color: "#8b5cf6",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "feat", name: "Feature" },
+      ],
+    },
+    {
+      id: "beta",
+      name: "Beta",
+      color: "#14b8a6",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "ui", name: "UI" },
+      ],
+    },
+  ],
+};
+
+const overlord = { id: "rn-overlord-srv", title: "Overlord", status: "idle", provider: "codex", cwd: "/repo/alpha", labels: { team: "alpha", lane: "hub", role: "lead", backend: "runner" } };
+const worker = { id: "rn-worker-srv", title: "Worker Bee", status: "idle", provider: "codex", cwd: "/repo/alpha", labels: { team: "alpha", lane: "feat", role: "worker", backend: "runner" } };
+const buddy = { id: "rn-buddy-srv", title: "Buddy", status: "idle", provider: "codex", cwd: "/repo/alpha", labels: { team: "alpha", lane: "feat", role: "brainstorm", backend: "runner" } };
+const lead = { id: "rn-lead-srv", title: "UI Lead", status: "idle", provider: "codex", cwd: "/repo/beta", labels: { team: "beta", lane: "ui", role: "lead", backend: "runner" } };
+const allAgents = [overlord, worker, buddy, lead];
+
+const t0 = Date.now() - 120_000;
+const iso = (offsetMs) => new Date(t0 + offsetMs).toISOString();
+
+function makeState() {
+  const mirrorRef = `message:${worker.id}/${iso(5000)}`;
+  return {
+    timelineHits: [],
+    inputsSent: [],
+    decisions: [
+      {
+        id: "ny-00000000000000000042",
+        source: "log",
+        squad: "alpha",
+        squadName: "Alpha",
+        lane: "feat",
+        askerId: worker.id,
+        ask: "Mirrored logged ask?",
+        decides: "Logged once",
+        lean: "Keep logged card",
+        alts: ["Skip"],
+        kind: "yesno",
+        structured: true,
+        rawText: "Mirrored logged ask?",
+        sourceRef: mirrorRef,
+        ts: t0 + 5000,
+        ageMs: 115_000,
+      },
+    ],
+    chatAsks: [
+      {
+        projectId: "alpha",
+        projectName: "Alpha",
+        laneLabel: "feat",
+        agentId: worker.id,
+        agentTitle: "Worker Bee",
+        ts: t0 + 1000,
+        offer: {
+          id: "decision-p:alpha:*:feat:w1",
+          summary: "Ship worker patch?",
+          decides: "Lands fix now",
+          action: "Merge worker patch",
+          alternatives: ["Wait for CI"],
+          riffLane: "feat",
+          sourceRef: `message:${worker.id}/${iso(1000)}`,
+          answered: false,
+        },
+      },
+      {
+        projectId: "alpha",
+        projectName: "Alpha",
+        laneLabel: "feat",
+        agentId: buddy.id,
+        agentTitle: "Buddy",
+        ts: t0 + 2000,
+        offer: {
+          id: "decision-p:alpha:*:feat:b1",
+          summary: "Which icon style?",
+          decides: "Picks toolbar icons",
+          action: "",
+          kind: "answer",
+          alternatives: [],
+          riffLane: "feat",
+          sourceRef: `message:${buddy.id}/${iso(2000)}`,
+          answered: false,
+        },
+      },
+      {
+        projectId: "beta",
+        projectName: "Beta",
+        laneLabel: "ui",
+        agentId: lead.id,
+        agentTitle: "UI Lead",
+        ts: t0 + 3000,
+        offer: {
+          id: "decision-p:beta:*:ui:l1",
+          summary: "Freeze beta layout?",
+          decides: "Locks CSS tokens",
+          action: "Freeze tokens",
+          alternatives: ["Keep tuning"],
+          riffLane: "ui",
+          sourceRef: `message:${lead.id}/${iso(3000)}`,
+          answered: false,
+        },
+      },
+      {
+        projectId: "alpha",
+        projectName: "Alpha",
+        laneLabel: "feat",
+        agentId: worker.id,
+        agentTitle: "Worker Bee",
+        ts: t0 + 5000,
+        offer: {
+          id: "decision-p:alpha:*:feat:mir1",
+          summary: "Mirrored logged ask?",
+          decides: "Logged once",
+          action: "Keep logged card",
+          alternatives: ["Skip"],
+          riffLane: "feat",
+          sourceRef: mirrorRef,
+          answered: false,
+        },
+      },
+    ],
+  };
+}
+
+function makeRoutes(state) {
+  return [
+    ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
+    ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
+    ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+    ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+    [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+    [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+    ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+    ["**/__vibesquad/settings", (r) => r.fulfill({ json: { userName: "Owner", dismissedCards: [] } })],
+    ["**/__vibesquad/decisions", (r) => r.fulfill({
+      json: { ok: true, items: state.decisions, count: state.decisions.length, chatAsks: state.chatAsks, chatAsksOk: true, agentsOk: true, generatedAt: new Date().toISOString() },
+    })],
+    [/\/runner\/agents\/([^/]+)\/timeline/, (r) => {
+      state.timelineHits.push(r.request().url());
+      return r.fulfill({ json: { entries: [], hasOlder: false } });
+    }],
+    [/\/runner\/agents\/([^/]+)\/input/, async (r) => {
+      const m = new URL(r.request().url()).pathname.match(/\/runner\/agents\/([^/]+)\/input/);
+      const agentId = m ? decodeURIComponent(m[1]) : "";
+      const body = JSON.parse(r.request().postData() || "{}");
+      state.inputsSent.push({ agentId, body });
+      state.chatAsks = state.chatAsks.filter((a) => !(a.agentId === agentId && body.text?.includes(a.offer.action)));
+      return r.fulfill({ json: { ok: true } });
+    }],
+  ];
+}
+
+function rosterInit(shell) {
+  return `
+    localStorage.setItem("vs.skin", "off");
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
+    localStorage.setItem("vs.theme", "dark");
+    localStorage.setItem("vs.firstRunDone", "1");
+    window.EventSource = class {
+      constructor() {
+        setTimeout(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(allAgents)} }) });
+        }, 0);
+      }
+      close() {}
+    };
+  `;
+}
+
+const parseFirstInt = (text) => {
+  const m = String(text ?? "").match(/(\d+)/);
+  return m ? Number(m[1]) : NaN;
+};
+
+async function maybeShot(page, name) {
+  if (!SHOT_DIR) return;
+  mkdirSync(SHOT_DIR, { recursive: true });
+  await page.screenshot({ path: join(SHOT_DIR, name), fullPage: false });
+}
+
+test("idea-3549/3561: Shell v2 direct Decide open shows all server chat asks with 0 transcript fetches, dedupes mirror, agrees on all badges, and answers to asking chat", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(state),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-chat-asks").getByText("Ship worker patch?").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-chat-asks").getByText("Which icon style?").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-chat-asks").getByText("Freeze beta layout?").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+
+    // Zero transcript fetches for worker/Buddy/non-hub-lead chats; only the visible right-rail Overlord drawer may fetch its own timeline.
+    const nonDrawerHits = state.timelineHits.filter((url) => !url.includes(`/runner/agents/${overlord.id}/timeline`));
+    assert.deepEqual(nonDrawerHits, [], `unexpected transcript fetches: ${nonDrawerHits.join(", ")}`);
+    assert.ok(state.timelineHits.length <= 1, `expected at most 1 right-rail Overlord timeline fetch, got ${state.timelineHits.join(", ")}`);
+
+    // Mirrored ask shown once (logged decision wins), plus 3 unlogged chat asks = 4 total.
+    assert.equal(await page.locator('[data-testid^="decide-chat-ask-"]').count(), 3, "3 unlogged chat asks (mirror suppressed)");
+    const pageCount = parseFirstInt(await page.getByTestId("one-decide-count").innerText());
+    const headerCount = parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText());
+    const navCount = parseFirstInt(await page.getByTestId("boring-decisions-nav-count").innerText());
+    const railCount = parseFirstInt(await page.getByTestId("shell-v2-rail-decide").innerText());
+    assert.equal(pageCount, 4);
+    assert.equal(headerCount, 4);
+    assert.equal(navCount, 4);
+    assert.equal(railCount, 4);
+
+    await maybeShot(page, "desktop-shellv2-decide.png");
+
+    // Answer the worker's chat ask directly from Decide -> hits rn-worker-srv/input and decrements counts to 3.
+    const workerCard = page.getByTestId("decide-chat-ask-decision-p:alpha:*:feat:w1");
+    await workerCard.getByRole("button", { name: /Merge worker patch/i }).click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="decide-chat-ask-decision-p:alpha:*:feat:w1"]'), null, { timeout: 10_000 });
+    await page.waitForTimeout(250);
+    assert.equal(state.inputsSent.length, 1);
+    assert.equal(state.inputsSent[0].agentId, worker.id);
+    assert.match(state.inputsSent[0].body.text, /Approved: Merge worker patch/);
+    assert.equal(parseFirstInt(await page.getByTestId("one-decide-count").innerText()), 3);
+    assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 3);
+  });
+});
+
+test("idea-3561: Classic top-bar badge includes server chat asks and matches Decide page", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("classic"),
+      routeHandlers: makeRoutes(state),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-chat-asks").getByText("Ship worker patch?").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(250);
+
+    assert.equal(state.timelineHits.length, 0, "Classic mode makes 0 transcript fetches");
+    const pageCount = parseFirstInt(await page.getByTestId("one-decide-count").innerText());
+    const navCount = parseFirstInt(await page.getByTestId("boring-decisions-nav").innerText());
+    assert.equal(pageCount, 4);
+    assert.equal(navCount, 4, "Classic top-bar badge must equal Decide page count (4)");
+    await maybeShot(page, "desktop-classic-decide.png");
+  });
+});
+
+test("idea-3549/3561: phone width renders all server chat asks with matching count", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(state),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.getByTestId("decide-chat-asks").getByText("Ship worker patch?").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(250);
+    assert.equal(state.timelineHits.length, 0);
+    assert.equal(parseFirstInt(await page.getByTestId("one-decide-count").innerText()), 4);
+    await maybeShot(page, "phone-decide.png");
+  });
+});
