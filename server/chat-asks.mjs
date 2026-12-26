@@ -872,6 +872,8 @@ export function createChatAskIndex({
     const asks = [];
     const seenKeys = new Set();
     for (const item of rawItems) {
+      // Apply the same 14-day lookback to open and answered asks; keep undated asks (no usable ts) rather than dropping silently.
+      if (Number.isFinite(item.ts) && item.ts > 0 && item.ts < cutoff) continue;
       const { baseId } = parseScopedChatAskId(item.offer.id);
       const dismissed = matchesDismissed(
         item.offer.id,
@@ -881,7 +883,6 @@ export function createChatAskIndex({
       );
       const answered = item.offer.answered || dismissed;
       if (answered) {
-        if (item.ts && item.ts < cutoff) continue;
         const projDecisions = openDecisionsByProj.get(normalizeAskScope(item.projectId));
         if (!projDecisions?.some((d) => matchesLoggedDecision(d, item.offer))) continue;
       }

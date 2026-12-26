@@ -575,3 +575,29 @@ test("M2: open ask survives restart chain (vs.restarted-from), shows once under 
   await idx.collect({ teams: TEAMS, agents: [archivedA, archivedB, archivedC], homeDir: home, now: t0 + 7000 });
   assert.equal(idx.stats().agents, 0, "unreferenced chain predecessors evicted when successor archives");
 });
+
+test("M3: open asks older than 14 days are excluded from Decide while fresh and undated asks stay visible", async (t) => {
+  const home = makeHome(t);
+  const now = Date.parse("2026-12-26T10:00:00.000Z");
+  const dayMs = 24 * 3600 * 1000;
+  const w = makeAgent("rn-worker-age", "alpha", "feat", "worker");
+  const logFile = writeAgentLog(home, w.id, [
+    { type: "output", text: fence({ summary: "Too old open ask?", action: "Drop from index" }), ts: now - 14 * dayMs - 1000, seq: 1 },
+    { type: "turn_done", ts: now - 14 * dayMs, seq: 2 },
+    { type: "output", text: fence({ summary: "Recent open ask?", action: "Keep me" }), ts: now - 13 * dayMs, seq: 3 },
+    { type: "turn_done", ts: now - 13 * dayMs + 10, seq: 4 },
+    { type: "output", text: fence({ summary: "Undated open ask?", action: "Keep undated" }), seq: 5 },
+    { type: "turn_done", seq: 6 },
+  ]);
+
+  const idx = createChatAskIndex();
+  const { asks } = await idx.collect({ teams: TEAMS, agents: [w], homeDir: home, now });
+  assert.deepEqual(
+    asks.map((a) => a.offer.summary).sort(),
+    ["Recent open ask?", "Undated open ask?"],
+    "asks older than 14 days are filtered out; recent and undated asks stay",
+  );
+  // The old question stays untouched in its chat transcript.
+  const { readFileSync } = await import("node:fs");
+  assert.ok(readFileSync(logFile, "utf8").includes("Too old open ask?"));
+});
