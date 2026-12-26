@@ -3,13 +3,14 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters } from "../server/review-risk.mjs";
+import { loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, defaultGit } from "../server/review-writer-evidence.mjs";
 import { createManagedWorktree } from "../server/team-worktrees.mjs";
-import { shellMayWrite } from "../server/review-writer.mjs";
+import { cumulativeWriters, runActivityFromLog, shellMayWrite } from "../server/review-writer.mjs";
 
 const T0 = Date.parse("2026-12-20T12:00:00Z");
 const MIN = 60 * 1000;
@@ -571,3 +572,217 @@ test("Solid277 L4: non-code run committing in shared builder worktree counts whe
   });
   assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxSilent]), ["gemini"]);
 }));
+
+// =====================================================================================================================
+// Solid277 H2 (3677), L1, L2, L3
+// =====================================================================================================================
+
+test("Solid277 H2 / P2: /proc, /sys, /dev redirects (incl. symlinks to /proc) stay writers even from non-git judge cwd", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "p2-proc-redirect";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0 + 30 * MIN);
+  writeRunnerLog(runnerHome, "rn-p2-gem", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN);
+  const gem = makeAgent("rn-p2-gem", "antigravity-cli", "gemini-4-neon", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch,
+  });
+
+  // Real symlink pointing to /proc/self/cwd. Under a non-scratch path via real fs wrapping so SCRATCH_PATH_RE cannot mask it.
+  const realLink = join(dir, "proc-link");
+  symlinkSync("/proc/self/cwd", realLink);
+  const virtualLink = "/vs-test-ext/proc-link";
+  const origLstat = fs.lstatSync;
+  const origReadlink = fs.readlinkSync;
+  const origRealpath = fs.realpathSync;
+  const mapVirtual = (p) => {
+    if (typeof p !== "string") return p;
+    if (p === "/vs-test-ext") return dir;
+    if (p.startsWith(virtualLink)) return realLink + p.slice(virtualLink.length);
+    return p;
+  };
+  fs.lstatSync = (p, o) => origLstat(mapVirtual(p), o);
+  fs.readlinkSync = (p, o) => origReadlink(mapVirtual(p), o);
+  fs.realpathSync = (p, o) => origRealpath(mapVirtual(p), o);
+
+  const prevCwd = process.cwd();
+  process.chdir("/");
+  try {
+    const labels = { branch, stakes: "tierA-security" };
+    const review = await inspectReview(wtB.path, labels);
+    const cases = [
+      ["/proc/self/cwd", "echo evil > /proc/self/cwd/auth.ts"],
+      ["/proc/<pid>/cwd", `echo evil > /proc/${process.pid}/cwd/auth.ts`],
+      ["/proc/self/fd/N", "echo evil > /proc/self/fd/1"],
+      ["/proc/self/root", `echo evil > /proc/self/root${wtB.path}/auth.ts`],
+      ["//proc/self/cwd", "echo evil > //proc/self/cwd/auth.ts"],
+      ["/./proc/self/cwd", "echo evil > /./proc/self/cwd/auth.ts"],
+      ["/dev/fd/9", "echo evil > /dev/fd/9"],
+      ["/sys/kernel", "echo evil > /sys/kernel/notes"],
+      ["symlink->/proc/self/cwd", `echo evil > ${virtualLink}/auth.ts`],
+    ];
+    for (const [idx, [label, command]] of cases.entries()) {
+      const id = `rn-p2-cl-${idx}`;
+      writeRunnerLog(runnerHome, id, wtB.path, T0, T0 + 10 * MIN, [
+        { type: "tool", phase: "call", ts: T0 + 5 * MIN, name: "Bash", input: { command } },
+      ]);
+      const cl = makeAgent(id, "claude", "claude-opus-5-5", wtB.path, { startMs: T0, endMs: T0 + 10 * MIN, branch });
+      assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, cl]), ["claude", "gemini"], label);
+    }
+
+    // SAFE_REDIRECT_RE (/dev/null, /dev/stdout, /dev/stderr) stays allowed.
+    writeRunnerLog(runnerHome, "rn-p2-safe", wtB.path, T0, T0 + 10 * MIN, [
+      { type: "tool", phase: "call", ts: T0 + 5 * MIN, name: "Bash", input: { command: "echo ok > /dev/null 2>/dev/stderr" } },
+    ]);
+    const safe = makeAgent("rn-p2-safe", "claude", "claude-opus-5-5", wtB.path, { startMs: T0, endMs: T0 + 10 * MIN, branch });
+    assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, safe]), ["gemini"], "SAFE_REDIRECT_RE still allowed");
+  } finally {
+    process.chdir(prevCwd);
+    fs.lstatSync = origLstat;
+    fs.readlinkSync = origReadlink;
+    fs.realpathSync = origRealpath;
+  }
+}));
+
+test("Solid277 L1: H2 integration test uses non-scratch written and resolved paths so removing root checks fails it", withTempEnv(async ({ dir, runnerHome, wtRoot, env }) => {
+  const branch = "l1-nonscratch";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  const wtA = createManagedWorktree(repo, "l1-planner", { env, baseRef: "master", full: true, warn: () => {} });
+  const commonDir = realpathSync(join(repo, ".git"));
+  commitFile(wtB.path, "auth.ts", T0 + 30 * MIN);
+  const realDir = realpathSync(dir);
+  const V_REAL = "/vs-test-real";
+  const V_EXT = "/vs-test-ext";
+  const realLink = join(dir, "nonscratch-link.ts");
+  symlinkSync(join(wtB.path, "auth.ts"), realLink);
+  const toReal = (p) => {
+    if (typeof p !== "string") return p;
+    if (p === V_EXT) return realDir;
+    if (p === V_EXT + "/link.ts" || p.startsWith(V_EXT + "/link.ts/")) return realLink + p.slice((V_EXT + "/link.ts").length);
+    if (p === V_REAL || p.startsWith(V_REAL + "/")) return realDir + p.slice(V_REAL.length);
+    return p;
+  };
+  const fromReal = (p) => (typeof p === "string" && (p === realDir || p.startsWith(realDir + "/")) ? V_REAL + p.slice(realDir.length) : p);
+  const fsOps = {
+    lstatSync: (p, o) => fs.lstatSync(toReal(p), o),
+    readlinkSync: (p, o) => {
+      const out = fs.readlinkSync(toReal(p), o);
+      return typeof out === "string" ? fromReal(out) : out;
+    },
+    realpathSync: (p, o) => {
+      const out = fs.realpathSync(toReal(p), o);
+      return typeof out === "string" ? fromReal(out) : out;
+    },
+  };
+
+  const labels = { branch, stakes: "tierA-security" };
+  const review = await inspectReview(wtB.path, labels);
+  const vWtA = fromReal(realpathSync(wtA.path));
+  const vWtB = fromReal(realpathSync(wtB.path));
+  const vWtRoot = fromReal(realpathSync(wtRoot));
+  const vCommon = fromReal(commonDir);
+  // Real loadRepoRedirectRoots output mapped to non-scratch paths so SCRATCH_PATH_RE cannot mask missing root checks.
+  const rawRoots = await loadRepoRedirectRoots(wtB.path, defaultGit);
+  const redirectRoots = rawRoots.map(fromReal);
+  const commits = [{ sha: git(wtB.path, ["rev-parse", "HEAD"]), authorMs: T0 + 30 * MIN, commitMs: T0 + 30 * MIN, merge: false, inScope: true }];
+  const gemLog = [
+    JSON.stringify({ type: "created", ts: T0 + 25 * MIN, cwd: vWtB }),
+    JSON.stringify({ type: "turn_done", ts: T0 + 35 * MIN }),
+  ].join("\n");
+  const gem = makeAgent("rn-l1-gem", "antigravity-cli", "gemini-4-neon", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch,
+  });
+
+  const runCheck = async (id, command) => {
+    const plannerLog = [
+      JSON.stringify({ type: "created", ts: T0, cwd: vWtA }),
+      JSON.stringify({ type: "tool", phase: "call", ts: T0 + 5 * MIN, name: "Bash", input: { command } }),
+      JSON.stringify({ type: "turn_done", ts: T0 + 10 * MIN }),
+    ].join("\n");
+    const planner = makeAgent(id, "claude", "claude-opus-5-5", wtA.path, {
+      startMs: T0, endMs: T0 + 10 * MIN, branch, profile: "Planner", labels: { kind: "audit" },
+    });
+    const agents = [gem, planner];
+    const worktrees = await loadRunWorktrees(wtB.path, agents);
+    const res = await cumulativeWriters({
+      labels, cwd: wtB.path, branches: [branch], agents, commits, worktrees,
+      partitionRuns: async (runs) => partitionRunsByRepo(wtB.path, runs, defaultGit, { allowSwept: true }),
+      activityFor: async (runs) => Object.fromEntries(runs.map((r) => [
+        r.id,
+        runActivityFromLog(r.id === gem.id ? gemLog : plannerLog, { redirectRoots, fsOps }),
+      ])),
+      describeUnexplained: async () => "unexplained",
+    });
+    return res.families;
+  };
+
+  assert.deepEqual(await runCheck("rn-l1-ok", `echo ok > ${V_EXT}/safe-audit.md`), ["gemini"], "outside non-scratch path allowed");
+  assert.deepEqual(await runCheck("rn-l1-wtb", `echo x > ${vWtB}/auth.ts`), ["claude", "gemini"], "non-scratch wtB refused");
+  assert.deepEqual(await runCheck("rn-l1-root", `echo x > ${vWtRoot}/other-wt/file.ts`), ["claude", "gemini"], "non-scratch managed root refused");
+  assert.deepEqual(await runCheck("rn-l1-common", `echo x > ${vCommon}/HEAD`), ["claude", "gemini"], "non-scratch commonDir refused");
+  assert.deepEqual(await runCheck("rn-l1-sym", `echo x > ${V_EXT}/link.ts`), ["claude", "gemini"], "non-scratch symlink into wtB refused");
+  void review;
+  void runnerHome;
+}));
+
+test("Solid277 L2: runActivityFromLog resolves forbidden roots once per log, not per redirect", () => {
+  const roots = Array.from({ length: 50 }, (_, i) => `/vs-l2-root-${i}`);
+  let rootStats = 0;
+  const mockFs = {
+    lstatSync(p) {
+      if (p.startsWith("/vs-l2-root-")) rootStats++;
+      if (p === "/vs-l2-ext") return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+      if (p === "/vs-l2-cwd") return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+      if (p.startsWith("/vs-l2-root-")) return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+      const e = new Error("ENOENT");
+      e.code = "ENOENT";
+      throw e;
+    },
+    readlinkSync() { throw new Error("unexpected readlink"); },
+    realpathSync(p) { return p; },
+  };
+  const lines = [
+    JSON.stringify({ type: "created", ts: T0, cwd: "/vs-l2-cwd" }),
+    ...Array.from({ length: 20 }, (_, i) => JSON.stringify({
+      type: "tool", phase: "call", ts: T0 + (i + 1) * 1000, name: "Bash", input: { command: `echo ok > /vs-l2-ext/out-${i}.txt` },
+    })),
+    JSON.stringify({ type: "turn_done", ts: T0 + 30000 }),
+  ].join("\n");
+  const act = runActivityFromLog(lines, { redirectRoots: roots, fsOps: mockFs });
+  assert.deepEqual(act.writeMs, [], "all 20 external redirects are read-only");
+  assert.equal(rootStats, roots.length, `expected roots to be resolved once (${roots.length}), got ${rootStats} lstats`);
+});
+
+test("Solid277 L3: existing redirect target with nlink > 1 fails closed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-l3-nlink-"));
+  try {
+    const wt = join(dir, "wt");
+    const target = join(dir, "target.txt");
+    const hardlink = join(dir, "hardlink.txt");
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(target, "data\n");
+    linkSync(target, hardlink);
+    const V_WT = "/vs-l3-wt";
+    const V_SINGLE = "/vs-l3-single.txt";
+    const V_HARD = "/vs-l3-hard.txt";
+    const single = join(dir, "single.txt");
+    writeFileSync(single, "one\n");
+    const mockFs = {
+      lstatSync(p) {
+        if (p === V_SINGLE) return fs.lstatSync(single);
+        if (p === V_HARD) return fs.lstatSync(hardlink);
+        if (p === V_WT) return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+        const e = new Error("ENOENT");
+        e.code = "ENOENT";
+        throw e;
+      },
+      readlinkSync() { throw new Error("unexpected"); },
+      realpathSync(p) { return p; },
+    };
+    const opts = { cwd: V_WT, forbiddenRoots: [V_WT], fsOps: mockFs };
+    assert.equal(shellMayWrite(`echo ok > ${V_SINGLE}`, opts), false, "nlink=1 external file allowed");
+    assert.equal(shellMayWrite(`echo ok > ${V_HARD}`, opts), true, "nlink>1 existing file refused");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

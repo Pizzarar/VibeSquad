@@ -666,30 +666,112 @@ function vsMayWrite(args) {
   return false;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+const SPECIAL_FS_ROOT_RE = /^\/(?:proc|sys|dev)(?:\/|$)/;
+
+function isSpecialFsPath(p) {
+  if (!p || typeof p !== "string") return true;
+  return SPECIAL_FS_ROOT_RE.test(p) || SPECIAL_FS_ROOT_RE.test(path.resolve(p));
+}
+
 /**
- * idea-3677 / Solid223 H2: resolve symlinks on the nearest existing parent of `target`.
- * Fails closed (null) on dangling symlinks or any non-ENOENT/ENOTDIR stat error.
+ * idea-3677 / Solid223 H2 / Solid277 H2: resolve symlinks on the nearest existing parent of `target`.
+ * Walks hop-by-hop when `readlinkSync` is available so a symlink into `/proc`, `/sys`, or `/dev` is caught before
+ * kernel expansion turns `/proc/self/cwd` into the judge process's own cwd. Fails closed (null) on dangling symlinks,
+ * excessive symlink depth, or any non-ENOENT/ENOTDIR stat error.
+ *
+ * Residual (Solid277 L3): judge-time resolution cannot see a symlink that existed at write time and was removed before review.
  */
-function resolveRealTargetPath(target, fsOps = fs) {
+function resolveRealTargetPath(target, fsOps = fs, { rejectSpecialFs = false, _hops = 0, _requireExist = false } = {}) {
   let cur = path.resolve(target);
-  const tail = [];
-  while (true) {
-    try {
-      const real = fsOps.realpathSync(cur);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch (err) {
-      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+  if (rejectSpecialFs && isSpecialFsPath(cur)) return null;
+  if (typeof fsOps.readlinkSync !== "function") {
+    const tail = [];
+    while (true) {
       try {
-        if (fsOps.lstatSync(cur)?.isSymbolicLink?.()) return null;
-      } catch (lstatErr) {
-        if (lstatErr?.code !== "ENOENT" && lstatErr?.code !== "ENOTDIR") return null;
+        const real = fsOps.realpathSync(cur);
+        if (rejectSpecialFs && isSpecialFsPath(real)) return null;
+        return tail.length ? path.join(real, ...tail.reverse()) : real;
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+        if (_requireExist) return null;
+        try {
+          if (fsOps.lstatSync(cur)?.isSymbolicLink?.()) return null;
+        } catch (lstatErr) {
+          if (lstatErr?.code !== "ENOENT" && lstatErr?.code !== "ENOTDIR") return null;
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        tail.push(path.basename(cur));
+        cur = parent;
       }
-      const parent = path.dirname(cur);
-      if (parent === cur) return null;
-      tail.push(path.basename(cur));
-      cur = parent;
     }
   }
+  const root = path.parse(cur).root;
+  let rest = cur.slice(root.length).split(path.sep).filter(Boolean);
+  let resolved = root;
+  let hops = _hops;
+  while (rest.length > 0) {
+    const seg = rest.shift();
+    if (seg === "." || !seg) continue;
+    if (seg === "..") {
+      resolved = path.dirname(resolved);
+      if (rejectSpecialFs && isSpecialFsPath(resolved)) return null;
+      continue;
+    }
+    const next = path.join(resolved, seg);
+    if (rejectSpecialFs && isSpecialFsPath(next)) return null;
+    let st;
+    try {
+      st = fsOps.lstatSync(next);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        if (_requireExist) return null;
+        const full = path.join(next, ...rest);
+        return rejectSpecialFs && isSpecialFsPath(full) ? null : full;
+      }
+      return null;
+    }
+    if (st?.isSymbolicLink?.()) {
+      if (++hops > MAX_SYMLINK_HOPS) return null;
+      let link;
+      try {
+        link = fsOps.readlinkSync(next);
+      } catch {
+        return null;
+      }
+      if (!link || typeof link !== "string") return null;
+      if (rejectSpecialFs && path.isAbsolute(link) && SPECIAL_FS_ROOT_RE.test(link)) return null;
+      const linkTarget = path.isAbsolute(link) ? path.resolve(link) : path.resolve(resolved, link);
+      if (rejectSpecialFs && isSpecialFsPath(linkTarget)) return null;
+      const nextResolved = resolveRealTargetPath(linkTarget, fsOps, { rejectSpecialFs, _hops: hops, _requireExist: true });
+      if (!nextResolved) return null;
+      resolved = nextResolved;
+      continue;
+    }
+    resolved = next;
+  }
+  return rejectSpecialFs && isSpecialFsPath(resolved) ? null : resolved;
+}
+
+/**
+ * Solid277 L2: resolve `cwd` and every forbidden root to real paths once per log (not once per redirect).
+ * Returns null on any invalid/unresolvable root (fail closed).
+ */
+function resolveForbiddenRoots(cwd, forbiddenRoots, fsOps = fs) {
+  const c = clean(cwd);
+  const roots = Array.isArray(forbiddenRoots) ? forbiddenRoots.filter(Boolean) : [];
+  if (!c || !path.isAbsolute(c) || !roots.length) return null;
+  const realCwd = resolveRealTargetPath(c, fsOps);
+  if (!realCwd) return null;
+  const out = new Set([realCwd]);
+  for (const r of roots) {
+    if (typeof r !== "string" || !path.isAbsolute(r)) return null;
+    const realRoot = resolveRealTargetPath(r, fsOps);
+    if (!realRoot) return null;
+    out.add(realRoot);
+  }
+  return [...out];
 }
 
 function isUnderRoot(targetReal, rootReal) {
@@ -738,35 +820,44 @@ function commandChangesDir(toks) {
 }
 
 /**
- * idea-3677 / Solid223 H2: a shell redirect target counts as outside ONLY when it is absolute with no `..`, not under
- * scratch (/tmp, .cache), and its real path (symlinks resolved on nearest existing parent) is not under `cwd`, the
- * managed worktree folder, any `git worktree list` path, or the repo's common dir. Anything else counts as a write.
+ * idea-3677 / Solid223 H2 / Solid277 H2+L2+L3: a shell redirect target counts as outside ONLY when it is absolute with
+ * no `..`, not under scratch (/tmp, .cache), not under /proc, /sys or /dev (written path, any symlink hop, or real path),
+ * not an existing file with more than one hard link (`nlink > 1`), and its real path (symlinks resolved on nearest
+ * existing parent) is not under `cwd`, the managed worktree folder, any `git worktree list` path, or the repo's common dir.
+ * Anything else counts as a write.
  */
 function isSafeExternalRedirect(target, redirectOpts) {
   if (!redirectOpts || typeof redirectOpts !== "object") return false;
   const t = clean(target);
   const c = clean(redirectOpts.cwd);
-  const roots = Array.isArray(redirectOpts.forbiddenRoots) ? redirectOpts.forbiddenRoots.filter(Boolean) : [];
-  if (!t || !c || !path.isAbsolute(c) || !roots.length) return false;
-  if (!path.isAbsolute(t)) return false;
+  if (!t || !c || !path.isAbsolute(c) || !path.isAbsolute(t)) return false;
   if (t.split(/[\\/]/).includes("..")) return false;
-  if (path.sep === "\\") {
+  const isWin = path.sep === "\\";
+  if (isWin) {
     if (win32Unclassifiable(t) || win32Unclassifiable(c)) return false;
     if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(t))) return false;
-  } else if (SCRATCH_PATH_RE.test(t)) {
-    return false;
+  } else {
+    if (SCRATCH_PATH_RE.test(t) || isSpecialFsPath(t)) return false;
   }
   const fsOps = redirectOpts.fsOps ?? fs;
-  const realTarget = resolveRealTargetPath(t, fsOps);
+  const realTarget = resolveRealTargetPath(t, fsOps, { rejectSpecialFs: !isWin });
   if (!realTarget) return false;
-  if (path.sep === "\\" ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : SCRATCH_PATH_RE.test(realTarget)) {
+  if (isWin ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : (SCRATCH_PATH_RE.test(realTarget) || isSpecialFsPath(realTarget))) {
     return false;
   }
-  const realCwd = resolveRealTargetPath(c, fsOps);
-  if (!realCwd || isUnderRoot(realTarget, realCwd)) return false;
-  for (const r of roots) {
-    if (typeof r !== "string" || !path.isAbsolute(r)) return false;
-    const realRoot = resolveRealTargetPath(r, fsOps);
+  // Solid277 L3: refuse an existing target with more than one hard link (it may share an inode with a worktree file).
+  try {
+    const st = fsOps.lstatSync(realTarget);
+    if (st?.isSymbolicLink?.()) return false;
+    if (st && typeof st.nlink === "number" && st.nlink > 1 && !st.isDirectory?.()) return false;
+  } catch (err) {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return false;
+  }
+  const resolvedRoots = Array.isArray(redirectOpts.resolvedRoots)
+    ? redirectOpts.resolvedRoots
+    : resolveForbiddenRoots(c, redirectOpts.forbiddenRoots, fsOps);
+  if (!resolvedRoots || !resolvedRoots.length) return false;
+  for (const realRoot of resolvedRoots) {
     if (!realRoot || isUnderRoot(realTarget, realRoot)) return false;
   }
   return true;
@@ -780,14 +871,26 @@ export function shellMayWrite(command, redirectOpts = null) {
   const toks = shellWords(command);
   if (!toks) return true;
   const allowExternalRedirect = Boolean(redirectOpts) && !commandChangesDir(toks);
+  let effectiveRedirectOpts = redirectOpts;
+  let rootsResolved = Array.isArray(redirectOpts?.resolvedRoots);
   let words = [];
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.redir) {
       // rn-8226a3cc77fe M1 + idea-3677: allow /dev/{null,stdout,stderr}, or a provably external absolute redirect
-      // verified against symlinks and every repo/worktree/common-dir root when the command has no cd/pushd/env -C.
+      // verified against symlinks, /proc|/sys|/dev, hard links, and every repo/worktree/common-dir root when the
+      // command has no cd/pushd/env -C.
       const target = toks[k + 1]?.w ?? "";
-      if (!SAFE_REDIRECT_RE.test(target) && !(allowExternalRedirect && isSafeExternalRedirect(target, redirectOpts))) return true;
+      if (!SAFE_REDIRECT_RE.test(target)) {
+        if (!allowExternalRedirect) return true;
+        if (!rootsResolved) {
+          rootsResolved = true;
+          const resolvedRoots = resolveForbiddenRoots(redirectOpts.cwd, redirectOpts.forbiddenRoots, redirectOpts.fsOps ?? fs);
+          if (!resolvedRoots) return true;
+          effectiveRedirectOpts = { ...redirectOpts, resolvedRoots };
+        }
+        if (!isSafeExternalRedirect(target, effectiveRedirectOpts)) return true;
+      }
       k++;
       continue;
     }
@@ -961,9 +1064,11 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
   const name = clean(e.name);
   const kind = clean(e.kind);
   const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
-  const redirectOpts = Array.isArray(opts?.redirectRoots) && opts.redirectRoots.length
-    ? { cwd, forbiddenRoots: opts.redirectRoots }
-    : null;
+  const redirectOpts = Array.isArray(opts?.resolvedRoots)
+    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
+    : Array.isArray(opts?.redirectRoots) && opts.redirectRoots.length
+      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
+      : null;
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
     if (ACP_READ_ONLY_KINDS.has(kind)) return "none";
@@ -999,6 +1104,17 @@ export function runActivityFromLog(text, opts = null) {
   let cwd = "";
   const writeMs = [];
   const effectMs = [];
+  // Solid277 L2: resolve forbidden redirect roots at most once per log (lazily after `created` sets `cwd`).
+  let cachedCallOpts = opts;
+  let cachedForCwd = null;
+  const callOptsFor = (curCwd) => {
+    if (!opts || !Array.isArray(opts.redirectRoots) || !opts.redirectRoots.length) return opts;
+    if (cachedForCwd === curCwd) return cachedCallOpts;
+    cachedForCwd = curCwd;
+    const resolvedRoots = resolveForbiddenRoots(curCwd, opts.redirectRoots, opts.fsOps ?? fs);
+    cachedCallOpts = { ...opts, resolvedRoots: resolvedRoots ?? [] };
+    return cachedCallOpts;
+  };
   for (const line of String(text ?? "").split("\n")) {
     if (!line.trim()) continue;
     // rn-80f82116e662 L2: a corrupt or truncated line may be the tool call that wrote: cannot tell (null: the run counts).
@@ -1007,7 +1123,7 @@ export function runActivityFromLog(text, opts = null) {
     if (!e || typeof e !== "object") return null;
     const ts = Number(e.ts);
     if (!Number.isFinite(ts)) {
-      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd, opts)) return null; // a write with no time
+      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd, callOptsFor(cwd))) return null; // a write with no time
       continue;
     }
     if (e.type === "created") {
@@ -1017,7 +1133,7 @@ export function runActivityFromLog(text, opts = null) {
     const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
     if (progress && (endMs === null || ts > endMs)) endMs = ts;
     if (e.type === "tool" && e.phase === "call") {
-      const effect = toolCallWriteEffect(e, cwd, opts);
+      const effect = toolCallWriteEffect(e, cwd, callOptsFor(cwd));
       if (effect !== "none") writeMs.push(ts);
       if (effect === "write") effectMs.push(ts);
     }
@@ -2078,6 +2194,13 @@ function runBranchLabel(run, worktrees) {
  * idea-2983 / Solid223 H1: true unless we can prove NO in-scope commit's author or committer time falls inside the
  * other-repo run's window. Fails closed (keeps the run as an extra writer, never explaining a commit) when the run's
  * window or a commit timestamp is unknown, or when a live run started before an in-scope commit.
+ */
+/**
+ * idea-2983: true when an other-repo run's lifetime window overlaps any in-scope commit's author or committer time
+ * (or when commit/window times are unknown: fail closed).
+ *
+ * Residual (Solid277 L3): a commit carrying forged GIT_AUTHOR_DATE / GIT_COMMITTER_DATE outside the run's window is
+ * not matched here (unlike the base, which refused all other-repo runs).
  */
 function otherRepoRunOverlapsCommits(run, act, commits) {
   const scope = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
