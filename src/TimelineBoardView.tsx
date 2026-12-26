@@ -191,13 +191,13 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>{quietOpen ? "hide" : "show"}</button>
       </div>}
     </div>
-    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" aria-label="Idle lanes">{layout.quiet.map(l => <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
+    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
     {fs.problems.length > 0 && <div className="tb-notice" role="alert">
       <span>{fs.problems.join(" ")}</span>
       <button type="button" onClick={onRetry}>Retry</button>
     </div>}
     {fs.waiting && fs.problems.length === 0 && <p className="tb-note" role="status">Loading the board…</p>}
-    {filter && <p className="tb-note" role="status">Showing only {BUCKET_LABEL[filter]} · {layout.hiddenByFilter} lanes have none.{" "}
+    {filter && <p className="tb-note" role="status">Showing only {BUCKET_LABEL[filter]} · {live ? `${layout.hiddenByFilter} lanes have none.` : "status unknown."}{" "}
       <button type="button" onClick={() => onFilter(null)}>Show everything</button></p>}
     {!fs.waiting && live && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">
       Coming is empty: the feed lists no promises, proposals or next-up lane units yet, so only work from the agent roster is shown. It fills in as soon as the server lists them.</p>}

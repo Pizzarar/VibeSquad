@@ -1210,7 +1210,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   </div>;
   };
 
-  const projectFacts: [string, string | number][] = [["Cards", model.cards.length], ["Shipped", gate.known ? done : "—"], ["Agents building", runnerLink !== "up" ? "—" : building === 0 && working > 0 ? `0 · ${working} working` : building], ["Built", gate.known ? `${built}%` : "—"]];
+  const projectFacts: [string, string | number][] = [["Cards", gate.known ? model.cards.length : "—"], ["Shipped", gate.known ? done : "—"], ["Agents building", !gate.known ? "—" : building === 0 && working > 0 ? `0 · ${working} working` : building], ["Built", gate.known ? `${built}%` : "—"]];
   const spaceCards = selectedSpace?.cards ?? [];
   const cardWaits = selectedCard ? timelineDependencies(selectedCard, model.cards) : [];
   const cardOuts = selectedCard ? timelineUnblocks(selectedCard, model.cards) : [];
@@ -1353,7 +1353,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     {viewMode === "waves" && <>
     <header className="tl-top">
       <strong>Timeline</strong>
-      <span className="tl-build-pulse" data-active={building > 0 || working > 0} data-link={!gate.known || undefined} role="status" aria-live="polite"
+      <span className="tl-build-pulse" data-active={gate.known && (building > 0 || working > 0)} data-link={!gate.known || undefined} role="status" aria-live="polite"
         aria-label={!gate.known ? gate.note : building > 0 ? `${building} ${building === 1 ? "agent" : "agents"} building or reviewing`
           : working > 0 ? `${working} ${working === 1 ? "lead or Buddy" : "leads and Buddies"} working, nothing building` : "Nothing building · lanes idle"}
         title={!gate.known ? gate.note : building > 0 ? "Agents building or reviewing" : working > 0 ? "Leads and Buddies are working; nothing is building" : "Nothing building · lanes idle"}>
@@ -1363,7 +1363,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         {TIMELINE_LENSES.map(item => {
           const label = item === "needs" ? "Cards needing you" : item === "building" ? "Building cards" : item[0].toUpperCase() + item.slice(1);
           const rawCount = item === "all" ? model.cards.length : item === "issues" ? issueCount : model.cards.filter(card => timelineLensMatch(item, card)).length;
-          const count = gate.known || item === "all" ? rawCount : "—";
+          const count = gate.known ? rawCount : "—";
           return <button type="button" key={item} className="tl-lens" data-lens={item} data-unknown={!gate.known || undefined} aria-pressed={lens === item}
             title={item === "needs" ? "Cards that need you. The rail's Needs you counts open decisions, so the two can differ." : undefined}
             onClick={() => setLens(current => current === item ? "all" : item)}><span>{label}</span><b>{count}</b></button>;
@@ -1388,10 +1388,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
           <DependencyOverlay bodyRef={bodyRef} cards={model.cards} selection={effectiveSelection} mode={links}
             revision={`${focus}:${lens}:${showComplete}:${overridesRef.current ? Object.keys(overrides).join(",") : ""}`} />
           <div className="tl-map-head">
-            <div><span className="tl-grip" aria-hidden="true" /><b>Spaces</b><small>{model.spaces.length}</small></div>
+            <div><span className="tl-grip" aria-hidden="true" /><b>Spaces</b><small>{gate.known ? model.spaces.length : "—"}</small></div>
             {TIMELINE_COLUMNS.map(column => <button type="button" key={column} className="tl-column-head" aria-pressed={focus === column}
               title="Stretch this column" onClick={() => setFocus(current => current === column ? "now" : column)}>
-              <b>{column === "shipped" ? "Shipped" : column === "now" ? `Now${model.waveNumber ? ` · Wave ${model.waveNumber}` : ""}` : column === "next" ? "Next" : "Later"}</b>
+              <b>{column === "shipped" ? "Shipped" : column === "now" ? `Now${gate.known && model.waveNumber ? ` · Wave ${model.waveNumber}` : ""}` : column === "next" ? "Next" : "Later"}</b>
               <small>{gate.known ? model.cards.filter(card => card.wave === column).length : "—"}</small><span>{focus === column ? "◂▸" : "▸◂"}</span>
             </button>)}
           </div>
@@ -1413,7 +1413,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
           {effectiveSelection.kind !== "project" && <button type="button" aria-label="Clear Timeline selection" onClick={() => setSelection({ kind: "project" })}>×</button>}
         </header>
         <div className="tl-inspector-body">
-          {selectedCard || selectedSpace ? <p className="tl-summary">{summary}</p> : <p className="tl-summary tl-project-summary" data-active={building > 0}>
+          {selectedCard || selectedSpace ? <p className="tl-summary">{summary}</p> : <p className="tl-summary tl-project-summary" data-active={gate.known && building > 0}>
             <strong>{projectPulse}</strong><span>{projectDetails}</span>
           </p>}
           {selectedCard ? <>
@@ -1427,7 +1427,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <RelatedCards title="Waits on" cards={cardWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing. It can be built on its own." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
             <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is waiting on this." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : selectedSpace ? <>
-            <FactTiles facts={[["Cards", spaceCards.length], ["Shipped", gate.known ? spaceCards.filter(card => card.wave === "shipped").length : "—"],
+            <FactTiles facts={[["Cards", gate.known ? spaceCards.length : "—"], ["Shipped", gate.known ? spaceCards.filter(card => card.wave === "shipped").length : "—"],
               ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Needs you", selectedSpace.needsCount]]} />
             <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No cross-space prerequisites." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
             <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No other space is waiting on this one." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />

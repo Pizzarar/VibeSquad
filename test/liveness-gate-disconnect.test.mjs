@@ -85,6 +85,7 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
     const pulse = timeline.locator(".tl-build-pulse");
     await page.waitForFunction(() => /working/.test(document.querySelector(".tl-build-pulse")?.textContent ?? ""));
     assert.match(await pulse.textContent(), /2 working · nothing building/);
+    assert.equal(await pulse.getAttribute("data-active"), "true");
     const facts = () => timeline.locator(".tl-inspector-body").textContent();
     assert.doesNotMatch(await facts(), /Agents building0(?!\s*·)/);
     await page.screenshot({ path: join(OUT, "disconnect-3-timeline-up.png") });
@@ -94,7 +95,10 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
     assert.doesNotMatch(await pulse.textContent(), /quiet|working|building/i);
     assert.doesNotMatch(await pulse.getAttribute("aria-label"), /building|working|idle/i);
     assert.equal(await pulse.getAttribute("data-active"), "false");
+    assert.equal(await timeline.locator('.tl-lens[data-lens="all"] b').textContent(), "—");
+    assert.doesNotMatch(await timeline.locator(".tl-column-head").nth(1).textContent(), /Wave \d/);
     const down = await facts();
+    assert.match(down, /Cards—/);
     assert.match(down, /Agents building—/);
     assert.doesNotMatch(down, /live work|idle spaces?|working/i);
     await page.screenshot({ path: join(OUT, "disconnect-4-timeline-down.png") });

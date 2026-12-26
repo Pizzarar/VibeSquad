@@ -1,6 +1,6 @@
 import { type OpenSuccessor } from "./handoffDraft";
 import { Children, Fragment, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { reportStationSchedulerFresh } from "./WorkingSignal";
+import { reportStationSchedulerFresh, useRunnerLink } from "./WorkingSignal";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
@@ -599,6 +599,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // P3 (idea-1000): ?lane= names a feature lane's empty card (+ ?role=lead: its Lead card); a lane the view doesn't have is its Overview.
   const [urlLane0] = useState(() => (urlKeys0?.lane && view && boringLaneKnown(view, urlKeys0.lane) ? urlKeys0.lane : null));
   const owner = useDeviceRole() === "owner";
+  const runnerUp = useRunnerLink() === "up";
   const [, setRoleLookTick] = useState(0);
   useEffect(() => {
     const onChange = () => setRoleLookTick((n) => n + 1);
@@ -1208,7 +1209,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       const n = laneName(m.laneId);
       return n === "Bugs" ? (m.kind === "lead" ? "Bugs · Lead" : "Bugs") : n ? `${m.kind === "lead" ? "Lead" : "Buddy"} · ${n}` : (m.agent.title ?? (m.kind === "lead" ? "Lead" : "Buddy"));
     };
-    const running = view.members.filter((m) => m.agent.status === "running" && !seen.has(m.agent.id) && !m.agent.archivedAt).map((m): StripItem => ({ id: m.agent.id, needs: false, sub: "Working", title: memberTitle(m) }));
+    const running = runnerUp ? view.members.filter((m) => m.agent.status === "running" && !seen.has(m.agent.id) && !m.agent.archivedAt).map((m): StripItem => ({ id: m.agent.id, needs: false, sub: "Working", title: memberTitle(m) })) : [];
     return [...rows.map((r): StripItem => ({ id: r.item.id, needs: true, err: r.item.kind === "error", title: r.who, sub: r.who.includes(r.lane) ? needsYouReason(r.item) : `${r.lane} · ${needsYouReason(r.item)}` })), ...running];
   };
   // B18c: every other awake project's lanes for the picker's "Other projects (N)" disclosure. Live -> right pane (split stays);
@@ -1242,10 +1243,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         },
       };
       // B18c (UX R41 L2): hide dormant Trinity rows so live/feature lanes are not buried.
-      const lanes = buildPickerData(m, h).lanes.filter((l) => (l.key !== "_overlord" && l.key !== "_riffbot" && l.key !== "_bugs") || l.needs || l.pills.some((p) => p.live));
+      const lanes = buildPickerData(m, h, [], runnerUp).lanes.filter((l) => (l.key !== "_overlord" && l.key !== "_riffbot" && l.key !== "_bugs") || l.needs || l.pills.some((p) => p.live));
       return { id: tid, name: v.team.name, needsYou: m.totalNeedsYou, lanes };
     });
-  }, [pickerOpen, views, view, folders, now]);
+  }, [pickerOpen, views, view, folders, now, runnerUp]);
   // Every open action on the right card lands in the right pane (live -> openAgentInTab("right"); dormant -> update rightCard, never fold split or clobber selectedLaneId).
   const rightHandlers: PickerHandlers = {
     glyphCls,
@@ -1286,7 +1287,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {c.kind === "brainstorm" && startFor?.error && (
           <p className="boring-empty-error" role="alert" data-testid="boring-start-error">Could not start Brainstorm: {startFor.error}</p>
         )}
-        <BoringEmptyJumps {...buildQuickJumps(model, c.laneId, c.right ? rightHandlers : pickerHandlers)} />
+        <BoringEmptyJumps {...buildQuickJumps(model, c.laneId, c.right ? rightHandlers : pickerHandlers, runnerUp)} runnerUp={runnerUp} />
       </div>
     );
   };
@@ -1314,7 +1315,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <AgentDrawer key={rightPaneAgent.id} agent={rightPaneAgent} onClose={() => closePane("right")} onSuccessor={(_, draft) => onSuccessor(rightPaneAgent.id, undefined, draft)} active pinDecisions noContextPanel />
         ) : (
           <div className="boring-split-empty" data-testid="boring-split-empty">
-            <BoringPanePicker key={view?.team.id} getData={() => buildPickerData(model, pickerHandlers, pickerStrip())} renderEmpty={(t) => emptyCard(t)} emptyTarget={rightCard} onEmptyTarget={setRightCard} otherProjects={otherProjects} onClose={closeSplitToButton} focusOnMount={panes.activePane === "right"}>
+            <BoringPanePicker key={view?.team.id} getData={() => buildPickerData(model, pickerHandlers, pickerStrip(), runnerUp)} runnerUp={runnerUp} renderEmpty={(t) => emptyCard(t)} emptyTarget={rightCard} onEmptyTarget={setRightCard} otherProjects={otherProjects} onClose={closeSplitToButton} focusOnMount={panes.activePane === "right"}>
               <button type="button" className="boring-switch-pill" data-testid="boring-split-close" onClick={closeSplitToButton}>Close split</button>
             </BoringPanePicker>
             <p className="boring-split-hint">Shift+click an agent in Decide or on a project page to open it on the right.</p>
@@ -1511,7 +1512,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
   const explorationMembers = explorationLaneView?.members ?? [];
   const laneState = liveLaneState(explorationMembers);
-  const explorationLiveState = laneState === "Needs you" || laneState === "Running" ? laneState : null;
+  const explorationLiveState = laneState === "Needs you" || (runnerUp && laneState === "Running") ? laneState : null;
   const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
   const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
     explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
@@ -2049,7 +2050,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
             {mockPage(`Chat: ${laneLabel ?? view?.team.name ?? "agent"}`, "chat-mock-frame", panes.split && !dormantSlot ? splitPanes : agent ? <AgentDrawer key={agent.id} agent={agent} onClose={() => setMode("project")} onSuccessor={(profileName, draft) => onSuccessor(agent.id, profileName, draft)} active pinDecisions /> : panelPin ? (
               // idea-468: a lane (or the Desk) with only workers has no agent to host the drawer, but its Workers fold must still open the panel.
               // The panel matches workers/feed by the REAL lane id (Bugs and the hub use sentinel selection ids), hence panelPin.lane.id.
-              <div data-testid="boring-lane-no-agent" style={{ flex: "1 1 0", minHeight: 0, display: "flex", flexDirection: "column" }}><div className="boring-agent-header" data-testid="boring-lane-no-agent-head"><span><strong>{laneLabel ?? "Lane"}</strong><span className="muted"> · {emptyKind === "overlord" || emptyKind === "riffbot" ? "no Overlord or RiffBot running" : currentPin && isLive(currentPin.lead) ? `Lead ${leadStatus === "running" ? "working" : "idle"} · no Brainstorm` : currentPin && isLive(currentPin.brainstorm) ? "Brainstorm ready · no Lead" : "no Lead or Brainstorm running"}</span></span></div><div className="drawer-shell"><div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>{emptyCard()}</div><TimelineErrorBoundary fallbackLabel="context panel"><BoringContextPanel key={panelPin.lane.id} entries={[]} teamId={activeTeamId} laneId={panelPin.lane.id} noAgentAction={noAgentAction()} /></TimelineErrorBoundary></div></div>
+              <div data-testid="boring-lane-no-agent" style={{ flex: "1 1 0", minHeight: 0, display: "flex", flexDirection: "column" }}><div className="boring-agent-header" data-testid="boring-lane-no-agent-head"><span><strong>{laneLabel ?? "Lane"}</strong><span className="muted"> · {emptyKind === "overlord" || emptyKind === "riffbot" ? (runnerUp ? "no Overlord or RiffBot running" : "status unknown") : currentPin && isLive(currentPin.lead) ? `Lead ${!runnerUp ? "status unknown" : leadStatus === "running" ? "working" : "idle"} · no Brainstorm` : currentPin && isLive(currentPin.brainstorm) ? (runnerUp ? "Brainstorm ready · no Lead" : "Brainstorm · no Lead") : runnerUp ? "no Lead or Brainstorm running" : "status unknown"}</span></span></div><div className="drawer-shell"><div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>{emptyCard()}</div><TimelineErrorBoundary fallbackLabel="context panel"><BoringContextPanel key={panelPin.lane.id} entries={[]} teamId={activeTeamId} laneId={panelPin.lane.id} noAgentAction={noAgentAction()} /></TimelineErrorBoundary></div></div>
             ) : emptyCard(), chatControls)}
           </div>
         )}
