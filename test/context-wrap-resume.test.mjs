@@ -1529,3 +1529,73 @@ test("2067-25: L3 — long final note preserves both beginning and end (next ste
   assert.ok(brief.includes(endNextStep), "next step near end of long final note must survive");
   assert.ok(brief.includes(endContinue), "CONTINUE line at end of long final note must survive");
 });
+
+test("2067-26: L4 — unwrapOriginalPrompt handles notes quoting the header and original prompts containing it", () => {
+  // Case A: worker's handoff note quotes "## Original task prompt" (and even the sentinel comment).
+  const quotedNote = [
+    "Done: inspected brief parser.",
+    "Quoted snippet:",
+    "<!-- vs:orig-prompt -->",
+    "## Original task prompt",
+    "FAKE_QUOTED_PROMPT_FROM_NOTE",
+    "CONTINUE: finish parser fix",
+  ].join("\n");
+  const briefA = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-l4-a",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "finish parser fix",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: "",
+    status: "",
+    diffStat: "",
+    diff: "",
+    lastReport: quotedNote,
+    originalPrompt: ORIG_PROMPT,
+  });
+  assert.equal(unwrapOriginalPrompt(briefA), ORIG_PROMPT, "quoted header in note must not hijack unwrapOriginalPrompt");
+
+  // Case B: original task prompt itself contains "## Original task prompt".
+  const promptWithHeader = [
+    "Fix unwrapOriginalPrompt in agent-duties.ts.",
+    "",
+    "## Original task prompt",
+    "This subsection is part of the real original prompt and must survive intact.",
+  ].join("\n");
+  const briefB1 = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-l4-b1",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "step 2",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: "",
+    status: "",
+    diffStat: "",
+    diff: "",
+    lastReport: quotedNote,
+    originalPrompt: promptWithHeader,
+  });
+  assert.equal(unwrapOriginalPrompt(briefB1), promptWithHeader, "original prompt containing the header must survive intact");
+
+  // Chained resume on top of briefB1 with another quoting note.
+  const briefB2 = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-l4-b2",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "step 3",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: "",
+    status: "",
+    diffStat: "",
+    diff: "",
+    lastReport: quotedNote,
+    originalPrompt: unwrapOriginalPrompt(briefB1),
+  });
+  assert.equal(unwrapOriginalPrompt(briefB2), promptWithHeader, "chained resume must still recover exact original prompt");
+});

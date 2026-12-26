@@ -423,12 +423,19 @@ export function extractOriginalPrompt(entries: Array<{ item?: any }>): string {
 }
 
 const RESUME_BRIEF_PREFIXES = ["[CONTEXT-LIMIT RESUME from ", "[MID-RUN QUOTA RESUME from "];
+const ORIGINAL_PROMPT_MARKER = "<!-- vs:orig-prompt -->";
 const ORIGINAL_PROMPT_HEADER = "\n## Original task prompt\n";
+const ORIGINAL_PROMPT_SENTINEL = `\n${ORIGINAL_PROMPT_MARKER}${ORIGINAL_PROMPT_HEADER}`;
 
 /** Strip our own resume-brief wrapper on chained resumes so the original prompt never nests inside itself. Pure. */
 export function unwrapOriginalPrompt(prompt: string): string {
   let out = String(prompt ?? "").trim();
   while (RESUME_BRIEF_PREFIXES.some((p) => out.startsWith(p))) {
+    const sentinelIdx = out.indexOf(ORIGINAL_PROMPT_SENTINEL);
+    if (sentinelIdx >= 0) {
+      out = out.slice(sentinelIdx + ORIGINAL_PROMPT_SENTINEL.length).trim();
+      continue;
+    }
     const idx = out.indexOf(ORIGINAL_PROMPT_HEADER);
     if (idx < 0) break;
     out = out.slice(idx + ORIGINAL_PROMPT_HEADER.length).trim();
@@ -592,8 +599,8 @@ export function formatMidRunResumeBrief(spec: {
   if (spec.diff) sections.push("### Diff so far", "```diff", spec.diff, "```");
   if (!spec.commits && !spec.status && !spec.diff) sections.push("(no commits or uncommitted diff yet)");
   if (spec.lastReport) sections.push("", "## Previous worker's last message", spec.lastReport);
-  sections.push("", "## Original task prompt", orig);
-  const brief = sections.join("\n");
+  const prefix = sections.join("\n").replaceAll(ORIGINAL_PROMPT_MARKER, "<!-- vs:orig-prompt (quoted) -->");
+  const brief = `${prefix}\n\n${ORIGINAL_PROMPT_MARKER}\n## Original task prompt\n${orig}`;
   return brief.length > MIDRUN_BRIEF_MAX_CHARS ? `${brief.slice(0, MIDRUN_BRIEF_MAX_CHARS)}\n...(resume brief truncated)` : brief;
 }
 
