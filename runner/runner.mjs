@@ -1,6 +1,6 @@
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
@@ -104,15 +104,17 @@ export function validateCreate({ model, cwd, meta = {} }) {
 }
 
 export const WORKER_TMP_PREFIX = 'vs-w-';
+const safeWorkerTmpId = (id) => String(id ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'worker';
+const workerTmpBase = (baseEnv = process.env) => baseEnv?.TMPDIR || baseEnv?.TMP || baseEnv?.TEMP || os.tmpdir();
 
 /**
  * idea-1842: create a per-run temp directory for a worker under the runner's temp base (never inside ~/.vibesquad if
  * TMPDIR is already outside it, e.g. ~/.cache/vibesquad-tmp). Only this exact vs-w-* dir is removed when the run exits.
  */
 export function createWorkerTempDir(id, baseEnv = process.env) {
-  const base = baseEnv?.TMPDIR || baseEnv?.TMP || baseEnv?.TEMP || os.tmpdir();
+  const base = workerTmpBase(baseEnv);
   if (!base) return null;
-  const safeId = String(id ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'worker';
+  const safeId = safeWorkerTmpId(id);
   try {
     mkdirSync(base, { recursive: true });
     return mkdtempSync(path.join(base, `${WORKER_TMP_PREFIX}${safeId}-`));
@@ -121,14 +123,27 @@ export function createWorkerTempDir(id, baseEnv = process.env) {
   }
 }
 
-/** Remove a per-worker temp dir created by createWorkerTempDir (real vs-w-* dir only, never a symlink or parent). */
-export function removeWorkerTempDir(dir) {
+/**
+ * Remove a per-worker temp dir created by createWorkerTempDir.
+ * Proves the target is a real directory (not a symlink), resolves its real path, verifies it is strictly inside the
+ * expected temp root (not the root itself, no symlink escape), and matches the worker's vs-w-[<id>-] prefix.
+ */
+export function removeWorkerTempDir(dir, { root, id, baseEnv = process.env } = {}) {
   if (typeof dir !== 'string' || !dir) return false;
-  if (!path.basename(dir).startsWith(WORKER_TMP_PREFIX)) return false;
+  const prefix = id != null ? `${WORKER_TMP_PREFIX}${safeWorkerTmpId(id)}-` : WORKER_TMP_PREFIX;
+  if (!path.basename(dir).startsWith(prefix)) return false;
+  const rawRoot = root ?? workerTmpBase(baseEnv);
+  if (typeof rawRoot !== 'string' || !rawRoot) return false;
   try {
     const st = lstatSync(dir);
-    if (!st.isDirectory()) return false;
-    rmSync(dir, { recursive: true, force: true });
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    const realRoot = realpathSync(rawRoot);
+    const realDir = realpathSync(dir);
+    if (!path.basename(realDir).startsWith(prefix)) return false;
+    const rel = path.relative(realRoot, realDir);
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false;
+    if (root != null && path.dirname(realDir) !== realRoot) return false;
+    rmSync(realDir, { recursive: true, force: true });
     return true;
   } catch {
     return false;
@@ -811,7 +826,8 @@ export class Runner {
     this._bgWakeTimers = new Set();
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
-    this._workerTmpById = new Map(); // id -> per-run worker temp dir (idea-1842), removed on exit/stop after reap
+    this._workerTmpById = new Map(); // id -> per-run worker temp dir (idea-1842), removed on exit/archive after reap
+    this._workerTmpRootById = new Map(); // id -> expected temp root at creation time
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
     this.store.secrets = () => this.tokensById.values(); // every append (and SSE tail) is scrubbed of every live token
     // @Dra M3b fix2 H1: archived mock seats whose log was scrubbed (scrubSeatTranscript): later appends are scrubbed at write time.
@@ -1745,10 +1761,15 @@ export class Runner {
     };
     if (isWorkerAgent(meta)) {
       const prevTmp = this._workerTmpById.get(id);
-      const tmpDir = (prevTmp && existsSync(prevTmp)) ? prevTmp : createWorkerTempDir(id, process.env);
+      const reusePrev = prevTmp && existsSync(prevTmp);
+      const tmpDir = reusePrev ? prevTmp : createWorkerTempDir(id, process.env);
       if (tmpDir) {
         entry.workerTmpDir = tmpDir;
         this._workerTmpById.set(id, tmpDir);
+        if (!reusePrev) {
+          const base = workerTmpBase(process.env);
+          if (base) this._workerTmpRootById.set(id, base);
+        }
       }
     }
     try {
@@ -2380,8 +2401,12 @@ export class Runner {
   // (an archive of the already-parked worker too: _reapArchivedNotLive).
   _cleanupWorkerTempDir(id, dir = this._workerTmpById.get(id)) {
     if (!dir) return;
-    if (this._workerTmpById.get(id) === dir) this._workerTmpById.delete(id);
-    removeWorkerTempDir(dir);
+    const root = this._workerTmpRootById.get(id);
+    if (this._workerTmpById.get(id) === dir) {
+      this._workerTmpById.delete(id);
+      this._workerTmpRootById.delete(id);
+    }
+    removeWorkerTempDir(dir, { id, ...(root ? { root } : {}) });
   }
 
   _reapAfterEnd(id, entry, why, { keepTmp = false } = {}) {
@@ -2435,12 +2460,16 @@ export class Runner {
   // Review M2: archiving a worker that is not live (it auto-parked, or exited) reaches no _stopKeepingSession, so its
   // leftovers are reaped from here: this runner lifetime still holds its token, the folded role says worker. endedAt = now.
   _reapArchivedNotLive(id) {
-    if (!this.reaper || this._shutDown || this.live.has(id) || !this.tokensById.has(id)) return;
+    if (this._shutDown || this.live.has(id)) return;
+    if (!this.reaper || !this.tokensById.has(id)) {
+      this._cleanupWorkerTempDir(id);
+      return;
+    }
     let fold = null;
-    try { fold = this._fold(id); } catch { return; }
+    try { fold = this._fold(id); } catch { this._cleanupWorkerTempDir(id); return; }
     const meta = fold?.meta ?? {};
     const stub = { handle: null, role: roleOf(meta), team: meta.team ?? meta.labels?.team ?? null, lane: meta.lane ?? meta.labels?.lane ?? null };
-    this._reapAfterEnd(id, stub, 'stop', { keepTmp: fold?.status === 'parked' });
+    this._reapAfterEnd(id, stub, 'stop');
   }
 
   // Ends an agent's process for good measure but leaves it resumable: with a session it is logged as parked (so unarchive + send
@@ -2459,7 +2488,7 @@ export class Runner {
       this.store.append(id, 'status', { status: 'parked' });
       this.live.delete(id);
       entry.handle.kill();
-      this._reapAfterEnd(id, entry, 'stop', { keepTmp: true });
+      this._reapAfterEnd(id, entry, 'stop');
     } else entry.handle.kill(); // onExit logs the exit and frees the slot (and arms the reap)
   }
 

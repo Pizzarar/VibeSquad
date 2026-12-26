@@ -17,9 +17,11 @@ import {
   cleanupProjectsFolder,
   cloneNodeModulesTree,
   createManagedWorktree,
+  createManagedWorktreeAsync,
   defaultGit,
   detachDependencyLinks,
   linkNodeModules,
+  linkNodeModulesAsync,
   linkVenv,
   listRepoWorktrees,
   pruneWorktreeEntry,
@@ -522,6 +524,145 @@ test("w27-m1: cloneNodeModulesTree skips .cache and .vite tool caches so worktre
     writeFileSync(join(dest, "node_modules", ".cache", "babel", "entry.json"), "from-worktree");
     assert.equal(readFileSync(join(repo, "node_modules", ".vite", "vitest", "results.json"), "utf8"), "main-vite");
     assert.equal(readFileSync(join(repo, "node_modules", ".cache", "babel", "entry.json"), "utf8"), "main-cache");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-l3: dot-folders under node_modules (except .bin) are isolated from main while .bin and regular packages stay linked", async () => {
+  const { lstatSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-l3-"));
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg", "node_modules", ".tmp"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".tmp"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".prisma", "client"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "pkg-v1");
+    writeFileSync(join(repo, "node_modules", ".bin", "mycli"), "#!/bin/sh\necho ok\n");
+    writeFileSync(join(repo, "node_modules", ".tmp", "app.tsbuildinfo"), "main-tsbuildinfo");
+    writeFileSync(join(repo, "node_modules", ".prisma", "client", "index.js"), "main-prisma");
+    writeFileSync(join(repo, "node_modules", "pkg", "node_modules", ".tmp", "nested.tsbuildinfo"), "main-nested");
+
+    const dest = join(root, "wt");
+    mkdirSync(dest);
+    assert.equal(linkNodeModules(repo, dest), "hardlinked");
+
+    // Regular package file and .bin are hardlinked.
+    assert.equal(
+      lstatSync(join(dest, "node_modules", "pkg", "index.js")).ino,
+      lstatSync(join(repo, "node_modules", "pkg", "index.js")).ino,
+    );
+    assert.equal(
+      lstatSync(join(dest, "node_modules", ".bin", "mycli")).ino,
+      lstatSync(join(repo, "node_modules", ".bin", "mycli")).ino,
+    );
+
+    // .prisma and .tmp are copied (isolated inodes), so in-place writes in the worktree never mutate main.
+    assert.equal(readFileSync(join(dest, "node_modules", ".prisma", "client", "index.js"), "utf8"), "main-prisma");
+    assert.notEqual(
+      lstatSync(join(dest, "node_modules", ".prisma", "client", "index.js")).ino,
+      lstatSync(join(repo, "node_modules", ".prisma", "client", "index.js")).ino,
+    );
+    writeFileSync(join(dest, "node_modules", ".tmp", "app.tsbuildinfo"), "wt-tsbuildinfo");
+    writeFileSync(join(dest, "node_modules", ".prisma", "client", "index.js"), "wt-prisma");
+    writeFileSync(join(dest, "node_modules", "pkg", "node_modules", ".tmp", "nested.tsbuildinfo"), "wt-nested");
+
+    assert.equal(readFileSync(join(repo, "node_modules", ".tmp", "app.tsbuildinfo"), "utf8"), "main-tsbuildinfo");
+    assert.equal(readFileSync(join(repo, "node_modules", ".prisma", "client", "index.js"), "utf8"), "main-prisma");
+    assert.equal(readFileSync(join(repo, "node_modules", "pkg", "node_modules", ".tmp", "nested.tsbuildinfo"), "utf8"), "main-nested");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-l5: createManagedWorktree retries node_modules clone on an existing worktree after incomplete or lock-timeout", async () => {
+  const { createHash } = await import("node:crypto");
+  const { realpathSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-l5-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
+  const lockDir = join(root, "locks");
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "v1");
+
+    // 1. First create while main is mid-sync (.vs-deps-incomplete) -> returns "incomplete" with retry hint.
+    writeFileSync(join(repo, "node_modules", ".vs-deps-incomplete"), "1");
+    const wt1 = createManagedWorktree(repo, "unit-l5-inc", { env, lockDir, warn: () => {} });
+    assert.equal(wt1.nodeModules, "incomplete");
+    assert.match(wt1.nodeModulesNote || "", /worktree create|npm ci/i);
+    assert.equal(existsSync(join(wt1.path, "node_modules")), false);
+
+    // Clear marker and re-run createManagedWorktree on the same branch: reuses worktree and clones node_modules.
+    rmSync(join(repo, "node_modules", ".vs-deps-incomplete"), { force: true });
+    const wt1Retry = createManagedWorktree(repo, "unit-l5-inc", { env, lockDir, warn: () => {} });
+    assert.equal(wt1Retry.path, wt1.path);
+    assert.equal(wt1Retry.reused, true);
+    assert.equal(wt1Retry.nodeModules, "hardlinked");
+    assert.equal(readFileSync(join(wt1.path, "node_modules", "pkg", "index.js"), "utf8"), "v1");
+
+    // 2. First create while dependency lock is held -> returns "lock-timeout" with retry hint.
+    mkdirSync(lockDir, { recursive: true });
+    const lockTarget = join(lockDir, createHash("sha256").update(realpathSync(repo)).digest("hex"));
+    writeFileSync(`${lockTarget}.lock`, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "busy" }));
+    const wt2 = createManagedWorktree(repo, "unit-l5-lock", { env, lockDir, lockTimeoutMs: 40, warn: () => {} });
+    rmSync(`${lockTarget}.lock`, { force: true });
+    assert.equal(wt2.nodeModules, "lock-timeout");
+    assert.match(wt2.nodeModulesNote || "", /worktree create|npm ci/i);
+    assert.equal(existsSync(join(wt2.path, "node_modules")), false);
+
+    // Lock released; re-run createManagedWorktree on the same branch -> clones node_modules.
+    const wt2Retry = createManagedWorktree(repo, "unit-l5-lock", { env, lockDir, lockTimeoutMs: 40, warn: () => {} });
+    assert.equal(wt2Retry.path, wt2.path);
+    assert.equal(wt2Retry.reused, true);
+    assert.equal(wt2Retry.nodeModules, "hardlinked");
+    assert.equal(readFileSync(join(wt2.path, "node_modules", "pkg", "index.js"), "utf8"), "v1");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-l4: linkNodeModulesAsync and createManagedWorktreeAsync wait for the dependency lock without blocking the event loop", async () => {
+  const { createHash } = await import("node:crypto");
+  const { realpathSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-l4-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
+  const lockDir = join(root, "locks");
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "v1");
+
+    mkdirSync(lockDir, { recursive: true });
+    const lockTarget = join(lockDir, createHash("sha256").update(realpathSync(repo)).digest("hex"));
+    writeFileSync(`${lockTarget}.lock`, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "busy" }));
+
+    // 1. While waiting on a held lock for 200ms, timers must keep firing (no event-loop freeze).
+    const dest = join(root, "wt-async");
+    mkdirSync(dest);
+    let ticks = 0;
+    const iv = setInterval(() => { ticks++; }, 10);
+    const warnings = [];
+    const status = await linkNodeModulesAsync(repo, dest, defaultGit, { warn: (m) => warnings.push(m), lockDir, lockTimeoutMs: 200 });
+    clearInterval(iv);
+    assert.equal(status, "lock-timeout");
+    assert.ok(ticks >= 5, `expected event loop to keep ticking during 200ms async lock wait, got ${ticks} ticks`);
+    assert.ok(warnings.some((w) => /timed out|dependency lock/i.test(w)), JSON.stringify(warnings));
+
+    // 2. createManagedWorktreeAsync waits asynchronously and succeeds as soon as the lock is released mid-wait.
+    let wtTicks = 0;
+    const iv2 = setInterval(() => { wtTicks++; }, 10);
+    const releaseTimer = setTimeout(() => { rmSync(`${lockTarget}.lock`, { force: true }); }, 250);
+    const wt = await createManagedWorktreeAsync(repo, "unit-l4-async", { env, lockDir, lockTimeoutMs: 2000, warn: () => {} });
+    clearTimeout(releaseTimer);
+    clearInterval(iv2);
+    assert.equal(wt.nodeModules, "hardlinked");
+    assert.ok(wtTicks >= 5, `expected event loop to tick while createManagedWorktreeAsync waited for lock, got ${wtTicks} ticks`);
+    assert.equal(readFileSync(join(wt.path, "node_modules", "pkg", "index.js"), "utf8"), "v1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1093,6 +1234,155 @@ test("idea-3150: pruneWorktreeEntry and sweepMergedWorktrees remove only target 
     // Repairing the moved worktree still works.
     runGit(["worktree", "repair", movedWt], repo);
     assert.match(runGit(["status", "--short"], movedWt), /A\s+wip\.txt/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-rework M2: colliding repo folder names never reuse another repo's worktree (sync & async)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m2-collide-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
+  const lockDir = join(root, "locks");
+  try {
+    const repoA = join(root, "a", "proj");
+    const repoB = join(root, "b", "proj");
+    initRepo(repoA);
+    initRepo(repoB);
+    mkdirSync(join(repoA, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repoA, "node_modules", "pkg", "index.js"), "from-A");
+    mkdirSync(join(repoB, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repoB, "node_modules", "pkg", "index.js"), "from-B");
+
+    // Repo A creates the managed worktree on `shared-branch`, then loses node_modules (simulating incomplete/timeout).
+    const wtA = createManagedWorktree(repoA, "shared-branch", { env, lockDir, warn: () => {} });
+    rmSync(join(wtA.path, "node_modules"), { recursive: true, force: true });
+    assert.equal(existsSync(join(wtA.path, "node_modules")), false);
+    const markerFile = join(wtA.path, "repo-a-marker.txt");
+    writeFileSync(markerFile, "keep-A");
+
+    // Repo B also has a branch named `shared-branch`.
+    runGit(["branch", "shared-branch"], repoB);
+
+    // Sync: must refuse instead of reusing A's worktree or cloning B's node_modules into it.
+    assert.throws(
+      () => createManagedWorktree(repoB, "shared-branch", { env, lockDir, warn: () => {} }),
+      /already exists/i,
+    );
+    assert.equal(existsSync(join(wtA.path, "node_modules")), false, "sync must not clone B's node_modules into A's worktree");
+    assert.equal(readFileSync(markerFile, "utf8"), "keep-A");
+
+    // Async: must also refuse instead of reusing A's worktree or cloning B's node_modules into it.
+    await assert.rejects(
+      () => createManagedWorktreeAsync(repoB, "shared-branch", { env, lockDir, warn: () => {} }),
+      /already exists/i,
+    );
+    assert.equal(existsSync(join(wtA.path, "node_modules")), false, "async must not clone B's node_modules into A's worktree");
+    assert.equal(readFileSync(markerFile, "utf8"), "keep-A");
+
+    // Fail closed when git cannot answer --git-common-dir even for the real owning repo A.
+    const gitFailCommon = (args, cwd, opts) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+        throw new Error("simulated git-common-dir failure");
+      }
+      return defaultGit(args, cwd, opts);
+    };
+    assert.throws(
+      () => createManagedWorktree(repoA, "shared-branch", { env, lockDir, git: gitFailCommon, warn: () => {} }),
+      /already exists/i,
+    );
+    assert.equal(existsSync(join(wtA.path, "node_modules")), false, "git-common-dir failure must not reuse");
+
+    // Same repo with relative --git-common-dir output resolved against each cwd still reuses cleanly.
+    const { relative } = await import("node:path");
+    const gitRelCommon = (args, cwd, opts) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+        const abs = resolve(cwd, defaultGit(args, cwd, opts).trim());
+        return relative(cwd, abs);
+      }
+      return defaultGit(args, cwd, opts);
+    };
+    const retried = createManagedWorktree(repoA, "shared-branch", { env, lockDir, git: gitRelCommon, warn: () => {} });
+    assert.equal(retried.reused, true);
+    assert.equal(retried.nodeModules, "hardlinked");
+    assert.equal(readFileSync(join(wtA.path, "node_modules", "pkg", "index.js"), "utf8"), "from-A");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-rework M1: clone under main deps lock re-checks node_modules existence (sync & async)", async () => {
+  const { createHash } = await import("node:crypto");
+  const { realpathSync } = await import("node:fs");
+  const { spawn } = await import("node:child_process");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m1-recheck-"));
+  const lockDir = join(root, "locks");
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "from-main");
+    mkdirSync(lockDir, { recursive: true });
+    const lockFile = `${join(lockDir, createHash("sha256").update(realpathSync(repo)).digest("hex"))}.lock`;
+
+    // Helper: hold the lock in a child process and wait until `dest/node_modules` appears before releasing it.
+    const runWithRacedClone = async (label, fn) => {
+      const dest = join(root, label);
+      mkdirSync(dest, { recursive: true });
+      const nm = join(dest, "node_modules");
+      writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: `race-${label}` }));
+      const releaser = spawn(process.execPath, [
+        "-e",
+        `const fs = require("node:fs");
+         setTimeout(() => {
+           fs.mkdirSync(${JSON.stringify(join(nm, "winner"))}, { recursive: true });
+           fs.writeFileSync(${JSON.stringify(join(nm, "winner", "ok.txt"))}, "won");
+           fs.rmSync(${JSON.stringify(lockFile)}, { force: true });
+         }, 120);`,
+      ], { stdio: "ignore" });
+      try {
+        const res = await fn(dest);
+        assert.equal(res, "exists", `${label}: expected 'exists' after winner created node_modules while waiting for lock`);
+        assert.equal(readFileSync(join(nm, "winner", "ok.txt"), "utf8"), "won");
+      } finally {
+        try { releaser.kill(); } catch {}
+        rmSync(lockFile, { force: true });
+      }
+    };
+
+    // Async path
+    await runWithRacedClone("wt-async-race", (dest) =>
+      linkNodeModulesAsync(repo, dest, defaultGit, { lockDir, lockTimeoutMs: 2000, warn: () => {} }),
+    );
+
+    // Sync path
+    await runWithRacedClone("wt-sync-race", (dest) =>
+      linkNodeModules(repo, dest, defaultGit, { lockDir, lockTimeoutMs: 2000, warn: () => {} }),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-rework M3: linkNodeModules and linkNodeModulesAsync refuse pnpm repos with pnpm-manual", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m3-pnpm-"));
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "dep"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "dep", "index.js"), "x");
+    writeFileSync(join(repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+
+    const destSync = join(root, "wt-sync");
+    mkdirSync(destSync, { recursive: true });
+    writeFileSync(join(destSync, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    assert.equal(linkNodeModules(repo, destSync), "pnpm-manual");
+    assert.equal(existsSync(join(destSync, "node_modules")), false);
+
+    const destAsync = join(root, "wt-async");
+    mkdirSync(destAsync, { recursive: true });
+    writeFileSync(join(destAsync, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+    assert.equal(await linkNodeModulesAsync(repo, destAsync), "pnpm-manual");
+    assert.equal(existsSync(join(destAsync, "node_modules")), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

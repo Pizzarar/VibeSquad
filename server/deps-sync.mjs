@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { currentHeldLock, withFileLockSync } from "./file-lock.mjs";
+import { currentHeldLock, withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -229,7 +229,18 @@ export function withMainDepsLock(repoRoot, fn, { env = process.env, lockDir, tim
   const { lockPath } = resolveDepsCacheDir({ repoRoot, env, lockDir });
   const held = currentHeldLock(lockPath);
   if (held) return fn(held);
-  return withFileLockSync(lockPath, fn, { timeoutMs, staleMs });
+  return withFileLockSync(lockPath, fn, { timeoutMs, staleMs, checkProcessStart: true });
+}
+
+/**
+ * Async variant of `withMainDepsLock` for server request/loop paths (Solid245 L4):
+ * waits via `withFileLock` (`setTimeout` polling) so a contended lock never freezes the event loop.
+ */
+export function withMainDepsLockAsync(repoRoot, fn, { env = process.env, lockDir, timeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, staleMs = Infinity } = {}) {
+  const { lockPath } = resolveDepsCacheDir({ repoRoot, env, lockDir });
+  const held = currentHeldLock(lockPath);
+  if (held) return Promise.resolve().then(() => fn(held));
+  return withFileLock(lockPath, fn, { timeoutMs, staleMs, checkProcessStart: true });
 }
 
 export function ensureMainNodeModules({

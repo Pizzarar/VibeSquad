@@ -13,12 +13,15 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
-import * as depsSync from "./deps-sync.mjs";
+import {
+  DEPS_INCOMPLETE_MARKER,
+  ensureMainNodeModules,
+  installedLockMatches,
+  MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS,
+  withMainDepsLock,
+  withMainDepsLockAsync,
+} from "./deps-sync.mjs";
 import { LOCK_TIMEOUT } from "./file-lock.mjs";
-const { ensureMainNodeModules, installedLockMatches } = depsSync;
-const DEPS_INCOMPLETE_MARKER = depsSync.DEPS_INCOMPLETE_MARKER ?? ".vs-deps-incomplete";
-const MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS = depsSync.MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS ?? 30_000;
-const withMainDepsLock = depsSync.withMainDepsLock ?? ((_repoRoot, fn) => fn(null));
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
@@ -517,18 +520,55 @@ function applySparse(git, dest, repoRoot) {
   git(["checkout", "--force", "HEAD"], dest);
 }
 
-/**
- * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
- * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
- * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
- * When `full` is false (default) and the target ref contains heavy review/media dirs (SPARSE_EXCLUDE_PATTERNS),
- * configures per-worktree non-cone root-scoped sparse checkout without touching the main checkout.
- * Returns { path, branch, repoRoot, sparse, sparseNote?, nodeModules, venv }.
- */
-export function createManagedWorktree(
+function needsNodeModulesRetry(repoRoot, dest) {
+  if (isPnpmRepo(dest)) return false;
+  const src = resolve(repoRoot, "node_modules");
+  const dst = resolve(dest, "node_modules");
+  try {
+    if (!statSync(src).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    lstatSync(dst);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isSameManagedWorktree(git, repoRoot, dest, cleanBranch) {
+  if (!existsSync(dest)) return false;
+  try {
+    const top = tryGit(git, ["rev-parse", "--show-toplevel"], dest)?.trim();
+    const normTop = top && normPath(resolve(dest, top));
+    const normDest = normPath(dest);
+    if (!normTop || !normDest || normTop !== normDest) return false;
+    const wtCommon = tryGit(git, ["rev-parse", "--git-common-dir"], dest)?.trim();
+    const repoCommon = tryGit(git, ["rev-parse", "--git-common-dir"], repoRoot)?.trim();
+    const normWtCommon = wtCommon && normPath(resolve(dest, wtCommon));
+    const normRepoCommon = repoCommon && normPath(resolve(repoRoot, repoCommon));
+    if (!normWtCommon || !normRepoCommon || normWtCommon !== normRepoCommon) return false;
+    return tryGit(git, ["branch", "--show-current"], dest)?.trim() === cleanBranch;
+  } catch {
+    return false;
+  }
+}
+
+function nodeModulesRetryNote(cleanBranch, status) {
+  if (status === "incomplete") {
+    return `main node_modules is mid-sync (${DEPS_INCOMPLETE_MARKER}); rerun \`vs worktree create ${cleanBranch}\` after sync finishes or run \`npm ci\` in the worktree`;
+  }
+  if (status === "lock-timeout") {
+    return `timed out waiting for main node_modules dependency lock; rerun \`vs worktree create ${cleanBranch}\` or run \`npm ci\` in the worktree`;
+  }
+  return undefined;
+}
+
+function prepareManagedWorktreeCheckout(
   repoRoot,
   branch,
-  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules } = {},
+  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -549,22 +589,30 @@ export function createManagedWorktree(
   const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
   const existingTip = tryGit(git, ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], repoRoot)?.trim() || null;
   let useSparse = false;
+  let reused = false;
+  let sparse = false;
   if (existingTip) {
     if (explicitBaseCommit && existingTip !== explicitBaseCommit) {
       throw new Error(
         `worktree branch ${JSON.stringify(cleanBranch)} already exists at ${existingTip.slice(0, 8)}, which differs from baseRef ${JSON.stringify(explicitBase)} (${explicitBaseCommit.slice(0, 8)}); omit baseRef to check out the existing branch as-is`,
       );
     }
-    useSparse = !full && hasSparseExcludeDirs(git, repoRoot, existingTip);
-    mkdirSync(dirname(dest), { recursive: true });
-    git(["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], repoRoot);
+    // Solid245 L5: if this exact managed worktree is already checked out on cleanBranch AND is missing
+    // node_modules while main has one (e.g. after an incomplete or lock-timeout clone), reuse it to retry the clone.
+    if (isSameManagedWorktree(git, repoRoot, dest, cleanBranch) && needsNodeModulesRetry(repoRoot, dest)) {
+      reused = true;
+      sparse = tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true";
+    } else {
+      useSparse = !full && hasSparseExcludeDirs(git, repoRoot, existingTip);
+      mkdirSync(dirname(dest), { recursive: true });
+      git(["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], repoRoot);
+    }
   } else {
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
     useSparse = !full && hasSparseExcludeDirs(git, repoRoot, resolvedBase);
     mkdirSync(dirname(dest), { recursive: true });
     git(["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], repoRoot);
   }
-  let sparse = false;
   if (useSparse) {
     try {
       applySparse(git, dest, repoRoot);
@@ -593,38 +641,102 @@ export function createManagedWorktree(
       }
     }
   }
-  let nodeModules = "none";
-  let nodeModulesNote;
-  if (isPnpmRepo(dest)) {
-    // idea-1801: a root node_modules junction breaks pnpm (-r refuses, vite cannot resolve per-package deps): real install instead.
-    try {
-      const r = pnpmInstall({ cwd: dest, env: { ...env, ...buildCacheEnv(env, { cwd: dest }) }, logPath: pnpmInstallLogPath(dest, env) });
-      nodeModules = r?.started ? "pnpm-installing" : "pnpm-manual";
-      nodeModulesNote = r?.note;
-    } catch (e) {
-      nodeModules = "pnpm-manual";
-      nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
-    }
-    if (nodeModulesNote) warn(`worktree ${cleanBranch}: ${nodeModulesNote}`);
-  } else {
-    try {
-      nodeModules = syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn });
-    } catch (err) {
-      warn?.(`worktree ${cleanBranch}: node_modules setup failed (${err?.message ?? err})`);
-    }
-  }
+  return { cleanBranch, dest, sparse, reused };
+}
+
+function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused }, { git, nodeModules, nodeModulesNote }) {
+  const retryNote = nodeModulesNote ?? nodeModulesRetryNote(cleanBranch, nodeModules);
   let venv = "none";
   try {
     venv = linkVenv(repoRoot, dest, git);
   } catch {
     // best-effort: a worker can still build its own venv
   }
-  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), sparse, ...(sparse ? { sparseNote: SPARSE_WIDEN_HINT } : {}), nodeModules, ...(nodeModulesNote ? { nodeModulesNote } : {}), venv };
+  return {
+    path: dest,
+    branch: cleanBranch,
+    repoRoot: resolve(repoRoot),
+    sparse,
+    ...(reused ? { reused: true } : {}),
+    ...(sparse ? { sparseNote: SPARSE_WIDEN_HINT } : {}),
+    nodeModules,
+    ...(retryNote ? { nodeModulesNote: retryNote } : {}),
+    venv,
+  };
+}
+
+function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
+  // idea-1801: a root node_modules junction breaks pnpm (-r refuses, vite cannot resolve per-package deps): real install instead.
+  let nodeModules;
+  let nodeModulesNote;
+  try {
+    const r = pnpmInstall({ cwd: dest, env: { ...env, ...buildCacheEnv(env, { cwd: dest }) }, logPath: pnpmInstallLogPath(dest, env) });
+    nodeModules = r?.started ? "pnpm-installing" : "pnpm-manual";
+    nodeModulesNote = r?.note;
+  } catch (e) {
+    nodeModules = "pnpm-manual";
+    nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
+  }
+  if (nodeModulesNote) warn(`worktree ${cleanBranch}: ${nodeModulesNote}`);
+  return { nodeModules, nodeModulesNote };
+}
+
+/**
+ * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
+ * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
+ * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
+ * When `full` is false (default) and the target ref contains heavy review/media dirs (SPARSE_EXCLUDE_PATTERNS),
+ * configures per-worktree non-cone root-scoped sparse checkout without touching the main checkout.
+ * Returns { path, branch, repoRoot, sparse, sparseNote?, reused?, nodeModules, nodeModulesNote?, venv }.
+ */
+export function createManagedWorktree(
+  repoRoot,
+  branch,
+  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+) {
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, git, env, warn, fetchTimeoutMs });
+  let nodeModules = "none";
+  let nodeModulesNote;
+  if (isPnpmRepo(prep.dest)) {
+    ({ nodeModules, nodeModulesNote } = setupPnpmForWorktree(prep.cleanBranch, prep.dest, { env, warn, pnpmInstall }));
+  } else {
+    try {
+      nodeModules = syncAndLinkNodeModules(repoRoot, prep.dest, { git, env, ensureDeps, warn, lockDir, lockTimeoutMs });
+    } catch (err) {
+      warn?.(`worktree ${prep.cleanBranch}: node_modules setup failed (${err?.message ?? err})`);
+    }
+  }
+  return finalizeManagedWorktree(repoRoot, prep, { git, nodeModules, nodeModulesNote });
+}
+
+/**
+ * Async variant of `createManagedWorktree` for server paths (e.g. `wave-loop.mjs`, Solid245 L4):
+ * waits on the shared dependency lock asynchronously (`withMainDepsLockAsync`) so a busy `npm ci`
+ * never freezes the server event loop.
+ */
+export async function createManagedWorktreeAsync(
+  repoRoot,
+  branch,
+  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+) {
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, git, env, warn, fetchTimeoutMs });
+  let nodeModules = "none";
+  let nodeModulesNote;
+  if (isPnpmRepo(prep.dest)) {
+    ({ nodeModules, nodeModulesNote } = setupPnpmForWorktree(prep.cleanBranch, prep.dest, { env, warn, pnpmInstall }));
+  } else {
+    try {
+      nodeModules = await syncAndLinkNodeModulesAsync(repoRoot, prep.dest, { git, env, ensureDeps, warn, lockDir, lockTimeoutMs });
+    } catch (err) {
+      warn?.(`worktree ${prep.cleanBranch}: node_modules setup failed (${err?.message ?? err})`);
+    }
+  }
+  return finalizeManagedWorktree(repoRoot, prep, { git, nodeModules, nodeModulesNote });
 }
 
 // Sync before linking so a successful first install also fixes a missing source directory.
 // An offline install must still leave an existing shared tree available to the worker.
-function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) {
+function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn, lockDir, lockTimeoutMs }) {
   const file = join(dest, "package-lock.json");
   try {
     if (existsSync(file)) {
@@ -641,7 +753,7 @@ function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) 
           return false;
         };
         if (allowSync(lockfileText)) {
-          const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync });
+          const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync, ...(lockDir ? { lockDir } : {}) });
           if (result?.error) throw new Error(result.error);
         }
       }
@@ -649,7 +761,47 @@ function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) 
   } catch (err) {
     warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);
   }
-  const rootStatus = linkNodeModules(repoRoot, dest, git, { warn, env });
+  const rootStatus = linkNodeModules(repoRoot, dest, git, { warn, env, ...(lockDir ? { lockDir } : {}), ...(lockTimeoutMs !== undefined ? { lockTimeoutMs } : {}) });
+  const sub = linkSubPackageNodeModules(repoRoot, dest, { warn, git });
+  return rootStatus === "no-source" && sub.count > 0 ? (sub.copied ? "copied" : "hardlinked") : rootStatus;
+}
+
+async function syncAndLinkNodeModulesAsync(repoRoot, dest, { git, env, ensureDeps, warn, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS }) {
+  const file = join(dest, "package-lock.json");
+  try {
+    if (existsSync(file)) {
+      const lockfileText = readFileSync(file, "utf8");
+      if (!installedLockMatches({ repoRoot, lockfileText })) {
+        const allowSync = (text) => {
+          const { originSha, defaultBranch } = resolveWorktreeBase(repoRoot, { git, fetch: false });
+          const ref = originSha ? `origin/${defaultBranch}` : "HEAD";
+          const baseLock = tryGit(git, ["show", `${ref}:package-lock.json`], repoRoot, { buffer: true });
+          if (baseLock?.toString().replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n")) return true;
+          warn?.(`worktree ${basename(dest)}: package-lock.json differs from the default branch (${ref}) and shared node_modules; linking the shared dependencies without syncing`);
+          return false;
+        };
+        if (allowSync(lockfileText)) {
+          try {
+            // Acquire the lock asynchronously first so waiting on a concurrent npm ci never stalls the event loop.
+            await withMainDepsLockAsync(repoRoot, () => {
+              if (installedLockMatches({ repoRoot, lockfileText })) return;
+              const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync, ...(lockDir ? { lockDir } : {}) });
+              if (result?.error) throw new Error(result.error);
+            }, { env, lockDir, timeoutMs: lockTimeoutMs });
+          } catch (err) {
+            if (err?.code === LOCK_TIMEOUT) {
+              warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (retry or run \`npm ci\` in the worktree)`);
+              return "lock-timeout";
+            }
+            throw err;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);
+  }
+  const rootStatus = await linkNodeModulesAsync(repoRoot, dest, git, { warn, env, ...(lockDir ? { lockDir } : {}), lockTimeoutMs });
   const sub = linkSubPackageNodeModules(repoRoot, dest, { warn, git });
   return rootStatus === "no-source" && sub.count > 0 ? (sub.copied ? "copied" : "hardlinked") : rootStatus;
 }
@@ -742,7 +894,7 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
   const absDest = dest ? resolve(dest) : null;
   const tmp = resolve(dirname(dst), `${NM_CLONE_TMP_PREFIX}${randomUUID()}`);
   let copyOnly = false;
-  const walk = (from, to, isRoot) => {
+  const walk = (from, to, isRoot, forceCopy = false) => {
     mkdirSync(to, { recursive: true });
     const isNodeModulesDir = isRoot || basename(from) === "node_modules";
     for (const e of readdirSync(from, { withFileTypes: true })) {
@@ -755,7 +907,10 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
       const s = join(from, e.name);
       const d = join(to, e.name);
       if (e.isDirectory()) {
-        walk(s, d, false);
+        // Isolate all other dot-folders directly under any node_modules (e.g. .tmp, .prisma) by copying instead of
+        // hardlinking, except .bin, so in-place writes in the worktree never mutate main's files (Solid245 L3).
+        const copySubtree = forceCopy || (isNodeModulesDir && e.name.startsWith(".") && e.name !== ".bin");
+        walk(s, d, false, copySubtree);
       } else if (e.isSymbolicLink()) {
         let target = readlinkSync(s);
         if (absRepo && absDest && isAbsolute(target)) {
@@ -767,7 +922,7 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
         }
         symlinkSync(target, d, process.platform === "win32" ? winSymlinkType(s) : undefined);
       } else if (e.isFile()) {
-        if (copyOnly || (isRoot && NODE_MODULES_COPY_ROOT_FILES.has(e.name))) {
+        if (copyOnly || forceCopy || (isRoot && NODE_MODULES_COPY_ROOT_FILES.has(e.name))) {
           copyFile(s, d);
         } else {
           try {
@@ -817,14 +972,40 @@ function addGitExclude(repoRoot, pattern, git) {
  * Runs under the shared dependency lock (`withMainDepsLock`) and refuses when `.vs-deps-incomplete` is present.
  * Falls back to a real copy on cross-device `EXDEV` (never a writable symlink into main).
  * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` and `.vs-nm-clone-*` to info/exclude.
- * Returns `"hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
+ * Returns `"pnpm-manual" | "hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
  */
+function cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }) {
+  if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
+  cleanStaleNodeModulesClones(dest);
+  if (lstatSync(dst, { throwIfNoEntry: false })) return "exists";
+  if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
+    warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (rerun \`vs worktree create ${basename(dest)}\` after dependency sync finishes or run \`npm ci\`)`);
+    return "incomplete";
+  }
+  let mode;
+  try {
+    mode = cloneNodeModulesTree(src, dst, { repoRoot, dest, ...(copyFile ? { copyFile } : {}), ...(linkFile ? { linkFile } : {}) });
+  } catch (err) {
+    if (err?.code === "EDEPSINCOMPLETE") {
+      warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (rerun \`vs worktree create ${basename(dest)}\` after dependency sync finishes or run \`npm ci\`)`);
+      return "incomplete";
+    }
+    throw err;
+  }
+  if (mode === "copied") {
+    warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; fell back to a full copy`);
+  }
+  addGitExclude(repoRoot, "/node_modules", git);
+  return mode;
+}
+
 export function linkNodeModules(
   repoRoot,
   dest,
   git = defaultGit,
   { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
 ) {
+  if (isPnpmRepo(dest)) return "pnpm-manual";
   const src = resolve(repoRoot, "node_modules");
   const dst = resolve(dest, "node_modules");
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
@@ -840,32 +1021,54 @@ export function linkNodeModules(
   // Exclude temp clone dirs before cloning starts so a mid-clone crash never leaves a dirty worktree.
   addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
   try {
-    return withMainDepsLock(repoRoot, () => {
-      if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
-      cleanStaleNodeModulesClones(dest);
-      if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
-        warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
-        return "incomplete";
-      }
-      let mode;
-      try {
-        mode = cloneNodeModulesTree(src, dst, { repoRoot, dest, ...(copyFile ? { copyFile } : {}), ...(linkFile ? { linkFile } : {}) });
-      } catch (err) {
-        if (err?.code === "EDEPSINCOMPLETE") {
-          warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
-          return "incomplete";
-        }
-        throw err;
-      }
-      if (mode === "copied") {
-        warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; fell back to a full copy`);
-      }
-      addGitExclude(repoRoot, "/node_modules", git);
-      return mode;
-    }, { env, lockDir, timeoutMs: lockTimeoutMs });
+    return withMainDepsLock(
+      repoRoot,
+      () => cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }),
+      { env, lockDir, timeoutMs: lockTimeoutMs },
+    );
   } catch (err) {
     if (err?.code === LOCK_TIMEOUT) {
-      warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (retry or run \`npm ci\` in the worktree)`);
+      warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (rerun \`vs worktree create ${basename(dest)}\` or run \`npm ci\` in the worktree)`);
+      return "lock-timeout";
+    }
+    throw err;
+  }
+}
+
+/**
+ * Async variant of `linkNodeModules` for server paths (Solid245 L4):
+ * acquires the shared dependency lock via `withMainDepsLockAsync` (`setTimeout` polling) so waiting on a busy
+ * `npm ci` never blocks the server event loop.
+ */
+export async function linkNodeModulesAsync(
+  repoRoot,
+  dest,
+  git = defaultGit,
+  { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
+) {
+  if (isPnpmRepo(dest)) return "pnpm-manual";
+  const src = resolve(repoRoot, "node_modules");
+  const dst = resolve(dest, "node_modules");
+  if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
+  let present = false;
+  try {
+    lstatSync(dst);
+    present = true;
+  } catch {}
+  if (present) {
+    cleanStaleNodeModulesClones(dest);
+    return "exists";
+  }
+  addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
+  try {
+    return await withMainDepsLockAsync(
+      repoRoot,
+      () => cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }),
+      { env, lockDir, timeoutMs: lockTimeoutMs },
+    );
+  } catch (err) {
+    if (err?.code === LOCK_TIMEOUT) {
+      warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (rerun \`vs worktree create ${basename(dest)}\` or run \`npm ci\` in the worktree)`);
       return "lock-timeout";
     }
     throw err;
