@@ -14,8 +14,11 @@ import {
   parseConferenceLaunch,
   pickRecentConferenceRooms,
   resolveConferenceSeats,
+  resolveLatestConferenceRoom,
   shouldPollConferenceCard,
 } from "../src/conferenceLaunch.ts";
+import { persistentValues } from "../src/conferenceRoomClient.ts";
+import { clearDraftTouched, isDraftTouched, markDraftTouched, retainDraftTouched, setCardDraftTouchedLimitForTest } from "../src/drafts.ts";
 
 test("launch fence preserves seat order, repeated docs and literal pitch lines", () => {
   const raw = [
@@ -329,4 +332,93 @@ test("second-pass: latest resolution, date format, staged images note, and ignor
   assert.match(formatted, /Dec 26.*1:30 PM EST/);
   assert.equal(formatConferenceRoomDate(undefined), "");
   assert.equal(formatConferenceRoomDate("not-a-date"), "");
+});
+
+test("M1: resolveLatestConferenceRoom pins by message time and immutable createdAt, falling back when unknown", () => {
+  const rooms = [
+    { id: "room-a", title: "Room A", squad: "alpha", archived: false, roundCount: 2, createdAt: "2026-12-26T17:00:00.000Z", updatedAt: "2026-12-26T20:00:00.000Z" },
+    { id: "room-b", title: "Room B", squad: "alpha", archived: false, roundCount: 1, createdAt: "2026-12-26T19:00:00.000Z", updatedAt: "2026-12-26T19:15:00.000Z" },
+    { id: "room-arch", title: "Archived", squad: "alpha", archived: true, roundCount: 1, createdAt: "2026-12-26T18:10:00.000Z", updatedAt: "2026-12-26T18:10:00.000Z" },
+    { id: "room-other", title: "Other", squad: "beta", archived: false, roundCount: 1, createdAt: "2026-12-26T18:20:00.000Z", updatedAt: "2026-12-26T18:20:00.000Z" },
+    { id: "room-empty", title: "Empty", squad: "alpha", archived: false, roundCount: 0, createdAt: "2026-12-26T18:25:00.000Z", updatedAt: "2026-12-26T18:25:00.000Z" },
+  ];
+  // Message written at 18:30 (after A, before B) picks A, ignoring archived/other/empty rooms.
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T18:30:00.000Z")?.id, "room-a");
+  // Message written at 19:30 picks B even though A's updatedAt later moved to 20:00.
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T19:30:00.000Z")?.id, "room-b");
+  // Unknown, invalid, or pre-history message time falls back to newest room overall (by updatedAt).
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", undefined)?.id, "room-a");
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "not-a-date")?.id, "room-a");
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T16:00:00.000Z")?.id, "room-a");
+  assert.equal(resolveLatestConferenceRoom(rooms, "missing", "2026-12-26T19:30:00.000Z"), undefined);
+});
+
+test("L3: persistentValues and card draft-touched markers cap oldest unretained entries without dropping mounted cards", () => {
+  const map = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    get length() { return map.size; },
+    key(i) { return [...map.keys()][i] ?? null; },
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); },
+    clear() { map.clear(); },
+  };
+  try {
+    // Seed a legacy key written before the order index existed.
+    map.set("vs.test.card.legacy", "r0");
+    const store = persistentValues("vs.test.card.", { maxEntries: 3 });
+    const releaseLegacy = store.retain("legacy");
+    store.set("c1", "r1");
+    store.set("c2", "r2");
+    // Adding c3 hits cap (4 > 3); legacy is retained so c1 (oldest unretained) is evicted instead.
+    store.set("c3", "r3");
+    assert.equal(store.get("legacy"), "r0");
+    assert.equal(store.get("c1"), undefined);
+    assert.equal(store.get("c2"), "r2");
+    assert.equal(store.get("c3"), "r3");
+    // Releasing legacy lets the next write evict it as the oldest entry.
+    releaseLegacy();
+    store.set("c4", "r4");
+    assert.equal(store.get("legacy"), undefined);
+    assert.equal(store.get("c2"), "r2");
+    assert.equal(store.get("c3"), "r3");
+    assert.equal(store.get("c4"), "r4");
+    // If every entry is retained, nothing is dropped.
+    const r2 = store.retain("c2");
+    const r3 = store.retain("c3");
+    const r4 = store.retain("c4");
+    store.set("c5", "r5");
+    assert.equal(store.get("c2"), "r2");
+    assert.equal(store.get("c3"), "r3");
+    assert.equal(store.get("c4"), "r4");
+    assert.equal(store.get("c5"), "r5");
+    r2(); r3(); r4();
+
+    // Draft-touched cap applies only to conference:card:* keys and respects retainDraftTouched.
+    setCardDraftTouchedLimitForTest(2);
+    markDraftTouched("room:keep-me");
+    const k1 = "conference:card:one:draft";
+    const k2 = "conference:card:two:draft";
+    const k3 = "conference:card:three:draft";
+    const k4 = "conference:card:four:draft";
+    const releaseK1 = retainDraftTouched(k1);
+    markDraftTouched(k1);
+    markDraftTouched(k2);
+    markDraftTouched(k3);
+    assert.equal(isDraftTouched(k1), true, "retained card touched marker stays");
+    assert.equal(isDraftTouched(k2), false, "oldest unretained card touched marker evicted");
+    assert.equal(isDraftTouched(k3), true);
+    assert.equal(isDraftTouched("room:keep-me"), true, "non-card touched marker is untouched");
+    releaseK1();
+    markDraftTouched(k4);
+    assert.equal(isDraftTouched(k1), false, "unretained oldest marker evicted after release");
+    assert.equal(isDraftTouched("room:keep-me"), true);
+    clearDraftTouched("room:keep-me");
+    clearDraftTouched(k3);
+    clearDraftTouched(k4);
+  } finally {
+    setCardDraftTouchedLimitForTest(undefined);
+    globalThis.localStorage = prevStorage;
+  }
 });

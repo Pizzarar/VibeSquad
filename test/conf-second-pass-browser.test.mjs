@@ -61,11 +61,11 @@ function summarize(room) {
   return { ...rest, roundCount: rounds.length, status: rounds.at(-1)?.status };
 }
 
-function timelineFor(text, seq = 2) {
+function timelineFor(text, seq = 2, ts = 1700000000001) {
   return toTimeline([
-    { type: "input", owner: true, text: "do a second pass", seq: 1, ts: 1700000000000 },
-    { type: "output", text, seq, ts: 1700000000001 },
-    { type: "turn_done", seq: seq + 1, ts: 1700000000002 },
+    { type: "input", owner: true, text: "do a second pass", seq: 1, ts: ts - 1 },
+    { type: "output", text, seq, ts },
+    { type: "turn_done", seq: seq + 1, ts: ts + 1 },
   ]);
 }
 
@@ -129,10 +129,24 @@ async function setupChatPage(context, { agents = [RIFF], entries, state, onPitch
       state.pitches.push({ id, message: body.message });
       return route.fulfill({ status: 202, json: { ok: true, roundId: room.rounds.at(-1).roundId, room, round: room.rounds.at(-1) } });
     }
+    const interruptMatch = /\/conference\/rooms\/([\w-]+)\/interrupt$/.exec(pathname);
+    if (interruptMatch && req.method() === "POST") {
+      const id = interruptMatch[1];
+      const room = state.rooms.find(r => r.id === id);
+      if (!room) return route.fulfill({ status: 404, json: { ok: false, error: "room not found" } });
+      const latest = room.rounds.at(-1);
+      if (latest && latest.status === "running") {
+        latest.status = "interrupted";
+        room.relayActive = false;
+      }
+      state.interrupts = [...(state.interrupts ?? []), { id, roundId: req.postDataJSON()?.roundId }];
+      return route.fulfill({ json: { ok: true, changed: true, room } });
+    }
     const roomMatch = /\/conference\/rooms\/([\w-]+)$/.exec(pathname);
     if (roomMatch && req.method() === "GET") {
       const id = roomMatch[1];
-      onGet?.(id);
+      const override = onGet?.(id, route);
+      if (override) return override;
       const room = state.rooms.find(r => r.id === id);
       if (!room) return route.fulfill({ status: 404, json: { ok: false, error: "room not found" } });
       return route.fulfill({ json: { ok: true, room } });
@@ -267,10 +281,19 @@ test("second-pass card: 409 refreshes running status and keeps text; 500 keeps t
     assert.equal(await box.inputValue(), "My careful follow-up", "409 must keep typed text");
     // L2: status refetched after 409 shows orphaned running round.
     await card.getByText("Round 2 · Interrupted by restart").waitFor();
+    // L1 (followup): Send is disabled while orphaned, with plain-words note and Mark interrupted action.
+    assert.equal(await card.getByRole("button", { name: "Send", exact: true }).isDisabled(), true, "Send must be disabled on orphaned running round");
+    assert.match(await card.getByTestId("conference-launch-orphaned-note").innerText(), /mark it interrupted/i);
     // L1: polling must stop when relayActive === false.
     const settledGets = gets;
     await page.waitForTimeout(2100);
     assert.equal(gets, settledGets, "card must not keep polling an orphaned running round");
+    // Clicking Mark interrupted calls the owner-only endpoint, keeps the draft, and re-enables Send.
+    await card.getByTestId("conference-launch-mark-interrupted").click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="conference-launch-mark-interrupted"]'));
+    assert.deepEqual(state.interrupts, [{ id: "room-beta", roundId: "r2" }]);
+    assert.equal(await card.getByTestId("conference-launch-reply").inputValue(), "My careful follow-up");
+    assert.equal(await card.getByRole("button", { name: "Send", exact: true }).isDisabled(), false, "Send re-enables once round is marked interrupted");
 
     // Reset room to done, test 500 keeps text across reload.
     state.rooms[0].rounds.pop();
@@ -386,5 +409,145 @@ test("standalone Continue in chat prefills Overlord draft without overwriting, e
     } finally {
       await context.close();
     }
+  }
+});
+
+test("M1: room: latest resolves from the message time (card written before room B exists, opened after)", { timeout: 60_000 }, async () => {
+  const roomA = makeRoom("room-a", "Room A Earlier", {
+    createdAt: "2026-12-26T17:00:00.000Z",
+    updatedAt: "2026-12-26T20:00:00.000Z", // moved forward after room B existed
+  });
+  const roomB = makeRoom("room-b", "Room B Later", {
+    createdAt: "2026-12-26T19:00:00.000Z",
+    updatedAt: "2026-12-26T19:15:00.000Z",
+  });
+  const state = { rooms: [roomA, roomB], pitches: [] };
+  const msgBeforeB = Date.parse("2026-12-26T18:00:00.000Z");
+  const entries = timelineFor("```vs:conference\ntitle: Earlier card\nroom: latest\npitch: Check room A\n```", 2, msgBeforeB);
+
+  // Desktop opens after room B exists -> must pick room A.
+  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  // Fresh phone context with empty localStorage -> must also pick room A (not room B).
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    const d = await setupChatPage(desktop, { entries, state });
+    await d.page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const cardD = d.page.getByTestId("conference-launch");
+    await cardD.locator("strong").getByText("Room A Earlier", { exact: true }).waitFor();
+    assert.equal(await cardD.getByTestId("conference-launch-room-select").inputValue(), "room-a");
+
+    const p = await setupChatPage(phone, { entries, state });
+    await p.page.goto(`${staticHost.baseUrl}/?team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await p.page.getByTestId("phone-more").click();
+    await p.page.getByTestId("phone-open-riffbot-btn").click();
+    const cardP = p.page.getByTestId("conference-launch");
+    await cardP.locator("strong").getByText("Room A Earlier", { exact: true }).waitFor();
+    assert.equal(await cardP.getByTestId("conference-launch-room-select").inputValue(), "room-a");
+
+    // Card written after room B exists picks room B even though room A's updatedAt is newer (20:00).
+    const msgAfterB = Date.parse("2026-12-26T19:30:00.000Z");
+    const entriesAfter = timelineFor("```vs:conference\ntitle: Later card\nroom: latest\npitch: Check room B\n```", 2, msgAfterB);
+    const d2 = await setupChatPage(desktop, { entries: entriesAfter, state });
+    await d2.page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const cardD2 = d2.page.getByTestId("conference-launch");
+    await cardD2.locator("strong").getByText("Room B Later", { exact: true }).waitFor();
+    assert.equal(await cardD2.getByTestId("conference-launch-room-select").inputValue(), "room-b");
+
+    assert.deepEqual(d.errors, []);
+    assert.deepEqual(p.errors, []);
+    assert.deepEqual(d2.errors, []);
+  } finally {
+    await desktop.close();
+    await phone.close();
+  }
+});
+
+test("L2: polling continues through a brief status-check failure and clears the error on recovery", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const runningRoom = makeRoom("room-poll", "Polling Room", {
+      relayActive: true,
+      rounds: [
+        {
+          roundId: "r1",
+          ts: "2026-12-26T18:30:00.000Z",
+          status: "running",
+          owner: "Live pitch",
+          replies: [
+            { seatIndex: 0, seat: LINEUP[0], status: "ok", text: "Alpha.", usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.001 } },
+          ],
+        },
+      ],
+    });
+    const state = { rooms: [runningRoom], pitches: [] };
+    const entries = timelineFor("```vs:conference\ntitle: Poll\nroom: room-poll\npitch: Follow up\n```");
+    let getCount = 0;
+    const { page, errors } = await setupChatPage(context, {
+      entries,
+      state,
+      onGet: (_id, route) => {
+        getCount += 1;
+        if (getCount === 2) {
+          return route.fulfill({ status: 500, json: { ok: false, error: "temporary blip" } });
+        }
+        if (getCount >= 3) {
+          runningRoom.rounds[0].status = "done";
+          runningRoom.relayActive = false;
+        }
+        return undefined;
+      },
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card = page.getByTestId("conference-launch");
+    await card.getByText("Round 1 · Running (1/2 answered)").waitFor();
+    // Poll 2 fails -> error shown.
+    await card.getByRole("alert").getByText(/temporary blip/i).waitFor();
+    // Without clicking Retry, poll 3 recovers, clears error, updates status, and enables Send.
+    await card.getByText("Round 1 · Complete").waitFor({ timeout: 6_000 });
+    assert.equal(await card.getByRole("alert").count(), 0, "error must clear after recovery");
+    assert.equal(await card.getByRole("button", { name: "Send", exact: true }).isDisabled(), false);
+    assert.ok(getCount >= 3, `expected >= 3 GETs, got ${getCount}`);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("L4: slim row appears when docked chat mounts late and Write here can collapse back", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const state = { rooms: [makeRoom("room-slim", "Slim Row Room")], pitches: [] };
+    const { page, errors } = await setupChatPage(context, {
+      agents: [RIFF],
+      entries: [],
+      state,
+    });
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&view=conference&room=room-slim`, { waitUntil: "domcontentloaded" });
+    // No docked chat and no Overlord yet -> full composer shows initially.
+    await page.getByTestId("conf-pitch-form").waitFor();
+    assert.equal(await page.getByTestId("conf-mock-chat-row").count(), 0);
+
+    // Mount docked chat AFTER the room page -> slim row must appear automatically.
+    await page.evaluate(() => {
+      const panel = document.createElement("div");
+      panel.id = "shell-v2-overlord-chat";
+      const target = document.createElement("div");
+      target.setAttribute("data-target-id", "rn-late");
+      panel.appendChild(target);
+      document.body.appendChild(panel);
+    });
+    await page.getByTestId("conf-mock-chat-row").waitFor();
+    assert.equal(await page.getByTestId("conf-pitch-form").count(), 0);
+
+    // Write here expands composer; Back to chat row collapses back to slim row.
+    await page.getByTestId("conf-write-here").click();
+    await page.getByTestId("conf-pitch-form").waitFor();
+    await page.getByTestId("conf-collapse-composer").click();
+    await page.getByTestId("conf-mock-chat-row").waitFor();
+    assert.equal(await page.getByTestId("conf-pitch-form").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
   }
 });

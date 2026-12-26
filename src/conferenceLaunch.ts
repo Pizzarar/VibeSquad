@@ -142,28 +142,58 @@ type RecentRoomLike = {
   createdAt?: string;
 };
 
-/** Pick this squad's most recently updated, non-archived rooms that have at least one round. */
-export function pickRecentConferenceRooms<T extends RecentRoomLike>(
-  rooms: readonly T[],
-  squad: string,
-  limit = 5,
-): T[] {
-  const timeOf = (room: T) => {
+function eligibleRecentRooms<T extends RecentRoomLike>(rooms: readonly T[], squad: string) {
+  const updatedMs = (room: T) => {
     const ms = Date.parse(room.updatedAt || room.createdAt || "");
     return Number.isFinite(ms) ? ms : 0;
   };
+  const createdMs = (room: T) => {
+    const ms = Date.parse(room.createdAt || room.updatedAt || "");
+    return Number.isFinite(ms) ? ms : 0;
+  };
   return rooms
-    .map((room, index) => ({ room, index, time: timeOf(room) }))
+    .map((room, index) => ({ room, index, updated: updatedMs(room), created: createdMs(room) }))
     .filter(({ room }) => {
       if (room.archived) return false;
       if (room.squad !== squad) return false;
       if (!isSafeRoomId(room.id)) return false;
       const rounds = typeof room.roundCount === "number" ? room.roundCount : (room.rounds?.length ?? 0);
       return rounds >= 1;
-    })
-    .sort((a, b) => (b.time - a.time) || (b.index - a.index))
+    });
+}
+
+/** Pick this squad's most recently updated, non-archived rooms that have at least one round. */
+export function pickRecentConferenceRooms<T extends RecentRoomLike>(
+  rooms: readonly T[],
+  squad: string,
+  limit = 5,
+): T[] {
+  return eligibleRecentRooms(rooms, squad)
+    .sort((a, b) => (b.updated - a.updated) || (b.index - a.index))
     .slice(0, Math.max(0, limit))
     .map(({ room }) => room);
+}
+
+/** Resolve `room: latest` for a fence written at `messageTs`.
+ * Picks the newest (by immutable createdAt so later updatedAt bumps don't shift old cards)
+ * eligible squad room that existed at or before `messageTs`. Falls back to the newest room
+ * overall when `messageTs` is unknown or no eligible room existed yet at that time. */
+export function resolveLatestConferenceRoom<T extends RecentRoomLike>(
+  rooms: readonly T[],
+  squad: string,
+  messageTs?: string,
+): T | undefined {
+  const eligible = eligibleRecentRooms(rooms, squad);
+  if (!eligible.length) return undefined;
+  const asOfMs = messageTs ? Date.parse(messageTs) : Number.NaN;
+  if (Number.isFinite(asOfMs)) {
+    const atOrBefore = eligible
+      .filter(entry => entry.created > 0 && entry.created <= asOfMs)
+      .sort((a, b) => (b.created - a.created) || (b.updated - a.updated) || (b.index - a.index));
+    if (atOrBefore.length) return atOrBefore[0].room;
+  }
+  return eligible
+    .sort((a, b) => (b.updated - a.updated) || (b.index - a.index))[0]?.room;
 }
 
 /** Format a room timestamp for the owner in US Eastern time (R15). */

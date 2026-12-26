@@ -168,22 +168,135 @@ function sessionValues(prefix: string) {
   };
 }
 
+export const CONFERENCE_CARD_STORAGE_MAX = 200;
+
 // Shared across panes and reloads via localStorage, with an in-memory copy if storage is blocked or full.
-function persistentValues(prefix: string) {
+// When `maxEntries` is set, the oldest unretained entries are dropped on write so mounted cards never lose state.
+export function persistentValues(prefix: string, options?: { maxEntries?: number }) {
+  const maxEntries = options?.maxEntries;
+  const orderKey = `${prefix.replace(/\.$/, "")}:__order__`;
   const values = new Map<string, string>();
+  const retained = new Map<string, number>();
   const listeners = new Set<() => void>();
+  let orderLoaded = false;
+  let order: string[] = [];
   const notify = () => listeners.forEach(listener => listener());
+
+  const loadOrder = () => {
+    if (orderLoaded) return order;
+    orderLoaded = true;
+    const seen = new Set<string>();
+    const next: string[] = [];
+    // Discover any keys persisted before the order index existed, placing them oldest-first.
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || key === orderKey || !key.startsWith(prefix)) continue;
+        const id = key.slice(prefix.length);
+        if (!seen.has(id)) {
+          seen.add(id);
+          next.push(id);
+        }
+      }
+      const raw = localStorage.getItem(orderKey);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const ordered: string[] = [];
+          const orderedSet = new Set<string>();
+          for (const item of parsed) {
+            if (typeof item === "string" && !orderedSet.has(item) && (seen.has(item) || values.has(item))) {
+              orderedSet.add(item);
+              ordered.push(item);
+            }
+          }
+          // Prepend legacy/untracked keys so they are evicted before recently written ones.
+          for (const id of next) {
+            if (!orderedSet.has(id)) {
+              orderedSet.add(id);
+              ordered.unshift(id);
+            }
+          }
+          order = ordered;
+          return order;
+        }
+      }
+    } catch { /* storage unavailable or malformed order index */ }
+    for (const id of values.keys()) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        next.push(id);
+      }
+    }
+    order = next;
+    return order;
+  };
+
+  const saveOrder = () => {
+    if (maxEntries === undefined) return;
+    try {
+      if (order.length) localStorage.setItem(orderKey, JSON.stringify(order));
+      else localStorage.removeItem(orderKey);
+    } catch { /* memory only */ }
+  };
+
+  const bumpOrder = (id: string) => {
+    if (maxEntries === undefined) return;
+    const list = loadOrder();
+    const idx = list.indexOf(id);
+    if (idx !== -1) list.splice(idx, 1);
+    list.push(id);
+  };
+
+  const dropOrder = (id: string) => {
+    if (maxEntries === undefined) return;
+    const list = loadOrder();
+    const idx = list.indexOf(id);
+    if (idx !== -1) list.splice(idx, 1);
+    saveOrder();
+  };
+
+  const prune = (keepId?: string) => {
+    if (maxEntries === undefined || maxEntries < 0) return;
+    const list = loadOrder();
+    let evicted = false;
+    while (list.length > maxEntries) {
+      const victimIndex = list.findIndex(k => k !== keepId && (retained.get(k) ?? 0) === 0);
+      if (victimIndex === -1) break; // Every other stored entry is currently retained on screen.
+      const [victim] = list.splice(victimIndex, 1);
+      values.delete(victim);
+      try { localStorage.removeItem(prefix + victim); } catch { /* memory only */ }
+      evicted = true;
+    }
+    saveOrder();
+    return evicted;
+  };
+
   if (typeof window !== "undefined") {
     window.addEventListener("storage", event => {
       if (event.key === null) {
         values.clear();
+        order = [];
+        orderLoaded = false;
         notify();
         return;
       }
-      if (!event.key.startsWith(prefix)) return;
+      if (event.key === orderKey || !event.key.startsWith(prefix)) return;
       const id = event.key.slice(prefix.length);
-      if (event.newValue === null) values.delete(id);
-      else values.set(id, event.newValue);
+      if (event.newValue === null) {
+        values.delete(id);
+        if (orderLoaded) {
+          const idx = order.indexOf(id);
+          if (idx !== -1) order.splice(idx, 1);
+        }
+      } else {
+        values.set(id, event.newValue);
+        if (orderLoaded) {
+          const idx = order.indexOf(id);
+          if (idx !== -1) order.splice(idx, 1);
+          order.push(id);
+        }
+      }
       notify();
     });
   }
@@ -199,19 +312,34 @@ function persistentValues(prefix: string) {
       }
     },
     set(id: string, value: string) {
-      if (values.get(id) === value) return;
+      if (values.get(id) === value) {
+        if (maxEntries !== undefined) {
+          bumpOrder(id);
+          prune(id);
+        }
+        return;
+      }
       values.set(id, value);
       try { localStorage.setItem(prefix + id, value); } catch { /* memory only */ }
+      if (maxEntries !== undefined) {
+        bumpOrder(id);
+        prune(id);
+      }
       notify();
     },
     remove(id: string) {
-      if (!values.has(id)) {
-        try { localStorage.removeItem(prefix + id); } catch { /* memory only */ }
-        return;
-      }
       values.delete(id);
       try { localStorage.removeItem(prefix + id); } catch { /* memory only */ }
+      if (maxEntries !== undefined) dropOrder(id);
       notify();
+    },
+    retain(id: string) {
+      retained.set(id, (retained.get(id) ?? 0) + 1);
+      return () => {
+        const next = (retained.get(id) ?? 1) - 1;
+        if (next <= 0) retained.delete(id);
+        else retained.set(id, next);
+      };
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -221,8 +349,8 @@ function persistentValues(prefix: string) {
 }
 
 export const conferenceLaunchRooms = sessionValues("vs.conference.room.");
-export const conferenceCardRooms = persistentValues("vs.conference.card.room.");
-export const conferenceCardPitchSent = persistentValues("vs.conference.card.pitchSent.");
+export const conferenceCardRooms = persistentValues("vs.conference.card.room.", { maxEntries: CONFERENCE_CARD_STORAGE_MAX });
+export const conferenceCardPitchSent = persistentValues("vs.conference.card.pitchSent.", { maxEntries: CONFERENCE_CARD_STORAGE_MAX });
 export const conferenceCardDraftKey = (id: string) => `conference:card:${id}:draft`;
 const pitches = sessionValues("vs.conference.pitch.");
 

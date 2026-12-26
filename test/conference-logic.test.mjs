@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { conferenceChatPointer, modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, shouldShowConferenceComposer, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { conferenceChatPointer, hasConferenceChatPointer, modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, shouldShowConferenceComposer, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -170,4 +170,16 @@ test("conferenceChatPointer writes a short readable pointer with room title and 
     "Conference: Premise Review\nroom: room-abc_123\n",
   );
   assert.equal(conferenceChatPointer({ id: "r1", title: "   " }), "Conference: Conference\nroom: r1\n");
+});
+
+test("L5: hasConferenceChatPointer matches room pointer as a whole line, not a substring", () => {
+  assert.equal(hasConferenceChatPointer("Conference: Demo\nroom: abc\n", "abc"), true);
+  assert.equal(hasConferenceChatPointer("room: abc", "abc"), true);
+  assert.equal(hasConferenceChatPointer("  room:\tabc  \r\n", "abc"), true);
+  assert.equal(hasConferenceChatPointer("Conference: Demo\nroom: abcd\n", "abc"), false);
+  assert.equal(hasConferenceChatPointer("Conference: Demo\nroom: abc-2\n", "abc"), false);
+  assert.equal(hasConferenceChatPointer("my room: abc\n", "abc"), false);
+  assert.equal(hasConferenceChatPointer("room: abc extra\n", "abc"), false);
+  assert.equal(hasConferenceChatPointer("room: abc", ""), false);
+  assert.equal(hasConferenceChatPointer("", "abc"), false);
 });

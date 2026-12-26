@@ -347,5 +347,12 @@ export function conferenceChatPointer(room: Pick<Room, "id" | "title">): string 
   return `Conference: ${title}\nroom: ${room.id}\n`;
 }
 
+/** True when `draft` already has a whole-line `room: <roomId>` pointer (not a substring match). */
+export function hasConferenceChatPointer(draft: string, roomId: string): boolean {
+  if (!roomId) return false;
+  const escaped = roomId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^[ \\t]*room:[ \\t]*${escaped}[ \\t]*$`, "m").test(draft.replace(/\r\n?/g, "\n"));
+}
+
 export const transcriptFileName = (title: string) =>
   `${title.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "conference"}.md`;
