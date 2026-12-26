@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { DEMO } from "./demoFlag";
 import { getPrefs, pushEventsFromPrefs, subscribePrefs } from "./prefs";
 import { isRemote } from "./remoteSession";
+import { createTrustClient, nativeTrust } from "./vsTrust";
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -164,11 +165,57 @@ export function playAlertChime(): void {
   }
 }
 
+/** Native Android push (unit-and-native-push U3) config sync options. */
+export interface NativePushSyncOpts {
+  isApk?: () => boolean;
+  fetchFn?: typeof fetch;
+  getBridge?: () => { pushSync(host?: string): Promise<boolean>; pushUnregister(host?: string): Promise<void> } | null;
+  host?: string;
+}
+
+/**
+ * APK path for native push: checks GET /__vibesquad/push/native/config and triggers native UnifiedPush
+ * registration ONLY when the server explicitly returns enabled: true. Off by default (404 / non-enabled
+ * unregisters and never registers).
+ */
+export async function syncNativePush(opts?: NativePushSyncOpts): Promise<{ enabled: boolean; registered: boolean }> {
+  const isApk = opts?.isApk ?? (() => isRemote() && Boolean(nativeTrust()));
+  if (!isApk()) return { enabled: false, registered: false };
+  const bridge = opts?.getBridge
+    ? opts.getBridge()
+    : (() => {
+        const n = nativeTrust();
+        return n ? createTrustClient(n) : null;
+      })();
+  if (!bridge) return { enabled: false, registered: false };
+  const fetchFn = opts?.fetchFn ?? fetch;
+  try {
+    const r = await fetchFn("/__vibesquad/push/native/config", { cache: "no-store" });
+    if (!r || !r.ok) {
+      await bridge.pushUnregister(opts?.host).catch(() => {});
+      return { enabled: false, registered: false };
+    }
+    const cfg = await r.json().catch(() => null);
+    if (cfg?.enabled === true) {
+      const registered = await bridge.pushSync(opts?.host).catch(() => false);
+      return { enabled: true, registered: Boolean(registered) };
+    }
+    await bridge.pushUnregister(opts?.host).catch(() => {});
+    return { enabled: false, registered: false };
+  } catch {
+    return { enabled: false, registered: false };
+  }
+}
+
 export const PushNotificationControls = memo(function PushNotificationControls() {
   const [enabled, setEnabled] = useState<boolean>(() => localStorage.getItem("vs.push.enabled") === "1");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const regRef = useRef<ServiceWorkerRegistration | null>(null);
+
+  useEffect(() => {
+    if (isRemote()) void syncNativePush();
+  }, []);
 
   useEffect(() => {
     if (isRemote() || typeof window === "undefined" || !("serviceWorker" in navigator)) return;

@@ -6,8 +6,12 @@
 
 /** The native object `window.VsTrust` (WebMessageListener JS proxy). Absent in browsers, desktop and node. */
 export type NativeTrust = { postMessage(message: string): void; onmessage: ((event: { data: unknown }) => void) | null };
-type Reply = { id: number; ok: boolean; error?: string; fp?: string };
-type Op = { op: "pin"; host: string; fp: string } | { op: "probe" | "forget"; host: string } | { op: "flush" };
+type Reply = { id: number; ok: boolean; error?: string; fp?: string; enabled?: boolean };
+type Op =
+  | { op: "pin"; host: string; fp: string }
+  | { op: "probe" | "forget"; host: string }
+  | { op: "flush" }
+  | { op: "push_sync" | "push_unregister"; host?: string };
 
 const REPLY_TIMEOUT_MS = 20_000;
 
@@ -26,6 +30,10 @@ export type TrustClient = {
   forget(host: string): Promise<void>;
   /** Writes the WebView's cookies to disk (vs_device, set by the PC on the /pair redirect) so they survive a restart. */
   flush(): Promise<void>;
+  /** Checks GET /__vibesquad/push/native/config natively and registers with UnifiedPush only when enabled: true. */
+  pushSync(host?: string): Promise<boolean>;
+  /** Unregisters native UnifiedPush alerts (optionally scoped to one host). */
+  pushUnregister(host?: string): Promise<void>;
 };
 
 export function createTrustClient(native: NativeTrust, timeoutMs = REPLY_TIMEOUT_MS): TrustClient {
@@ -60,6 +68,8 @@ export function createTrustClient(native: NativeTrust, timeoutMs = REPLY_TIMEOUT
     probe: async (host) => void (await call({ op: "probe", host })),
     forget: async (host) => void (await call({ op: "forget", host })),
     flush: async () => void (await call({ op: "flush" })),
+    pushSync: async (host) => Boolean((await call(host ? { op: "push_sync", host } : { op: "push_sync" })).enabled),
+    pushUnregister: async (host) => void (await call(host ? { op: "push_unregister", host } : { op: "push_unregister" })),
   };
 }
 

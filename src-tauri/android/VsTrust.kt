@@ -47,6 +47,7 @@ object VsTrust {
     // server/build-android.mjs rewrites this to true for --sideload/--debug builds only (never a published build), so
     // chrome://inspect can attach to the WebView and show why a page is blank.
     private const val WEB_DEBUG = false
+    @Volatile private var webViewInitialized = false
 
     /** `host:port` (host without IPv6 brackets, lowercase) or null. */
     fun key(authority: String): String? {
@@ -119,13 +120,16 @@ object VsTrust {
         if (ca.basicConstraints < 0) throw SecurityException("CA fingerprint matched but the certificate is not a CA")
         ca.checkValidity()
         ca.verify(ca.publicKey)
-        prefs(c).edit().putString("ca:$key", Base64.encodeToString(ca.encoded, Base64.NO_WRAP)).apply()
+        prefs(c).edit().putString("ca:$key", Base64.encodeToString(ca.encoded, Base64.NO_WRAP)).putString("active_host", key).apply()
         return got
     }
 
     fun forget(c: Context, authority: String) {
         val key = key(authority) ?: return
-        prefs(c).edit().remove("ca:$key").apply()
+        val editor = prefs(c).edit().remove("ca:$key")
+        if (prefs(c).getString("active_host", null) == key) editor.remove("active_host")
+        editor.apply()
+        VsPush.unregister(c, key)
         // Also drop this PC's device cookie so a forgotten PC isn't silently still signed in (the PC keeps the device row until revoked there).
         val cm = CookieManager.getInstance()
         val base = "https://${urlAuthority(key)}"
@@ -225,7 +229,10 @@ object VsTrust {
         if (WEB_DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         val app = webView.context.applicationContext
         // vs_device (HttpOnly, Secure, Strict) is set on the /pair response; make sure the WebView keeps it across restarts.
+        webViewInitialized = true
         persistCookies()
+        // Re-check native push config once the app starts (off by default: 404 never registers).
+        VsPush.syncRegistrationAsync(app)
         // The PC sets vs_device while a page of its own is loading (no bridge there, and the generated WebViewClient can't be
         // hooked), so write cookies to disk on a short timer for as long as the WebView lives.
         val tick = object : Runnable {
@@ -257,6 +264,8 @@ object VsTrust {
                     "probe" -> probe(app, host)
                     "forget" -> forget(app, host)
                     "flush" -> persistCookies() // the app calls this on the #paired return trip, after the PC set vs_device
+                    "push_sync" -> out.put("enabled", VsPush.syncRegistration(app, if (host.isNotEmpty()) host else activeHost(app)))
+                    "push_unregister" -> VsPush.unregister(app, if (host.isNotEmpty()) host else null)
                     else -> throw IllegalArgumentException("unknown op")
                 }
                 out.put("ok", true)
@@ -265,5 +274,65 @@ object VsTrust {
             }
             reply.postMessage(out.toString())
         }.start()
+    }
+
+    // ---- native push helpers (unit-and-native-push U3) ----
+
+    /** True when a WebView has been initialized in this process or a WebView package is available (checked before CookieManager). */
+    fun isWebViewReady(c: Context): Boolean = try {
+        if (webViewInitialized) true
+        else if (Build.VERSION.SDK_INT >= 26) WebView.getCurrentWebViewPackage() != null
+        else true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Reads the WebView's cookies for the pinned authority after the WebView-init check. Never throws. */
+    fun cookiesFor(c: Context, authority: String): String? {
+        val k = key(authority) ?: return null
+        if (!isWebViewReady(c)) return null
+        return try {
+            CookieManager.getInstance().getCookie("https://${urlAuthority(k)}/")?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Currently pinned active PC authority (`host:port`), or null when not paired. */
+    fun activeHost(c: Context): String? =
+        prefs(c).getString("active_host", null)?.let { key(it) }
+
+    /**
+     * Opens an HTTPS connection validated strictly against the pinned VS CA for [authority], attaching the WebView's
+     * vs_device cookie (via [cookiesFor]). Default hostname verification stays enabled and redirects stay disabled.
+     */
+    fun openPinnedConnection(
+        c: Context,
+        authority: String,
+        path: String,
+        method: String = "GET",
+        connectTimeoutMs: Int = 5000,
+        readTimeoutMs: Int = 8000,
+    ): HttpsURLConnection {
+        val k = key(authority) ?: throw IllegalArgumentException("not a valid server address")
+        if (!path.startsWith("/") || path.startsWith("//") || path.contains("://")) {
+            throw IllegalArgumentException("invalid request path")
+        }
+        val ca = loadCa(c, k) ?: throw SecurityException("this PC is not pinned: pair again")
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("vs-ca", ca)
+        }
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
+        val ctx = SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }
+        val conn = URL("https://${urlAuthority(k)}$path").openConnection() as HttpsURLConnection
+        conn.sslSocketFactory = ctx.socketFactory
+        conn.requestMethod = method
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = false
+        conn.useCaches = false
+        cookiesFor(c, k)?.let { conn.setRequestProperty("Cookie", it) }
+        return conn
     }
 }
