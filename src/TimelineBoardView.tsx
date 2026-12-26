@@ -26,7 +26,7 @@ function ClampedGoal({ text, max = GOAL_CLAMP }: { text: string; max?: number })
   const [expanded, setExpanded] = useState(false);
   const flat = text.trim().replace(/\s+/g, " ");
   if (flat.length <= max) return <>{flat}</>;
-  return <span className="tb-clamped-goal">
+  return <span>
     {expanded ? flat : clipAtWord(flat, max)}{" "}
     <button type="button" className="tb-goal-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
       {expanded ? "show less" : "show more"}
