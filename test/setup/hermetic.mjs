@@ -2,7 +2,7 @@
 // so a direct `node --test <file>` run matches `npm test` (idea-667). Keeps the suite independent of the developer's real
 // ~/.vibesquad and of the shell that started it (scripts/test-child-env.mjs hermeticizeEnv):
 //  - every inherited VS_*/VIBESQUAD_*/PASEO_* var is dropped (agent identity: id + token, lane/team/role; the live server's
-//    MESHNET/LAN/PORT config; VIBESQUAD_TEAMS_FILE; VIBESQUAD_START_RUNNER), except the VS_TEST_*/VS_BENCH/VS_ALLOW_REAL_HOME knobs;
+//    MESHNET/LAN/PORT config; VIBESQUAD_TEAMS_FILE; VIBESQUAD_START_RUNNER), except the VS_TEST_*/VS_BENCH/VS_ALLOW_REAL_HOME/VS_ALLOW_LIVE_SERVER knobs;
 //  - a TMPDIR inside the real ~/.vibesquad (runner shells export ~/.vibesquad/tmp) moves to the OS temp, so temp homes are
 //    not mistaken for the real home by server/test-guard.mjs;
 //  - VIBESQUAD_HOME is an empty temp dir with an empty teams.json, so no real settings, teams, runner lanes or runner agents leak in;
