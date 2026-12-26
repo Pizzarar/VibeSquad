@@ -121,6 +121,7 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
   const allItems = buildFixture(80);
   const statusPosts = [];
   const sentMessages = [];
+  let failPath = null;
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const errors = [];
@@ -150,6 +151,19 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
         if (url.pathname === "/__vibesquad/darkroom/status") {
           const data = route.request().postDataJSON();
           statusPosts.push(data);
+          if (failPath && Array.isArray(data.items)) {
+            const bad = data.items.filter((i) => i.path === failPath);
+            if (bad.length) {
+              const okCount = data.items.length - bad.length;
+              return route.fulfill({
+                json: {
+                  ok: okCount > 0,
+                  updatedCount: okCount,
+                  failed: bad.map((i) => ({ source: i.source, path: i.path, error: "file not found" })),
+                },
+              });
+            }
+          }
           return route.fulfill({ json: { ok: true, updatedCount: data.items?.length ?? 1 } });
         }
         if (url.pathname === "/__vibesquad/darkroom/generated") {
@@ -231,6 +245,20 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     // Undo restores all 20 removed pictures in one action
     await page.getByRole("button", { name: "Undo", exact: true }).first().click();
     await page.getByRole("button", { name: /Removed 0/ }).waitFor();
+
+    // Redo filter: mark selected items Redo and verify partial bulk failure names the failed item while rest apply
+    await page.getByRole("button", { name: /To review/ }).click();
+    await page.locator(".dr-folder-sidebar").getByRole("button", { name: /art\/props/ }).click();
+    await propsGroup.getByRole("button", { name: "Select all", exact: true }).click();
+    failPath = "art/props/piece_0001.png";
+    await page.getByTestId("dr-bulk-bar").getByRole("button", { name: "Redo", exact: true }).click();
+    await page.getByLabel("Shared redo note").fill("Sharper edges");
+    await page.getByRole("button", { name: "Mark redo", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "piece_0001.png" }).waitFor();
+    failPath = null;
+    await page.getByRole("button", { name: /Redo 19/ }).click();
+    await page.getByRole("button", { name: "Undo", exact: true }).first().click();
+    await page.getByRole("button", { name: /Redo 0/ }).waitFor();
 
     // Back to To review -> Enter Sort mode via "Go through them"
     await page.getByRole("button", { name: /To review/ }).click();

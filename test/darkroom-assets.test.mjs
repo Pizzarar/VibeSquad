@@ -463,16 +463,33 @@ test("batch status updates persist REMOVED, clear verdicts with null for undo, a
   assert.equal(after.verdicts["project:art/p2.png"], "PASS");
   assert.equal(after.items.find((i) => i.path === "lane/unit/r1/g1.png").verdict, "REMOVED");
 
-  // Unsafe item inside batch rejects the ENTIRE batch without modifying anything
-  const bad = await post("status", {
+  // Mixed batch applies valid items and reports unsafe/missing items in failed
+  const partial = await post("status", {
     items: [
-      { source: "project", path: "art/p1.png", verdict: "PASS" },
+      { source: "project", path: "art/p1.png", verdict: "REDO" },
+      { source: "project", path: "../secret.png", verdict: "PASS" },
+      { source: "project", path: "art/missing.png", verdict: "PASS" },
+    ],
+  });
+  assert.equal(partial.status, 200);
+  const partialBody = await partial.json();
+  assert.equal(partialBody.updatedCount, 1);
+  assert.equal(partialBody.failed.length, 2);
+  assert.deepEqual(partialBody.failed.map((f) => f.path).sort(), ["../secret.png", "art/missing.png"]);
+  resetDarkroomCache();
+  assert.equal((await index()).verdicts["project:art/p1.png"], "REDO");
+
+  // All-failing batch (only unsafe path) returns 400 with structured failed list
+  const allBad = await post("status", {
+    items: [
       { source: "project", path: "../secret.png", verdict: "PASS" },
     ],
   });
-  assert.equal(bad.status, 400);
-  resetDarkroomCache();
-  assert.equal((await index()).verdicts["project:art/p1.png"], "REMOVED");
+  assert.equal(allBad.status, 400);
+  const allBadBody = await allBad.json();
+  assert.equal(allBadBody.ok, false);
+  assert.equal(allBadBody.failed.length, 1);
+  assert.equal(allBadBody.failed[0].path, "../secret.png");
 
   // Null verdict clears saved state cleanly for exact Undo
   const undo = await post("status", {
@@ -486,4 +503,16 @@ test("batch status updates persist REMOVED, clear verdicts with null for undo, a
   const undone = await index();
   assert.equal(undone.verdicts["project:art/p1.png"], undefined);
   assert.equal(undone.items.find((i) => i.path === "lane/unit/r1/g1.png").verdict, "NEEDS_REVIEW");
+});
+
+test("directory scan continues past the old 20,000 visit limit", async (t) => {
+  const { generated, index } = await fixture(t);
+  mkdirSync(generated, { recursive: true });
+  for (let i = 0; i < 20_050; i++) writeFileSync(join(generated, `f_${i}.txt`), "");
+  writeFileSync(join(generated, "zzz_last.png"), "");
+
+  const result = await index({ offset: "0", limit: "100" });
+  assert.equal(result.truncated, false);
+  assert.equal(result.skippedFolders.length, 0);
+  assert.ok(result.items.some((item) => item.name === "zzz_last.png"));
 });

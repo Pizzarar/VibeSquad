@@ -26,6 +26,7 @@ import {
   toggleFolderSelection,
 } from "../src/darkroomSortLogic.ts";
 import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+import { formatBatchFailures } from "../src/darkroomClient.ts";
 import { indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
 
 const proj = (path, extra = {}) => ({ ...indexMedia([path])[0], ...extra });
@@ -103,13 +104,27 @@ test("filters, counts, search, and folder grouping separate templates and respec
     gen("art/cast/alice.png"),
     gen("art/cast/bob.png", { verdict: "PASS" }),
     gen("art/props/lamp.png", { verdict: "REMOVED" }),
+    gen("art/props/sign.png", { verdict: "REDO" }),
     proj("docs/overview.png"),
     proj("art/hero_template.png"),
   ];
-  const verdicts = { "generated:art/cast/bob.png": "PASS", "generated:art/props/lamp.png": "REMOVED" };
+  const verdicts = {
+    "generated:art/cast/bob.png": "PASS",
+    "generated:art/props/lamp.png": "REMOVED",
+    "generated:art/props/sign.png": "REDO",
+  };
   const deduped = dedupeAssets(items, verdicts);
-  assert.deepEqual(countByFilter(deduped, verdicts), { review: 1, kept: 3, removed: 1, all: 5 });
+  assert.deepEqual(countByFilter(deduped, verdicts), { review: 1, kept: 3, removed: 1, redo: 1, all: 6 });
   assert.equal(classifySortStatus(items[2], verdicts), "removed");
+  assert.equal(classifySortStatus(items[3], verdicts), "redo");
+
+  const redoOnly = filterSortEntries(deduped, verdicts, { filter: "redo" });
+  assert.deepEqual(redoOnly.map((e) => e.asset.name), ["sign.png"]);
+
+  const failureMsg = formatBatchFailures([{ source: "project", path: "art/missing.png", error: "file not found" }], 4);
+  assert.match(failureMsg, /Updated 4/);
+  assert.match(failureMsg, /missing\.png/);
+  assert.equal(formatBatchFailures([]), "");
 
   const reviewOnly = filterSortEntries(deduped, verdicts, { filter: "review" });
   assert.deepEqual(reviewOnly.map((e) => e.asset.name), ["alice.png"]);
