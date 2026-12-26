@@ -542,18 +542,18 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   return { ran: true, ok: true, committed: await git(wt, ["rev-parse", "HEAD"]) };
 }
 
-const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
+export const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
 export const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
 
 /** Pending (uncommitted) sheet changes in the worktree: changed row count vs HEAD. */
-async function pendingRows(wt) {
+export async function pendingRows(wt) {
   const r = await runGit(wt, ["diff", "--numstat", "--", SHEET]);
   const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
   return m ? Number(m[1]) : 0;
 }
 
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
-async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
+export async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const pending = await pendingRows(wt);

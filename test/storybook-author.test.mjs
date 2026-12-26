@@ -11,7 +11,9 @@ import {
   assertSafeDataFile,
   authorFor,
   validateAuthorPayload,
+  writeJsonAtomic,
 } from "../server/storybook/author.mjs";
+import { marksFor } from "../server/storybook/marks.mjs";
 import { handleStorybookAuthorRoute } from "../server/storybook/api.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { localTokenHeaders } from "../server/local-token.mjs";
@@ -84,6 +86,8 @@ test("validateAuthorPayload: strict schema, bounds, and prototype-pollution reje
     validateAuthorPayload({ action: "line-remove", target: "quest-story", trader: "popper", id: "popper_1" }),
     { action: "line-remove", target: "quest-story", trader: "popper", id: "popper_1" },
   );
+  const sha = "a".repeat(40);
+  assert.deepEqual(validateAuthorPayload({ action: "undo", commit: sha }), { action: "undo", commit: sha });
 
   // Invalid payloads throw MarkError(400).
   const bad = [
@@ -113,6 +117,11 @@ test("validateAuthorPayload: strict schema, bounds, and prototype-pollution reje
     { action: "line-remove", target: "other", speaker: "popper", key: "wary" },
     { action: "line-remove", target: "relation", trader: "popper", id: "popper_1" },
     { action: "line-remove", target: "quest-story", speaker: "popper", key: "wary" },
+    { action: "undo" },
+    { action: "undo", commit: "not-a-sha" },
+    { action: "undo", commit: "a".repeat(39) },
+    { action: "undo", commit: "A".repeat(40) },
+    { action: "undo", commit: "a".repeat(40), extra: true },
   ];
   for (const b of bad) {
     assert.throws(() => validateAuthorPayload(b), (e) => e.status === 400, `expected 400 for ${JSON.stringify(b)}`);
@@ -418,6 +427,236 @@ test("HTTP POST /api/storybook/:project/author: owner-only 403, 405, 404, protot
     assert.equal(ok.json.file, "data/trader_relations.json");
     assert.ok(!ok.body.includes(fake.root), "no host path in response");
     assert.equal(git(fake.clone, "status", "--porcelain"), "", "main checkout untouched");
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(() => r()));
+    if (savedHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = savedHome;
+    if (savedIgnore === undefined) delete process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
+    else process.env.VIBESQUAD_IGNORE_HOME_TEAMS = savedIgnore;
+    fake.cleanup();
+  }
+}));
+
+test("S1: pending mark + remove line commits mark first and reports lost mark", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const toolScript = `import sys, json, csv
+def load_rows():
+  with open("docs/review/text_review.csv", "r", encoding="utf-8-sig", newline="") as f:
+    return list(csv.reader(f))
+def save_rows(rows):
+  with open("docs/review/text_review.csv", "w", encoding="utf-8-sig", newline="") as f:
+    w = csv.writer(f, lineterminator="\\n")
+    w.writerows(rows)
+if "--check" in sys.argv:
+  sys.exit(0)
+if "--write" in sys.argv:
+  with open("data/questlines.json", "r", encoding="utf-8") as f:
+    ql = json.load(f)
+  live = {s["id"] for v in ql.get("questlines", {}).values() for s in v.get("steps", [])}
+  rows = load_rows()
+  hdr = rows[0]
+  id_i = hdr.index("id")
+  kept = [hdr] + [r for r in rows[1:] if not r[id_i] or r[id_i] in live]
+  save_rows(kept)
+  with open("docs/review/TEXT_REVIEW.md", "w", encoding="utf-8") as f:
+    f.write(f"live={len(live)}\\n")
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript, "docs/review/TEXT_REVIEW.md": "live=3\n" });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const opts = { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root], autoCommitMs: 0 };
+    const marks = marksFor(fake.clone, opts);
+    const author = authorFor(fake.clone, opts);
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    // Leave a pending owner mark on popper_2's story line.
+    const setRes = await marks.set([{
+      target: {
+        file: "data/questlines.json",
+        data_path: JSON.stringify(["questlines", "popper", "steps", 1, "story"]),
+        where_seen: "",
+        line: "12",
+        seen: "Bring thirty casings,\nand \"he'll\" know you.",
+      },
+      action: "redo",
+      note: "tighten this line",
+    }]);
+    assert.equal(setRes.pending, 1);
+
+    // Remove popper_2 via author API: pending mark must be committed first in its own commit, AND lostMarks must report it.
+    const res = await author.mutate({ action: "quest-step-remove", trader: "popper", id: "popper_2" });
+    assert.ok(res.marksCommitted?.committed, "pending mark committed first");
+    assert.match(res.marksCommitted.subject, /^storybook review /);
+    assert.equal(res.lostCount, 1, "reports the dropped mark");
+    assert.equal(res.lostMarks[0].status, "NEEDS-REWRITE");
+    assert.equal(res.lostMarks[0].note, "tighten this line");
+    assert.notEqual(res.marksCommitted.committed, res.committed, "separate commits for mark vs author");
+
+    const authorBody = git(wt, "show", "-s", "--format=%b", res.committed);
+    assert.match(authorBody, /WARNING: 1 mark\(s\) did not survive/);
+    assert.equal(git(wt, "status", "--porcelain"), "", "worktree clean after both commits");
+
+    // The marks commit itself still preserves the owner's mark in history.
+    const markCsv = git(wt, "show", `${res.marksCommitted.committed}:docs/review/text_review.csv`);
+    assert.match(markCsv, /tighten this line/);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("S2: writeJsonAtomic writes via temp+rename and cleans up temp file on error", () => {
+  const fake = makeFakeRepo();
+  try {
+    const dir = path.join(fake.root, "atomic");
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(dir, "sample.json");
+    writeJsonAtomic(target, { ok: true, count: 1 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { ok: true, count: 1 });
+    assert.deepEqual(fs.readdirSync(dir), ["sample.json"], "no leftover temp file after success");
+
+    // Failing rename (target is an existing directory) must throw and remove its temp file.
+    const badTarget = path.join(dir, "is-a-dir");
+    fs.mkdirSync(badTarget);
+    assert.throws(() => writeJsonAtomic(badTarget, { fail: true }));
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["is-a-dir", "sample.json"], "temp file cleaned up on error");
+  } finally {
+    fake.cleanup();
+  }
+});
+
+test("S3: dirty target data file is refused with 409 and untouched", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    await api.mutate({ action: "line-add", speaker: "popper", key: "seed", text: "Seed." });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+    const qlPath = path.join(wt, "data/questlines.json");
+    const dirtyContent = fs.readFileSync(qlPath, "utf8") + "\n";
+    fs.writeFileSync(qlPath, dirtyContent, "utf8");
+
+    await assert.rejects(
+      api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_3", title: "Blocked" }),
+      (e) => e.status === 409 && /already has unsaved changes/i.test(e.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore, "no commit created");
+    assert.equal(fs.readFileSync(qlPath, "utf8"), dirtyContent, "existing dirty edit preserved");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("S4: worktree switched off expected storybook/review-* branch is refused with 409", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    await api.mutate({ action: "line-add", speaker: "popper", key: "seed", text: "Seed." });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    // Detach HEAD on the review worktree.
+    const head = git(wt, "rev-parse", "HEAD");
+    git(wt, "checkout", "-q", "--detach", head);
+    await assert.rejects(
+      api.mutate({ action: "line-add", speaker: "popper", key: "nope", text: "Nope." }),
+      (e) => e.status === 409 && /switched away|detached|is not on storybook\/review-/i.test(e.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD"), head, "nothing committed while detached");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("S5: undo reverts author HEAD via new commit, rejects stale/non-author commits with 409 and non-owner with 403", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const savedHome = process.env.VIBESQUAD_HOME;
+  const savedIgnore = process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
+  const home = path.join(fake.root, "vs-home");
+  const root = path.join(fake.root, "vs-root");
+  const wtRoot = path.join(fake.root, "wt");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "teams.json"), JSON.stringify({ teams: [{ id: "efi", name: "Game", paths: [fake.clone], lanes: [] }] }));
+  process.env.VIBESQUAD_HOME = home;
+  process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+  getLocalToken();
+
+  const teams = [{ id: "efi", paths: ["fake-proj"] }];
+  const resolvePath = (p) => (p === "fake-proj" ? fake.clone : null);
+  const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+  const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+  const mw = createVibesquadMiddleware(root, {
+    storybook: {
+      teams,
+      resolvePath,
+      allowedGitRoots: [fake.root],
+      authorFor: (repo, opts) => authorFor(repo, { ...opts, now: NOW, managedPath: wtPathFor(wtRoot) }),
+    },
+  });
+  const srv = http.createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end("no"); }));
+  const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
+  const call = (body, headers = {}) => new Promise((resolve, reject) => {
+    const s = JSON.stringify(body);
+    const rq = http.request({
+      host: "127.0.0.1", port, method: "POST", path: "/api/storybook/efi/author",
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(s), ...headers },
+    }, (res) => {
+      let b = "";
+      res.on("data", (c) => { b += c; });
+      res.on("end", () => resolve({ status: res.statusCode, json: (() => { try { return JSON.parse(b); } catch { return null; } })() }));
+    });
+    rq.on("error", reject);
+    rq.write(s);
+    rq.end();
+  });
+
+  try {
+    // Happy path: add step, then undo via new revert commit (history never reset).
+    const added = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_3", title: "Temp", story: "Temporary." });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8")).questlines.popper.steps.map((s) => s.id), ["popper_1", "popper_2", "popper_3"]);
+
+    // Non-owner HTTP undo -> 403
+    assert.equal((await call({ action: "undo", commit: added.committed })).status, 403);
+
+    // Stale commit hash -> 409
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: "b".repeat(40) }),
+      (e) => e.status === 409 && /Something else changed since/.test(e.message),
+    );
+
+    // Valid undo via HTTP owner -> 200, creates a new commit (parent is added.committed).
+    const undone = await call({ action: "undo", commit: added.committed }, localTokenHeaders());
+    assert.equal(undone.status, 200);
+    assert.equal(undone.json.action, "undo");
+    assert.equal(undone.json.reverted, added.committed);
+    assert.equal(git(wt, "rev-parse", `${undone.json.committed}^`), added.committed, "revert commit preserves history");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8")).questlines.popper.steps.map((s) => s.id), ["popper_1", "popper_2"]);
+
+    // Double-undo of the undo commit (non-author commit) -> 409
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: undone.json.committed }),
+      (e) => e.status === 409 && /Something else changed since/.test(e.message),
+    );
+
+    // Stale hash pointing to the earlier author commit after undo -> 409
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: added.committed }),
+      (e) => e.status === 409 && /Something else changed since/.test(e.message),
+    );
+
+    // Non-author manual commit on review branch -> 409
+    fs.writeFileSync(path.join(wt, "data/trader_relations.json"), fs.readFileSync(path.join(wt, "data/trader_relations.json"), "utf8"), "utf8");
+    git(wt, "commit", "--allow-empty", "-q", "-m", "manual edit");
+    const manualSha = git(wt, "rev-parse", "HEAD");
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: manualSha }),
+      (e) => e.status === 409 && /Something else changed since/.test(e.message),
+    );
+    assert.equal(git(wt, "status", "--porcelain"), "");
   } finally {
     srv.closeAllConnections?.();
     await new Promise((r) => srv.close(() => r()));

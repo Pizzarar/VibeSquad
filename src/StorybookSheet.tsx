@@ -6,7 +6,7 @@ import {
   checkLabel, cleanTodo, contractTitle, lineChipLabel, enemySheetData, entityFindings, fmtSource, fmtWindow, formatNeverSays, itemSheetData, locationView, plainText,
   type CharacterView, type EntityIndex, type SbEntity, type SbFinding,
 } from "./storybookLogic";
-import { AuthorAddLineForm, ConfirmRemoveButton, MarkButtons, type MarksApi } from "./StorybookMarks";
+import { AuthorAddLineForm, AuthorResultBanner, ConfirmRemoveButton, MarkButtons, type MarksApi } from "./StorybookMarks";
 import { PROGRESS_BUCKET_LABEL, liveLineBucket } from "./storybookProgressLogic";
 import { ProgressBarRow, type ProgressOpenHandler } from "./StorybookProgress";
 import type { ProgressEntry } from "./storybookProgressLogic";
@@ -42,7 +42,7 @@ const BUCKET_CLASS = { ok: "owner-ok", draft: "draft", rewrite: "needs-rewrite",
 /** Chips for contracts read as the player sees them (V9 rendered title), never the raw id (x_fence_sealed_vault). */
 const titled = (renderChip: ChipRenderer): ChipRenderer => (e, label) => renderChip(e, label ?? (e.kind === "contract" ? contractTitle(e) : undefined));
 
-function LineRow({ line, renderChip, onReview, marks }: { line: SbEntity; renderChip: ChipRenderer; onReview: (e: SbEntity) => void; marks?: MarksApi }) {
+function LineRow({ line, renderChip, onReview, marks, ownerSlot }: { line: SbEntity; renderChip: ChipRenderer; onReview: (e: SbEntity) => void; marks?: MarksApi; ownerSlot?: string }) {
   const raw = typeof line.data?.status === "string" && line.data.status ? line.data.status : null;
   const bucket = liveLineBucket(marks ? marks.stateOf(line).kind : "none", raw, line.production);
   const text = cleanTodo(String(line.data?.text ?? line.display));
@@ -57,10 +57,11 @@ function LineRow({ line, renderChip, onReview, marks }: { line: SbEntity; render
         {marks?.author && relSpeaker && relKey && (
           <ConfirmRemoveButton
             label="Remove"
+            confirmText={`Remove line ${relSpeaker}.${relKey}?`}
             title="Remove this line on the review branch"
             disabled={Boolean(marks.authorBusy)}
             testId={`sb-author-remove-line-${line.id}`}
-            onConfirm={() => void marks.author!({ action: "line-remove", target: "relation", speaker: relSpeaker, key: relKey })}
+            onConfirm={() => void marks.author!({ action: "line-remove", target: "relation", speaker: relSpeaker, key: relKey }, ownerSlot)}
           />
         )}
         <button type="button" className="sb-link sb-review-jump" data-testid={`sb-line-review-${line.id}`} onClick={() => onReview(line)}>Review row →</button>
@@ -149,8 +150,9 @@ export function MapSheet({ loc, idx, findings, renderChip, onReview, progress, o
       </SheetSection>
 
       <SheetSection title="Text lines" n={v.lines.length}>
-        {v.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} />)}
+        {v.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} ownerSlot={`loc:${loc.id}`} />)}
       </SheetSection>
+      <AuthorResultBanner m={marks} match={(s) => s === `loc:${loc.id}`} />
 
       <SheetFindings findings={ownFindings} />
     </article>
@@ -184,18 +186,30 @@ function AddCharacterForm({ busy, onSave, onCancel }: {
   return (
     <form className="sb-author-form" data-testid="sb-author-add-char-form" onSubmit={(ev) => void submit(ev)} onKeyDown={(ev) => ev.stopPropagation()}>
       <div className="sb-author-fields">
-        <select className="sb-mark-input sb-author-input" aria-label="Character kind" value={kind} onChange={(ev) => setKind(ev.target.value as "trader" | "squad")} disabled={busy}>
-          <option value="trader">trader</option>
-          <option value="squad">squad</option>
-        </select>
-        <input className="sb-mark-input sb-author-input" aria-label="Character id" placeholder="Character id (e.g. scout)" value={id} onChange={(ev) => setId(ev.target.value)} disabled={busy} autoFocus />
-        <input className="sb-mark-input sb-author-input" aria-label="Display name" placeholder="Display name" value={displayName} onChange={(ev) => setDisplayName(ev.target.value)} disabled={busy} />
+        <label className="sb-author-field">
+          <span className="sb-author-label">Character type</span>
+          <select className="sb-mark-input sb-author-input" aria-label="Character kind" value={kind} onChange={(ev) => setKind(ev.target.value as "trader" | "squad")} disabled={busy}>
+            <option value="trader">Trader</option>
+            <option value="squad">Squad member</option>
+          </select>
+        </label>
+        <label className="sb-author-field">
+          <span className="sb-author-label">Character ID <span className="sb-author-hint">a-z, 0-9, _ or -</span></span>
+          <input className="sb-mark-input sb-author-input" aria-label="Character id" placeholder="e.g. scout" value={id} onChange={(ev) => setId(ev.target.value)} disabled={busy} autoFocus />
+        </label>
+        <label className="sb-author-field">
+          <span className="sb-author-label">Display name</span>
+          <input className="sb-mark-input sb-author-input" aria-label="Display name" placeholder="Shown in the game" value={displayName} onChange={(ev) => setDisplayName(ev.target.value)} disabled={busy} />
+        </label>
       </div>
-      <textarea className="sb-mark-input sb-author-textarea" aria-label="Short description" placeholder="Description (optional)" rows={2} value={description} onChange={(ev) => setDescription(ev.target.value)} disabled={busy} />
+      <label className="sb-author-field">
+        <span className="sb-author-label">Description <span className="sb-author-hint">optional</span></span>
+        <textarea className="sb-mark-input sb-author-textarea" aria-label="Short description" placeholder="Short bio or role" rows={2} value={description} onChange={(ev) => setDescription(ev.target.value)} disabled={busy} />
+      </label>
       {localErr && <span className="sb-marksbar-err" role="alert">{localErr}</span>}
       <div className="sb-author-row-btns">
-        <button type="submit" className="sb-mbtn sb-mbtn-save" disabled={busy}>{busy ? "Saving…" : "Save character"}</button>
-        <button type="button" className="sb-mbtn" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="submit" className="sb-mbtn sb-mbtn-save sb-author-btn" disabled={busy}>{busy ? "Saving…" : "Save character"}</button>
+        <button type="button" className="sb-mbtn sb-author-btn" disabled={busy} onClick={onCancel}>Cancel</button>
       </div>
     </form>
   );
@@ -249,7 +263,7 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
       {addCharOpen && marks?.author && (
         <AddCharacterForm
           busy={marks.authorBusy}
-          onSave={async (p) => Boolean(await marks.author!(p))}
+          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`))}
           onCancel={() => setAddCharOpen(false)}
         />
       )}
@@ -258,10 +272,11 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
           defaultSpeaker={speakerId}
           lockSpeaker
           busy={marks.authorBusy}
-          onSave={async (p) => Boolean(await marks.author!(p))}
+          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`))}
           onCancel={() => setAddLineOpen(false)}
         />
       )}
+      <AuthorResultBanner m={marks} match={(s) => s === `char:${ch.id}`} />
       {progress && <ProgressBarRow entry={progress} onOpen={onProgress} compact testId={`sb-sheet-progress-${ch.id}`} />}
 
       {ch.card ? (
@@ -298,7 +313,7 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
       )}
 
       <SheetSection title="Lines" n={ch.lines.length}>
-        {ch.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} />)}
+        {ch.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} ownerSlot={`char:${ch.id}`} />)}
       </SheetSection>
 
       <SheetFindings findings={ownFindings} />
@@ -364,9 +379,10 @@ export function EnemySheet({ enemy, idx, findings, renderChip, onReview, progres
 
       {s.lines.length > 0 && (
         <SheetSection title="Text lines" n={s.lines.length}>
-          {s.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} />)}
+          {s.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} ownerSlot={`enemy:${enemy.id}`} />)}
         </SheetSection>
       )}
+      <AuthorResultBanner m={marks} match={(slot) => slot === `enemy:${enemy.id}`} />
 
       <SheetFindings findings={s.findings} />
     </article>
@@ -426,9 +442,10 @@ export function ItemSheet({ item, idx, findings, renderChip, onReview, progress,
 
       {s.lines.length > 0 && (
         <SheetSection title="Text lines" n={s.lines.length}>
-          {s.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} />)}
+          {s.lines.map((l) => <LineRow key={l.id} line={l} renderChip={renderChip} onReview={onReview} marks={marks} ownerSlot={`item:${item.id}`} />)}
         </SheetSection>
       )}
+      <AuthorResultBanner m={marks} match={(slot) => slot === `item:${item.id}`} />
 
       <SheetFindings findings={s.findings} />
     </article>

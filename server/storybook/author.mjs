@@ -1,6 +1,7 @@
 // Storybook authoring mutations on the linked review worktree + storybook/review-* branch.
 // Reuses the hardened repo/worktree/git-safety, confinement, tool-runner, and rollback helpers from marks.mjs.
 // Never touches the main checkout. Never pushes. Enforces strict payload validation (no prototype pollution).
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,12 +9,17 @@ import {
   APPLY_TOOL_TIMEOUT_MS,
   MarkError,
   REVIEW_DIR,
+  SHEET,
   assertNoGitRedirections,
   assertSafeRepo,
+  commitIn,
   ensureSession,
   git,
   hasReviewTool,
+  listMarks,
   locked,
+  pendingRows,
+  readSheet,
   resolveInsideWorktree,
   rollbackWorktree,
   runReviewTool,
@@ -52,7 +58,12 @@ export const AUTHOR_ACTIONS = new Set([
   "character-add",
   "line-add",
   "line-remove",
+  "undo",
 ]);
+
+const NON_UNDO_ACTIONS = new Set([...AUTHOR_ACTIONS].filter((a) => a !== "undo"));
+const SHA40_RE = /^[0-9a-f]{40}$/;
+const STALE_UNDO_MSG = "Something else changed since, so this can't be undone here.";
 
 const sameReal = (a, b) => (process.platform === "win32" ? String(a).toLowerCase() === String(b).toLowerCase() : a === b);
 
@@ -162,6 +173,7 @@ const ACTION_KEYS = {
   "character-add": new Set(["action", "kind", "id", "displayName", "description"]),
   "line-add": new Set(["action", "speaker", "key", "text"]),
   "line-remove": new Set(["action", "target", "speaker", "key", "trader", "id"]),
+  undo: new Set(["action", "commit"]),
 };
 
 /** Strictly validate and normalize an author mutation payload. Throws MarkError(400) on invalid input. */
@@ -228,6 +240,13 @@ export function validateAuthorPayload(raw) {
       }
       throw new MarkError('target must be "relation" or "quest-story"', 400);
     }
+    case "undo": {
+      const commit = p.commit;
+      if (typeof commit !== "string" || !SHA40_RE.test(commit)) {
+        throw new MarkError("commit must be a 40-character lowercase hex commit hash", 400);
+      }
+      return { action, commit };
+    }
     default:
       throw new MarkError(`Unknown action: ${action}`, 400);
   }
@@ -285,8 +304,80 @@ function readJsonChecked(wt, rel) {
   return { full, doc };
 }
 
-function writeJsonAtomic(full, doc) {
-  fs.writeFileSync(full, JSON.stringify(doc, null, 2) + "\n", "utf8");
+export function writeJsonAtomic(full, doc) {
+  const dir = path.dirname(full);
+  const base = path.basename(full);
+  const tmp = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const data = JSON.stringify(doc, null, 2) + "\n";
+  try {
+    fs.writeFileSync(tmp, data, { encoding: "utf8", mode: 0o644, flag: "wx" });
+    fs.renameSync(tmp, full);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore cleanup errors */ }
+    throw err;
+  }
+}
+
+/** Verify HEAD is still the expected storybook/review-* branch (never detached, never another branch). */
+async function assertOnReviewBranch(wt, expectedBranch) {
+  if (typeof expectedBranch !== "string" || !expectedBranch.startsWith("storybook/review-")) {
+    throw new MarkError("Refusing to commit outside a storybook/review-* branch.", 409);
+  }
+  const r = await runGit(wt, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const curBranch = r.ok ? r.out.trim() : "";
+  if (curBranch !== expectedBranch) {
+    throw new MarkError(`Review worktree switched away from ${expectedBranch} (now on ${curBranch || "detached HEAD"}). Nothing was committed.`, 409);
+  }
+}
+
+/** Verify a docs/review/* path stays inside the worktree with no traversal or symlink segments. */
+function assertSafeReviewPath(wt, rel) {
+  if (typeof rel !== "string" || !rel.startsWith(`${REVIEW_DIR}/`)) {
+    throw new MarkError("Refusing to touch a path outside docs/review/.", 403);
+  }
+  if (path.isAbsolute(rel) || rel.includes("\\") || rel.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new MarkError("Invalid review path.", 403);
+  }
+  const realRoot = fs.realpathSync.native(path.resolve(wt));
+  const parts = rel.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const cur = path.join(realRoot, ...parts.slice(0, i + 1));
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new MarkError(`Review path ${rel} contains a symlink and cannot be written safely`, 403);
+    }
+    if (!sameReal(fs.realpathSync.native(cur), cur)) {
+      throw new MarkError(`Review path ${rel} escapes the review worktree`, 403);
+    }
+  }
+  const full = path.join(realRoot, ...parts);
+  if (!full.startsWith(realRoot + path.sep)) {
+    throw new MarkError(`Review path ${rel} escapes the review worktree`, 403);
+  }
+  return full;
+}
+
+function readMarksIfPresent(wt) {
+  const full = resolveInsideWorktree(wt, SHEET);
+  if (!full) return { exists: false, marks: [] };
+  const st = fs.lstatSync(full, { throwIfNoEntry: false });
+  if (!st) return { exists: false, marks: [] };
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new MarkError(`${SHEET} is not a regular file in the review worktree`, 403);
+  }
+  return { exists: true, marks: listMarks(readSheet(wt)) };
+}
+
+function formatLostMarks(lost) {
+  return lost.map((m) => ({
+    file: m.file,
+    line: m.line,
+    data_path: m.data_path,
+    status: m.status,
+    ...(m.note ? { note: m.note } : {}),
+    ...(m.rewrite ? { rewrite: m.rewrite } : {}),
+  }));
 }
 
 function targetFileFor(cmd) {
@@ -525,10 +616,27 @@ function applyMutation(wt, cmd) {
 async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  await assertOnReviewBranch(wt, branch);
 
   const relFile = targetFileFor(cmd);
   // Pre-check target path confinement before snapshotting or mutating anything.
   assertSafeDataFile(wt, relFile);
+
+  // S3: refuse if the target data file already has uncommitted changes instead of committing them under the author subject.
+  const initialStatus = await statusEntries(wt);
+  if (initialStatus.some((e) => e.file === relFile)) {
+    throw new MarkError(`${relFile} already has unsaved changes in the review worktree. Save or discard them before making this change.`, 409);
+  }
+
+  // S1: commit pending owner marks first through commitIn so they are never swept into the author commit or lost silently.
+  let marksCommitted = null;
+  if ((await pendingRows(wt)) > 0) {
+    await assertOnReviewBranch(wt, branch);
+    const mc = await commitIn(wt, branch, { reason: "committed before authoring edit", expectedCommonDir });
+    if (mc?.committed) {
+      marksCommitted = { committed: mc.committed, subject: mc.subject, lost: mc.lost ?? 0 };
+    }
+  }
 
   const headBefore = await git(wt, ["rev-parse", "HEAD"]);
   const preStatus = await statusEntries(wt);
@@ -541,6 +649,8 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   }
   const targetFull = resolveInsideWorktree(wt, relFile);
   if (targetFull && !savedBuffers.has(relFile)) savedBuffers.set(relFile, fs.readFileSync(targetFull));
+
+  const marksSnapBefore = readMarksIfPresent(wt);
 
   try {
     const mutated = applyMutation(wt, cmd);
@@ -558,6 +668,16 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       }
     }
 
+    // S1: check whether any owner marks vanished after applying the edit + review_pack --write.
+    let lostMarks = [];
+    if (marksSnapBefore.marks.length > 0) {
+      const marksSnapAfter = readMarksIfPresent(wt);
+      const rawLost = marksSnapBefore.marks.filter(
+        (m) => !marksSnapAfter.marks.some((a) => a.key === m.key && a.status === m.status),
+      );
+      lostMarks = formatLostMarks(rawLost);
+    }
+
     const postStatus = await statusEntries(wt);
     const toCommit = [...new Set(
       postStatus
@@ -570,6 +690,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
 
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
+    await assertOnReviewBranch(wt, branch);
     await git(wt, ["add", "--", ...toCommit]);
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
       throw new MarkError("Nothing changed to commit.", 409);
@@ -584,7 +705,11 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
         : reviewPackState === "missing"
           ? "review_pack --write NOT run (python not found)."
           : "No tools/review_pack.py present in repository.",
-    ].join("\n");
+      lostMarks.length
+        ? `WARNING: ${lostMarks.length} mark(s) did not survive this edit: ${lostMarks.slice(0, 5).map((m) => `${m.file}:${m.line} ${m.data_path} (${m.status})`).join("; ")}`
+        : "",
+    ].filter(Boolean).join("\n");
+    await assertOnReviewBranch(wt, branch);
     await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
     const committed = await git(wt, ["rev-parse", "HEAD"]);
     return {
@@ -596,6 +721,130 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       files: toCommit,
       reviewPack: reviewPackState,
       result: mutated.result,
+      ...(marksCommitted ? { marksCommitted } : {}),
+      ...(lostMarks.length ? { lostMarks, lostCount: lostMarks.length } : {}),
+    };
+  } catch (err) {
+    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    throw err;
+  }
+}
+
+/**
+ * S5: One-step undo for an authoring commit. Only allowed when targetCommit is still HEAD of the review branch and was
+ * produced by the author path (single-parent, storybook author subject, valid Authoring action body, allowed files only).
+ * Restores data via a new revert commit — never resets or rewrites history.
+ */
+async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) {
+  const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  await assertOnReviewBranch(wt, branch);
+
+  const head = await git(wt, ["rev-parse", "HEAD"]);
+  if (head !== targetCommit) {
+    throw new MarkError(STALE_UNDO_MSG, 409);
+  }
+
+  // Must be a single-parent commit (never undo root or merge commits).
+  const parentsLine = await git(wt, ["rev-list", "--parents", "-n", "1", targetCommit]);
+  const parentTokens = parentsLine.split(/\s+/).filter(Boolean);
+  if (parentTokens.length !== 2 || parentTokens[0] !== targetCommit) {
+    throw new MarkError(STALE_UNDO_MSG, 409);
+  }
+  const parent = parentTokens[1];
+
+  // Must be an author commit created by authorIn.
+  const subjectRaw = await git(wt, ["show", "-s", "--format=%s", targetCommit]);
+  const bodyRaw = await git(wt, ["show", "-s", "--format=%b", targetCommit]);
+  const subjMatch = /^storybook author [^\s:]+:\s*(.+)$/.exec(subjectRaw);
+  const actionMatch = /^Authoring action:\s*([a-z0-9-]+)\s*$/m.exec(bodyRaw);
+  if (!subjMatch || !actionMatch || !NON_UNDO_ACTIONS.has(actionMatch[1])) {
+    throw new MarkError(STALE_UNDO_MSG, 409);
+  }
+  const origSummary = subjMatch[1].trim();
+  const origAction = actionMatch[1];
+
+  // Every touched file must be in the fixed data allowlist or docs/review/.
+  const touchedRaw = await git(wt, ["diff-tree", "--no-commit-id", "--name-only", "-r", targetCommit]);
+  const touched = touchedRaw.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!touched.length) {
+    throw new MarkError(STALE_UNDO_MSG, 409);
+  }
+  for (const f of touched) {
+    if (!ALLOWED_DATA_FILES.has(f) && !f.startsWith(`${REVIEW_DIR}/`)) {
+      throw new MarkError(STALE_UNDO_MSG, 409);
+    }
+    if (ALLOWED_DATA_FILES.has(f)) assertSafeDataFile(wt, f);
+    else assertSafeReviewPath(wt, f);
+  }
+
+  // Refuse if there are pending marks or unsaved edits on any file being reverted.
+  if ((await pendingRows(wt)) > 0) {
+    throw new MarkError("Save your pending marks first before undoing this change.", 409);
+  }
+  const preStatus = await statusEntries(wt);
+  const dirtyFiles = new Set(preStatus.map((e) => e.file));
+  for (const f of touched) {
+    if (dirtyFiles.has(f)) {
+      throw new MarkError(`${f} already has unsaved changes in the review worktree. Save or discard them before undoing.`, 409);
+    }
+  }
+
+  const headBefore = head;
+  const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
+  const savedBuffers = new Map();
+  for (const { xy, file } of preStatus) {
+    if (xy === "??") continue;
+    const full = resolveInsideWorktree(wt, file);
+    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+  }
+  for (const f of touched) {
+    if (savedBuffers.has(f)) continue;
+    const full = resolveInsideWorktree(wt, f);
+    if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
+      savedBuffers.set(f, fs.readFileSync(full));
+    }
+  }
+
+  try {
+    for (const f of touched) {
+      const existsInParent = (await runGit(wt, ["cat-file", "-e", `${parent}:${f}`])).ok;
+      if (existsInParent) {
+        await git(wt, ["checkout", parent, "--", f]);
+      } else {
+        const full = assertSafeReviewPath(wt, f);
+        fs.rmSync(full, { force: true });
+        await runGit(wt, ["rm", "--cached", "--ignore-unmatch", "--", f]);
+      }
+    }
+
+    const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
+    assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
+    await assertOnReviewBranch(wt, branch);
+    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+      throw new MarkError("Nothing changed to undo.", 409);
+    }
+
+    const undoSubject = `storybook undo ${branch.replace(/^storybook\/review-/, "")}: ${origSummary}`;
+    const undoBody = [
+      `Reverted authoring commit ${targetCommit}`,
+      `Original action: ${origAction}`,
+      `Changed files: ${touched.join(", ")}`,
+    ].join("\n");
+    await assertOnReviewBranch(wt, branch);
+    await git(wt, ["commit", "-q", "-m", undoSubject, "-m", undoBody]);
+    const committed = await git(wt, ["rev-parse", "HEAD"]);
+    const dataFiles = touched.filter((f) => ALLOWED_DATA_FILES.has(f));
+    return {
+      branch,
+      committed,
+      reverted: targetCommit,
+      subject: undoSubject,
+      action: "undo",
+      file: dataFiles[0] ?? touched[0],
+      files: touched,
+      reviewPack: "reverted",
+      result: { reverted: targetCommit, originalAction: origAction },
     };
   } catch (err) {
     await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
@@ -605,7 +854,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
 
 /**
  * Authoring API core, bound to one project repo. Serialized with the same per-repo lock as marksFor.
- *   mutate(payload) -> {branch, committed, subject, action, file, files, reviewPack, result}
+ *   mutate(payload) -> {branch, committed, subject, action, file, files, reviewPack, result, marksCommitted?, lostMarks?, lostCount?, reverted?}
  */
 export function authorFor(
   repo,
@@ -622,6 +871,11 @@ export function authorFor(
       }
       return locked(repo, async () => {
         const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+        if (cmd.action === "undo") {
+          const ses = await ensureSession(repo, { ...o, now: now(), create: false });
+          if (!ses.path) throw new MarkError(STALE_UNDO_MSG, 409);
+          return undoAuthorIn(ses.path, ses.branch, cmd.commit, repoInfo.commonDirReal);
+        }
         const ses = await ensureSession(repo, { ...o, now: now(), create: true });
         return authorIn(ses.path, ses.branch, cmd, toolOpts, repoInfo.commonDirReal);
       });

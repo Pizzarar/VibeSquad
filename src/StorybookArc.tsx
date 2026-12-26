@@ -1,8 +1,8 @@
 // Storybook V5 (docs/PLAN_STORYBOOK_V2.md): per-trader story column + one play-order list, inside the Quests tab.
 // Data is snap.arc from server/storybook/unlocks.mjs; this file only renders it. No Mermaid timeline (apostrophes, tall).
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { cleanTodo, partitionPlayOrder, playItemLabel, type EntityIndex, type SbArc, type SbArcGate, type SbEntity, type SbPlayItem } from "./storybookLogic";
-import { ConfirmRemoveButton, type MarksApi } from "./StorybookMarks";
+import { AuthorResultBanner, ConfirmRemoveButton, type MarksApi } from "./StorybookMarks";
 import type { AuthorTask } from "./storybookMarksLogic";
 
 export type ArcProps = {
@@ -109,27 +109,42 @@ function AddStepForm({ trader, busy, onSave, onCancel }: {
   return (
     <form className="sb-author-form" data-testid={`sb-author-add-step-form-${trader}`} onSubmit={(ev) => void submit(ev)} onKeyDown={(ev) => ev.stopPropagation()}>
       <div className="sb-author-fields">
-        <input className="sb-mark-input sb-author-input" aria-label="Step id" placeholder="Step id (e.g. trader_3)" value={id} onChange={(ev) => setId(ev.target.value)} disabled={busy} autoFocus />
-        <input className="sb-mark-input sb-author-input" aria-label="Step title" placeholder="Step title" value={title} onChange={(ev) => setTitle(ev.target.value)} disabled={busy} />
+        <label className="sb-author-field">
+          <span className="sb-author-label">Step ID <span className="sb-author-hint">a-z, 0-9, _ or -</span></span>
+          <input className="sb-mark-input sb-author-input" aria-label="Step id" placeholder="e.g. trader_3" value={id} onChange={(ev) => setId(ev.target.value)} disabled={busy} autoFocus />
+        </label>
+        <label className="sb-author-field">
+          <span className="sb-author-label">Title</span>
+          <input className="sb-mark-input sb-author-input" aria-label="Step title" placeholder="Short quest step title" value={title} onChange={(ev) => setTitle(ev.target.value)} disabled={busy} />
+        </label>
       </div>
-      <textarea className="sb-mark-input sb-author-textarea" aria-label="Step story text" placeholder="Story dialogue (optional)" rows={2} value={story} onChange={(ev) => setStory(ev.target.value)} disabled={busy} />
+      <label className="sb-author-field">
+        <span className="sb-author-label">Story line <span className="sb-author-hint">optional</span></span>
+        <textarea className="sb-mark-input sb-author-textarea" aria-label="Step story text" placeholder="Optional dialogue spoken for this step" rows={2} value={story} onChange={(ev) => setStory(ev.target.value)} disabled={busy} />
+      </label>
       <div className="sb-author-fields">
-        <select className="sb-mark-input sb-author-input" aria-label="Task type" value={taskType} onChange={(ev) => setTaskType(ev.target.value as "" | AuthorTask["type"])} disabled={busy}>
-          <option value="">No task</option>
-          <option value="deliver">deliver</option>
-          <option value="kill">kill</option>
-          <option value="extract">extract</option>
-          <option value="reach">reach</option>
-          <option value="other">other</option>
-        </select>
+        <label className="sb-author-field">
+          <span className="sb-author-label">Task type</span>
+          <select className="sb-mark-input sb-author-input" aria-label="Task type" value={taskType} onChange={(ev) => setTaskType(ev.target.value as "" | AuthorTask["type"])} disabled={busy}>
+            <option value="">No task</option>
+            <option value="deliver">Deliver item</option>
+            <option value="kill">Defeat enemy</option>
+            <option value="extract">Extract safely</option>
+            <option value="reach">Reach location</option>
+            <option value="other">Other objective</option>
+          </select>
+        </label>
         {taskType && (
-          <input className="sb-mark-input sb-author-input sb-author-qty" aria-label="Task quantity" type="number" min={1} max={1000000} placeholder="Qty" value={qty} onChange={(ev) => setQty(ev.target.value)} disabled={busy} />
+          <label className="sb-author-field sb-author-qty">
+            <span className="sb-author-label">Quantity</span>
+            <input className="sb-mark-input sb-author-input" aria-label="Task quantity" type="number" min={1} max={1000000} placeholder="1" value={qty} onChange={(ev) => setQty(ev.target.value)} disabled={busy} />
+          </label>
         )}
       </div>
       {localErr && <span className="sb-marksbar-err" role="alert">{localErr}</span>}
       <div className="sb-author-row-btns">
-        <button type="submit" className="sb-mbtn sb-mbtn-save" disabled={busy}>{busy ? "Saving…" : "Save step"}</button>
-        <button type="button" className="sb-mbtn" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="submit" className="sb-mbtn sb-mbtn-save sb-author-btn" disabled={busy}>{busy ? "Saving…" : "Save step"}</button>
+        <button type="button" className="sb-mbtn sb-author-btn" disabled={busy} onClick={onCancel}>Cancel</button>
       </div>
     </form>
   );
@@ -138,8 +153,21 @@ function AddStepForm({ trader, busy, onSave, onCancel }: {
 export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, marks }: ArcProps & { mode: "arcs" | "order" }) {
   const byTrader = useMemo(() => (arc?.arcs ?? []).filter((a) => a.steps.length || a.reactions.length), [arc]);
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
+  const stepRefs = useRef<Record<string, HTMLLIElement | null>>({});
   const playPart = useMemo(() => (arc ? partitionPlayOrder(arc, idx) : null), [arc, idx]);
   const [addingFor, setAddingFor] = useState<string | null>(null);
+  const [movedStep, setMovedStep] = useState<{ id: string; n: number } | null>(null);
+  useEffect(() => {
+    if (!movedStep) return;
+    const el = stepRefs.current[movedStep.id];
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.classList.remove("sb-flash");
+    void el.offsetWidth;
+    el.classList.add("sb-flash");
+    const timer = setTimeout(() => el.classList.remove("sb-flash"), 1800);
+    return () => clearTimeout(timer);
+  }, [movedStep, arc]);
   const canAuthor = Boolean(marks?.author);
   const authorBusy = Boolean(marks?.authorBusy);
   if (!arc) return <p className="sb-empty">No arc data in this snapshot.</p>;
@@ -155,10 +183,11 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
         {canAuthor && field === "story" && stepMeta && (
           <ConfirmRemoveButton
             label="Remove"
+            confirmText={`Clear story line from ${stepMeta.stepId}?`}
             title="Clear this quest step's story line on the review branch"
             disabled={authorBusy}
             testId={`sb-author-remove-story-${stepMeta.stepId}`}
-            onConfirm={() => void marks!.author!({ action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId })}
+            onConfirm={() => void marks!.author!({ action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId }, `step:${stepMeta.stepId}`)}
           />
         )}
         {actions && <div className="sb-arc-actions">{actions(l)}</div>}
@@ -254,39 +283,46 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                 <AddStepForm
                   trader={a.trader}
                   busy={authorBusy}
-                  onSave={async (p) => Boolean(await marks!.author!(p))}
+                  onSave={async (p) => Boolean(await marks!.author!(p, `arc:${a.trader}`))}
                   onCancel={() => setAddingFor(null)}
                 />
               )}
+              <AuthorResultBanner m={marks} match={(s) => s === `arc:${a.trader}`} />
               {batch && batch([...a.steps.flatMap((s) => s.lines.map((l) => l.id)), ...a.reactions].map((id) => idx.get("line", id)).filter((x): x is SbEntity => Boolean(x)), a.display)}
               {!a.level_0 && <div className="sb-arc-gates">Not available at the start (unlock rule not in data).</div>}
               <ol className="sb-arc-steps">
                 {a.steps.map((s, stepIdx) => {
                   const e = idx.get("quest_step", s.id);
+                  const lineCount = s.lines.length;
+                  const removeStepConfirm = lineCount > 0
+                    ? `Remove step ${s.id} and its ${lineCount} line${lineCount === 1 ? "" : "s"}?`
+                    : `Remove step ${s.id}?`;
                   return (
-                    <li key={s.id} className="sb-arc-step">
+                    <li key={s.id} ref={(el) => { stepRefs.current[s.id] = el; }} className="sb-arc-step" data-testid={`sb-arc-step-${s.id}`}>
                       <div className="sb-arc-stephead">
                         <span className="sb-order-pos">{s.index}</span>
                         {e ? chip(e, cleanTodo(e.display)) : s.id}
                         <StepTask e={e} idx={idx} chip={chip} />
                         {canAuthor && (
                           <span className="sb-author-row-btns" data-testid={`sb-author-step-controls-${s.id}`}>
-                            <button type="button" className="sb-mbtn sb-author-btn" aria-label={`Move ${s.id} up`} title="Move step up"
+                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" aria-label={`Move ${s.id} up`} title="Move step up"
                               disabled={authorBusy || stepIdx === 0}
-                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" })}>↑</button>
-                            <button type="button" className="sb-mbtn sb-author-btn" aria-label={`Move ${s.id} down`} title="Move step down"
+                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" }, `step:${s.id}`).then((res) => { if (res) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↑</button>
+                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" aria-label={`Move ${s.id} down`} title="Move step down"
                               disabled={authorBusy || stepIdx === a.steps.length - 1}
-                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" })}>↓</button>
+                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" }, `step:${s.id}`).then((res) => { if (res) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↓</button>
                             <ConfirmRemoveButton
                               label="Remove"
+                              confirmText={removeStepConfirm}
                               title={`Remove quest step ${s.id} on the review branch`}
                               disabled={authorBusy}
                               testId={`sb-author-remove-step-${s.id}`}
-                              onConfirm={() => void marks!.author!({ action: "quest-step-remove", trader: a.trader, id: s.id })}
+                              onConfirm={() => void marks!.author!({ action: "quest-step-remove", trader: a.trader, id: s.id }, `arc:${a.trader}`)}
                             />
                           </span>
                         )}
                       </div>
+                      <AuthorResultBanner m={marks} match={(slot) => slot === `step:${s.id}`} />
                       <Gates gates={s.gates} idx={idx} chip={chip} />
                       {s.lines.map((l) => lineRow(l.id, l.field, { trader: a.trader, stepId: s.id }))}
                     </li>

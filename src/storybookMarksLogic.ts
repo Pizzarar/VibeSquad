@@ -266,20 +266,46 @@ export type AuthorPayload =
   | { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }
   | { action: "line-add"; speaker: string; key: string; text: string }
   | { action: "line-remove"; target?: "relation"; speaker: string; key: string }
-  | { action: "line-remove"; target: "quest-story"; trader: string; id: string };
+  | { action: "line-remove"; target: "quest-story"; trader: string; id: string }
+  | { action: "undo"; commit: string };
+
+export type AuthorLostMark = {
+  file: string;
+  line: string;
+  data_path: string;
+  status: string;
+  note?: string;
+  rewrite?: string;
+};
 
 export type AuthorResult = {
   branch: string;
   committed: string;
+  reverted?: string;
   subject: string;
   action: AuthorPayload["action"];
   file: string;
   files: string[];
-  reviewPack: "ok" | "missing" | "absent";
+  reviewPack: "ok" | "missing" | "absent" | "reverted";
   result: Record<string, unknown>;
+  marksCommitted?: { committed: string; subject?: string; lost?: number };
+  lostMarks?: AuthorLostMark[];
+  lostCount?: number;
 };
 
 export function authorResultSummary(r: AuthorResult | null | undefined): string {
   if (!r?.committed) return "";
-  return `Saved "${r.subject}" on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — main game untouched.`;
+  const short = String(r.committed).slice(0, 8);
+  if (r.action === "undo") {
+    const what = String(r.subject ?? "").replace(/^storybook undo [^\s:]+:\s*/, "");
+    return `Undone "${what || "last change"}" on side branch ${r.branch} (${short}) — main game untouched.`;
+  }
+  const parts = [`Saved "${r.subject}" on side branch ${r.branch} (${short}) — main game untouched.`];
+  if (r.marksCommitted?.committed) {
+    parts.push("Pending marks saved first.");
+  }
+  if (r.lostCount && r.lostCount > 0) {
+    parts.push(`Warning: ${r.lostCount} mark${r.lostCount === 1 ? "" : "s"} did not survive this edit (saved in git history).`);
+  }
+  return parts.join(" ");
 }
