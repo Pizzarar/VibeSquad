@@ -68,8 +68,9 @@ import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LE
 export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT };
 // idea-3051: stamp of a lead rotated at the turn-count threshold (default 80, env VS_LEAD_TURN_HANDOFF).
 export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
-// idea-2880 (owner Dec 19): compact-first is back on for leads (f5aa5b03 had set 0 = never compact). Same life cap as Buddies.
-export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
+// idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
+// Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
+export const LEAD_COMPACT_LIFE_CAP = Infinity;
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
@@ -3224,13 +3225,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "compact-deferred", triggered: false, usedTokens: used };
     }
 
-    // K2c / idea-2880: compaction is the default path. Before each soft stage (flag nudge, 250k packet) a lead whose provider can
-    // compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk the ladder) gets one compaction attempt per
-    // crossing (server/compact-crossing.mjs: re-armed once the meter is back under min(90% of the lowest stage, 75% of the stage
-    // tried), at most LEAD_COMPACT_LIFE_CAP per life). Busy = defer to the next idle upsert. Anything else but a clean "ok" under
-    // the stage threshold (failed, timed out, no boundary, still over, life cap spent) falls through to the unchanged ladder, and
-    // that crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way
-    // is not compacted.
+    // K2c / idea-2880 / idea-3849: compaction is the default path for all leads with no life cap. Before each soft stage (flag
+    // nudge, 250k packet) a lead whose provider can compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk
+    // the ladder) gets one compaction attempt per crossing (server/compact-crossing.mjs: re-armed once the meter is back under
+    // min(90% of the lowest stage, 75% of the stage tried)). Busy = defer to the next idle upsert. Anything else but a clean "ok"
+    // under the stage threshold (failed, timed out, no boundary, still over) falls through to the unchanged ladder, and that
+    // crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way is
+    // not compacted.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
@@ -3609,10 +3610,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
-    // One Chat N1: one-chat leads have no compaction life cap (150k and 250k both compact indefinitely while healthy; crossing
-    // hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped cases still hand off).
+    // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
+    // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !turnRotationDue && !handoffUnderway() && !isDeadForCompact(lead)) {
-      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], pilotLane ? { lifeCap: Infinity } : undefined);
+      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity });
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };

@@ -204,10 +204,10 @@ test("tracker: pre-K2c label (vs.compacted-at only) reads as one attempt at the 
 
 // ---- lead ladder ----
 
-// idea-2880 (owner Dec 19): compact-first is back on for leads; f5aa5b03 had set the lead life cap to 0 (never compact).
-test("idea-2880: the lead tracker uses the default compact life cap (5), not 0", () => {
-  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
-  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+// idea-3849: leads have no compaction life cap (Infinity); Buddies keep COMPACT_LIFE_CAP (5).
+test("idea-3849: the lead tracker has no compact life cap (Infinity), while COMPACT_LIFE_CAP stays 5 for Buddies", () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);
+  assert.equal(COMPACT_LIFE_CAP, 5);
 });
 
 test("idea-2880: a Claude lead at the flag compacts in place first: no nudge, no successor, same id, logged outcome=ok", async () => {
@@ -318,7 +318,7 @@ test("lead: a failed compaction falls through to the unchanged nudge; not retrie
   w.stop();
 });
 
-test("lead: life cap -> hand off instead of a 6th compaction, logged reason=life-cap (not as a compact-step attempt)", async () => {
+test("lead: no life cap (idea-3849) -> 6th crossing compacts in place with no reason=life-cap and no handoff nudge", async () => {
   const { r, w, laneLog, compactLogs } = setup("ok");
   r.agents.set("rn-l", lead("rn-l"));
   for (let i = 0; i < COMPACT_LIFE_CAP; i++) {
@@ -326,14 +326,11 @@ test("lead: life cap -> hand off instead of a 6th compaction, logged reason=life
     await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL] === "");
   }
   assert.equal(compacts(r).length, COMPACT_LIFE_CAP);
-  await step(r, "rn-l", FLAG + 5, () => texts(r).at(-1) === "nudge");
-  await step(r, "rn-l", FLAG + 6);
-  assert.equal(compacts(r).length, COMPACT_LIFE_CAP);
-  assert.equal(texts(r).at(-1), "nudge");
-  const capLines = laneLog().split("\n").filter((l) => l.includes("reason=life-cap"));
-  assert.equal(capLines.length, 1); // once per crossing
-  assert.match(capLines[0], new RegExp(`compact-life-cap lead agent=rn-l count=${COMPACT_LIFE_CAP} cap=${FLAG}`));
-  assert.equal(laneLog().split("\n").filter((l) => l.includes("compact-step lead")).length, COMPACT_LIFE_CAP);
+  await step(r, "rn-l", FLAG + 5, () => compactLogs() >= COMPACT_LIFE_CAP + 1 && !compactPending.has("rn-l"));
+  assert.equal(compacts(r).length, COMPACT_LIFE_CAP + 1);
+  assert.equal(texts(r).includes("nudge"), false);
+  assert.equal(laneLog().includes("reason=life-cap"), false);
+  assert.equal(laneLog().split("\n").filter((l) => l.includes("compact-step lead")).length, COMPACT_LIFE_CAP + 1);
   w.stop();
 });
 
@@ -2312,4 +2309,35 @@ test("L2 tier-A fix: local labels are not marked confirmed when confirm CAS pin 
   assert.ok(getAgentAfterConfirmFail >= 1, "must re-read runner labels when confirm CAS pin fails");
   assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined);
   resetLeadHandoffState();
+});
+
+test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-cap logged, and failed/still-over still hands off", async () => {
+  const { r, w, laneLog, compactLogs } = setup("ok");
+  r.agents.set("rn-l", lead("rn-l"));
+  const totalCompacts = COMPACT_LIFE_CAP + 2;
+  for (let i = 0; i < totalCompacts; i++) {
+    await step(r, "rn-l", FLAG + 100, () => compactLogs() >= i + 1 && !compactPending.has("rn-l"));
+    await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL] === "");
+  }
+  assert.equal(compacts(r).length, totalCompacts);
+  assert.equal(r.agents.get("rn-l").labels[COMPACT_COUNT_LABEL], String(totalCompacts));
+  assert.equal(r.created.length, 0);
+  assert.equal(laneLog().includes("reason=life-cap"), false);
+  w.stop();
+
+  for (const mode of ["fail", "over"]) {
+    const s = setup(mode);
+    s.r.agents.set("rn-l2", lead("rn-l2", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP + 1) }));
+    await step(s.r, "rn-l2", AUTO + 100, () => texts(s.r).includes("packet") && !compactPending.has("rn-l2"));
+    assert.equal(compacts(s.r).length, 1, mode);
+    assert.equal(texts(s.r).includes("packet"), true, mode);
+    // Once the handoff packet exists, the next evaluation spawns the auto-250 successor.
+    const packetPath = join(process.env.VIBESQUAD_HOME, "teams", "t", "packet-l.md");
+    mkdirSync(join(process.env.VIBESQUAD_HOME, "teams", "t"), { recursive: true });
+    writeFileSync(packetPath, "# packet\n");
+    await step(s.r, "rn-l2", AUTO + 100, () => s.r.created.length === 1);
+    assert.equal(s.r.created.length, 1, mode);
+    assert.equal(s.r.created[0].labels["vs.handoff-trigger"], "auto-250", mode);
+    s.w.stop();
+  }
 });
