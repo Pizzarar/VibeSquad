@@ -364,17 +364,27 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
   assert.equal(pickedRequest.env.VS_PROFILE_DERIVED, undefined);
 });
 
-test("profile-derived UI launchers stamp vs.profile-derived=model (TeamActions + useAgentConfig)", () => {
+test("profile-derived UI launchers stamp vs.profile-derived=model (TeamActions + useAgentConfig)", async () => {
+  const { spawnLabelsWithRoute } = await import("../src/roleSpawn.ts");
+  const base = { team: "vibesquad", lane: "solid", role: "worker", profile: "Implement - Sonnet" };
+  assert.equal(spawnLabelsWithRoute(base, null, "claude-sonnet-5-5")["vs.profile-derived"], "model");
+  assert.equal(spawnLabelsWithRoute(base, null, "")["vs.profile-derived"], undefined);
+  assert.equal(spawnLabelsWithRoute(base, { labels: { stakes: "normal" } }, "claude-sonnet-5-5")["vs.profile-derived"], undefined);
+  assert.equal(
+    spawnLabelsWithRoute(base, { labels: { stakes: "normal", "vs.profile-derived": "provider" } }, "claude-sonnet-5-5")["vs.profile-derived"],
+    "provider",
+  );
+
   const teamSrc = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
   assert.match(
     teamSrc,
-    /const labels: Record<string, string> = roleSpawn\s*\?\s*\{ \.\.\.baseLabels, \.\.\.roleSpawn\.labels \}\s*:\s*\{ \.\.\.baseLabels, \.\.\.\(profile\.model \? \{ "vs\.profile-derived": "model" \} : \{\}\) \};/,
-    "NewAgentModal must mark profile.model as vs.profile-derived=model when roleSpawn is null",
+    /spawnLabelsWithRoute\(\s*baseLabels\s*,\s*roleSpawn\s*,\s*profile\.model\s*\)/,
+    "NewAgentModal must route spawn labels through spawnLabelsWithRoute",
   );
   assert.match(
     teamSrc,
-    /\.\.\.\(roleSpawn \? roleSpawn\.labels : profile\.model \? \{ "vs\.profile-derived": "model" \} : \{\}\),/,
-    "AddBuddyModal must mark profile.model as vs.profile-derived=model when roleSpawn is null",
+    /spawnLabelsWithRoute\([\s\S]*?role:\s*"brainstorm"[\s\S]*?,\s*roleSpawn\s*,\s*profile\.model\s*,?\s*\)/,
+    "AddBuddyModal must route spawn labels through spawnLabelsWithRoute",
   );
   assert.match(
     drawerSrc,

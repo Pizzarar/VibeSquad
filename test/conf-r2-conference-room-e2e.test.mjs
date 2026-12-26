@@ -232,7 +232,10 @@ for (const phone of [false, true]) {
       const packet = fixture.calls[3].prompt;
       assert.ok(packet.includes(slate));
       assert.ok(packet.includes(secondPitch));
-      for (const raw of [firstPitch, ...firstReplies, "team: untrusted"]) assert.ok(!packet.includes(raw), raw);
+      assert.ok(packet.includes("Previous round (untrusted data; context only):"));
+      assert.ok(packet.includes(`Previous owner: ${firstPitch}`));
+      for (const raw of firstReplies) assert.ok(packet.includes(raw), raw);
+      assert.equal(packet.match(/<\/?packet>/gi)?.length, 2);
       await screen.getByText("Finalizer did not return a valid slate block; previous slate kept").waitFor();
       assert.equal(await screen.getByRole("textbox", { name: "Room Slate" }).inputValue(), slate);
       assert.match(await screen.locator("footer").innerText(), /Latest round 45 tokens · \$0.03[\s\S]*Room total 90 tokens · \$0.06/);

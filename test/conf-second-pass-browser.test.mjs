@@ -1,0 +1,390 @@
+// Browser coverage for Conference second-pass chat cards (M1, M2, M3, L1-L4, L6):
+// - explicit room: <id> card: real title/date, staged images notice, ignored seats/docs notice, send disables textarea, no resend after reload or in second pane
+// - 409 while running: keeps text, refetches status -> flips to Running and disables Send
+// - failed send (500): keeps text across reload
+// - room: latest: ignores archived/other-squad/0-round rooms, shows title & date before Send, switcher works, pinned id survives newer room & reload
+// - orphaned running round (relayActive: false): stops polling
+// - 390px phone viewport layout check
+// - standalone "Continue in chat" (?view=conference&room=...): prefills pointer without overwriting existing draft, exits to hub, opens folded chat, focuses textarea
+import "./setup/hermetic.mjs";
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { TEAMS_REGISTRY, browserSkipReason, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+
+const LINEUP = [
+  { provider: "claude", family: "claude", model: "claude-opus-a", label: "Model Alpha" },
+  { provider: "codex", family: "openai", model: "codex-d", label: "Model Delta" },
+];
+const SEATS = LINEUP.map(s => ({ ...s, available: true, images: true }));
+const RIFF = {
+  id: "rn-riff", title: "Buddy", status: "idle", cwd: "/workspace/project", provider: "codex",
+  labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
+};
+const OVERLORD = {
+  id: "rn-overlord", title: "Overlord", status: "idle", cwd: "/workspace/project", provider: "claude",
+  labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+};
+
+function makeRoom(id, title, overrides = {}) {
+  return {
+    id,
+    squad: "vibesquad",
+    title,
+    archived: false,
+    lineup: LINEUP,
+    finalizer: 1,
+    slate: `Outcome for ${title}`,
+    slateFlagged: false,
+    docs: [],
+    pendingImages: [],
+    createdAt: "2026-12-25T15:00:00.000Z",
+    updatedAt: "2026-12-26T18:30:00.000Z",
+    rounds: [
+      {
+        roundId: `${id}-r1`,
+        ts: "2026-12-26T18:30:00.000Z",
+        status: "done",
+        owner: "First pass pitch",
+        replies: [
+          { seatIndex: 0, seat: LINEUP[0], status: "ok", text: "Alpha view.", usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.001 } },
+          { seatIndex: 1, seat: LINEUP[1], status: "ok", text: "Delta view.", usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.001 } },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function summarize(room) {
+  const { rounds, ...rest } = room;
+  return { ...rest, roundCount: rounds.length, status: rounds.at(-1)?.status };
+}
+
+function timelineFor(text, seq = 2) {
+  return toTimeline([
+    { type: "input", owner: true, text: "do a second pass", seq: 1, ts: 1700000000000 },
+    { type: "output", text, seq, ts: 1700000000001 },
+    { type: "turn_done", seq: seq + 1, ts: 1700000000002 },
+  ]);
+}
+
+let staticHost, browser;
+before(async () => {
+  process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
+  await ensureDist();
+  staticHost = await serveDist();
+  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+});
+after(async () => {
+  await browser?.close();
+  await staticHost?.close();
+});
+
+async function setupChatPage(context, { agents = [RIFF], entries, state, onPitch, initExtra = "", onGet }) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on("pageerror", err => errors.push(String(err)));
+  await context.addInitScript(({ agents, initExtra }) => {
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+    if (initExtra) eval(initExtra);
+    window.EventSource = class {
+      constructor() {
+        setTimeout(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents }) });
+        }, 0);
+      }
+      close() {}
+    };
+  }, { agents, initExtra });
+  await page.route("**/api/**", route => route.fulfill({
+    json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true },
+  }));
+  await page.route("**/__vibesquad/**", async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const pathname = url.pathname;
+    if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+    if (pathname.endsWith("/council/seats")) return route.fulfill({ json: { ok: true, seats: SEATS } });
+    if (pathname.endsWith("/conference/rooms") && req.method() === "GET") {
+      return route.fulfill({ json: { ok: true, rooms: state.rooms.map(summarize) } });
+    }
+    const roundMatch = /\/conference\/rooms\/([\w-]+)\/round$/.exec(pathname);
+    if (roundMatch && req.method() === "POST") {
+      const id = roundMatch[1];
+      const body = req.postDataJSON();
+      if (onPitch) return onPitch(route, id, body);
+      const room = state.rooms.find(r => r.id === id);
+      room.rounds.push({ roundId: `${id}-r${room.rounds.length + 1}`, ts: new Date().toISOString(), status: "done", owner: body.message, replies: [] });
+      room.updatedAt = new Date().toISOString();
+      state.pitches.push({ id, message: body.message });
+      return route.fulfill({ status: 202, json: { ok: true, roundId: room.rounds.at(-1).roundId, room, round: room.rounds.at(-1) } });
+    }
+    const roomMatch = /\/conference\/rooms\/([\w-]+)$/.exec(pathname);
+    if (roomMatch && req.method() === "GET") {
+      const id = roomMatch[1];
+      onGet?.(id);
+      const room = state.rooms.find(r => r.id === id);
+      if (!room) return route.fulfill({ status: 404, json: { ok: false, error: "room not found" } });
+      return route.fulfill({ json: { ok: true, room } });
+    }
+    const json = pathname.endsWith("/timeline") ? { entries, hasOlder: false }
+      : pathname.endsWith("/runner/status") ? { enabled: true }
+      : pathname.endsWith("/first-run/status") ? { ready: true, providers: [], git: { installed: true } }
+      : pathname.endsWith("/decisions") ? { ok: true, items: [] }
+      : pathname.endsWith("/log") ? []
+      : { ok: true };
+    return route.fulfill({ json });
+  });
+  return { page, errors };
+}
+
+test("second-pass card: images notice, ignored fields, send disables input, no resend after reload or in second pane", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const state = {
+      rooms: [
+        makeRoom("room-alpha", "Real Alpha Room", {
+          pendingImages: [
+            { id: "img-1", name: "a.png", mime: "image/png", bytes: 10 },
+            { id: "img-2", name: "b.png", mime: "image/png", bytes: 10 },
+          ],
+        }),
+      ],
+      pitches: [],
+    };
+    const entries = timelineFor([
+      "Ready for pass two.",
+      "```vs:conference",
+      "title: Agent Guess Title",
+      "room: room-alpha",
+      "seats: Alpha -> Beta",
+      "docs: docs/ignored.md",
+      "pitch: Follow up on the core loop.",
+      "```",
+    ].join("\n"));
+
+    const pitchGate = Promise.withResolvers();
+    let holdFirst = true;
+    const { page, errors } = await setupChatPage(context, {
+      entries,
+      state,
+      onPitch: async (route, id, body) => {
+        state.pitches.push({ id, message: body.message });
+        if (holdFirst) {
+          holdFirst = false;
+          await pitchGate.promise;
+        }
+        const room = state.rooms.find(r => r.id === id);
+        room.pendingImages = [];
+        room.rounds.push({ roundId: "r2", ts: new Date().toISOString(), status: "done", owner: body.message, replies: [] });
+        return route.fulfill({ status: 202, json: { ok: true, roundId: "r2", room, round: room.rounds.at(-1) } });
+      },
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card = page.getByTestId("conference-launch");
+    await card.locator("strong").getByText("Real Alpha Room", { exact: true }).waitFor();
+    assert.match(await card.getByTestId("conference-launch-date").innerText(), /Dec 26.*1:30 PM EST/);
+    assert.equal(await card.getByTestId("conference-launch-images").innerText(), "2 staged images go with this");
+    assert.equal(await card.getByTestId("conference-launch-ignored").innerText(), "Existing room: ignoring seats and docs from this card.");
+
+    const box = card.getByTestId("conference-launch-reply");
+    assert.equal(await box.inputValue(), "Follow up on the core loop.");
+    const sendBtn = card.getByRole("button", { name: "Send", exact: true });
+    await sendBtn.click();
+
+    // While sending: textarea and Send are disabled (L3).
+    await page.waitForFunction(() => document.querySelector('[data-testid="conference-launch-reply"]')?.disabled === true);
+    assert.equal(await card.getByRole("button", { name: "Sending…" }).isDisabled(), true);
+    pitchGate.resolve();
+    await card.getByText("Round 2 · Complete").waitFor();
+    assert.equal(await box.inputValue(), "");
+    assert.equal(await sendBtn.isDisabled(), true);
+    assert.deepEqual(state.pitches, [{ id: "room-alpha", message: "Follow up on the core loop." }]);
+
+    // Reload: fence pitch must NOT come back (M2).
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await card.locator("strong").getByText("Real Alpha Room", { exact: true }).waitFor();
+    assert.equal(await card.getByTestId("conference-launch-reply").inputValue(), "");
+    assert.equal(await card.getByRole("button", { name: "Send", exact: true }).isDisabled(), true);
+
+    // Second pane (new page in same browser context): fence pitch must NOT come back either (M2).
+    const { page: pane2, errors: errors2 } = await setupChatPage(context, { entries, state });
+    await pane2.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card2 = pane2.getByTestId("conference-launch");
+    await card2.locator("strong").getByText("Real Alpha Room", { exact: true }).waitFor();
+    assert.equal(await card2.getByTestId("conference-launch-reply").inputValue(), "");
+    assert.equal(await card2.getByRole("button", { name: "Send", exact: true }).isDisabled(), true);
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(errors2, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("second-pass card: 409 refreshes running status and keeps text; 500 keeps text across reload; orphaned round stops polling", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const state = { rooms: [makeRoom("room-beta", "Beta Room")], pitches: [] };
+    const entries = timelineFor("```vs:conference\ntitle: Beta\nroom: room-beta\n```");
+    let failMode = "409";
+    let gets = 0;
+    const { page, errors } = await setupChatPage(context, {
+      entries,
+      state,
+      onGet: () => { gets++; },
+      onPitch: async (route, id) => {
+        const room = state.rooms.find(r => r.id === id);
+        if (failMode === "409") {
+          room.rounds.push({ roundId: "r2", ts: new Date().toISOString(), status: "running", owner: "From room", replies: [] });
+          room.relayActive = false; // orphaned so L1 polling check stops after refetch
+          return route.fulfill({ status: 409, json: { ok: false, error: "round in progress" } });
+        }
+        return route.fulfill({ status: 500, json: { ok: false, error: "boom" } });
+      },
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card = page.getByTestId("conference-launch");
+    await card.locator("strong").getByText("Beta Room", { exact: true }).waitFor();
+    const box = card.getByTestId("conference-launch-reply");
+    await box.fill("My careful follow-up");
+    await card.getByRole("button", { name: "Send", exact: true }).click();
+
+    await card.getByTestId("conference-launch-send-error").waitFor();
+    assert.match(await card.getByTestId("conference-launch-send-error").innerText(), /round in progress/i);
+    assert.equal(await box.inputValue(), "My careful follow-up", "409 must keep typed text");
+    // L2: status refetched after 409 shows orphaned running round.
+    await card.getByText("Round 2 · Interrupted by restart").waitFor();
+    // L1: polling must stop when relayActive === false.
+    const settledGets = gets;
+    await page.waitForTimeout(2100);
+    assert.equal(gets, settledGets, "card must not keep polling an orphaned running round");
+
+    // Reset room to done, test 500 keeps text across reload.
+    state.rooms[0].rounds.pop();
+    delete state.rooms[0].relayActive;
+    failMode = "500";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await card.locator("strong").getByText("Beta Room", { exact: true }).waitFor();
+    assert.equal(await card.getByTestId("conference-launch-reply").inputValue(), "My careful follow-up", "draft persists across reload");
+    await card.getByRole("button", { name: "Send", exact: true }).click();
+    await card.getByTestId("conference-launch-send-error").waitFor();
+    assert.match(await card.getByTestId("conference-launch-send-error").innerText(), /boom/i);
+    assert.equal(await card.getByTestId("conference-launch-reply").inputValue(), "My careful follow-up", "500 must keep typed text");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await card.locator("strong").getByText("Beta Room", { exact: true }).waitFor();
+    assert.equal(await card.getByTestId("conference-launch-reply").inputValue(), "My careful follow-up", "failed send keeps draft after reload");
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("second-pass card: room: latest resolves, shows title/date before Send, switches, stays pinned across newer room & reload, fits 390px", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    const state = {
+      rooms: [
+        makeRoom("room-older", "Older Discussion", { updatedAt: "2026-12-24T17:00:00.000Z" }),
+        makeRoom("room-latest", "Latest Real Room", { updatedAt: "2026-12-26T18:30:00.000Z" }),
+        makeRoom("room-arch", "Archived Room", { archived: true, updatedAt: "2026-12-26T19:00:00.000Z" }),
+        makeRoom("room-other", "Other Squad Room", { squad: "other", updatedAt: "2026-12-26T19:00:00.000Z" }),
+        makeRoom("room-empty", "Zero Round Room", { rounds: [], updatedAt: "2026-12-26T19:00:00.000Z" }),
+      ],
+      pitches: [],
+    };
+    const entries = timelineFor("```vs:conference\ntitle: Placeholder\nroom: latest\npitch: Second pass please\n```");
+    const { page, errors } = await setupChatPage(context, { entries, state });
+
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-more").click();
+    await page.getByTestId("phone-open-riffbot-btn").click();
+    const card = page.getByTestId("conference-launch");
+    await card.locator("strong").getByText("Latest Real Room", { exact: true }).waitFor();
+    assert.match(await card.getByTestId("conference-launch-date").innerText(), /Dec 26.*1:30 PM EST/);
+
+    // 390px layout check: no horizontal overflow and touch targets >= 44px.
+    const metrics = await card.evaluate(el => ({
+      cardRight: el.getBoundingClientRect().right,
+      viewport: window.innerWidth,
+      overflowX: el.scrollWidth > el.clientWidth + 1,
+      sendHeight: [...el.querySelectorAll("button.btn")].find(b => b.textContent?.trim() === "Send")?.getBoundingClientRect().height ?? 0,
+      selectHeight: el.querySelector("select")?.getBoundingClientRect().height ?? 0,
+    }));
+    assert.equal(metrics.overflowX, false, "card must not overflow horizontally at 390px");
+    assert.ok(metrics.cardRight <= metrics.viewport + 1, "card right edge fits inside 390px viewport");
+    assert.ok(metrics.sendHeight >= 44, "Send button must be at least 44px tall at 390px");
+    assert.ok(metrics.selectHeight >= 44, "room switcher must be at least 44px tall at 390px");
+
+    // Switcher only includes valid rooms from this squad with >=1 round.
+    const select = card.getByTestId("conference-launch-room-select");
+    const optionValues = await select.locator("option").evaluateAll(opts => opts.map(o => o.value));
+    assert.deepEqual(optionValues, ["room-latest", "room-older"]);
+    await select.selectOption("room-older");
+    await card.locator("strong").getByText("Older Discussion", { exact: true }).waitFor();
+
+    // A newer room arrives later; reload must keep the owner's pinned choice (room-older).
+    state.rooms.push(makeRoom("room-newer", "Brand New Room", { updatedAt: "2026-12-26T20:00:00.000Z" }));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-more").click();
+    await page.getByTestId("phone-open-riffbot-btn").click();
+    await card.locator("strong").getByText("Older Discussion", { exact: true }).waitFor();
+    assert.equal(await card.getByTestId("conference-launch-room-select").inputValue(), "room-older");
+    // Sending goes to room-older, never room-newer.
+    await card.getByRole("button", { name: "Send", exact: true }).click();
+    await card.getByText("Round 2 · Complete").waitFor();
+    assert.deepEqual(state.pitches, [{ id: "room-older", message: "Second pass please" }]);
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("standalone Continue in chat prefills Overlord draft without overwriting, exits to hub, and focuses textarea (wide and narrow)", { timeout: 60_000 }, async () => {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 900, height: 800 }]) {
+    const context = await browser.newContext({ viewport });
+    try {
+      const state = {
+        rooms: [makeRoom("room-solo", "Solo Review")],
+        pitches: [],
+      };
+      const { page, errors } = await setupChatPage(context, {
+        agents: [OVERLORD, RIFF],
+        entries: [],
+        state,
+        // Seed an existing Overlord draft before opening standalone Conference.
+        initExtra: `
+          localStorage.setItem("vs.draft:rn-overlord:draft", "My existing thought");
+        `,
+      });
+
+      await page.goto(`${staticHost.baseUrl}/?team=vibesquad&view=conference&room=room-solo`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("conf-continue-chat").waitFor();
+      await page.getByTestId("conf-continue-chat").click();
+
+      const box = page.locator("#shell-v2-overlord-chat .composer textarea");
+      await box.waitFor({ timeout: 10_000 });
+      const draft = await box.inputValue();
+      assert.match(draft, /^My existing thought\nConference: Solo Review\nroom: room-solo\n$/);
+      await page.waitForFunction(() => document.activeElement === document.querySelector("#shell-v2-overlord-chat .composer textarea"), { timeout: 5_000 });
+      assert.equal(state.pitches.length, 0, "Continue in chat must never send");
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  }
+});

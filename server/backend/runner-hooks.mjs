@@ -69,6 +69,7 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
           send: (text, opts) => backend.sendAgentPrompt(id, text, {
             ...(opts?.steerOnly ? { steerOnly: true } : opts?.pilotDelivery ? { pilotDelivery: opts.pilotDelivery } : {}),
             ...(opts?.serverPing === true ? { serverPing: true } : {}),
+            ...(opts?.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}),
             ...(opts?.senderId ? { senderId: opts.senderId, skipRedirect: true } : {}),
             ...(opts?.caller ? { caller: opts.caller, skipRedirect: true } : {}),
             ...(opts?.redirectGuard ? { redirectGuard: opts.redirectGuard } : {}),

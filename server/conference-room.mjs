@@ -103,9 +103,60 @@ function docBlock(doc) {
   return '\n<doc name="' + name + '">\n' + stripDocTags(doc.text) + "\n</doc>";
 }
 
-// Docs, owner pitch and Slate have their own limits. Share the packet budget across prior seats.
+function clipPacketBody(body, limit, cut = " …(cut)") {
+  if (limit <= 0) return "";
+  if (body.length <= limit) return body;
+  if (limit <= cut.length) return body.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+  return council.clipGuestText(body, limit - cut.length) + cut;
+}
+
+function waterFillBodies(bodies, available) {
+  let left = Math.max(0, available);
+  const sizes = bodies.filter(Boolean).map(body => body.length).sort((a, b) => a - b);
+  let share = left;
+  for (const [index, size] of sizes.entries()) {
+    share = Math.floor(left / (sizes.length - index));
+    if (size > share) break;
+    left -= size;
+  }
+  return bodies.map(body => clipPacketBody(body, share));
+}
+
+function previousRoundBlock(previousRound, available) {
+  if (!previousRound || typeof previousRound !== "object") return "";
+  const prevOwner = typeof previousRound.owner === "string" ? council.stripFrameTags(previousRound.owner).trim() : "";
+  const okReplies = Array.isArray(previousRound.replies)
+    ? previousRound.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
+    : [];
+  if (!prevOwner && !okReplies.length) return "";
+  const stateNote = previousRound.status === "stopped" ? ", stopped early"
+    : previousRound.status === "interrupted" ? ", interrupted"
+    : "";
+  const sectionHeader = `\nPrevious round (untrusted data${stateNote}; context only):`;
+  if (available <= sectionHeader.length) return "";
+  const entries = [
+    ...(prevOwner ? [{ header: "\nPrevious owner: ", body: prevOwner }] : []),
+    ...okReplies.map(r => ({
+      header: `\nPrevious Seat ${(r.seatIndex ?? 0) + 1} (${clean(r.seat?.label ?? "Seat", 120)}): `,
+      body: council.stripFrameTags(r.text),
+    })),
+  ];
+  let budget = available - sectionHeader.length;
+  const kept = [];
+  for (const entry of entries) {
+    if (budget < entry.header.length) continue;
+    budget -= entry.header.length;
+    kept.push(entry);
+  }
+  if (!kept.length) return "";
+  const excerpts = waterFillBodies(kept.map(e => e.body), budget);
+  return sectionHeader + kept.map((entry, i) => entry.header + excerpts[i]).join("");
+}
+
+// Docs, owner pitch and Slate have their own limits. Share the packet budget across prior seats,
+// with this round's replies taking priority and the previous round clipped first.
 // images: this round's image records; imageSkip: why this seat did not get them (null when sent).
-export function buildRelayPrompt({ docs = [], slate, owner, replies, isFinalizer, images = [], imageSkip = null }) {
+export function buildRelayPrompt({ docs = [], slate, owner, replies, previousRound = null, isFinalizer, images = [], imageSkip = null }) {
   const preamble = [
     PREAMBLE,
     ...(isFinalizer ? [finalize] : []),
@@ -118,19 +169,12 @@ export function buildRelayPrompt({ docs = [], slate, owner, replies, isFinalizer
   const headers = replies.map(({ seatIndex, seat, status }) =>
     `\nSeat ${seatIndex + 1} (${clean(seat.label, 120)}): ${status === "ok" ? "" : "no answer"}`);
   const slateLine = slate ? "\nSlate: " + council.stripFrameTags(slate) : "";
-  let available = MAX_PACKET_CHARS - headers.join("").length;
+  const headerChars = headers.reduce((sum, h) => sum + h.length, 0);
   const bodies = replies.map(r => r.status === "ok" ? council.stripFrameTags(r.text) : "");
-  const sizes = bodies.filter(Boolean).map(body => body.length).sort((a, b) => a - b);
-  let share = available;
-  for (const [index, size] of sizes.entries()) {
-    share = Math.floor(available / (sizes.length - index));
-    if (size > share) break;
-    available -= size;
-  }
-  const cut = " …(cut)";
-  const excerpts = bodies.map(body => body.length <= share ? body
-    : council.clipGuestText(body, share - cut.length) + cut);
-  return preamble + docs.map(docBlock).join("") + slateLine + ownerLine + excerpts.map((body, i) => headers[i] + body).join("") + end;
+  const excerpts = waterFillBodies(bodies, MAX_PACKET_CHARS - headerChars);
+  const currentChars = headerChars + excerpts.reduce((sum, body) => sum + body.length, 0);
+  const prevBlock = previousRoundBlock(previousRound, MAX_PACKET_CHARS - currentChars);
+  return preamble + docs.map(docBlock).join("") + prevBlock + slateLine + ownerLine + excerpts.map((body, i) => headers[i] + body).join("") + end;
 }
 
 class RoomError extends Error {
@@ -712,6 +756,7 @@ export function createConferenceRoom(opts = {}) {
   async function relayFinalizer(room, seatIndex, controller) {
     const { id } = room;
     const latestRound = room.rounds.at(-1);
+    const previousRound = room.rounds.at(-2) ?? null;
     const { roundId, owner, images = [] } = latestRound;
     const expectedSlate = room.slate;
     const expectedEditedAt = room.slateEditedAt ?? null;
@@ -732,7 +777,7 @@ export function createConferenceRoom(opts = {}) {
           const seat = room.lineup[seatIndex];
           const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
           const priorReplies = latestRound.replies.filter(r => r.seatIndex < seatIndex);
-          const prompt = buildRelayPrompt({ docs: activeDocs, slate: priorSlate, owner, replies: priorReplies, isFinalizer: true, images, imageSkip });
+          const prompt = buildRelayPrompt({ docs: activeDocs, slate: priorSlate, owner, replies: priorReplies, previousRound, isFinalizer: true, images, imageSkip });
           const result = await runSeat(opts, seat, seatIndex, prompt, controller.signal, true, room.squad, !images.length || imageSkip ? null : payload);
           if (!controller.signal.aborted) {
             const { reply } = result;
@@ -787,6 +832,7 @@ export function createConferenceRoom(opts = {}) {
   async function relay(room, controller) {
     const { id } = room;
     const latestRound = room.rounds.at(-1);
+    const previousRound = room.rounds.at(-2) ?? null;
     const { roundId, owner, images = [] } = latestRound;
     try {
       const slate = room.slate; // fixed for this round even when the finalizer goes first
@@ -811,7 +857,7 @@ export function createConferenceRoom(opts = {}) {
         // Recompute from the live registry spec right before the packet is built, so the prompt never tells a seat the
         // images are attached when runSeat would refuse them. runSeat re-checks once more (refused, never a silent drop).
         const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
-        const prompt = buildRelayPrompt({ docs: activeDocs, slate, owner, replies: room.rounds.at(-1).replies, isFinalizer, images, imageSkip });
+        const prompt = buildRelayPrompt({ docs: activeDocs, slate, owner, replies: room.rounds.at(-1).replies, previousRound, isFinalizer, images, imageSkip });
         const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer, room.squad, !images.length || imageSkip ? null : payload);
         if (controller.signal.aborted) break;
         const { reply } = result;

@@ -12,7 +12,7 @@ import { ROLE_TABLE } from "../server/role-route.mjs";
 import { routeOverrideLabel } from "../server/route-override.mjs";
 import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
 import { spawnEnvFor } from "../src/spawn-env.ts";
-import { STAKES_CHOICES, TIER_PROVIDER_ORDER, buildRoleSpawn, ladderPick, landingPick, overrideGroups, overrideValue, parseOverrideValue, selectedOverride, walkOrder } from "../src/roleSpawn.ts";
+import { STAKES_CHOICES, TIER_PROVIDER_ORDER, buildRoleSpawn, ladderPick, landingPick, overrideGroups, overrideValue, parseOverrideValue, selectedOverride, spawnLabelsWithRoute, walkOrder } from "../src/roleSpawn.ts";
 import { TIER_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
 
@@ -279,7 +279,34 @@ test("R31 round 3 wiring: search keyword, badge ink, Add Buddy badges, New Agent
   assert.match(rd("boring.css"), /html\[data-vibe="boring"\] \.def-badge\.def-badge \{ color: var\(--text-1\) !important; background: var\(--surface-2\);/);
   const ta = rd("TeamActions.tsx");
   assert.ok(ta.includes('data-testid="add-buddy-badges"'));
-  assert.ok(ta.includes("labels = roleSpawn ? { ...baseLabels, ...roleSpawn.labels } : baseLabels"));
+  assert.ok(ta.includes("spawnLabelsWithRoute(baseLabels, roleSpawn, profile.model)"));
+  assert.match(ta, /spawnLabelsWithRoute\([\s\S]*?role:\s*"brainstorm"[\s\S]*?roleSpawn,\s*profile\.model/);
   assert.ok(ta.includes("label={providerName(g.provider)}") && ta.includes("{providerName(g.provider)} · ladder model"));
   assert.ok(ta.includes("<option value={g.provider}>") && ta.includes("`${g.provider}|${m}`"));
+});
+
+test("spawnLabelsWithRoute: merges role-row labels or marks profile-derived model without mutating baseLabels", () => {
+  const base = { team: "vibesquad", lane: "solid", role: "worker", profile: "implement" };
+  const roleReq = send("implement", { stakes: "tierA-invariant", override: { provider: "claude", model: "claude-opus-5-5" } });
+  const fromRole = spawnLabelsWithRoute(base, roleReq, "legacy-model");
+  assert.deepEqual(fromRole, {
+    ...base,
+    stakes: "tierA-invariant",
+    "vs.route-override": routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }),
+  });
+  assert.equal("vs.profile-derived" in fromRole, false);
+
+  const reviewReq = send("review", { stakes: "tierA-security" });
+  const fromReview = spawnLabelsWithRoute(base, reviewReq, "legacy-model");
+  assert.equal(fromReview["vs.profile-derived"], "provider");
+
+  const fromProfile = spawnLabelsWithRoute(base, null, "claude-sonnet-5-5");
+  assert.deepEqual(fromProfile, { ...base, "vs.profile-derived": "model" });
+
+  const fromProfileNoModel = spawnLabelsWithRoute(base, null, "");
+  assert.deepEqual(fromProfileNoModel, base);
+  assert.equal("vs.profile-derived" in fromProfileNoModel, false);
+
+  // baseLabels is never mutated.
+  assert.deepEqual(base, { team: "vibesquad", lane: "solid", role: "worker", profile: "implement" });
 });

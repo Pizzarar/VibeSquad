@@ -103,14 +103,14 @@ export function indexEntities(entities: SbEntity[]): EntityIndex {
   return { get: (kind, id) => byKey.get(entityKey(kind, id)) ?? null, all: [...byKey.values()], byKind: (kind) => [...(kinds.get(kind) ?? [])] };
 }
 
-/** Owner mapping: #18 Too long (V3); #1/#2/#5/#13 Broken; #3/#4/#6/#7/#9/#10/#11/#12/#14/#16/#17/#19 Inconsistent; #8/#15 Missing. */
+/** Owner mapping: #18 Too long (V3); #1/#2/#5/#13 Broken; #3/#4/#6/#7/#9/#10/#11/#12/#14/#16/#17/#19/#20/#21 Inconsistent; #8/#15/#22 Missing. Returns null for unknown ids so callers can detect unmapped checks; buildListItems falls back to "inconsistent" so they are never dropped. */
 export function findingCategory(check: string): SbCategory | null {
   switch (check) {
     case "#1": case "#2": case "#5": case "#13":
       return "broken";
-    case "#3": case "#4": case "#6": case "#7": case "#9": case "#10": case "#11": case "#12": case "#14": case "#16": case "#17": case "#19":
+    case "#3": case "#4": case "#6": case "#7": case "#9": case "#10": case "#11": case "#12": case "#14": case "#16": case "#17": case "#19": case "#20": case "#21":
       return "inconsistent";
-    case "#8": case "#15":
+    case "#8": case "#15": case "#22":
       return "missing";
     case "#18":
       return "toolong";
@@ -137,12 +137,11 @@ export type ListItem = {
   dev?: boolean;
 };
 
-/** Checker findings plus one Unreviewed item per non-OK text line (using live V6 marks when `markKindOf` is supplied). Unmapped checks are dropped. */
+/** Checker findings plus one Unreviewed item per non-OK text line (using live V6 marks when `markKindOf` is supplied). Unmapped checks fall back to "inconsistent" so findings never vanish. */
 export function buildListItems(snap: Pick<SbSnapshot, "entities" | "findings">, markKindOf?: (e: SbEntity) => "ok" | "redo" | "edit" | "none"): ListItem[] {
   const out: ListItem[] = [];
   snap.findings.forEach((f, i) => {
-    const category = findingCategory(f.check);
-    if (!category) return;
+    const category = findingCategory(f.check) ?? "inconsistent";
     out.push({ key: `f${i}`, category, check: f.check, severity: f.severity, msg: f.msg, entityRef: f.entityRef, source: f.source, ...(isDevTodoFinding(f) ? { dev: true } : {}) });
   });
   for (const e of snap.entities) {
@@ -655,6 +654,9 @@ export const CHECK_NAME: Record<string, string> = {
   "#8": "missing piece", "#12": "lore contradiction", "#18": "too long",
   "#13": "unobtainable item", "#14": "orphan item", "#15": "item has no story",
   "#16": "term consistency", "#17": "naming / id drift", "#19": "lore vs roster",
+  "#20": "the same request from two characters",
+  "#21": "questlines that start or run the same way",
+  "#22": "places or skills no quest uses",
 };
 export const checkLabel = (c: string): string => CHECK_NAME[c] ?? c;
 
@@ -719,7 +721,7 @@ export function scopeCounts(items: ListItem[]): Record<FindingScope, number> {
 /** The tab badge counts Problems only. */
 export const problemCount = (items: ListItem[]): number => scopeCounts(items).problems;
 
-const KIND_PLURAL: Record<string, string> = { quest_step: "Quest steps", voice_card: "Voice cards", lore: "Lore entries", enemy: "Enemies", squad: "Squad members", line: "Text lines" };
+const KIND_PLURAL: Record<string, string> = { quest_step: "Quest steps", voice_card: "Voice cards", lore: "Lore entries", enemy: "Enemies", squad: "Squad members", line: "Text lines", currency: "Currencies" };
 export const kindLabel = (kind: string): string => KIND_PLURAL[kind] ?? `${titleCase(kind.replace(/_/g, " "))}s`;
 
 /** Entity kinds present, largest first. */
@@ -987,6 +989,8 @@ const COHESION_EXTRA: readonly [string, string][] = [
   ["#16", "term drift"],
   ["#17", "naming style"],
   ["#19", "lore vs roster"],
+  ["#20", "duplicate asks"],
+  ["#21", "questline shapes"],
 ];
 function cohesionRestNote(items: ListItem[], rest: number): string {
   if (!rest) return "";

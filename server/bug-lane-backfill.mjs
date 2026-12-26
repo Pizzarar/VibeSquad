@@ -3,6 +3,7 @@ import path from "node:path";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
 import { freezeLaneCodes, isHubLane, seedStandingLane } from "./lane-pure.mjs";
 import { resolveTeamsFilePath, teamsRevision, vibesquadHome, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 
 // Template reconcile (G3): old Squads are diffed against what buildNewSquadTeamDef (src/newSquadDef.ts) makes today.
@@ -68,7 +69,8 @@ export const backfillBugLanes = (teams) => reconcileTemplate(teams).teams;
 const SEEN_FILE = "template-drift-seen.json";
 
 /** Team log + lane log line, the shape `vs log metric` writes. */
-function logDriftMetric(team, text, home) {
+export function logDriftMetric(team, text, home) {
+  if (isForbiddenRealHome(home)) return;
   const lane = (team.lanes ?? []).find((l) => isHubLane(team, l))?.id ?? team.id;
   const line = JSON.stringify({ ts: new Date().toISOString(), agent: "template-drift", lane, type: "metric", text }) + "\n";
   fs.mkdirSync(path.join(home, "teams", team.id), { recursive: true });

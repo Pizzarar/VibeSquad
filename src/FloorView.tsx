@@ -1028,7 +1028,7 @@ export function FloorView({
                       </div>
                       <div
                         ref={nextBoxRef}
-                        className={`floor-next-box cols-${nextCols}${nextDensity ? ` ${nextDensity}` : ""}`}
+                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
                           <button
@@ -1079,7 +1079,7 @@ export function FloorView({
                     {model.finished.length > 0 ? (
                       <div
                         ref={doneBoxRef}
-                        className={`floor-done-box cols-${doneCols}${doneDensity ? ` ${doneDensity}` : ""}`}
+                        className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
                           <button
@@ -1147,7 +1147,7 @@ export function FloorView({
                       </div>
                       <div
                         ref={nextBoxRef}
-                        className={`floor-next-box cols-${nextCols}${nextDensity ? ` ${nextDensity}` : ""}`}
+                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
                           <button
@@ -1207,7 +1207,7 @@ export function FloorView({
                     {model.finished.length > 0 ? (
                       <div
                         ref={doneBoxRef}
-                        className={`floor-done-box cols-${doneCols}${doneDensity ? ` ${doneDensity}` : ""}`}
+                        className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
                           <button
@@ -1536,7 +1536,7 @@ export function FloorView({
                     {inner}
                   </button>
                 ) : (
-                  <div key={entry.key} className="floor-feed-row is-static">
+                  <div key={entry.key} className="floor-feed-row">
                     {inner}
                   </div>
                 );

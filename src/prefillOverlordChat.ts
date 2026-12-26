@@ -61,6 +61,7 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
   };
   let focusedBox: HTMLTextAreaElement | undefined;
   let asked = false;
+  let seenVisible = false;
   const tick = () => {
     // Only the docked One Chat counts, never an agent's own pane. Re-queried every tick: the box can remount while we wait.
     const panel = document.querySelector<HTMLElement>("#shell-v2-overlord-chat");
@@ -69,12 +70,15 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
     const live = Date.now() - started < FOCUS_WAIT_MS;
     if (ready && box && box.checkVisibility?.({ visibilityProperty: true }) === false) {
+      // Once the chat has been visible during this call, hiding it again means the user moved away (e.g., Back to page on a narrow window).
+      if (seenVisible) return;
       if (!asked) { asked = true; showOneChat(); }
       if (live) window.setTimeout(tick, 20);
       else done();
       return;
     }
     if (ready && box) {
+      seenVisible = true;
       // Once we focused this very box (a remounted box is a new node), a later tick never takes focus back, even if the user returned to where they started.
       // Keep waiting within the deadline so a Tab-return to this box still places the caret at the end of the committed draft.
       if (focusedBox === box && document.activeElement !== box) { if (live) window.setTimeout(tick, 20); else done(); return; }

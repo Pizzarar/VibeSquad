@@ -29,6 +29,9 @@ export const COMPACT_REARM_MIN_DROP = 0.25; // re-arm only once the meter is 25%
 /** Shared across coordinators (token-watch's and the HTTP route's): agent ids with a compaction in flight (compact-step run()). */
 export const compactPending = new Set();
 
+/** Shared across token-watch and lead-handoff: agent ids currently inside a provider-native auto-compaction (id -> startedAt ms). */
+export const autoCompactPending = new Map();
+
 /** compact-step outcomes that leave no attempt behind: busy (retry at the next idle, K2a), no-compact (provider without one, K2b), and role-changed (idea-2845). */
 export function compactNotAttempted(res) {
   return res?.outcome === "skipped" && (res.reason === "busy" || res.reason === "no-compact" || res.reason === "role-changed");

@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { commandPin, commandPinMerge } from "../cli/vs.mjs";
@@ -32,16 +32,6 @@ test("loadTeams ignores legacy bare arrays and accepts revisioned caches", () =>
 test("paseo refreshes teams on connected transition", () => {
   assert.match(paseo, /import \{ refreshTeams, retiredLeadTitle \} from "\.\/teams"/);
   assert.match(paseo, /void refetchProviderUsage\(\);\s*void refreshTeams\(\);/);
-});
-
-test("user registry names efi Escape From Idle", (t) => {
-  let j;
-  try {
-    j = JSON.parse(readFileSync(join(homedir(), ".vibesquad", "teams.json"), "utf8"));
-  } catch {
-    return t.skip("no ~/.vibesquad/teams.json on this machine");
-  }
-  assert.equal(j.teams.find((x) => x.id === "efi")?.name, "Escape From Idle");
 });
 
 const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_ROOT", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_IGNORE_HOME_TEAMS", "PASEO_AGENT_ID", "VS_TEAMS_REVISION"];

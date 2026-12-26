@@ -390,6 +390,38 @@ test("X1c: /lead-handoff and /brainstorm-restart: an agent's callerId must be th
   assert.equal((await call(ids.lead, "POST", "/__vibesquad/brainstorm-restart", { agentId: ids.buddy, callerId: ids.overlord })).status, 403);
 });
 
+test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and ignores usedTokens", async () => {
+  const sameLanePeerLead = mk({ team: "sq", lane: "art", role: "lead", labels: { ord: "2" } });
+  const beforeAgents = new Set(runner.list().map((a) => a.id));
+  // Exact exploit: verified lead sends trigger:"auto" + usedTokens:310000 against itself, same-lane lead, and other-lane lead.
+  for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
+    const r = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "auto", agentId: targetId, usedTokens: 310_000 });
+    assert.equal(r.status, 403, `target=${targetId}: ${JSON.stringify(r.body)}`);
+    assert.match(String(r.body?.error ?? ""), /self, buddy or overlord/i);
+  }
+  // Missing and unknown triggers from an agent caller are also 403.
+  for (const body of [
+    { agentId: ids.lead },
+    { agentId: ids.uiLead, usedTokens: 310_000 },
+    { trigger: "", agentId: ids.lead },
+    { trigger: "auto-250", agentId: ids.uiLead, usedTokens: 260_000 },
+    { trigger: "hard-300", agentId: ids.uiLead, usedTokens: 310_000 },
+  ]) {
+    const r = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", body);
+    assert.equal(r.status, 403, `body=${JSON.stringify(body)}: ${JSON.stringify(r.body)}`);
+  }
+  // No successor was spawned and no target lead was retired or stamped.
+  assert.deepEqual(runner.list().map((a) => a.id).filter((id) => !beforeAgents.has(id)), []);
+  for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
+    const meta = runner.status(targetId)?.meta;
+    assert.equal(meta?.labels?.role ?? meta?.role, "lead", `${targetId} must remain lead`);
+    assert.equal(meta?.labels?.["handoff-hard-300"], undefined, `${targetId} must not be stamped`);
+  }
+  // usedTokens sent alongside trigger:"self" by a healthy lead is ignored (still 409 refused, not handed off).
+  const selfWithTokens = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", agentId: ids.lead, usedTokens: 310_000 });
+  assert.equal(selfWithTokens.status, 409, JSON.stringify(selfWithTokens.body));
+});
+
 test("X1c: authorizeBuddyRestartRequest / performLeadHandoffHttp: a roster in the body never identifies the caller (DI-only agentsForTest)", async () => {
   const fakeLead = { id: "rn-fake-lead", status: "idle", labels: { role: "lead", team: "sq", lane: "art" } };
   const fakeBuddy = { id: ids.buddy, status: "idle", labels: { role: "brainstorm", team: "sq", lane: "art" } };

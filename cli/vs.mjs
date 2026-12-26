@@ -40,7 +40,7 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
-import { waiverAudited } from "../server/review-waiver.mjs";
+import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
@@ -391,7 +391,8 @@ export function parseArgs(argv) {
     "title",
     "note",
     "since",
-    "source", "requestId", "cardType", "payload",
+    "source", "requestId", "expectedCommit", "cardType", "payload",
+    "until",
     "revision",
     "stall",
     "owner",
@@ -428,6 +429,7 @@ export function parseArgs(argv) {
     "part",
     "done",
     "clearBrief",
+    "ownerPrinciple",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -500,6 +502,7 @@ export function parseArgs(argv) {
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
+      || (flags._[0] === "review-waiver" && (key === "commit" || key === "writer"))
       || (pref && (key === "value" || key === "mode"));
     // Only consume the literal opt-out. A following runner id is still a positional watch target.
     if (key === "suite" && (inline !== undefined || argv[i + 1] === "any")) {
@@ -529,6 +532,8 @@ export function parseArgs(argv) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "commit") (flags.commits ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "writer") (flags.writers ??= []).push(...value.split("+").filter(Boolean));
     else if (flags._[0] === "commitment" && flags._[1] === "split" && key === "kind") {
       (flags.splitKinds ??= []).push(value);
       flags.kind = value;
@@ -740,15 +745,15 @@ Usage:
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
-  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
+  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>] [--owner-principle]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
   vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
-  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
-    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
+  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...> [--until <YYYY-MM-DD|ISO>] [--owner-principle]
+    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again. Owner-principle cards require --until.
     Triage is available to the card's Squad leads/Buddies and the owner.
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
@@ -879,7 +884,10 @@ Usage:
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
     If an interrupted dispatch leaves a reserved grant while the server is running, check the runner, revoke the grant by ID, then grant again if needed (restarting the server also clears pending and reserved grants).
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-    Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Held in server memory (cleared on server restart) and expires after 7 days.
+  vs review-waiver --team <id> --lane <id> --branch <name> --commit <sha> [--commit <sha>...] --writer <family> [--writer <family>...] --reason "<why>"
+    Owner shell only. Branch/promise grants allow same-family Tier A Review dispatch (1 per branch, 3 per promise).
+    With --commit, grants a per-commit writer-history waiver for unexplained/cherry-picked commits while preserving Tier A reviewer independence (--writer names the waived commit's writer family/families to exclude from reviewers).
+    Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
@@ -1405,6 +1413,7 @@ async function commandInbox(flags) {
       requestId: flags.requestId ? String(flags.requestId) : undefined,
       cardType: flags.cardType ? String(flags.cardType) : undefined,
       payload: flags.payload ? JSON.parse(String(flags.payload)) : undefined,
+      ownerPrinciple: flags.ownerPrinciple ? true : undefined,
       baseHome,
     });
     process.stdout.write(`${res.replayed ? "replayed" : "added"} ${res.added.length} untriaged ideas → Inbox (request ${res.requestId})\n`);
@@ -1508,7 +1517,10 @@ async function commandInbox(flags) {
         throw new Error(`inbox triage status must be one of: ${INBOX_STATUSES.join(", ")}`);
       }
       const ownerGo = status === "accepted" ? flags.ownerGo?.trim() : undefined;
-      const res = await viaServer({ action: "update", cardId, patch: { status }, ownerGo });
+      const patch = { status };
+      if (flags.until !== undefined) patch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) patch.ownerPrinciple = true;
+      const res = await viaServer({ action: "update", cardId, patch, ownerGo });
       process.stdout.write(`${res.card.id} → ${res.card.status}
 `);
       return 0;
@@ -1516,10 +1528,13 @@ async function commandInbox(flags) {
     if (flags.archive || flags.park) {
       const verb = flags.archive ? "archive" : "park";
       const cardIds = [String(flags.archive || flags.park), ...flags._].map((s) => String(s).trim()).filter(Boolean);
+      const parkPatch = { status: "parked" };
+      if (flags.until !== undefined) parkPatch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) parkPatch.ownerPrinciple = true;
       for (const cardId of cardIds) {
         const res = verb === "archive"
           ? await viaServer({ action: "archive", cardId })
-          : await viaServer({ action: "update", cardId, patch: { status: "parked" } });
+          : await viaServer({ action: "update", cardId, patch: parkPatch });
         process.stdout.write(`${verb === "archive" ? "archived" : "parked"} ${res.card.id}
 `);
       }
@@ -2984,11 +2999,21 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
       throw new Error("Use vs review-waiver revoke <grant-id> or vs review-waiver revoke --all [--lane <id>]");
     payload = single ? { id: flags._[1] } : { all: true, lane: flags.lane };
   } else {
-    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
-    if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
-        (!flags.promise && flags.branches.length !== 1))
-      throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
-    payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "commits", "writers", "promise", "reason"]);
+    const isHistory = Boolean(flags.commits?.length || flags.writers?.length);
+    if (isHistory) {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || flags.branches?.length !== 1 || !flags.commits?.length || !flags.writers?.length || flags.promise)
+        throw new Error("Use --team --lane --branch <name> --commit <sha>... --writer <family>... --reason \"<why>\"");
+      payload = {
+        kind: "writer-history", team: flags.team, lane: flags.lane, branch: flags.branches[0],
+        commits: flags.commits, writers: flags.writers, reason: flags.reason,
+      };
+    } else {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+          (!flags.promise && flags.branches.length !== 1))
+        throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+      payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    }
   }
   const data = JSON.stringify(payload);
   const resolvePort = makeServerPortResolver({ home: BASE_DIR });
@@ -3273,7 +3298,13 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }), (waiverId, review, family) => waiverAudited(readLog(identity), {
           id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
-        }), { reviewed }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
+        }), {
+          reviewed,
+          historyWaiverAudit: (hw, review) => historyWaiverAudited(readLog(identity), {
+            id: hw.id, reviewerId: readId, review, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
+            commits: hw.commits, writers: hw.writers,
+          }),
+        }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
     }
@@ -4506,6 +4537,10 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.requester !== undefined && !/^[A-Za-z0-9][\w.-]{0,63}$/.test(String(flags.requester))) throw new Error("vs restart: --requester must be an agent id");
   if (caller?.owner === false && flags.requester !== undefined && flags.requester !== caller.id) throw new Error(`vs restart: --requester is your own id (${caller.id}) when an agent runs it`);
   const requester = caller?.owner === false ? caller.id : flags.requester !== undefined ? String(flags.requester) : null;
+  if (flags.requestId !== undefined && !/^[A-Za-z0-9][\w.-]{0,127}$/.test(String(flags.requestId))) throw new Error("vs restart: --request-id must be a request id");
+  const requestId = flags.requestId !== undefined ? String(flags.requestId) : null;
+  if (flags.expectedCommit !== undefined && !/^[0-9a-f]{7,40}$/i.test(String(flags.expectedCommit))) throw new Error("vs restart: --expected-commit must be a commit sha (7-40 hex chars)");
+  const expectedCommit = flags.expectedCommit !== undefined ? String(flags.expectedCommit).trim().toLowerCase() : null;
   const script = path.resolve(import.meta.dirname, "..", "scripts", "restart-runtime.mjs");
   if (!fs.existsSync(script)) throw new Error(`restart script not found: ${script}`);
   // idea-355: a detached launch (e.g. PowerShell Start-Process) may come without a usable cwd or home: say so, never vanish.
@@ -4554,6 +4589,8 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.killBackground) args.push("--kill-background");
   if (flags.timeout) args.push("--wait-timeout", String(flags.timeout));
   if (requester) args.push("--requester", requester);
+  if (requestId) args.push("--request-id", requestId);
+  if (expectedCommit) args.push("--expected-commit", expectedCommit);
   for (const a of [process.execPath, ...args]) assertSafeLaunchArg(a);
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   if (flags.dryRun) {
@@ -4566,7 +4603,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   // restart-<ts>.json (stderr is invisible when `vs restart` itself was started detached).
   const launchFail = (why) => {
     try { fs.appendFileSync(logFile, `[${new Date().toISOString()}] vs restart: ${why}\n`); } catch { /* the log may be what failed */ }
-    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile });
+    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile, ...(requestId ? { requestId } : {}) });
     return new Error(`vs restart: ${why}\nlog: ${logFile}${file ? `\nresult: ${file}` : ""}`);
   };
   // A real launch heads the log (tests inject spawnFn and must not write into the owner's ~/.vibesquad/logs).

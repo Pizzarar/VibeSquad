@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { conferenceChatPointer, modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, shouldShowConferenceComposer, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -152,4 +152,22 @@ test("plainTimeoutText and transcript format timed-out seats in plain words", ()
     }],
   });
   assert.match(md, /_No answer: Ran out of time after 20 minutes_/);
+});
+
+test("shouldShowConferenceComposer collapses to chat row only when rounds exist, nothing unsent, and project chat is available", () => {
+  const base = { roundCount: 1, hasUnsentText: false, hasStagedImages: false, hasProjectChat: true, expanded: false };
+  assert.equal(shouldShowConferenceComposer(base), false);
+  assert.equal(shouldShowConferenceComposer({ ...base, expanded: true }), true);
+  assert.equal(shouldShowConferenceComposer({ ...base, roundCount: 0 }), true);
+  assert.equal(shouldShowConferenceComposer({ ...base, hasUnsentText: true }), true);
+  assert.equal(shouldShowConferenceComposer({ ...base, hasStagedImages: true }), true);
+  assert.equal(shouldShowConferenceComposer({ ...base, hasProjectChat: false }), true);
+});
+
+test("conferenceChatPointer writes a short readable pointer with room title and id", () => {
+  assert.equal(
+    conferenceChatPointer({ id: "room-abc_123", title: "  Premise\n  Review  " }),
+    "Conference: Premise Review\nroom: room-abc_123\n",
+  );
+  assert.equal(conferenceChatPointer({ id: "r1", title: "   " }), "Conference: Conference\nroom: r1\n");
 });

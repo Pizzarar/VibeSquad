@@ -57,6 +57,7 @@ import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
+import { isForbiddenRealHome } from "../test-guard.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
@@ -170,9 +171,9 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { pairReviewWriters } from "../review-rule.mjs";
-import { createReviewWaivers } from "../review-waiver.mjs";
+import { createReviewWaivers, formatHistoryWaiverStamp } from "../review-waiver.mjs";
 import { reviewWaiverAction } from "../owner-action-waiver.mjs";
-import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchHistoryWaiver, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -698,7 +699,7 @@ export const WORKER_PACK = [
 const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
 export const CONFERENCE_FENCE_RULE =
-  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional pitch: |.";
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.";
 
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
@@ -1841,6 +1842,7 @@ async function countBranchReviewFails(
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
   const file = logPath(team);
+  if (isForbiddenRealHome(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const full: LogEntry = {
     ts: new Date().toISOString(),
@@ -2691,6 +2693,10 @@ export interface Deps {
   startWatcher: boolean;
   /** Min quiet window after a Lead turn during which wakeups are deferred/coalesced. */
   leadWakeCooldownMs?: number;
+  /** Initial backoff delay for retrying a failed flushWake send (default: min(2000, max(20, leadWakeCooldownMs))). */
+  leadWakeRetryBaseMs?: number;
+  /** Max retries after an initial failed flushWake send before giving up and logging (default: 3). */
+  leadWakeMaxRetries?: number;
   /** git status cap for the spawn-time snapshot (default 3000); tests asserting the format pass more. */
   gitSpawnTimeoutMs?: number;
   /** Root holding docs/brainstorm/<lane>.md briefs (defaults to the VibeSquad repo). */
@@ -2988,6 +2994,71 @@ export function setLogStream(stream: "stderr" | "stdout" | null) {
   logStream = stream;
 }
 
+/**
+ * Classify a flushWake send failure:
+ * - "refused": surely did not reach/admit into the runner (connection refused, runner not running, 4xx except 408, 503).
+ * - "ambiguous": timed out, post-connect socket/server error, or unknown error where the runner may have accepted the send.
+ */
+export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
+  const e = err as any;
+  const status = typeof e?.status === "number" ? e.status : undefined;
+  const code = String(e?.code ?? e?.cause?.code ?? "");
+  const name = String(e?.name ?? "");
+  const msg = String(e?.message ?? err ?? "");
+
+  if (
+    e?.timedOut === true ||
+    status === 408 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    name === "AbortError" ||
+    name === "TimeoutError" ||
+    code === "ETIMEDOUT" ||
+    code === "ABORT_ERR" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "UND_ERR_SOCKET" ||
+    /timed?\s*out|timeout|no answer in/i.test(msg)
+  ) {
+    return "ambiguous";
+  }
+
+  if (
+    status === 0 ||
+    (status !== undefined && status >= 400 && status < 500) ||
+    status === 503 ||
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EADDRNOTAVAIL" ||
+    code === "WORKTREE_CLEANUP_BUSY" ||
+    code === "VS_SERVER_DOWN" ||
+    code === "WORKER_SUPERSEDED" ||
+    code === "LEAD_ALREADY_LIVE" ||
+    code === "LEAD_REVIVE_LOSER" ||
+    code === "BUDDY_ALREADY_LIVE" ||
+    code === "BUDDY_REVIVE_LOSER" ||
+    /\bECONNREFUSED\b|runner is not running|is not running\b|cannot revive\b|is superseded by\b/i.test(msg)
+  ) {
+    return "refused";
+  }
+
+  return "ambiguous";
+}
+
+function wakeSendRefusedResult(res: unknown): string | null {
+  if (!res || typeof res !== "object") return null;
+  const r = res as any;
+  if (r.ok === false) return String(r.error ?? r.reason ?? "send returned ok:false");
+  if (r.delivered === false) return String(r.reason ?? r.error ?? "send returned delivered:false");
+  return null;
+}
+
 function log(message: string) {
   const toStderr = logStream ? logStream === "stderr" : process.env.VS_PLUGIN_LOG === "stderr"; // env: MCP stdio servers that set it explicitly
   (toStderr ? console.error : console.log)(`[vibesquad] ${message}`);
@@ -3117,6 +3188,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const pendingWake = new Map<string, LogEntry[]>(); // lead id -> entries awaiting a wake
     const lastWakeAt = new Map<string, number>(); // lead id -> last wake sent / turn_started timestamp (ms)
     const deferredWakeTimers = new Map<string, ReturnType<typeof setTimeout>>(); // lead id -> pending wake re-check timer
+    const wakeRetryCounts = new Map<string, number>(); // lead id -> consecutive failed flushWake retry attempts
+    const wakeBackoffUntil = new Map<string, number>(); // lead id -> earliest ms for the next retry flush
+    const wakeRetryTimers = new Map<string, ReturnType<typeof setTimeout>>(); // lead id -> pending unref'd retry timer
+    const watchRetrying = new Set<string>(); // watch ping keys attempted once, refused before acceptance, queued for retry
+    const wakeNoticeEntries = new WeakSet<LogEntry>(); // plain server notices (e.g. uncertain watch ping) rendered as own paragraph
+    const lastAmbiguousWake = new Map<
+      string,
+      { entries: LogEntry[]; text: string; clientMsgId: string; wakeFinals: Array<{ worker: string; hash: string }> }
+    >(); // lead id -> plain entries from an ambiguous send whose timeline check returned "unknown"
     const flushingLeads = new Set<string>(); // lead ids with an in-flight flushWake
     const wakeQueue: { team: string; entry: LogEntry }[] = [];
     let wakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4018,6 +4098,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return formatTierAWaiverHint({ team, lane, branch: risk.branch });
         };
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let historyWaiver: ReturnType<typeof reviewWaivers.active> = null;
+        let usedWaivedCommits: string[] = [];
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
         let paired = false;
@@ -4072,14 +4154,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, await loadAgents());
-              writerLabelsForWaiver = evidence.writerLabels;
+              const agents = await loadAgents();
               // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
               // Require consistent role hints so a stray UX label cannot qualify a different profile.
               const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
                 [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
                   .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
-              if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+              const codeReviewWaiverEligible = !uxReview && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
+              const waiverEligible = Boolean(uxReview || codeReviewWaiverEligible);
+              let evidence;
+              try {
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
+              } catch (firstErr: any) {
+                const missing = Array.isArray(firstErr?.unexplainedCommits) ? firstErr.unexplainedCommits : [];
+                const matchedHistory = missing.length && codeReviewWaiverEligible
+                  ? await matchHistoryWaiver(reviewWaivers, {
+                      reviewCaller, labels: reqLabels, env, cwd, review: risk, commits: missing,
+                    })
+                  : null;
+                if (!matchedHistory) throw firstErr;
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents, cwd, {
+                  waivedCommits: matchedHistory.commits,
+                  waivedWriters: matchedHistory.writers,
+                });
+                historyWaiver = matchedHistory;
+                usedWaivedCommits = Array.isArray((evidence as any).usedWaivedCommits) ? (evidence as any).usedWaivedCommits : missing;
+              }
+              writerLabelsForWaiver = evidence.writerLabels;
+              if (waiverEligible) {
                 waiver = await matchReviewWaiver(reviewWaivers, {
                   reviewCaller, labels: reqLabels, env, cwd, review: risk, writerLabels: writerLabelsForWaiver,
                 });
@@ -4124,7 +4226,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
             }
-          } else if (got.scope) {
+          }
+          if (got.scope && (!got.rangeFailures?.length || got.scope.split("+").some((s) => s !== "range-failed"))) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
           }
           // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
@@ -5991,13 +6094,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
+          const addWaiverSettlement = (fn: (id?: string) => void | Promise<void>) => {
+            const prev = dispatch.settleWaiver;
+            dispatch.settleWaiver = prev
+              ? async (id?: string) => { await prev(id); await fn(id); }
+              : fn;
+          };
+          if (historyWaiver) {
+            if (historyWaiver.team !== spawnTeamId || historyWaiver.lane !== (crunchLane || spawnLoc?.lane))
+              throw new Error("Review writer-history waiver scope changed");
+            addWaiverSettlement(await reviewWaivers.reserve(historyWaiver, {
+              kind: "writer-history", team: spawnTeamId, lane: crunchLane || spawnLoc?.lane,
+              branch: risk.branch, base: risk.base, tip: risk.tip,
+              commits: usedWaivedCommits, writers: historyWaiver.writers,
+            }));
+            nextReqLabels["vs.review-history-waiver"] = formatHistoryWaiverStamp({
+              id: historyWaiver.id, commits: usedWaivedCommits, writers: historyWaiver.writers,
+              branch: risk.branch, tip: risk.tip,
+            });
+            if (config.labels) next.labels = nextReqLabels;
+          }
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, {
+            addWaiverSettlement(await reviewWaivers.reserve(waiver, {
               team: spawnTeamId, lane: crunchLane || spawnLoc?.lane, writerLabels: writerLabelsForWaiver,
               branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise,
-            });
+            }));
           }
           // idea-3379: a tierA-invariant same-family review (mode=self/cross) is binding but not independent.
           const sameFamily = !waived && Boolean(finalFam) && reviewWriter.families.includes(finalFam);
@@ -9000,7 +9123,129 @@ ${detail}` : text, refs: [d.setId] };
         // recheck=true: the timer only fires once and never re-schedules on a still-running lead.
         void flushWake(paseo, leadId, true);
       }, delay);
+      t.unref?.();
       deferredWakeTimers.set(leadId, t);
+    }
+
+    function clearWakeRetryTimer(leadId: string) {
+      const t = wakeRetryTimers.get(leadId);
+      if (t) {
+        wakeRetryTimers.delete(leadId);
+        clearTimeout(t);
+        timers.delete(t);
+      }
+    }
+
+    function clearWakeRetryState(leadId: string) {
+      clearWakeRetryTimer(leadId);
+      wakeRetryCounts.delete(leadId);
+      wakeBackoffUntil.delete(leadId);
+      lastAmbiguousWake.delete(leadId);
+    }
+
+    /** Schedule a bounded backoff retry for a failed flushWake send; never keeps the process alive. */
+    function scheduleWakeRetry(paseo: Paseo, leadId: string, delay: number) {
+      clearWakeRetryTimer(leadId);
+      const waitMs = Math.max(1, delay);
+      wakeBackoffUntil.set(leadId, Date.now() + waitMs);
+      const t = setTimeout(() => {
+        wakeRetryTimers.delete(leadId);
+        timers.delete(t);
+        wakeBackoffUntil.delete(leadId);
+        if (!lifetime.signal.aborted) void flushWake(paseo, leadId, true);
+      }, waitMs);
+      t.unref?.();
+      timers.add(t);
+      wakeRetryTimers.set(leadId, t);
+    }
+
+    function wakeClientMsgId(leadId: string, queue: LogEntry[]): string {
+      const sig = queue
+        .map((e) => `${watchKeyOf.get(e) ?? ""}|${e.ts}|${e.agent}|${e.lane}|${e.type}|${e.text}`)
+        .join("\n");
+      return `wake-${finalHashOf(`${leadId}\0${sig}`)}`;
+    }
+
+    async function wakeArrivedInTimeline(
+      paseo: Paseo,
+      leadId: string,
+      text: string,
+      clientMsgId?: string,
+    ): Promise<"found" | "missing" | "unknown"> {
+      try {
+        const page = await paseo.agents.ref(leadId).timeline.refetch({ direction: "tail", limit: 20 });
+        if (!Array.isArray(page?.entries)) return "unknown";
+        const wantText = text.trim();
+        for (const row of page.entries) {
+          const item = row?.item;
+          if (item?.type !== "user_message" && item?.role !== "user") continue;
+          if (clientMsgId && typeof item?.clientMsgId === "string" && item.clientMsgId === clientMsgId) return "found";
+          if (typeof item?.text === "string" && item.text.trim() === wantText) return "found";
+        }
+        return "missing";
+      } catch {
+        return "unknown";
+      }
+    }
+
+    function formatLostWakeSummary(entries: LogEntry[]): string {
+      return entries
+        .map((e) => {
+          const wk = watchKeyOf.get(e);
+          if (wk) return `watch(${wk})`;
+          const who = e.agent || "?";
+          const refs = e.refs?.length ? ` refs=${e.refs.join(",")}` : "";
+          const snippet = String(e.text ?? "").replace(/\s+/g, " ").slice(0, 120);
+          return `[${e.type}] ${who}${refs}: ${snippet}`;
+        })
+        .join("; ");
+    }
+
+    async function finalizeDeliveredPlain(
+      paseo: Paseo,
+      leadId: string,
+      plainEntries: LogEntry[],
+      wakeFinals: Array<{ worker: string; hash: string }>,
+    ) {
+      for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
+      // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
+      const deliveredWorkers = new Set<string>();
+      for (const e of plainEntries) {
+        if (e.type !== "done" || reportsFailure(e.text)) continue;
+        const a = String(e.agent ?? "").trim();
+        if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
+        if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
+        deliveredWorkers.add(a);
+      }
+      if (deliveredWorkers.size) {
+        const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
+        await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
+      }
+    }
+
+    async function redirectRetryingWatches(
+      paseo: Paseo,
+      fromLeadId: string,
+      retryingWatches: LogEntry[],
+      where: { team: string; lane: string } | null,
+      knownSuccessor: AgentSnap | null,
+    ) {
+      if (!retryingWatches.length) return;
+      const nextLead =
+        knownSuccessor && knownSuccessor.id !== fromLeadId
+          ? knownSuccessor
+          : where
+            ? await findLead(paseo, where.team, where.lane)
+            : null;
+      if (nextLead && nextLead.id !== fromLeadId) {
+        pendingWake.set(nextLead.id, [...retryingWatches, ...(pendingWake.get(nextLead.id) ?? [])]);
+        void flushWake(paseo, nextLead.id);
+        return;
+      }
+      const keys = retryingWatches.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
+      for (const k of keys) watchRetrying.delete(k);
+      if (keys.length) await watch?.markFailed(keys, "lead archived or retired during retry with no successor");
+      log(`wakeup retry dropped for ${fromLeadId} (no successor): ${formatLostWakeSummary(retryingWatches)}`);
     }
 
     /**
@@ -9076,8 +9321,18 @@ ${detail}` : text, refs: [d.setId] };
       if (!pendingWake.get(leadId)?.length) return;
       flushingLeads.add(leadId);
       const cooldownMs = deps.leadWakeCooldownMs ?? 3000;
+      const retryBaseMs = deps.leadWakeRetryBaseMs ?? Math.min(2000, Math.max(20, cooldownMs));
+      const maxRetries = Math.max(0, deps.leadWakeMaxRetries ?? 3);
       let tookQueue = false;
+      let sendSucceeded = false;
       try {
+        // Respect an active retry backoff window so newly arriving reports merge with the requeued batch instead of hammering a failing backend.
+        const backoffLeft = (wakeBackoffUntil.get(leadId) ?? 0) - Date.now();
+        if (backoffLeft > 0) {
+          if (!wakeRetryTimers.has(leadId)) scheduleWakeRetry(paseo, leadId, backoffLeft);
+          return;
+        }
+
         // A fresh flushWake invalidates any pending re-check timer so a shorter delay
         // (e.g. the lead just went idle) isn't blocked by a longer pending one.
         clearWakeRecheck(leadId);
@@ -9089,36 +9344,55 @@ ${detail}` : text, refs: [d.setId] };
         // Vanished agent: keep the queue (never send on a null snapshot).
         if (!liveLead) return;
 
-        // Archived or non-resumable closed lead: discard its held wakeups (the lead is gone). A closed-but-resumable
-        // lead is a lost lead with a saved session: keep its wakeups and resume it via the send below.
-        // A watch ping dropped here is not lost: it was never attempted, so the watch engine re-offers it to the new target.
+        // Archived or non-resumable closed lead: re-route held plain reports (and any already-attempted refused watch pings)
+        // to the lane's live successor via the normal queueWake/dispatchWakes path. A closed-but-resumable lead is a lost
+        // lead with a saved session: keep its wakeups and resume it via the send below.
+        // An unattempted watch ping dropped here is not lost: the watch engine re-offers it to the new target.
         if (liveLead.archivedAt || (liveLead.status === "closed" && liveLead.resumable !== true)) {
+          const entries = pendingWake.get(leadId) ?? [];
           pendingWake.delete(leadId);
           lastWakeAt.delete(leadId);
+          clearWakeRetryState(leadId);
+          const where = teamOf(liveLead.labels, liveLead.cwd);
+          const reroute = entries.filter((e) => !watchKeyOf.has(e));
+          const retryingWatches = entries.filter((e) => {
+            const k = watchKeyOf.get(e);
+            return Boolean(k && watchRetrying.has(k));
+          });
+          if (reroute.length && where) {
+            for (const entry of reroute) queueWake(where.team, entry);
+          }
+          await redirectRetryingWatches(paseo, leadId, retryingWatches, where, null);
           return;
         }
 
         // No longer a lead (e.g. retired): don't send to it; re-route its held wakeups
         // through the normal queueWake/dispatchWakes path to the current lead.
-        // Watch pings: a live non-lead owner (a Buddy) keeps its own; a retired one's are dropped and re-offered by the engine.
+        // Watch pings: a live non-lead owner (a Buddy) keeps its own; a retired one's unattempted pings are dropped and re-offered by the engine.
         // idea-871: a live "(old)"-titled agent still labelled lead is a handed-off lead too, once a successor exists.
         const successor = isLiveAgent(liveLead) && isFormerLeadSnap(liveLead) ? await formerLeadSuccessor(paseo, liveLead) : null;
         if (effectiveAgentRole(liveLead) !== "lead" || successor) {
           const entries = pendingWake.get(leadId) ?? [];
           // idea-871: a former-lead's pings are dropped (the engine re-offers them to the current lead) unless the lane has none.
           const keep = isLiveAgent(liveLead) && !successor ? entries.filter((e) => watchKeyOf.has(e)) : [];
+          const keepSet = new Set(keep);
           const reroute = entries.filter((e) => !watchKeyOf.has(e));
+          const retryingWatches = entries.filter((e) => {
+            if (keepSet.has(e)) return false;
+            const k = watchKeyOf.get(e);
+            return Boolean(k && watchRetrying.has(k));
+          });
           if (entries.length && !keep.length) {
             pendingWake.delete(leadId);
             lastWakeAt.delete(leadId);
+            clearWakeRetryState(leadId);
           }
           if (keep.length) pendingWake.set(leadId, keep);
-          if (reroute.length) {
-            const where = teamOf(liveLead.labels, liveLead.cwd);
-            if (where) {
-              for (const entry of reroute) queueWake(where.team, entry);
-            }
+          const where = teamOf(liveLead.labels, liveLead.cwd);
+          if (reroute.length && where) {
+            for (const entry of reroute) queueWake(where.team, entry);
           }
+          await redirectRetryingWatches(paseo, leadId, retryingWatches, where, successor);
           if (!keep.length) return;
         }
 
@@ -9179,19 +9453,47 @@ ${detail}` : text, refs: [d.setId] };
         if (!queue?.length) return;
         pendingWake.delete(leadId);
         tookQueue = true;
+        // If an earlier ambiguous send could not verify the lead's timeline ("unknown"), check now before resending so
+        // reports that were actually accepted are not duplicated.
+        const prevAmbiguous = lastAmbiguousWake.get(leadId);
+        if (prevAmbiguous) {
+          const priorStatus = await wakeArrivedInTimeline(paseo, leadId, prevAmbiguous.text, prevAmbiguous.clientMsgId);
+          if (priorStatus === "found") {
+            lastAmbiguousWake.delete(leadId);
+            const alreadySent = new Set(prevAmbiguous.entries);
+            for (let i = queue.length - 1; i >= 0; i--) {
+              if (alreadySent.has(queue[i]!)) queue.splice(i, 1);
+            }
+            await finalizeDeliveredPlain(paseo, leadId, prevAmbiguous.entries, prevAmbiguous.wakeFinals);
+            if (!queue.length) {
+              sendSucceeded = true;
+              clearWakeRetryState(leadId);
+              lastWakeAt.set(leadId, Date.now());
+              return;
+            }
+          } else if (priorStatus === "missing") {
+            lastAmbiguousWake.delete(leadId);
+          }
+        }
         // idea-219: a ping whose set the owner cancelled (or that was already delivered) while it waited here is dropped, never sent.
         for (let i = queue.length - 1; i >= 0; i--) {
           const k = watchKeyOf.get(queue[i]!);
           if (k && (watch?.isCancelled(k) || watchDelivered.has(k))) {
             log(`watch ping ${k} dropped: ${watchDelivered.has(k) ? "already delivered" : "set cancelled before delivery"}`);
+            watchRetrying.delete(k);
             queue.splice(i, 1);
           }
         }
-        if (!queue.length) return;
-        // Watch pings go out whole; the plain log events keep the one-line "(+N more)" summary.
-        const watchKeys = queue.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
-        const plain = queue.filter((e) => !watchKeyOf.has(e));
-        const parts = queue.filter((e) => watchKeyOf.has(e)).map((e) => e.text);
+        if (!queue.length) {
+          clearWakeRetryState(leadId);
+          return;
+        }
+        // Watch pings and server notices go out whole; the plain log events keep the one-line "(+N more)" summary.
+        const watchEntries = queue.filter((e) => watchKeyOf.has(e));
+        const watchKeys = watchEntries.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
+        const noticeEntries = queue.filter((e) => !watchKeyOf.has(e) && wakeNoticeEntries.has(e));
+        const plain = queue.filter((e) => !watchKeyOf.has(e) && !wakeNoticeEntries.has(e));
+        const parts = [...watchEntries.map((e) => e.text), ...noticeEntries.map((e) => e.text)];
         // idea-450: the (worker, hash) finals this wake forwards, marked forward only after the send succeeds.
         const wakeFinals: Array<{ worker: string; hash: string }> = [];
         for (const e of queue) {
@@ -9217,38 +9519,97 @@ ${detail}` : text, refs: [d.setId] };
         }
         // idea-419: the whole wake is redacted at the send: the relayed [done]/log line (last.text) is raw worker text too.
         const text = (await redactReportText(parts.join("\n\n"), [liveLead.cwd])) || REDACTION_WITHHELD;
+        const clientMsgId = wakeClientMsgId(leadId, queue);
+        const scheduleOrExhaust = async (retryEntries: LogEntry[], retryWatchKeys: string[], reason: string, errStr: string) => {
+          if (!retryEntries.length) {
+            clearWakeRetryState(leadId);
+            return;
+          }
+          const nextAttempt = (wakeRetryCounts.get(leadId) ?? 0) + 1;
+          if (nextAttempt <= maxRetries) {
+            wakeRetryCounts.set(leadId, nextAttempt);
+            for (const k of retryWatchKeys) watchRetrying.add(k);
+            pendingWake.set(leadId, [...retryEntries, ...(pendingWake.get(leadId) ?? [])]);
+            const delay = Math.min(60_000, retryBaseMs * (2 ** (nextAttempt - 1)));
+            scheduleWakeRetry(paseo, leadId, delay);
+            return;
+          }
+          clearWakeRetryState(leadId);
+          for (const k of retryWatchKeys) watchRetrying.delete(k);
+          if (retryWatchKeys.length) await watch?.markFailed(retryWatchKeys, errStr);
+          log(
+            `wakeup delivery exhausted for ${leadId} after ${nextAttempt} attempt(s) (${reason}); undelivered reports: ${formatLostWakeSummary(retryEntries)}`,
+          );
+        };
         for (const k of watchKeys) watchSending.add(k);
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
-          await paseo.agents.ref(leadId).send(text, { serverPing: true });
-          for (const k of watchKeys) rememberWatchDelivered(k);
+          const sendRes = await paseo.agents.ref(leadId).send(text, { serverPing: true, clientMsgId });
+          const refusedReason = wakeSendRefusedResult(sendRes);
+          if (refusedReason) {
+            throw Object.assign(new Error(refusedReason), { status: 400, wakeRefused: true });
+          }
+          sendSucceeded = true;
+          clearWakeRetryState(leadId);
+          for (const k of watchKeys) {
+            watchRetrying.delete(k);
+            rememberWatchDelivered(k);
+          }
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
-          for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
-          // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
-          const deliveredWorkers = new Set<string>();
-          for (const e of plain) {
-            if (e.type !== "done" || reportsFailure(e.text)) continue;
-            const a = String(e.agent ?? "").trim();
-            if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
-            if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
-            deliveredWorkers.add(a);
-          }
-          if (deliveredWorkers.size) {
-            const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
-            await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
-          }
+          await finalizeDeliveredPlain(paseo, leadId, plain, wakeFinals);
+          lastWakeAt.set(leadId, Date.now());
         } catch (e) {
-          log(`wakeup send failed: ${e}`);
-          if (watchKeys.length) await watch?.markFailed(watchKeys, String(e));
+          const kind = (e as any)?.wakeRefused ? "refused" : classifyWakeSendError(e);
+          const reason = String((e as any)?.message ?? e);
+          if (kind === "ambiguous") {
+            const arrived = await wakeArrivedInTimeline(paseo, leadId, text, clientMsgId);
+            if (arrived === "found") {
+              log(`wakeup send to ${leadId} failed after acceptance (${reason}); confirmed in timeline`);
+              sendSucceeded = true;
+              clearWakeRetryState(leadId);
+              for (const k of watchKeys) {
+                watchRetrying.delete(k);
+                rememberWatchDelivered(k);
+              }
+              if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
+              await finalizeDeliveredPlain(paseo, leadId, plain, wakeFinals);
+              lastWakeAt.set(leadId, Date.now());
+            } else {
+              log(`wakeup send failed (uncertain delivery, timeline=${arrived}): ${e}`);
+              let missedNotice: LogEntry | null = null;
+              if (watchKeys.length) {
+                for (const k of watchKeys) watchRetrying.delete(k);
+                await watch?.markFailed(watchKeys, String(e));
+                const setIds = [...new Set(watchEntries.flatMap((we) => we.refs ?? []).filter(Boolean))];
+                const label = setIds.length ? setIds.join(", ") : watchKeys.join(", ");
+                missedNotice = {
+                  ts: new Date().toISOString(),
+                  agent: "vibesquad-server",
+                  lane: watchEntries[0]?.lane || liveLead.labels?.lane || "",
+                  type: "info",
+                  text: `Watch ping (${label}) may have been missed because the send result was uncertain (${reason}). Run 'vs watch list' or 'vs log --since-me' to check.`,
+                  refs: setIds,
+                };
+                wakeNoticeEntries.add(missedNotice);
+              }
+              const retryEntries = [...noticeEntries, ...plain, ...(missedNotice ? [missedNotice] : [])];
+              if (arrived === "unknown" && plain.length) {
+                lastAmbiguousWake.set(leadId, { entries: plain, text, clientMsgId, wakeFinals });
+              }
+              await scheduleOrExhaust(retryEntries, [], reason, String(e));
+            }
+          } else {
+            log(`wakeup send failed: ${e}`);
+            await scheduleOrExhaust([...queue], watchKeys, reason, String(e));
+          }
         } finally {
           for (const k of watchKeys) watchSending.delete(k);
         }
-        lastWakeAt.set(leadId, Date.now());
       } finally {
         flushingLeads.delete(leadId);
-        // Entries queued while we awaited the send: flush them next.
-        if (tookQueue && pendingWake.get(leadId)?.length) {
+        // Entries queued while we awaited a successful send: flush them next.
+        if (tookQueue && sendSucceeded && pendingWake.get(leadId)?.length) {
           void flushWake(paseo, leadId);
         }
       }
@@ -10302,6 +10663,8 @@ ${detail}` : text, refs: [d.setId] };
       for (const t of timers) clearTimeout(t);
       for (const t of deferredWakeTimers.values()) clearTimeout(t);
       deferredWakeTimers.clear();
+      for (const t of wakeRetryTimers.values()) clearTimeout(t);
+      wakeRetryTimers.clear();
       for (const stop of stops) stop();
     };
     (dispose as any).scanLogs = scanLogs;

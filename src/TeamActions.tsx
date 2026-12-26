@@ -23,7 +23,7 @@ import { rememberSent, useImageDraft } from "./imageDrafts";
 import { spawnTeamAgentWithImages } from "./paseoSpawn";
 import { defaultNewAgentProfile, getPref, reapplyDefaultProfile } from "./prefs";
 import { DEMO_LADDER, DEMO_ROLES, fetchRoles, findProfile, getProfiles, profileRoleName, rolePickRows, shortModel, useProfiles, type Profile, type Role } from "./profiles";
-import { STAKES_CHOICES, buildRoleSpawn, allCappedNote, landingPick, overrideGroups, overrideValue, selectedOverride, providerName, roleLandingPick, type Override, type QuotaCaps } from "./roleSpawn";
+import { STAKES_CHOICES, buildRoleSpawn, allCappedNote, landingPick, overrideGroups, overrideValue, selectedOverride, providerName, roleLandingPick, spawnLabelsWithRoute, type Override, type QuotaCaps } from "./roleSpawn";
 
 export { TeamSettingsModal, ProfileImportModal, ARCHETYPES } from "./TeamSettingsModal";
 export { findProfile, getProfiles, useProfiles, type Profile, type Role };
@@ -342,9 +342,7 @@ export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; on
   });
   const spawnProvider = roleSpawn ? roleSpawn.provider : profile.provider;
   // What gets written: the preview shows it all (stakes, route override), same as Add Buddy.
-  const labels: Record<string, string> = roleSpawn
-    ? { ...baseLabels, ...roleSpawn.labels }
-    : { ...baseLabels, ...(profile.model ? { "vs.profile-derived": "model" } : {}) };
+  const labels = spawnLabelsWithRoute(baseLabels, roleSpawn, profile.model);
   const defaults = defaultSpawnConfigFor(spawnProvider);
   const modeId = roleSpawn ? undefined : (profile.modeId ?? defaults.modeId);
   const isProviderInstalled = installedProviders.includes(spawnProvider);
@@ -847,15 +845,18 @@ export function AddBuddyModal({
   const groups = roleDef ? overrideGroups(roleDef, ladder, stakes, "brainstorm", laneId) : [];
   const override = selectedOverride(ovValue, groups);
   const roleSpawn = roleDef ? buildRoleSpawn({ roleKey: "brainstorm", role: roleDef, ladder, stakes, override }) : null;
-  const labels: Record<string, string> = {
-    team: team.id,
-    lane: laneId,
-    lead: laneId,
-    role: "brainstorm",
-    profile: roleSpawn ? roleSpawn.profile : profile.name,
-    ...(topic.trim() ? { topic: topic.trim() } : {}),
-    ...(roleSpawn ? roleSpawn.labels : profile.model ? { "vs.profile-derived": "model" } : {}),
-  };
+  const labels = spawnLabelsWithRoute(
+    {
+      team: team.id,
+      lane: laneId,
+      lead: laneId,
+      role: "brainstorm",
+      profile: roleSpawn ? roleSpawn.profile : profile.name,
+      ...(topic.trim() ? { topic: topic.trim() } : {}),
+    },
+    roleSpawn,
+    profile.model,
+  );
 
   const spawnProvider = roleSpawn ? roleSpawn.provider : profile.provider;
   const defaults = defaultSpawnConfigFor(spawnProvider);
