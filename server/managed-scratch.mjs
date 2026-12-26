@@ -245,6 +245,27 @@ function remoteCaseCollisions(records) {
   return new Set([...seen].filter(([, n]) => n > 1).map(([k]) => k));
 }
 
+function readScratchRecordFile(file, { host, project, unit }) {
+  try {
+    const rec = JSON.parse(readFileSync(file, "utf8"));
+    const ok =
+      rec &&
+      // L1: the raw fields must be the file and dir names exactly (not just after cleaning)
+      rec.host === host &&
+      hostKey(rec.host) === host &&
+      rec.project === project &&
+      scratchNameOf(rec.project, "project") === project &&
+      rec.unit === unit &&
+      scratchNameOf(rec.unit, "unit") === unit &&
+      typeof rec.branch === "string" &&
+      rec.branch;
+    if (!ok) throw new Error("record does not match its file name");
+    return { ...rec, file };
+  } catch (e) {
+    return { host, project, unit, file, error: String(e?.message ?? e) };
+  }
+}
+
 /** Every record under `<root>/.registry` (no link followed). A record that does not parse or validate has `error`. */
 export function readScratchRecords(root = resolveManagedScratchRoot()) {
   const out = [];
@@ -264,25 +285,7 @@ export function readScratchRecords(root = resolveManagedScratchRoot()) {
       } catch {}
       for (const f of files) {
         const file = join(reg, h.name, p.name, f.name);
-        let rec;
-        try {
-          rec = JSON.parse(readFileSync(file, "utf8"));
-          const ok =
-            rec &&
-            // L1: the raw fields must be the file and dir names exactly (not just after cleaning)
-            rec.host === h.name &&
-            hostKey(rec.host) === h.name &&
-            rec.project === p.name &&
-            scratchNameOf(rec.project, "project") === p.name &&
-            rec.unit === f.name.slice(0, -5) &&
-            scratchNameOf(rec.unit, "unit") === f.name.slice(0, -5) &&
-            typeof rec.branch === "string" &&
-            rec.branch;
-          if (!ok) throw new Error("record does not match its file name");
-          out.push({ ...rec, file });
-        } catch (e) {
-          out.push({ host: h.name, project: p.name, unit: f.name.slice(0, -5), file, error: String(e?.message ?? e) });
-        }
+        out.push(readScratchRecordFile(file, { host: h.name, project: p.name, unit: f.name.slice(0, -5) }));
       }
     }
   }
@@ -1333,7 +1336,17 @@ export function sweepScratch({
         if (!Array.isArray(fresh)) return keep("live-cwd-unknown");
         if (cwdHoldsWorktree(real, fresh) || (unitWt && cwdHoldsWorktree(unitWt, fresh))) return keep("live-cwd");
       }
-      if (holderIds.length) {
+      // idea-3793 L1: re-read the scratch record right before removal so a holder added after the initial scan still protects the folder.
+      let latestRec = rec;
+      let latestHolderIds = holderIds;
+      if (!generated && !unregistered && rec.file) {
+        const freshRec = readScratchRecordFile(rec.file, rec);
+        if (freshRec.error) return keep("record-unreadable");
+        if (freshRec.branch !== rec.branch) return keep("record-changed");
+        latestRec = freshRec;
+        latestHolderIds = [...new Set([...holderIds, ...scratchHolderIds(freshRec)])];
+      }
+      if (latestHolderIds.length) {
         let freshIds = null;
         if (refreshLiveAgentIds) {
           try {
@@ -1348,7 +1361,7 @@ export function sweepScratch({
           freshIds = readLiveIdsFromRunner();
         }
         if (!freshIds) return keep("live-creator-unknown");
-        if (holderIds.some((id) => freshIds.has(id))) return keep("live-creator");
+        if (latestHolderIds.some((id) => freshIds.has(id))) return keep("live-creator");
       }
       // Review rn-7d380052aabd L3: "worktree present" again right before removal, from a fresh worktree list (the one
       // above was read once per repo, before the worktree sweep and the other records): a unit re-created since keeps it.
@@ -1382,7 +1395,7 @@ export function sweepScratch({
         const finalPin = pinReason();
         return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit);
       };
-      const res = guardRemoval ? guardRemoval(r, rec, remove) : remove();
+      const res = guardRemoval ? guardRemoval(r, latestRec, remove) : remove();
       Object.assign(r, res);
       if (res.action !== "kept") dropRecord(rec);
     }

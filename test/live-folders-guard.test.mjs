@@ -820,3 +820,42 @@ test("idea-3793 M1: idleFinishedWorker no longer holds scratch folders forever (
   assert.equal(existsSync(scOwner2.path), false);
 });
 
+test("idea-3793 L1: sweepScratch re-reads the scratch record right before removal so a late holder still protects the folder", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const lateLiveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+
+  // Case 1: record starts with archived creator; lateLiveId reuses it after readScratchRecords ran.
+  const scReused = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l1-late-holder", agentId: deadId });
+  // Case 2: record starts with createdBy: null (empty holderIds at scan time); lateLiveId claims it mid-sweep.
+  const scNull = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l1-null-to-live", agentId: null });
+
+  let injected = false;
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    refreshLiveCwds: () => {
+      if (!injected) {
+        injected = true;
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-l1-late-holder", branch: "u-l1-late-holder", repoRoot: repo, agentId: lateLiveId, now: NOW });
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-l1-null-to-live", branch: "u-l1-null-to-live", repoRoot: repo, agentId: lateLiveId, now: NOW });
+      }
+      return liveAgentCwds(listRunnerAgentsSync({ requireComplete: true }));
+    },
+    now: NOW,
+  });
+
+  for (const [unit, sc] of [
+    ["u-l1-late-holder", scReused],
+    ["u-l1-null-to-live", scNull],
+  ]) {
+    const row = res.results.find((r) => r.unit === unit);
+    assert.deepEqual([row?.action, row?.reason], ["kept", "live-creator"], `${unit} must be kept when late holder appears before removal: ${JSON.stringify(row)}`);
+    assert.equal(existsSync(sc.path), true, `${unit} directory must survive`);
+  }
+});
+
