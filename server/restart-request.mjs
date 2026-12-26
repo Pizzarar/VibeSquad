@@ -63,7 +63,31 @@ export const TERMINAL = new Set(["done", "aborted"]);
 export const DEFAULT_DEADLINE_MIN = 30;
 export const MAX_DEADLINE_MIN = 240;
 export const TICK_MS = 15_000;
+/**
+ * idea-1846: cap how many quiet leads auto-drain (or new drain asks go out) in a single wave per restart request,
+ * staggering the rest across subsequent waves so a 60+ lead restart never triggers a simultaneous wake/drain storm.
+ */
+export const DEFAULT_AUTO_DRAIN_CAP = 10;
+export const DEFAULT_AUTO_DRAIN_STAGGER_MS = TICK_MS;
+const MAX_AUTO_DRAIN_CAP = 500;
+const MAX_AUTO_DRAIN_STAGGER_MS = 600_000;
 const RESTART_COOLDOWN_MS = 15 * 60_000;
+
+export function parseAutoDrainCap(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_AUTO_DRAIN_CAP ? n : DEFAULT_AUTO_DRAIN_CAP;
+}
+export function autoDrainCapOf(env = process.env) {
+  return parseAutoDrainCap(env?.VS_RESTART_AUTO_DRAIN_CAP);
+}
+export function parseAutoDrainStaggerMs(raw) {
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_AUTO_DRAIN_STAGGER_MS;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= MAX_AUTO_DRAIN_STAGGER_MS ? n : DEFAULT_AUTO_DRAIN_STAGGER_MS;
+}
+export function autoDrainStaggerMsOf(env = process.env) {
+  return parseAutoDrainStaggerMs(env?.VS_RESTART_AUTO_DRAIN_STAGGER_MS);
+}
 /**
  * idea-476 (1): while a request is open the loop holds the runner's request drain (runner POST /drain/request), so NEW
  * background shells are refused from the drain ask on, not only once vs restart runs. Refreshed every tick with this TTL:
@@ -775,7 +799,13 @@ export function pendingLeads(req) {
   for (const [leadId, a] of Object.entries(req.asked ?? {})) {
     if (req.gone?.[leadId]) continue; // a lead that died or retired counts as drained
     const held = req.held?.byLead?.[leadId] ?? [];
-    const why = a.holdoff ? "not drained, not asked yet (its lane's holders have no shell listed: waiting for their first probe)" : "not drained";
+    const why = a.holdoff
+      ? "not drained, not asked yet (its lane's holders have no shell listed: waiting for their first probe)"
+      : a.staggered
+        ? "not drained (auto-drain staggered: queued for next wave)"
+        : a.askDeferred
+          ? "not drained (drain ask deferred: queued for next wave)"
+          : "not drained";
     if (!req.drained?.[leadId]) out.push({ leadId, ...a, reason: held.length ? `${why}; runner holds ${heldLine(held)}` : why });
     else if (held.length) out.push({ leadId, ...a, reason: `logged '${DRAINED_TEXT}' but the runner still holds ${heldLine(held)}` });
   }
@@ -789,7 +819,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -837,16 +867,26 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     } else delete req.suite;
   }
   if (req.state === "requested" || req.state === "draining") {
+    const cap = parseAutoDrainCap(autoDrainCap);
+    const staggerMs = parseAutoDrainStaggerMs(autoDrainStaggerMs);
     if (leads) {
       const auto = [];
+      const lastWaveAt = Date.parse(req.autoDrainWaveAt ?? "");
+      const waveOpen = !Number.isFinite(lastWaveAt) || staggerMs <= 0 || now - lastWaveAt >= staggerMs;
+      let waveAuto = 0;
+      let waveAsks = 0;
       const ask = (l, a) => {
         delete a.quiet;
         delete a.holdoff;
+        delete a.staggered;
+        delete a.askDeferred;
         a.promptedAt = at;
         actions.push({ kind: "ask", leadId: l.leadId, text: requestAskText(req, l, req.held?.byLead?.[l.leadId], now) });
       };
       const autoDrain = (l, a) => {
         delete a.holdoff;
+        delete a.staggered;
+        delete a.askDeferred;
         a.auto = at;
         req.drained[l.leadId] = at;
         auto.push(l);
@@ -859,9 +899,20 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         if (!a) {
           a = req.asked[l.leadId] = { team: l.team, lane: l.lane, title: l.title ?? null, askedAt: at };
           if (l.active) a.wasActive = true;
-          if (verdict?.ok) { a.quiet = true; autoDrain(l, a); }
-          else if (verdict?.unprobedOnly) { a.quiet = true; a.holdoff = at; }
-          else ask(l, a);
+          if (verdict?.ok) {
+            a.quiet = true;
+            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
+            else a.staggered = at;
+          } else if (verdict?.unprobedOnly) {
+            a.quiet = true;
+            a.holdoff = at;
+          } else if (waveOpen && waveAsks < cap) {
+            ask(l, a);
+            waveAsks++;
+          } else {
+            a.quiet = true;
+            a.askDeferred = at;
+          }
           continue;
         }
         if (req.gone[l.leadId]) continue;
@@ -874,6 +925,33 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
             delete a.auto;
             event(req, at, `${leadName({ leadId: l.leadId, ...a })}: auto-drain withdrawn, the runner holds ${verdict.ids.join(", ")}`);
             ask(l, a);
+            waveAsks++;
+          }
+          continue;
+        }
+        if (a.staggered) {
+          if (verdict?.ok) {
+            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
+          } else if (verdict?.unprobedOnly) {
+            delete a.staggered;
+            a.holdoff = at;
+          } else {
+            ask(l, a);
+            waveAsks++;
+          }
+          continue;
+        }
+        if (a.askDeferred) {
+          if (verdict?.ok) {
+            delete a.askDeferred;
+            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
+            else a.staggered = at;
+          } else if (verdict?.unprobedOnly) {
+            delete a.askDeferred;
+            a.holdoff = at;
+          } else if (waveOpen && waveAsks < cap) {
+            ask(l, a);
+            waveAsks++;
           }
           continue;
         }
@@ -881,24 +959,28 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         if (a.holdoff) {
           if (verdict?.unprobedOnly && now - Date.parse(a.holdoff) < UNPROBED_ASK_GRACE_MS) continue;
           ask(l, a);
+          waveAsks++;
         }
       }
+      if (waveOpen && (waveAuto > 0 || waveAsks > 0)) req.autoDrainWaveAt = at;
       const live = new Set(leads.map((l) => l.leadId));
       for (const id of Object.keys(req.asked)) {
         if (!live.has(id) && !req.gone[id]) { req.gone[id] = at; event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} is gone: counts as drained`); }
       }
       const asks = actions.filter((x) => x.kind === "ask").length;
+      const staggered = Object.entries(req.asked).filter(([id, a]) => (a.staggered || a.askDeferred) && !req.drained[id] && !req.gone[id]).length;
+      const staggerNote = staggered ? `; ${staggered} staggered (cap ${cap}/wave, stagger ${Math.round(staggerMs / 1000)}s)` : "";
       if (req.state === "requested") {
         req.state = "draining";
         req.drainingAt = at;
         const holding = Object.values(req.asked).filter((a) => a.holdoff).length;
-        event(req, at, `drain asks to ${asks} live lead(s); ${auto.length} auto-drained (runner holds no work in their lanes, not prompted)${holding ? `; ${holding} ask(s) held until the holders' first probe` : ""}`);
+        event(req, at, `drain asks to ${asks} live lead(s); ${auto.length} auto-drained (runner holds no work in their lanes, not prompted)${holding ? `; ${holding} ask(s) held until the holders' first probe` : ""}${staggerNote}`);
       } else {
-        if (asks) event(req, at, `drain asks to ${asks} lead(s)`);
+        if (asks) event(req, at, `drain asks to ${asks} lead(s)${staggerNote}`);
       }
       if (auto.length) {
-        if (req.state === "draining" && req.drainingAt !== at) event(req, at, `auto-drained ${auto.length} lead(s): ${auto.map((l) => `${l.team}/${l.lane}`).join(", ")}`);
-        actions.push({ kind: "log", text: `restart-request ${req.id} auto-drained ${auto.length} lead(s), the runner holds no work in their lanes (no prompt): ${auto.map((l) => `${l.lane} ${l.leadId}`).join(", ")}` });
+        if (req.state === "draining" && req.drainingAt !== at) event(req, at, `auto-drained ${auto.length} lead(s): ${auto.map((l) => `${l.team}/${l.lane}`).join(", ")}${staggerNote}`);
+        actions.push({ kind: "log", text: `restart-request ${req.id} auto-drained ${auto.length} lead(s), the runner holds no work in their lanes (no prompt): ${auto.map((l) => `${l.lane} ${l.leadId}`).join(", ")}${staggerNote}` });
       }
     }
     for (const [id, ts] of drained ?? []) {
@@ -906,6 +988,8 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       // A lead that logged its own drain took a turn on it: it gets the close notice to lift its hold, like an asked lead.
       delete req.asked[id].quiet;
       delete req.asked[id].holdoff;
+      delete req.asked[id].staggered;
+      delete req.asked[id].askDeferred;
       if (req.drained[id]) continue; // duplicates (or already auto-drained) change nothing else
       req.drained[id] = ts;
       event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} drained`);
@@ -918,6 +1002,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       return close();
     }
     const pend = pendingLeads(req);
+    const staggeredRemaining = Object.entries(req.asked).some(([id, a]) => (a.staggered || a.askDeferred) && !req.drained[id] && !req.gone[id]);
     // idea-402: a server-recorded (auto) drain only stands on THIS tick's held list: with it unknown now, the request waits
     // (the deadline still fires as before). Self-reported drains keep their existing behavior.
     // Bug36 L1: per lead, not just "some verdicts": an auto drain whose lead has no ok verdict on this tick (unknown, or a
@@ -931,7 +1016,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     // the lead rule too: an unresolved/unowned holder has no lead to drain, so "every asked lead drained" says nothing about it.
     const known = held ? liveHolderIds(req.held, req.requestedBy) : null;
     const holders = leads ? known : null;
-    if (holders && !holders.length) {
+    if (holders && !holders.length && !staggeredRemaining) {
       // r2 L1: checked first, so a tick whose leads all auto-drained on an empty held list reads holders-drained too.
       req.state = "ready";
       req.readyAt = at;
@@ -1155,8 +1240,22 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   for (const w of woken) {
     actions.push({ kind: "send", leadId: w.leadId, text, ...(w.resolved ? { resolved: true } : {}) });
   }
-  // idea-1856 / idea-2631: the requester (and any joined/folded extra requesters) are told the outcome once,
-  // in their own words (they held nothing, so nothing to lift).
+  // idea-1856 / idea-2631 / idea-2270 L2: the requester (and any joined/folded extra requesters) are told the outcome once,
+  // in their own words (they held nothing, so nothing to lift). If the requester handed off mid-restart, route to its unique
+  // live lane successor rather than sending to the retired/dead id.
+  const resolveRequesterTarget = (who) => {
+    if (!hasLive || liveById.has(who)) return { target: who, from: null };
+    const meta = req.asked?.[who] ?? (who === String(req.requestedBy ?? "") ? { team: req.team, lane: req.lane } : null);
+    const team = String(meta?.team ?? "").toLowerCase();
+    const lane = String(meta?.lane ?? "").toLowerCase();
+    if (!team || !lane) return { target: who, from: null }; // no lane metadata recorded (e.g. folded extra requester)
+    const same = live.filter((l) => String(l.team).toLowerCase() === team && String(l.lane).toLowerCase() === lane);
+    if (same.length === 1) {
+      if (asleep?.has?.(team)) return { target: null, from: who };
+      return { target: same[0].leadId, from: who };
+    }
+    return { target: null, from: who };
+  };
   const by = String(req.requestedBy ?? "");
   const why = String(req.abortReason ?? "");
   const isSelfAbort = (who) => !done && Boolean(who) && [`aborted by ${who}`, `vs restart abort by ${who}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
@@ -1165,20 +1264,29 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
     : isFailureDone || isFailedAbort
       ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
       : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
-  if (requester && !isSelfAbort(by) && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
-    wokenIds.add(by);
-    req.wake.requester = by;
-    // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
-    actions.push({ kind: "send", leadId: by, text: reqText, resolved: true });
+  if (requester && !isSelfAbort(by) && by && by !== "owner") {
+    const resolvedReq = resolveRequesterTarget(by);
+    const target = resolvedReq.target;
+    const isWatched = Boolean(target) && watchedNow(requesterWatched, target === by ? req : { ...req, requestedBy: target });
+    if (target && !wokenIds.has(target) && !wokenIds.has(by) && !isWatched) {
+      wokenIds.add(target);
+      req.wake.requester = target;
+      if (resolvedReq.from) req.wake.requesterFrom = resolvedReq.from;
+      // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
+      actions.push({ kind: "send", leadId: target, text: reqText, resolved: true });
+    }
   }
   const extraNotified = [];
   for (const extraRaw of Array.isArray(req.requesters) ? req.requesters : []) {
     const extraBy = String(extraRaw ?? "");
-    if (!requester || !extraBy || extraBy === "owner" || isSelfAbort(extraBy) || wokenIds.has(extraBy)) continue;
-    if (watchedNow(requesterWatched, { ...req, requestedBy: extraBy })) continue;
-    wokenIds.add(extraBy);
-    extraNotified.push(extraBy);
-    actions.push({ kind: "send", leadId: extraBy, text: reqText, resolved: true });
+    if (!requester || !extraBy || extraBy === "owner" || isSelfAbort(extraBy)) continue;
+    const resolvedExtra = resolveRequesterTarget(extraBy);
+    const target = resolvedExtra.target;
+    if (!target || wokenIds.has(target) || wokenIds.has(extraBy)) continue;
+    if (watchedNow(requesterWatched, { ...req, requestedBy: target })) continue;
+    wokenIds.add(target);
+    extraNotified.push(target);
+    actions.push({ kind: "send", leadId: target, text: reqText, resolved: true });
   }
   if (extraNotified.length) req.wake.requesters = extraNotified;
   return actions;
@@ -1218,7 +1326,10 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
     const held = req.held?.byLead?.[id] ?? [];
     const st = req.gone?.[id] ? `gone ${req.gone[id]} (counts as drained)`
       : req.drained?.[id] ? `drained ${req.drained[id]}${a.auto ? ` (auto: runner holds no work in its lane${a.quiet ? ", not prompted" : ""})` : ""}`
-      : a.holdoff ? `NOT drained (ask held since ${a.holdoff}: its holders have no shell listed yet, waiting for their first probe)` : "NOT drained";
+      : a.holdoff ? `NOT drained (ask held since ${a.holdoff}: its holders have no shell listed yet, waiting for their first probe)`
+      : a.staggered ? `NOT drained (auto-drain staggered since ${a.staggered}: queued for next wave)`
+      : a.askDeferred ? `NOT drained (drain ask deferred since ${a.askDeferred}: queued for next wave)`
+      : "NOT drained";
     lines.push(`  - ${leadName({ leadId: id, ...a })}: ${st}${a.error ? `; ask failed: ${a.error}` : ""}${held.length ? `; runner holds ${heldLine(held)}` : ""}`);
   }
   if (req.held?.gone?.length) lines.push(`  held by a gone owner (counted drainable): ${req.held.gone.map((u) => `${heldLine([u])} (${u.reason})`).join("; ")}`);
@@ -1545,6 +1656,8 @@ export function createRestartRequestLoop({
   // idea-1856: does the request's requester have its own `vs watch --restart` (armed, or fired since the request)? Then the
   // watch pings it and the close notice skips it. Fail open to "not watched" (it gets the notice) on an unreadable registry.
   requesterWatch = (req) => requesterHasRestartWatch(req, { home }),
+  autoDrainCap = autoDrainCapOf(env),
+  autoDrainStaggerMs = autoDrainStaggerMsOf(env),
   reconcileCommitments = reconcileRestartWithCommitments,
 } = {}) {
   let busy = null;
@@ -1729,7 +1842,7 @@ export function createRestartRequestLoop({
       const req = doc.current;
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
-      const actions = stepRequest(req, { suite, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
+      const actions = stepRequest(req, { suite, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs });
       if (req.state === "done" && Number.isFinite(Date.parse(req.result?.finishedAt))) {
         doc.lastSuccessfulFinishedAt = req.result.finishedAt;
       }
