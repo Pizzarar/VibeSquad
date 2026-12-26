@@ -28,6 +28,7 @@ import {
   defaultGit,
   detectDefaultBranch,
   listRepoWorktrees,
+  liveAgentIds,
   mergedStatus,
   normPath,
   removeTreeNoFollow,
@@ -36,6 +37,8 @@ import {
   sweepBases,
   worktreeDirt,
 } from "./team-worktrees.mjs";
+import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { runnerHome } from "./backend/runner-client.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
@@ -189,6 +192,11 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
   // create` keeps the strict default (throw).
   const changed = Boolean(prev?.branch && prev.branch !== b);
   if (changed && onBranchChange !== "update") throw new Error(`scratch ${p}/${u} on ${h} already records branch ${prev.branch} (asked ${b})`);
+  const createdBy = prev?.createdBy ?? (agentId || null);
+  const prevUsedBy = Array.isArray(prev?.usedBy) ? prev.usedBy.map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean) : [];
+  const extraId = typeof agentId === "string" && agentId.trim() && agentId.trim() !== createdBy ? agentId.trim() : null;
+  const mergedUsedBy = extraId ? [...new Set(prevUsedBy.filter((x) => x !== extraId)), extraId] : [...new Set(prevUsedBy)];
+  const usedBy = trimUsedBy(mergedUsedBy, { now });
   const rec = {
     host: h,
     project: p,
@@ -197,7 +205,8 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
     repoRoot: prev?.repoRoot ?? (repoRoot ? resolve(repoRoot) : null),
     path: path ?? prev?.path ?? null,
     createdAt: prev?.createdAt ?? new Date(now).toISOString(),
-    createdBy: prev?.createdBy ?? agentId ?? null,
+    createdBy,
+    ...(usedBy.length ? { usedBy } : {}),
     ...(changed ? { branchSince: new Date(now).toISOString(), previousBranches: [...new Set([...(Array.isArray(prev.previousBranches) ? prev.previousBranches : []), prev.branch])].slice(-10) } : prev?.branchSince ? { branchSince: prev.branchSince, previousBranches: prev.previousBranches ?? [] } : {}),
   };
   if (!prev || JSON.stringify(prev) !== JSON.stringify(rec)) writeJsonAtomic(file, rec);
@@ -1012,12 +1021,51 @@ function pruneGeneratedUnit(dir, apply) {
   return { action: apply ? "pruned" : "would-prune", reason: null, files: pruned.size };
 }
 
+const SCRATCH_USED_BY_MAX = 20;
+
+/** Cap `usedBy` at `max` entries without dropping any live/revivable holder (idea-2463). Fails closed if the roster is unreadable. */
+function trimUsedBy(ids, { now = Date.now(), max = SCRATCH_USED_BY_MAX } = {}) {
+  if (ids.length <= max) return ids;
+  let live = null;
+  try {
+    const home = runnerHome();
+    if (!isForbiddenRealHome(home)) {
+      live = new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+    }
+  } catch {
+    live = null;
+  }
+  if (!live) return ids;
+  const keepLive = ids.filter((id) => live.has(id));
+  if (keepLive.length >= max) return keepLive;
+  const dead = ids.filter((id) => !live.has(id));
+  const keepDead = new Set(dead.slice(-(max - keepLive.length)));
+  return ids.filter((id) => live.has(id) || keepDead.has(id));
+}
+
+/** Agent IDs recorded as creator or subsequent users of a scratch unit (idea-2463). */
+export function scratchHolderIds(rec) {
+  const out = [];
+  const add = (v) => {
+    const s = typeof v === "string" ? v.trim() : "";
+    if (s && !out.includes(s)) out.push(s);
+  };
+  add(rec?.createdBy);
+  if (Array.isArray(rec?.usedBy)) {
+    for (const u of rec.usedBy) add(u);
+  }
+  return out;
+}
+
 /**
  * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
  *   root            scratch root (resolveManagedScratchRoot()).
  *   apply           false (default): report only.
  *   creatorCwds     optional Map of agent id to cwd to resolve legacy review sources.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
+ *   liveAgentIds    live/revivable agent IDs (liveAgentIds(agents)); omitted falls back to reading the complete runner
+ *                   roster lazily when a record names a creator/user; null/unreadable fails closed ("live-creator-unknown").
+ *   refreshLiveAgentIds optional () => ids | null, re-read right before each removal when a record names a creator/user.
  *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
  *   reportTtl       report local TTL candidates independently of `only`. Defaults to true on an unfiltered sweep.
@@ -1039,11 +1087,13 @@ export function sweepScratch({
   root = resolveManagedScratchRoot(),
   apply = false,
   liveCwds,
+  liveAgentIds: liveIdsArg = undefined,
   creatorCwds = null,
   git = defaultGit,
   only = null,
   reportTtl = !only,
   refreshLiveCwds = null,
+  refreshLiveAgentIds = null,
   heartbeat = null,
   holdersOf = defaultHoldersOf,
   sizeOf = (d) => scratchDirBytes(d),
@@ -1062,6 +1112,27 @@ export function sweepScratch({
   if (isForbiddenRealHome(rootAbs)) return { root: rootAbs, apply, skipped: "test-real-home", results: [], remote: [], trashPurged: 0 };
   const rootR = existsSync(rootAbs) ? realpathSync.native(rootAbs) : null;
   const liveKnown = Array.isArray(liveCwds);
+  const readLiveIdsFromRunner = () => {
+    try {
+      const home = runnerHome();
+      if (isForbiddenRealHome(home)) return null;
+      return new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+    } catch {
+      return null;
+    }
+  };
+  let liveIdsLoaded = false;
+  let liveIdsCache = null;
+  const getLiveIds = () => {
+    if (!liveIdsLoaded) {
+      liveIdsLoaded = true;
+      if (Array.isArray(liveIdsArg)) liveIdsCache = new Set(liveIdsArg);
+      else if (liveIdsArg instanceof Set) liveIdsCache = liveIdsArg;
+      else if (liveIdsArg !== undefined) liveIdsCache = null;
+      else liveIdsCache = readLiveIdsFromRunner();
+    }
+    return liveIdsCache;
+  };
   const cache = new Map();
   const results = [];
   const remote = [];
@@ -1116,6 +1187,11 @@ export function sweepScratch({
         const ageMs = now - Math.max(recordTime, newestActivityMs);
         if (!Number.isFinite(newestActivityMs) || !Number.isFinite(ageMs) || ageMs < freshGraceMs || ageMs <= SCRATCH_TTL_MS) return;
         if (!liveKnown || !liveCwds.every((cwd) => typeof cwd === "string" && isAbsolute(cwd))) return;
+        const holders = scratchHolderIds(rec);
+        if (holders.length) {
+          const ids = getLiveIds();
+          if (!ids || holders.some((id) => ids.has(id))) return;
+        }
         if (unitWt && lstatSync(unitWt, { throwIfNoEntry: false })) return;
         if (!unregistered) {
           const { worktrees } = repoContext(cache, rec.repoRoot, git);
@@ -1173,6 +1249,16 @@ export function sweepScratch({
       // that worktree is on now (local and remote records alike).
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
+      // idea-2463: a live/revivable agent that created or reused this scratch dir keeps it even when its cwd is elsewhere.
+      const holderIds = !generated ? scratchHolderIds(rec) : [];
+      if (holderIds.length) {
+        const ids = getLiveIds();
+        if (!ids) {
+          if (apply || !isLocal) return keep("live-creator-unknown");
+        } else if (holderIds.some((id) => ids.has(id))) {
+          return keep("live-creator");
+        }
+      }
       const t = unregistered ? -Infinity : createdAtMs(rec);
       if (!generated) {
         if (!unregistered && !Number.isFinite(t)) return keep("record-unreadable");
@@ -1230,7 +1316,7 @@ export function sweepScratch({
           if (held) return keep(held);
         }
         r.action = "would-remove";
-        if (!liveKnown) r.liveCheck = "unknown";
+        if (!liveKnown || (holderIds.length && !getLiveIds())) r.liveCheck = "unknown";
         return;
       }
       if (!liveKnown) return keep("live-cwd-unknown");
@@ -1244,6 +1330,23 @@ export function sweepScratch({
         }
         if (!Array.isArray(fresh)) return keep("live-cwd-unknown");
         if (cwdHoldsWorktree(real, fresh) || (unitWt && cwdHoldsWorktree(unitWt, fresh))) return keep("live-cwd");
+      }
+      if (holderIds.length) {
+        let freshIds = null;
+        if (refreshLiveAgentIds) {
+          try {
+            const got = refreshLiveAgentIds();
+            freshIds = Array.isArray(got) ? new Set(got) : got instanceof Set ? got : null;
+          } catch {
+            freshIds = null;
+          }
+        } else if (liveIdsArg !== undefined) {
+          freshIds = getLiveIds();
+        } else {
+          freshIds = readLiveIdsFromRunner();
+        }
+        if (!freshIds) return keep("live-creator-unknown");
+        if (holderIds.some((id) => freshIds.has(id))) return keep("live-creator");
       }
       // Review rn-7d380052aabd L3: "worktree present" again right before removal, from a fresh worktree list (the one
       // above was read once per repo, before the worktree sweep and the other records): a unit re-created since keeps it.
@@ -1458,7 +1561,7 @@ export async function sweepRemoteScratch({ candidates = [], apply = false, runPs
  * `liveCwds` (the roster's cwds) is required: a live cwd in the unit's sanctuary worktree keeps its remote dir (H4); null
  * keeps every key ("live-cwd-unknown"). Plain data in and out.
  */
-export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = [], liveCwds = null, git = defaultGit, freshGraceMs = FRESH_GRACE_MS, now = Date.now(), heartbeat = null, worktreeRoot = resolveManagedWorktreeRoot() } = {}) {
+export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = [], liveCwds = null, liveAgentIds: liveIdsArg = undefined, git = defaultGit, freshGraceMs = FRESH_GRACE_MS, now = Date.now(), heartbeat = null, worktreeRoot = resolveManagedWorktreeRoot() } = {}) {
   const want = new Set(keys);
   if (!Array.isArray(liveCwds)) {
     return {
@@ -1469,7 +1572,7 @@ export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = 
       remote: [],
     };
   }
-  const res = sweepScratch({ root, apply: false, liveCwds, git, freshGraceMs, now, heartbeat, worktreeRoot, only: (r) => r.host !== LOCAL_HOST && want.has(`${r.host}/${r.project}/${r.unit}`) });
+  const res = sweepScratch({ root, apply: false, liveCwds, liveAgentIds: liveIdsArg, git, freshGraceMs, now, heartbeat, worktreeRoot, only: (r) => r.host !== LOCAL_HOST && want.has(`${r.host}/${r.project}/${r.unit}`) });
   return { results: res.results, remote: res.remote };
 }
 
@@ -1491,6 +1594,7 @@ export async function sweepRemoteScratchPhase({
   now = Date.now(),
   judge = null,
   liveCwds = null,
+  liveAgentIds: liveIdsArg = undefined,
   worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
   const remote = (candidates ?? []).filter((c) => c && c.host !== LOCAL_HOST);
@@ -1511,7 +1615,7 @@ export async function sweepRemoteScratchPhase({
     // `judge(keys)` lets the server run the forge re-check in its worker thread; default in-process (judgeRemoteScratch).
     let again = null;
     try {
-      again = judge ? await judge(keys, liveCwds) : judgeRemoteScratch({ root, keys, liveCwds, git, freshGraceMs, now, heartbeat: release.beat, worktreeRoot });
+      again = judge ? await judge(keys, liveCwds, liveIdsArg) : judgeRemoteScratch({ root, keys, liveCwds, liveAgentIds: liveIdsArg, git, freshGraceMs, now, heartbeat: release.beat, worktreeRoot });
     } catch {}
     if (!Array.isArray(again?.results) || !Array.isArray(again?.remote)) {
       return { apply, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "rejudge-failed" })) };

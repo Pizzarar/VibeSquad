@@ -105,12 +105,14 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
+  throttledLiveAgentIds,
   throttledSweepLiveCwds,
   landOrDropReport,
   formatLandOrDrop,
   throttledHoldCwds,
   worktreeInUse,
   liveAgentCwds,
+  liveAgentIds,
   sweepLiveAgentCwds,
   holdAgentCwds,
   cleanupProjectsFolder,
@@ -4903,6 +4905,7 @@ function commandWorktree(flags) {
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
     let liveCwds = null;
+    let liveIds = null;
     let wtLiveCwds = null;
     let holdCwds = null;
     let creatorCwds = null;
@@ -4913,6 +4916,7 @@ function commandWorktree(flags) {
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
+        liveIds = liveAgentIds(agents);
         // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
         wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
@@ -4936,7 +4940,8 @@ function commandWorktree(flags) {
     // idea-2040: managed scratch is judged in the same pass under the same lock (forge dirs); remote records that pass every
     // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
     const scratchRoot = resolveManagedScratchRoot();
-    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null;
+    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
+    const refreshScratchIds = apply ? throttledLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds: wtLiveCwds,
@@ -4948,8 +4953,10 @@ function commandWorktree(flags) {
               root: scratchRoot,
               apply,
               liveCwds,
+              liveAgentIds: liveIds,
               creatorCwds,
               refreshLiveCwds: refreshScratchCwds,
+              refreshLiveAgentIds: refreshScratchIds,
               heartbeat,
               dryRunGoneBranches: apply ? null : new Set((report?.repos ?? []).flatMap((r) => (r.results ?? []).filter((x) => x.action === "would-remove" && x.branch).map((x) => x.branch))),
             }),
@@ -4978,11 +4985,15 @@ function commandWorktree(flags) {
         if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);
         // H4: the apply re-judge needs the roster (a live cwd in the unit's worktree keeps its remote dir); re-read it now.
         let remoteLiveCwds = null;
+        let remoteLiveIds = null;
         try {
-          const agents = listRunnerAgentsSync();
-          if (agents.length) remoteLiveCwds = liveAgentCwds(agents);
+          const agents = listRunnerAgentsSync({ requireComplete: true });
+          if (agents.length) {
+            remoteLiveCwds = liveAgentCwds(agents);
+            remoteLiveIds = liveAgentIds(agents);
+          }
         } catch {}
-        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds });
+        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds, liveAgentIds: remoteLiveIds });
         res.scratch = { ...res.scratch, remoteResults: remote.results, ...(remote.busy ? { remoteBusy: true } : {}) };
         const s = res.summary?.scratch;
         if (s) {
