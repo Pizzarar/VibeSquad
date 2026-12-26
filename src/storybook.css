@@ -183,15 +183,16 @@ html[data-theme="light"] .sb-readonly-tag {
   .sb-tab { flex: 1 1 auto; padding: 0 10px; border-radius: 8px; border-bottom: 1px solid var(--sb-line); justify-content: center; }
   .sb-search-input { width: 100%; }
   .sb-row-foot { flex-direction: column; align-items: stretch; }
-  .sb-head { flex-wrap: nowrap; gap: 6px; padding: 8px 10px; }
+  .sb-head { flex-wrap: wrap; gap: 6px; padding: 8px 10px; }
   .sb-back { order: 0; flex: 0 0 auto; width: 44px; height: 44px; min-height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
   .sb-back-text { display: none; }
   .sb-title { order: 1; flex: 1 1 0; gap: 6px; }
-  .sb-head .project-tabs { order: 2; gap: 4px; }
-  .sb-root .sb-head .project-tabs .boring-switch-pill { min-height: 40px; padding-left: 8px; padding-right: 8px; } /* (0,4,0) beats boring.css min-height 28 */
+  .sb-head .project-tabs { order: 3; flex: 1 0 100%; flex-wrap: wrap; min-width: 0; gap: 6px; }
+  .sb-root:has(.sb-tabs-folded) .sb-head .project-tabs { display: none; } /* keep folded focus review line inside the top third on phone */
+  .sb-root .sb-head .project-tabs .boring-switch-pill { min-height: 44px; padding-left: 10px; padding-right: 10px; } /* (0,4,0) beats boring.css min-height 28 */
   .sb-word, .sb-sep { display: none; } /* UX R22 m2 / R23 m2: the pill already says Storybook; no orphan '·' before the name */
-  .sb-title h2 { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } /* ellipsize before the Code/Storybook pill clips */
-  .sb-head-right { order: 3; flex: 0 0 auto; width: auto; flex-wrap: nowrap; margin-left: 0; gap: 6px; }
+  .sb-title h2 { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } /* ellipsize before header actions wrap or clip */
+  .sb-head-right { order: 2; flex: 0 0 auto; width: auto; flex-wrap: nowrap; margin-left: 0; gap: 6px; }
   .sb-head-right > .sb-sha, .sb-head-right > .sb-checked, .sb-head-right > .sb-freshness, .sb-head-right > .sb-ref-select, .sb-head-right > .sb-readonly-tag { display: none; } /* sha/freshness/ref move into .sb-ref-row under the head on phone */
   .sb-ref-row {
     display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap;
