@@ -527,28 +527,90 @@ test("idea-3134: a throwing autosweep never breaks the alarm", async () => {
   assert.equal(r[0].raised, true);
 });
 
-test("idea-3137: skipped or throwing autosweep retries on the next tick instead of consuming the episode", async () => {
-  let kicks = 0, t = 1_000_000;
+test("idea-3137: skipped or throwing autosweep retries on the next tick without repeating alarm logs or top walk", async () => {
+  let kicks = 0, topWalks = 0, t = 1_000_000;
+  const logs = [];
   const responses = [{ skipped: "sweep-busy" }, { skipped: "agents-unreadable" }, { removed: 1 }, { removed: 1 }];
   const alarm = createDiskAlarm({
     targets: ["C:\\data"], platform: "win32", now: () => t,
     stat: async () => ({ total: 100 * G, free: 5 * G }),
+    top: async () => { topWalks++; return [{ name: "big-wt", bytes: 40 * G, partial: false }]; },
     scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: 30 * G, partial: false }],
     env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "50" },
-    log: async () => {},
+    log: async (type, text) => { logs.push({ type, text }); },
     autosweep: async () => responses[kicks++] ?? { removed: 0 },
   });
   await alarm.tick(); // skipped: sweep-busy -> retries
   assert.equal(kicks, 1);
+  assert.equal(topWalks, 1);
+  assert.equal(logs.filter((l) => /^Disk low on/.test(l.text)).length, 1);
+  assert.equal(logs.filter((l) => /^scratch-budget exceeded/.test(l.text)).length, 1);
   t += 11 * MIN;
-  await alarm.tick(); // skipped: agents-unreadable -> retries
+  await alarm.tick(); // skipped: agents-unreadable -> retries (no repeat metric or top walk)
   assert.equal(kicks, 2);
+  assert.equal(topWalks, 1, "retry tick must not repeat top-dirs walk");
+  assert.equal(logs.filter((l) => /^Disk low on/.test(l.text)).length, 1, "retry tick must not repeat Disk low metric");
+  assert.equal(logs.filter((l) => /^scratch-budget exceeded/.test(l.text)).length, 1, "retry tick must not repeat scratch-budget metric");
   t += 11 * MIN;
   await alarm.tick(); // succeeds -> consumes episode
   assert.equal(kicks, 3);
+  assert.equal(topWalks, 1);
   t += 11 * MIN;
   await alarm.tick(); // already alarmed -> does not kick again
   assert.equal(kicks, 3);
+});
+
+test("idea-3137: a queued autosweep that succeeds consumes the episode without a second forced sweep", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vs-da-3137-ok-"));
+  const sanct = join(root, "sanct");
+  const scratch = join(root, "scratch");
+  await mkdir(sanct, { recursive: true });
+  await mkdir(scratch, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let releaseBase;
+  const baseGate = new Promise((r) => { releaseBase = r; });
+  let first = true;
+  let sweepCalls = 0;
+  let clock = 1_000_000;
+  const ws = startWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    tickMs: 3_600_000,
+    backlogEveryMs: Infinity,
+    log: () => {},
+    runner: { listAgents: async () => [{ id: "w1", cwd: root, status: "idle" }] },
+    runHeavy: async (name) => {
+      if (name === "repos") {
+        if (first) { first = false; await baseGate; }
+        return [];
+      }
+      sweepCalls++;
+      return { results: [] };
+    },
+  });
+  t.after(() => ws.stop());
+
+  let triggers = 0;
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"],
+    platform: "win32",
+    now: () => clock,
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    log: async () => {},
+    autosweep: () => { triggers++; return ws.trigger({ forceScratch: true, backlog: true }); },
+  });
+
+  await alarm.tick(); // queues behind baseline tick
+  assert.equal(triggers, 1);
+  releaseBase();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(sweepCalls, 1, "queued sweep ran once");
+
+  clock += 11 * MIN;
+  await alarm.tick(); // queued sweep succeeded -> episode consumed, no second forced sweep
+  assert.equal(triggers, 1, "must not kick a second forced sweep after queued sweep succeeded");
+  assert.equal(sweepCalls, 1);
 });
 
 test("idea-3137: real startWorktreeAutoSweep trigger propagates queued, skipped, and error statuses to disk-alarm retry", async (t) => {
@@ -606,8 +668,10 @@ test("idea-3137: real startWorktreeAutoSweep trigger propagates queued, skipped,
     autosweep: () => ws.trigger({ forceScratch: true, backlog: true }),
   });
 
-  // 1) Baseline tick is in flight -> trigger returns { queued: true }, disk-alarm keeps episode open.
-  assert.deepEqual(ws.trigger({ forceScratch: true, backlog: true }), { queued: true });
+  // 1) Baseline tick is in flight -> trigger returns { queued: true, result }, disk-alarm waits for the queued outcome.
+  const q = ws.trigger({ forceScratch: true, backlog: true });
+  assert.equal(q.queued, true);
+  assert.equal(typeof q.result?.then, "function");
   await alarm.tick();
 
   // Release baseline; the queued forced tick runs with an empty roster and logs skipped.

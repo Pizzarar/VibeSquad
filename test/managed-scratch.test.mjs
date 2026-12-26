@@ -679,8 +679,10 @@ test("idea-3137: a queued forced sweep does not start after stop()", () =>
     ws.trigger({ forceScratch: true });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(calls, 1);
-    ws.trigger({ forceScratch: true });
+    const q = ws.trigger({ forceScratch: true });
+    assert.equal(q.queued, true);
     ws.stop();
+    assert.deepEqual(await q.result, { skipped: "stopped" });
     release();
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(calls, 1, "queued forced sweep must not run after stop()");
