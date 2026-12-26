@@ -1446,6 +1446,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
 }
 
 .pv-donut-detail-col .pv-detail-media {
+  container-type: size;
   display: flex;
   flex: 1 1 0;
   min-height: 150px;
@@ -1460,8 +1461,8 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: auto;
-  height: 100%;
+  width: min(100cqw, calc(100cqh * var(--pv-img-ar, 16 / 9)));
+  height: auto;
   max-width: 100%;
   max-height: 100%;
   aspect-ratio: var(--pv-img-ar, 16 / 9);
@@ -2076,6 +2077,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-detail-col .pv-detail-media {
+    container-type: normal;
     flex: none;
     min-height: 0;
     display: block;
@@ -2290,6 +2292,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-detail-col .pv-detail-media {
+    container-type: normal;
     flex: none;
     min-height: 0;
     display: block;

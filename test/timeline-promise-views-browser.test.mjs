@@ -3190,6 +3190,15 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
             if (rectOutside(r, vpRect)) overlaps.push(`label:${lbl.textContent?.trim()} outside viewport`);
           }
 
+          const mediaEl = document.querySelector(".pv-donut-detail-col .pv-detail-media");
+          const thumbEl = document.querySelector(".pv-donut-detail-col .pv-thumb-lg:not([data-missing='true'])");
+          const imgEl = thumbEl?.querySelector("img:not(.pv-worker-sprite)");
+          const mediaRect = mediaEl?.getBoundingClientRect();
+          const thumbRect = thumbEl?.getBoundingClientRect();
+          const thumbRatio = thumbRect && thumbRect.height > 0 ? thumbRect.width / thumbRect.height : 0;
+          const natRatio = imgEl && imgEl.complete && imgEl.naturalHeight > 0 ? imgEl.naturalWidth / imgEl.naturalHeight : 0;
+          const expectedH = thumbRect && natRatio > 0 ? thumbRect.width / natRatio : 0;
+
           return {
             pageOverflowY: doc.scrollHeight - doc.clientHeight,
             pageOverflowX: doc.scrollWidth - doc.clientWidth,
@@ -3210,6 +3219,17 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
               const sub = el.querySelector(".pv-promise-nav-sub");
               return Boolean(bar && cnt && /\d+ of \d+/.test(cnt.textContent ?? "") && sub && (sub.textContent ?? "").trim().length > 0);
             }),
+            thumbCheck: mediaRect && thumbRect && imgEl && imgEl.complete && imgEl.naturalWidth > 0 ? {
+              thumbW: Math.round(thumbRect.width),
+              thumbH: Math.round(thumbRect.height),
+              mediaW: Math.round(mediaRect.width),
+              mediaH: Math.round(mediaRect.height),
+              thumbRatio,
+              natRatio,
+              heightDiff: Math.abs(thumbRect.height - expectedH),
+              thumbBg: getComputedStyle(thumbEl).backgroundColor,
+              fit: getComputedStyle(imgEl).objectFit,
+            } : null,
           };
         }, MEASURE_HELPERS_SRC);
 
@@ -3224,6 +3244,16 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
         check(report.pageOverflowY <= 2 && report.pageOverflowX <= 2, `${tag}: page overflow Y=${report.pageOverflowY} X=${report.pageOverflowX}`);
         check(report.overlaps.length === 0, `${tag}: overlaps: ${report.overlaps.join(", ")}`);
         check(report.activeIds.length === 1 && report.activeIds[0] === "pv-donut-promise-ui-complete", `${tag}: wrong active row ${JSON.stringify(report.activeIds)}`);
+        if (vp.width >= 1920) {
+          check(Boolean(report.thumbCheck), `${tag}: expected loaded preview image inside .pv-thumb-lg`);
+        }
+        if (report.thumbCheck) {
+          const tc = report.thumbCheck;
+          check(tc.fit === "contain", `${tag}: preview image must use object-fit: contain (got ${tc.fit})`);
+          check(tc.thumbBg !== "rgb(7, 4, 15)", `${tag}: preview frame must not be pitch-black well (got ${tc.thumbBg})`);
+          check(tc.thumbW <= tc.mediaW + 2 && tc.thumbH <= tc.mediaH + 2, `${tag}: preview frame (${tc.thumbW}x${tc.thumbH}) exceeds media box (${tc.mediaW}x${tc.mediaH})`);
+          check(Math.abs(tc.thumbRatio - tc.natRatio) < 0.05 && tc.heightDiff <= 6, `${tag}: preview frame (${tc.thumbW}x${tc.thumbH}, ratio ${tc.thumbRatio.toFixed(2)}) must hug picture ratio (${tc.natRatio.toFixed(2)}, heightDiff=${tc.heightDiff.toFixed(1)}px)`);
+        }
 
         if (theme === "dark") ringHeightsByVp.set(`${vp.width}x${vp.height}`, report.svgH);
 
@@ -3383,22 +3413,28 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
         contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme },
         initScript: makeInitScript(`localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
-        url: `${baseUrl}/?team=vibesquad&agent=station%3Atimeline`,
+        url: `${baseUrl}/?team=vibesquad`,
       });
+      const tlTab = page.locator("#shell-v2-phone-tab-timeline");
+      await tlTab.waitFor({ state: "visible", timeout: 20_000 });
+      await tlTab.tap();
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(150);
       const m = await page.evaluate(() => {
         const sc = document.querySelector("[data-testid='pv-phone-donut-scroll']");
         const others = document.querySelector(".pv-others");
+        const nav = document.querySelector("[data-testid='pv-donut-promises']");
         return {
           overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           scrollOverflowX: sc ? sc.scrollWidth - sc.clientWidth : 0,
           othersVisible: Boolean(others && getComputedStyle(others).display !== "none"),
+          navHidden: !nav || getComputedStyle(nav).display === "none",
         };
       });
       check(m.overflowX <= 2, `${tag}: page horizontal overflow=${m.overflowX}`);
       check(m.scrollOverflowX <= 2, `${tag}: phone scroll horizontal overflow=${m.scrollOverflowX}`);
       check(m.othersVisible, `${tag}: Other promises should stay visible on phone`);
+      check(m.navHidden, `${tag}: desktop promise list should be hidden on phone`);
       await context.close();
     }
 
