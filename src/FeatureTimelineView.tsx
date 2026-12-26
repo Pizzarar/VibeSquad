@@ -268,7 +268,8 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     }
   }
   for (const ov of timeline.waitingOverflow ?? []) {
-    const label = `${ov.name} waiting`;
+    const rawName = ov.name.trim();
+    const label = `${rawName.charAt(0).toUpperCase()}${rawName.slice(1)} waiting`;
     const gk = label.trim().toLowerCase();
     const cur = groupedQuietHolds.get(gk);
     if (cur) {

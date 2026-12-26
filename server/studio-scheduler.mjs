@@ -740,8 +740,16 @@ function listPromises(cfg, work, opts) {
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
 const LANE_BLOCKED_CAP = 10;
+const BLOCKED_GOAL_MAX = 1000;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
+function clipGoalAtWord(raw, max = BLOCKED_GOAL_MAX) {
+  const text = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const sp = cut.lastIndexOf(" ");
+  return `${(sp > max * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+}
 function laneUnitRow(u, withDeps) {
   const dependsOn = withDeps && Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
   const feature = linkText(u.feature), branch = linkText(u.branch);
@@ -761,7 +769,7 @@ function blockedUnitRow(u) {
   const feature = linkText(u.feature);
   return {
     id: String(u.id ?? ""),
-    goal: String(u.goal ?? "").slice(0, GOAL_MAX),
+    goal: clipGoalAtWord(u.goal),
     reason,
     ...(feature ? { feature } : {}),
     ...(u.needsOwner === true ? { needsOwner: true } : {}),

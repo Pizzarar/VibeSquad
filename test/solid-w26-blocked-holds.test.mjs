@@ -258,9 +258,11 @@ test("holds fix pass: feature titles emitted, duplicate ids deduped, no raw goal
     { id: "dup-1", goal: "Duplicate hold entry one", status: "blocked" },
     { id: "idea-no-feat", goal: "idea-2704: raw dev note landed 8f73f095 (do not show as title)", status: "blocked" },
   ]);
+  const longGoal = "HELD until 0.5 publishes. Approved by Hub74; scope and conditions in scratch solid-briefs/U3741.md (follow all of them carefully before starting any edits on the branch).";
+  const hugeGoal = Array.from({ length: 160 }, (_, i) => `word${i}`).join(" ");
   mkUnits("solid", [
-    { id: "s-feat-1", goal: "HELD until 0.5 publishes. Approved by Hub74; briefs/U3741.md", status: "blocked", feature: "Work through the saved ideas" },
-    { id: "s-feat-2", goal: "After batch-2 lands: raw dev note", status: "blocked", feature: "Work through the saved ideas" },
+    { id: "s-feat-1", goal: longGoal, status: "blocked", feature: "Work through the saved ideas" },
+    { id: "s-feat-2", goal: hugeGoal, status: "blocked", feature: "Work through the saved ideas" },
   ]);
 
   const teamsConfig = {
@@ -281,6 +283,10 @@ test("holds fix pass: feature titles emitted, duplicate ids deduped, no raw goal
   assert.equal(rawStatus.laneBlockedTotal?.[`${P}/art-direction`], 2, "duplicate dup-1 counted once");
   assert.equal(rawStatus.laneBlocked?.[`${P}/art-direction`]?.length, 2);
   assert.equal(rawStatus.laneBlocked?.[`${P}/solid`]?.[0]?.feature, "Work through the saved ideas");
+  assert.equal(rawStatus.laneBlocked?.[`${P}/solid`]?.[0]?.goal, longGoal, "goals >100 chars are not truncated mid-word at GOAL_MAX");
+  const clippedGoal = rawStatus.laneBlocked?.[`${P}/solid`]?.[1]?.goal ?? "";
+  assert.ok(clippedGoal.length <= 1000 && clippedGoal.endsWith("…"), "huge goal clipped within BLOCKED_GOAL_MAX with ellipsis");
+  assert.match(clippedGoal, /\bword\d+…$/, "huge goal clips on a word boundary, never mid-word");
 
   const status = parseSchedulerStatus(rawStatus);
   assert.equal(status.laneBlocked?.[`${P}/solid`]?.[0]?.feature, "Work through the saved ideas");
