@@ -54,6 +54,8 @@ import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } fro
 import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
+import { refreshDecisions, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
+import { ChatReviewWaiverCard, ChatReviewWaiverReadOnly, extractWaiverCardIds, indexOpenWaiverDecisions, type RetainedWaiverOutcome } from "./ChatReviewWaiverCard";
 import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
@@ -3186,6 +3188,8 @@ export function Timeline({
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   const pendingBackstageAnchorRef = useRef<{ key: string; offset: number } | null>(null);
   const backstageBasePadTopRef = useRef<number | null>(null);
+  const backstageAddedPadRef = useRef(0);
+  const backstageAnchorKeyRef = useRef<string | null>(null);
   const clearBackstageAnchor = (el: HTMLDivElement | null) => {
     if (el?.dataset.backstageAnchored) {
       delete el.dataset.backstageAnchored;
@@ -3193,6 +3197,38 @@ export function Timeline({
       el.style.paddingTop = "";
     }
     backstageBasePadTopRef.current = null;
+    backstageAddedPadRef.current = 0;
+    backstageAnchorKeyRef.current = null;
+  };
+  const releaseBackstageAnchorIfOutgrown = (el: HTMLDivElement, allowTrim = false) => {
+    if (!el.dataset.backstageAnchored) return;
+    const added = backstageAddedPadRef.current;
+    const unpaddedHeight = el.scrollHeight - added;
+    if (unpaddedHeight > el.clientHeight && el.scrollTop >= added) {
+      const prevTop = el.scrollTop;
+      clearBackstageAnchor(el);
+      el.scrollTop = Math.max(0, prevTop - added);
+      return;
+    }
+    if (allowTrim && unpaddedHeight > el.clientHeight && el.scrollTop === 0 && added > 0 && backstageAnchorKeyRef.current) {
+      const btn = Array.from(el.querySelectorAll<HTMLElement>("[data-backstage-key]"))
+        .find((node) => node.dataset.backstageKey === backstageAnchorKeyRef.current);
+      if (btn) {
+        const btnBottom = btn.getBoundingClientRect().bottom - el.getBoundingClientRect().top;
+        if (btnBottom > el.clientHeight) {
+          const trim = Math.min(added, btnBottom - el.clientHeight);
+          const nextAdded = added - trim;
+          if (nextAdded <= 0) clearBackstageAnchor(el);
+          else {
+            const basePad = backstageBasePadTopRef.current ?? 0;
+            backstageAddedPadRef.current = nextAdded;
+            el.style.paddingTop = `${basePad + nextAdded}px`;
+          }
+          const afterBottom = btn.getBoundingClientRect().bottom - el.getBoundingClientRect().top;
+          if (afterBottom > el.clientHeight) el.scrollTop += afterBottom - el.clientHeight;
+        }
+      }
+    }
   };
   useEffect(() => {
     clearBackstageAnchor(timelineRef.current);
@@ -3203,30 +3239,50 @@ export function Timeline({
     const el = timelineRef.current;
     if (!anchor || !el) return;
     pendingBackstageAnchorRef.current = null;
+    // Clear any previous synthetic anchor styles before measuring so old styles never carry across toggles.
+    const prevAdded = el.dataset.backstageAnchored ? backstageAddedPadRef.current : 0;
+    const prevScrollTop = el.scrollTop;
+    clearBackstageAnchor(el);
+    if (prevAdded > 0) el.scrollTop = Math.max(0, prevScrollTop - prevAdded);
     const btn = Array.from(el.querySelectorAll<HTMLElement>("[data-backstage-key]"))
       .find((node) => node.dataset.backstageKey === anchor.key);
-    if (btn) {
+    if (expandedBackstage.size === 0) {
+      if (el.scrollHeight <= el.clientHeight) {
+        el.scrollTop = 0;
+      } else if (btn) {
+        const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        el.scrollTop = Math.max(0, el.scrollTop + (nextTop - anchor.offset));
+      }
+    } else if (btn) {
       const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
       const targetScroll = el.scrollTop + (nextTop - anchor.offset);
       if (targetScroll >= 0) {
         el.scrollTop = targetScroll;
       } else {
         // Short bottom-aligned timelines cannot scroll negative; switch to flex-start and pad the top to keep the toggle pinned.
-        if (backstageBasePadTopRef.current === null) {
-          backstageBasePadTopRef.current = parseFloat(getComputedStyle(el).paddingTop) || 0;
-        }
-        const basePad = backstageBasePadTopRef.current;
-        el.dataset.backstageAnchored = "1";
+        const basePad = parseFloat(getComputedStyle(el).paddingTop) || 0;
         el.style.justifyContent = "flex-start";
         el.style.paddingTop = `${basePad}px`;
         el.scrollTop = 0;
         const topFromStart = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
         const neededPad = Math.max(0, anchor.offset - topFromStart);
-        el.style.paddingTop = `${basePad + neededPad}px`;
+        if (neededPad > 0) {
+          el.dataset.backstageAnchored = "1";
+          el.style.paddingTop = `${basePad + neededPad}px`;
+          backstageBasePadTopRef.current = basePad;
+          backstageAddedPadRef.current = neededPad;
+          backstageAnchorKeyRef.current = anchor.key;
+        } else {
+          el.style.justifyContent = "";
+          el.style.paddingTop = "";
+        }
       }
     }
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-    pinned.current = near;
+    const added = el.dataset.backstageAnchored ? backstageAddedPadRef.current : 0;
+    const unpaddedGap = el.scrollHeight - added - el.scrollTop - el.clientHeight;
+    const actualGap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = added > 0 ? actualGap < 60 : unpaddedGap < 60;
+    pinned.current = added > 0 ? false : near;
     setIsPinned((p) => (p === near ? p : near));
   }, [expandedBackstage]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
@@ -3284,6 +3340,7 @@ export function Timeline({
     else backstageRows.set(run, { first: index, last: index });
   });
   const dismissed = useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  const openDecisions = useOpenDecisions();
   const proposalTeam = findPinForAgent(agentId)?.squad.id;
   const slots = useMemo(() => indexProposalSlots(proposalTeam ? shown.flatMap(row => {
     if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return [];
@@ -3293,6 +3350,69 @@ export function Timeline({
     if (!text.includes("prop-")) return [];
     return proposalSlots(tokenizeMarkdown(text), agentId, row.entry, proposalTeam);
   }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canDecide = role === "owner" && !readOnly;
+  const isReadOnlyViewer = (role === "owner" && readOnly) || role === "read-only";
+  const [retainedWaiversState, setRetainedWaiversState] = useState<{
+    scope: string;
+    map: ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>;
+  }>(() => ({ scope: scopeKey, map: new Map() }));
+  const retainedWaivers = useMemo(
+    () => (retainedWaiversState.scope === scopeKey ? retainedWaiversState.map : new Map<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>()),
+    [retainedWaiversState, scopeKey],
+  );
+  const hasCandidateWaiverId = useMemo(() => shown.some((row) => {
+    if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return false;
+    return row.entry.item.text.includes("ny-") && extractWaiverCardIds(row.entry.item.text).length > 0;
+  }), [shown]);
+  useEffect(() => {
+    if (canDecide && hasCandidateWaiverId) void refreshDecisions();
+  }, [canDecide, hasCandidateWaiverId, scopeKey]);
+  const waiverByEntry = useMemo(() => {
+    const out = new Map<Entry, DecisionItem[]>();
+    if (!canDecide) return out;
+    const live = indexOpenWaiverDecisions(openDecisions, proposalTeam);
+    if (live.size === 0 && retainedWaivers.size === 0) return out;
+    const claimed = new Set<string>();
+    for (const row of shown) {
+      if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
+      // Match proposalSlots: skip messages inside folded backstage runs so hidden messages never claim ownership.
+      const run = backstage?.get(row.entry);
+      if (run && !expandedBackstage.has(run.key)) continue;
+      const text = row.entry.item.text;
+      if (!text.includes("ny-")) continue;
+      const ids = extractWaiverCardIds(text);
+      for (const id of ids) {
+        if (claimed.has(id)) continue;
+        const item = live.get(id) ?? retainedWaivers.get(id)?.item;
+        if (!item) continue;
+        claimed.add(id);
+        const list = out.get(row.entry) ?? [];
+        list.push(item);
+        out.set(row.entry, list);
+      }
+    }
+    return out;
+  }, [canDecide, openDecisions, retainedWaivers, proposalTeam, shown, backstage, expandedBackstage]);
+  const readOnlyWaiverEntries = useMemo(() => {
+    const out = new Set<Entry>();
+    if (!isReadOnlyViewer) return out;
+    const claimed = new Set<string>();
+    for (const row of shown) {
+      if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
+      const run = backstage?.get(row.entry);
+      if (run && !expandedBackstage.has(run.key)) continue;
+      const text = row.entry.item.text;
+      if (!text.includes("ny-")) continue;
+      const ids = extractWaiverCardIds(text).filter((id) => !claimed.has(id));
+      if (ids.length === 0) continue;
+      for (const id of ids) claimed.add(id);
+      out.add(row.entry);
+    }
+    return out;
+  }, [isReadOnlyViewer, shown, backstage, expandedBackstage]);
+  const hasWaiverCard = waiverByEntry.size > 0 || readOnlyWaiverEntries.size > 0;
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
     const next = new Map(previous);
@@ -3363,12 +3483,22 @@ export function Timeline({
   const stickToBottom = () => {
     const el = timelineRef.current;
     if (!el || !el.offsetParent) return;
+    const prevHeight = seenHeight.current;
+    const shrunk = prevHeight > 0 && el.clientHeight < prevHeight;
     seenHeight.current = el.clientHeight;
     if (pendingRevealRef.current.size > 0) {
       revealPendingNow(el);
       return;
     }
     if (pendingPrependRef.current) return;
+    if (el.dataset.backstageAnchored) {
+      releaseBackstageAnchorIfOutgrown(el, shrunk);
+      if (el.dataset.backstageAnchored) {
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (gap >= 60) setIsPinned((p) => (p ? false : p));
+        return;
+      }
+    }
     if (pinned.current) el.scrollTop = el.scrollHeight;
   };
   useLayoutEffect(() => {
@@ -3639,8 +3769,6 @@ export function Timeline({
     onFillGap?.();
   };
 
-  const role = useDeviceRole();
-  const readOnly = useLocalReadOnly();
   const scopePin = findPinForAgent(agentId);
   const commitmentScope = useMemo(
     () => (scopePin ? { teamId: scopePin.squad.id, laneId: scopePin.lane.id } : null),
@@ -3650,7 +3778,7 @@ export function Timeline({
     commitmentScope,
     `${entries.length}:${agentStatus ?? ""}`,
   );
-  const pin = role === "owner" && !readOnly ? scopePin : null;
+  const pin = canDecide ? scopePin : null;
   const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
@@ -3672,6 +3800,7 @@ export function Timeline({
     const rowKey = e.kind === "run"
       ? `${e.entries[0]?.sourceAgentId ?? "live"}:run-${e.entries[0]?.seqStart ?? e.startIndex}`
       : `${e.entry.sourceAgentId ?? "live"}:${e.entry.seqStart ?? e.index}:${e.entry.item?.type ?? ""}`;
+    const waiverItems = e.kind === "entry" ? waiverByEntry.get(e.entry) : undefined;
     const content = expanded && (e.kind === "run" ? (
       <ToolRunRow
         key={rowKey}
@@ -3726,6 +3855,27 @@ export function Timeline({
             onSelect={phoneChat ? undefined : () => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
           />
         </TimelineErrorBoundary>
+        {waiverItems?.map((item) => (
+          <ChatReviewWaiverCard
+            key={item.id}
+            item={item}
+            phoneChat={phoneChat}
+            outcome={retainedWaivers.get(item.id)?.outcome}
+            onRevealResult={() => {
+              pinned.current = false;
+              setIsPinned((p) => (p ? false : p));
+            }}
+            onOutcome={(outcome) => {
+              setRetainedWaiversState((prev) => {
+                const baseMap = prev.scope === scopeKey ? prev.map : new Map<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>();
+                const next = new Map(baseMap);
+                next.set(item.id, { item, outcome });
+                return { scope: scopeKey, map: next };
+              });
+            }}
+          />
+        ))}
+        {e.kind === "entry" && readOnlyWaiverEntries.has(e.entry) && <ChatReviewWaiverReadOnly />}
       </Fragment>
     ));
     let promptInfo: (BackstagePromptInfo & { showSender: boolean }) | null = null;
@@ -3802,10 +3952,11 @@ export function Timeline({
     );
   };
 
-  // Shell v2 rail: the button sits in flow below the scroller so it never covers the last message. Elsewhere it stays sticky inside it.
-  const jumpBottom = !isPinned && (
+  // Shell v2 rail (and normal chats hosting a waiver card) keep the pill in flow below the scroller
+  // so it never covers the last message or a waiver card's buttons. Elsewhere it stays sticky inside the scroller.
+  const jumpButtonEl = !isPinned && (
     <button
-      className={compactOverlordChat ? "tl-jump-bottom tl-jump-rail" : "tl-jump-bottom"}
+      className={compactOverlordChat || hasWaiverCard ? "tl-jump-bottom tl-jump-rail" : "tl-jump-bottom"}
       data-testid="tl-jump-bottom"
       onClick={() => {
         const el = timelineRef.current;
@@ -3818,6 +3969,8 @@ export function Timeline({
       ↓ Follow output
     </button>
   );
+  const waiverJumpBelow = !compactOverlordChat && hasWaiverCard;
+  const jumpBottom = waiverJumpBelow ? null : jumpButtonEl;
   return (
     <LiveCommitmentsContext.Provider value={liveCommitments}>
     <div className="timeline-col" ref={colRef}>
@@ -3888,8 +4041,19 @@ export function Timeline({
           const shrunk = mock && pinned.current && el.clientHeight < seenHeight.current;
           seenHeight.current = el.clientHeight;
           if (shrunk) { stickToBottom(); return; }
-          const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-          pinned.current = near;
+          releaseBackstageAnchorIfOutgrown(el);
+          const actualGap = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const near = actualGap < 60;
+          if (el.dataset.backstageAnchored) {
+            if (near && actualGap <= 2) {
+              clearBackstageAnchor(el);
+              pinned.current = true;
+            } else {
+              pinned.current = false;
+            }
+          } else {
+            pinned.current = near;
+          }
           setIsPinned((p) => (p === near ? p : near));
           // Scrolling up near the top lazily loads older pages / earlier handoff leads.
           if (!near && el.scrollTop < 120 && el.scrollHeight > el.clientHeight + 60 && hasMore && !loadingMore) {
@@ -3967,6 +4131,7 @@ export function Timeline({
       {!compactOverlordChat && jumpBottom}
       </div>
       {compactOverlordChat && jumpBottom}
+      {waiverJumpBelow && jumpButtonEl}
       {phoneChat && <PhoneMsgMenuSheet request={msgMenu} onClose={() => setMsgMenu(null)} />}
     </div>
     </LiveCommitmentsContext.Provider>

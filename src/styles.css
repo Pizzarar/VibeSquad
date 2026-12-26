@@ -1122,6 +1122,13 @@ code {
   line-height: 24px;
 }
 
+/* Psycho 9-slice sprite borders need natural height so the label/border never clip in 26px. */
+:where(html:not([data-vibe="boring"])) .tl-jump-bottom.tl-jump-rail {
+  height: auto;
+  min-height: calc(var(--u3-px, 2px) * 14);
+  line-height: 1.25;
+}
+
 .tl-reasoning-body {
   max-height: 40vh;
   overflow-y: auto;

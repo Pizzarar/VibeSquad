@@ -284,7 +284,7 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
   stub("paseo.mjs", `export const clearNeedsYou = () => {}; export const forgetAskSend = () => {}; export const getAskSendIds = () => []; export const getAskSendState = () => null; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => ({}); export const sendAskMessage = async () => {}; export const retryAskSend = async () => {}; export const useAskSendState = () => null;`);
   stub("userName.mjs", `export const getDeviceRole = () => globalThis.__b4Role; export const getLocalReadOnly = () => globalThis.__b4ReadOnly;`);
   stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
-  stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
+  stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null; export const useGrantKeyGuard = () => ({});");
   stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
   stub("chatContext.mjs", "export const openContextAnswer = () => {};");
   stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (x) => x;");
