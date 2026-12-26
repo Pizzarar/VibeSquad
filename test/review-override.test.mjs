@@ -314,8 +314,11 @@ for (const [auth, record] of [["owner", null], ["overlord", hub]]) {
     assert.equal(posts[0].model, model);
     await assert.rejects(() => spawn({ provider, model, overrideReason: reason, labels: { writer: provider } }),
       { code: "REVIEW_WAITS_WRITER_FAMILY" });
-    await assert.rejects(() => spawn({ model: "claude-opus-5-5", overrideReason: reason }), { code: "OPUS_REVIEW_TIERA_ONLY" });
-    assert.equal(posts.length, 1);
+    // idea-3382: the owner's / Overlord's own grant authorizes an Opus pin at normal stakes; a blank reason still refuses.
+    await assert.rejects(() => spawn({ model: "claude-opus-5-5", overrideReason: " " }), refused);
+    await spawn({ model: "claude-opus-5-5", overrideReason: reason });
+    assert.equal(posts.at(-1).model, "claude-opus-5-5");
+    assert.equal(posts.length, 2);
     try {
       writeFileSync(profilesPath, JSON.stringify({ ...profiles, providers: { disabled: [provider] } }));
       // Legacy disabled lists hop before launch. Explicit off modes refuse.
@@ -324,9 +327,61 @@ for (const [auth, record] of [["owner", null], ["overlord", hub]]) {
       writeFileSync(profilesPath, JSON.stringify({ ...profiles, providers: { modes: { [provider]: "off" } } }));
       await assert.rejects(() => spawn({ provider, overrideReason: reason }), /disabled|off/i);
     } finally { writeFileSync(profilesPath, JSON.stringify(profiles)); }
-    assert.equal(posts.length, 2);
+    assert.equal(posts.length, 3);
   });
 }
+
+// idea-3382: an Opus/Fable Review pin below tierA runs only on the hook's own grant (spawn_worker -> runner -> hook path).
+test("idea-3382: a caller-bound decision authorizes an Opus/Fable Review pin at normal stakes; missing, stale or foreign refs refuse", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+  for (const opus of ["claude-opus-5-5", "claude-fable-5-2"]) {
+    // No authority at all: the grant refuses before any Tier A rule is read.
+    await assert.rejects(() => spawn({ model: opus, overrideReason: reason }), refused);
+    for (const ref of [
+      logDecision(hub.id, directive.replace(worker.id, "rn-other")),
+      logDecision(hub.id, directive.replace(lane, "elsewhere")),
+      logDecision(hub.id, directive, new Date(Date.now() - 15 * 60_000).toISOString()),
+      logDecision(worker.id),
+    ]) {
+      await assert.rejects(() => spawn({ model: opus, overrideReason: reason, overrideAuthRef: ref }), refused);
+    }
+    // A forged reviewer stamp or route label from the caller grants nothing.
+    await assert.rejects(() => spawn({ model: opus, overrideReason: reason, labels: { "vs.claude-cross": "reviewer=opus mode=cross branch=x" } }), refused);
+    assert.equal(posts.length, 0);
+  }
+  const ref = logDecision(hub.id);
+  await spawn({ model: "claude-opus-5-5", overrideReason: reason, overrideAuthRef: ref });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, "claude-opus-5-5");
+  assert.match(audit().at(-1).text, /review-override=authorized .*auth=decision/);
+});
+
+// idea-3382: a standing window bound to another model never lets an Opus pin through below tierA.
+test("idea-3382: a standing window grant covers only its own model for an Opus pin", async t => {
+  const bkLane = "bk-3382";
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  writeFileSync(teamsPath, JSON.stringify({ teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: bkLane }] }] }));
+  const bk = { id: "rn-bk-3382", role: "lead", lane: bkLane, team };
+  const { create, posts, setPaseo } = rig(t, bk);
+  setPaseo(roster(hubAgent, { ...implementer, labels: { ...implementer.labels, lane: bkLane } }));
+  const now = Date.now();
+  const until = new Date(now + 4 * 60 * 60_000).toISOString();
+  const sonnetWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until} model=${model}`, new Date(now - 60_000).toISOString());
+  const opusWin = logDecision(hub.id, `review-override-auth lanes=bk-* until=${until} model=claude-opus-5-5`, new Date(now - 30_000).toISOString());
+  const pin = (ref) => create({
+    config: { cwd, provider, model: "claude-opus-5-5" },
+    labels: { team, lane: bkLane, profile: "Review", "vs.route-override": `provider=${provider} model=claude-opus-5-5`,
+      "vs.override-reason": reason, "vs.override-auth-ref": ref },
+  });
+  await assert.rejects(() => pin(sonnetWin), refused);
+  assert.equal(posts.length, 0);
+  await pin(opusWin);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].model, "claude-opus-5-5");
+});
 
 test("ordinary Review and non-review pins do not need grants or emit override events", async t => {
   const { spawn, posts, setPaseo } = rig(t);

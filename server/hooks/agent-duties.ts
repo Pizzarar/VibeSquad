@@ -95,6 +95,7 @@ import {
   liveRoles,
   parseRouteOverride,
   reviewTierARefusal,
+  reviewPinCovers,
   routingModeRefusal,
   roleNameHit,
   roleSpawnProfile,
@@ -3439,6 +3440,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           assignedLane: string;
         } | null = null;
         let reviewOverrideScope: { team: string; lane: string } | null = null;
+        /** idea-3382: the caller's Review pins that reviewOverrideGrant authorized below (only set from that grant). */
+        let authorizedReviewPins: string[] = [];
         if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
@@ -3492,6 +3495,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (grant.cause) throw reviewOverrideRefusal(grant.cause, grant.detail);
           }
           if (isAgentCaller) reviewOverrideScope = { team: assignedTeam, lane: assignedLane };
+          // idea-3382: reached only when the grant passed (a refused one threw above). A decision-window grant covers its own
+          // model only; the final launch model is still checked against it (pendingWindowModelCheck).
+          if (!grant.cause) {
+            const pins = [routeOverride?.model, configuredCallerModel, rawCallerModel, pinnedModel]
+              .map((m) => String(m ?? "").trim()).filter(Boolean);
+            authorizedReviewPins = [...new Set(grant.grantModel ? pins.filter((m) => reviewPinCovers([grant.grantModel!], m)) : pins)];
+          }
         }
         const blockedPin = [routeOverride?.model, configuredCallerModel, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
@@ -3612,7 +3622,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (reviewSpawn) {
           const callerModel = splitProviderModel(provider, configuredCallerModel).model;
           const blocked = [routeOverride?.model, configuredCallerModel, callerModel, rawCallerModel]
-            .find((model) => reviewModelRequiresTierA(model, stakesRaw));
+            .find((model) => reviewModelRequiresTierA(model, stakesRaw) && !reviewPinCovers(authorizedReviewPins, model));
           if (blocked) refuseTierAReviewModel(blocked);
           const stamped = [
             ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
@@ -3753,6 +3763,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...crossScope,
             stakes,
             reviewerModel: model,
+            pinAuthorized: reviewPinCovers(authorizedReviewPins, model),
           });
         };
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
@@ -3818,6 +3829,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
+              authorizedReviewPins,
               callerModel: rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
                 ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
                 : undefined,
@@ -4064,7 +4076,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name)
+        // idea-3382: an authorized pin on that model is the caller's choice, not a default to lower.
+        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name) &&
+          !reviewPinCovers(authorizedReviewPins, matchedProfile.model)
           ? legacyReviewMidRung(matchedProfile.provider, matchedProfile.model, stakesRaw)
           : null;
         if (legacyReviewMid && matchedProfile && profileMatch) {
@@ -5059,7 +5073,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (isRegionGated(finalModel)) {
           throw spillRefusal(requestedProfileName || "spawn", { [finalModel]: "region-blocked" }, "region-blocked");
         }
-        if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
+        if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes) &&
+            !reviewPinCovers(authorizedReviewPins, finalModel)) refuseTierAReviewModel(finalModel);
         if (launchModel === null ||
             (admission.replaceModel && availableSpawnModel(launch.provider, finalModel, next.thinkingOptionId) === null)) {
           // idea-3109 r8 M1: a model that is turned off refuses as off (MODEL_DISABLED), ahead of catalog availability.

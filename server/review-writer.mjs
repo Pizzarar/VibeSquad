@@ -1196,10 +1196,10 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
  * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
  * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
- * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, pinAuthorized?: boolean, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self" | "waived", family: string}}
  */
-export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
+export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", pinAuthorized = false, ...pre } = {}) {
   const fam = canonicalFamily(family);
   const blocker = crossLineBlocker({ ...pre, family: fam, stakes });
   const reviewer = fam ? familyModelKeyOf(fam, reviewerModel) : "";
@@ -1207,7 +1207,9 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
-  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && reviewModelRequiresTierA(reviewerModel, stakes)) {
+  // idea-3382: `pinAuthorized` = the spawn hook's own reviewOverrideGrant covers this exact pinned model (spawn-route
+  // reviewPinCovers); never a label. It lifts only this tierA-only line rule; the line rules below still apply.
+  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && !pinAuthorized && reviewModelRequiresTierA(reviewerModel, stakes)) {
     return no(MODEL_FAMILIES[fam].tierAOnlyReviewReason ?? "reviewer-model-tierA-only");
   }
   const { lines: familyLineIds, tierAArms } = familyLines(fam);
