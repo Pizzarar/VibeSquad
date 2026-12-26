@@ -188,3 +188,32 @@ test("idea-3578: pruneDecisionDrafts removes closed pick-only drafts and orphane
   assert.equal(storage.getItem("vs.draft:decide.draft:closed-typed"), null, "dismissing gone notice clears stored draft");
   assert.ok(storage.getItem("vs.draft:decide.draft:open-1"), "open draft stays stored");
 });
+
+test("trimIndex never evicts a decision draft that is locked mid-send", async () => {
+  const storage = makeStorage();
+  const win = makeWindow();
+  const d = await loadDecisionDrafts(storage, win);
+
+  for (let i = 0; i < 100; i++) {
+    d.updateDecisionDrafts((cur) => ({ ...cur, [`ask-${i}`]: { choice: "reply", text: `r${i}` } }));
+  }
+  assert.equal(d.lockDecisionAsks(["ask-0"]), true, "oldest draft locked mid-send");
+  d.updateDecisionDrafts((cur) => ({ ...cur, "ask-100": { choice: "reply", text: "r100" } }));
+  win.emit("pagehide");
+
+  const keysAfterOne = JSON.parse(storage.getItem("vs.draft:decide.draft-keys"));
+  assert.equal(keysAfterOne.length, 100, "cap still trims unlocked entries to 100");
+  assert.ok(keysAfterOne.includes("ask-0"), "locked oldest draft must stay in index");
+  assert.ok(storage.getItem("vs.draft:decide.draft:ask-0"), "locked oldest draft must stay in storage");
+  assert.equal(storage.getItem("vs.draft:decide.draft:ask-1"), null, "oldest unlocked draft is evicted instead");
+  assert.ok(storage.getItem("vs.draft:decide.draft:ask-100"), "newest draft is kept");
+
+  // Even when every entry is locked, trimIndex terminates and evicts none of them.
+  d.lockDecisionAsks(keysAfterOne.filter((id) => id !== "ask-0"));
+  d.updateDecisionDrafts((cur) => ({ ...cur, "ask-101": { choice: "reply", text: "r101" } }));
+  win.emit("pagehide");
+  const keysAllLocked = JSON.parse(storage.getItem("vs.draft:decide.draft-keys"));
+  assert.equal(keysAllLocked.length, 101, "when all prior drafts are locked, none are evicted");
+  assert.ok(storage.getItem("vs.draft:decide.draft:ask-0"), "locked draft still preserved");
+  assert.ok(storage.getItem("vs.draft:decide.draft:ask-101"), "new draft also preserved");
+});

@@ -17,13 +17,14 @@ const MAX_PERSISTED_DRAFTS = 100;
 const draftKey = (id: string) => `decide.draft:${id}`;
 const chatKey = (id: string) => `decide.chat:${id}`;
 
-function trimIndex(ids: Set<string>, keyOf: (id: string) => string): boolean {
+function trimIndex(ids: Set<string>, keyOf: (id: string) => string, isLocked?: (id: string) => boolean): boolean {
   let trimmed = false;
-  while (ids.size > MAX_PERSISTED_DRAFTS) {
-    const oldest = ids.values().next().value;
-    if (oldest === undefined) break;
-    ids.delete(oldest);
-    clearDraft(keyOf(oldest));
+  if (ids.size <= MAX_PERSISTED_DRAFTS) return false;
+  for (const id of [...ids]) {
+    if (ids.size <= MAX_PERSISTED_DRAFTS) break;
+    if (isLocked?.(id)) continue;
+    ids.delete(id);
+    clearDraft(keyOf(id));
     trimmed = true;
   }
   return trimmed;
@@ -76,7 +77,7 @@ function ensureDraftsLoaded(): void {
     persistedDraftIds.add(id);
     any = true;
   }
-  if (trimIndex(persistedDraftIds, draftKey) || indexDirty) syncDraftIndex();
+  if (trimIndex(persistedDraftIds, draftKey, (id) => draftState.locked.has(id)) || indexDirty) syncDraftIndex();
   if (any) draftState = { ...draftState, drafts: { ...loaded, ...draftState.drafts } };
 }
 
@@ -117,6 +118,7 @@ export function updateDecisionDrafts(
   }
   // Which drafts the app staged itself (auto leans) vs the owner: a changed value takes the origin of this update.
   let indexChanged = false;
+  const justWritten = new Set<string>();
   for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
     if (next[id] === prev[id]) continue;
     if (opts.auto && next[id]) {
@@ -130,6 +132,7 @@ export function updateDecisionDrafts(
       if (next[id]) {
         persistedDraftIds.delete(id);
         persistedDraftIds.add(id);
+        justWritten.add(id);
         indexChanged = true;
         setDraft(draftKey(id), JSON.stringify(next[id]));
       } else if (persistedDraftIds.delete(id)) {
@@ -140,7 +143,7 @@ export function updateDecisionDrafts(
       }
     }
   }
-  if (trimIndex(persistedDraftIds, draftKey)) indexChanged = true;
+  if (trimIndex(persistedDraftIds, draftKey, (id) => draftState.locked.has(id) || justWritten.has(id))) indexChanged = true;
   if (indexChanged) syncDraftIndex();
   setDraftState({ drafts: next });
 }
