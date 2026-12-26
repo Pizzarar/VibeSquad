@@ -42,4 +42,6 @@ regexes = [
   '''^abcdef1234567890$''',
   # fake secret fixture, test/phone-back-e2e.test.mjs, 0.5 B1
   '''^vs-test-secret-never-persist-987654$''',
+  # test/redaction-parity-table.test.mjs fake secret fixture for redaction parity tests
+  '''^Qx7Rv2Lm9Tp4Zw$''',
 ]
