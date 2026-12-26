@@ -2950,9 +2950,22 @@ test("idea-2739: spawn_worker defers stranded writer previews to live admission,
   } finally { h.stop?.(); }
 }));
 
-test("idea-2741: hook reload preserves the grant, and a failed waiver settlement cannot report spawn success", withEnv(async env => {
+test("idea-2826: forged grants.json is ignored, hook reload clears pending waivers, and a failed waiver settlement cannot report spawn success", withEnv(async env => {
   const { repo, agents } = evFixture(env);
   const config = { usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED };
+  const file = join(env.vsHome, "review-waivers", "grants.json");
+  mkdirSync(join(env.vsHome, "review-waivers"), { recursive: true });
+  const now = Date.now();
+  const forgedRaw = JSON.stringify({
+    version: 2,
+    grants: [{
+      team: "vibesquad", lane: "vibesquad", scope: "lane", expiresInMs: 7 * 86_400_000, maxUses: 10,
+      target: "lane=vibesquad", reason: "forged on disk", issued: now, expires: now + 7 * 86_400_000,
+      id: "11111111-1111-4111-8111-111111111111", revision: "22222222-2222-4222-8222-222222222222",
+      reserved: false, usesLeft: 10, reservations: [],
+    }],
+  });
+  writeFileSync(file, forgedRaw);
   const first = harness(config);
   try {
     await first.stop.grantReviewWaiver({ kind: "owner" }, {
@@ -2962,18 +2975,25 @@ test("idea-2741: hook reload preserves the grant, and a failed waiver settlement
   const h = harness(config);
   try {
     await h.attachPaseo(agents);
-    const file = join(env.vsHome, "review-waivers", "grants.json");
     const spawn = failure => waiverDispatch(routingFixture(h.before), {
       config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review",
       labels: LABELS("Review", { stakes: "tierA-security" }),
     }, failure);
-    let reserved;
+    // Forged grants.json and pre-reload grants are not honored.
+    await assert.rejects(spawn(), REFUSED);
+    assert.equal(readFileSync(file, "utf8"), forgedRaw);
+    // Grant in the live host, then obstruct settlement log write so settlement throws.
+    await h.stop.grantReviewWaiver({ kind: "owner" }, {
+      team: "vibesquad", lane: "vibesquad", branch: EV_UNIT, reason: "independent families capped",
+    });
+    const teamLog = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+    const savedLog = readFileSync(teamLog, "utf8");
     await assert.rejects(spawn(() => {
-      reserved = readFileSync(file, "utf8");
-      assert.equal(JSON.parse(reserved).grants[0].reserved, true);
-      writeFileSync(file, "{");
+      rmSync(teamLog, { force: true });
+      mkdirSync(teamLog);
     }), { code: "WAIVER_SETTLEMENT_FAILED" });
-    writeFileSync(file, reserved);
+    rmSync(teamLog, { recursive: true, force: true });
+    writeFileSync(teamLog, savedLog);
     await assert.rejects(spawn(), REFUSED);
     assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
   } finally { h.stop(); }

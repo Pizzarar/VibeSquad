@@ -874,7 +874,7 @@ Usage:
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
     If an interrupted dispatch leaves a reserved grant, check the runner, revoke the grant by ID, then grant again if needed.
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-    Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Survives restarts and expires after 7 days.
+    Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.

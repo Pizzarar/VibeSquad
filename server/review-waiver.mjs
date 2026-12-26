@@ -1,9 +1,6 @@
 // Only an owner request can mint a grant. Never replay the audit log, a
-// Decision Desk answer or a spawn label as authorization.
+// Decision Desk answer, a disk file or a spawn label as authorization.
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { isDeepStrictEqual } from "node:util";
-import { withFileLock } from "./file-lock.mjs";
 
 export const REVIEW_WAIVER_TTL_MS = 7 * 24 * 60 * 60_000;
 const token = x => typeof x === "string" && /^[\w.-]+$/.test(x) && x !== "." && x !== "..";
@@ -59,47 +56,6 @@ export function reviewWaiverDecision(input) {
 }
 
 const uuid = x => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(x);
-function decode(raw) {
-  const doc = JSON.parse(raw);
-  if (![1, 2].includes(doc?.version) || !Array.isArray(doc.grants)) throw new Error("invalid store format");
-  const legacy = doc.version === 1;
-  const result = new Map();
-  const ids = new Set();
-  for (const row of doc.grants) {
-    const { team, lane, branches, promiseRef, reason, issued, expires, id, revision, reserved } = row;
-    const { scope } = reviewWaiverDecision({ team, lane, branches, promiseRef, reason,
-      scope: legacy ? undefined : row.scope, expiresInMs: legacy ? REVIEW_WAIVER_TTL_MS : row.expiresInMs, maxUses: legacy ? 1 : row.maxUses });
-    const usesLeft = legacy ? (reserved ? 0 : 1) : row.usesLeft;
-    const reservations = legacy ? (reserved ? [revision] : []) : row.reservations;
-    const grant = { ...scope, issued, expires, id, revision, reserved, usesLeft, reservations };
-    const expected = { ...grant };
-    if (legacy) {
-      for (const key of ["scope", "expiresInMs", "maxUses", "usesLeft", "reservations"]) delete expected[key];
-    }
-    if (!uuid(id) || !uuid(revision) || !Number.isSafeInteger(issued) || issued < 0 ||
-        !Number.isSafeInteger(expires) || expires !== issued + scope.expiresInMs ||
-        !Number.isSafeInteger(usesLeft) || usesLeft < 0 || !Array.isArray(reservations) ||
-        !reservations.every(uuid) || new Set(reservations).size !== reservations.length ||
-        reserved !== (reservations.length > 0) || usesLeft + reservations.length > scope.maxUses ||
-        (!reserved && !usesLeft) || !isDeepStrictEqual(row, expected) ||
-        result.has(reviewWaiverSlot(scope)) || ids.has(id)) throw new Error("invalid or duplicate grant");
-    ids.add(id);
-    Object.freeze(reservations);
-    result.set(reviewWaiverSlot(scope), Object.freeze(grant));
-  }
-  return { result, legacy };
-}
-
-function save(file, grants, lock) {
-  const tmp = file + "." + randomUUID() + ".tmp";
-  try {
-    writeFileSync(tmp, JSON.stringify({ version: 2, grants: [...grants.values()] }), { flag: "wx", mode: 0o600, flush: true });
-    lock.assertOwned();
-    renameSync(tmp, file); // Never fall back to truncating the authoritative file.
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
 
 // For a standing scope every contributing writer must be covered. Neither
 // the checkout name nor the Review request can supply missing writer labels.
@@ -113,82 +69,41 @@ function covers(grant, { branch, team, lane, promiseRef, writerLabels }) {
     (!grant.promiseRef || labels["vs.promise-ref"] === grant.promiseRef));
 }
 
-export function createReviewWaivers({ laneExists, appendLog, now = Date.now, file = "", log = console.warn }) {
+// Memory-only store (idea-2826): waivers are admitted only through the
+// authenticated owner route on this server process, never loaded from disk.
+export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
   let pending = new Map();
   let closed = false;
-  let migrate = false;
-  // Only objects actually issued by this host can reserve. Concurrent lookups
-  // may share a revision, but always spend from the latest locked balance.
+  // Only objects actually issued by this host can reserve.
   const issuedHere = new WeakSet();
-  function read() {
-    if (!file) return pending;
-    let raw;
-    try { raw = readFileSync(file, "utf8"); }
-    catch (err) {
-      if (err.code === "ENOENT") return new Map();
-      throw err;
-    }
-    const { result: records, legacy } = decode(raw);
-    migrate = legacy;
-    for (const [slot, row] of records) {
-      // Preserve lookup identity across unrelated writes. A release changes
-      // revision even when this host never observed the intervening reserve.
-      const old = pending.get(slot);
-      if (isDeepStrictEqual(old, row)) records.set(slot, old);
-    }
-    return records;
+  function pruneExpired() {
+    if (![...pending.values()].some(row => now() >= row.expires)) return;
+    update(() => {});
   }
-  function refresh(strict = false, locked = false) {
-    try {
-      pending = read();
-      if (!locked && (migrate || [...pending.values()].some(row => now() >= row.expires))) {
-        const cleanup = update(() => {});
-        if (file) void cleanup.catch(err => log(`review-waiver cleanup failed: ${err.message}`));
-      }
-    }
-    catch (err) {
-      pending = new Map();
-      log(`review-waiver store unreadable, denying grants: ${err.message}`);
-      if (strict) refuse("Review waiver store unavailable", 503);
-    }
-  }
-  // The server and other hook hosts can overlap. Re-read *inside* the
-  // cross-process lock, then check identity and commit without yielding.
   function update(change) {
-    const run = lock => {
-      refresh(true, true);
-      // Keep expiry cleanup independent of a denied reserve or revoke. Never
-      // publish a failed mutation or attest a write before the atomic rename.
-      const fresh = new Map(pending);
-      const expired = [];
-      for (const [slot, row] of fresh) if (now() >= row.expires) {
-        fresh.delete(slot);
-        expired.push([row.team, decision(row, "expired")]);
-      }
-      const publish = (records, rows) => {
-        if (file) save(file, records, lock);
-        migrate = false;
-        pending = records;
-        for (const [team, row] of rows) appendLog(team, row);
-      };
-      const next = new Map(fresh);
-      const rows = [];
-      let result;
-      try {
-        result = change(next, (team, row) => rows.push([team, row]));
-      } catch (error) {
-        if (expired.length) publish(fresh, expired);
-        throw error;
-      }
-      publish(next, [...expired, ...rows]);
-      return result;
+    // Keep expiry cleanup independent of a denied reserve or revoke. Never
+    // publish a failed mutation.
+    const fresh = new Map(pending);
+    const expired = [];
+    for (const [slot, row] of fresh) if (now() >= row.expires) {
+      fresh.delete(slot);
+      expired.push([row.team, decision(row, "expired")]);
+    }
+    const publish = (records, rows) => {
+      pending = records;
+      for (const [team, row] of rows) appendLog(team, row);
     };
-    return file ? withFileLock(file, run, { staleMs: Infinity, checkProcessStart: true }) : run();
-  }
-  refresh();
-  for (const row of pending.values()) {
-    if (row.reserved && now() < row.expires)
-      log(`review-waiver ${row.id} still reserved on load. If dispatch was interrupted, owner can run vs review-waiver revoke ${row.id} before re-granting`);
+    const next = new Map(fresh);
+    const rows = [];
+    let result;
+    try {
+      result = change(next, (team, row) => rows.push([team, row]));
+    } catch (error) {
+      if (expired.length) publish(fresh, expired);
+      throw error;
+    }
+    publish(next, [...expired, ...rows]);
+    return result;
   }
   function decision(grant, event, detail = "", refs = []) {
     return { agent: "plugin", lane: grant.lane, type: "decision", refs: [grant.id, ...refs],
@@ -202,7 +117,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   }
   function active(scope) {
     if (closed) return null;
-    refresh();
+    pruneExpired();
     const { team, lane, writerLabels } = scope;
     const ref = scope.promiseRef ?? writerLabels?.[0]?.["vs.promise-ref"];
     const candidates = [];
@@ -220,13 +135,13 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   }
   function hasPending() {
     if (closed) return false;
-    refresh();
+    pruneExpired();
     return [...pending.values()].some(row => row.usesLeft && current(row));
   }
   function list(caller) {
     if (caller?.kind !== "owner") refuse("Owner only", 403);
     if (closed) refuse("Review hooks unavailable", 503);
-    refresh(true);
+    pruneExpired();
     return [...pending.values()].filter(row => current(row)).map(({ revision, reservations, reserved, ...grant }) =>
       ({ ...grant, status: reserved ? "reserved" : "pending" }));
   }
