@@ -65,18 +65,25 @@ async function unsureToNull(run) {
 export async function gitDirsFs(cwd, { env = process.env } = {}) {
   if (!cwd) return null;
   const norm = (p) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
-  const ceiling = new Set(
-    String(env?.GIT_CEILING_DIRECTORIES || "")
-      .split(path.delimiter)
-      .filter(Boolean)
-      .map((d) => norm(path.resolve(d))),
-  );
+  const rawCeil = String(env?.GIT_CEILING_DIRECTORIES || "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const ceiling = new Set();
+  for (const d of rawCeil) {
+    const resolved = path.resolve(d);
+    ceiling.add(norm(resolved));
+    const real = await fsp.realpath(resolved).catch(() => null);
+    if (real) ceiling.add(norm(real));
+  }
   return unsureToNull(async () => {
     let dir = path.resolve(cwd);
     for (let i = 0; i < 8; i++) {
       // Stop at GIT_CEILING_DIRECTORIES on parent dirs only (git never excludes the starting directory itself) so a
       // stray/enclosing .git in a temp root never leaks into subdirs (idea-3632).
-      if (i > 0 && ceiling.has(norm(dir))) return null;
+      if (i > 0) {
+        const realDir = await fsp.realpath(dir).catch(() => null);
+        if (ceiling.has(norm(dir)) || (realDir && ceiling.has(norm(realDir)))) return null;
+      }
       const dotGit = path.join(dir, ".git");
       let st = null;
       try {

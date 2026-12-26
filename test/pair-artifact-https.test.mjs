@@ -51,64 +51,78 @@ const localReq = ({ url = "/__vibesquad/pair/start", method = "POST" } = {}) => 
   on() {},
 });
 
-const ARTIFACT_RE = /(VibeSquad-setup\.exe|vibesquad\.apk)$/i;
+const INSTALLER_RE = /VibeSquad-setup\.exe$/i;
+const APK_RE = /vibesquad\.apk$/i;
 /** Every string value in the payload that links a desktop installer or APK. */
-function artifactLinks(payload) {
+function artifactLinks(payload, re = INSTALLER_RE) {
   const out = [];
   const walk = (v, key) => {
     if (typeof v === "string") {
-      if (ARTIFACT_RE.test(v)) out.push([key, v]);
+      if (re.test(v)) out.push([key, v]);
     } else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, k);
   };
   walk(payload, "");
   return out;
 }
-function assertHttpsArtifactsOnly(payload, label) {
-  const links = artifactLinks(payload);
-  assert.ok(links.length >= 2, `${label}: expected installer/APK links, got ${JSON.stringify(links)}`);
+function assertHttpsInstallersOnly(payload, label) {
+  const links = artifactLinks(payload, INSTALLER_RE);
+  assert.ok(links.length >= 2, `${label}: expected installer links, got ${JSON.stringify(links)}`);
   for (const [k, v] of links) {
     assert.doesNotMatch(v, /^http:\/\//i, `${label}.${k} is plain http: ${v}`);
     assert.match(v, /^https:\/\//, `${label}.${k}`);
   }
 }
-function assertShaShape(sha, label) {
-  if (sha === null) return; // not built in this checkout, or still hashing
+function assertHttpApksWithSha(payload, label) {
+  const links = artifactLinks(payload, APK_RE);
+  assert.ok(links.length >= 2, `${label}: expected APK links, got ${JSON.stringify(links)}`);
+  for (const [k, v] of links) {
+    assert.match(v, /^http:\/\//, `${label}.${k} should be plain http (idea-3773): ${v}`);
+  }
+  assert.ok("androidApkSha256" in payload, `${label}: androidApkSha256 must be present`);
+}
+function assertShaShape(sha, label, { required = false } = {}) {
+  if (sha === null) {
+    assert.equal(required, false, `${label}: expected 64-hex SHA-256 when artifact is built, got null`);
+    return; // not built in this checkout, or still hashing
+  }
   assert.match(sha.full, /^[0-9A-F]{64}$/, label);
   assert.equal(sha.short, sha.full.slice(0, 16), label);
 }
 
-describe("LAN path payloads: installer and APK links are https, never http://", () => {
-  test("POST /pair/start: LAN + Meshnet installer/APK links are https; SHA-256 fields present", async () => {
+describe("LAN path payloads: desktop installer is https, Android APK is plain http with SHA-256 (idea-3773)", () => {
+  test("POST /pair/start: desktop installer links are https, Android APK links are http; SHA-256 fields present", async () => {
     const res = fakeRes();
     await auth.handlePairStart(localReq(), res);
     assert.equal(res.statusCode, 200, res.body);
     const p = res.json();
     assert.equal(p.lanIp, "192.168.1.50");
     assert.equal(p.lanDesktopInstallerUrl, "https://192.168.1.50:4180/VibeSquad-setup.exe");
-    assert.equal(p.lanAndroidApkUrl, "https://192.168.1.50:4180/VibeSquad.apk");
+    assert.equal(p.lanAndroidApkUrl, "http://192.168.1.50:4180/VibeSquad.apk");
     assert.equal(p.desktopSetupHttpUrl, "https://100.64.0.7:4180/VibeSquad-setup.exe");
-    assert.equal(p.androidApkHttpUrl, "https://100.64.0.7:4180/VibeSquad.apk");
-    assertHttpsArtifactsOnly(p, "pair/start");
+    assert.equal(p.androidApkHttpUrl, "http://100.64.0.7:4180/VibeSquad.apk");
+    assertHttpsInstallersOnly(p, "pair/start");
+    assertHttpApksWithSha(p, "pair/start");
     assert.ok("desktopInstallerSha256" in p && "androidApkSha256" in p);
     assertShaShape(p.desktopInstallerSha256, "pair/start installer");
-    assertShaShape(p.androidApkSha256, "pair/start apk");
+    assertShaShape(p.androidApkSha256, "pair/start apk", { required: Boolean(p.androidApkAvailable) });
     // The CA bootstrap stays on plain http (verified by caFingerprint in the same payload).
     assert.equal(p.lanCaUrl, "http://192.168.1.50:4180/ca.crt");
     assert.match(p.caFingerprint.full, /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
   });
 
-  test("GET /devices (dialog meta) and auth status: installer/APK links are https", () => {
+  test("GET /devices (dialog meta) and auth status: desktop installer is https, Android APK is http", () => {
     const res = fakeRes();
     auth.handleDevices(localReq({ url: "/__vibesquad/devices", method: "GET" }), res);
     assert.equal(res.statusCode, 200, res.body);
     const d = res.json();
-    assertHttpsArtifactsOnly(d, "devices");
+    assertHttpsInstallersOnly(d, "devices");
+    assertHttpApksWithSha(d, "devices");
     assert.ok("desktopInstallerSha256" in d && "androidApkSha256" in d);
     assertShaShape(d.desktopInstallerSha256, "devices installer");
-    assertShaShape(d.androidApkSha256, "devices apk");
+    assertShaShape(d.androidApkSha256, "devices apk", { required: Boolean(d.androidApkAvailable) });
 
     const s = auth.getAuthStatus();
-    for (const [k, v] of artifactLinks(s)) assert.match(v, /^https:\/\//, `auth status ${k}`);
+    for (const [k, v] of artifactLinks(s, INSTALLER_RE)) assert.match(v, /^https:\/\//, `auth status ${k}`);
     assert.equal(s.lanDesktopInstallerUrl, "https://192.168.1.50:4180/VibeSquad-setup.exe");
   });
 
@@ -116,6 +130,27 @@ describe("LAN path payloads: installer and APK links are https, never http://", 
     const hex = "ab".repeat(32);
     assert.deepEqual(auth.artifactShaFingerprint(hex), { full: hex.toUpperCase(), short: "AB".repeat(8) });
     for (const bad of [null, undefined, "", "ab".repeat(31), "zz".repeat(32), `${hex}00`]) assert.equal(auth.artifactShaFingerprint(bad), null);
+  });
+
+  test("vs pair withholds plain-HTTP APK link when androidApkSha256 is null or not 64-hex", async () => {
+    const cli = await import("../cli/vs.mjs");
+    const base = {
+      code: "123456",
+      pairUrl: "https://100.64.0.7:4180/pair?code=123456",
+      caFingerprint: { full: "AA:BB" },
+      androidApkAvailable: true,
+      androidApkHttpUrl: "http://100.64.0.7:4180/VibeSquad.apk",
+      expiresAt: Date.now() + 60_000,
+    };
+    for (const badSha of [null, undefined, { full: "", short: "" }, { full: "ab".repeat(31), short: "ab".repeat(8) }, { full: "zz".repeat(32), short: "zz".repeat(8) }]) {
+      const out = cli.formatPairOutput({ ...base, androidApkSha256: badSha });
+      assert.doesNotMatch(out, /Android APK:/, `must withhold HTTP APK link for sha=${JSON.stringify(badSha)}`);
+      assert.doesNotMatch(out, /APK SHA-256:/);
+    }
+    const validHex = "CD".repeat(32);
+    const okOut = cli.formatPairOutput({ ...base, androidApkSha256: { full: validHex, short: validHex.slice(0, 16) } });
+    assert.match(okOut, /Android APK:\s+http:\/\/100\.64\.0\.7:4180\/VibeSquad\.apk/);
+    assert.match(okOut, new RegExp(`APK SHA-256:\\s+${validHex}`));
   });
 });
 
@@ -131,20 +166,28 @@ function call({ port, method = "GET", path = "/", host = "192.168.1.50:4180" }) 
   });
 }
 
-describe("LAN/Meshnet plain-http listener refuses installer and APK bytes", () => {
-  test("GET/HEAD installer + APK paths over http are 301s to https on the same path, never the file", async () => {
+describe("LAN/Meshnet plain-http listener: installer redirects 301 to https; Android APK serves over plain http (idea-3773)", () => {
+  test("GET/HEAD desktop installer over http is 301 to https; Android APK paths do not redirect to https", async () => {
     const tls = auth.getTls();
     const { mux } = createMeshnetMux({ port: 4180, meshnetHost: "", meshnetIp: "100.64.0.7", tls });
     await new Promise((ok) => mux.listen(0, "127.0.0.1", ok));
     const port = mux.address().port;
     try {
-      for (const path of ["/VibeSquad-setup.exe", "/__vibesquad/desktop/VibeSquad-setup.exe", "/VibeSquad.apk", "/vibesquad.apk", "/__vibesquad/android/VibeSquad.apk"]) {
+      for (const path of ["/VibeSquad-setup.exe", "/__vibesquad/desktop/VibeSquad-setup.exe"]) {
         for (const method of ["GET", "HEAD"]) {
           const r = await call({ port, method, path });
           assert.equal(r.status, 301, `${method} ${path}`);
           assert.equal(r.location, `https://192.168.1.50:4180${path}`, `${method} ${path}`);
           assert.equal(r.body.length, 0, `${method} ${path} sent bytes over http`);
-          assert.doesNotMatch(String(r.type ?? ""), /portable-executable|android\.package-archive/);
+          assert.doesNotMatch(String(r.type ?? ""), /portable-executable/);
+        }
+      }
+      // idea-3773 (U6): Android APK paths are served over plain HTTP (200 when built, 404 when absent — never 301 to https).
+      for (const path of ["/VibeSquad.apk", "/vibesquad.apk", "/__vibesquad/android/VibeSquad.apk"]) {
+        for (const method of ["GET", "HEAD"]) {
+          const r = await call({ port, method, path });
+          assert.ok(r.status === 200 || r.status === 404, `${method} ${path}: expected 200 or 404, got ${r.status}`);
+          assert.equal(r.location, undefined, `${method} ${path} must not redirect to https`);
         }
       }
       // The CA bootstrap is still served over http (its fingerprint is in the dialog).

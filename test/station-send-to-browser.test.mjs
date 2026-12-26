@@ -67,6 +67,7 @@ async function openMenu(openPage, url, localAccess) {
 for (const [mode, query, access, reason] of [
   ["demo", "?demo=1&riff=1&team=vibesquad", "owner", "This is a demo, so nothing can be sent."],
   ["view only", "?team=vibesquad", "read-only", "This window is view only, so it cannot send messages."],
+  ["playtest", "?team=vibesquad", "owner-playtest", "This window is view only, so it cannot send messages."],
 ]) {
   test(`Send to, ${mode}: the menu opens, gives the reason and cannot send`, { skip }, async t => {
     await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {

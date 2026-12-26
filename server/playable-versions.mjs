@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
-import { updateJsonFile, withFileLock } from "./file-lock.mjs";
+import { currentHeldLock, updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 import { fail, isPlainObject, isValidEvidenceId, isValidObjectRef, storePath } from "./playable-store.mjs";
 
@@ -338,6 +338,19 @@ export function updateVersionLaunch(project, versionId, { runnablePath, launchSc
     }
     return structuredClone(version);
   });
+}
+
+/** Clear dead preview launch fields without changing version status or judging session state. */
+export function clearVersionLaunch(project, versionId, opts, heldLock = null) {
+  const lock = heldLock ?? currentHeldLock(storePath(project, "versions", opts));
+  return changeStore(project, opts, (store) => {
+    const version = findVersion(store, versionId);
+    if (!version) return null;
+    version.runnablePath = null;
+    version.launchScript = null;
+    version.meta = { ...(version.meta ?? {}), port: null, url: null };
+    return structuredClone(version);
+  }, lock);
 }
 
 /** Make a stopped preview unselectable without deleting its persistent version history. */

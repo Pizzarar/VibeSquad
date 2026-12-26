@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  LARGE_PROJECT_THRESHOLD,
+  TEMPLATES_GROUP_ID,
+  applySelectionClick,
+  buildUndoEntry,
+  clampSortCursor,
+  classifySortStatus,
+  collectRemovedPaths,
+  computeSortMediaScale,
+  computeVisibleWindow,
+  countByFilter,
+  dedupeAssets,
+  defaultCollapsedGroups,
+  emptySelection,
+  filterSortEntries,
+  formatSkippedWarning,
+  groupEntriesByFolder,
+  isTemplateOrGuide,
+  loadCollapsedGroups,
+  loadSortFitMode,
+  pickDefaultSortFilter,
+  popUndo,
+  preloadSlice,
+  pushUndo,
+  saveCollapsedGroups,
+  saveSortFitMode,
+  toggleFolderSelection,
+} from "../src/darkroomSortLogic.ts";
+import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+import { formatBatchFailures, mutateBoardStatusBatch, unsortableReason } from "../src/darkroomClient.ts";
+import { indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
+
+const proj = (path, extra = {}) => ({ ...indexMedia([path])[0], ...extra });
+const gen = (path, extra = {}) => indexGeneratedMedia([{ source: "generated", path, name: path.split("/").pop(), ext: "png", size: 100, modifiedAt: "", ...extra }])[0];
+
+test("selection ranges support click, ctrl/cmd toggle, shift range, and folder select-all", () => {
+  const keys = ["a", "b", "c", "d", "e"];
+  let s = emptySelection();
+  s = applySelectionClick(s, keys, "b");
+  assert.deepEqual([...s.selectedKeys], ["b"]);
+  assert.equal(s.anchorKey, "b");
+
+  // Ctrl-click adds without clearing
+  s = applySelectionClick(s, keys, "d", { ctrlKey: true });
+  assert.deepEqual([...s.selectedKeys].sort(), ["b", "d"]);
+  assert.equal(s.anchorKey, "d");
+
+  // Meta-click toggles off
+  s = applySelectionClick(s, keys, "b", { metaKey: true });
+  assert.deepEqual([...s.selectedKeys], ["d"]);
+
+  // Shift-click forward from anchor b to d
+  s = applySelectionClick(s, keys, "d", { shiftKey: true });
+  assert.deepEqual([...s.selectedKeys].sort(), ["b", "c", "d"]);
+
+  // Ctrl+shift adds another range preserving existing selection (anchor stays b)
+  s = applySelectionClick(s, keys, "e", { shiftKey: true, ctrlKey: true });
+  assert.deepEqual([...s.selectedKeys].sort(), ["b", "c", "d", "e"]);
+
+  // Folder select-all selects remaining, then unselects all when already selected
+  s = toggleFolderSelection(s, ["a", "b"]);
+  assert.deepEqual([...s.selectedKeys].sort(), ["a", "b", "c", "d", "e"]);
+  s = toggleFolderSelection(s, ["a", "b"]);
+  assert.deepEqual([...s.selectedKeys].sort(), ["c", "d", "e"]);
+});
+
+test("template detection catches docs/ and *_template.png without catching normal art", () => {
+  assert.equal(isTemplateOrGuide(proj("docs/art_sheet.png")), true);
+  assert.equal(isTemplateOrGuide(proj("assets/docs/guide.png")), true);
+  assert.equal(isTemplateOrGuide(proj("art/hero_template.png")), true);
+  assert.equal(isTemplateOrGuide(proj("art/ui-template.webp")), true);
+  assert.equal(isTemplateOrGuide(proj("art/templates/grid.png")), true);
+  assert.equal(isTemplateOrGuide(proj("art/wireframes/hub.png")), true);
+  assert.equal(isTemplateOrGuide(proj("art/layout_guide.png")), true);
+
+  // Must NOT false-positive on normal character/art names
+  assert.equal(isTemplateOrGuide(proj("art/alpha/guide_clerk.png")), false);
+  assert.equal(isTemplateOrGuide(proj("art/characters/hero.png")), false);
+  assert.equal(isTemplateOrGuide(proj("art/props/crate.png")), false);
+});
+
+test("dedupe folds exact content-hash copies and worktree copies, preferring canonical project files", () => {
+  const hash = "abc123";
+  const a = proj("art/hero.png", { size: 500, contentHash: hash });
+  const b = proj("worktrees/myrepo/wt-a/art/hero.png", { size: 500, contentHash: hash });
+  const c = gen("lane/unit/hero.png", { size: 500, contentHash: hash });
+  const d = proj("worktrees/myrepo/wt-b/art/crate.png", { size: 222 });
+  const e = proj("worktrees/myrepo/wt-c/art/crate.png", { size: 222 });
+  const f = proj("art/unique.png", { size: 500, contentHash: "def456" });
+
+  const deduped = dedupeAssets([b, c, a, d, e, f]);
+  assert.equal(deduped.length, 3);
+  const hero = deduped.find((x) => x.asset.name === "hero.png");
+  assert.equal(hero.asset.path, "art/hero.png");
+  assert.equal(hero.duplicateCount, 3);
+  assert.equal(hero.copies.length, 3);
+
+  const crate = deduped.find((x) => x.asset.name === "crate.png");
+  assert.equal(crate.duplicateCount, 2);
+  assert.equal(collectRemovedPaths([hero]).length, 3);
+});
+
+test("filters, counts, search, and folder grouping separate templates and respect verdicts", () => {
+  const items = [
+    gen("art/cast/alice.png"),
+    gen("art/cast/bob.png", { verdict: "PASS" }),
+    gen("art/props/lamp.png", { verdict: "REMOVED" }),
+    gen("art/props/sign.png", { verdict: "REDO" }),
+    proj("docs/overview.png"),
+    proj("art/hero_template.png"),
+  ];
+  const verdicts = {
+    "generated:art/cast/bob.png": "PASS",
+    "generated:art/props/lamp.png": "REMOVED",
+    "generated:art/props/sign.png": "REDO",
+  };
+  const deduped = dedupeAssets(items, verdicts);
+  assert.deepEqual(countByFilter(deduped, verdicts), { review: 1, kept: 3, removed: 1, redo: 1, all: 6 });
+  assert.equal(classifySortStatus(items[2], verdicts), "removed");
+  assert.equal(classifySortStatus(items[3], verdicts), "redo");
+
+  const redoOnly = filterSortEntries(deduped, verdicts, { filter: "redo" });
+  assert.deepEqual(redoOnly.map((e) => e.asset.name), ["sign.png"]);
+
+  const failureMsg = formatBatchFailures([{ source: "project", path: "art/missing.png", error: "file not found" }], 4);
+  assert.match(failureMsg, /Updated 4/);
+  assert.match(failureMsg, /missing\.png/);
+  assert.equal(formatBatchFailures([]), "");
+
+  const reviewOnly = filterSortEntries(deduped, verdicts, { filter: "review" });
+  assert.deepEqual(reviewOnly.map((e) => e.asset.name), ["alice.png"]);
+
+  const searchFolder = filterSortEntries(deduped, verdicts, { filter: "all", search: "templates" });
+  assert.deepEqual(searchFolder.map((e) => e.asset.name).sort(), ["hero_template.png", "overview.png"]);
+
+  const groups = groupEntriesByFolder(deduped, verdicts);
+  assert.equal(groups.at(-1).id, TEMPLATES_GROUP_ID);
+  assert.equal(groups.at(-1).template, true);
+  assert.equal(groups.at(-1).count, 2);
+});
+
+test("large projects default to To review with all groups collapsed except the first, persisted per project", () => {
+  const items = [
+    ...Array.from({ length: 30 }, (_, i) => gen(`art/a/item_${i}.png`)),
+    ...Array.from({ length: 35 }, (_, i) => gen(`art/b/item_${i}.png`)),
+    proj("art/box_template.png"),
+  ];
+  const deduped = dedupeAssets(items);
+  assert.ok(deduped.length >= LARGE_PROJECT_THRESHOLD);
+  const counts = countByFilter(deduped, {});
+  assert.equal(pickDefaultSortFilter(counts, deduped.length), "review");
+
+  const groups = groupEntriesByFolder(deduped, {});
+  const collapsed = defaultCollapsedGroups(groups, deduped.length);
+  assert.equal(collapsed["art/a"], false);
+  assert.equal(collapsed["art/b"], true);
+  assert.equal(collapsed[TEMPLATES_GROUP_ID], true);
+
+  // Small project keeps real groups open and templates collapsed
+  const small = defaultCollapsedGroups(groups, 5);
+  assert.equal(small["art/a"], false);
+  assert.equal(small["art/b"], false);
+  assert.equal(small[TEMPLATES_GROUP_ID], true);
+
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  saveCollapsedGroups("proj-1", storage, { "art/b": false });
+  assert.deepEqual(loadCollapsedGroups("proj-1", storage), { "art/b": false });
+  assert.deepEqual(loadCollapsedGroups("proj-2", storage), {});
+});
+
+test("undo stack captures exact previous verdicts including null and expands duplicates", () => {
+  const a1 = proj("art/hero.png", { size: 100, contentHash: "h1" });
+  const a2 = proj("copy/hero.png", { size: 100, contentHash: "h1" });
+  const b = gen("art/unit/npc.png", { verdict: "NEEDS_REVIEW" });
+  const verdicts = { "generated:art/unit/npc.png": "NEEDS_REVIEW" };
+  const deduped = dedupeAssets([a1, a2, b], verdicts);
+
+  const entry = buildUndoEntry("Removed", deduped, verdicts, "REMOVED");
+  assert.equal(entry.items.length, 3);
+  assert.equal(entry.items.find((i) => i.asset.path === "art/hero.png").before, null);
+  assert.equal(entry.items.find((i) => i.asset.path === "art/unit/npc.png").before, "NEEDS_REVIEW");
+
+  let stack = [];
+  for (let i = 0; i < 60; i++) stack = pushUndo(stack, { ...entry, id: String(i) }, 50);
+  assert.equal(stack.length, 50);
+  const { entry: popped, rest } = popUndo(stack);
+  assert.equal(popped.id, "59");
+  assert.equal(rest.length, 49);
+});
+
+test("cursor clamping, preload slice, and virtual window math handle 5,000 items", () => {
+  assert.equal(clampSortCursor(5, 0), 0);
+  assert.equal(clampSortCursor(10, 4), 3);
+  assert.equal(clampSortCursor(-2, 4), 0);
+
+  const list = [0, 1, 2, 3, 4, 5, 6, 7];
+  assert.deepEqual(preloadSlice(list, 2, 3, 1), [1, 3, 4, 5]);
+  assert.deepEqual(preloadSlice([], 0), []);
+
+  const win = computeVisibleWindow({
+    totalItems: 5000,
+    containerWidth: 1200,
+    scrollTop: 4000,
+    viewportHeight: 800,
+    minCardWidth: 172,
+    rowHeight: 192,
+    gap: 10,
+    overscanRows: 2,
+  });
+  assert.ok(win.columns >= 5);
+  assert.ok(win.endIndex - win.startIndex < 100, "only visible slice + overscan renders");
+  assert.ok(win.totalHeight > 50_000);
+  assert.equal(computeVisibleWindow({ totalItems: 0, containerWidth: 1200, scrollTop: 0, viewportHeight: 800 }).totalHeight, 0);
+});
+
+test("skipped folder warning names unreadable folders in plain words", () => {
+  assert.equal(formatSkippedWarning([], false), "");
+  const msg = formatSkippedWarning([{ source: "generated", folder: "art/huge", reason: "too deep" }], false);
+  assert.match(msg, /art\/huge \(too deep\)/);
+});
+
+test("delete request brief targets Overlord, asks for branch, unused check, and normal review", () => {
+  const lead = { id: "lead", title: "Overlord", status: "idle", labels: { team: "studio", role: "lead" } };
+  const painter = { id: "painter", title: "Painter", status: "idle", labels: { team: "studio", role: "worker", profile: "Art Painter" } };
+  const targets = resolveDarkroomTargets([painter, lead], { projectId: "studio" });
+  assert.equal(deleteRequestTarget(targets)?.id, "lead");
+
+  const text = assembleDeleteRequestBrief("Sample Game", ["art/old_b.png", "art/old_a.png", "art/old_a.png"]);
+  assert.match(text, /remove 2 unused files from Sample Game/);
+  assert.match(text, /new branch/);
+  assert.match(text, /nothing in the code, scenes, manifests, or docs still uses/i);
+  assert.match(text, /normal review/);
+  assert.match(text, /- art\/old_a\.png\n- art\/old_b\.png/);
+  assert.throws(() => assembleDeleteRequestBrief("Sample Game", []), /No files/);
+
+  const redo = assembleBulkRedoBrief(["art/a.png", "art/b.png"], "Make lines darker");
+  assert.match(redo, /redo 2 pictures/);
+  assert.match(redo, /Make lines darker/);
+});
+
+test("mutateBoardStatusBatch preserves earlier chunk progress on later failure and never drops read-only/pruned copies", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  // 1. repo-scratch and pruned items are returned in failed with plain reasons
+  const repoScratch = { ...indexGeneratedMedia([{ source: "repo-scratch", path: "shots/a.png", name: "a.png", ext: "png", size: 10, modifiedAt: "" }])[0] };
+  const pruned = gen("lane/unit/gone.png", { pruned: true });
+  const writable = gen("lane/unit/ok.png");
+  assert.match(unsortableReason(repoScratch) ?? "", /read-only/i);
+  assert.match(unsortableReason(pruned) ?? "", /deleted earlier/i);
+  assert.equal(unsortableReason(writable), null);
+
+  // buildUndoEntry also excludes non-writable copies so undo never pretends they changed
+  const undoMixed = buildUndoEntry("Removed", dedupeAssets([repoScratch, pruned, writable]), {}, "REMOVED");
+  assert.deepEqual(undoMixed.items.map((i) => i.asset.path), ["lane/unit/ok.png"]);
+
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    const body = JSON.parse(String(init.body));
+    return {
+      ok: true,
+      async json() {
+        return { ok: true, updatedCount: body.items ? body.items.length : 1 };
+      },
+    };
+  };
+  const mixedRes = await mutateBoardStatusBatch("/fixture/repo", [
+    { asset: repoScratch, verdict: "REMOVED" },
+    { asset: pruned, verdict: "REMOVED" },
+    { asset: writable, verdict: "REMOVED" },
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(mixedRes.updatedCount, 1);
+  assert.equal(mixedRes.failed.length, 2);
+  assert.match(mixedRes.failed[0].error, /read-only/i);
+  assert.match(mixedRes.failed[1].error, /deleted earlier/i);
+
+  // 2. Across two 1,000-item chunks, failure on chunk 2 preserves chunk 1's updatedCount and marks chunk 2 failed
+  const big = Array.from({ length: 1200 }, (_, i) => proj(`art/pic_${String(i).padStart(4, "0")}.png`));
+  let chunkNo = 0;
+  globalThis.fetch = async (_url, init) => {
+    chunkNo++;
+    const body = JSON.parse(String(init.body));
+    if (chunkNo === 1) {
+      return { ok: true, async json() { return { ok: true, updatedCount: body.items.length }; } };
+    }
+    return { ok: false, async json() { return { ok: false, error: "server exploded" }; } };
+  };
+  const partialRes = await mutateBoardStatusBatch("/fixture/repo", big.map((asset) => ({ asset, verdict: "REMOVED" })));
+  assert.equal(chunkNo, 2);
+  assert.equal(partialRes.updatedCount, 1000);
+  assert.equal(partialRes.failed.length, 200);
+  assert.equal(partialRes.failed[0].path, "art/pic_1000.png");
+  assert.equal(partialRes.failed[0].error, "server exploded");
+  assert.match(formatBatchFailures(partialRes.failed, partialRes.updatedCount), /Updated 1000\. Could not update 200/);
+
+  // 3. Thrown fetch on chunk 2 also preserves chunk 1's updatedCount
+  chunkNo = 0;
+  globalThis.fetch = async (_url, init) => {
+    chunkNo++;
+    if (chunkNo === 1) {
+      const body = JSON.parse(String(init.body));
+      return { ok: true, async json() { return { ok: true, updatedCount: body.items.length }; } };
+    }
+    throw new Error("connection reset");
+  };
+  const throwRes = await mutateBoardStatusBatch("/fixture/repo", big.map((asset) => ({ asset, verdict: "PASS" })));
+  assert.equal(throwRes.updatedCount, 1000);
+  assert.equal(throwRes.failed.length, 200);
+  assert.equal(throwRes.failed[0].error, "connection reset");
+});
+
+test("computeSortMediaScale scales small sprites to largest whole-number fit, caps at 16x, keeps large sheets contain, and remembers 1x/fit", () => {
+  // 66x90 sprite in 1300x800 stage -> floor(min(1300/66=19.6, 800/90=8.88)) = 8x
+  const small = computeSortMediaScale({ naturalWidth: 66, naturalHeight: 90, stageWidth: 1300, stageHeight: 800, fitMode: "fit" });
+  assert.deepEqual(small, { width: 528, height: 720, scale: 8, contain: false, integerScaled: true });
+
+  // Tiny 8x8 icon in huge stage -> capped at 16x
+  const tiny = computeSortMediaScale({ naturalWidth: 8, naturalHeight: 8, stageWidth: 1800, stageHeight: 1200, fitMode: "fit" });
+  assert.deepEqual(tiny, { width: 128, height: 128, scale: 16, contain: false, integerScaled: true });
+
+  // Large contact sheet 2257x4718 in 1300x800 stage -> contain (non-integer downscale)
+  const big = computeSortMediaScale({ naturalWidth: 2257, naturalHeight: 4718, stageWidth: 1300, stageHeight: 800, fitMode: "fit" });
+  assert.equal(big.contain, true);
+  assert.equal(big.integerScaled, false);
+  assert.ok(big.scale < 1 && big.height <= 800 && big.width <= 1300);
+
+  // 1x mode always returns natural dimensions
+  const oneX = computeSortMediaScale({ naturalWidth: 66, naturalHeight: 90, stageWidth: 1300, stageHeight: 800, fitMode: "1x" });
+  assert.deepEqual(oneX, { width: 66, height: 90, scale: 1, contain: false, integerScaled: false });
+
+  // Persisted 1x / fit preference
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.equal(loadSortFitMode(storage), "fit");
+  saveSortFitMode(storage, "1x");
+  assert.equal(loadSortFitMode(storage), "1x");
+  saveSortFitMode(storage, "fit");
+  assert.equal(loadSortFitMode(storage), "fit");
+});

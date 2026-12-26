@@ -10,8 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { recordVerdict } from "./helpers/recorded-verdict.mjs";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
-import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
+import { attestedVerdict, evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
@@ -1221,6 +1222,32 @@ test("2802 L2: ambiguous branch writers exclude a family without attesting Usage
   }
 }));
 
+test("rn-6bb883c49166 H1: a narrowed normal-stakes Review carries the hook-only delta stamp and never attests a tip", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const tip = evCommit(repo, "notes.txt", EV_T0 + 30 * EV_MIN);
+  const deltaBase = evGit(repo, ["rev-parse", "HEAD~1"]);
+  // idea-3177: the delta narrows only on a recorded PASS of its base for this branch, reviewed from the fork.
+  recordVerdict(repo, { tip: deltaBase, branch: EV_UNIT, base: evGit(repo, ["rev-parse", "master"]) });
+  for (const provider of ["opencode", "codex"]) {
+    const h = harness();
+    try {
+      await h.attachPaseo([{ ...agents[1], provider, model: "gpt-6" }]);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", reviewRange: `${deltaBase}..HEAD` }),
+      });
+      assert.equal(out.labels.stakes, "normal", provider);
+      // Normal route, with (codex) or without (opencode) Usage writer evidence: always the delta stamp, never "usage".
+      assert.equal(out.labels["vs.review-evidence"], "delta", provider);
+      const agent = toAgent({ meta: { labels: out.labels } });
+      assert.equal(agent.labels["vs.review-evidence"], "delta");
+      assert.equal(evaluateVerdictGate({ agent: { ...out.config, ...agent, title: "Review" },
+        lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).ok, false, provider);
+    } finally {
+      h.stop?.();
+    }
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);
@@ -1501,6 +1528,34 @@ test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other C
   assert.equal(roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: CLAUDE_REVIEW_CAPS }).reviewWaits?.kind, "capped");
 });
 
+test("idea-3382 roleSpawnProfile: only a pin in authorizedReviewPins lifts the Opus tierA-only rule; automatic routes and independence unchanged", () => {
+  const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, records: [models], modelsKnown: true }, caps: CLAUDE_REVIEW_CAPS, ...opts });
+  const OPUS = { provider: "claude", model: "claude-opus-5-5" };
+  const shape = (r) => ({ model: r.profile?.model, cc: r.route?.claudeCross, waits: r.reviewWaits && [r.reviewWaits.kind, r.reviewWaits.crossReason] });
+  // No list (every caller but the hook's own grant), an empty list, or a list naming another model: the pin waits.
+  for (const authorizedReviewPins of [undefined, [], ["claude-fable-5-2"], ["claude-sonnet-5-5"]]) {
+    const r = route(["sonnet"], { override: OPUS, ...(authorizedReviewPins ? { authorizedReviewPins } : {}) });
+    assert.deepEqual(shape(r).waits, ["tierA-only", "opus-review-tierA-only"], JSON.stringify(authorizedReviewPins));
+    assert.equal(route(["sonnet"], { explicitModel: "claude-opus-5-5", ...(authorizedReviewPins ? { authorizedReviewPins } : {}) }).reviewWaits?.kind, "tierA-only");
+  }
+  // Covered (exact id, or the same model line): the pin runs as a cross review on Sonnet-written work.
+  for (const authorizedReviewPins of [["claude-opus-5-5"], ["opus"], ["anthropic/claude-opus-5-5"]]) {
+    assert.deepEqual(shape(route(["sonnet"], { override: OPUS, authorizedReviewPins })), {
+      model: "claude-opus-5-5", cc: { reviewer: "opus", mode: "cross", model: "claude-opus-5-5", writers: ["sonnet"] }, waits: undefined,
+    }, JSON.stringify(authorizedReviewPins));
+  }
+  // A covered pin on the writer's own line still waits on the line rule.
+  assert.deepEqual(shape(route(["opus"], { override: OPUS, authorizedReviewPins: ["claude-opus-5-5"] })).waits, ["pinned", "same-model:opus free=sonnet+haiku"]);
+  // Automatic routes never take the pin list: Sonnet+Haiku wrote, Opus is free, the route is the same with or without it.
+  assert.deepEqual(shape(route(["sonnet", "haiku"], { authorizedReviewPins: ["claude-opus-5-5"] })), shape(route(["sonnet", "haiku"])));
+  assert.notEqual(route(["sonnet", "haiku"], { authorizedReviewPins: ["claude-opus-5-5"] }).profile?.model, "claude-opus-5-5");
+  // tierA stakes: the list changes nothing (tierA-security independence is the hook's requiresIndependent gate,
+  // asserted in "1798 hook refusals": a Claude Opus pin on Claude work at tierA-security is refused).
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    assert.deepEqual(shape(route(["sonnet"], { override: OPUS, stakes, authorizedReviewPins: ["claude-opus-5-5"] })), shape(route(["sonnet"], { override: OPUS, stakes })), stakes);
+  }
+});
+
 // ---- idea-2217 (owner rule 12-11 via Rif3/EFI: "models can self review when caps are met").
 test("2217 roleSpawnProfile: all capped + a non-writer line free -> that line (cross); tierA prefers Opus; Haiku before self", () => {
   const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, records: [models], modelsKnown: opts.known ?? true }, caps: opts.caps ?? CLAUDE_REVIEW_CAPS, ...(opts.override ? { override: opts.override } : {}), ...(opts.stakes ? { stakes: opts.stakes } : {}) });
@@ -1613,7 +1668,7 @@ test("2217 agy weekly window over the line counts as gemini capped (idea-2074 a)
     { id: "codex", status: "exhausted", usedPct: 100 },
     { id: "claude", usedPct: 10 },
   ];
-  const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true });
+  const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true, now: Date.parse("2026-12-12T20:00:00Z") });
   assert.ok(caps.includes("antigravity-cli") && caps.includes("codex"), caps.join(","));
   assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps: [...caps, OPENCODE_GO_POOL, GROK_SUB_POOL] }).mode, "self");
 });
@@ -1732,13 +1787,14 @@ test(
     } finally {
       h2.stop?.();
     }
-    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross); an Opus pin requires Tier A.
+    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross). idea-3382: this owner's authorized Opus pin
+    // passes the Tier A-only model rule and then hits the writer-family rule (Opus is a writer line), so it still waits.
     const h3 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard });
     try {
       await h3.attachPaseo([...agents, { ...implRun("claude", "claude-opus-5-5"), id: "rn-ev-opus", cwd: repo, status: "running" }]);
       await assert.rejects(
         () => h3.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }),
-        { code: "OPUS_REVIEW_TIERA_ONLY" },
+        { code: "REVIEW_WAITS_WRITER_FAMILY" },
       );
       const hk = await h3.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(hk.config.provider, "claude");
@@ -2338,7 +2394,7 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
   try {
     await h.attachPaseo(agents);
     const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
-      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+      labels: LABELS("Review", { stakes: "mechanical" }),
     });
     const { labels } = out;
     assert.equal(labels.stakes, "tierA-security");
@@ -2374,6 +2430,25 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     for (const writer of agents) {
       assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
     }
+    // idea-3162: a caller's delta narrows admission, keeps its range label and never attests the full promise.
+    // idea-3177: only once its base has a recorded PASS on this branch covering the fork..base part.
+    recordVerdict(repo, { tip: evGit(repo, ["rev-parse", "HEAD~1"]), branch: EV_UNIT, base });
+    const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+    });
+    assert.equal(delta.labels.stakes, "tierA-security");
+    assert.equal(delta.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(delta.labels["vs.review-tip"], tip);
+    assert.equal(delta.labels["review-range"], "HEAD~1..HEAD");
+    // rn-3e2c7f16c1ab H1: the hook-only delta stamp survives losing the range label; a full-promise stamp carries none.
+    assert.equal(delta.labels["vs.review-evidence"], "delta");
+    assert.equal(labels["vs.review-evidence"], undefined);
+    assert.equal(evaluateVerdictGate({ agent: { ...delta.config, title: "Review", labels: { ...delta.labels, "review-range": "" } },
+      lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
+    assert.match(delta.config.systemPrompt, /review of the delta .*not a full-promise verdict/);
+    // idea-2999: the spawn text names the full tip SHA as the verdict target.
+    assert.ok(delta.config.systemPrompt.includes(`use the full tip SHA ${tip} as the target`), delta.config.systemPrompt);
+    assert.match((await run(delta.labels, delta.config)).err, /full-promise/);
   } finally { h.stop?.(); }
 }));
 
@@ -2434,6 +2509,9 @@ test("W3: a post-merge review uses the full fork and rejects a narrowed range", 
     assert.equal(out.labels["vs.review-writers"], "claude+gemini");
     assert.equal(out.labels.reviewRange, undefined);
     await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    // Solid62 M2: the hook-only delta evidence stamp is never Tier A, even with a full-fork base/tip stamp.
+    await assert.rejects(() => verifyReview(repo, tip, { ...out.config, labels: { ...out.labels, "vs.review-evidence": "delta" } },
+      async () => agents), /full-promise review/);
     const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
     await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
     await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
@@ -2464,6 +2542,8 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
   evCommit(repo, "file-lock.ts", EV_T0 + 5 * EV_MIN);
   evGit(repo, ["checkout", "-q", EV_UNIT]);
   evGit(repo, ["merge", "-q", "--no-ff", "-m", "fold side branch", "unit-side"], EV_T0 + 30 * EV_MIN);
+  // idea-3177: the delta narrows only on a recorded PASS of its base for this branch, reviewed from the fork.
+  recordVerdict(repo, { tip: evGit(repo, ["rev-parse", "HEAD~1"]), branch: EV_UNIT, base: evGit(repo, ["rev-parse", "master"]) });
   const h = harness();
   try {
     await h.attachPaseo(agents);
@@ -2472,7 +2552,9 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
     });
     assert.equal(result.labels.stakes, "tierA-invariant");
     assert.equal(result.labels["vs.review-writers"], "claude+gemini");
-    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    // idea-3162: the delta HEAD~1..HEAD (merge + side parent) narrows admission; its range label stays.
+    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(result.labels["review-base"], "HEAD~1");
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
   } finally { h.stop?.(); }
 }));
@@ -2987,11 +3069,13 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
         /verifiable full branch base/,
       );
     }
+    // idea-3382: the owner's authorized Opus pin passes the Tier A-only model rule; Claude wrote this tip, so writer
+    // independence still refuses it.
     await assert.rejects(
       () => h.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, {
         labels: LABELS("UX Review", { stakes: "normal", reviewRange: range, [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-opus-5-5" }),
       }),
-      { code: "OPUS_REVIEW_TIERA_ONLY" },
+      { code: "REVIEW_WAITS_WRITER_FAMILY" },
     );
     await assert.rejects(
       () => verifyReview(repo, tip, { ...uxOut.config, labels: uxOut.labels }, async () => []),

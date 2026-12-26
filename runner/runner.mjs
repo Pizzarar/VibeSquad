@@ -621,6 +621,14 @@ export function bgWakeText(work) {
   const cmds = work.map((w) => String(w.cmd ?? w.name ?? '').trim().slice(-120)).filter(Boolean).join('; ');
   return `[VibeSquad runtime] Background work you started before your turn ended (${cmds || 'a shell'}) has finished. Read its output (task output / log file; do not rerun it unless the output is gone) and continue your task. If you were waiting on it to finish your work, report your result now.`;
 }
+// u8-followups M2: what a live successor lead reads when a background shell started by its retired predecessor finishes.
+export function bgWakeRelayText(predecessorId, work, predecessorTitle = null) {
+  const cmds = (Array.isArray(work) ? work : []).map((w) => String(w.cmd ?? w.name ?? '').trim().slice(-120)).filter(Boolean).join('; ');
+  const who = predecessorTitle ? `${predecessorTitle} (${predecessorId})` : predecessorId;
+  return `[VibeSquad runtime] Background work started by your retired predecessor ${who} (${cmds || 'a shell'}) has finished. Check its output (task output / log file) if it is still relevant to your lane.`;
+}
+// u8-followups M1: upper bound on how long a vs.swap-if-idle swap can stay in-flight without retiring its predecessor.
+export const DEFAULT_SWAP_IN_FLIGHT_MAX_MS = 60_000;
 // idea-312: what a held agent reads after a forced park stopped the background work it ended its turn on ('room': the live
 // cap needed its slot past the yield age; 'max': the hard max hold). The tree kill may miss detached children, so the work
 // may or may not have finished: the agent checks its output before rerunning, and reruns in the foreground (a live turn is
@@ -756,7 +764,7 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, capPollIntervalMs = capPollIntervalFromEnv(), now = Date.now, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
+  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, capPollIntervalMs = capPollIntervalFromEnv(), now = Date.now, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, swapInFlightMaxMs = DEFAULT_SWAP_IN_FLIGHT_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
     // The runner may be launched with --home independent of VIBESQUAD_HOME.
     this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
@@ -825,6 +833,7 @@ export class Runner {
     this.parkHoldSlowAfterMs = parkHoldSlowAfterMs;
     this.parkHoldSlowPollMs = Math.max(parkHoldPollMs, parkHoldSlowPollMs);
     this.criticalToolHoldMaxMs = Number.isFinite(criticalToolHoldMaxMs) && criticalToolHoldMaxMs >= 0 ? criticalToolHoldMaxMs : DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS;
+    this.swapInFlightMaxMs = Number.isFinite(swapInFlightMaxMs) && swapInFlightMaxMs >= 0 ? swapInFlightMaxMs : DEFAULT_SWAP_IN_FLIGHT_MAX_MS;
     this.bgProbe = bgProbe === undefined ? createBackgroundProbe() : bgProbe; // (pid) -> Promise<[{ pid, name, cmd }]>: background shells under an agent's CLI; null = no hold
     // (pid) -> bool: the held reality check (heldIds). Real pids only: a test that fakes the probe's pids fakes this too, or
     // gets no check (its fake pids are not real processes).
@@ -1253,7 +1262,7 @@ export class Runner {
       this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
       this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
-    if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, id);
+    if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
@@ -1568,6 +1577,7 @@ export class Runner {
         } catch { /* limits are best-effort */ }
       }
       else if (type === 'turn_done') {
+        this._clearSwapForSuccessor(id);
         const canonical = adapterProvider(provider);
         this._triggerUsagePoll(canonical, id);
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
@@ -1578,6 +1588,7 @@ export class Runner {
       // the agent is idle (no turn left to end and re-arm) would leave it unparked forever, so re-arm when the last one clears.
       if (permResolved && !turnEnded && entry.inflight === 0 && entry.turns >= 1 && this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
       if (turnEnded) { // after the idle is logged, so a queued follow-up for this same agent logs its running after it
+        this._clearSwapForSuccessor(id);
         if (entry.archiveWhenIdle) this._stopKeepingSession(id, entry); // archived mid-turn: stop now (any prompts still queued in the child are moot)
         else this._scheduleParkAfterTurn(id, entry);
         this._pump(); // a turn slot just freed
@@ -1587,6 +1598,7 @@ export class Runner {
       entry.handle = this.adapters[provider].start({
         id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
+          this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';
           entry.inflight = 0;
@@ -1613,6 +1625,7 @@ export class Runner {
       });
       if (entry.killOnStart) { try { entry.handle?.kill?.(); } catch { /* best effort */ } }
     } catch (err) {
+      this._clearSwapForSuccessor(id);
       if (this.live.get(id) === entry) this.live.delete(id);
       if (resume) this.store.append(id, 'error', { message: err.message }); // a failed resume must not end the agent: _failJob re-parks it
       else this.store.append(id, 'exit', { code: null, error: err.message });
@@ -2104,19 +2117,44 @@ export class Runner {
   // turn starts (drain hook in-turn, _drainRefusesHold at its end). A send that throws falls back to the old park.
   _wakeAfterBackground(id, entry) {
     const work = entry.heldWork;
+    const resolved = this._resolveRetiredLeadTarget(id);
     // M1: while a swap is in flight (predecessor not yet retired), defer the bg-wake instead of dropping it so an
     // abandoned swap (e.g. tab closed before retirement) never loses the old lead's background-shell wake.
-    if (this._resolveRetiredLeadTarget(id).inSwap) {
+    // Bounded by swapInFlightMaxMs via _resolveRetiredLeadTarget so polling terminates cleanly.
+    if (resolved.inSwap) {
       clearTimeout(entry.parkTimer);
+      const baseDelay = this.parkGraceMs > 0 ? Math.min(250, this.parkGraceMs) : 250;
+      const delay = Number.isFinite(resolved.swapRemainingMs) ? Math.min(baseDelay, Math.max(10, resolved.swapRemainingMs)) : baseDelay;
       entry.parkTimer = setTimeout(() => {
         entry.parkTimer = null;
         if (this._shutDown || this.live.get(id) !== entry || !entry.heldWork) return;
         this._wakeAfterBackground(id, entry);
-      }, Math.min(250, this.parkGraceMs));
+      }, delay);
       entry.parkTimer.unref?.();
       return;
     }
+    clearTimeout(entry.parkTimer);
+    entry.parkTimer = null;
     entry.heldWork = null;
+    // u8-followups M2: if this lead was retired while holding background work, relay the completion notice to its live
+    // successor instead of only logging RETIRED_BG_WAKE and dropping it. Degrade safely if no live successor exists.
+    if (resolved.retired) {
+      if (resolved.targetId) {
+        let predTitle = null;
+        try { predTitle = this.status(id)?.meta?.title ?? null; } catch { /* best effort */ }
+        this.store.append(id, 'bg-wake', { work, relayedTo: resolved.targetId });
+        try {
+          this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake' });
+        } catch (err) {
+          try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
+        }
+      } else {
+        try { this.store.append(id, 'error', { message: `bg-wake: retired lead ${id} has no live successor; dropping background completion` }); } catch { /* log gone */ }
+      }
+      if (this.live.get(id) === entry && this._parkable(entry)) this.park(id);
+      this._pump();
+      return;
+    }
     this.store.append(id, 'bg-wake', { work });
     try { this.send(id, bgWakeText(work), { origin: 'bg-wake' }); this._pump(); } catch (err) { // pump: a wake queued behind a turn cap leaves this agent idle-parkable, so a job waiting for room may now fit
       try { this.store.append(id, 'error', { message: `bg-wake: ${err.message}` }); } catch { /* log gone */ }
@@ -2132,6 +2170,7 @@ export class Runner {
     if (!entry.sessionId || !this.adapters[entry.provider]?.canPark) throw new Error(`agent ${id} cannot be parked`);
     entry.parked = true;
     clearTimeout(entry.parkTimer);
+    entry.parkTimer = null;
     this._clearArchive(entry);
     this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null });
     // idea-868: a park that only frees the live slot of an agent whose next prompt waits in the queue (_makeRoom) is tagged
@@ -2819,6 +2858,13 @@ export class Runner {
   // opts.steerOnly: see _sendSteerOnly (never starts, resumes or queues a turn; returns { queued: false, delivered, reason? }).
   // idea-2491: when `id` is a retired lead (former-lead / old-lead / retired / old), walk its handoff-successor chain
   // (cycle-guarded, same Squad + lane) and fall back to any live lead in the same (team, lane).
+  _clearSwapForSuccessor(successorId) {
+    if (!this._swapInFlight?.size) return;
+    for (const [predId, swap] of this._swapInFlight) {
+      if (swap?.successorId === successorId) this._swapInFlight.delete(predId);
+    }
+  }
+
   _resolveRetiredLeadTarget(id) {
     if (!this.store.exists(id)) return { retired: false };
     let st = null;
@@ -2843,15 +2889,26 @@ export class Runner {
     if (retired) {
       this._swapInFlight?.delete(id);
     } else {
-      // idea-3233 (M1): between vs.swap-if-idle successor spawn and predecessor retirement, a swap is only in-flight
-      // while the successor is still live and booting (queued/starting/running). Once the successor finishes booting
-      // without retiring the predecessor (e.g. tab closed) or enters error/exited/archived, the in-flight mark ends.
-      const swapSucc = this._swapInFlight?.get(id);
-      if (!swapSucc) return { retired: false, inSwap: false };
+      // idea-3233 / u8-followups (M1): between vs.swap-if-idle successor spawn and predecessor retirement, a swap is only
+      // in-flight while the successor is still live and booting its first turn, and within swapInFlightMaxMs. Once the
+      // successor finishes its first turn (turn_done/idle), exceeds swapInFlightMaxMs, or enters error/exited/archived,
+      // the in-flight mark ends permanently so routing never flips on later turns and bg-wake polling terminates cleanly.
+      const swap = this._swapInFlight?.get(id);
+      if (!swap) return { retired: false, inSwap: false };
+      const swapSucc = swap.successorId;
+      const elapsed = this._now() - swap.startedAt;
+      if (elapsed >= this.swapInFlightMaxMs) {
+        this._swapInFlight.delete(id);
+        return { retired: false, inSwap: false };
+      }
       let succSt = null;
       try { succSt = this.store.exists(swapSucc) ? this.status(swapSucc) : null; } catch { succSt = null; }
-      const succBooting = succSt && (succSt.status === 'queued' || succSt.status === 'starting' || succSt.status === 'running');
-      if (isLiveLead(succSt) && succBooting) return { retired: true, inSwap: true, targetId: swapSucc, autoArchived: false, revived: false };
+      const succLive = this.live.get(swapSucc);
+      const succBooting = succSt && (succSt.status === 'queued' || succSt.status === 'starting' || succSt.status === 'running') && (succLive?.turns ?? 0) === 0;
+      if (isLiveLead(succSt) && succBooting) {
+        const swapRemainingMs = Math.max(0, this.swapInFlightMaxMs - elapsed);
+        return { retired: true, inSwap: true, targetId: swapSucc, swapRemainingMs, autoArchived: false, revived: false };
+      }
       this._swapInFlight.delete(id);
       return { retired: false, inSwap: false };
     }

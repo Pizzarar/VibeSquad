@@ -10,7 +10,7 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
 import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
-import { REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
+import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -20,7 +20,7 @@ export const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 const LOG_DIRS = ["agents", "agents-archive"];
 const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
 const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
-const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+export const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
 const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 const GIT_TIMEOUT_MS = 5000;
@@ -200,11 +200,38 @@ export async function loadRunWorktrees(repoCwd, agents) {
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** idea-2841 M1: how long before a commit's time the shell call that made it may have started (pre-commit hooks, slow git). */
+export const COMMIT_CALL_LEAD_MS = 15 * 60 * 1000;
+
+/**
+ * idea-2841 M1: whether a runner log shows a call that may have made a commit at one of `times`: a may-write call that is
+ * not a structured file edit (a shell / opaque call; an Edit or Write tool never commits) starting at most
+ * COMMIT_CALL_LEAD_MS before a time, up to COMMIT_SLACK_AFTER_MS after it. An unparseable log (null activity) = true.
+ */
+function logMayHaveCommitted(text, times) {
+  const act = runActivityFromLog(text);
+  if (!act || !Array.isArray(act.writeMs) || !Array.isArray(act.effectMs)) return true;
+  const edits = [...act.effectMs];
+  const calls = act.writeMs.filter((t) => {
+    const i = edits.indexOf(t);
+    if (i < 0) return true;
+    edits.splice(i, 1);
+    return false;
+  });
+  return times.some((c) => calls.some((t) => t >= c - COMMIT_CALL_LEAD_MS && t <= c + COMMIT_SLACK_AFTER_MS));
+}
+
 /**
  * idea-2840: whether a run's own runner log names any of `names` (a branch, or a worktree on it) as a whole token: true /
  * false, or null when the log is missing, too big or unreadable (cannot tell). Used only for runs whose worktree is gone.
+ * idea-2841 M1: with `times` (the in-scope own commit times inside the run's lifetime), a log that never names the branch
+ * is false only when it also shows no call that may have made one of those commits (logMayHaveCommitted); else null, so
+ * the run stays an extra writer: a candidate's overlapping lifetime must never hide an untraced committer.
+ * @param {string} id
+ * @param {string[]} names
+ * @param {{ home?: string, maxBytes?: number, times?: number[] | null }} [opts]
  */
-export async function runLogNamesBranch(id, names, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+export async function runLogNamesBranch(id, names, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES, times = null } = {}) {
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
   const want = [...new Set((names ?? []).map((n) => String(n ?? "").trim()).filter(Boolean))];
   for (const dir of LOG_DIRS) {
@@ -218,8 +245,10 @@ export async function runLogNamesBranch(id, names, { home = runnerHome(), maxByt
     } catch {
       continue;
     }
-    if (!want.length) return false;
-    return new RegExp(`(?<![\\w.-])(?:${want.map(escapeRe).join("|")})(?![\\w-])`, "i").test(text);
+    const named = want.length > 0 && new RegExp(`(?<![\\w.-])(?:${want.map(escapeRe).join("|")})(?![\\w-])`, "i").test(text);
+    if (named) return true;
+    if (Array.isArray(times) && times.length && logMayHaveCommitted(text, times)) return null;
+    return false;
   }
   return null;
 }

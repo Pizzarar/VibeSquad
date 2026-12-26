@@ -55,7 +55,7 @@ test("hub chat keeps promise controls in the header and opens captured proposals
   const lane = { stage: "exploring", hasAuthorizedPromise: false };
   const routes = async (route) => {
     const { pathname } = new URL(route.request().url());
-    if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "full" } });
+    if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
     if (pathname === "/__vibesquad/proposals/stages") {
       return route.fulfill({ json: { stages: { efi: { efi: lane }, vibesquad: { riffbot: lane } } } });
     }

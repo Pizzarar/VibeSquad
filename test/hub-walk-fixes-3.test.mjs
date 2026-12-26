@@ -131,7 +131,7 @@ function baseRoutes(teamsHandler) {
       profiles: [{ name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-sonnet", modeId: "accept-edits", thinkingOptionId: "high", notes: "" }],
     } })],
     ["**/__vibesquad/devices*", route => route.fulfill({ json: { ok: true, devices: [], pending: [] } })],
-    ["**/__vibesquad/pair*", route => route.fulfill({ json: { ok: true, code: "123456", expiresAt: NOW + 300_000, urls: { lan: "https://192.168.1.5:4180", mesh: "https://mesh:4180", ca: "https://192.168.1.5:4180/ca.crt", setup: "https://192.168.1.5:4180/setup.exe" }, lanIp: "192.168.1.5", host: "mesh", port: 4180, fingerprint: { short: "ABCD1234", full: "ABCD1234" } } })],
+    ["**/__vibesquad/pair/**", route => route.fulfill({ json: { ok: true, code: "123456", expiresAt: NOW + 300_000, urls: { lan: "https://192.168.1.5:4180", mesh: "https://mesh:4180", ca: "https://192.168.1.5:4180/ca.crt", setup: "https://192.168.1.5:4180/setup.exe" }, lanIp: "192.168.1.5", host: "mesh", port: 4180, fingerprint: { short: "ABCD1234", full: "ABCD1234" } } })],
     ["**/__vibesquad/conference*", route => route.fulfill({ json: { ok: true, rooms: [] } })],
   ];
 }

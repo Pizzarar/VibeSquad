@@ -1,0 +1,100 @@
+// idea-3556 / 3193 / 3710 / 3627 / 3558 / 3220: one table of verdict lines and what the gate makes of each.
+// Hard limit under test: a FAIL, an unclear line or a contradictory line never becomes a PASS.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { CONTRADICTORY_PASS_TAG, digestVerdictText, entryVerdict, evaluateVerdictGate, failureVerdictLine, reviewVerdict } from "../server/verdict.mjs";
+
+const TIP = "abc1234def5678abc1234def5678abc1234def5";
+const OTHER = "fff1234def5678abc1234def5678abc1234def5";
+const reviewer = { id: "rn-t", title: "Review", labels: { profile: "Review" } };
+const gate = (text) => evaluateVerdictGate({ agent: reviewer, lastMessage: text, tip: TIP });
+
+// [name, message, expected gate code: pass | fail | none, reason substring?]
+const TABLE = [
+  ["plain PASS", "PASS 0/0/1 abc1234", "pass"],
+  ["plain FAIL", "FAIL 1/0/0 abc1234", "fail"],
+  // 3556: four fields are critical/high/medium/low.
+  ["4-field PASS, no crit/high", "PASS 0/0/3/0 abc1234", "pass"],
+  ["4-field PASS with 3 high is contradictory", "PASS 0/3/3/0 abc1234", "none", "contradictory"],
+  ["4-field PASS with a critical is contradictory", "PASS 1/0/0/0 abc1234", "none", "contradictory"],
+  ["3-field PASS with a high is contradictory", "PASS 1/0/0 abc1234", "none", "contradictory"],
+  ["4-field FAIL", "FAIL 0/2/0/0 abc1234", "fail"],
+  // 3193: `<short> <full>` of the same commit.
+  ["short + full twin", `PASS 0/0/1 abc1234 ${TIP}`, "pass"],
+  ["short + full twin, bold", `**PASS 0/0/1 abc1234 ${TIP}**`, "pass"],
+  ["twin of a different commit", `PASS 0/0/1 abc1234 ${OTHER}`, "none", "contradictory"],
+  ["twin that is a different tip than the branch", `PASS 0/0/1 fff1234 ${OTHER}`, "stale"],
+  ["twin after a range", `PASS 0/0/0 1111111..abc1234 ${TIP}`, "none"],
+  ["twin line beside the full line", `PASS 0/0/1 abc1234 ${TIP}\nPASS 0/0/1 ${TIP}`, "pass"],
+  ["FAIL with a mismatched twin still fails", `FAIL 0/1/0 abc1234 ${OTHER}`, "fail"],
+  // 3710: a leading label never decides over the nested Verdict line.
+  ["PASS label over nested FAIL", "PASS: Verdict: FAIL 0/1/0 abc1234", "fail"],
+  ["PASS label over nested FAIL, dash", "PASS - FAIL 0/1/0 abc1234", "fail"],
+  ["FAIL label over nested PASS", "FAIL: Verdict: PASS 0/0/0 abc1234", "none"],
+  ["FAIL label over nested PASS beside a real PASS", "PASS 0/0/0 abc1234\nFAIL: Verdict: PASS 0/0/0 abc1234", "none"],
+  ["PASS label over nested PASS is not a verdict", "PASS: Verdict: PASS 0/0/0 abc1234", "none"],
+  ["PASS label over untyped nested FAIL blocks a PASS", "PASS 0/0/0 abc1234\nPASS: Verdict: FAIL, see H1", "none"],
+  // 3627 / 3558: markdown leads, the same for PASS and FAIL.
+  ["list dash PASS", "- PASS 0/0/0 abc1234", "pass"],
+  ["heading PASS", "## PASS 0/0/0 abc1234", "pass"],
+  ["bold Verdict label PASS", "**Verdict:** PASS 0/0/0 abc1234", "pass"],
+  ["list + bold label PASS", "- **Verdict:** PASS 0/0/0 abc1234", "pass"],
+  ["list dash FAIL", "- FAIL 0/1/0 abc1234", "fail"],
+  ["heading FAIL", "## FAIL 0/1/0 abc1234", "fail"],
+  ["bold Verdict label FAIL", "**Verdict:** FAIL 0/1/0 abc1234", "fail"],
+  ["list FAIL beats a PASS", "- FAIL 0/1/0 abc1234\nPASS 0/0/0 abc1234", "fail"],
+  ["heading FAIL beats a PASS", "PASS 0/0/0 abc1234\n### FAIL 0/1/0 abc1234", "fail"],
+  ["numbered FAIL beats a PASS", "PASS 0/0/0 abc1234\n1. FAIL 0/1/0 abc1234", "fail"],
+  ["a quoted earlier FAIL round does not block (idea-2804)", "> FAIL 0/1/0 1111111\nPASS 0/0/0 abc1234", "pass"],
+  ["a quoted PASS is not a verdict", "> PASS 0/0/0 abc1234", "none"],
+  ["tipless list FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- FAIL 0/1/0", "none"],
+  ["bold-label tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- **Verdict:** FAIL (see H1)", "none"],
+  ["list key=value FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- FAIL crit=0 major=1", "none"],
+  // Solid62 M3: a markdown lead before a colon-less `Verdict FAIL` is a FAIL attempt too.
+  ["list colon-less Verdict key=value FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- Verdict FAIL crit=0 major=1", "none"],
+  ["list colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- Verdict FAIL 0/1/0", "none"],
+  ["heading colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n## Verdict FAIL 0/1/0", "none"],
+  ["list bold colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- **Verdict** FAIL 0/1/0", "none"],
+  ["bold colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n**Verdict** FAIL 0/1/0", "none"],
+  ["numbered colon-less Verdict FAIL blocks a PASS", "PASS 0/0/0 abc1234\n1. Verdict FAIL 0/1/0", "none"],
+  ["list colon-less Verdict FAIL in prose is prose", "PASS 0/0/0 abc1234\n- Verdict FAIL is not warranted here", "pass"],
+  ["a bulleted fail count in prose is prose", "PASS 0/0/0 abc1234\n- fail 3 times before the retry", "pass"],
+  ["a fail-closed findings bullet is prose", "PASS 0/0/0 abc1234\n- fail-closed when the base is missing", "pass"],
+  ["a bulleted FAIL word in prose is prose", "PASS 0/0/0 abc1234\n- FAIL paths are covered by the new test", "pass"],
+  // 3220: glued to prose.
+  ["glued PASS stays no verdict", "...the last assertion.PASS 0/1/1 abc1234", "none"],
+  ["glued FAIL blocks a PASS", "PASS 0/0/0 abc1234\n...the last assertion.FAIL 0/1/1 abc1234", "none"],
+  // Quoted / mixed.
+  ["two PASS lines that disagree", "PASS 0/0/0 abc1234\nPASS 0/0/1 abc1234", "none"],
+  ["inline-code PASS", "`PASS 0/0/0 abc1234`", "none"],
+  ["Bug66 UX line", "Verdict: PASS (abc1234): no critical or major findings open", "none"],
+];
+
+const CODE = { pass: 0, fail: 1, none: 2, stale: 3 };
+
+for (const [name, text, want, reason] of TABLE) {
+  test(`verdict table: ${name}`, () => {
+    const g = gate(text);
+    assert.equal(g.code, CODE[want], `${JSON.stringify(text)} -> ${g.reason}`);
+    if (reason) assert.match(g.reason, new RegExp(reason));
+    if (want !== "pass") assert.notEqual(reviewVerdict(text)?.verdict === "PASS" && g.ok, true);
+  });
+}
+
+test("3193: the gate and the digest agree on the twin's full sha", () => {
+  const line = `PASS 0/0/1 abc1234 ${TIP}`;
+  assert.equal(reviewVerdict(line).sha, TIP);
+  const d = digestVerdictText({ workerText: line, digestText: "ok", reviewer: true, profile: "Review" });
+  assert.ok(d.text.startsWith(`${line} reviewer=Review`), d.text);
+  const e = entryVerdict({ type: "done", verdict: { reviewer: "rn-t", line } });
+  assert.equal(e.hash, TIP);
+  // A tip the twin does not name stays stale.
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage: line, tip: OTHER }).code, CODE.stale);
+});
+
+test("3556: a contradictory PASS digests as contradictory, never as a PASS", () => {
+  const d = digestVerdictText({ workerText: "PASS 0/3/3/0 abc1234", digestText: "PASS looks fine", reviewer: true });
+  assert.equal(d.noVerdict, true);
+  assert.ok(d.text.startsWith(`NO-VERDICT: ${CONTRADICTORY_PASS_TAG}`), d.text);
+  assert.equal(failureVerdictLine("PASS 0/3/3/0 abc1234"), "PASS 0/3/3/0 abc1234");
+});

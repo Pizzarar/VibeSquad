@@ -356,6 +356,9 @@ test("verifyReview, verifyPairReview and vs verdict <id1> <id2> enforce full pai
     // Delta base label fails.
     const deltaCla = { ...cla, labels: { ...cla.labels, "review-base": fx.mid } };
     await assert.rejects(() => verifyPairReview(fx.repo, fx.tip, [{ id: deltaCla.id, agent: deltaCla, reviewed: fx.tip }, { id: gem.id, agent: gem, reviewed: fx.tip }], loadAgents), /full-range/);
+    // Solid62 M2: the hook-only delta evidence stamp alone (no range label left) also fails.
+    const stampedDelta = { ...cla, labels: { ...cla.labels, "vs.review-evidence": "delta" } };
+    await assert.rejects(() => verifyPairReview(fx.repo, fx.tip, [{ id: stampedDelta.id, agent: stampedDelta, reviewed: fx.tip }, { id: gem.id, agent: gem, reviewed: fx.tip }], loadAgents), /full-range/);
 
     // CLI `vs verdict <id1> <id2> --branch unit-pair --cwd <repo>`
     const runCli = async (ids, msgs) => {

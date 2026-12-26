@@ -44,14 +44,14 @@ const NOW = Date.parse("2026-11-25T16:00:00.000Z");
 const MIN = 60_000;
 const iso = (ms) => new Date(ms).toISOString();
 
-const limitRow = (provider, usedPct, { window = "5h", ageMs = 2 * MIN, resetInMs = 3 * 3600_000, checkedAgeMs } = {}) => ({
+const limitRow = (provider, usedPct, { window = "5h", ageMs = 2 * MIN, resetInMs = 3 * 3600_000, checkedAgeMs, now = NOW } = {}) => ({
   provider,
   window,
   usedPct,
-  resetsAt: resetInMs === null ? null : iso(NOW + resetInMs),
+  resetsAt: resetInMs === null ? null : iso(now + resetInMs),
   source: "provider",
-  at: iso(NOW - ageMs),
-  checkedAt: iso(NOW - (checkedAgeMs ?? ageMs)),
+  at: iso(now - ageMs),
+  checkedAt: iso(now - (checkedAgeMs ?? ageMs)),
 });
 
 function withEnv(fn, profiles = USER_PROFILES, roles) {
@@ -147,8 +147,10 @@ test(
     assert.equal(AGY_CLAUDE_FAILOVER_THRESHOLD, 85);
     for (const pct of [85, 92]) {
       const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", pct)], { now: NOW });
-      assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, true, `pct=${pct}`);
-      const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
+      assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u, undefined, { now: NOW }).overQuota, true, `pct=${pct}`);
+      const liveNow = Date.now();
+      const uLive = usageFromLimits([limitRow("antigravity-cli/claude-gpt", pct, { now: liveNow })], { now: liveNow });
+      const h = harness({ usageProviders: uLive, cappedProviders: { [A]: { capped: true }, codex: { capped: true } } });
       try {
         const out = await h.spawn({ provider: C }, { labels: LABELS("Planner") });
         assert.equal(out.config.provider, C, `pct=${pct}`);
@@ -167,9 +169,11 @@ test(
   "R10-3: claude-gpt 99% never caps Gemini spawns, and Gemini 99% never caps agy-claude",
   withEnv(async () => {
     const poolHot = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 99)], { now: NOW });
-    assert.equal(isProviderOverQuota(A, poolHot).overQuota, false);
-    assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, poolHot).overQuota, true);
-    const hPoolHot = harness({ usageProviders: poolHot });
+    assert.equal(isProviderOverQuota(A, poolHot, undefined, { now: NOW }).overQuota, false);
+    assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, poolHot, undefined, { now: NOW }).overQuota, true);
+    const liveNow = Date.now();
+    const poolHotLive = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 99, { now: liveNow })], { now: liveNow });
+    const hPoolHot = harness({ usageProviders: poolHotLive });
     try {
       const rev = await hPoolHot.spawn({ provider: C }, { labels: LABELS("Review", { writer: "claude", "vs.profile-derived": "provider" }) });
       assert.equal(rev.config.provider, A);
@@ -179,9 +183,10 @@ test(
     }
 
     const geminiHot = usageFromLimits([limitRow(A, 99)], { now: NOW });
-    assert.equal(isProviderOverQuota(A, geminiHot).overQuota, true);
-    assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, geminiHot).overQuota, false);
-    const hGemHot = harness({ usageProviders: geminiHot, cappedProviders: { codex: { capped: true } } });
+    assert.equal(isProviderOverQuota(A, geminiHot, undefined, { now: NOW }).overQuota, true);
+    assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, geminiHot, undefined, { now: NOW }).overQuota, false);
+    const geminiHotLive = usageFromLimits([limitRow(A, 99, { now: liveNow })], { now: liveNow });
+    const hGemHot = harness({ usageProviders: geminiHotLive, cappedProviders: { codex: { capped: true } } });
     try {
       const plan = await hGemHot.spawn({ provider: C }, { labels: LABELS("Planner") });
       assert.equal(plan.config.provider, A);

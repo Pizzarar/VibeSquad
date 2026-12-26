@@ -16,7 +16,7 @@
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, isModelCap, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { CROSS_LABEL, isReviewerAgent, parseCrossStamp } from "./verdict.mjs";
 import { isGitWriteLongOption } from "../runner/git-guard.mjs";
@@ -318,9 +318,10 @@ function recordWindow(a) {
  *     have switched branch);
  *   - worktree gone or unreadable (fail closed): a writer run of this repo's sanctuary whose lifetime holds an in-scope
  *     own commit's time (or is unknown) is a candidate when its own runner log names the branch or a worktree on it
- *     (`namesBranch(run, names)` true), and an `extra` writer when that log cannot be read (null): it counts as a writer
- *     but never explains a commit, so an unrecorded committer is never hidden behind it. A readable log that never names
- *     the branch drops it (the run never touched the branch).
+ *     (`namesBranch(run, names, { times })` true), and an `extra` writer when that log cannot be read (null): it counts as
+ *     a writer but never explains a commit, so an unrecorded committer is never hidden behind it. A readable log that never
+ *     names the branch drops it only when (idea-2841 M1) it shows no call that may have made an in-scope commit at `times`
+ *     (the commit times inside its lifetime); otherwise namesBranch returns null and it stays an extra.
  * Returns { runs: candidates (the given runs first), extras }.
  */
 export async function widenBranchRuns({ runs = [], names = [], agents = [], worktrees = null, commits = [], namesBranch = null } = {}) {
@@ -346,10 +347,12 @@ export async function widenBranchRuns({ runs = [], names = [], agents = [], work
       continue;
     }
     const w = recordWindow(a);
-    if (w && !times.some((t) => t >= w[0] && t <= w[1])) continue;
+    const inside = w ? times.filter((t) => t >= w[0] && t <= w[1]) : times;
+    if (w && !inside.length) continue;
     let named = null;
     try {
-      named = typeof namesBranch === "function" ? await namesBranch(a, [...logNames]) : null;
+      // idea-2841 M1: the commit times it may have made, so a silent log drops the run only when it shows no commit call.
+      named = typeof namesBranch === "function" ? await namesBranch(a, [...logNames], { times: inside }) : null;
     } catch {
       named = null;
     }
@@ -1141,7 +1144,7 @@ function capRouteFamilies(caps) {
   const out = new Set();
   for (const c of list) {
     const raw = clean(String(c ?? "")).toLowerCase();
-    if (!raw) continue;
+    if (!raw || isModelCap(raw)) continue;
     out.add(capAliasRoute(raw) || normalizeProviderFamily(raw) || raw);
   }
   return out;
@@ -1193,10 +1196,10 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
  * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
  * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
- * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, pinAuthorized?: boolean, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self" | "waived", family: string}}
  */
-export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
+export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", pinAuthorized = false, ...pre } = {}) {
   const fam = canonicalFamily(family);
   const blocker = crossLineBlocker({ ...pre, family: fam, stakes });
   const reviewer = fam ? familyModelKeyOf(fam, reviewerModel) : "";
@@ -1204,7 +1207,9 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
-  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && reviewModelRequiresTierA(reviewerModel, stakes)) {
+  // idea-3382: `pinAuthorized` = the spawn hook's own reviewOverrideGrant covers this exact pinned model (spawn-route
+  // reviewPinCovers); never a label. It lifts only this tierA-only line rule; the line rules below still apply.
+  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && !pinAuthorized && reviewModelRequiresTierA(reviewerModel, stakes)) {
     return no(MODEL_FAMILIES[fam].tierAOnlyReviewReason ?? "reviewer-model-tierA-only");
   }
   const { lines: familyLineIds, tierAArms } = familyLines(fam);
@@ -1381,7 +1386,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null, loadPromiseContext?: (() => Promise<Record<string, any> | null>) | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null, loadPromiseContext?: (() => Promise<Record<string, any> | null>) | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[], opts?: {times?: number[]}) => Promise<boolean | null>) | null}} [opts]
  * idea-2840: `runWorktrees` (loadRunWorktrees) widens a branch's runs by worktree git state; `namesBranch` (runLogNamesBranch)
  * judges a run whose worktree is gone.
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up

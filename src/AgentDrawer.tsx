@@ -11,6 +11,7 @@ import { findPinForAgent } from "./PinIdeas";
 import { isHubPin } from "./pins";
 import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
 import { canDismissPinnedAnswer, chatAskDismissKey, scopedChatAskId } from "./decisionLogic";
+import { decisionApplyProposal } from "./proposalChatLogic";
 import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
@@ -244,6 +245,16 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
   const chatDecisions = useChatDecisions(agent.id, entries, true);
   const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [chatAskDismissKey(offer.id, offer.sourceRef), offer.answered])), [chatDecisions]);
+  const showStickyDecisions = stickyDecisions && !decisionsInRail;
+  const stickyOffers = useMemo(
+    () => (showStickyDecisions ? chatDecisions.filter(offer => !offer.answered && !(phoneChat && offer.kind !== "answer" && decisionApplyProposal(offer))) : []),
+    [showStickyDecisions, chatDecisions, phoneChat],
+  );
+  const stickyOfferKeys = useMemo(
+    () => new Set(stickyOffers.map(offer => chatAskDismissKey(offer.id, offer.sourceRef))),
+    [stickyOffers],
+  );
+  const showPinnedDecision = Boolean(pinnedDecision && !(phoneChat && pinnedDecision.kind !== "answer" && decisionApplyProposal(pinnedDecision)));
   useEffect(() => onChatDecisions?.(agent.id, chatDecisions), [agent.id, chatDecisions, onChatDecisions]);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
   const { providers } = useProfiles();
@@ -1037,7 +1048,7 @@ ${draft}`);
   const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
-    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions && !decisionsInRail, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: showStickyDecisions, decisionStates, stickyOfferKeys, pinnedAnswerId: showPinnedDecision && pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       ref={drawerRef}
       className={boringChat ? "drawer boring-drawer" : "drawer"}
@@ -1166,13 +1177,14 @@ ${draft}`);
 
       {!boringChat && permCards}
 
-      {stickyDecisions && !decisionsInRail && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered)} focus={decisionFocus} />}
-      {pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
+      {showStickyDecisions && <DecisionStickyStack agentId={agent.id} offers={stickyOffers} focus={decisionFocus} />}
+      {showPinnedDecision && pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">
         {boringChat ? (
           <div className="boring-convo-col">
             {permCards?.length ? <div className="boring-perm-stack">{permCards}</div> : null}
+            <PermStackScrollCue count={permCards?.length ?? 0} />
             {timelineEl}
             {contextAnswerForm}
           </div>
@@ -1283,3 +1295,49 @@ ${draft}`);
     </ChatDecisionContext.Provider>
   );
 });
+
+/** Shows a bottom fade and scroll button while .boring-perm-stack has cards clipped below the fold. */
+function PermStackScrollCue({ count }: { count: number }) {
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+
+  useEffect(() => {
+    const stack = count > 0 ? (anchorRef.current?.previousElementSibling as HTMLElement | null) : null;
+    if (!stack || !stack.classList.contains("boring-perm-stack")) {
+      setMore(false);
+      return;
+    }
+    const update = () => setMore(stack.scrollHeight - stack.clientHeight - stack.scrollTop > 4);
+    update();
+    const raf = requestAnimationFrame(update);
+    stack.addEventListener("scroll", update, { passive: true });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    ro?.observe(stack);
+    const mo = typeof MutationObserver === "function" ? new MutationObserver(update) : null;
+    mo?.observe(stack, { childList: true, subtree: true });
+    window.addEventListener("resize", update);
+    return () => {
+      cancelAnimationFrame(raf);
+      stack.removeEventListener("scroll", update);
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [count]);
+
+  const scrollDown = () => {
+    const stack = anchorRef.current?.previousElementSibling as HTMLElement | null;
+    if (!stack) return;
+    stack.scrollBy({ top: Math.max(120, Math.round(stack.clientHeight * 0.8)), behavior: "smooth" });
+  };
+
+  return (
+    <div ref={anchorRef} className="boring-perm-stack-cue" data-testid="boring-perm-stack-cue" hidden={!more}>
+      {more && (
+        <button type="button" onClick={scrollDown} aria-label="Scroll to more pending questions below">
+          More below ↓
+        </button>
+      )}
+    </div>
+  );
+}

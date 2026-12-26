@@ -1914,6 +1914,10 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
     gap: 6px;
   }
 
+  .pv-ask-btn {
+    padding-left: 0;
+  }
+
   /* U5: On phone, scroll the main content and Other promises together so footer never covers the list. */
   .pv-body-scroll {
     overflow-y: auto;
@@ -2030,6 +2034,11 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
     aspect-ratio: 700 / 500;
   }
 
+  /* When radial labels move below the ring at narrow widths, trim the empty top/bottom SVG margin reserved for overlaid labels. */
+  .pv-donut-box:not([data-list-labels="true"]) .pv-donut-svg {
+    margin-block: -9cqw;
+  }
+
   .pv-donut-box[data-list-labels="true"] .pv-donut-svg {
     aspect-ratio: 1 / 1;
   }
@@ -2039,7 +2048,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-center {
-    top: calc(100cqw * (500 / 700) / 2);
+    top: calc(100cqw * (500 / 700) / 2 - 9cqw);
   }
 
   .pv-donut-labels {
@@ -2172,6 +2181,10 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
     flex-wrap: wrap;
     padding: 4px 8px;
     gap: 6px;
+  }
+
+  .pv-ask-btn {
+    padding-left: 0;
   }
 
   .pv-subbar-right {

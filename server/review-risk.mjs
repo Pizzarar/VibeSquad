@@ -1,10 +1,12 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
+import { parseVerdictLine } from "./verdict.mjs";
 
+/** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
   const git = (...args) => defaultGit(cwd, args);
   let tip = expectedTip;
@@ -32,6 +34,26 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
   const scope = await reviewScope(cwd, tip, historicalRef);
+  // idea-3162/3148: admission only. vs verdict (expectedTip) always rechecks the full promise.
+  const delta = expectedTip ? null : await deltaReviewRange(cwd, labels, tip);
+  // idea-3177: narrow only when the range base already has a binding PASS on this branch covering the branch up to it;
+  // otherwise earlier, never-reviewed commits (and their writer families) stay in scope.
+  const narrowed = Boolean(delta && (delta.base !== scope.base || delta.tip !== tip)) &&
+    await basePassCovers(cwd, { base: delta.base, branch, fork: historicalRef ? (await reviewScope(cwd, tip, "")).base : scope.base });
+  if (narrowed) {
+    const range = [`${delta.base}..${delta.tip}`];
+    let names = "";
+    if (elevateOnPaths) {
+      names = await reviewPaths(git, delta.tip, delta.base, range);
+      // A narrower delta never lowers the risk of the branch it sits on (rn-3e2c7f16c1ab H2: landed endpoints too).
+      // rn-6bb883c49166 H1: classify the whole branch, found without the delta base (on a landed branch a later-round base
+      // makes the historical fork check return ""). No fork at all: reviewPaths scans the tip's whole history, never only the delta.
+      const branchScope = historicalRef ? await reviewScope(cwd, tip, "") : scope;
+      names += await reviewPaths(git, tip, branchScope.base, branchScope.range);
+    }
+    const risk = reviewRisk(names ? names.split("\0").filter(Boolean) : [], labels);
+    return { ...risk, base: delta.base, tip: delta.tip, branch, range, narrowed: true };
+  }
   const { base, range } = scope;
   // idea-3148: a landed tip whose fork cannot be proved is judged on the label range only at Review admission. `vs verdict`
   // (expectedTip) keeps the whole-history scan, so a stamped delta base never clears a landed Tier A tip.
@@ -48,12 +70,64 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   return { ...risk, base, tip, branch, range };
 }
 
+/**
+ * idea-3162/3148: the labelled reviewRange base..tip of a branch not yet on origin/master, or null (keep the full-branch
+ * scope). Allowlist: one range value (aliases must agree), both ends resolve to commits, base is a strict ancestor of the
+ * end, and the end is the reviewed branch tip. Writer evidence then covers every commit in the range, merges included,
+ * through promiseWriterEvidence: no commit class is exempt from provenance. A landed tip keeps the reviewScope rules
+ * (idea-3148 a24c10305): there a label base narrows only a non-Tier-A review, never a Tier A one.
+ */
+export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) => defaultGit(cwd, args)) {
+  const values = [...new Set(REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).filter(Boolean))];
+  if (values.length !== 1) return null;
+  const refs = values[0].split("..");
+  if (refs.length > 2 || !refs.every(ref => /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/.test(ref))) return null;
+  const resolve = async ref => (await git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`))?.trim() ?? "";
+  const base = await resolve(refs[0]);
+  const tip = refs.length === 2 ? await resolve(refs[1]) : branchTip;
+  if (![base, tip].every(sha => /^[0-9a-f]{40,64}$/.test(sha)) || base === tip || tip !== branchTip) return null;
+  if (await git("merge-base", "--is-ancestor", base, tip) !== "") return null;
+  // Solid62 M1: a tip already on any upstream mainline (origin/HEAD, origin/master, origin/main) keeps the full scope.
+  for (const ref of UPSTREAM_MAINLINES) {
+    const upstream = await resolve(ref);
+    if (upstream && await git("merge-base", "--is-ancestor", tip, upstream) === "") return null;
+  }
+  return { base, tip };
+}
+
+/**
+ * idea-3177: true only when the newest recorded verdict on exactly `base` (the merge gate's reader, push-guard
+ * recordedVerdicts over this repo's own Squad logs and reviewer runner records) is a PASS recorded for `branch` whose reviewed
+ * base is the branch's `fork` or an ancestor of it (coversStampedBase), so that PASS covers fork..base. A later FAIL, a PASS
+ * for another branch or another tip, a PASS with no readable reviewed base, no provable fork, or any read error: false.
+ */
+export async function basePassCovers(cwd, { base, branch, fork }) {
+  if (!cwd || !branch || !/^[0-9a-f]{40,64}$/.test(String(base ?? "")) || !/^[0-9a-f]{40,64}$/.test(String(fork ?? ""))) return false;
+  try {
+    const guard = await import("./push-guard.mjs");
+    const { loadTeamsRegistry } = await import("./identity.mjs");
+    const squads = await guard.repoSquads({ cwd, teams: loadTeamsRegistry() });
+    if (!squads.length) return false;
+    const recorded = await guard.recordedVerdicts({ tips: [base], home: guard.verdictHome(), squads,
+      resolve: guard.resolveInRepo({ cwd }), tipTime: guard.commitTimeInRepo({ cwd }) });
+    const v = recorded(base);
+    if (v?.verdict !== "PASS" || v.mode === "pair" || v.branch !== branch) return false;
+    const reviewedBase = v.reviewBase || parseVerdictLine(v.line)?.base || "";
+    const from = reviewedBase && /^[0-9a-f]{7,64}$/.test(reviewedBase)
+      ? (await defaultGit(cwd, ["rev-parse", "--verify", "--quiet", `${reviewedBase}^{commit}`]))?.trim() ?? "" : "";
+    return Boolean(from) && from.startsWith(reviewedBase) && await coversStampedBase(cwd, from, fork);
+  } catch {
+    return false;
+  }
+}
+
 async function reviewPaths(git, tip, base, range) {
   let names;
   if (!base) {
     // No mainline to compare against. Include deletions too, never let an
-    // unavailable fork point turn an elevated change into ordinary work.
-    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+    // unavailable fork point turn an elevated change into ordinary work. idea-3177: list merge commits against each
+    // parent too; plain `git log --name-only` shows no paths for merges, so a merge-resolution-only change went unseen.
+    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=separate", tip, "--");
   } else if (range.length > 1) {
     // (A no-fork label range is passed as [^base, tip] so it takes this per-commit path too.)
     // Inspect unit changes relative to clean merges. Combined diffs miss
@@ -224,7 +298,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
   const result = await cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
-    namesBranch: (run, names) => runLogNamesBranch(run.id, names), activityFor: async runs => {
+    namesBranch: (run, names, opts) => runLogNamesBranch(run.id, names, opts), activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
@@ -335,6 +409,17 @@ export function reviewStamp(review, writers) {
 }
 
 /**
+ * idea-3791: the stamped base covers today's recomputed base when it is that base, or a strict ancestor of it (part of the
+ * reviewed range has since landed upstream, so the reviewed range is a superset of what is left). The tip is checked
+ * separately and must be identical. A stamped base after today's base (a narrower range) or off its history never covers it.
+ */
+async function coversStampedBase(cwd, stampedBase, base) {
+  if (!base || typeof stampedBase !== "string" || !/^[0-9a-f]{40,64}$/.test(stampedBase)) return false;
+  if (stampedBase === base) return true;
+  return (await defaultGit(cwd, ["merge-base", "--is-ancestor", stampedBase, base])) === "";
+}
+
+/**
  * `reviewed`: the commit the review was stamped for. It defaults to `tip`. It may differ only when the caller has already proved
  * that the review of `reviewed` covers `tip` (idea-2834 L1: `vs verdict` via server/review-equivalence.mjs reviewCoversTip,
  * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
@@ -350,6 +435,8 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
+  // Solid62 M2: the hook-only, meta-protected delta stamp marks a narrowed (base newer than the fork) review: never Tier A.
+  if (labels["vs.review-evidence"] === "delta") throw new Error("Tier A requires full-promise review of this individual tip");
   if (labels.stakes !== review.stakes) throw new Error(`Review requires stakes=${review.stakes}`);
   let stamped = review;
   if (reviewed !== tip) {
@@ -359,7 +446,7 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
     }
     stamped = await inspectReview(cwd, scopeLabels, reviewed);
   }
-  if (labels["vs.review-tip"] !== reviewed || labels["vs.review-base"] !== stamped.base ||
+  if (labels["vs.review-tip"] !== reviewed || !(await coversStampedBase(cwd, labels["vs.review-base"], stamped.base)) ||
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
   // idea-2834/2817: look writers up from the reviewed unit, never the caller.
@@ -427,7 +514,8 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
   for (const { agent, reviewed } of entries) {
     const labels = agent?.labels ?? {};
     if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
-        labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) {
+        labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key]) ||
+        labels["vs.review-evidence"] === "delta") {
       throw new Error("pair review requires full-range review of this exact tip by every reviewer");
     }
     if (review.elevated && labels.stakes !== review.stakes) {

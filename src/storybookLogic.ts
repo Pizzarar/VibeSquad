@@ -25,7 +25,7 @@ export type SbFinding = {
 export type SbSnapshot = {
   schemaVersion: number;
   project: string;
-  ref: string;
+  ref?: string | null;
   sha: string;
   generatedAt: string;
   commitDate?: string | null;
@@ -564,7 +564,8 @@ export function describeFreshness(
   const commitMs = Number.isFinite(rawCommit) ? rawCommit : null;
   const rawFetch = typeof snap.fetchedAt === "string" && snap.fetchedAt ? Date.parse(snap.fetchedAt) : NaN;
   const fetchedMs = Number.isFinite(rawFetch) ? rawFetch : null;
-  const isReviewBranch = String(snap.ref ?? "").startsWith("storybook/review-");
+  const ref = typeof snap.ref === "string" ? snap.ref.trim() : "";
+  const isReviewBranch = ref.startsWith("storybook/review-");
   const ageLabel = commitMs !== null ? formatRelativeAge(snap.commitDate, now) : "age unknown";
   const fetchedLabel = fetchedMs !== null ? formatRelativeAge(snap.fetchedAt, now) : "not updated yet";
   const stale = commitMs !== null && now - commitMs > STALE_COMMIT_MS;
@@ -586,8 +587,9 @@ export function describeFreshness(
   else if (fetchedMs !== null) ariaParts.push(`last updated ${fetchedLabel}`);
   if (isReviewBranch) ariaParts.push("your review copy: edits go here, not the game");
 
+  const header = ref ? `${ref} @ ${snap.sha}` : shortSha(snap.sha);
   const tooltip = [
-    `${snap.ref} @ ${snap.sha}`,
+    ...(header ? [header] : []),
     `Commit: ${commitMs !== null ? `${etDateTime(commitMs)} (${ageLabel})` : "unknown"}`,
     isReviewBranch
       ? "Source: your local review copy (edits go here, not the game)"
@@ -611,13 +613,15 @@ export function describeFreshness(
 }
 
 /** Compact plain-word label for the ref selector option. */
-export function refDisplayLabel(ref: string, defaultRef?: string | null): string {
-  if (ref === defaultRef || ref.startsWith("origin/")) {
-    const branch = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+export function refDisplayLabel(ref?: string | null, defaultRef?: string | null): string {
+  const trimmed = typeof ref === "string" ? ref.trim() : "";
+  if (!trimmed) return "";
+  if (trimmed === defaultRef || trimmed.startsWith("origin/")) {
+    const branch = trimmed.startsWith("origin/") ? trimmed.slice("origin/".length) : trimmed;
     return `Game (${branch})`;
   }
-  if (ref.startsWith("storybook/review-")) return `Review (${ref.slice("storybook/review-".length)})`;
-  return ref;
+  if (trimmed.startsWith("storybook/review-")) return `Review (${trimmed.slice("storybook/review-".length)})`;
+  return trimmed;
 }
 
 /** Snapshot GET URL for a project and optional non-default read-only ref. */
@@ -671,7 +675,7 @@ export const FINDING_SCOPE_HELP: Record<FindingScope, string> = {
   coverage: "Story not written yet: items with no story line (#15) and STORY-TODO placeholders on entities (#8). Writing work, not breakage.",
   other: "Checks worth a look that are not story breakage: doc vs data drift (#3), repeated templates (#6), low-confidence name-word overlaps (#7 info) and lexical title checks (#11), pronoun and tone notes (#9, #10), orphan items (#14).",
   story: "Coherence checks only: speaker and voice-card rules, duplicate ids or same-kind names, and lore contradictions.",
-  text: "The text inventory: lines not yet marked OWNER-OK. Not problems, just lines to read.",
+  text: "Text lines not yet marked OK (contracts show as previews inside Review). Not problems, just lines to read.",
   toolong: "Text longer than its screen budget (check #18). Fix by trimming the copy or raising the pinned length_budget.",
   dev: "STORY-TODO comments left in the game code (.gd). Notes for developers, not story problems.",
   all: "Everything above, together.",

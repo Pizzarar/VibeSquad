@@ -3058,7 +3058,7 @@ async fn proxy_http_handler_with_deadline(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let try_frame_asset = is_try_frame_asset(&method, &path);
+        let try_frame_asset = uri.authority().is_none() && is_try_frame_asset(&method, &path_and_query);
 
         // Cookie upstream: the client's cookies minus vs_desktop/vs_local (loopback-only, never forwarded),
         // plus the paired vs_device for a remote server. Never sent on try-frame asset requests (unreviewed build code).
@@ -3491,22 +3491,121 @@ fn check_local_request(headers: &HeaderMap, port: usize) -> Result<(), &'static 
     }
 }
 
-/// True for read-only (GET/HEAD) asset requests inside a sandboxed try-frame (`/ __vibesquad/try-frame/<token>/…`).
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_unsafe_sub_path(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x1f || b == 0x7f || b == b'\\')
+        || s.contains("//")
+        || s.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn has_unsafe_percent_escape(s: &str, include_dot_and_ctrl: bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (decode_hex_nibble(bytes[i + 1]), decode_hex_nibble(bytes[i + 2])) {
+                let val = (hi << 4) | lo;
+                let is_slash_or_bs = val == 0x2f || val == 0x5c;
+                let is_dot_or_ctrl = val == 0x2e || val <= 0x1f || val == 0x7f;
+                if is_slash_or_bs || (include_dot_and_ctrl && is_dot_or_ctrl) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strict percent-decoder matching JS `decodeURIComponent` (rejects truncated/non-hex `%` escapes and invalid UTF-8).
+fn decode_uri_component(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// True for read-only (GET/HEAD) asset requests inside a sandboxed try-frame (`/__vibesquad/try-frame/<token>/…`).
+/// Mirrors `server/try-frame.mjs` `isTryFrameAssetRequest`: requires a literal prefix/token and trailing `/`,
+/// strips the query string after the first `?`, rejects control chars/spaces/`#`, and validates single + nested percent-decodes.
 /// Token-minting (`POST /__vibesquad/try-frame`) is NOT matched and stays behind full desktop cookie + origin checks.
-fn is_try_frame_asset(method: &Method, path: &str) -> bool {
+fn is_try_frame_asset(method: &Method, raw: &str) -> bool {
     if method != Method::GET && method != Method::HEAD {
         return false;
     }
-    let Some(rest) = path.strip_prefix("/__vibesquad/try-frame/") else {
-        return false;
-    };
-    if rest.contains('\\') {
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
         return false;
     }
-    let token = rest.split('/').next().unwrap_or("");
-    let len = token.len();
-    (24..=64).contains(&len)
-        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    let raw_path = match raw.find('?') {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    };
+    let Some(rest) = raw_path.strip_prefix("/__vibesquad/try-frame/") else {
+        return false;
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return false;
+    };
+    let token = &rest[..slash_idx];
+    let sub_path = &rest[slash_idx..];
+    if !(24..=64).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    if has_unsafe_sub_path(sub_path) || has_unsafe_percent_escape(sub_path, false) {
+        return false;
+    }
+
+    let Some(decoded) = decode_uri_component(sub_path) else {
+        return false;
+    };
+    if has_unsafe_sub_path(&decoded) || decoded.split('/').count() != sub_path.split('/').count() {
+        return false;
+    }
+
+    let mut cur = decoded;
+    for _ in 0..8 {
+        if !cur.contains('%') {
+            break;
+        }
+        if has_unsafe_percent_escape(&cur, true) {
+            return false;
+        }
+        let Some(next) = decode_uri_component(&cur) else {
+            return false;
+        };
+        if next == cur {
+            return true;
+        }
+        if has_unsafe_sub_path(&next) || next.split('/').count() != cur.split('/').count() {
+            return false;
+        }
+        cur = next;
+    }
+    !cur.contains('%') || !has_unsafe_percent_escape(&cur, true)
 }
 
 /// Host/Origin check for sandboxed try-frame assets: requires loopback Host and rejects foreign origins,
@@ -3544,7 +3643,12 @@ async fn guard_local_request(
     next: Next,
 ) -> Response {
     let port = state.local_port.load(Ordering::SeqCst);
-    if is_try_frame_asset(req.method(), req.uri().path()) {
+    let try_frame_ok = {
+        let uri = req.uri();
+        uri.authority().is_none()
+            && is_try_frame_asset(req.method(), uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(""))
+    };
+    if try_frame_ok {
         if let Err(reason) = check_local_try_frame_request(req.headers(), port) {
             return (StatusCode::FORBIDDEN, reason).into_response();
         }
@@ -6106,12 +6210,48 @@ mod try_frame_proxy_tests {
         let tok = "abcdefghijklmnopqrstuvwxyz012345";
         assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/")));
         assert!(is_try_frame_asset(&Method::HEAD, &format!("/__vibesquad/try-frame/{tok}/assets/app.js")));
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/my%20hero.png")));
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/assets/app.js?v=3")));
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/?screen=main")));
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/100%2520.png")));
+        for bad in [
+            format!("/__vibesquad/try-frame/{tok}"),
+            "/__vibesquad/try-frame".to_string(),
+            "/__vibesquad/try-frame/".to_string(),
+            "/__vibesquad/try-frame/short/".to_string(),
+            format!("/__vibesquad/try-frame/{}/", "a".repeat(65)),
+            format!("/__vibesquad/try-frame/{}%61/", "a".repeat(22)),
+            format!("/__vibesquad/try-frame/{tok}\\evil"),
+            format!("/__vibesquad/try-frame/{tok}/a\\b"),
+            format!("/__vibesquad/try-frame/{tok}//assets/a.js"),
+            format!("/__vibesquad/try-frame/{tok}/../api/teams"),
+            format!("/__vibesquad/try-frame/{tok}/./index.html"),
+            format!("/__vibesquad/try-frame/{tok}/a%2fb"),
+            format!("/__vibesquad/try-frame/{tok}/a%5cb"),
+            format!("/__vibesquad/try-frame/{tok}/%2e%2e/api/teams"),
+            format!("/__vibesquad/try-frame/{tok}/%252e%252e/api/teams"),
+            format!("/__vibesquad/try-frame/{tok}/%252f/api/teams"),
+            format!("/__vibesquad/try-frame/{tok}/%255c/api/teams"),
+            format!("/__vibesquad/try-frame/{tok}/%2500"),
+            format!("/__vibesquad/try-frame/{tok}/%25%32%65%25%32%65/x"),
+            format!("/__vibesquad/try-frame/{tok}/a%00b"),
+            format!("/__vibesquad/try-frame/{tok}/%zz"),
+            format!("/__vibesquad/try-frame/{tok}/%2"),
+            format!("/__vibesquad/try-frame/{tok}/100%25.png"),
+            format!("/__vibesquad/try-frame/{tok}/%25zz"),
+            format!("/__vibesquad/try-frame/{tok}?x=/"),
+            format!("/__vibesquad/try-frame?x=/__vibesquad/try-frame/{tok}/"),
+            format!("/__vibesquad/try-frame/{tok}/#frag"),
+            format!("/__vibesquad/try-frame/{tok}/a b"),
+            format!("/__vibesquad/try-frame/{tok}/a\0b"),
+            format!("http://127.0.0.1:41234/__vibesquad/try-frame/{tok}/"),
+            format!("//127.0.0.1:41234/__vibesquad/try-frame/{tok}/"),
+            "/__vibesquad/try-builds".to_string(),
+        ] {
+            assert!(!is_try_frame_asset(&Method::GET, &bad), "expected false for {bad}");
+        }
         assert!(!is_try_frame_asset(&Method::POST, &format!("/__vibesquad/try-frame/{tok}/")));
         assert!(!is_try_frame_asset(&Method::POST, "/__vibesquad/try-frame"));
-        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame"));
-        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame/short/"));
-        assert!(!is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}\\evil")));
-        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-builds"));
     }
 
     #[test]

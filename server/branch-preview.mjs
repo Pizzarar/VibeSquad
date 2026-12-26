@@ -5,7 +5,7 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
@@ -13,6 +13,7 @@ import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteSt
 import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
+import { buildGodotWeb, inspectGodotRef, isGodotMainline } from "./try-godot.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import {
   getJudgingSession,
@@ -22,6 +23,7 @@ import {
   registerVersion,
   restoreJudgingPinIfMatch,
   rollbackVersionRegistration,
+  clearVersionLaunch,
   updateVersionLaunch,
 } from "./playable-versions.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -34,6 +36,50 @@ const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
 
 const projectBuildHooks = new Map();
+const activeBuilds = new Map();
+const buildKey = (project, ref) => `${hookKey(project)}:${ref}`;
+
+/** Find direct child process groups spawned by this server whose cwd is inside `scratchReal`. */
+function findOwnedBuildGroups(scratchReal) {
+  if (process.platform !== "linux" || !scratchReal) return [];
+  const found = [];
+  let entries;
+  try { entries = readdirSync("/proc"); } catch { return []; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")");
+      if (end < 0) continue;
+      const fields = stat.slice(end + 2).split(" ");
+      const ppid = Number(fields[1]);
+      const pgrp = Number(fields[2]);
+      if (ppid !== process.pid || pgrp !== pid) continue;
+      const cwd = readlinkSync(`/proc/${pid}/cwd`);
+      if (cwd === scratchReal || cwd.startsWith(scratchReal + sep)) found.push(pid);
+    } catch { /* process exited or unreadable */ }
+  }
+  return found;
+}
+
+/** Abort an in-flight preview build and kill any verified direct-child process groups working in its scratch dir. */
+export function cancelActivePreviewBuild(project, ref) {
+  checkRef(ref);
+  const entry = activeBuilds.get(buildKey(project, ref));
+  if (!entry) return { cancelled: false, killedGroups: 0 };
+  entry.cancelled = true;
+  entry.controller.abort();
+  let killedGroups = 0;
+  for (const pid of findOwnedBuildGroups(entry.scratchReal)) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      killedGroups += 1;
+    } catch { /* already gone */ }
+  }
+  return { cancelled: true, killedGroups };
+}
 const hookKey = (project) => scratchNameOf(project, "project").toLowerCase();
 const insideReal = (root, p) => {
   try {
@@ -229,8 +275,9 @@ export async function startPreview(opts = {}) {
   return withPreviewLock(opts.project, opts.ref, opts.home, () => _startPreview(opts));
 }
 
-async function _startPreview({ project, ref, repoRoot, refresh = false, expectedSha, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
+async function _startPreview({ project, ref, repoRoot, refresh = false, expectedSha, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner(), cancelSignal = null } = {}) {
   checkRef(ref);
+  if (cancelSignal?.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
   const buildHook = resolveBuildHook({ project, build, buildHooks });
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
@@ -254,14 +301,19 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
       return { ...reusedPreview, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
     }
   }
-  const shaChanged = Boolean(prior?.pinnedSha && !shasMatch(prior.pinnedSha, sha));
+  const priorPin = readJson(pinFile(project, ref, home));
+  const willReusePrior = Boolean(prior?.versionId && priorPin && shasMatch(priorPin.pinnedSha, sha) && priorPin.versionId === prior.versionId);
+  const pruneOutgoing = Boolean(prior?.versionId && !willReusePrior);
   let prunedPrior = false;
   if (prior?.scratch || running) {
-    const stopped = await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: shaChanged, registerOpts });
+    const stopped = await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing, registerOpts });
     prunedPrior = Boolean(stopped?.prunedVersionId && stopped.prunedVersionId === prior?.versionId);
   }
-  if (!prunedPrior && prior?.versionId && shaChanged) {
+  if (!prunedPrior && prior?.versionId && pruneOutgoing) {
     await pruneVersion(project, prior.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
+  }
+  if (priorPin?.versionId && priorPin.versionId !== prior?.versionId && !shasMatch(priorPin.pinnedSha, sha)) {
+    await pruneVersion(project, priorPin.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
   }
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
@@ -279,13 +331,39 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
     else git(repoRoot, "worktree", "add", "--detach", "--force", sc.path, sha);
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
+    if (cancelSignal?.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")) };
-    const buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    const buildAbort = new AbortController();
+    const onParentAbort = () => buildAbort.abort();
+    if (cancelSignal) cancelSignal.addEventListener("abort", onParentAbort, { once: true });
+    let scratchReal = null;
+    try { scratchReal = realpathSync(sc.path); } catch { scratchReal = resolve(sc.path); }
+    const activeEntry = { project, ref, scratchReal, controller: buildAbort, cancelled: Boolean(cancelSignal?.aborted) };
+    if (activeEntry.cancelled) buildAbort.abort();
+    const bKey = buildKey(project, ref);
+    activeBuilds.set(bKey, activeEntry);
+    const previewStateDir = stateDir(project, home);
+    mkdirSync(previewStateDir, { recursive: true });
+    const buildHome = mkdtempSync(join(previewStateDir, ".vs-home-"));
+    let buildOut;
+    try {
+      const buildCtx = { project, ref, sha, repoRoot, buildHome, env: scrubbedEnv(buildHome), signal: buildAbort.signal };
+      if (buildAbort.signal.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+      buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+      if (buildAbort.signal.aborted || activeEntry.cancelled) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+    } finally {
+      if (activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
+      if (cancelSignal) cancelSignal.removeEventListener("abort", onParentAbort);
+      rmSync(buildHome, { recursive: true, force: true });
+    }
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
+    const gzManifest = buildOut && typeof buildOut === "object" && buildOut.gzManifest && typeof buildOut.gzManifest === "object"
+      ? buildOut.gzManifest
+      : null;
+    const isGodot = Boolean(buildOut && typeof buildOut === "object" && buildOut.isGodot);
     const dist = customDist ? resolve(sc.path, customDist) : join(sc.path, "dist");
     if (!existsSync(dist)) {
       throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
@@ -298,7 +376,15 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     }
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
-    writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
+    writeFileSync(cfg, JSON.stringify({
+      project,
+      ref,
+      repoRoot,
+      pinnedSha: sha,
+      home: home ?? null,
+      ...(isGodot ? { isGodot: true } : {}),
+      ...(gzManifest ? { gzManifest } : {}),
+    }));
     const spawnEnv = { ...process.env };
     if (watchParent) spawnEnv.VS_PREVIEW_PARENT_PID = String(process.pid);
     else delete spawnEnv.VS_PREVIEW_PARENT_PID;
@@ -315,8 +401,8 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     child.unref();
     const url = `http://127.0.0.1:${port}/`;
     const pinned = readJson(pinFile(project, ref, home));
-    const reuseVersion = pinned && pinned.pinnedSha === sha ? pinned.versionId : null;
-    const pinnedAt = pinned && pinned.pinnedSha === sha ? pinned.pinnedAt : new Date().toISOString();
+    const reuseVersion = pinned && shasMatch(pinned.pinnedSha, sha) ? pinned.versionId : null;
+    const pinnedAt = pinned && shasMatch(pinned.pinnedSha, sha) ? pinned.pinnedAt : new Date().toISOString();
     // Work out the badge and title (both read git) before publishing the stamp or registering a playable
     // version, so a failure here cannot strand a ready build in the queue.
     const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
@@ -421,9 +507,21 @@ function waitReady(child, timeoutMs = 10_000) {
   });
 }
 
-/** `vite build` of the branch with a scrubbed env (no inherited secrets; HOME/TMPDIR inside the scratch unit), own process group. */
+/** `vite build` (or Godot web export when git tree has `project.godot`) with scrubbed env and own process group. */
 async function defaultBuild(cwd, ctx) {
-  const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
+  if (!ctx?.repoRoot || !ctx?.sha) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not verify project.godot from git history.");
+  }
+  const branchGodot = await inspectGodotRef(ctx.repoRoot, ctx.sha);
+  if (branchGodot.isGodot) return buildGodotWeb(cwd, ctx);
+  if (branchGodot.kind !== "missing") {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "This branch's project.godot is not a regular file.");
+  }
+  if (await isGodotMainline(ctx.repoRoot)) {
+    throw new PreviewError("GODOT_PROJECT_MISSING", "This branch is missing project.godot.");
+  }
+  const env = ctx.env;
+  if (!env) throw new PreviewError("BUILD_FAILED", "missing scrubbed build env");
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }
@@ -487,6 +585,15 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
+  if (rec.versionId && !prunedVersionId && !versionStoreLock) {
+    // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath
+    // without changing status or judging session state.
+    await clearVersionLaunch(
+      project,
+      rec.versionId,
+      registerOpts ?? (home ? { homeDir: home } : {}),
+    );
+  }
   rmSync(stateFile(project, ref, home), { force: true });
   rmSync(serveCfgFile(project, ref, home), { force: true });
   return { stopped: true, port: rec.port, scratch: rec.scratch, prunedVersionId };

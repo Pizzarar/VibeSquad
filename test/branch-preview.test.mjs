@@ -280,27 +280,47 @@ test("idea-3176: same-SHA dead-server restart keeps pinned version and judging u
   process.kill(p.pid, "SIGKILL");
   assert.equal(await waitUntil(() => !pidAlive(p.pid), 3000), true);
 
-  // A failed same-SHA restart must NOT prune the existing pinned version or clear previousPinnedVersionId.
+  // A failed same-SHA restart must NOT prune the existing pinned version or clear previousPinnedVersionId,
+  // and must clear its dead port/url/runnablePath so the kept version never points at a dead port.
   await assert.rejects(
     startPreview({ ...o, build: async () => { throw new Error("transient build failure"); } }),
     /transient build failure/,
   );
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready", "failed same-SHA restart must not prune pinned version");
+  const keptAfterFail = getVersion("demo", p.versionId, f.opts);
+  assert.equal(keptAfterFail.status, "ready", "failed same-SHA restart must not prune pinned version");
+  assert.equal(keptAfterFail.launchScript, null, "kept version must not point at dead launchScript");
+  assert.equal(keptAfterFail.runnablePath, null, "kept version must not point at deleted scratch");
+  assert.equal(keptAfterFail.meta?.port, null, "kept version must not point at dead port");
+  assert.equal(keptAfterFail.meta?.url, null, "kept version must not point at dead url");
   assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId, "judging undo target must survive failed same-SHA restart");
 
-  // A succeeding same-SHA restart reuses the version and keeps it ready + keeps undo target.
+  // A succeeding same-SHA restart reuses the version, restores live port/url, and keeps undo target.
   const p2 = await startPreview(o);
   assert.equal(p2.versionId, p.versionId);
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready");
+  const liveAgain = getVersion("demo", p.versionId, f.opts);
+  assert.equal(liveAgain.status, "ready");
+  assert.equal(liveAgain.meta?.port, p2.port);
+  assert.equal(liveAgain.launchScript, p2.url);
   assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId);
+
+  // u10-followups: if the pin file is missing when a dead server restarts (so prior.versionId cannot be reused),
+  // the old version is pruned instead of orphaned.
+  process.kill(p2.pid, "SIGKILL");
+  assert.equal(await waitUntil(() => !pidAlive(p2.pid), 3000), true);
+  const { pinFile } = await import("../server/preview-read.mjs");
+  rmSync(pinFile("demo", "feat/x", f.home), { force: true });
+  const p2b = await startPreview(o);
+  assert.notEqual(p2b.versionId, p2.versionId);
+  assert.equal(getVersion("demo", p2.versionId, f.opts).status, "pruned", "unreusable prior version must be pruned, not orphaned");
+  assert.equal(getVersion("demo", p2b.versionId, f.opts).status, "ready");
 
   // Refreshing to a NEW SHA DOES prune the outgoing version.
   git(f.repo, "checkout", "-q", "feat/x");
   const newSha = commit(f.repo, "advance for refresh");
   const p3 = await startPreview({ ...o, refresh: true });
   assert.equal(p3.pinnedSha, newSha);
-  assert.notEqual(p3.versionId, p.versionId);
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
+  assert.notEqual(p3.versionId, p2b.versionId);
+  assert.equal(getVersion("demo", p2b.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
   assert.equal(getVersion("demo", p3.versionId, f.opts).status, "ready");
 });
 
@@ -328,4 +348,138 @@ test("idea-3150: stopPreview and checkRepro do not run repo-wide git worktree pr
   // Repairing the moved worktree must still succeed and preserve staged work.
   git(f.repo, "worktree", "repair", movedWt);
   assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
+});
+
+test("branch-preview-serve: Godot manifest-verified .gz, ETag matching sent bytes, mismatch fallback, dynamic gzip caps, and non-Godot no-store", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { gzipSync, gunzipSync } = await import("node:zlib");
+  const http = await import("node:http");
+  const { createPreviewServer } = await import("../server/branch-preview-serve.mjs");
+  const f = fixture(t);
+  const dist = join(f.base, "dist");
+  mkdirSync(dist, { recursive: true });
+  const wasmBytes = Buffer.from("\x00asm\x01\x00\x00\x00" + "A".repeat(4096));
+  const wasmGz = gzipSync(wasmBytes);
+  const pckBytes = Buffer.from("GDPC" + "B".repeat(4096));
+  const bigBytes = Buffer.from("BIG!" + "Z".repeat(8192));
+  writeFileSync(join(dist, "index.html"), "<!doctype html><head></head><h1>game</h1>");
+  writeFileSync(join(dist, "index.wasm"), wasmBytes);
+  writeFileSync(join(dist, "index.wasm.gz"), wasmGz);
+  writeFileSync(join(dist, "index.pck"), pckBytes);
+  writeFileSync(join(dist, "big.pck"), bigBytes);
+
+  const sha = (buf) => createHash("sha256").update(buf).digest("hex");
+  const gzManifest = {
+    "/index.wasm": { srcSize: wasmBytes.length, srcSha256: sha(wasmBytes), gzSize: wasmGz.length, gzSha256: sha(wasmGz) },
+  };
+  const srv = createPreviewServer(dist, {
+    pinnedSha: "111111111111",
+    isGodot: true,
+    gzManifest,
+    maxDynamicGzipBytes: 6000,
+    maxDynamicGzipStreams: 2,
+  });
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise((ok) => srv.close(() => ok())));
+  const port = srv.address().port;
+
+  const rawGet = (p, path, headers = {}) => new Promise((ok, no) => {
+    http.get({ host: "127.0.0.1", port: p, path, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    }).on("error", no);
+  });
+
+  // Precompressed .wasm.gz served ONLY when manifest matches both src and gz
+  const wasmRes = await rawGet(port, "/index.wasm", { "accept-encoding": "gzip" });
+  assert.equal(wasmRes.status, 200);
+  assert.equal(wasmRes.headers["content-type"], "application/wasm");
+  assert.equal(wasmRes.headers["content-encoding"], "gzip");
+  assert.equal(wasmRes.headers["cache-control"], "no-cache");
+  assert.match(wasmRes.headers["vary"], /Accept-Encoding/i);
+  assert.ok(wasmRes.headers["etag"]);
+  assert.deepEqual(gunzipSync(wasmRes.body), wasmBytes);
+
+  // Unchanged build returns 304 Not Modified
+  const wasm304 = await rawGet(port, "/index.wasm", { "accept-encoding": "gzip", "if-none-match": wasmRes.headers["etag"] });
+  assert.equal(wasm304.status, 304);
+  assert.equal(wasm304.body.length, 0);
+
+  // Framed HTML ETag reflects framed bytes and differs from unframed HTML ETag
+  const plainHtml = await rawGet(port, "/index.html");
+  const framedHtml = await rawGet(port, "/index.html", { "sec-fetch-dest": "iframe" });
+  assert.notEqual(plainHtml.headers["etag"], framedHtml.headers["etag"]);
+  const framed304 = await rawGet(port, "/index.html", { "sec-fetch-dest": "iframe", "if-none-match": framedHtml.headers["etag"] });
+  assert.equal(framed304.status, 304);
+
+  // Dynamic gzip fallback for .pck (no .pck.gz, under size cap)
+  const pckRes = await rawGet(port, "/index.pck", { "accept-encoding": "gzip" });
+  assert.equal(pckRes.status, 200);
+  assert.equal(pckRes.headers["content-type"], "application/octet-stream");
+  assert.equal(pckRes.headers["content-encoding"], "gzip");
+  assert.deepEqual(gunzipSync(pckRes.body), pckBytes);
+
+  // M3: file above maxDynamicGzipBytes is sent uncompressed
+  const bigRes = await rawGet(port, "/big.pck", { "accept-encoding": "gzip" });
+  assert.equal(bigRes.status, 200);
+  assert.equal(bigRes.headers["content-encoding"], undefined);
+  assert.deepEqual(bigRes.body, bigBytes);
+
+  // M2 mismatch test: tampered .gz is refused and real index.wasm is served instead
+  writeFileSync(join(dist, "index.wasm.gz"), gzipSync(Buffer.from("TAMPERED_BYTES")));
+  const tamperedRes = await rawGet(port, "/index.wasm", { "accept-encoding": "gzip", "if-none-match": wasmRes.headers["etag"] });
+  assert.equal(tamperedRes.status, 200);
+  assert.notEqual(tamperedRes.headers["etag"], wasmRes.headers["etag"]);
+  assert.deepEqual(gunzipSync(tamperedRes.body), wasmBytes, "tampered .gz must never be served");
+
+  // M2 source-changed test: changed index.wasm invalidates ETag and ignores stale .gz
+  const wasmBytes2 = Buffer.from("\x00asm\x01\x00\x00\x00" + "C".repeat(5000));
+  writeFileSync(join(dist, "index.wasm"), wasmBytes2);
+  writeFileSync(join(dist, "index.wasm.gz"), wasmGz);
+  const wasmFresh = await rawGet(port, "/index.wasm", { "accept-encoding": "gzip", "if-none-match": wasmRes.headers["etag"] });
+  assert.equal(wasmFresh.status, 200);
+  assert.notEqual(wasmFresh.headers["etag"], wasmRes.headers["etag"]);
+  assert.deepEqual(gunzipSync(wasmFresh.body), wasmBytes2);
+
+  // M3 stream cap test: maxDynamicGzipStreams=0 forces uncompressed even below size cap
+  const srvNoStream = createPreviewServer(dist, { isGodot: true, maxDynamicGzipBytes: 6000, maxDynamicGzipStreams: 0 });
+  await new Promise((ok) => srvNoStream.listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise((ok) => srvNoStream.close(() => ok())));
+  const noStreamRes = await rawGet(srvNoStream.address().port, "/index.pck", { "accept-encoding": "gzip" });
+  assert.equal(noStreamRes.status, 200);
+  assert.equal(noStreamRes.headers["content-encoding"], undefined);
+  assert.deepEqual(noStreamRes.body, pckBytes);
+
+  // L3: non-Godot preview server keeps cache-control: no-store and no ETag
+  const srvPlain = createPreviewServer(dist, { pinnedSha: "111111111111" });
+  await new Promise((ok) => srvPlain.listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise((ok) => srvPlain.close(() => ok())));
+  const nonGodotRes = await rawGet(srvPlain.address().port, "/index.html");
+  assert.equal(nonGodotRes.status, 200);
+  assert.equal(nonGodotRes.headers["cache-control"], "no-store");
+  assert.equal(nonGodotRes.headers["etag"], undefined);
+});
+
+test("stopPreview clears launch fields without reviving a pruned version or re-queuing into incomingVersionIds", async (t) => {
+  const f = fixture(t);
+  const { pruneVersion } = await import("../server/playable-versions.mjs");
+  const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+  const p = await startPreview(o);
+  f.cleanup(() => stopPreview(o));
+  const other = await registerVersion({ project: "demo", kind: "worktree", branch: "master", commit: git(f.repo, "rev-parse", "master"), title: "other" }, f.opts);
+  await pinJudgingSession("demo", other.versionId, f.opts);
+  await pruneVersion("demo", p.versionId, f.opts);
+  assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned");
+  assert.equal(getJudgingSession("demo", f.opts).incomingVersionIds.includes(p.versionId), false);
+
+  await stopPreview(o);
+
+  const afterStop = getVersion("demo", p.versionId, f.opts);
+  assert.equal(afterStop.status, "pruned", "stopPreview must not flip a pruned version back to ready");
+  assert.equal(afterStop.runnablePath, null);
+  assert.equal(afterStop.launchScript, null);
+  assert.equal(afterStop.meta?.port, null);
+  assert.equal(afterStop.meta?.url, null);
+  assert.equal(getJudgingSession("demo", f.opts).incomingVersionIds.includes(p.versionId), false, "stopPreview must not re-queue version into incomingVersionIds");
 });

@@ -5,9 +5,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { browserSkipReason, ensureDist, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 
 const shotsDir = process.env.VS_TEST_CONFERENCE_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "hub-mock-conference");
-const mockShotPath = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/04-conference.png";
+const mockShotPath = join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "04-conference.png");
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });

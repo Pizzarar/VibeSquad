@@ -57,9 +57,9 @@ export function filterAudioTracks<T extends MediaAsset>(tracks: readonly T[], se
 export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): AssetTab {
   const manifest = asset.manifest;
   const verdict = (verdicts[assetKey(asset)] ?? manifest?.verdict)?.trim().toUpperCase();
-  if (manifest?.pruned || verdict === "REJECTED" || verdict === "FAIL") return "Old / Cleanup";
+  if (manifest?.pruned || verdict === "REMOVED" || verdict === "REJECTED" || verdict === "FAIL") return "Old / Cleanup";
   if (verdict === "PASS" || verdict === "APPROVED" || manifest?.promotedTo) return "Good";
-  if (verdict === "WIP" || verdict === "NEEDS_REVIEW") return "Needs Review";
+  if (verdict === "WIP" || verdict === "NEEDS_REVIEW" || verdict === "REDO") return "Needs Review";
   if (isMediaNoise(asset.path) || (manifest && manifest.source !== "generated") || /^scratch\//i.test(asset.path)) return "Old / Cleanup";
   if (!manifest && /(?:^|\/)(?:canon(?:ical)?|approved)\//i.test(asset.path)) return "Good";
   if (manifest || /(?:^|\/)AI_GENERATED\/|(?:^|\/)WIP\/|^AI_|(?:^|[_ -])WIP(?:[_ .-]|$)/i.test(asset.path)
@@ -85,6 +85,12 @@ export function takeLabel({ name, path, manifest }: BoardAsset, index: number): 
     ?? roundToken(manifest?.round)
     ?? filenameRound
     ?? `Take ${index + 1}`;
+}
+
+export function formatTakeChipLabel(label: string, index: number): string {
+  const match = /^r(\d+)(?:\s*(#\d+))?$/i.exec(label.trim());
+  if (!match) return label;
+  return `Take ${index + 1} · redo ${match[1]}${match[2] ? ` ${match[2]}` : ""}`;
 }
 
 export function takeLabels(takes: readonly BoardAsset[]): string[] {
@@ -122,13 +128,15 @@ export function cleanupTakeLabel(take: BoardAsset, label?: string): string {
 export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string, string>>) {
   if (asset.manifest?.pruned) return "pruned";
   const verdict = (verdicts[assetKey(asset)] ?? asset.manifest?.verdict)?.trim().toUpperCase();
+  if (verdict === "REMOVED") return "REMOVED";
+  if (verdict === "REDO") return "REDO";
   if (verdict === "REJECTED" || verdict === "FAIL") return "REJECTED";
   return assetStatus(asset, verdicts) === "Good" ? "PASS" : "NEEDS_REVIEW";
 }
 
-/** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW. */
+/** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW / REJECTED / REMOVED / REDO. */
 export const verdictWords = (verdict: ReturnType<typeof takeVerdict>) =>
-  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", pruned: "Deleted" })[verdict];
+  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", REMOVED: "Removed", REDO: "Redo", pruned: "Deleted" })[verdict];
 
 export function switchTake(takes: readonly BoardAsset[], index: number, viewport?: StageTransform) {
   const take = takes[index];

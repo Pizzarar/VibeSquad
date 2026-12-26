@@ -2033,6 +2033,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [activeProblems, setActiveProblems] = useState<Set<SbCategory>>(new Set());
   const [textFocus, setTextFocus] = useState<TextFocus>(null); // "→ line": the Review row to open, scroll to and flash
   const clearTextFocus = useCallback(() => setTextFocus(null), []);
+  const [reviewChromeFolded, setReviewChromeFolded] = useState(false);
   const [scope, setScope] = useState<FindingScope>("problems"); // Problems tab: problems | story
   const [checks, setChecks] = useState<ReadonlySet<string> | null>(null); // Home signal card -> Problems filtered to that signal's checks
   const [changes, setChanges] = useState<SbChanges | null>(null); // V8
@@ -2223,8 +2224,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [projectId, initial, loadTry, selectedRef]);
 
   const snap = state.kind === "ok" ? state.snap : null;
-  const snapRef = useRef<SbSnapshot | null>(null);
-  snapRef.current = snap;
+  const snapObjRef = useRef<SbSnapshot | null>(null);
+  snapObjRef.current = snap;
   useEffect(() => {
     if (snap?.defaultRef) setLastKnownDefaultRef(snap.defaultRef);
     if (snap?.availableRefs?.length) setLastKnownAvailableRefs(snap.availableRefs);
@@ -2232,16 +2233,17 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const defaultRef = snap?.defaultRef ?? lastKnownDefaultRef;
   const defaultRefRef = useRef<string | null>(null);
   defaultRefRef.current = defaultRef;
+  const snapRef = snap?.ref?.trim() || "";
   const availableRefs = useMemo(() => {
     if (snap?.availableRefs?.length) return snap.availableRefs;
     if (lastKnownAvailableRefs.length) return lastKnownAvailableRefs;
-    return snap?.ref ? [snap.ref] : [];
-  }, [snap?.availableRefs, snap?.ref, lastKnownAvailableRefs]);
+    return snapRef ? [snapRef] : [];
+  }, [snap?.availableRefs, snapRef, lastKnownAvailableRefs]);
   const freshness = useMemo(() => (snap ? describeFreshness(snap) : null), [snap]);
   const isLoading = state.kind === "loading";
   const activeRefValue = isLoading
     ? (selectedRef ?? defaultRef ?? "")
-    : (snap?.ref ?? selectedRef ?? defaultRef ?? "");
+    : (snapRef || selectedRef || defaultRef || "");
   const isReviewRef = Boolean(freshness?.isReviewBranch);
   const activeRefIsReview = activeRefValue.startsWith("storybook/review-");
   const showRefSelect = availableRefs.length > 1;
@@ -2249,10 +2251,12 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     ? `${activeRefValue}${activeRefIsReview ? " (your review copy: edits go here, not the game)" : ""} — switch Storybook branch`
     : "Switch between the game branch (read-only) and your local review copy";
   const loadingRef = selectedRef ?? defaultRef;
-  const loadingText = loadingRef
-    ? `Loading ${refDisplayLabel(loadingRef, defaultRef)}…${loadingRef.startsWith("storybook/review-") ? " (your review copy)" : ""}`
+  const loadingRefLabel = refDisplayLabel(loadingRef, defaultRef);
+  const loadingText = loadingRefLabel
+    ? `Loading ${loadingRefLabel}…${loadingRef?.startsWith("storybook/review-") ? " (your review copy)" : ""}`
     : "Loading Storybook…";
-  const defaultRefLabel = defaultRef ? refDisplayLabel(defaultRef, defaultRef) : "game branch";
+  const defaultRefLabel = refDisplayLabel(defaultRef, defaultRef) || "game branch";
+  const snapRefLabel = snapRef ? refDisplayLabel(snapRef, defaultRef) : "";
   const switchRef = useCallback((nextRef: string) => {
     skipLoadRef.current = null;
     const target = !nextRef || (defaultRef && nextRef === defaultRef) ? null : nextRef;
@@ -2329,7 +2333,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // owner always edits the rows on screen. If no review copy exists yet, the first edit creates it as before.
   const beforeAuthor = useCallback(async (targetBranch: string | null): Promise<AuthorBeforeResult> => {
     if (initial || !targetBranch) return { proceed: true };
-    const curRef = snapRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
+    const curRef = snapObjRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
     if (curRef === targetBranch) return { proceed: true };
     const myProject = curProjectRef.current;
     const my = ++seq.current;
@@ -2354,7 +2358,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // losing scroll position / open arc). Switches selectedRef to that branch cleanly if the user was viewing the game copy.
   const syncAfterAuthor = useCallback(async (branch: string) => {
     if (initial) return { ok: true, switched: false };
-    const curRefBefore = snapRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
+    const curRefBefore = snapObjRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
     const switched = curRefBefore !== branch;
     const myProject = curProjectRef.current;
     const my = ++seq.current;
@@ -2391,7 +2395,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const applySha = marks.lastApply?.committed ?? null;
     const applyBranch = marks.lastApply?.branch ?? branch;
     const needsBranchList = Boolean(branch && branch !== syncedBranchRef.current && !availableRefs.includes(branch));
-    const needsApplyReload = Boolean(applySha && applySha !== syncedApplyShaRef.current && snap.ref === applyBranch);
+    const needsApplyReload = Boolean(applySha && applySha !== syncedApplyShaRef.current && applyBranch && snap.ref === applyBranch);
     if (!needsBranchList && !needsApplyReload) return;
     if (needsBranchList) syncedBranchRef.current = branch;
     if (needsApplyReload) syncedApplyShaRef.current = applySha;
@@ -2696,13 +2700,13 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   const mockSummaryText = useMemo(() => {
     if (!storyMap || !snap) return "";
-    if (storyMap.mode === "empty") return `${snap.entities.length} items · ${snap.ref} @ ${shortSha(snap.sha)}`;
+    if (storyMap.mode === "empty") return `${snap.entities.length} items · ${snapRef ? `${snapRef} @ ` : ""}${shortSha(snap.sha)}`;
     const unit = storyMap.mode === "scenes" ? "scene" : "quest";
     const parts = [`${storyMap.nodes.length} ${unit}${storyMap.nodes.length === 1 ? "" : "s"}`];
     if (storyMap.endingCount > 0) parts.push(`${storyMap.endingCount} ending${storyMap.endingCount === 1 ? "" : "s"}`);
     parts.push(`${storyMap.breaks.length} break${storyMap.breaks.length === 1 ? "" : "s"}`);
     return parts.join(", ");
-  }, [storyMap, snap]);
+  }, [storyMap, snap, snapRef]);
 
   const questBreaks = useMemo(
     () => (snap ? findingBreaks(snap, idx, new Map(), (k) => (k.startsWith("quest_step\u0000") ? k.slice("quest_step\u0000".length) : null)).breaks : []),
@@ -2715,7 +2719,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const activeTabContent = snap && (
     <>
       {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
-      <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
+      <nav className={`sb-tabs${tab === "review" && reviewChromeFolded ? " sb-tabs-folded" : ""}`} role="tablist" aria-label="Storybook views">
         {TABS.filter((t) => t.built).map(({ id: t, label }) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
             {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
@@ -2731,6 +2735,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
         {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
           progress={liveProgress} rowStatusBucket={rowStatusBucket}
+          onFocusChromeFoldChange={setReviewChromeFolded}
           suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
           header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
           renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
@@ -2895,7 +2900,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </span>
           )}
           {snap && mockSummaryText && (
-            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={freshness?.tooltip ?? `${snap.ref} ${shortSha(snap.sha)}`}>
+            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={freshness?.tooltip ?? (snapRef ? `${snapRef} ${shortSha(snap.sha)}` : shortSha(snap.sha))}>
               {mockSummaryText}
             </span>
           )}
@@ -3023,8 +3028,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </span>
           )}
           {snap && (
-            <span className={`sb-sha sb-mono${isReviewRef ? " sb-sha-review" : ""}`} title={freshness?.tooltip ?? `${snap.ref} @ ${snap.sha}`} data-testid="sb-sha">
-              {refDisplayLabel(snap.ref, defaultRef)} @ {shortSha(snap.sha)}
+            <span className={`sb-sha sb-mono${isReviewRef ? " sb-sha-review" : ""}`} title={freshness?.tooltip ?? (snapRef ? `${snapRef} @ ${snap.sha}` : shortSha(snap.sha))} data-testid="sb-sha">
+              {snapRefLabel ? `${snapRefLabel} @ ${shortSha(snap.sha)}` : shortSha(snap.sha)}
             </span>
           )}
           {snap && freshness && (

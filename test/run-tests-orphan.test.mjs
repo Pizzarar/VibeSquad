@@ -159,6 +159,38 @@ test("an orphaned small-lane queued waiter leaves the small queue and exits; hol
   assert.match(log(dir), /leaving the suite queue/);
 });
 
+test("w17 L1: an orphaned small-lane holder kills its test tree, releases its small slot, and leaves last record untouched", { timeout: 180000 }, async (t) => {
+  const ctx = setup(t);
+  const { dir, paths } = ctx;
+  const fullResult = { agentId: "full-run", pid: 999999, startedAt: 100, finishedAt: 200, full: true, files: [], tests: 5, pass: 5, fail: 0, failingFiles: [] };
+  writeFileSync(paths.last, JSON.stringify(fullResult));
+  const held = path.join(dir, "held-small.json");
+  const file = path.join(dir, "hold-small.test.mjs");
+  writeFileSync(file, `import test from "node:test";
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+test("holds a small slot", async () => {
+  const c = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+  writeFileSync(${JSON.stringify(held)}, JSON.stringify({ runner: process.ppid, file: process.pid, grandchild: c.pid }));
+  await new Promise((r) => setTimeout(r, 600000));
+});
+`);
+  const wrapper = launch(ctx, [file]);
+  const rt = await runnerPid(ctx);
+  let tree = null;
+  await until(() => (tree = readJson(held)), "the small-lane test file to start");
+  for (const pid of Object.values(tree)) ctx.pids.add(pid);
+  assert.equal(readLock(smallLockPath(paths, 0))?.pid, rt, "the runner holds small slot 0");
+  assert.equal(existsSync(paths.lock), false, "full slot is not held by a small-lane run");
+
+  wrapper.kill("SIGKILL");
+  await until(() => !existsSync(smallLockPath(paths, 0)) && !alive(rt) && !alive(tree.runner) && !alive(tree.file) && !alive(tree.grandchild),
+    "small-slot release and the runner + test tree to exit");
+
+  assert.deepEqual(readLast(paths), fullResult, "orphaned small-lane holder must not clobber full-suite last record");
+  assert.match(log(dir), /shell that launched this run is gone/);
+});
+
 test("launchChain climbs through shells and npm to the first non-launcher; a dead or reused direct parent is an orphan", () => {
   const P = (pid, ppid, start, name, cmd = name) => ({ pid, ppid, start, name, cmd });
   const procs = [

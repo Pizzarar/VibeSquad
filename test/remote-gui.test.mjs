@@ -898,4 +898,153 @@ describe("remote --gui flow", () => {
       }
     }
   });
+
+  test("u2-followups M1/L1: real pwsh sweep deletes marker last (preserving marker on locked file) and rechecks parent reparse point before each delete", (t) => {
+    const candidates = [process.env.PWSH_BIN, path.join(homedir(), ".local", "bin", "pwsh"), "pwsh"].filter(Boolean);
+    const pwshBin = candidates.find((bin) => {
+      const r = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-Command", "1"], { encoding: "utf8" });
+      return !r.error && r.status === 0;
+    });
+    if (!pwshBin) {
+      t.skip("pwsh not installed (checked PWSH_BIN, ~/.local/bin/pwsh, and PATH)");
+      return;
+    }
+
+    const fakeProfile = mkdtempSync(path.join(tmpRoot, "pwsh-u2-followups-"));
+    const scratchRoot = path.join(fakeProfile, "vs-scratch");
+    const runSetup = (rel, { prefix = "" } = {}) => {
+      const script = prefix ? `${prefix}\n${guiScripts.setup(rel)}` : guiScripts.setup(rel);
+      return spawnSync(pwshBin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(script)], {
+        env: { ...process.env, USERPROFILE: fakeProfile },
+        encoding: "utf8",
+      });
+    };
+    const backdate = (targetPath, minsAgo) => {
+      const dt = new Date(Date.now() - minsAgo * 60_000);
+      utimesSync(targetPath, dt, dt);
+    };
+    const mkStage = (agent, name, { ageMin = 90, files = {} } = {}) => {
+      const dir = path.join(scratchRoot, agent, name);
+      mkdirSync(dir, { recursive: true });
+      const marker = path.join(dir, ".vs-gui-stage");
+      writeFileSync(marker, "vsgui");
+      backdate(marker, ageMin);
+      for (const [fname, content] of Object.entries(files)) {
+        const fp = path.join(dir, fname);
+        mkdirSync(path.dirname(fp), { recursive: true });
+        writeFileSync(fp, content);
+        backdate(fp, ageMin);
+      }
+      backdate(dir, ageMin);
+      return dir;
+    };
+
+    // M1: folder with a locked file (z-locked.txt) must preserve .vs-gui-stage so a later sweep can clean it up,
+    // and an unlocked folder must delete .vs-gui-stage LAST.
+    const lockedStage = mkStage("agent-m1", "gui-1111111111111111", {
+      files: { "a-first.txt": "1", "z-locked.txt": "locked" },
+    });
+    const normalStage = mkStage("agent-m1", "gui-2222222222222222", {
+      files: { "a-one.txt": "1", "sub/nested.txt": "2", "z-two.txt": "3" },
+    });
+    backdate(path.join(normalStage, "sub"), 90);
+    backdate(normalStage, 90);
+
+    const logFile = path.join(fakeProfile, "rm-log.txt");
+    const m1Shim = [
+      "function Remove-Item {",
+      "  param([string]$LiteralPath, [switch]$Force, [Alias('EA')]$ErrorAction = 'Stop')",
+      `  Add-Content -LiteralPath '${logFile.replace(/'/g, "''")}' -Value $LiteralPath`,
+      "  if ($LiteralPath -like '*z-locked.txt') { throw [IO.IOException]::new('locked') }",
+      "  Microsoft.PowerShell.Management\\Remove-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction $ErrorAction",
+      "}",
+    ].join("\n");
+
+    const rM1 = runSetup("vs-scratch\\agent-m1\\gui-aaaaaaaaaaaaaaaa", { prefix: m1Shim });
+    assert.equal(rM1.status, 0, `M1 setup failed: ${rM1.stdout}\n${rM1.stderr}`);
+    assert.match(rM1.stdout, /^VSGUI_DIR_OK\s*$/m);
+
+    // Locked stage: marker MUST still exist so the folder is not orphaned.
+    assert.equal(existsSync(lockedStage), true, "folder with locked file should remain");
+    assert.equal(existsSync(path.join(lockedStage, "z-locked.txt")), true, "locked file should remain");
+    assert.equal(existsSync(path.join(lockedStage, ".vs-gui-stage")), true, "marker must be preserved when a locked file fails to delete");
+
+    // Normal stage: completely swept, and marker was deleted LAST.
+    assert.equal(existsSync(normalStage), false, "unlocked old stage must be swept");
+    const rmLog = readFileSync(logFile, "utf8").trim().split(/\r?\n/);
+    const normalRms = rmLog.filter((p) => p.startsWith(normalStage));
+    assert.ok(normalRms.length >= 4, `expected >=4 deletes in normalStage, got: ${normalRms.join(", ")}`);
+    assert.equal(path.basename(normalRms.at(-1)), ".vs-gui-stage", `marker must be deleted last, got order: ${normalRms.join(", ")}`);
+
+    // Subsequent sweep once z-locked.txt is unlocked and folder ages past cutoff cleans up lockedStage because marker was preserved.
+    backdate(lockedStage, 90);
+    const rM1Retry = runSetup("vs-scratch\\agent-m1\\gui-bbbbbbbbbbbbbbbb");
+    assert.equal(rM1Retry.status, 0, `M1 retry setup failed: ${rM1Retry.stdout}\n${rM1Retry.stderr}`);
+    assert.equal(existsSync(lockedStage), false, "previously locked stage must be swept on next pass once unlocked");
+
+    // L1: parent directory replaced with a symlink mid-sweep (TOCTOU) must abort before deleting target's files.
+    const outsideTarget = path.join(fakeProfile, "outside-toctou");
+    mkdirSync(outsideTarget, { recursive: true });
+    const victimOutside = path.join(outsideTarget, "victim.txt");
+    writeFileSync(victimOutside, "precious-outside");
+
+    const toctouStage = mkStage("agent-l1", "gui-3333333333333333", {
+      files: { "a-trigger.txt": "go", "sub/victim.txt": "inside" },
+    });
+    backdate(path.join(toctouStage, "sub"), 90);
+    backdate(toctouStage, 90);
+
+    const subPath = path.join(toctouStage, "sub");
+    const l1Shim = [
+      "function Remove-Item {",
+      "  param([string]$LiteralPath, [switch]$Force, [Alias('EA')]$ErrorAction = 'Stop')",
+      "  Microsoft.PowerShell.Management\\Remove-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction $ErrorAction",
+      "  if ($LiteralPath -like '*a-trigger.txt') {",
+      `    Microsoft.PowerShell.Management\\Remove-Item -LiteralPath '${subPath.replace(/'/g, "''")}' -Recurse -Force`,
+      `    New-Item -ItemType SymbolicLink -Path '${subPath.replace(/'/g, "''")}' -Target '${outsideTarget.replace(/'/g, "''")}' | Out-Null`,
+      "  }",
+      "}",
+    ].join("\n");
+
+    const rL1 = runSetup("vs-scratch\\agent-l1\\gui-cccccccccccccccc", { prefix: l1Shim });
+    assert.equal(rL1.status, 0, `L1 setup failed: ${rL1.stdout}\n${rL1.stderr}`);
+    assert.match(rL1.stdout, /^VSGUI_DIR_OK\s*$/m);
+    assert.equal(existsSync(victimOutside), true, "TOCTOU symlink replacement must NOT delete file in external target");
+    assert.equal(readFileSync(victimOutside, "utf8"), "precious-outside");
+    assert.equal(existsSync(path.join(toctouStage, ".vs-gui-stage")), true, "marker preserved when TOCTOU aborts sweep");
+  });
+
+  test("u2-followups L2: launch wait timeout warns with folder path and exact schtasks /delete command", async () => {
+    let finishHung;
+    const h = harness();
+    const origSpawn = h.deps.spawnFn;
+    h.deps.spawnFn = (bin, args, opts) => {
+      if (bin !== "scp" && decodeStep(args).step === "launch") {
+        const { step, script, cmd } = decodeStep(args);
+        h.steps.push({ step, script, cmd });
+        h.events.push("ssh:launch");
+        const c = new EventEmitter();
+        c.stdout = new EventEmitter();
+        c.stderr = new EventEmitter();
+        c.kill = () => {};
+        finishHung = () => c.emit("close", 255, null);
+        setTimeout(() => h.signal("SIGTERM"), 5);
+        return c;
+      }
+      return origSpawn(bin, args, opts);
+    };
+    h.deps.guiDeps.launchWaitMs = 40;
+    const runP = runRemote(gui("--", "notepad.exe"), h.deps);
+    try {
+      await new Promise((r) => setTimeout(r, 120));
+      assert.deepEqual(h.exits, [143]);
+      assert.match(h.stderr.text, /WARNING:.*vs-scratch\\rn-test1\\gui-[0-9a-f]{16}/);
+      assert.match(h.stderr.text, /schtasks \/delete \/tn VS-remote-gui-0123456789abcdef \/f/);
+      const warnMatches = h.stderr.text.match(/WARNING:.*launch/g) ?? [];
+      assert.equal(warnMatches.length, 1, "launch timeout warning should be printed once");
+    } finally {
+      finishHung?.();
+      await runP;
+    }
+  });
 });

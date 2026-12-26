@@ -7,7 +7,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -37,7 +37,7 @@ const { createServer: createRunnerServer, writeDiscovery } = await import("../ru
 const { RunnerClient } = await import("../server/backend/runner-client.mjs");
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
 const { getLocalToken } = await import("../server/auth.mjs");
-const { attachInboxMedia, getInboxMediaDir, readInboxCards, writeInboxCards } = await import("../server/inbox.mjs");
+const { addInboxCards, attachInboxMedia, getInboxMediaDir, readInboxCards, triageInboxCards, writeInboxCards } = await import("../server/inbox.mjs");
 const { moveInboxCard } = await import("../server/inbox-move.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 
@@ -494,4 +494,259 @@ test("CLI `vs inbox move`: --dry-run writes nothing, owner & Overlord move works
   assert.equal(ov.status, 0, ov.stderr);
   assert.match(ov.stdout, /moved idea-80 → idea-\d+ in Squad Quiet Squad \(quiet\)/);
   assert.equal(readInboxCards(HOME).find((c) => c.id === "idea-80").status, "archived");
+});
+
+test("M1: concurrent edit or dispatch between create and archive aborts with 409, rolls back new card, and preserves the edit", async () => {
+  seed([
+    { id: "idea-90", text: "Original text", title: "Original", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ]);
+
+  // Simulate an edit landing between Step 1 (create) and Step 2 (locked recheck + archive)
+  await assert.rejects(
+    () => moveInboxCard(
+      { cardId: "idea-90", toSquad: "quiet", baseHome: HOME },
+      ROOT,
+      {
+        caller: { kind: "owner" },
+        agents: [],
+        afterCreate: async () => {
+          triageInboxCards(
+            { action: "update", cardId: "idea-90", patch: { text: "Edited while move was in flight" }, baseHome: HOME },
+            ROOT,
+          );
+        },
+      },
+    ),
+    (e) => e?.status === 409 && /modified while the move was in progress/i.test(e.message) && /Squad Alpha.*\(sq\)/.test(e.message),
+  );
+
+  // Old card is NOT archived, retains its edit, and the rolled-back new card is gone
+  const afterConflict = readInboxCards(HOME);
+  assert.equal(afterConflict.length, 1);
+  assert.equal(afterConflict[0].id, "idea-90");
+  assert.equal(afterConflict[0].status, "parked");
+  assert.equal(afterConflict[0].text, "Edited while move was in flight");
+
+  // Retry succeeds and carries the edited text
+  const retry = await moveInboxCard(
+    { cardId: "idea-90", toSquad: "quiet", baseHome: HOME },
+    ROOT,
+    { caller: { kind: "owner" }, agents: [] },
+  );
+  assert.equal(retry.ok, true);
+  const moved = readInboxCards(HOME).find((c) => c.id === retry.newCardId);
+  assert.equal(moved.text, "Edited while move was in flight");
+
+  // Concurrent dispatch between Step 1 and Step 2 also aborts with 409 and rolls back
+  seed([
+    { id: "idea-91", text: "Will be dispatched", title: "Dispatch race", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ]);
+  await assert.rejects(
+    () => moveInboxCard(
+      { cardId: "idea-91", toSquad: "quiet", baseHome: HOME },
+      ROOT,
+      {
+        caller: { kind: "owner" },
+        agents: [],
+        afterCreate: async () => {
+          const cur = readInboxCards(HOME);
+          const target = cur.find((c) => c.id === "idea-91");
+          target.deliveredTo = ids.buddy;
+          target.deliveredAt = "2026-02-01T00:00:00.000Z";
+          writeInboxCards(cur, HOME);
+        },
+      },
+    ),
+    (e) => e?.status === 409 && /dispatched/i.test(e.message),
+  );
+  const afterDispatchRace = readInboxCards(HOME);
+  assert.equal(afterDispatchRace.length, 1);
+  assert.equal(afterDispatchRace[0].status, "parked");
+  assert.equal(afterDispatchRace[0].deliveredTo, ids.buddy);
+});
+
+test("M2: reserved move: requestId prefix is refused on inbox add so agents cannot block a future move", async () => {
+  seed([
+    { id: "idea-92", text: "Legit card", title: "Legit", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ]);
+
+  const agentAttempt = await call(ids.worker, "POST", "/__vibesquad/inbox", {
+    ideas: ["squat move prefix"],
+    teamId: "sq",
+    requestId: "move:idea-92",
+  });
+  assert.equal(agentAttempt.status, 400, agentAttempt.text);
+  assert.match(agentAttempt.body.error, /reserved/i);
+
+  const upperAttempt = await call("header", "POST", "/__vibesquad/inbox", {
+    ideas: ["squat uppercase prefix"],
+    teamId: "sq",
+    requestId: "MOVE:idea-92",
+  });
+  assert.equal(upperAttempt.status, 400, upperAttempt.text);
+  assert.match(upperAttempt.body.error, /reserved/i);
+
+  assert.throws(
+    () => addInboxCards({ ideas: ["direct"], teamId: "sq", requestId: "move:idea-92", baseHome: HOME }, ROOT),
+    /reserved/i,
+  );
+
+  // Legitimate move of idea-92 still succeeds
+  const moved = await call("header", "POST", "/__vibesquad/inbox/move", { cardId: "idea-92", toSquad: "quiet" });
+  assert.equal(moved.status, 200, moved.text);
+});
+
+test("L1: internal 500 errors are returned as HTTP 500 (not 400), while malformed JSON stays 400", async () => {
+  const missingAtt = path.join(getInboxMediaDir(HOME), "idea-93", "missing.png");
+  seed([
+    {
+      id: "idea-93",
+      text: `Broken attachment\n\nScreenshot: ${missingAtt}`,
+      title: "Missing media",
+      teamId: "sq",
+      laneId: "art",
+      scope: "UI",
+      status: "parked",
+      attachments: [{ path: missingAtt, mime: "image/png", bytes: 10 }],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ]);
+
+  const res500 = await call("header", "POST", "/__vibesquad/inbox/move", { cardId: "idea-93", toSquad: "quiet" });
+  assert.equal(res500.status, 500, res500.text);
+  assert.match(res500.body.error, /attachment file missing on disk/i);
+
+  const badJson = await fetch(`http://127.0.0.1:${vsPort}/__vibesquad/inbox/move`, {
+    method: "POST",
+    headers: { ...hdr("header"), "content-type": "application/json" },
+    body: "{not-json",
+  });
+  assert.equal(badJson.status, 400);
+});
+
+test("L2: move error messages include Squad name and id", async () => {
+  seed([
+    { id: "idea-94", text: "open", title: "open", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+    { id: "idea-95", text: "moved", title: "moved", teamId: "sq", laneId: "art", scope: "infra", status: "archived", movedTo: { cardId: "idea-999", teamId: "quiet", teamName: "Quiet Squad" }, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ]);
+
+  const third = await call(ids.thirdOverlord, "POST", "/__vibesquad/inbox/move", { cardId: "idea-94", toSquad: "quiet" });
+  assert.equal(third.status, 403);
+  assert.match(third.body.error, /"Squad Alpha" \(sq\)/);
+  assert.match(third.body.error, /"Third Squad" \(third\)/);
+
+  const former = await call(ids.formerOldOverlord, "POST", "/__vibesquad/inbox/move", { cardId: "idea-94", toSquad: "quiet" });
+  assert.equal(former.status, 403);
+  assert.match(former.body.error, /"Squad Alpha" \(sq\)/);
+
+  const same = await call("header", "POST", "/__vibesquad/inbox/move", { cardId: "idea-94", toSquad: "sq" });
+  assert.equal(same.status, 400);
+  assert.match(same.body.error, /"Squad Alpha" \(sq\)/);
+
+  const already = await call("header", "POST", "/__vibesquad/inbox/move", { cardId: "idea-95", toSquad: "quiet" });
+  assert.equal(already.status, 409);
+  assert.match(already.body.error, /"Squad Alpha" \(sq\)/);
+  assert.match(already.body.error, /"Quiet Squad" \(quiet\)/);
+});
+
+test("L3: same-name attachments are disambiguated cleanly and written atomically with no leftover temp files", async () => {
+  const pngA = Buffer.concat([TINY_PNG, Buffer.from("AAA")]);
+  const pngB = Buffer.concat([TINY_PNG, Buffer.from("BBB")]);
+  const srcA = path.join(getInboxMediaDir(HOME), "idea-96", "a", "shot.png");
+  const srcB = path.join(getInboxMediaDir(HOME), "idea-96", "b", "shot.png");
+  mkdirSync(path.dirname(srcA), { recursive: true });
+  mkdirSync(path.dirname(srcB), { recursive: true });
+  writeFileSync(srcA, pngA);
+  writeFileSync(srcB, pngB);
+
+  seed([
+    {
+      id: "idea-96",
+      text: `Two screenshots\n- First: ${srcA}\n- Second: ${srcB}`,
+      title: "Same-name attachments",
+      teamId: "sq",
+      laneId: "art",
+      scope: "UI",
+      status: "parked",
+      attachments: [
+        { path: srcA, mime: "image/png", bytes: pngA.length },
+        { path: srcB, mime: "image/png", bytes: pngB.length },
+      ],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ]);
+
+  const res = await call("header", "POST", "/__vibesquad/inbox/move", { cardId: "idea-96", toSquad: "quiet" });
+  assert.equal(res.status, 200, res.text);
+
+  const newCard = readInboxCards(HOME).find((c) => c.id === res.body.newCardId);
+  assert.equal(newCard.attachments?.length, 2);
+  const [att1, att2] = newCard.attachments;
+  assert.notEqual(att1.path, att2.path);
+  assert.equal(path.basename(att1.path), "shot.png");
+  assert.equal(path.basename(att2.path), "shot-2.png");
+  assert.deepEqual(readFileSync(att1.path), pngA);
+  assert.deepEqual(readFileSync(att2.path), pngB);
+  assert.ok(newCard.text.includes(att1.path));
+  assert.ok(newCard.text.includes(att2.path));
+  assert.ok(!newCard.text.includes(srcA));
+  assert.ok(!newCard.text.includes(srcB));
+
+  const destFiles = readdirSync(path.join(getInboxMediaDir(HOME), newCard.id));
+  assert.deepEqual(destFiles.sort(), ["shot-2.png", "shot.png"]);
+});
+
+test("L4: offline CLI checks live runner agents when available and skips live-agent label check cleanly when truly offline", async () => {
+  const runOfflineCli = (args, extraEnv = {}) => new Promise((resolveRun) => {
+    const env = {
+      ...process.env,
+      VIBESQUAD_PORT: "1", // unreachable VS server
+      VIBESQUAD_TEAMS_FILE: path.join(ROOT, "teams.json"),
+      VIBESQUAD_IGNORE_HOME_TEAMS: "1",
+      ...extraEnv,
+    };
+    delete env.VS_AGENT_ID;
+    delete env.PASEO_AGENT_ID;
+    delete env.VS_AGENT_TOKEN;
+    const child = spawn(process.execPath, [CLI, "inbox", "move", ...args], {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString(); });
+    child.stderr.on("data", (d) => { stderr += d.toString(); });
+    child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+  });
+
+  // 1. VS server unreachable, but runner IS alive: live-agent label check catches linkedAgent
+  seed([
+    { id: "idea-linked-label", text: "linked", title: "linked", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ]);
+  const blockedOffline = await runOfflineCli(["idea-linked-label", "--to-squad", "quiet"], { VIBESQUAD_HOME: HOME });
+  assert.notEqual(blockedOffline.status, 0);
+  assert.match(blockedOffline.stderr, /linked to live agent/i);
+
+  // 2. Truly offline (no VS server, no runner in isolated home): moves cleanly without crashing
+  const offlineHome = tmp("vs-move-offline-");
+  writeFileSync(path.join(offlineHome, "local-token"), OWNER_TOKEN, "utf8");
+  writeInboxCards([
+    { id: "idea-97", text: "offline card", title: "offline", teamId: "sq", laneId: "art", scope: "infra", status: "parked", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ], offlineHome);
+  const okOffline = await runOfflineCli(["idea-97", "--to-squad", "quiet"], { VIBESQUAD_HOME: offlineHome });
+  assert.equal(okOffline.status, 0, okOffline.stderr);
+  assert.match(okOffline.stdout, /moved idea-97 → idea-\d+ in Squad Quiet Squad \(quiet\)/);
+  assert.equal(readInboxCards(offlineHome).find((c) => c.id === "idea-97").status, "archived");
+
+  // 3. Direct offline moveInboxCard (agents=null): skips label scan cleanly, still refuses topicAgentId
+  writeInboxCards([
+    { id: "idea-98", text: "topic card", title: "topic", teamId: "sq", laneId: "art", scope: "infra", status: "parked", topicAgentId: "rn-some-agent", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+  ], offlineHome);
+  await assert.rejects(
+    () => moveInboxCard({ cardId: "idea-98", toSquad: "quiet", baseHome: offlineHome }, ROOT, { caller: { kind: "owner" } }),
+    (e) => e?.status === 409 && /linked to live agent rn-some-agent/i.test(e.message),
+  );
 });

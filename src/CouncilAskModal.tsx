@@ -53,7 +53,8 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
     if (!wasLoading.current || loading) return;
     wasLoading.current = false;
     setPicked(lastExchange(messages));
-  }, [loading, messages]);
+    if (asked === undefined) setQuestion((cur) => cur || lastOwnerMessage(messages));
+  }, [loading, messages, asked]);
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { if (asked !== undefined) dialog.current?.focus({ preventScroll: true }); }, [asked]);
   const [busy, setBusy] = useState(false);
@@ -213,7 +214,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
 // ── One Chat fold F8 (idea-3240, flag vs.onechat.fold.f8, default ON): the question is typed as `/council <question>` ──
 
 /** A snapshot of RiffBot's recent messages: read once, so what the owner ticks cannot shift under them. */
-async function riffBotMessages(agentId: string): Promise<ContextMsg[]> {
+export async function riffBotMessages(agentId: string): Promise<ContextMsg[]> {
   const entries = DEMO ? demoTimeline(agentId)
     : coalesceReplies((await runnerHandle(agentId).timeline.refetch({ limit: 60 })).entries as Parameters<typeof coalesceReplies>[0]);
   return contextMessages(entries, stripBootPreamble);

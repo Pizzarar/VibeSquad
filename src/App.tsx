@@ -1491,7 +1491,7 @@ function useServerHealth() {
         if (alive) setStaleBuild(h?.stale);
         if (alive) {
           setLocalAccess(h?.localAccess, h);
-          setOwnerConfirmed(h?.localAccess === "owner");
+          setOwnerConfirmed(h?.localAccess === "owner" && (h?.role === undefined || h?.role === null || h?.role === "owner"));
         }
         // E6b: a scoped bug-tester device learns its role/allowedTeams/deviceName from /api/auth/status too.
         if (alive && (h?.localAccess === "bug-tester" || h?.role === "bug-tester") && !Array.isArray(h?.allowedTeams)) {

@@ -11,7 +11,7 @@ import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTE
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
 import { reopenCardHits } from "./preview-hits.mjs";
-import { listTryOptions, startTryBuild } from "./try-builds.mjs";
+import { listTryOptions, startTryBuild, stopTryBuild } from "./try-builds.mjs";
 import { TRY_FRAME_PREFIX, createTryFrameStore, isTryFrameAssetPath } from "./try-frame.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
@@ -89,6 +89,7 @@ import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleDarkroomEdit } from "./darkroom-edit.mjs";
 import { handleDarkroomUsage } from "./darkroom-usage.mjs";
+import { handleDarkroomApply } from "./darkroom-apply.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -2643,8 +2644,19 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     };
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
-      const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
-      if (route === "/slots") return ok(allocator.studioSlots(storage));
+      const requestedProject = String(params.get("project") ?? "").trim();
+      const isAgent = caller.kind === "agent";
+      const callerTeam = isAgent ? String(caller.team ?? "").trim() : "";
+      const isOverlord = isAgent && caller.overlord === true && (!caller.role || caller.role === "lead");
+      if (isAgent && !callerTeam) {
+        return sendJson(res, 403, { error: `scheduler: ${caller.id} has no Squad; refusing` });
+      }
+      if (isAgent && !isOverlord && requestedProject && !sameId(requestedProject, callerTeam)) {
+        return sendJson(res, 403, { error: `scheduler: ${caller.id} is in Squad "${callerTeam}", not "${requestedProject}"; an agent reads only its own Squad` });
+      }
+      const scopedProject = isAgent && !isOverlord ? callerTeam : (requestedProject || null);
+      const filter = { ...storage, project: scopedProject, lane: params.get("lane") };
+      if (route === "/slots") return ok(allocator.studioSlots(filter));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
       const waveStatusMatch = route.match(/^\/waves\/([^/]+)$/);
@@ -2654,7 +2666,13 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         return sendFor(req, res, 200, st, rootDir);
       }
       const match = route.match(/^\/work\/([^/]+)$/);
-      if (match) return ok({ work: scheduler.getWork(match[1], storage) });
+      if (match) {
+        const work = scheduler.getWork(match[1], storage);
+        if (isAgent && !isOverlord && !sameId(work.project, callerTeam)) {
+          return sendJson(res, 403, { error: `scheduler: ${caller.id} is in Squad "${callerTeam}", not "${work.project}"; an agent reads only its own Squad` });
+        }
+        return ok({ work });
+      }
     } else if (req.method === "POST") {
       const rawBody = await readBody(req);
       const body = sanitizeBody(rawBody);
@@ -2873,14 +2891,19 @@ async function handleTryBuilds(req, res, caller, rootDir, opts) {
   const read = req.method === "GET";
   if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   try {
-    const body = read ? { project: new URL(req.url, "http://x").searchParams.get("project") } : await readCleanBody(req);
+    const params = read ? new URL(req.url, "http://x").searchParams : null;
+    const body = read ? { project: params.get("project"), q: params.get("q") } : await readCleanBody(req);
     const project = typeof body.project === "string" ? body.project.toLowerCase() : null;
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "Invalid project slug" });
     const repoRoot = opts.repoRoot ?? laneWorkingDir(project, project, rootDir);
     if (!repoRoot) return sendJson(res, 404, { ok: false, error: "This project has no folder on this computer." });
     const scope = { project, repoRoot, home: opts.homeDir };
-    if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions(scope) });
+    if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions({ ...scope, query: typeof body.q === "string" ? body.q : "" }) });
     if (typeof body.stillOff === "string") return sendJson(res, 200, { ok: true, reopened: await reopenCardHits(project, body.stillOff, { home: opts.homeDir }) });
+    if (body.stop === true) {
+      const stopped = await stopTryBuild({ ...scope, ref: body.ref, ...opts.tryPreview });
+      return sendJson(res, 200, { ok: true, ...stopped });
+    }
     const { state } = await startTryBuild({ ...scope, ref: body.ref, refresh: body.refresh === true, createdBy: "owner", ...opts.tryPreview });
     return sendJson(res, 202, { ok: true, state });
   } catch (e) {
@@ -5018,6 +5041,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/edit":
       case "/__vibesquad/darkroom/slice":
         return handleDarkroomEdit(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
+      case "/__vibesquad/darkroom/apply":
+        // Linked worktrees may target only attached project roots as their main repo (never arbitrary runner cwds from navRoots).
+        return handleDarkroomApply(req, res, navRoots(rootDir, opts), sendJson, readBody, owner, {
+          mainRepoRoots: allowedAttachRoots(rootDir, opts).filter((r) => !isUnsafeRoot(r)),
+        });
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);

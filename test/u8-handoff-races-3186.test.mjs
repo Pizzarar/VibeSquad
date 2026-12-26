@@ -478,3 +478,87 @@ test('idea-3186 Race 6: triggerSelfHandoff validates explicit profile before set
   );
   assert.equal(lead.labels.role, 'lead', 'bad profile request must not retire old lead via settleDeduped');
 });
+
+// ── u8-followups M2: retired lead bg-shell completion relays to live successor (or degrades safely) ──
+test('u8-followups M2: retired lead bg-shell completion is relayed to the live successor and predecessor parks', async (t) => {
+  const dir = tmp();
+  const s = fakeSpawn();
+  const r = boot(dir, s, { parkGraceMs: 60_000 });
+  cleanup(t, dir, r);
+
+  const lead1 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot1',
+    meta: { title: '(old) Feat1', team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } },
+  });
+  const lead2 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot2',
+    meta: { title: 'Feat2', team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } },
+  });
+  await tick();
+  s.childOf(lead1).finish();
+  s.childOf(lead2).finish();
+  await tick();
+
+  // Retire lead1 -> lead2 while lead1 is still live holding a background shell.
+  r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
+  const entry1 = r.live.get(lead1);
+  assert.ok(entry1, 'lead1 is still live before bg-wake');
+  entry1.heldWork = [{ pid: 5555, name: 'bash', cmd: 'node --test test/foo.test.mjs' }];
+
+  r._wakeAfterBackground(lead1, entry1);
+  await tick();
+
+  // lead1 must NOT receive a bg-wake turn and must park cleanly.
+  assert.deepEqual(s.textsOf(lead1), ['boot1'], 'retired lead1 must not start a bg-wake turn');
+  assert.equal(r.status(lead1).status, 'parked', 'retired lead1 should park after relaying');
+  assert.equal(entry1.heldWork, null);
+  const predBgWake = r.timeline(lead1).find((e) => e.type === 'bg-wake');
+  assert.ok(predBgWake, 'lead1 logs bg-wake event');
+  assert.equal(predBgWake.relayedTo, lead2, 'lead1 bg-wake records relayedTo successor');
+
+  // lead2 (live successor) receives a clear notice naming lead1 and the finished command.
+  const succTexts = s.textsOf(lead2);
+  assert.equal(succTexts.length, 2, 'live successor must receive relayed bg-wake notice');
+  assert.match(succTexts[1], new RegExp(lead1), 'relay notice names retired predecessor');
+  assert.match(succTexts[1], /node --test test\/foo\.test\.mjs/, 'relay notice names finished background command');
+  const succLastInput = r.timeline(lead2).filter((e) => e.type === 'input').at(-1);
+  assert.equal(succLastInput?.origin, 'bg-wake');
+  s.childOf(lead2).finish();
+});
+
+test('u8-followups M2: retired lead bg-shell completion with no live successor degrades safely without throwing or looping', async (t) => {
+  const dir = tmp();
+  const s = fakeSpawn();
+  const r = boot(dir, s, { parkGraceMs: 60_000 });
+  cleanup(t, dir, r);
+
+  const lead1 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot1',
+    meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } },
+  });
+  await tick();
+  s.childOf(lead1).finish();
+  await tick();
+
+  // Retire lead1 with NO live successor in the lane.
+  r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1' } });
+  const entry1 = r.live.get(lead1);
+  assert.ok(entry1);
+  entry1.heldWork = [{ pid: 6666, name: 'bash', cmd: 'make build' }];
+
+  assert.doesNotThrow(() => r._wakeAfterBackground(lead1, entry1));
+  await tick();
+
+  assert.equal(entry1.heldWork, null);
+  assert.equal(entry1.parkTimer, null, 'no retry timer left running');
+  assert.deepEqual(s.textsOf(lead1), ['boot1'], 'retired lead1 must not start a bg-wake turn');
+  assert.equal(r.status(lead1).status, 'parked', 'retired lead1 parks cleanly');
+  const errEv = r.timeline(lead1).find((e) => e.type === 'error' && /no live successor/i.test(e.message ?? ''));
+  assert.ok(errEv, 'logs safe notice when no live successor exists');
+});

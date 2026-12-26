@@ -1737,3 +1737,73 @@ test("idea-2631 M2: when sync is refused or a request aborts, every joined/folde
   assert.equal(w3.sends().filter((c) => c[1] === "rn-ove").length, 1, "primary requester told once on abort");
   assert.equal(w3.sends().filter((c) => c[1] === "rn-ove2").length, 1, "joined/folded requester told once on abort");
 });
+
+test("u10-followups: runSyncAsync resolves hex-looking branch names via refs/heads/ for tip and ancestors", async () => {
+  const repo = tmp();
+  const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git("init", "-q", "-b", "master");
+  git("config", "user.email", "t@t");
+  git("config", "user.name", "t");
+  git("config", "commit.gpgsign", "false");
+  mkdirSync(path.join(repo, "server"), { recursive: true });
+  writeFileSync(path.join(repo, "server", "sync-runtime.mjs"), `
+    import { execFileSync } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    export function runSync({ repoRoot, tip, ancestors = [], env = process.env } = {}) {
+      if (env.TEST_CAPTURED_ARGS) {
+        writeFileSync(env.TEST_CAPTURED_ARGS, JSON.stringify({ tip, ancestors }));
+      }
+      if (env.TEST_MOVE_HEX_BRANCH_TO) {
+        execFileSync("git", ["-C", repoRoot, "update-ref", "refs/heads/deadbeef", env.TEST_MOVE_HEX_BRANCH_TO], { stdio: "ignore" });
+      }
+      return {
+        synced: true,
+        commit: tip,
+        built: false,
+      };
+    }
+  `);
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const baseSha = git("rev-parse", "HEAD");
+  git("branch", "cafebabe", baseSha);
+
+  writeFileSync(path.join(repo, "server", "tip1.txt"), "tip1");
+  git("add", ".");
+  git("commit", "-qm", "tip1");
+  const tip1Sha = git("rev-parse", "HEAD");
+  git("branch", "deadbeef", tip1Sha);
+  git("update-ref", "refs/remotes/origin/master", tip1Sha);
+
+  git("checkout", "-qb", "next");
+  writeFileSync(path.join(repo, "server", "tip2.txt"), "tip2");
+  git("add", ".");
+  git("commit", "-qm", "tip2");
+  const tip2Sha = git("rev-parse", "HEAD");
+  git("checkout", "-q", "master");
+
+  const env = { ...process.env, ...rtEnv(tmp()), VIBESQUAD_HOME: tmp(), XDG_CACHE_HOME: tmp() };
+  mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  mkdirSync(path.join(env.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
+  writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: baseSha, repo: path.join(repo, ".git") }));
+
+  // Hex-looking branch names ("deadbeef" tip, "cafebabe" ancestor) must resolve via refs/heads/ to their commit SHAs
+  // before spawning sync, so mid-sync branch movement still matches the pinned SHA.
+  const capturedPath = path.join(tmp(), "captured.json");
+  const hexBranch = await runSyncAsync({
+    env: { ...env, TEST_CAPTURED_ARGS: capturedPath, TEST_MOVE_HEX_BRANCH_TO: tip2Sha },
+    tip: "deadbeef",
+    ancestors: ["cafebabe"],
+  });
+  assert.equal(hexBranch.ok, true, hexBranch.reason);
+  assert.equal(hexBranch.commit, tip1Sha);
+  assert.equal(git("rev-parse", "refs/heads/deadbeef"), tip2Sha, "fake sync advanced deadbeef mid-run");
+  const captured = JSON.parse(readFileSync(capturedPath, "utf8"));
+  assert.equal(captured.tip, tip1Sha, "hex-looking tip branch was pinned to its commit SHA");
+  assert.deepEqual(captured.ancestors, [baseSha], "hex-looking ancestor branch was pinned to its commit SHA");
+
+  // A genuine hex commit SHA (not a branch name) still passes through and succeeds.
+  const literalSha = await runSyncAsync({ env, tip: tip1Sha.slice(0, 10) });
+  assert.equal(literalSha.ok, true, literalSha.reason);
+  assert.equal(literalSha.commit, tip1Sha);
+});

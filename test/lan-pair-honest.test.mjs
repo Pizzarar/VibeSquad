@@ -192,7 +192,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(p.pairIpUrl, new RegExp(`^https://${esc(MESH_IP)}:4180/pair\\?code=`));
     assert.equal(p.caHttpUrl, `http://${MESH_IP}:4180/ca.crt`);
     assert.equal(p.desktopSetupHttpUrl, `https://${MESH_IP}:4180/VibeSquad-setup.exe`);
-    assert.equal(p.androidApkHttpUrl, `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.equal(p.androidApkHttpUrl, `http://${MESH_IP}:4180/VibeSquad.apk`);
 
     const authStatus = auth.getAuthStatus();
     assert.equal(authStatus.lanCertCovered, false);
@@ -220,17 +220,20 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     // Rendered window defaults to Meshnet, refuses initialNetworkMode="lan", hides LAN hrefs, shows plain notice.
     assert.equal(defaultPairNetworkMode(MESH_IP, LAN_NEW, false), "meshnet");
     assert.equal(defaultPairNetworkMode("", LAN_NEW, false), "meshnet");
-    const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } }, "owner", "lan");
     assert.match(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /pair-lan-unavailable is-info/, "Meshnet working uses neutral info style");
-    assert.match(html, /HOME WI-FI UNAVAILABLE/);
+    assert.match(html, /Home Wi-Fi needs renewal · Meshnet works/);
     assert.doesNotMatch(html, /HOME LAN UNAVAILABLE/, "use Home Wi-Fi consistently");
-    assert.doesNotMatch(html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1], /192\.0\.2\.(10|20)/, "no raw IP in banner");
+    const bannerBlock = html.match(/id="pair-lan-unavailable-text"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/)[1];
+    assert.doesNotMatch(bannerBlock, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.match(html, /NordVPN Meshnet/);
-    assert.doesNotMatch(html, /Restart VibeSquad/i, "never suggest restart when Meshnet exists");
+    assert.match(html, /To fix Home Wi-Fi later:/, "idea-3798: shows why and vs tls renew fix when Wi-Fi is uncovered and Meshnet works");
+    assert.match(html, /vs tls renew/);
+    assert.doesNotMatch(html, /data-testid="pair-restart-btn"/, "never offer plain host restart button for lan-uncovered");
     assert.doesNotMatch(html, /certificate phones trust/i, "plain wording in modal banner");
     assert.doesNotMatch(html, /href="https?:\/\/192\.0\.2\.20/);
-    assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
     assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad-setup\\.exe"`));
     assert.match(html, /Meshnet only right now/);
     assert.doesNotMatch(html, /auto-discovers Home (?:LAN|Wi-Fi) first/);
@@ -260,7 +263,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.doesNotMatch(resolved.activeQrSvg, /bad-lan|bad-ip/);
     assert.equal(resolved.caUrl, `http://${MESH_IP}:4180/ca.crt`);
     assert.equal(resolved.setupUrl, `https://${MESH_IP}:4180/VibeSquad-setup.exe`);
-    assert.equal(resolved.apkUrl, `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.equal(resolved.apkUrl, `http://${MESH_IP}:4180/VibeSquad.apk`);
 
     // phonePairLinkAndQr never falls back to LAN when lanCertCovered === false.
     assert.deepEqual(
@@ -303,12 +306,12 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanHttpsUrl, `https://${LAN_OLD}:4180`);
     assert.equal(p.lanCaUrl, `http://${LAN_OLD}:4180/ca.crt`);
     assert.equal(p.lanDesktopInstallerUrl, `https://${LAN_OLD}:4180/VibeSquad-setup.exe`);
-    assert.equal(p.lanAndroidApkUrl, `https://${LAN_OLD}:4180/VibeSquad.apk`);
+    assert.equal(p.lanAndroidApkUrl, `http://${LAN_OLD}:4180/VibeSquad.apk`);
 
-    const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } }, "owner", "lan");
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
-    assert.match(html, new RegExp(`href="https://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
     assert.match(html, /Found automatically on your network/);
     assert.match(html, /auto-discovers Home Wi-Fi first/);
   });
@@ -325,10 +328,10 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(p.lanPairUrl, new RegExp(`^https://${esc(LAN_OLD)}:4180/pair\\?code=${p.code}`));
     assert.match(p.lanQrSvg, /<svg/);
 
-    const html = renderModal({ ...p, androidApkAvailable: true });
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } });
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
-    assert.match(html, new RegExp(`href="https://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
   });
 
   test("4. No Meshnet AND served leaf doesn't cover LAN IP: 503 from pair/start, no dead QR or LAN links", async () => {
@@ -350,7 +353,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanCertOldIp, LAN_OLD);
     assert.equal(p.lanIp, LAN_NEW);
     assert.equal(p.lanCertAction, "turn-on-meshnet");
-    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
     assert.doesNotMatch(p.lanCertNextStep, /back on on/i);
     assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "turn-on-meshnet requires a restart too (idea-3784)");
     assert.match(p.error, /Phone pairing isn't available right now/i);
@@ -377,7 +380,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(dev.lanHttpsUrl, null);
     assert.equal(dev.lanAndroidApkUrl, null);
     assert.equal(dev.lanCertAction, "turn-on-meshnet");
-    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
 
     // Non-owner scopes (bug-tester / owner-playtest) must NOT receive lanCertNextStep or lanCertAction from pair/start.
     for (const nonOwnerScope of [{ role: "owner-playtest", allowedTeams: null }, { role: "bug-tester", allowedTeams: ["alpha"] }]) {
@@ -418,7 +421,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const bannerText = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(bannerText, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.doesNotMatch(bannerText, /back on on/i);
-    assert.match(bannerText, /Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window/);
+    assert.match(bannerText, /Turn NordVPN Meshnet back on and restart VibeSquad on this PC\./);
+    assert.doesNotMatch(bannerText, /then reopen this window/i);
     assert.match(html, /restart VibeSquad on this PC/i, "turn-on-meshnet also requires a restart (idea-3784)");
     assert.doesNotMatch(html, /certificate phones trust/i);
     assert.doesNotMatch(html, /data-testid="pair-phone-card"/, "steps 1-3 replaced by single message");
@@ -468,7 +472,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const meshDown = await callPairStart();
     assert.equal(meshDown.status, 503);
     assert.equal(meshDown.body.lanCertAction, "turn-on-meshnet");
-    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
     assert.match(meshDown.body.lanCertNextStep, /restart VibeSquad on this PC/i);
 
     // Case B: Metadata missing -> unverified, NEVER restart.
@@ -517,7 +521,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(lanOnly.body.lanCertAction, "restart");
     assert.equal(
       lanOnly.body.lanCertNextStep,
-      "Restart VibeSquad on this PC, then reopen this window. Phones already paired will need to pair again after the restart.",
+      "Restart VibeSquad on this PC. Phones already paired will need to pair again after the restart.",
     );
 
     const lanOnlyHtml = renderModal({
@@ -539,7 +543,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     });
     const lanOnlyBanner = lanOnlyHtml.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(lanOnlyBanner, /192\.0\.2\.(10|20)/, "no raw IP in banner");
-    assert.match(lanOnlyBanner, /Restart VibeSquad on this PC, then reopen this window/);
+    assert.match(lanOnlyBanner, /Restart VibeSquad on this PC\./);
+    assert.doesNotMatch(lanOnlyBanner, /then reopen this window/i);
     assert.match(lanOnlyBanner, /Phones already paired will need to pair again after the restart\./);
 
     // Case C with relay running -> short relay line mentioning restart.
@@ -1363,5 +1368,61 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       chmodSync(crtPath, 0o600);
     }
     assert.equal(warnings.length, 1, `expected 1 warning across 3 calls, got ${warnings.length}: ${JSON.stringify(warnings)}`);
+  });
+});
+
+describe("idea-3777 + idea-3778: pair/start timeout and ref reset on re-mint", () => {
+  test("idea-3777: fetchPairStartWithTimeout aborts a hanging pair/start after timeoutMs and reports timedOut=true", async () => {
+    const logicMod = await import(phonePairLogicUrl);
+    assert.equal(logicMod.PAIR_START_TIMEOUT_MS, 15_000);
+    let sawAbort = false;
+    const hangingFetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          sawAbort = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    const res = await logicMod.fetchPairStartWithTimeout(hangingFetch, "owner", [], { timeoutMs: 25 });
+    assert.equal(sawAbort, true, "hanging fetch signal must be aborted");
+    assert.equal(res.timedOut, true);
+    assert.equal(res.aborted, false);
+    assert.equal(res.ok, false);
+  });
+
+  test("idea-3777: parentSignal cancellation returns aborted=true without timedOut=true", async () => {
+    const logicMod = await import(phonePairLogicUrl);
+    const parent = new AbortController();
+    const hangingFetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    const pending = logicMod.fetchPairStartWithTimeout(hangingFetch, "owner", [], { timeoutMs: 5_000, parentSignal: parent.signal });
+    parent.abort();
+    const res = await pending;
+    assert.equal(res.aborted, true);
+    assert.equal(res.timedOut, false);
+  });
+
+  test("idea-3778: PairDeviceModal resets pairSettledRef and pairLanCertRef at each startPairing and handles request orderings", async () => {
+    const startIdx = modalSrc.indexOf("const startPairing = useCallback");
+    const fetchIdx = modalSrc.indexOf("fetchPairStartWithTimeout", startIdx);
+    assert.ok(startIdx > 0 && fetchIdx > startIdx);
+    const prelude = modalSrc.slice(startIdx, fetchIdx);
+    assert.match(prelude, /pairSettledRef\.current = false;/, "must reset pairSettledRef before fetching");
+    assert.match(prelude, /pairLanCertRef\.current = null;/, "must reset pairLanCertRef before fetching");
+    assert.match(prelude, /pendingDevicesLanCertRef\.current = null;/, "must reset pendingDevicesLanCertRef before fetching");
+
+    // Verify request ordering: after a prior settled covered result, resetting refs lets a subsequent
+    // /devices uncovered response take effect if the re-mint fails without a lanCertCovered payload.
+    const prevCovered = { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null };
+    const devUncovered = { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "restart", lanCertNextStep: "Restart VibeSquad", lanCertDirectRefused: null, lanCertCaMismatch: null };
+    // While re-mint is in flight (refs reset), /devices uncovered is deferred (returns null, not stale covered=true or early false flash).
+    const duringReMint = mergeDevicesLanCert({ pairSettled: false, mintInFlight: true, pairLanCert: null, prevMeta: prevCovered, devices: devUncovered });
+    assert.equal(duringReMint.lanCertCovered, null, "deferred while mint is still in flight");
+    // Once re-mint fails (mintInFlight=false, pairSettled still false, pairLanCert still null), /devices uncovered wins!
+    const afterFailedReMint = mergeDevicesLanCert({ pairSettled: false, mintInFlight: false, pairLanCert: null, prevMeta: prevCovered, devices: devUncovered });
+    assert.equal(afterFailedReMint.lanCertCovered, false);
+    assert.equal(afterFailedReMint.lanCertAction, "restart");
   });
 });

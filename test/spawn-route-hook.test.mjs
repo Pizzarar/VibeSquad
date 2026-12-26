@@ -1193,17 +1193,29 @@ test("lead handoff migrates inherited Claude labels and honors named Opus overri
   }
 }));
 
-test("Review ceiling refuses explicit model pins and preserves Tier A overrides", withEnv(async () => {
+test("Review ceiling refuses unauthorized explicit model pins, admits authorized ones and preserves Tier A overrides", withEnv(async () => {
   const h = harness({ cappedProviders: {} });
-  const refused = { code: "OPUS_REVIEW_TIERA_ONLY", message: /requires stakes=tierA-security or tierA-invariant/ };
+  // idea-3382: only the hook's own grant lifts the ceiling below tierA; a worker caller with a reason has none.
+  const refused = { code: "REVIEW_OVERRIDE_UNAUTHORIZED" };
+  const worker = { kind: "agent", id: "rn-w", role: "worker", team: "vibesquad", lane: "vibesquad" };
   try {
     for (const name of ["Review", "UX Review", "UX Reviewer - Opus"]) {
       for (const stakes of ["normal", "mechanical"]) {
         for (const [provider, model] of [[C, "opus"], [A, "claude-opus-5-5-high"], [C, "claude-fable-5-2"]]) {
-          await assert.rejects(() => h.spawn({ provider, model }, { labels: LABELS(name, { stakes }) }), refused);
-          await assert.rejects(() => h.spawn({ provider }, {
-            env: { VS_PROFILE: name, VS_STAKES: stakes, [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
+          const reasonLabels = { "vs.override-reason": "check", "vs.writer-family": "glm" };
+          await assert.rejects(() => h.spawnAs(worker, { provider, model }, { labels: LABELS(name, { stakes, ...reasonLabels }) }), refused);
+          await assert.rejects(() => h.spawnAs(worker, { provider }, {
+            env: { VS_PROFILE: name, VS_STAKES: stakes, VS_OVERRIDE_REASON: "check", VS_WRITER_FAMILY: "glm", [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
           }), refused);
+          // The owner's authorized pin runs on the pinned provider + model (the old name too), and the attested model the
+          // writer/reviewer family checks read names that launch model.
+          const out = await h.spawn({ provider }, {
+            env: { VS_PROFILE: name, VS_STAKES: stakes, [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
+          });
+          const at = `${name} ${stakes} ${provider}/${model}`;
+          assert.equal(out.config.model.split("/").at(-1), model.split("/").at(-1), at);
+          assert.equal(out.config.provider, provider, at);
+          assert.equal(out.labels["vs.attested-model"], out.config.model, at);
         }
       }
     }
@@ -1234,14 +1246,19 @@ test("legacy UX Opus profile lowers to Sonnet and retains the Tier A Opus route"
   }
 }));
 
-test("OpenCode vendor-prefixed Opus and Fable review pins require Tier A", withEnv(async () => {
+test("OpenCode vendor-prefixed Opus and Fable review pins need Tier A or the hook's own grant", withEnv(async () => {
   const h = harness({ cappedProviders: {} });
-  const refused = { code: "OPUS_REVIEW_TIERA_ONLY" };
+  const refused = { code: "REVIEW_OVERRIDE_UNAUTHORIZED" };
+  const worker = { kind: "agent", id: "rn-w", role: "worker", team: "vibesquad", lane: "vibesquad" };
   try {
     for (const model of ["anthropic/claude-opus-5-5", "claude/claude-opus-5-5", "anthropic/claude-fable-5-2"]) {
       for (const stakes of ["normal", "mechanical"]) {
-        await assert.rejects(() => h.spawn({ provider: O, model }, { labels: LABELS("Review", { stakes }) }), refused);
-        await assert.rejects(() => h.spawn({ provider: O }, { labels: LABELS("Review", { stakes, ...OV(O, model) }) }), refused);
+        const extra = { stakes, "vs.override-reason": "check", "vs.writer-family": "glm" };
+        await assert.rejects(() => h.spawnAs(worker, { provider: O, model }, { labels: LABELS("Review", extra) }), refused);
+        await assert.rejects(() => h.spawnAs(worker, { provider: O }, { labels: LABELS("Review", { ...extra, ...OV(O, model) }) }), refused);
+        // idea-3382: the owner's authorized pin (this fixture's caller) runs as pinned below tierA.
+        const out = await h.spawn({ provider: O }, { labels: LABELS("Review", { stakes, ...OV(O, model) }) });
+        assert.deepEqual([out.config.provider, out.config.model], [O, model], `${model} ${stakes}`);
       }
       const out = await h.spawn({ provider: O, model }, {
         labels: LABELS("Review", { stakes: "tierA-invariant", ...OV(O, model) }),

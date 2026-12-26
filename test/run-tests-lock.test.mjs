@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { callerAgentId, classifyTestRun, finishSlot, readLast, readQueue, SMALL_MAX_FILES, SMALL_SLOT_MAX, smallLockPath, smallQueuePaths, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "../scripts/suite-lock.mjs";
+import { callerAgentId, classifyTestRun, computeTestConcurrency, finishSlot, readLast, readQueue, SMALL_MAX_FILES, SMALL_SLOT_MAX, smallLockPath, smallQueuePaths, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "../scripts/suite-lock.mjs";
 import { acquireStartLock, readLock } from "../runner/lock.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -410,6 +410,16 @@ test("idea-3534: classifyTestRun only allows 1..SMALL_MAX_FILES explicit test fi
   assert.equal(classifyTestRun([f("missing.test.mjs")], opts).small, true, "single missing test file fails fast in small lane");
 });
 
+test("w17 M1: computeTestConcurrency lowers full-suite concurrency while small slots are busy", () => {
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: false, busySmallSlots: 0 }), 8);
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: false, busySmallSlots: 1 }), 6);
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: false, busySmallSlots: 2 }), 4);
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: false, busySmallSlots: 4 }), 2);
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 2, small: false, busySmallSlots: 2 }), 1);
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: true, busySmallSlots: 2 }), 2);
+  assert.equal(computeTestConcurrency({ env: { VS_TEST_CONCURRENCY: "5" }, cpus: 20, small: false, busySmallSlots: 2 }), 5);
+});
+
 test("idea-3534: small lane allows SMALL_SLOT_MAX concurrent runs, refuses/queues the next, and leaves full slot untouched", { timeout: 60000 }, async (t) => {
   const dir = tmp(t);
   const paths = suitePaths(dir);
@@ -606,7 +616,8 @@ test("run-tests.mjs: caps node --test file concurrency (idea-412); VS_TEST_CONCU
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(readFileSync(log, "utf8"), "start\nend\n".repeat(3), "one file at a time");
   const src = readFileSync(RUN_TESTS, "utf8");
-  assert.match(src, /Math\.min\(8, cpus - 1\)/, "default cap is 8");
+  assert.match(src, /computeTestConcurrency\(/, "delegates concurrency cap to computeTestConcurrency");
+  assert.equal(computeTestConcurrency({ env: {}, cpus: 20, small: false, busySmallSlots: 0 }), 8, "default cap is 8");
   assert.match(src, /--test-concurrency=\$\{testConcurrency\(\)\}/);
 });
 

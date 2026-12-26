@@ -505,16 +505,23 @@ export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
  * Every live lead, one per lane the `vs who lead` way (whoCandidate + resolveLeadWinner; a CONFLICT lane lists each
  * contender). Accepts the runner's raw /agents records or toAgent() rows. [{ leadId, team, lane, title }].
  */
+const isAgentInflight = (a, raw = a) =>
+  RUNNING.has(String(a?.status ?? "").toLowerCase()) ||
+  Boolean(a?.queued) ||
+  Boolean(a?.bgHeld) ||
+  Number(raw?.inflight) > 0;
+
 export function liveLeads(agents, teams = loadTeamsRegistry()) {
-  const list = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const rawList = Array.isArray(agents) ? agents : [];
   const busyLanes = new Set();
   const byLane = new Map();
-  for (const a of list) {
+  for (const raw of rawList) {
+    const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
     if (!a || !isLiveAgent(a)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId || !who.laneId) continue;
     const key = `${who.teamId}/${who.laneId}`;
-    if (RUNNING.has(String(a.status ?? "").toLowerCase())) busyLanes.add(key);
+    if (isAgentInflight(a, raw)) busyLanes.add(key.toLowerCase());
     if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     if (!byLane.has(key)) byLane.set(key, { team: who.teamId, lane: who.laneId, cands: [] });
     byLane.get(key).cands.push(a);
@@ -523,15 +530,14 @@ export function liveLeads(agents, teams = loadTeamsRegistry()) {
   for (const { team, lane, cands } of byLane.values()) {
     const r = resolveLeadWinner(cands);
     const picked = r.winner ? [r.winner] : r.conflict ? cands.filter((a) => (r.contenders ?? []).includes(a.id)) : [];
-    const laneActive = busyLanes.has(`${team}/${lane}`);
+    const laneActive = busyLanes.has(`${team}/${lane}`.toLowerCase());
     for (const a of picked) {
-      const active = laneActive || RUNNING.has(String(a.status ?? "").toLowerCase());
       out.push({
         leadId: a.id,
         team,
         lane,
         title: String(a.title ?? a.name ?? "").split(" · ")[0].trim() || null,
-        ...(active ? { active: true } : {}),
+        ...(laneActive ? { active: true } : {}),
       });
     }
   }
@@ -1271,6 +1277,17 @@ function resolveRefCommitAsync(repoRoot, ref) {
   });
 }
 
+async function resolvePinnedTargetAsync(repoRoot, ref) {
+  if (/^[0-9a-f]{7,40}$/i.test(ref)) {
+    const branchSha = await resolveRefCommitAsync(repoRoot, `refs/heads/${ref}`);
+    if (branchSha) return branchSha;
+    const tagSha = await resolveRefCommitAsync(repoRoot, `refs/tags/${ref}`);
+    if (tagSha) return tagSha;
+    return ref;
+  }
+  return resolveRefCommitAsync(repoRoot, ref);
+}
+
 /**
  * Run the tip sync via the live runtime (its git guard, drain guard, build-if-stale and copy) async, so the loop never
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
@@ -1287,20 +1304,16 @@ export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(
   const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
   const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
   let pinnedTip = wantTip;
-  if (wantTip && !/^[0-9a-f]{7,40}$/i.test(wantTip)) {
-    const sha = await resolveRefCommitAsync(repoRoot, wantTip);
+  if (wantTip) {
+    const sha = await resolvePinnedTargetAsync(repoRoot, wantTip);
     if (!sha) return { ok: false, reason: `refused: requested tip ${wantTip} is not a known commit` };
     pinnedTip = sha;
   }
   const pinnedAncestors = [];
   for (const a of reqAncestors) {
-    if (/^[0-9a-f]{7,40}$/i.test(a)) {
-      pinnedAncestors.push(a);
-    } else {
-      const sha = await resolveRefCommitAsync(repoRoot, a);
-      if (!sha) return { ok: false, reason: `refused: earlier folded tip ${a} is not a known commit` };
-      pinnedAncestors.push(sha);
-    }
+    const sha = await resolvePinnedTargetAsync(repoRoot, a);
+    if (!sha) return { ok: false, reason: `refused: earlier folded tip ${a} is not a known commit` };
+    pinnedAncestors.push(sha);
   }
   const pinnedTargets = [pinnedTip, ...pinnedAncestors].filter(Boolean);
   const args = [

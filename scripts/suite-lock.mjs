@@ -17,38 +17,30 @@ import { randomBytes } from "node:crypto";
 import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { acquireStartLock, pidAlive, readLock, releaseLock } from "../runner/lock.mjs";
+import { classifyTestRun, SMALL_MAX_FILES } from "../runner/suite-classify.mjs";
 import { appendQueue, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, RETRY_CODES, sleepSync } from "../cli/fifo-queue.mjs";
 
-export const SMALL_MAX_FILES = 4;
+export { classifyTestRun, SMALL_MAX_FILES };
 export const SMALL_SLOT_MAX = 2;
 export const SMALL_CONCURRENCY = 2;
-const SMALL_LOCK_PREFIX = "vibesquad-npm-test-small-";
-const SMALL_QUEUE_NAME = "vibesquad-npm-test-small.queue";
-const GLOB_CHAR_RE = /[*?[\]{}]/;
-const EXPLICIT_TEST_FILE_RE = /\.(?:test|spec|fixture)\.(?:m?js|cjs|mts|cts|ts)$/i;
+export const FULL_CONCURRENCY_MAX = 8;
 
 /**
- * idea-3534: classify a `run-tests.mjs` invocation. Only 1..maxFiles explicit test files (no flags, no globs, no
- * directories) qualify for the small lane; everything else (empty default, >maxFiles, globs, dirs, flags) uses the
- * single machine-wide full suite slot.
+ * Compute `--test-concurrency` for `scripts/run-tests.mjs`. Explicit `VS_TEST_CONCURRENCY` wins; small-lane runs cap at
+ * SMALL_CONCURRENCY; full-suite runs cap at FULL_CONCURRENCY_MAX and lower by SMALL_CONCURRENCY per busy small slot
+ * (down to 2, or 1 on 1-2 CPU boxes) so full + small runs stay within the box's concurrency budget.
  */
-export function classifyTestRun(files = [], { root = process.cwd(), maxFiles = SMALL_MAX_FILES, stat = statSync } = {}) {
-  if (!Array.isArray(files) || files.length === 0) return { full: true, small: false, reason: "no file args (full suite)" };
-  if (files.length > maxFiles) return { full: false, small: false, reason: `${files.length} file args exceeds small-lane limit of ${maxFiles}` };
-  for (const arg of files) {
-    if (typeof arg !== "string" || !arg.trim()) return { full: false, small: false, reason: "empty file arg" };
-    if (arg.startsWith("-")) return { full: false, small: false, reason: `flag arg ${arg} cannot use the small lane` };
-    if (GLOB_CHAR_RE.test(arg)) return { full: false, small: false, reason: `glob pattern ${arg} cannot use the small lane` };
-    if (!EXPLICIT_TEST_FILE_RE.test(arg)) return { full: false, small: false, reason: `${arg} is not an explicit test file` };
-    const resolved = path.isAbsolute(arg) ? arg : path.resolve(root, arg);
-    try {
-      if (stat(resolved).isDirectory()) return { full: false, small: false, reason: `directory ${arg} cannot use the small lane` };
-    } catch (e) {
-      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") return { full: false, small: false, reason: `cannot inspect ${arg} (${e?.code || e?.message})` };
-    }
-  }
-  return { full: false, small: true, reason: null };
+export function computeTestConcurrency({ env = process.env, cpus = 4, small = false, busySmallSlots = 0 } = {}) {
+  const n = Math.floor(Number(env?.VS_TEST_CONCURRENCY));
+  if (n >= 1) return n;
+  const avail = Math.max(1, Math.floor(Number(cpus) || 1) - 1);
+  if (small) return Math.max(1, Math.min(SMALL_CONCURRENCY, avail));
+  const base = Math.max(1, Math.min(FULL_CONCURRENCY_MAX, avail));
+  const busy = Math.max(0, Math.floor(Number(busySmallSlots) || 0));
+  return Math.min(base, Math.max(2, base - busy * SMALL_CONCURRENCY));
 }
+const SMALL_LOCK_PREFIX = "vibesquad-npm-test-small-";
+const SMALL_QUEUE_NAME = "vibesquad-npm-test-small.queue";
 
 export function smallQueuePaths(paths) {
   return { ...paths, queue: path.join(paths.dir, SMALL_QUEUE_NAME) };

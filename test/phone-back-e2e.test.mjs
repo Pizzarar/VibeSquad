@@ -325,6 +325,8 @@ test("phone Back closes stacked Pairing, Bug Sheet + Draw dialog, and menu navig
   for (const kind of ["usage", "conference", "storybook", "ask"]) {
     const { context, page, appUrl, errors } = await openPhone();
     try {
+      const surfaceBefore = await page.getByTestId("phone-cockpit").getAttribute("data-surface");
+      const activeTabBefore = await page.locator('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]').getAttribute("id");
       await page.getByTestId("phone-more").tap();
       const drawer = page.getByTestId("phone-drawer");
       await drawer.waitFor();
@@ -355,7 +357,8 @@ test("phone Back closes stacked Pairing, Bug Sheet + Draw dialog, and menu navig
         await page.getByTestId("council-ask-modal").waitFor();
         await page.goBack();
         await page.getByTestId("council-ask-modal").waitFor({ state: "detached" });
-        assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "riffbot", "stays on RiffBot after Back closes modal");
+        assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "stays on prior surface after Back closes modal");
+        assert.equal(await page.locator('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]').getAttribute("id"), activeTabBefore, "stays on prior tab after Back closes modal");
       }
       assert.equal(await page.getByTestId("phone-drawer").count(), 0, `${kind}: ⋯ menu does not reopen on Back`);
       assert.equal(page.url(), appUrl, `${kind}: Back returns to base app URL`);
@@ -1290,8 +1293,12 @@ test("Storybook Back follow-ups: M1 Open sheet/Show me, M2 overlay close keeps s
     await page.waitForFunction(() => !history.state?.__vsPhoneLayers && history.state?.sbNav?.tab === "review");
     const reviewUrl = page.url();
 
-    // Expand Ada's Review group so the tab overflows, then scroll down.
+    // Review opens in Focus mode by default; switch to List so Ada's grouped rows overflow for scroll checks.
     const grpHead = page.locator(".sb-tgroup-head").first();
+    await page.locator('[data-testid="sb-focus-view"], .sb-tgroup-head').first().waitFor();
+    if (await page.getByTestId("sb-focus-view").isVisible()) {
+      await page.getByTestId("sb-mode-list").tap();
+    }
     await grpHead.waitFor();
     if ((await grpHead.getAttribute("aria-expanded")) !== "true") await grpHead.tap();
     await page.locator("[data-sb-row]").first().waitFor();
