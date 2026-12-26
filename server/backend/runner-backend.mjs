@@ -2452,7 +2452,22 @@ export class RunnerBackend {
   emitTimeline({ id, event: e }) {
     if (!id || !e || this.live.emitted.has(e)) return;
     this.live.emitted.add(e);
-    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
+    const extra =
+      e.type === "compacted"
+        ? {
+            ...(Number.isFinite(e.before) ? { before: e.before } : {}),
+            ...(Number.isFinite(e.after) ? { after: e.after } : {}),
+            ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
+            ...(Number.isFinite(e.durationMs) ? { durationMs: e.durationMs } : {}),
+          }
+        : e.type === "compacting"
+          ? {
+              active: Boolean(e.active),
+              ...(typeof e.result === "string" && e.result ? { result: e.result } : {}),
+              ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
+            }
+          : {};
+    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}), ...extra });
   }
 
   emitEvent(ev) {
