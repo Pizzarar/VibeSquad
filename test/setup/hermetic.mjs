@@ -36,11 +36,16 @@ if (scratch) {
 }
 const home = mkdtempSync(join(tmpdir(), "vs-test-home-"));
 writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [] }));
-process.env.VIBESQUAD_HOME = home;
-// Restart checks in a test must never see the parent npm test process holding the real slot.
-process.env.VIBESQUAD_TEST_LOCK_DIR = join(home, "test-locks");
+const testLockDir = join(home, "test-locks");
 const runtimeDirTmp = mkdtempSync(join(tmpdir(), "vs-test-runtime-"));
-process.env.VIBESQUAD_RUNTIME_DIR = runtimeDirTmp;
+export const HERMETIC_ENV = Object.freeze({
+  VIBESQUAD_HOME: home,
+  // Restart checks in a test must never see the parent npm test process holding the real slot.
+  VIBESQUAD_TEST_LOCK_DIR: testLockDir,
+  VIBESQUAD_RUNTIME_DIR: runtimeDirTmp,
+  VS_QUIET_HOURS: "off",
+});
+Object.assign(process.env, HERMETIC_ENV);
 process.on("exit", () => {
   try {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
