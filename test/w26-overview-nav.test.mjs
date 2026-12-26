@@ -938,3 +938,156 @@ test("idea-3568: dead .shell-v2-track CSS and exploring-lane cleanup are removed
   assert.doesNotMatch(boringCss, /\.shell-v2-track\b/, "no dead .shell-v2-track CSS in src/boring.css");
   assert.doesNotMatch(shellV2, /parseExploringLaneKey|laneRowGone/, "no unused exploring-lane selection code in src/BoringShellV2.tsx");
 });
+
+test("idea-3839 (1): opening Try or a station from Project overview leaves no duplicate history entry", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  const openOverview = async (page, skin) => {
+    if (skin === "off") {
+      await page.locator(".shell-v2-cockpit-menu > summary").click();
+      await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    } else {
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      await page.getByTestId("shell-v2-mock-overview").click();
+    }
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+  };
+
+  // Skin on: timeline -> overview -> usage -> Back returns to overview -> Back returns to timeline (no dead press).
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=vibesquad&agent=station%3Atimeline" }, async page => {
+    await page.locator("#station-tab-timeline").waitFor();
+    await openOverview(page, "final-mock");
+    await page.locator("#station-tab-usage").click();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"));
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0);
+
+    await page.goBack();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+    assert.ok(page.url().includes("agent=station%3Atimeline"), `Back from Usage lands on Overview (${page.url()})`);
+
+    await page.goBack();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+    assert.ok(page.url().includes("agent=station%3Atimeline"), `Second Back leaves Overview back to Timeline (${page.url()})`);
+
+    await page.goForward();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"), null, { timeout: 4000 });
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0);
+  });
+
+  // Skin on: clicking the same station already in the URL pops the overview entry instead of duplicating it.
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=other" }, async page => {
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.evaluate(() => {
+      history.pushState(null, "", "/?team=vibesquad&agent=station%3Atimeline");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await page.waitForFunction(() => location.search.includes("team=vibesquad") && location.search.includes("agent=station%3Atimeline"));
+    await openOverview(page, "final-mock");
+    await page.locator("#station-tab-timeline").click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]') && !history.state?.vsOverview, null, { timeout: 4000 });
+    await page.goBack();
+    await page.waitForFunction(() => location.search.includes("team=other"), null, { timeout: 4000 });
+    assert.ok(page.url().includes("team=other"), `Back after same-station exit leaves vibesquad without a dead press (${page.url()})`);
+  });
+
+  // Skin on: ?team=vibesquad (no agent) -> overview -> Timeline -> Back lands on overview, not a duplicate Timeline.
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=vibesquad" }, async page => {
+    await page.locator("#station-tab-timeline").waitFor();
+    await openOverview(page, "final-mock");
+    await page.locator("#station-tab-timeline").click();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
+    await page.goBack();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+    await page.goBack();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+    assert.equal(new URL(page.url()).search, "?team=vibesquad");
+  });
+
+  // Skin off: opening Try or Usage from overview pops the overview entry so Back goes straight to the prior entry.
+  for (const tabId of ["try", "usage"]) {
+    await withApp(t, { skin: "off", agents, url: "/?team=other" }, async page => {
+      await page.locator("#station-tab-try").waitFor();
+      await page.evaluate(() => {
+        history.pushState(null, "", "/?team=vibesquad");
+        dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await page.waitForFunction(() => location.search.includes("team=vibesquad"));
+      await openOverview(page, "off");
+      await page.locator(`#station-tab-${tabId}`).click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]') && !history.state?.vsOverview, null, { timeout: 4000 });
+      await page.getByTestId(tabId === "try" ? "shell-v2-try-monitor" : "shell-v2-station-panel").waitFor({ state: "visible" });
+      await page.goBack();
+      await page.waitForFunction(() => location.search.includes("team=other"), null, { timeout: 4000 });
+      assert.ok(page.url().includes("team=other"), `skin=off ${tabId}: Back leaves vibesquad with no dead overview entry (${page.url()})`);
+    });
+  }
+});
+
+test("idea-3839 (2): skin on Overview > Idea Inbox > Timeline > Back returns to overview Idea Inbox tab (and survives reload)", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=vibesquad" }, async page => {
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.getByTestId("shell-v2-mock-overview").click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+
+    await page.getByTestId("boring-tab-inbox").click();
+    await page.waitForFunction(() => location.search.includes("tab=inbox") && Boolean(history.state?.vsOverview));
+
+    await page.locator("#station-tab-timeline").click();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline") && !document.querySelector('[data-testid="boring-overview-title"]'));
+
+    await page.goBack();
+    await page.waitForFunction(() => location.search.includes("tab=inbox") && Boolean(document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on")), null, { timeout: 4000 });
+    assert.equal(await page.getByTestId("boring-overview-title").isVisible(), true, "Back lands on overview");
+    assert.equal(await page.getByTestId("station-inbox-body").count(), 0, "Back must not rewrite ?tab=inbox onto Inbox station");
+    assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), true, "vsOverview preserved on Idea Inbox entry");
+
+    // Reload on overview's Idea Inbox tab keeps the tab and vsOverview flag across a subsequent Timeline -> Back.
+    await page.reload();
+    await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("station-inbox-body").count(), 0, "reload keeps overview Idea Inbox tab");
+    assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), true, "reload preserves vsOverview on ?tab=inbox");
+
+    await page.locator("#station-tab-timeline").click();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
+    await page.goBack();
+    await page.waitForFunction(() => location.search.includes("tab=inbox") && Boolean(document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on")), null, { timeout: 4000 });
+    assert.equal(await page.getByTestId("station-inbox-body").count(), 0, "Back after reload still returns to overview Idea Inbox tab");
+
+    // Back from Idea Inbox returns to Overview tab; Back again returns to ?team=vibesquad.
+    await page.goBack();
+    await page.waitForFunction(() => !location.search.includes("tab=inbox") && Boolean(document.querySelector('[data-testid="boring-tab-overview"]')?.classList.contains("on")), null, { timeout: 4000 });
+    await page.goBack();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+    assert.equal(new URL(page.url()).search, "?team=vibesquad");
+
+    // Forward steps cleanly back through Overview -> Idea Inbox -> Timeline.
+    await page.goForward();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("tab=inbox") && Boolean(document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on")), null, { timeout: 4000 });
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline") && !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+  });
+});
+
+test("idea-3839 (3): skin off reloading with a live chat open keeps ?agent= in the address", { skip, timeout: 60_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-art-buddy", title: "Art Buddy", status: "idle", labels: { team: "vibesquad", lane: "art", role: "brainstorm" } },
+  ];
+  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&agent=rn-art-buddy" }, async page => {
+    await page.getByTestId("boring-chat-column").waitFor({ state: "visible" });
+    assert.ok(page.url().includes("agent=rn-art-buddy"), `initial URL keeps agent (${page.url()})`);
+    await page.reload();
+    await page.getByTestId("boring-chat-column").waitFor({ state: "visible" });
+    await page.waitForTimeout(200);
+    assert.ok(page.url().includes("agent=rn-art-buddy"), `reloaded URL keeps agent (${page.url()})`);
+  });
+});

@@ -167,6 +167,28 @@ function takeWorkspaceReplace() {
   return takeStorybookReplace() || darkroom || blueprint || phoneLayer;
 }
 
+/** Preserve vsOverview when pushing between tabs inside the same project's overview (idea-3839). */
+function overviewPushState(o: {
+  boring: boolean;
+  agent: string | null;
+  slot: string | null;
+  lane?: string | null;
+  workspaceView: string | null | undefined;
+  squadsHome?: boolean;
+  team: string | null;
+  currentTeam: string | null;
+  currentAgent: string | null;
+  currentView: string | null | undefined;
+}): { vsOverview: true } | null {
+  return o.boring
+    && !o.agent && !o.slot && !o.lane && !o.workspaceView && !o.squadsHome
+    && !o.currentAgent && !o.currentView
+    && o.team === o.currentTeam
+    && Boolean(history.state?.vsOverview)
+    ? { vsOverview: true }
+    : null;
+}
+
 const COLLAPSED_TEAMS_KEY = "vibesquad.collapsedTeams";
 const DISMISSED_LAN_IPS_KEY = "vibesquad.dismissedLanIps";
 const SIDEBAR_COLLAPSED_KEY = "vibesquad.sidebarCollapsed";
@@ -2096,7 +2118,14 @@ export function App() {
     const decisionProject = liveScreen === undefined ? currentUrl.decisionProject : liveScreen.decisionProject;
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, view: workspaceView, decisionProject, squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
-    if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
+    const nextState = d.replace
+      ? history.state ?? null
+      : overviewPushState({
+          boring: vibe === "boring", agent, slot: screenKeys.slot, lane: screenKeys.lane, workspaceView,
+          squadsHome: pinLayout && pinsHome && squadsHome, team: activeTeamId || null,
+          currentTeam: currentUrl.team, currentAgent: currentUrl.agent, currentView: currentUrl.view,
+        });
+    if (d.write) history[d.replace ? "replaceState" : "pushState"](nextState, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded, overviewBackTick]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
@@ -2109,13 +2138,22 @@ export function App() {
     if (hold2.hold) return;
     const screenKeys = urlSyncScreen({ boring: true, live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
     const liveScreen = getBoringScreenKeys();
+    const currentUrl = parseUrlState(location.search);
+    const agent = getBoringShownAgent() ?? null;
+    const workspaceView = liveScreen?.homeView ? "home" : liveScreen?.returnView ? "return" : boringDecisionView ? "decisions" : null;
     const next = serializeUrlState({
-      team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys,
-      view: liveScreen?.homeView ? "home" : liveScreen?.returnView ? "return" : boringDecisionView ? "decisions" : null,
+      team: activeTeamId || null, agent, ...screenKeys,
+      view: workspaceView,
       decisionProject: liveScreen?.decisionProject,
     }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
-    if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
+    const nextState = d.replace
+      ? history.state ?? null
+      : overviewPushState({
+          boring: true, agent, slot: screenKeys.slot, lane: screenKeys.lane, workspaceView,
+          team: activeTeamId || null, currentTeam: currentUrl.team, currentAgent: currentUrl.agent, currentView: currentUrl.view,
+        });
+    if (d.write) history[d.replace ? "replaceState" : "pushState"](nextState, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView, overviewBackTick]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
   // Esc on the squad page goes up to Squads Home (chat's own Esc handler runs first and marks the event handled).

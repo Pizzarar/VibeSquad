@@ -14,8 +14,8 @@ export function newLookTabSearch(search: string): string | null {
   return `?${params}`;
 }
 
-/** Rewrites the current history entry in place. The old look keeps its tabs. */
+/** Rewrites the current history entry in place. The old look and overview tab entries keep their tabs. */
 export function applyNewLookTab() {
-  const next = readSkin() ? newLookTabSearch(location.search) : null;
+  const next = readSkin() && !history.state?.vsOverview ? newLookTabSearch(location.search) : null;
   if (next) history.replaceState(history.state, "", `${location.pathname}${next}${location.hash}`);
 }
