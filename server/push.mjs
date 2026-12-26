@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { LEGACY_NEEDS_LABEL, clearConfigWarning, loadUserSettings, readJsonFileWithBom } from "./user-settings.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
+import { publishNativePushPing } from "./push-native.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -509,6 +510,7 @@ export function watchRunnerTransitions(runner, { dedupeSet = new Set(), notify =
 
 function defaultNotify(note) {
   if (pushKindEnabled(note.kind)) broadcastWebPush(note).catch(() => {});
+  if (pushKindEnabled(note.kind)) publishNativePushPing().catch(() => {});
 }
 
 let activeWatcher = null;

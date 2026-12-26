@@ -108,6 +108,84 @@ export function ensureAndroidCameraPermission(manifestPath) {
 }
 
 /**
+ * Declares POST_NOTIFICATIONS (API 33+) for native push alerts (unit-and-native-push U3).
+ * Idempotent: returns false when already declared or the manifest is missing.
+ */
+export function ensureAndroidNotificationPermission(manifestPath) {
+  if (!existsSync(manifestPath)) return false;
+  const src = readFileSync(manifestPath, "utf8");
+  if (src.includes("android.permission.POST_NOTIFICATIONS")) return false;
+  const idx = src.indexOf("<application");
+  if (idx === -1) return false;
+  const decl = '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n\n    ';
+  writeFileSync(manifestPath, src.slice(0, idx) + decl + src.slice(idx), "utf8");
+  return true;
+}
+
+const ANDROID_PUSH_QUERIES = [
+  "    <queries>",
+  "        <intent>",
+  '            <action android:name="org.unifiedpush.android.distributor.REGISTER" />',
+  "        </intent>",
+  "    </queries>",
+].join("\n");
+
+const ANDROID_ACTION_RECEIVER = [
+  "        <receiver",
+  '            android:name=".VsActionReceiver"',
+  '            android:exported="false" />',
+].join("\n");
+
+const ANDROID_PUSH_RECEIVER = [
+  "        <receiver",
+  '            android:name=".VsPushReceiver"',
+  '            android:exported="true">',
+  "            <intent-filter>",
+  '                <action android:name="org.unifiedpush.android.connector.MESSAGE" />',
+  '                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />',
+  '                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />',
+  '                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />',
+  '                <action android:name="org.unifiedpush.android.connector.TEMP_UNAVAILABLE" />',
+  "            </intent-filter>",
+  "        </receiver>",
+].join("\n");
+
+/**
+ * Registers the native push broadcast receivers (non-exported VsActionReceiver for Approve/Not now/Reply,
+ * exported VsPushReceiver for UnifiedPush content-free pings) plus the Android 11+ <queries> intent for
+ * UnifiedPush distributor discovery. Idempotent: returns false when unchanged or the manifest is missing.
+ */
+export function ensureAndroidPushReceivers(manifestPath) {
+  if (!existsSync(manifestPath)) return false;
+  const src = readFileSync(manifestPath, "utf8");
+  let out = src;
+  let changed = false;
+
+  if (!out.includes("org.unifiedpush.android.distributor.REGISTER")) {
+    const appIdx = out.indexOf("<application");
+    if (appIdx !== -1) {
+      out = out.slice(0, appIdx) + ANDROID_PUSH_QUERIES + "\n\n    " + out.slice(appIdx);
+      changed = true;
+    }
+  }
+
+  const additions = [];
+  if (!out.includes('android:name=".VsActionReceiver"')) additions.push(ANDROID_ACTION_RECEIVER);
+  if (!out.includes('android:name=".VsPushReceiver"')) additions.push(ANDROID_PUSH_RECEIVER);
+  if (additions.length) {
+    const endIdx = out.lastIndexOf("</application>");
+    if (endIdx !== -1) {
+      out = out.slice(0, endIdx) + additions.join("\n") + "\n" + out.slice(endIdx);
+      changed = true;
+    }
+  }
+
+  if (!changed) return false;
+  writeFileSync(manifestPath, out, "utf8");
+  return true;
+}
+
+/**
  * Removes edge-to-edge rendering from a generated MainActivity.kt so Android fits the
  * WebView inside the system status/navigation bars natively (no overlap with the clock/battery).
  * Idempotent: returns false when the file already lacks enableEdgeToEdge or is missing.
@@ -126,6 +204,8 @@ export function ensureAndroidSystemBarFit(mainActivityPath) {
 
 /** Source of the host-scoped CA pin (Kotlin) copied into the generated project. */
 const TRUST_KOTLIN_SRC = resolve(import.meta.dirname, "..", "src-tauri", "android", "VsTrust.kt");
+const PUSH_KOTLIN_DIR = resolve(import.meta.dirname, "..", "src-tauri", "android");
+const PUSH_KOTLIN_FILES = ["VsPush.kt", "VsActionReceiver.kt"];
 
 /**
  * Copies VsTrust.kt (host-scoped CA pin, PLAN_ANDROID_MESHNET.md A2) next to the generated MainActivity.kt. The hooks that
@@ -141,6 +221,25 @@ export function ensureAndroidTrustKotlin(mainActivityDir, src = TRUST_KOTLIN_SRC
   if (existsSync(dest) && readFileSync(dest, "utf8") === text) return false;
   writeFileSync(dest, text, "utf8");
   return true;
+}
+
+/**
+ * Copies VsPush.kt and VsActionReceiver.kt (unit-and-native-push U3) next to the generated MainActivity.kt.
+ * Idempotent: rewrites only files whose content differs; returns true if anything was written.
+ */
+export function ensureAndroidPushKotlin(mainActivityDir, srcDir = PUSH_KOTLIN_DIR) {
+  if (!existsSync(mainActivityDir) || !existsSync(srcDir)) return false;
+  let changed = false;
+  for (const name of PUSH_KOTLIN_FILES) {
+    const src = join(srcDir, name);
+    if (!existsSync(src)) continue;
+    const dest = join(mainActivityDir, name);
+    const text = readFileSync(src, "utf8");
+    if (existsSync(dest) && readFileSync(dest, "utf8") === text) continue;
+    writeFileSync(dest, text, "utf8");
+    changed = true;
+  }
+  return changed;
 }
 
 /**
@@ -1061,9 +1160,12 @@ export function buildAndroidApk({
   ensureAndroidDeepLinkIntentFilter(manifest);
   ensureAndroidRoundIcon(manifest);
   ensureAndroidCameraPermission(manifest);
+  ensureAndroidNotificationPermission(manifest);
+  ensureAndroidPushReceivers(manifest);
   const activityDir = join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "java", "com", "vibesquad", "desktop");
   ensureAndroidSystemBarFit(join(activityDir, "MainActivity.kt"));
   ensureAndroidTrustKotlin(activityDir, undefined, { webDebug: sideload || plan.mode === "preview" });
+  ensureAndroidPushKotlin(activityDir);
   const buildTask = join(genAndroidDir, "buildSrc", "src", "main", "java", "com", "vibesquad", "desktop", "kotlin", "BuildTask.kt");
   if (platform !== "win32") ensureAndroidBuildTaskCli(buildTask, tauriCliJs);
 

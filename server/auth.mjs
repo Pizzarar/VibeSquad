@@ -14,6 +14,7 @@ import { buildBrowserRelayPairingLink, buildRelayPairingLink, publicRelayEndpoin
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { downloadArtifactSha256s, downloadArtifactSha256sAsync, resolveAndroidApkPath } from "./vibesquad-api.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
+import { revokeAllNativePushDevices, revokeNativePushDevice } from "./push-native.mjs";
 
 export const DEVICE_COOKIE = "vs_device";
 
@@ -2326,6 +2327,11 @@ function adoptDevices(fresh, stamp, readWithoutRewrite = false) {
       if (keep.has(d.id)) continue;
       dropDeviceSockets(d.id);
       discardPendingMintedBy(d.id); // Gemini E4b L2: an out-of-process revoke (vs devices) kills the minter's tickets too
+      try {
+        revokeNativePushDevice(d.id);
+      } catch (err) {
+        console.warn(`[vibesquad] native push revoke hook failed: ${err?.code || "write_error"}`);
+      }
     }
   }
   devices = fresh;
@@ -2968,6 +2974,11 @@ function afterRevoke(removed) {
   for (const rid of removed) {
     dropDeviceSockets(rid);
     discardPendingMintedBy(rid); // tickets the revoked device minted die with it
+    try {
+      revokeNativePushDevice(rid);
+    } catch (err) {
+      console.warn(`[vibesquad] native push revoke hook failed: ${err?.code || "write_error"}`);
+    }
   }
   return removed;
 }
@@ -2980,6 +2991,11 @@ export function revokeAllDevices() {
     return was;
   });
   for (const id of ids) dropDeviceSockets(id);
+  try {
+    revokeAllNativePushDevices();
+  } catch (err) {
+    console.warn(`[vibesquad] native push revoke-all hook failed: ${err?.code || "write_error"}`);
+  }
   pendingDevices.clear();
   return ids.length;
 }
