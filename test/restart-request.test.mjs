@@ -1006,13 +1006,15 @@ test("idea-1370 / idea-1406: no-build request with a stale build-stamp auto-adds
   mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: "dbe0206911112222333344445555666677778888" }));
 
-  // 1) createRestartRequest auto-adds `build` when stamp != tip.
+  // 1) createRestartRequest marks `autoBuild: true` when stamp != tip without mutating `req.needs` (S3 RC1).
   const req = createRestartRequest(home, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, env });
-  assert.equal(needsBuild(req.needs), true, `expected build in needs, got ${req.needs}`);
-  assert.ok(req.events.some((e) => /auto-added build to needs/.test(e.text)));
+  assert.equal(req.autoBuild, true, "expected autoBuild: true on stale build-stamp");
+  assert.equal(req.needs, "server-restart", `req.needs must not be mutated, got ${req.needs}`);
+  assert.equal(needsBuild(req.needs), false);
+  assert.ok(req.events.some((e) => /marked autoBuild/.test(e.text)));
 
   // 2) Even if a request was created without `build` (e.g. stamp matched or absent at creation, then stale at fire),
-  // the loop auto-adds `build` before firing and invokes sync(req).
+  // the loop marks `autoBuild: true` before firing without mutating `req.needs` and invokes sync(req).
   const home2 = tmp();
   const calls = [];
   let syncs = 0;
@@ -1035,8 +1037,9 @@ test("idea-1370 / idea-1406: no-build request with a stale build-stamp auto-adds
   now = T0 + MIN;
   logLine(home2, "rn-bug", "drained restart 42c0e32d", now);
   await loop.tick();
-  assert.equal(syncs, 1, "loop auto-added build and ran sync before firing");
-  assert.equal(needsBuild(readRestartRequest(home2).needs), true);
+  assert.equal(syncs, 1, "loop marked autoBuild and ran sync before firing");
+  assert.equal(readRestartRequest(home2).autoBuild, true);
+  assert.equal(readRestartRequest(home2).needs, "server-restart");
 });
 
 test("idea-1406: restart completion compares build-stamp.commit to requested tip; mismatch is restart-done FAILED with both shas, never ok", async () => {
@@ -1248,10 +1251,11 @@ test("idea-1406 (Hub4 #5): explicit --needs build works unchanged; auto-add only
   const r1 = createRestartRequest(home1, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build,runner-restart", urgent: true, now: T0, stamp: matchStamp });
   assert.equal(r1.needs, "build,runner-restart");
 
-  // Stale stamp with multiple existing needs only ADDS `build`, never removes any existing token.
+  // Stale stamp with multiple existing needs sets `autoBuild: true` and never mutates `req.needs` (S3 RC1).
   const home2 = tmp();
   const r2 = createRestartRequest(home2, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart,runner-restart,frontend-reload", urgent: true, now: T0, stamp: staleStamp });
-  assert.equal(r2.needs, "server-restart,runner-restart,frontend-reload,build");
+  assert.equal(r2.needs, "server-restart,runner-restart,frontend-reload");
+  assert.equal(r2.autoBuild, true);
 
   // Explicit --needs build with stale stamp stays unchanged (no duplicate build).
   const home3 = tmp();
@@ -1311,14 +1315,15 @@ test("idea-1406 (Hub4 #6): back-compat with already-queued on-disk request file 
   assert.equal(readRestartRequest(home).id, "rr-20261201000000-03a9");
   assert.equal((await loop.tick()).state, "queued");
 
-  // Window opens -> drains -> auto-adds build -> syncs 7b4ed5a5 -> fires -> completes done.
+  // Window opens -> drains -> marks autoBuild -> syncs 7b4ed5a5 -> fires -> completes done.
   now = Date.parse("2026-12-01T13:00:00.000Z");
   assert.equal((await loop.tick()).state, "draining");
   now = Date.parse("2026-12-01T13:02:00.000Z");
   logLine(home, "rn-bug", `drained restart ${tip}`, now);
   assert.equal((await loop.tick()).state, "firing");
   assert.deepEqual(order, [["sync", tip], ["fire", tip]]);
-  assert.equal(needsBuild(readRestartRequest(home).needs), true);
+  assert.equal(readRestartRequest(home).autoBuild, true);
+  assert.equal(needsBuild(readRestartRequest(home).needs), false);
 
   now = Date.parse("2026-12-01T13:05:00.000Z");
   writeResult(home, Date.parse("2026-12-01T13:03:00.000Z"), { ok: true });

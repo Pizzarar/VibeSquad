@@ -276,16 +276,18 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
   if (!TIP_RE.test(t)) throw new Error(`vs restart request: <tip> must be a commit or branch name (letters, digits, . _ / -), got ${JSON.stringify(String(tip ?? ""))}`);
   const min = Number(deadlineMin);
   if (!Number.isInteger(min) || min < 1 || min > MAX_DEADLINE_MIN) throw new Error(`vs restart request: --deadline must be whole minutes, 1-${MAX_DEADLINE_MIN}`);
-  let need = String(needs ?? "").trim();
+  const need = String(needs ?? "").trim();
   if (need && !/^[\w,.\s-]{1,120}$/.test(need)) throw new Error("vs restart request: --needs takes Live-Needs tokens (e.g. server-restart,runner-restart)");
-  // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build` so the
-  // restart never fires on a stale runtime just because the caller omitted `--needs build`.
+  // idea-1370 / idea-1406 / Calm Restarts S3 (RC1): if the runtime build-stamp commit differs from the requested tip,
+  // mark `req.autoBuild = true` (never mutating `req.needs`) so the restart never fires on a stale runtime while keeping
+  // caller-declared `req.needs` distinguishable from auto-triggered builds.
+  let autoBuild = false;
   let autoBuildNote = "";
   const curStamp = stamp !== undefined ? stamp : readBuildStamp(runtimeDirOf(env));
   const stampCheck = checkStampAgainstTip(curStamp, t);
   if (stampCheck.checked && !stampCheck.match && !needsBuild(need)) {
-    need = mergeNeeds(need, "build");
-    autoBuildNote = `auto-added build to needs (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
+    autoBuild = true;
+    autoBuildNote = `marked autoBuild (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
   }
   const why = clean(reason, 200);
   const by = String(requestedBy || "owner");
@@ -300,7 +302,8 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     // idea-2631: a second request for the same target commit already being restarted to (ready/firing)
     // joins the in-flight request instead of chaining a second full drain, unless it needs more (build,
     // runner-restart, wider scope) or targets a different commit.
-    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
+    const buildCovered = !autoBuild || needsBuild(current?.needs) || Boolean(current?.autoBuild);
+    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && buildCovered && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
       recordExtraRequester(current, by);
       event(current, at, `joined by ${by} (same tip ${t}, already ${current.state})`);
       if (why) event(current, at, `reason from ${by} for ${t}: ${why}`);
@@ -309,7 +312,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     const cooldown = window || urgent ? null : cooldownEnd(doc.lastSuccessfulFinishedAt, now);
     let req = chain ? current.next : active ? current : null;
     if (req) {
-      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, scope, at });
+      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, autoBuild, scope, at });
       const holdingCooldown = !urgent && (cooldown !== null || now < Date.parse(req.cooldownUntil));
       if (req.state === "queued" && !window && !holdingCooldown) {
         req.promotedAt = at;
@@ -331,7 +334,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
       req = {
         id: `rr-${at.replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(2).toString("hex")}`,
         tip: t, tips: [t], requestedBy: by, team: String(team ?? ""), lane: String(lane ?? ""),
-        needs: need, scope, createdAt: at, deadlineMin: min,
+        needs: need, ...(autoBuild ? { autoBuild: true } : {}), scope, createdAt: at, deadlineMin: min,
         asked: {}, drained: {}, gone: {}, held: null,
         urgent: !window, // legacy JSON field for immediate requests
       };
@@ -418,13 +421,14 @@ function recordExtraRequester(req, by) {
   if (!req.requesters.includes(by)) req.requesters.push(by);
 }
 
-function foldInto(cur, { tip, by, team, needs, scope, at }) {
+function foldInto(cur, { tip, by, team, needs, autoBuild = false, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
   if (!cur.tips.includes(tip)) cur.tips.push(tip);
   cur.tip = tip;
   recordExtraRequester(cur, by);
   const merged = mergeNeeds(cur.needs, needs);
+  if (autoBuild && !needsBuild(merged)) cur.autoBuild = true;
   const widen = cur.scope === "team" && (scope === "all" || (team && team !== cur.team));
   if (widen) cur.scope = "all";
   event(cur, at, `tip ${tip} folded in by ${by}${tip === before ? " (same tip)" : ` (was ${before})`}${merged !== cur.needs ? `, needs now ${merged}` : ""}${widen ? ", scope widened to all Squads" : ""}`);
@@ -1398,7 +1402,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained") lines.push("  runner held list: unknown (runner unreachable or older)");
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
-  else if (needsBuild(req.needs) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
+  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}`);
@@ -1464,14 +1468,17 @@ async function resolvePinnedTargetAsync(repoRoot, ref) {
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
  * Returns { ok: true, commit, built, warnings? } | { ok: false, reason }.
  */
-export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
+export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [], expectedBase = null } = {}) {
   if (!repoRoot) return { ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" };
   // The stamp names the object store and shared dependencies. Its checkout can be hundreds of commits behind.
   const script = path.join(import.meta.dirname, "restart-sync.mjs");
+  // idea-2622 L3: fail cleanly with a direct reason if the restart-sync helper is missing.
+  if (!fs.existsSync(script)) return { ok: false, reason: `restart-sync helper not found: ${script}` };
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
   const e = { ...env, VIBESQUAD_SYNC_RESULT: resultFile, VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
   for (const k of AGENT_ENV_KEYS) delete e[k];
   const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+  const wantExpectedBase = typeof expectedBase === "string" && expectedBase.trim() ? expectedBase.trim() : null;
   const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
   const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
   let pinnedTip = wantTip;
@@ -1491,6 +1498,7 @@ export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(
     script,
     ...(pinnedTip ? ["--tip", pinnedTip] : []),
     ...pinnedAncestors.flatMap((a) => ["--require-ancestor", a]),
+    ...(wantExpectedBase ? ["--expected-base", wantExpectedBase] : []),
   ];
   return new Promise((resolve) => {
     let out = "";
@@ -1510,21 +1518,32 @@ export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
+        const syncedCommit = res.targetSha ?? res.commit ?? null;
         if (pinnedTargets.length > 0) {
-          const matched = Boolean(res.commit) && pinnedTargets.some((t) => tipMatches(t, res.commit));
+          const matched = Boolean(syncedCommit) && pinnedTargets.some((t) => tipMatches(t, syncedCommit));
           if (!matched) {
-            return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+            return done({ ok: false, reason: `synced commit ${String(syncedCommit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
           }
         }
         const warnings = Array.isArray(res.warnings) ? res.warnings.map((w) => String(w ?? "").trim()).filter(Boolean) : [];
-        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built), ...(warnings.length ? { warnings } : {}) });
+        return done({
+          ok: true,
+          commit: syncedCommit,
+          baseSha: res.baseSha ?? null,
+          targetSha: syncedCommit,
+          built: Boolean(res.built),
+          ...(res.live !== undefined ? { live: res.live } : {}),
+          ...(res.pending !== undefined ? { pending: res.pending } : {}),
+          ...(warnings.length ? { warnings } : {}),
+        });
       }
+      const tail = out.trim().split(/\r?\n/).pop() ?? "";
       const why = timedOut ? `sync-runtime timed out after ${Math.round(timeoutMs / 60_000)} min`
         : res?.skipped ? `skipped: ${res.skipped}`
         : res?.refused ? `refused: ${res.refused}`
         : res?.error ? `failed: ${clean(res.error, 200)}`
         : res ? "sync-runtime reported no sync"
-        : `sync-runtime exited ${code} without a result (${out.trim().split(/\r?\n/).pop() ?? ""})`;
+        : `sync-runtime exited ${code} without a result${tail ? ` (${tail})` : ""}`;
       done({ ok: false, reason: why });
     });
   });
@@ -1673,13 +1692,15 @@ export function requesterHasRestartWatch(req, { home } = {}) {
   }
 }
 
-/** idea-695 / Calm Restarts S2: `vs restart` args for a request's fire: `--requester <id>` (agent) and `--request-id <req.id>`. */
+/** idea-695 / Calm Restarts S2 & S3: `vs restart` args for a request's fire: `--requester <id>`, `--request-id <req.id>`, and `--expected-commit <targetSha>`. */
 export function fireArgs(req) {
   const args = [];
   const by = String(req?.requestedBy ?? "");
   if (by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by)) args.push("--requester", by);
   const id = String(req?.id ?? "");
   if (id && REQUEST_ID_RE.test(id)) args.push("--request-id", id);
+  const expectedCommit = String(req?.sync?.targetSha ?? req?.sync?.commit ?? "").trim();
+  if (expectedCommit && /^[0-9a-f]{7,40}$/i.test(expectedCommit)) args.push("--expected-commit", expectedCommit.toLowerCase());
   return args;
 }
 
@@ -2061,27 +2082,27 @@ export function createRestartRequestLoop({
     const sentTo = new Set();
     for (const a of effectiveActions) {
       if (a.kind === "fire") {
-        // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build`
-        // before firing even if the request was created without `--needs build` (or master moved while queued).
+        // idea-1370 / idea-1406 / Calm Restarts S3 (RC1): if the runtime build-stamp commit differs from the requested tip,
+        // mark `req.autoBuild = true` before firing without mutating `req.needs`.
         let preStamp = null;
         try { preStamp = stampOf(); } catch { preStamp = null; }
-        let autoBuild = false;
-        if (!needsBuild(req.needs)) {
+        let autoBuild = Boolean(req.autoBuild);
+        if (!needsBuild(req.needs) && !autoBuild) {
           const tipsToCheck = Array.isArray(req.tips) && req.tips.length ? req.tips : [req.tip];
           const mismatch = tipsToCheck
             .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
             .find((x) => x.check.checked && !x.check.match);
           if (mismatch) {
             autoBuild = true;
-            req.needs = mergeNeeds(req.needs, "build");
+            req.autoBuild = true;
             await mutateAsync(home, (doc) => {
               if (doc.current?.id !== req.id) return;
-              doc.current.needs = mergeNeeds(doc.current.needs, "build");
-              event(doc.current, iso(now()), `auto-added build to needs before fire (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
+              doc.current.autoBuild = true;
+              event(doc.current, iso(now()), `marked autoBuild before fire (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
             });
           }
         }
-        // idea-398 / idea-1406 (Hub4 #4): --needs build syncs (and rebuilds in a clean ~/.cache worktree) first.
+        // idea-398 / idea-1406 (Hub4 #4): --needs build (or req.autoBuild) syncs (and rebuilds in a clean ~/.cache worktree) first.
         // If sync fails/refuses: NEVER fire vs restart (no half restart; old runtime keeps serving). Log loudly,
         // emit needs-you + restart-done FAILED with both shas, notify prompted leads, and release the drain.
         if (needsBuild(req.needs) || autoBuild) {
@@ -2103,8 +2124,19 @@ export function createRestartRequestLoop({
             const at = iso(now());
             if (s?.ok) {
               const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
-              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built), ...(warnings.length ? { warnings } : {}) };
-              event(doc.current, at, `synced the runtime to ${String(s.commit ?? "?").slice(0, 7)}`);
+              const targetSha = s.targetSha ?? s.commit ?? null;
+              const baseSha = s.baseSha ?? null;
+              doc.current.sync = {
+                ok: true,
+                at,
+                commit: targetSha,
+                ...(baseSha ? { baseSha } : {}),
+                ...(targetSha ? { targetSha } : {}),
+                built: Boolean(s.built),
+                ...(warnings.length ? { warnings } : {}),
+              };
+              req.sync = doc.current.sync;
+              event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
               for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
             } else {
               doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
