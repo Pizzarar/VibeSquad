@@ -321,6 +321,19 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                     onCancel={() => setOpenBreakRow(null)}
                     onSaved={(meta) => {
                       setPendingFix({ ...meta, rowKey });
+                      if (meta.refreshFailed) {
+                        setResolvedByRow((prev) => ({
+                          ...prev,
+                          [rowKey]: {
+                            fixKey: meta.fixKey,
+                            title: meta.title,
+                            committed: meta.committed,
+                            stillBrokenDesc: null,
+                            branch: meta.branch,
+                            refreshPending: true,
+                          },
+                        }));
+                      }
                       setOpenBreakRow(null);
                     }}
                   />

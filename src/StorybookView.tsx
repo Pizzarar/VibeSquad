@@ -1588,7 +1588,7 @@ function FinalMockStorybookMap({
             aria-expanded={isOpen}
             onClick={() => setOpenBreakKey((cur) => (cur === mKey ? null : mKey))}
           >
-            {fixable ? "Fix it" : "Details"}
+            {isOpen ? "Hide" : fixable ? "Fix it" : "Details"}
           </button>
         </div>
         {showResultHere && (
@@ -1608,6 +1608,16 @@ function FinalMockStorybookMap({
             onCancel={() => setOpenBreakKey(null)}
             onSaved={(meta) => {
               setPendingFix(meta);
+              if (meta.refreshFailed) {
+                setResolvedFix({
+                  fixKey: meta.fixKey,
+                  title: meta.title,
+                  committed: meta.committed,
+                  stillBrokenDesc: null,
+                  branch: meta.branch,
+                  refreshPending: true,
+                });
+              }
               setOpenBreakKey(null);
             }}
           />
@@ -1896,7 +1906,7 @@ function FinalMockStorybookMap({
               <p className="sb-mock-quiet">No breaks found.</p>
             ) : (
               <div className="sb-mock-breaks" data-testid="sb-mock-breaks">
-                {breakGroups.length === 1 ? (
+                {breakGroups.length === 1 && map.breaks.length <= 5 ? (
                   breakGroups[0].items.map(renderBreakRow)
                 ) : (
                   breakGroups.map((g) => (

@@ -686,6 +686,41 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right
   }
 }
 
+@media (max-width: 600px) {
+  html[data-skin="final-mock"] .sb-mock-subbar {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 4px 6px;
+    padding: 4px 6px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  html[data-skin="final-mock"] .sb-mock-subbar-left,
+  html[data-skin="final-mock"] .sb-mock-subbar-right {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  html[data-skin="final-mock"] .sb-mock-ref-select {
+    flex: 1 1 140px;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: 0;
+  }
+  html[data-skin="final-mock"] .sb-mock-readonly-tag,
+  html[data-skin="final-mock"] .sb-mock-freshness {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 html[data-skin="final-mock"] .sb-mock-subbar .mock-t:disabled {
   color: var(--muted);
   cursor: default;
@@ -979,6 +1014,11 @@ html[data-skin="final-mock"] .sb-mock-node[data-tone="current"]:hover {
   background: var(--sb-selected-bg);
   color: var(--sb-selected-ink);
   box-shadow: inset 0 0 0 2px var(--sb-selected-bg);
+}
+
+html[data-skin="final-mock"] .sb-mock-node[data-tone="current"] .sb-break-node-chip {
+  background: color-mix(in srgb, var(--sb-selected-ink) 18%, transparent);
+  color: var(--sb-selected-ink);
 }
 
 html[data-skin="final-mock"] .sb-mock-node[data-tone="visited"] {

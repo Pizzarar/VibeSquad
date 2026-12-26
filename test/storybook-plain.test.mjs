@@ -15,7 +15,10 @@ test("breaks read as plain sentences, with names instead of ids", () => {
   assert.equal(plainBreak({ check: "#17", msg: 'cross-kind id "doc" is used by squad (Saint) + trader (Doc)' }, null, idx).title, "Saint and Doc are easy to mix up");
   assert.equal(plainBreak({ check: "#19", msg: "Railway Yard: vibe text names `scav` (Scav), but roster is [ganger]" }, place, idx).title, "Scav never shows up in Railway Yard");
   assert.equal(plainBreak({ check: "#3", msg: "Railway Yard: PLAN_MAP_VIBES lists `pmc_squad` but the data does not spawn it at railway_yard" }, place, idx).desc, "The notes put PMC Squad here, but the game does not.");
-  for (const plain of [late]) assert.doesNotMatch(plain.title + plain.desc, /_|\ds\b/);
+  const overCap = plainBreak({ check: "#5", msg: "medic_1: reach bay_clinic level 6, but the room caps at level 3" }, entity("quest_step", "medic_1", "Clinic Expansion"), indexEntities([entity("room", "bay_clinic", "Bay Clinic")]));
+  assert.equal(overCap.title, "Clinic Expansion asks for a level that’s too high");
+  assert.equal(overCap.desc, "Bay Clinic tops out at level 3, but this step asks for level 6.");
+  for (const plain of [late, overCap]) assert.doesNotMatch(plain.title + plain.desc, /_|\ds\b/);
 });
 
 test("a message with no plain version is left to the usual wording", () => {

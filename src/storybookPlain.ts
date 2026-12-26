@@ -12,6 +12,10 @@ export function plainBreak(f: Pick<SbFinding, "check" | "msg">, ent: SbEntity | 
   if ((m = /: kill (\w+)(?: x(\d+))? cannot happen in a default-length raid/.exec(f.msg))) {
     return { title: `${name || "A quest"} can’t be done in a normal raid`, desc: `${enemy(m[1])}${m[2] ? ` (${m[2]} needed)` : ""} only turns up after a normal raid has ended. It needs a longer raid.` };
   }
+  if ((m = /: reach (\w+) level (\d+), but the (room|skill) caps at level (\d+)$/.exec(f.msg))) {
+    const target = idx.get(m[3], m[1])?.display ?? words(m[1]);
+    return { title: `${name || "A quest"} asks for a level that’s too high`, desc: `${target} tops out at level ${m[4]}, but this step asks for level ${m[2]}.` };
+  }
   if ((m = /^cross-kind id "(\w+)" is used by (.+)$/.exec(f.msg))) {
     const who = [...m[2].matchAll(/\(([^)]+)\)/g)].map((x) => x[1]);
     return { title: `${who.join(" and ")} are easy to mix up`, desc: `The game’s files call both of them “${words(m[1])}”.` };

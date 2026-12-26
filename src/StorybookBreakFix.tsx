@@ -1,6 +1,6 @@
 // Inline break fixer form, code-break lane handoff, and post-save result + Undo banner.
 // Reuses the existing marks.author() / marks.undoAuthor() pipeline — never writes directly.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { buildBreakFixPayload, breakMatchKey, codeBreakReason, type BreakFixPlan, type BreakLike } from "./storybookBreakFix";
 import type { MarksApi } from "./StorybookMarks";
 import { authorResultSummary } from "./storybookMarksLogic";
@@ -11,6 +11,7 @@ export type ResolvedFixState = {
   committed: string;
   stillBrokenDesc: string | null;
   branch: string;
+  refreshPending?: boolean;
 };
 
 // Module-level draft store keyed by fixKey so picked values survive ref switches (onBeforeAuthor),
@@ -39,10 +40,18 @@ export function BreakFixResultBanner({
   onDismiss: () => void;
   onUndoDone?: () => void;
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const isCurrentHead = Boolean(m.lastAuthor && m.lastAuthor.committed === resolved.committed && m.lastAuthor.action !== "undo");
   const isUndone = Boolean(m.lastAuthor && m.lastAuthor.action === "undo" && m.lastAuthor.reverted === resolved.committed);
   const canUndo = isCurrentHead && !m.authorBusy && !m.authorStale && !m.authorUndoBlockedReason;
   const stillBroken = Boolean(resolved.stillBrokenDesc);
+  const refreshPending = Boolean(resolved.refreshPending && !isUndone);
+
+  useEffect(() => {
+    if (!isUndone && rootRef.current && typeof rootRef.current.scrollIntoView === "function") {
+      rootRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [resolved.committed, isUndone]);
 
   const summary = isUndone
     ? authorResultSummary(m.lastAuthor, m.lastAuthorMeta)
@@ -52,16 +61,20 @@ export function BreakFixResultBanner({
 
   return (
     <div
-      className={`sb-author-result sb-break-result${stillBroken && !isUndone ? " sb-break-result-warn" : ""}`}
+      ref={rootRef}
+      className={`sb-author-result sb-break-result${(stillBroken || refreshPending) && !isUndone ? " sb-break-result-warn" : ""}`}
       data-testid="sb-break-fix-result"
-      data-state={isUndone ? "undone" : stillBroken ? "still-broken" : "resolved"}
+      data-state={isUndone ? "undone" : refreshPending ? "refresh-pending" : stillBroken ? "still-broken" : "resolved"}
       role="status"
     >
       <div className="sb-break-result-copy">
-        <span className="sb-break-result-main">
+        <span>
           {summary}{" "}
-          {!isUndone && !stillBroken && (
+          {!isUndone && !stillBroken && !refreshPending && (
             <strong className="sb-break-resolved-tag">Problem is gone.</strong>
+          )}
+          {refreshPending && (
+            <strong className="sb-break-resolved-tag">Press Refresh to re-check.</strong>
           )}
         </span>
         {!isUndone && stillBroken && (
@@ -70,12 +83,12 @@ export function BreakFixResultBanner({
           </span>
         )}
         {isCurrentHead && m.authorUndoBlockedReason && (
-          <span className="sb-author-undo-why" data-testid="sb-break-undo-why">
+          <span className="sb-author-undo-note" data-testid="sb-break-undo-why">
             {m.authorUndoBlockedReason}
           </span>
         )}
         {m.authorStale && m.authorRefreshError && (
-          <span className="sb-author-undo-why" role="alert">
+          <span className="sb-author-undo-note" role="alert">
             {m.authorRefreshError}
           </span>
         )}
@@ -84,7 +97,7 @@ export function BreakFixResultBanner({
         {isCurrentHead && m.undoAuthor && !m.authorUndoBlockedReason && (
           <button
             type="button"
-            className="sb-mbtn sb-author-btn sb-author-undo-btn"
+            className="sb-mbtn sb-author-btn sb-author-undo"
             data-testid="sb-break-fix-undo"
             disabled={!canUndo}
             onClick={() => void m.undoAuthor!().then((r) => { if (r) onUndoDone?.(); })}
@@ -154,12 +167,12 @@ export function BreakFixPanel({
 
   if (plan.kind === "code") {
     return (
-      <div className="sb-break-panel sb-break-panel-code" data-testid="sb-break-code-panel">
+      <div className="sb-break-panel" data-testid="sb-break-code-panel">
         <p className="sb-break-reason" data-testid="sb-break-code-reason">{plan.reason}</p>
         <div className="sb-break-panel-actions">
           <button
             type="button"
-            className="sb-mbtn sb-author-btn sb-break-lane-btn"
+            className="sb-mbtn sb-author-btn"
             data-testid="sb-break-send-lane"
             onClick={() => onSendToLane(item)}
           >
@@ -208,7 +221,7 @@ export function BreakFixPanel({
 
   return (
     <form
-      className="sb-break-panel sb-break-panel-fix"
+      className="sb-break-panel"
       data-testid="sb-break-fix-form"
       data-fix-key={plan.fixKey}
       onSubmit={(ev) => void handleSubmit(ev)}

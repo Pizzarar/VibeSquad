@@ -650,7 +650,7 @@
 .sb-break-group-summary::-webkit-details-marker { display: none; }
 .sb-break-group-summary::before {
   content: "▸";
-  font-size: 11px;
+  font-size: 12px;
   opacity: 0.8;
 }
 .sb-break-group[open] > .sb-break-group-summary::before {
@@ -668,6 +668,10 @@
   flex-direction: column;
   gap: 6px;
   padding: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
   border-radius: 6px;
   border: 1px solid var(--sb-line, rgba(255, 255, 255, 0.14));
   background: var(--sb-panel2, rgba(255, 255, 255, 0.03));
@@ -783,11 +787,7 @@
 
 .sb-break-still-why {
   font-size: 12px;
-  color: #f6cf7a;
-}
-
-:root[data-theme="light"] .sb-break-still-why {
-  color: #754a00;
+  color: var(--sb-warn-text);
 }
 
 .sb-break-result-actions {
@@ -804,9 +804,9 @@
   min-height: 24px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, #f2b84b 55%, transparent);
-  background: color-mix(in srgb, #f2b84b 14%, transparent);
-  color: #f6cf7a;
+  border: 1px solid color-mix(in srgb, var(--sb-warn-text) 55%, transparent);
+  background: color-mix(in srgb, var(--sb-warn-text) 14%, transparent);
+  color: var(--sb-warn-text);
   font: inherit;
   font-size: 12px;
   font-weight: 700;
@@ -815,21 +815,9 @@
 }
 
 .sb-break-badge[data-sev="error"] {
-  border-color: color-mix(in srgb, #eb5c5c 60%, transparent);
-  background: color-mix(in srgb, #eb5c5c 14%, transparent);
-  color: #ffb4b4;
-}
-
-:root[data-theme="light"] .sb-break-badge {
-  color: #754a00;
-  border-color: rgba(160, 100, 0, 0.45);
-  background: rgba(242, 184, 75, 0.18);
-}
-
-:root[data-theme="light"] .sb-break-badge[data-sev="error"] {
-  color: #9c123c;
-  border-color: rgba(180, 28, 70, 0.45);
-  background: rgba(235, 92, 92, 0.14);
+  border-color: color-mix(in srgb, var(--sb-err-text) 60%, transparent);
+  background: color-mix(in srgb, var(--sb-err-text) 14%, transparent);
+  color: var(--sb-err-text);
 }
 
 .sb-break-item .sb-mbtn,
@@ -870,21 +858,19 @@
   margin-left: 6px;
   padding: 0 5px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
-  background: color-mix(in srgb, #eb5c5c 22%, transparent);
-  color: #ffb4b4;
-}
-
-:root[data-theme="light"] .sb-break-node-chip {
-  background: rgba(180, 28, 70, 0.14);
-  color: #9c123c;
+  background: color-mix(in srgb, var(--sb-err-text) 20%, transparent);
+  color: var(--sb-err-text);
 }
 
 .sb-arc-break-drawer {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   margin-top: 4px;
   padding: 8px;
   border-radius: 6px;
