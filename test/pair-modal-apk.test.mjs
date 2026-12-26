@@ -175,7 +175,8 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /data-testid="pair-lan-unavailable"/);
     assert.doesNotMatch(html, /data-testid="pair-no-network"/);
     assert.match(html, /data-testid="pair-lan-unavailable-retry"[^>]*>Retry</);
-    assert.match(html, /No network available/);
+    assert.match(html, /data-testid="pair-lan-unavailable-heading">NO NETWORK AVAILABLE</);
+    assert.doesNotMatch(html, /data-testid="pair-phone-steps"/);
     assert.match(html, /id="pair-lan-unavailable-text"[^>]*>No LAN or Meshnet address detected\./);
   });
 

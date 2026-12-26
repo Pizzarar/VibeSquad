@@ -440,13 +440,14 @@ describe("real serve.mjs start with damaged ca.key and unusable leaf", () => {
         assert.equal(ps.status, 503, `pair/start must return 503 before listeners bind (lanEnabled=${lanEnabled})`);
         const psBody = JSON.parse(ps.body);
         assert.equal(psBody.code, undefined);
-        assert.equal(psBody.lanCertAction, lanEnabled ? "restart-listener" : "lan-off");
+        assert.equal(psBody.lanCertAction, lanEnabled ? "starting" : "lan-off");
+        if (lanEnabled) assert.equal(psBody.lanCertNextStep, "VibeSquad is still starting. Try again in a moment.");
 
         const dev = JSON.parse((await httpRequest({ port, path: "/__vibesquad/devices", headers: authHeaders })).body);
         assert.equal(dev.lanCertCovered, false);
         assert.equal(dev.lanHttpsUrl, null);
         assert.equal(dev.meshnetIp, null);
-        assert.equal(dev.lanCertAction, lanEnabled ? "restart-listener" : "lan-off");
+        assert.equal(dev.lanCertAction, lanEnabled ? "starting" : "lan-off");
 
         // Let startup finish.
         writeFileSync(releaseFile, "1");

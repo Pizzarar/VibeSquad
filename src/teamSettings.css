@@ -139,6 +139,11 @@
   min-width: 0;
 }
 
+.pair-lan-unavailable .field-label {
+  font-size: 13px;
+  font-weight: 700;
+}
+
 .pair-lan-unavailable.is-info {
   border-color: var(--line);
   background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));

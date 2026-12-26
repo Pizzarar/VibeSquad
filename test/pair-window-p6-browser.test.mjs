@@ -833,6 +833,106 @@ test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge
       badge: "Unavailable right now",
       shoot: true,
     },
+    {
+      name: "restart-listener-meshnet",
+      status: 200,
+      payload: {
+        ...samplePair({ apkAvailable: false }),
+        lanIp: LAN_IP,
+        lanCertCovered: false,
+        lanPairUrl: null,
+        lanQrSvg: null,
+        lanHttpsUrl: null,
+        lanCaUrl: null,
+        lanDesktopInstallerUrl: null,
+        lanAndroidApkUrl: null,
+        lanCertAction: "restart-listener",
+      },
+      heading: "Home Wi-Fi needs a restart · Meshnet works",
+      command: false,
+      rePairCount: 0,
+      retryLabel: null,
+      badge: "Meshnet only right now",
+      mustMatch: /Phone pairing over NordVPN Meshnet works now; no need to wait\./,
+      shoot: false,
+    },
+    {
+      name: "ca-key-problem-meshnet",
+      status: 200,
+      payload: {
+        ...samplePair({ apkAvailable: false }),
+        lanIp: LAN_IP,
+        lanCertCovered: false,
+        lanPairUrl: null,
+        lanQrSvg: null,
+        lanHttpsUrl: null,
+        lanCaUrl: null,
+        lanDesktopInstallerUrl: null,
+        lanAndroidApkUrl: null,
+        lanCertAction: "ca-key-problem",
+      },
+      heading: "Phone security key damaged · Meshnet works",
+      command: true,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Meshnet only right now",
+      mustMatch: /NordVPN Meshnet works now\./,
+      shoot: false,
+    },
+    {
+      name: "unverified-tls-refused",
+      status: 503,
+      payload: { ...baseNoNet, error: "Direct pairing couldn't start", lanCertAction: "unverified", lanCertDirectRefused: true },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: "vs tls show",
+      secondaryCommand: "vs tls renew",
+      rePairCount: 0,
+      allowPairAgain: true,
+      retryLabel: "Retry",
+      badge: "Unavailable right now",
+      mustMatch: /Direct pairing couldn't start on this PC\./,
+      mustNotMatch: /reopen this window|turn NordVPN Meshnet on|`/i,
+      shoot: false,
+    },
+    {
+      name: "no-net-no-action",
+      status: 503,
+      payload: { ...baseNoNet, error: "no LAN or Meshnet IP detected", lanCertCovered: null, lanCertAction: null },
+      heading: "NO NETWORK AVAILABLE",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "Retry",
+      badge: "Unavailable right now",
+      noSteps: true,
+      noFooterErr: true,
+      noSummaryReason: true,
+      shoot: false,
+    },
+    {
+      name: "relay-only-no-action",
+      status: 200,
+      payload: {
+        ...baseNoNet,
+        code: FAKE_CODE,
+        lanCertCovered: null,
+        lanCertAction: null,
+        relay: {
+          endpoint: "wss://relay.example",
+          hostId: "host-1",
+          connected: true,
+          link: `https://relay.example/#code=${FAKE_CODE}`,
+          qrSvg: FAKE_QR("relay"),
+        },
+      },
+      heading: null,
+      command: false,
+      rePairCount: 0,
+      retryLabel: null,
+      badge: "Unavailable right now",
+      noSteps: true,
+      relayFirstAboveFold: true,
+      shoot: false,
+    },
   ];
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -871,22 +971,66 @@ test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge
         });
 
         await openPairModal(page);
-        await page.getByTestId("pair-lan-unavailable").waitFor();
+        if (c.relayFirstAboveFold) {
+          await page.getByTestId("relay-pair-card").waitFor();
+        } else {
+          await page.getByTestId("pair-lan-unavailable").waitFor();
+        }
 
         const tag = `${c.name}-${vp.label}`;
-        assert.equal((await page.getByTestId("pair-lan-unavailable-heading").innerText()).trim(), c.heading, tag);
+        // Dialog accessibility check (Item 8): aria-modal + focus inside dialog on open.
+        const dialog = page.locator(".pair-modal-dialog");
+        assert.equal(await dialog.getAttribute("aria-modal"), "true", `${tag} aria-modal`);
+        assert.equal(
+          await page.evaluate(() => Boolean(document.activeElement?.closest(".pair-modal-dialog"))),
+          true,
+          `${tag} dialog takes focus on open`,
+        );
+
+        if (c.heading) {
+          assert.equal((await page.getByTestId("pair-lan-unavailable-heading").innerText()).trim(), c.heading, tag);
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-unavailable").count(), 0, `${tag} no banner expected`);
+        }
         assert.equal((await page.getByTestId("desktop-pair-badge").innerText()).trim(), c.badge, tag);
 
-        const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
-        assert.equal((noticeText.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, c.rePairCount, `${tag} re-pair sentence`);
-        if (c.rePairCount === 0) assert.doesNotMatch(noticeText, /pair again/i, `${tag} no re-pair claim`);
-        assert.doesNotMatch(noticeText, /if this message stays/i, `${tag} no restart-alone claim`);
+        if (c.noSteps) {
+          assert.equal(await page.getByTestId("pair-phone-steps").count(), 0, `${tag} steps must be hidden`);
+        }
+        if (c.noFooterErr) {
+          assert.equal(await page.getByTestId("pair-error").count(), 0, `${tag} no repeated footer error`);
+        }
+        if (c.noSummaryReason) {
+          const sumTxt = await page.getByTestId("pair-summary-text").innerText();
+          assert.doesNotMatch(sumTxt, /No network available|Phone pairing unavailable/i, `${tag} summary must not repeat reason`);
+        }
+        if (c.relayFirstAboveFold) {
+          const relayBox = await page.getByTestId("relay-pair-card").boundingBox();
+          const summaryBox = await page.getByTestId("pair-summary-bar").boundingBox();
+          assert.ok(relayBox && summaryBox, `${tag} relay and summary boxes exist`);
+          assert.ok(relayBox.y < summaryBox.y, `${tag} relay card must come before summary bar`);
+          assert.ok(relayBox.y >= 0 && relayBox.y < vp.height * 0.5, `${tag} relay card must start above the fold (y=${relayBox.y}, vh=${vp.height})`);
+        }
+
+        if (c.heading) {
+          const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
+          assert.equal((noticeText.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, c.rePairCount, `${tag} re-pair sentence`);
+          if (c.rePairCount === 0 && !c.allowPairAgain) assert.doesNotMatch(noticeText, /pair again/i, `${tag} no re-pair claim`);
+          if (c.allowPairAgain) assert.match(noticeText, /\(phones pair again\)/i, `${tag} mentions phones pair again`);
+          assert.doesNotMatch(noticeText, /if this message stays/i, `${tag} no restart-alone claim`);
+          if (c.mustMatch) assert.match(noticeText, c.mustMatch, `${tag} mustMatch`);
+          if (c.mustNotMatch) assert.doesNotMatch(noticeText, c.mustNotMatch, `${tag} mustNotMatch`);
+        }
 
         if (c.command) {
-          const lead = page.getByTestId("pair-lan-command-lead");
-          assert.equal(await lead.locator("b").count(), 1, `${tag} bold lead`);
-          assert.match(await lead.innerText(), /in a terminal on this PC/i, `${tag} where to run`);
-          assert.equal((await page.getByTestId("pair-lan-command").innerText()).trim(), "vs tls renew", `${tag} command text`);
+          const expectedCmd = typeof c.command === "string" ? c.command : "vs tls renew";
+          if (!c.secondaryCommand) {
+            const lead = page.getByTestId("pair-lan-command-lead");
+            assert.equal(await lead.locator("b").count(), 1, `${tag} bold lead`);
+            const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
+            assert.match(noticeText, /in a terminal on this PC/i, `${tag} where to run`);
+          }
+          assert.equal((await page.getByTestId("pair-lan-command").innerText()).trim(), expectedCmd, `${tag} command text`);
           const copyBtn = page.getByTestId("pair-lan-command-copy");
           await copyBtn.click();
           await page.waitForFunction(() => {
@@ -896,8 +1040,12 @@ test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge
           const labelAfter = (await copyBtn.innerText()).trim();
           assert.ok(labelAfter === "Copied" || labelAfter === "Couldn't copy", `${tag} copy feedback: ${labelAfter}`);
           if (labelAfter === "Copied") {
-            const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "vs tls renew");
-            assert.equal(clip, "vs tls renew", `${tag} clipboard content`);
+            const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => expectedCmd);
+            assert.equal(clip, expectedCmd, `${tag} clipboard content`);
+          }
+          if (c.secondaryCommand) {
+            assert.equal((await page.getByTestId("pair-lan-command-secondary").innerText()).trim(), c.secondaryCommand, `${tag} secondary command`);
+            assert.equal(await page.getByTestId("pair-lan-command-secondary-copy").count(), 1, `${tag} secondary copy button`);
           }
         } else {
           assert.equal(await page.getByTestId("pair-lan-command").count(), 0, `${tag} no command block`);
