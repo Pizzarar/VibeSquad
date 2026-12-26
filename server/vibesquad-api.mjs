@@ -121,7 +121,7 @@ import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { handleChatGrantAsk } from "./chat-grant.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isIpListening, isLanDisabled, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, isTlsRefused, lanCertCoverage, meshnetCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isIpListening, isLanDisabled, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, isServedCaCurrent, isTlsRefused, lanCertCoverage, meshnetCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -3848,7 +3848,7 @@ export function handleDesktopUpdateJson(req, res, rootDir = REPO_ROOT) {
     return res.end();
   }
   const { port, meshnetIp, lanIp } = netConfig();
-  const blocked = isTlsRefused() || isLanDisabled();
+  const blocked = isTlsRefused() || isLanDisabled() || !isServedCaCurrent();
   const lanUsableIp =
     !blocked && lanIp && lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false }).covered && isIpListening(lanIp)
       ? lanIp

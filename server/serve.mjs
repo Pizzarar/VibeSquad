@@ -752,7 +752,7 @@ if (isMain) {
             });
             mux.listen(port, ip, () => {
               if (muxDead) return;
-              recordLanIpListening(ip, mux, listenGen);
+              recordLanIpListening(ip, mux, listenGen, tls.ca);
               const label = ip === lanIp
                 ? lanCert.covered
                   ? `Home LAN https://${ip}:${port}`
