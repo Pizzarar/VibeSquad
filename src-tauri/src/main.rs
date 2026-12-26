@@ -2488,6 +2488,14 @@ impl Upstream {
             Upstream::Proven(r) => Body::new(r.into_body()),
         }
     }
+    /// Non-stream response body bounded by `deadline` on the proven hyper connection (pooled reqwest already
+    /// enforces its per-request `.timeout(d)` across the response body).
+    fn into_bounded_body(self, deadline: tokio::time::Instant) -> Body {
+        match self {
+            Upstream::Pooled(r) => Body::from_stream(r.bytes_stream()),
+            Upstream::Proven(r) => bounded_proven_body(r.into_body(), deadline),
+        }
+    }
     async fn bytes(self) -> Result<axum::body::Bytes, String> {
         match self {
             Upstream::Pooled(r) => r.bytes().await.map_err(|e| e.to_string()),
@@ -2496,9 +2504,25 @@ impl Upstream {
     }
 }
 
+/// Default total deadline for ordinary non-stream proxy requests (idea-3010 / U7).
+/// Matches the server's slowest ordinary endpoints (git-api WRITE_TIMEOUT, preview-hits REPRO_TIMEOUT_MS,
+/// restart-request fire, storybook git fetch — all 120 s) and POOLED_READ_TIMEOUT (120 s).
+const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout:
+/// POST /__vibesquad/council/ask (300 s + 30 s grace) and POST /__vibesquad/conference/.../round (8 * 300 s + 30 s).
+const COUNCIL_ASK_DEADLINE: Duration = Duration::from_secs(330);
+const CONFERENCE_ROUND_DEADLINE: Duration = Duration::from_secs(2430);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UpstreamError {
-    /// Dial / send failed: the ordinary "server down" path (retry after ensure_local_server_running, next candidate).
+    /// Failed before the request was sent on a connection (TCP connect refused/timed out, DNS/TLS handshake,
+    /// or local-proof dial/write failed before the user request was put on the wire). Safe to retry for any method.
+    ConnectFailed(String),
+    /// Failed after a connection was established (mid-send/read/reset): the server may already have received
+    /// and processed the request. Retry only for safe (read-only) methods.
     Transport(String),
+    /// Non-stream request exceeded its proxy deadline. The server may still be processing it: never retried.
+    TimedOut(String),
     /// The local listener answered but did not prove it holds the token: fail closed, nothing was sent.
     ProofFailed(String),
 }
@@ -2506,15 +2530,188 @@ enum UpstreamError {
 impl std::fmt::Display for UpstreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UpstreamError::Transport(m) | UpstreamError::ProofFailed(m) => f.write_str(m),
+            UpstreamError::ConnectFailed(m)
+            | UpstreamError::Transport(m)
+            | UpstreamError::TimedOut(m)
+            | UpstreamError::ProofFailed(m) => f.write_str(m),
         }
     }
 }
 
+/// Methods that are read-only (RFC 9110 §9.2.1 safe methods) and therefore safe for the proxy to replay
+/// automatically after a post-connect transport error. Mutating methods (POST, PUT, PATCH, DELETE) and any
+/// custom method are NOT retried once connected: several server routes treat PUT identically to POST, and
+/// replaying DELETE/PATCH can mask or duplicate side effects.
+fn is_safe_retry_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Decides whether the proxy may automatically retry `method` (after `ensure_local_server_running` or on
+/// another candidate host) given the upstream error `err`.
+fn should_retry_upstream(method: &Method, err: &UpstreamError) -> bool {
+    match err {
+        UpstreamError::ConnectFailed(_) => true,
+        UpstreamError::Transport(_) => is_safe_retry_method(method),
+        UpstreamError::TimedOut(_) | UpstreamError::ProofFailed(_) => false,
+    }
+}
+
+/// Classifies a `reqwest::Error` conservatively: `is_connect()` is checked before `is_timeout()` because
+/// `connect_timeout` sets both flags and means the request never left the proxy. Everything else that is not
+/// a timeout is treated as post-connect `Transport` so non-safe methods are never replayed blindly.
+fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamError {
+    if err.is_connect() {
+        UpstreamError::ConnectFailed(err.to_string())
+    } else if err.is_timeout() {
+        UpstreamError::TimedOut(err.to_string())
+    } else {
+        UpstreamError::Transport(err.to_string())
+    }
+}
+
+fn is_conference_round_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    let Some(rest) = p.strip_prefix("/__vibesquad/conference/") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("rooms/").unwrap_or(rest);
+    let Some(id) = rest.strip_suffix("/round") else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// True when the request is a live stream (SSE) or a long binary download that must not be cut off by a total
+/// per-request deadline.
+fn is_stream_or_download_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    if let Some(accept) = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        if accept
+            .split(',')
+            .any(|t| t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            return true;
+        }
+    }
+    let p_lower = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    if p_lower.ends_with("/events") || p_lower.ends_with("/stream") {
+        return true;
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        if p_lower == "/__vibesquad/desktop/installer"
+            || p_lower == "/__vibesquad/android/vibesquad.apk"
+            || p_lower == "/vibesquad.apk"
+            || p_lower.ends_with(".exe")
+            || p_lower.ends_with(".msi")
+            || p_lower.ends_with(".apk")
+            || p_lower.ends_with(".zip")
+            || p_lower.ends_with(".tar.gz")
+            || p_lower.ends_with(".tgz")
+            || p_lower.ends_with(".dmg")
+            || p_lower.ends_with(".deb")
+            || p_lower.ends_with(".appimage")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the upstream's response headers announce an SSE stream or binary/attachment download whose body
+/// must not be cut off by a total deadline.
+fn is_streaming_response(headers: &HeaderMap) -> bool {
+    if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if mime == "text/event-stream"
+            || mime == "application/octet-stream"
+            || mime == "application/vnd.microsoft.portable-executable"
+            || mime == "application/vnd.android.package-archive"
+        {
+            return true;
+        }
+    }
+    if let Some(cd) = headers.get(axum::http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) {
+        if cd.to_ascii_lowercase().contains("attachment") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Per-request total deadline for proxied HTTP calls: `None` for SSE streams and long downloads, extended
+/// deadlines for synchronous council/conference guest rounds, and `DEFAULT_REQUEST_DEADLINE` (120 s) for all
+/// other ordinary requests.
+fn request_deadline(method: &Method, path: &str, headers: &HeaderMap) -> Option<Duration> {
+    if is_stream_or_download_request(method, path, headers) {
+        return None;
+    }
+    let p = path.split('?').next().unwrap_or(path);
+    if *method == Method::POST && p == "/__vibesquad/council/ask" {
+        return Some(COUNCIL_ASK_DEADLINE);
+    }
+    if *method == Method::POST && is_conference_round_path(p) {
+        return Some(CONFERENCE_ROUND_DEADLINE);
+    }
+    Some(DEFAULT_REQUEST_DEADLINE)
+}
+
+fn bounded_proven_body(body: hyper::body::Incoming, deadline: tokio::time::Instant) -> Body {
+    use http_body_util::BodyExt;
+    let stream = futures_util::stream::unfold(Some(body), move |state| async move {
+        let mut b = state?;
+        match tokio::time::timeout_at(deadline, b.frame()).await {
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(b))),
+                Err(_) => Some((Ok(axum::body::Bytes::new()), Some(b))),
+            },
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(stream)
+}
+
+fn format_deadline(d: Duration) -> String {
+    if d.as_secs() > 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// Owner-visible response when a non-stream proxy request hits its deadline: HTML navigations render the
+/// Reconnecting page (never a raw WebView2 error); API/fetch calls return 504 Gateway Timeout with JSON.
+fn timeout_response(cfg: &DesktopConfig, host: &str, is_html_nav: bool, deadline: Duration) -> Response {
+    let detail = format!(
+        "Request timed out after {} waiting for VibeSquad server ({}).",
+        format_deadline(deadline),
+        host
+    );
+    if is_html_nav {
+        return html_no_store_response(
+            StatusCode::OK,
+            ui_pages::render_reconnecting_page(cfg, &detail),
+        );
+    }
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        [(
+            axum::http::header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate",
+        )],
+        Json(json!({
+            "error": "VibeSquad server timed out",
+            "detail": detail
+        })),
+    )
+        .into_response()
+}
+
 /// X1 prove-local: one hand-dialed loopback socket carries the HMAC proof (local_proof::dial_proven) and then the
 /// token-bearing request over a hyper http1 connection, so the proof means "this socket". hyper never follows a
-/// redirect, so a 3xx cannot forward the header. A socket that dies after the proof (the listener closed it) is a
-/// Transport error: the caller's one retry re-dials and re-proves, never re-sends blind.
+/// redirect, so a 3xx cannot forward the header. Failures before `send_request` return `ConnectFailed` (safe to
+/// retry for any method); failures during `send_request` return `Transport` (retry only for safe methods) or
+/// `TimedOut` (never retried).
 #[allow(clippy::too_many_arguments)]
 async fn send_proven_local(
     host: &str,
@@ -2525,16 +2722,17 @@ async fn send_proven_local(
     origin: &str,
     cookie: Option<&str>,
     body: axum::body::Bytes,
+    deadline: Option<Duration>,
 ) -> Result<Upstream, UpstreamError> {
     let stream = match local_proof::dial_proven(host, token).await {
         Ok(s) => s,
         Err(local_proof::ProofError::ProofFailed(m)) => return Err(UpstreamError::ProofFailed(m)),
-        Err(local_proof::ProofError::Unreachable(m)) => return Err(UpstreamError::Transport(m)),
+        Err(local_proof::ProofError::Unreachable(m)) => return Err(UpstreamError::ConnectFailed(m)),
     };
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))?;
+        .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -2552,12 +2750,24 @@ async fn send_proven_local(
     }
     let req = builder
         .body(http_body_util::Full::new(body))
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))?;
-    sender
-        .send_request(req)
-        .await
-        .map(Upstream::Proven)
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))
+        .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
+    if let Some(d) = deadline {
+        match tokio::time::timeout(d, sender.send_request(req)).await {
+            Ok(Ok(resp)) => Ok(Upstream::Proven(resp)),
+            Ok(Err(e)) => Err(UpstreamError::Transport(format!("{}: {}", host, e))),
+            Err(_) => Err(UpstreamError::TimedOut(format!(
+                "{}: request timed out after {}",
+                host,
+                format_deadline(d)
+            ))),
+        }
+    } else {
+        sender
+            .send_request(req)
+            .await
+            .map(Upstream::Proven)
+            .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))
+    }
 }
 
 /// The plain, uncached error the window sees when the local port is held by something that is not this install's
@@ -2577,6 +2787,14 @@ fn proof_failed_response(msg: &str) -> Response {
 async fn proxy_http_handler(
     State(state): State<Arc<SharedAppState>>,
     req: Request,
+) -> Response {
+    proxy_http_handler_with_deadline(state, req, None).await
+}
+
+async fn proxy_http_handler_with_deadline(
+    state: Arc<SharedAppState>,
+    req: Request,
+    deadline_override: Option<Duration>,
 ) -> Response {
     let method: Method = req.method().clone();
     let uri = req.uri().clone();
@@ -2635,6 +2853,10 @@ async fn proxy_http_handler(
     }
 
     let req_headers = req.headers().clone();
+    let deadline = match deadline_override {
+        Some(d) => request_deadline(&method, &path, &req_headers).map(|_| d),
+        None => request_deadline(&method, &path, &req_headers),
+    };
     let body_bytes = match axum::body::to_bytes(req.into_body(), 50 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
@@ -2719,11 +2941,15 @@ async fn proxy_http_handler(
                         &upstream_origin,
                         merged_cookie.as_deref(),
                         body_bytes.clone(),
+                        deadline,
                     )
                     .await;
                 }
             }
             let mut builder = state.client().request(req_method.clone(), &target_url);
+            if let Some(d) = deadline {
+                builder = builder.timeout(d);
+            }
             for (k, v) in forwarded.iter() {
                 builder = builder.header(k.clone(), v.clone());
             }
@@ -2737,18 +2963,31 @@ async fn proxy_http_handler(
             if !body_bytes.is_empty() {
                 builder = builder.body(body_bytes.clone());
             }
-            builder.send().await.map(Upstream::Pooled).map_err(|e| UpstreamError::Transport(e.to_string()))
+            builder.send().await.map(Upstream::Pooled).map_err(|e| classify_reqwest_error(&e))
         };
 
+        let mut attempt_started = tokio::time::Instant::now();
         let mut send_res = send_upstream().await;
-        if matches!(send_res, Err(UpstreamError::Transport(_))) && host_is_local && is_local {
-            ensure_local_server_running(&state).await;
-            send_res = send_upstream().await;
+        if let Err(ref err) = send_res {
+            if host_is_local && is_local && should_retry_upstream(&method, err) {
+                ensure_local_server_running(&state).await;
+                attempt_started = tokio::time::Instant::now();
+                send_res = send_upstream().await;
+            }
         }
         // Fail closed: something answered on the local port but could not prove it holds the token. A plain
         // error, no retry, no other candidate; the token was not sent.
         if let Err(UpstreamError::ProofFailed(msg)) = send_res {
             return proof_failed_response(&msg);
+        }
+        // Non-stream deadline hit: never retry and never fall through to another candidate.
+        if let Err(UpstreamError::TimedOut(_)) = send_res {
+            return timeout_response(
+                &cfg,
+                &host,
+                is_html_nav,
+                deadline.unwrap_or(DEFAULT_REQUEST_DEADLINE),
+            );
         }
 
         match send_res {
@@ -2817,20 +3056,43 @@ async fn proxy_http_handler(
                             "no-store, no-cache, must-revalidate",
                         );
                     }
+                    let resp_body = match deadline {
+                        Some(d) if !is_streaming_response(&up_headers) => {
+                            let rem = d.saturating_sub(attempt_started.elapsed());
+                            up_resp.into_bounded_body(tokio::time::Instant::now() + rem)
+                        }
+                        _ => up_resp.into_body(),
+                    };
                     return res_builder
-                        .body(up_resp.into_body())
+                        .body(resp_body)
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
 
-                let resp_bytes = match up_resp.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(json!({ "error": e })),
-                        )
-                            .into_response();
+                let resp_bytes = match deadline {
+                    Some(d) => {
+                        let rem = d.saturating_sub(attempt_started.elapsed());
+                        match tokio::time::timeout(rem, up_resp.bytes()).await {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(e)) => {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(json!({ "error": e })),
+                                )
+                                    .into_response();
+                            }
+                            Err(_) => return timeout_response(&cfg, &host, is_html_nav, d),
+                        }
                     }
+                    None => match up_resp.bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "error": e })),
+                            )
+                                .into_response();
+                        }
+                    },
                 };
 
                 // Guard root navigation: NEVER render a raw 500/404/error text or missing dist/index.html as a dead end!
@@ -2905,7 +3167,11 @@ async fn proxy_http_handler(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(e) => {
+                let can_retry = should_retry_upstream(&method, &e);
                 last_err = format!("{}: {}", host, e);
+                if !can_retry {
+                    break;
+                }
             }
         }
     }
@@ -3856,6 +4122,263 @@ mod tests {
     fn app_route_paths_exclude_files_and_endpoints() {
         for p in ["/some/spa/path", "/team/x"] { assert!(is_app_route_path(p), "{p}"); }
         for p in ["/ca.crt", "/VibeSquad-setup.exe", "/api/x", "/__vibesquad/local-image", "/__desktop/ping", "/ws"] { assert!(!is_app_route_path(p), "{p}"); }
+    }
+
+    #[test]
+    fn retry_policy_allows_safe_methods_and_connect_failures_only() {
+        let safe = [Method::GET, Method::HEAD, Method::OPTIONS];
+        let unsafe_methods = [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::TRACE,
+            Method::from_bytes(b"PURGE").unwrap(),
+        ];
+        let conn_err = UpstreamError::ConnectFailed("connection refused".into());
+        let transport_err = UpstreamError::Transport("connection reset".into());
+        let timeout_err = UpstreamError::TimedOut("timed out".into());
+        let proof_err = UpstreamError::ProofFailed("bad proof".into());
+
+        for m in &safe {
+            assert!(is_safe_retry_method(m), "{m} should be safe");
+            assert!(should_retry_upstream(m, &conn_err), "{m} ConnectFailed");
+            assert!(should_retry_upstream(m, &transport_err), "{m} Transport");
+            assert!(!should_retry_upstream(m, &timeout_err), "{m} TimedOut");
+            assert!(!should_retry_upstream(m, &proof_err), "{m} ProofFailed");
+        }
+        for m in &unsafe_methods {
+            assert!(!is_safe_retry_method(m), "{m} must not be safe");
+            assert!(should_retry_upstream(m, &conn_err), "{m} ConnectFailed (never reached server)");
+            assert!(!should_retry_upstream(m, &transport_err), "{m} Transport (may have reached server)");
+            assert!(!should_retry_upstream(m, &timeout_err), "{m} TimedOut");
+            assert!(!should_retry_upstream(m, &proof_err), "{m} ProofFailed");
+        }
+    }
+
+    #[test]
+    fn request_deadline_bounds_ordinary_requests_and_exempts_streams_and_downloads() {
+        let empty = HeaderMap::new();
+        assert_eq!(request_deadline(&Method::GET, "/api/teams", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/api/messages", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::GET, "/", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // Slow synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout.
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/council/ask", &empty), Some(COUNCIL_ASK_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/conference/room-1/round", &empty), Some(CONFERENCE_ROUND_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/conference/rooms/abc_123/round?x=1", &empty), Some(CONFERENCE_ROUND_DEADLINE));
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/council/ask", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // SSE streams via Accept header or stream/events path get no total deadline.
+        let mut sse_hdrs = HeaderMap::new();
+        sse_hdrs.insert(axum::http::header::ACCEPT, HeaderValue::from_static("text/event-stream; charset=utf-8, */*"));
+        assert_eq!(request_deadline(&Method::GET, "/api/custom", &sse_hdrs), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/runner/events", &empty), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/terminals/tm-123/stream?since=0", &empty), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/workspace-scripts/s1/stream", &empty), None);
+
+        // Long binary downloads get no total deadline on GET/HEAD.
+        for dl in [
+            "/__vibesquad/desktop/installer",
+            "/__vibesquad/android/VibeSquad.apk",
+            "/vibesquad.apk",
+            "/releases/VibeSquad-setup.exe",
+            "/artifacts/bundle.tar.gz",
+        ] {
+            assert_eq!(request_deadline(&Method::GET, dl, &empty), None, "GET {dl}");
+            assert_eq!(request_deadline(&Method::HEAD, dl, &empty), None, "HEAD {dl}");
+        }
+        assert_eq!(request_deadline(&Method::POST, "/releases/VibeSquad-setup.exe", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // Response-header stream/attachment detection.
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
+        assert!(is_streaming_response(&h));
+        h.clear();
+        h.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"a.bin\""));
+        assert!(is_streaming_response(&h));
+        h.clear();
+        h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!is_streaming_response(&h));
+    }
+
+    #[tokio::test]
+    async fn post_is_never_replayed_after_post_connect_transport_error_while_get_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        // Raw TCP server: reads the incoming request, increments `hits`, drops the socket on the 1st hit
+        // (simulating a post-connect transport error after the server received the request), and replies 200 on the 2nd.
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(read_n) = s.read(&mut buf).await else { return };
+                    let head = String::from_utf8_lossy(&buf[..read_n]);
+                    // Ignore ensure_local_server_running's TCP port check and health probes (/api/auth/status, /).
+                    if !head.starts_with("POST /api/mutate ") && !head.starts_with("GET /api/read ") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        drop(s); // post-connect drop before response
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = make_test_state();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.server_mode = "local".into();
+            cfg.server_host = addr.to_string();
+        }
+
+        // POST: must NOT retry after a post-connect drop (hits stays 1, proxy returns 502).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "POST must not be replayed after a post-connect transport error");
+
+        // GET: safe read-only method DOES retry after a post-connect drop and succeeds on attempt 2.
+        hits.store(0, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/read")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "GET should retry once after a post-connect drop");
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn non_stream_deadline_returns_504_and_streams_and_downloads_are_not_cut_off() {
+        use axum::routing::{get, post};
+        let hang_hits = Arc::new(AtomicUsize::new(0));
+        let hang_hits_srv = hang_hits.clone();
+        let upstream = Router::new()
+            .route(
+                "/api/hang",
+                post(move || {
+                    let hang_hits_srv = hang_hits_srv.clone();
+                    async move {
+                        hang_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        "too late"
+                    }
+                }),
+            )
+            .route(
+                "/app-slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Response::builder()
+                        .header("content-type", "text/html")
+                        .body(Body::from("<html><body><div id=\"root\"></div></body></html>"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/runner/events",
+                get(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("data: ok\n\n")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/desktop/installer",
+                get(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "application/vnd.microsoft.portable-executable")
+                        .header("content-disposition", "attachment; filename=\"VibeSquad-setup.exe\"")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        let state = direct_state(&host);
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Hung non-stream POST hits the deadline -> 504 Gateway Timeout, JSON error, never retried.
+        let req = Request::builder().method("POST").uri("/api/hang").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"].as_str(), Some("VibeSquad server timed out"));
+        assert!(v["detail"].as_str().unwrap_or("").contains("250ms"), "{v}");
+        assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "timed-out POST must not be retried");
+
+        // 2. Hung HTML document navigation renders the Reconnecting page with the timeout detail.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/app-slow")
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).to_string();
+        assert!(html.contains("Reconnecting") && html.contains("timed out"), "{html}");
+
+        // 3. SSE stream running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/__vibesquad/runner/events")
+            .header("accept", "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "data: ok\n\n".repeat(5));
+
+        // 4. Long download running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/__vibesquad/desktop/installer")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
     }
 
     #[test]
