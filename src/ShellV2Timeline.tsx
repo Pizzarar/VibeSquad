@@ -470,19 +470,52 @@ export function useTimelinePromises(projectId: string) {
         if (!current) return;
         window.clearTimeout(slowTimer);
         if (parsed.kind === "ok") {
-          setEntry({
-            projectId,
-            state: {
-              kind: "ok",
-              promises: parsed.promises,
-              workingUnavailable: Boolean(parsed.workingUnavailable),
-              gitStatus: parsed.gitStatus ?? null,
-              lastUpdatedAt: Date.now(),
-              refreshError: null,
-            },
+          const nextWorkingUnavailable = Boolean(parsed.workingUnavailable);
+          const nextGitStatus = parsed.gitStatus ?? null;
+          const nextSnapshot = JSON.stringify({
+            promises: parsed.promises,
+            workingUnavailable: nextWorkingUnavailable,
+            gitStatus: nextGitStatus,
+          });
+          const nowMs = Date.now();
+          setEntry(prev => {
+            if (prev.projectId === projectId && prev.state.kind === "ok") {
+              const prevSnapshot = JSON.stringify({
+                promises: prev.state.promises,
+                workingUnavailable: prev.state.workingUnavailable,
+                gitStatus: prev.state.gitStatus,
+              });
+              if (prevSnapshot === nextSnapshot) {
+                return {
+                  projectId,
+                  state: {
+                    ...prev.state,
+                    lastUpdatedAt: nowMs,
+                    refreshError: null,
+                  },
+                };
+              }
+            }
+            return {
+              projectId,
+              state: {
+                kind: "ok",
+                promises: parsed.promises,
+                workingUnavailable: nextWorkingUnavailable,
+                gitStatus: nextGitStatus,
+                lastUpdatedAt: nowMs,
+                refreshError: null,
+              },
+            };
           });
         } else if (parsed.kind === "absent") {
-          setEntry({ projectId, state: { kind: "absent" } });
+          setEntry(prev =>
+            prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
+              ? prev.state.refreshError === "Could not load promises."
+                ? prev
+                : { projectId, state: { ...prev.state, refreshError: "Could not load promises." } }
+              : { projectId, state: { kind: "absent" } },
+          );
         } else {
           setEntry(prev =>
             prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
