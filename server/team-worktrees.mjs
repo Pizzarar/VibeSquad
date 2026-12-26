@@ -13,7 +13,12 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
-import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
+import * as depsSync from "./deps-sync.mjs";
+import { LOCK_TIMEOUT } from "./file-lock.mjs";
+const { ensureMainNodeModules, installedLockMatches } = depsSync;
+const DEPS_INCOMPLETE_MARKER = depsSync.DEPS_INCOMPLETE_MARKER ?? ".vs-deps-incomplete";
+const MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS = depsSync.MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS ?? 30_000;
+const withMainDepsLock = depsSync.withMainDepsLock ?? ((_repoRoot, fn) => fn(null));
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
@@ -644,9 +649,9 @@ function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) 
   } catch (err) {
     warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);
   }
-  const rootStatus = linkNodeModules(repoRoot, dest, git, { warn });
-  const subCount = linkSubPackageNodeModules(repoRoot, dest, { warn });
-  return rootStatus === "no-source" && subCount > 0 ? "hardlinked" : rootStatus;
+  const rootStatus = linkNodeModules(repoRoot, dest, git, { warn, env });
+  const sub = linkSubPackageNodeModules(repoRoot, dest, { warn, git });
+  return rootStatus === "no-source" && sub.count > 0 ? (sub.copied ? "copied" : "hardlinked") : rootStatus;
 }
 
 /** idea-1801: a pnpm project (workspace file or pnpm lockfile at the root) must not get a node_modules junction. */
@@ -689,7 +694,8 @@ export function defaultPnpmInstall({ cwd, env, logPath, capMs = PNPM_INSTALL_TIM
 
 const NODE_MODULES_COPY_ROOT_FILES = new Set([".package-lock.json", ".vs-lock-sha256"]);
 const NODE_MODULES_SKIP_PREFIXES = [".vs-old-", ".vs-new-"];
-const NODE_MODULES_SKIP_EXACT = new Set([".vs-deps-incomplete"]);
+const NODE_MODULES_SKIP_CACHE_DIRS = new Set([".cache", ".vite"]);
+const NM_CLONE_TMP_PREFIX = ".vs-nm-clone-";
 const SUB_PACKAGE_SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", ".svelte-kit", ".next", "target", "out", "coverage", "artifacts", "scratch",
 ]);
@@ -702,22 +708,48 @@ function winSymlinkType(srcPath) {
   }
 }
 
+function cleanStaleNodeModulesClones(parentDir) {
+  let entries;
+  try {
+    entries = readdirSync(parentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.name.startsWith(NM_CLONE_TMP_PREFIX)) continue;
+    try { rmSync(join(parentDir, e.name), { recursive: true, force: true }); } catch {}
+  }
+}
+
 /**
  * Hardlink-clone a `node_modules` directory tree from `src` into `dst` (idea-2066).
  * Every directory is real and every regular file is hardlinked (sharing data blocks with `src` at ~1-2% disk overhead),
  * except root metadata files (`.package-lock.json`, `.vs-lock-sha256`) which are copied so an in-place write in the
- * worktree cannot mutate main's metadata. Built in a sibling temp dir and renamed into place atomically.
- * Throws `{ code: "EXDEV" }` when `src` and `dst` live on different filesystems so callers never fall back to a full copy
- * or a writable symlink into main.
+ * worktree cannot mutate main's metadata. Tool cache directories (`.cache`, `.vite`) under `node_modules` are skipped
+ * so vitest/vite/babel/eslint create worktree-local caches instead of writing into main's.
+ * Built in a sibling `.vs-nm-clone-<uuid>` temp dir and renamed into place atomically.
+ * On cross-device `EXDEV`, falls back to a real file copy (never a writable symlink into main).
+ * Returns `"hardlinked" | "copied"`.
  */
 export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, copyFile = copyFileSync, linkFile = linkSync } = {}) {
+  if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
+    throw Object.assign(
+      new Error(`cannot clone ${src}: ${DEPS_INCOMPLETE_MARKER} is present (dependency sync incomplete)`),
+      { code: "EDEPSINCOMPLETE" },
+    );
+  }
   const absRepo = repoRoot ? resolve(repoRoot) : null;
   const absDest = dest ? resolve(dest) : null;
-  const tmp = resolve(dirname(dst), `.vs-nm-clone-${randomUUID()}`);
+  const tmp = resolve(dirname(dst), `${NM_CLONE_TMP_PREFIX}${randomUUID()}`);
+  let copyOnly = false;
   const walk = (from, to, isRoot) => {
     mkdirSync(to, { recursive: true });
+    const isNodeModulesDir = isRoot || basename(from) === "node_modules";
     for (const e of readdirSync(from, { withFileTypes: true })) {
-      if (isRoot && (NODE_MODULES_SKIP_EXACT.has(e.name) || NODE_MODULES_SKIP_PREFIXES.some((p) => e.name.startsWith(p)))) {
+      if (isRoot && NODE_MODULES_SKIP_PREFIXES.some((p) => e.name.startsWith(p))) {
+        continue;
+      }
+      if (e.isDirectory() && isNodeModulesDir && NODE_MODULES_SKIP_CACHE_DIRS.has(e.name)) {
         continue;
       }
       const s = join(from, e.name);
@@ -735,14 +767,20 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
         }
         symlinkSync(target, d, process.platform === "win32" ? winSymlinkType(s) : undefined);
       } else if (e.isFile()) {
-        if (isRoot && NODE_MODULES_COPY_ROOT_FILES.has(e.name)) {
+        if (copyOnly || (isRoot && NODE_MODULES_COPY_ROOT_FILES.has(e.name))) {
           copyFile(s, d);
         } else {
           try {
             linkFile(s, d);
           } catch (err) {
-            if (err?.code === "EMLINK") copyFile(s, d);
-            else throw err;
+            if (err?.code === "EMLINK") {
+              copyFile(s, d);
+            } else if (err?.code === "EXDEV") {
+              copyOnly = true;
+              copyFile(s, d);
+            } else {
+              throw err;
+            }
           }
         }
       }
@@ -751,6 +789,7 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
   try {
     walk(src, tmp, true);
     renameSync(tmp, dst);
+    return copyOnly ? "copied" : "hardlinked";
   } catch (err) {
     try { rmSync(tmp, { recursive: true, force: true }); } catch {}
     throw err;
@@ -771,11 +810,21 @@ function addGitExclude(repoRoot, pattern, git) {
 
 /**
  * Give the worktree its own hardlink-cloned `node_modules` from the main checkout (idea-2066, replacing the old
- * writable symlink/junction from idea-79 so `rm -rf node_modules` or `npm install` in a worktree can never mutate main).
- * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` to info/exclude to keep git status clean.
- * Returns "hardlinked" | "exists" | "no-source" | "cross-device".
+ * writable symlink/junction from idea-79). Isolates deletes (`rm -rf node_modules`), renames, package-folder swaps
+ * during `npm install`, root lock metadata (`.package-lock.json`, `.vs-lock-sha256` are copied), and `.cache`/`.vite`
+ * tool caches (skipped so tools write worktree-local caches). Hardlinks still share inodes with main, so in-place
+ * writes or `chmod` on linked package files (e.g. `patch-package` or `node-gyp` rebuilds) are not isolated.
+ * Runs under the shared dependency lock (`withMainDepsLock`) and refuses when `.vs-deps-incomplete` is present.
+ * Falls back to a real copy on cross-device `EXDEV` (never a writable symlink into main).
+ * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` and `.vs-nm-clone-*` to info/exclude.
+ * Returns `"hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
  */
-export function linkNodeModules(repoRoot, dest, git = defaultGit, { warn } = {}) {
+export function linkNodeModules(
+  repoRoot,
+  dest,
+  git = defaultGit,
+  { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
+) {
   const src = resolve(repoRoot, "node_modules");
   const dst = resolve(dest, "node_modules");
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
@@ -784,26 +833,53 @@ export function linkNodeModules(repoRoot, dest, git = defaultGit, { warn } = {})
     lstatSync(dst);
     present = true;
   } catch {}
-  if (present) return "exists";
+  if (present) {
+    cleanStaleNodeModulesClones(dest);
+    return "exists";
+  }
+  // Exclude temp clone dirs before cloning starts so a mid-clone crash never leaves a dirty worktree.
+  addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
   try {
-    cloneNodeModulesTree(src, dst, { repoRoot, dest });
+    return withMainDepsLock(repoRoot, () => {
+      if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
+      cleanStaleNodeModulesClones(dest);
+      if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
+        warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
+        return "incomplete";
+      }
+      let mode;
+      try {
+        mode = cloneNodeModulesTree(src, dst, { repoRoot, dest, ...(copyFile ? { copyFile } : {}), ...(linkFile ? { linkFile } : {}) });
+      } catch (err) {
+        if (err?.code === "EDEPSINCOMPLETE") {
+          warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
+          return "incomplete";
+        }
+        throw err;
+      }
+      if (mode === "copied") {
+        warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; fell back to a full copy`);
+      }
+      addGitExclude(repoRoot, "/node_modules", git);
+      return mode;
+    }, { env, lockDir, timeoutMs: lockTimeoutMs });
   } catch (err) {
-    if (err?.code === "EXDEV") {
-      warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; run \`npm ci\` in the worktree (no writable link to main was made)`);
-      return "cross-device";
+    if (err?.code === LOCK_TIMEOUT) {
+      warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (retry or run \`npm ci\` in the worktree)`);
+      return "lock-timeout";
     }
     throw err;
   }
-  addGitExclude(repoRoot, "/node_modules", git);
-  return "hardlinked";
 }
 
 /**
  * idea-2062: hardlink-clone sub-package `node_modules` (depth 1-2 beside a `package.json` in `dest`) when the main
  * checkout already has them, so monorepos / nested frontend packages have working dependencies in new worktrees.
  */
-function linkSubPackageNodeModules(repoRoot, dest, { warn, maxDepth = 2 } = {}) {
+function linkSubPackageNodeModules(repoRoot, dest, { warn, git = defaultGit, maxDepth = 2 } = {}) {
   let count = 0;
+  let copied = false;
+  let excludedTmp = false;
   const scan = (relDir, depth) => {
     if (depth > maxDepth) return;
     let entries;
@@ -819,18 +895,23 @@ function linkSubPackageNodeModules(repoRoot, dest, { warn, maxDepth = 2 } = {}) 
       const srcNm = resolve(repoRoot, rel, "node_modules");
       const dstNm = resolve(dest, rel, "node_modules");
       if (existsSync(pkgJson) && existsSync(srcNm) && statSync(srcNm).isDirectory()) {
+        cleanStaleNodeModulesClones(resolve(dest, rel));
         let present = false;
         try { lstatSync(dstNm); present = true; } catch {}
         if (!present) {
+          if (!excludedTmp) {
+            addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
+            excludedTmp = true;
+          }
           try {
-            cloneNodeModulesTree(srcNm, dstNm, { repoRoot, dest });
+            const mode = cloneNodeModulesTree(srcNm, dstNm, { repoRoot, dest });
+            if (mode === "copied") {
+              copied = true;
+              warn?.(`worktree ${basename(dest)}: ${rel}/node_modules is on a different volume; fell back to a full copy`);
+            }
             count++;
           } catch (err) {
-            if (err?.code === "EXDEV") {
-              warn?.(`worktree ${basename(dest)}: ${rel}/node_modules is on a different volume; run \`npm ci\` in ${rel}`);
-            } else {
-              warn?.(`worktree ${basename(dest)}: ${rel}/node_modules setup failed (${err?.message ?? err})`);
-            }
+            warn?.(`worktree ${basename(dest)}: ${rel}/node_modules setup failed (${err?.message ?? err})`);
           }
         }
       }
@@ -838,7 +919,7 @@ function linkSubPackageNodeModules(repoRoot, dest, { warn, maxDepth = 2 } = {}) 
     }
   };
   scan("", 1);
-  return count;
+  return { count, copied };
 }
 
 /**

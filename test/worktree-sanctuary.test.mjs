@@ -417,7 +417,7 @@ test("idea-2062: createManagedWorktree hardlink-clones sub-package node_modules 
   }
 });
 
-test("idea-2066: cloneNodeModulesTree aborts cleanly on EXDEV without copying or leaving partial dirs", () => {
+test("idea-2066: cloneNodeModulesTree falls back to real copy on EXDEV without leaving partial temp dirs", () => {
   const root = mkdtempSync(join(tmpdir(), "vs-nm-exdev-"));
   try {
     const src = join(root, "src", "node_modules");
@@ -426,20 +426,162 @@ test("idea-2066: cloneNodeModulesTree aborts cleanly on EXDEV without copying or
     mkdirSync(join(root, "dst"), { recursive: true });
     writeFileSync(join(src, "pkg", "index.js"), "x");
     let copied = 0;
-    assert.throws(
-      () =>
-        cloneNodeModulesTree(src, dst, {
-          linkFile: () => {
-            throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
-          },
-          copyFile: () => {
-            copied++;
-          },
-        }),
-      (err) => err?.code === "EXDEV",
+    const mode = cloneNodeModulesTree(src, dst, {
+      linkFile: () => {
+        throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+      },
+      copyFile: (s, d) => {
+        copied++;
+        writeFileSync(d, readFileSync(s));
+      },
+    });
+    assert.equal(mode, "copied");
+    assert.equal(copied, 1);
+    assert.equal(readFileSync(join(dst, "pkg", "index.js"), "utf8"), "x");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-m2: linkNodeModules refuses incomplete main node_modules, bounds lock wait, and never deadlocks when lock is already held", async () => {
+  const { withFileLockSync } = await import("../server/file-lock.mjs");
+  const { createHash } = await import("node:crypto");
+  const { realpathSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m2-"));
+  const lockDir = join(root, "deps-locks");
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "v1");
+
+    // 1. .vs-deps-incomplete marker in main: must refuse to clone and warn clearly.
+    writeFileSync(join(repo, "node_modules", ".vs-deps-incomplete"), "1");
+    const destIncomplete = join(root, "wt-incomplete");
+    mkdirSync(destIncomplete);
+    const warnings1 = [];
+    const r1 = linkNodeModules(repo, destIncomplete, defaultGit, { warn: (m) => warnings1.push(m), lockDir });
+    assert.equal(r1, "incomplete");
+    assert.equal(existsSync(join(destIncomplete, "node_modules")), false);
+    assert.ok(warnings1.some((w) => /\.vs-deps-incomplete|incomplete/i.test(w)), JSON.stringify(warnings1));
+    rmSync(join(repo, "node_modules", ".vs-deps-incomplete"), { force: true });
+
+    // 2. Shared dependency lock held by another process/holder: bounded wait times out with clear warning.
+    const lockTarget = join(lockDir, createHash("sha256").update(realpathSync(repo)).digest("hex"));
+    mkdirSync(lockDir, { recursive: true });
+    // Create a lock file owned by a live external PID (process.ppid) so this process sees it as held by another holder.
+    writeFileSync(`${lockTarget}.lock`, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "other-holder" }));
+    const destLocked = join(root, "wt-locked");
+    mkdirSync(destLocked);
+    const warnings2 = [];
+    const t0 = Date.now();
+    const r2 = linkNodeModules(repo, destLocked, defaultGit, { warn: (m) => warnings2.push(m), lockDir, lockTimeoutMs: 60 });
+    const elapsed = Date.now() - t0;
+    rmSync(`${lockTarget}.lock`, { force: true });
+    assert.equal(r2, "lock-timeout");
+    assert.equal(existsSync(join(destLocked, "node_modules")), false);
+    assert.ok(elapsed < 5000, `lock wait should be bounded, took ${elapsed}ms`);
+    assert.ok(warnings2.some((w) => /dependency lock|timed out/i.test(w)), JSON.stringify(warnings2));
+
+    // 3. Re-entrant: caller already holds the same lock in this process -> must not deadlock and must succeed.
+    const destReentrant = join(root, "wt-reentrant");
+    mkdirSync(destReentrant);
+    const r3 = withFileLockSync(lockTarget, () =>
+      linkNodeModules(repo, destReentrant, defaultGit, { lockDir, lockTimeoutMs: 100 }),
     );
-    assert.equal(copied, 0);
-    assert.equal(existsSync(dst), false);
+    assert.equal(r3, "hardlinked");
+    assert.equal(readFileSync(join(destReentrant, "node_modules", "pkg", "index.js"), "utf8"), "v1");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-m1: cloneNodeModulesTree skips .cache and .vite tool caches so worktree cache writes never mutate main", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m1-"));
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".vite", "vitest"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".cache", "babel"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "ok");
+    writeFileSync(join(repo, "node_modules", ".vite", "vitest", "results.json"), "main-vite");
+    writeFileSync(join(repo, "node_modules", ".cache", "babel", "entry.json"), "main-cache");
+
+    const dest = join(root, "wt");
+    mkdirSync(dest);
+    assert.equal(linkNodeModules(repo, dest), "hardlinked");
+
+    assert.equal(existsSync(join(dest, "node_modules", ".vite")), false, ".vite cache must not be linked into worktree");
+    assert.equal(existsSync(join(dest, "node_modules", ".cache")), false, ".cache must not be linked into worktree");
+
+    // Writing fresh caches in the worktree must never mutate main's caches.
+    mkdirSync(join(dest, "node_modules", ".vite", "vitest"), { recursive: true });
+    mkdirSync(join(dest, "node_modules", ".cache", "babel"), { recursive: true });
+    writeFileSync(join(dest, "node_modules", ".vite", "vitest", "results.json"), "from-worktree");
+    writeFileSync(join(dest, "node_modules", ".cache", "babel", "entry.json"), "from-worktree");
+    assert.equal(readFileSync(join(repo, "node_modules", ".vite", "vitest", "results.json"), "utf8"), "main-vite");
+    assert.equal(readFileSync(join(repo, "node_modules", ".cache", "babel", "entry.json"), "utf8"), "main-cache");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-m3: cross-device EXDEV falls back to a real copy instead of leaving no node_modules or symlinking main", async () => {
+  const { lstatSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-m3-"));
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "a.js"), "a");
+    writeFileSync(join(repo, "node_modules", "pkg", "b.js"), "b");
+
+    const dest = join(root, "wt");
+    mkdirSync(dest);
+    const warnings = [];
+    let linkCalls = 0;
+    const status = linkNodeModules(repo, dest, defaultGit, {
+      warn: (m) => warnings.push(m),
+      linkFile: () => {
+        linkCalls++;
+        throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+      },
+    });
+    assert.equal(status, "copied");
+    assert.equal(linkCalls, 1, "should stop trying linkFile after first EXDEV");
+    const wtNm = join(dest, "node_modules");
+    assert.equal(lstatSync(wtNm).isSymbolicLink(), false, "must never fall back to a writable symlink");
+    assert.equal(lstatSync(wtNm).isDirectory(), true);
+    assert.equal(readFileSync(join(wtNm, "pkg", "a.js"), "utf8"), "a");
+    assert.equal(readFileSync(join(wtNm, "pkg", "b.js"), "utf8"), "b");
+    assert.notEqual(lstatSync(join(wtNm, "pkg", "a.js")).ino, lstatSync(join(repo, "node_modules", "pkg", "a.js")).ino);
+    assert.ok(warnings.some((w) => /different volume|full copy/i.test(w)), JSON.stringify(warnings));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w27-l1: .vs-nm-clone-* is excluded from git and dead leftovers are cleared on next create", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-l1-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "x");
+
+    const wt = createManagedWorktree(repo, "unit-l1", { env });
+    // Even if a crash mid-clone leaves .vs-nm-clone-<uuid> in the worktree root, git must ignore it.
+    const leftover = join(wt.path, ".vs-nm-clone-dead-1234");
+    mkdirSync(join(leftover, "pkg"), { recursive: true });
+    writeFileSync(join(leftover, "pkg", "index.js"), "partial");
+    assert.equal(runGit(["status", "--porcelain"], wt.path), "", "leftover .vs-nm-clone-* must be git-excluded");
+
+    // Next linkNodeModules run on that worktree clears the dead leftover.
+    rmSync(join(wt.path, "node_modules"), { recursive: true, force: true });
+    assert.equal(linkNodeModules(repo, wt.path), "hardlinked");
+    assert.equal(existsSync(leftover), false, "dead .vs-nm-clone-* leftover must be removed on next create");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
