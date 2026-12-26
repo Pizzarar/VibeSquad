@@ -57,11 +57,15 @@ function LineRow({ line, renderChip, onReview, marks, ownerSlot }: { line: SbEnt
         {marks?.author && relSpeaker && relKey && (
           <ConfirmRemoveButton
             label="Remove"
-            confirmText={`Remove line ${relSpeaker}.${relKey}?`}
-            title="Remove this line on the review branch"
-            disabled={Boolean(marks.authorBusy)}
+            confirmText={`Remove "${text.slice(0, 36)}${text.length > 36 ? "…" : ""}"?`}
+            title={`Remove line ${relSpeaker}.${relKey} on the review branch`}
+            disabled={Boolean(marks.authorBusy || marks.authorStale)}
             testId={`sb-author-remove-line-${line.id}`}
-            onConfirm={() => void marks.author!({ action: "line-remove", target: "relation", speaker: relSpeaker, key: relKey }, ownerSlot)}
+            onConfirm={() => void marks.author!(
+              { action: "line-remove", target: "relation", speaker: relSpeaker, key: relKey },
+              ownerSlot,
+              { label: text.slice(0, 40), id: `${relSpeaker}.${relKey}`, target: "relation" },
+            )}
           />
         )}
         <button type="button" className="sb-link sb-review-jump" data-testid={`sb-line-review-${line.id}`} onClick={() => onReview(line)}>Review row →</button>
@@ -247,13 +251,13 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
         <div className="sb-author-row-btns">
           {marks?.author && (
             <button type="button" className="sb-mbtn sb-author-btn" data-testid="sb-author-add-char-toggle"
-              aria-expanded={addCharOpen} disabled={Boolean(marks.authorBusy)} onClick={() => setAddCharOpen((v) => !v)}>
+              aria-expanded={addCharOpen} disabled={Boolean(marks.authorBusy || marks.authorStale)} onClick={() => setAddCharOpen((v) => !v)}>
               + Add character
             </button>
           )}
           {marks?.author && speakerId && (
             <button type="button" className="sb-mbtn sb-author-btn" data-testid="sb-author-add-char-line-toggle"
-              aria-expanded={addLineOpen} disabled={Boolean(marks.authorBusy)} onClick={() => setAddLineOpen((v) => !v)}>
+              aria-expanded={addLineOpen} disabled={Boolean(marks.authorBusy || marks.authorStale)} onClick={() => setAddLineOpen((v) => !v)}>
               + Add line
             </button>
           )}
@@ -262,8 +266,8 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
       </header>
       {addCharOpen && marks?.author && (
         <AddCharacterForm
-          busy={marks.authorBusy}
-          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`))}
+          busy={Boolean(marks.authorBusy || marks.authorStale)}
+          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`, { label: p.displayName, kind: p.kind, id: p.id }))}
           onCancel={() => setAddCharOpen(false)}
         />
       )}
@@ -271,8 +275,8 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
         <AuthorAddLineForm
           defaultSpeaker={speakerId}
           lockSpeaker
-          busy={marks.authorBusy}
-          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`))}
+          busy={Boolean(marks.authorBusy || marks.authorStale)}
+          onSave={async (p) => Boolean(await marks.author!(p, `char:${ch.id}`, { label: p.text.slice(0, 40), speakerName: ch.speaker, id: `${p.speaker}.${p.key}` }))}
           onCancel={() => setAddLineOpen(false)}
         />
       )}

@@ -609,6 +609,24 @@ function applyMutation(wt, cmd) {
   throw new MarkError(`Unsupported action: ${cmd.action}`, 400);
 }
 
+async function getStagedFiles(wt) {
+  const r = await runGit(wt, ["diff", "--cached", "--name-only", "-z"]);
+  if (!r.ok) {
+    throw new MarkError("Could not inspect staged files in the review worktree.", 500);
+  }
+  return r.out.split("\0").filter(Boolean);
+}
+
+async function assertNoStagedFiles(wt) {
+  const staged = await getStagedFiles(wt);
+  if (staged.length > 0) {
+    throw new MarkError(
+      `Unexpected staged file${staged.length === 1 ? "" : "s"} in the review worktree (${staged.slice(0, 5).join(", ")}). Unstage or commit them before making this change.`,
+      409,
+    );
+  }
+}
+
 /**
  * Execute one validated authoring mutation inside the linked review worktree, sync tools/review_pack.py --write when
  * present, and commit on storybook/review-*. Rolls back cleanly on any error. Never touches the main checkout.
@@ -621,6 +639,9 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   const relFile = targetFileFor(cmd);
   // Pre-check target path confinement before snapshotting or mutating anything.
   assertSafeDataFile(wt, relFile);
+
+  // Refuse before editing or committing pending marks if anything unexpected is already staged in the index.
+  await assertNoStagedFiles(wt);
 
   // S3: refuse if the target data file already has uncommitted changes instead of committing them under the author subject.
   const initialStatus = await statusEntries(wt);
@@ -636,16 +657,21 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     if (mc?.committed) {
       marksCommitted = { committed: mc.committed, subject: mc.subject, lost: mc.lost ?? 0 };
     }
+    await assertNoStagedFiles(wt);
   }
 
   const headBefore = await git(wt, ["rev-parse", "HEAD"]);
   const preStatus = await statusEntries(wt);
   const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
+  const preReviewDirty = new Map();
   const savedBuffers = new Map();
   for (const { xy, file } of preStatus) {
-    if (xy === "??") continue;
     const full = resolveInsideWorktree(wt, file);
-    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+    if (file.startsWith(`${REVIEW_DIR}/`)) {
+      preReviewDirty.set(file, full && fs.existsSync(full) && fs.statSync(full).isFile() ? fs.readFileSync(full) : null);
+    }
+    if (xy === "??") continue;
+    if (full && fs.existsSync(full) && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
   }
   const targetFull = resolveInsideWorktree(wt, relFile);
   if (targetFull && !savedBuffers.has(relFile)) savedBuffers.set(relFile, fs.readFileSync(targetFull));
@@ -682,7 +708,17 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     const toCommit = [...new Set(
       postStatus
         .map((e) => e.file)
-        .filter((f) => f === mutated.file || (reviewPackState === "ok" && f.startsWith(`${REVIEW_DIR}/`))),
+        .filter((f) => {
+          if (f === mutated.file) return true;
+          if (!(reviewPackState === "ok" && f.startsWith(`${REVIEW_DIR}/`))) return false;
+          if (!preReviewDirty.has(f)) return true;
+          const before = preReviewDirty.get(f);
+          const full = resolveInsideWorktree(wt, f);
+          const after = full && fs.existsSync(full) && fs.statSync(full).isFile() ? fs.readFileSync(full) : null;
+          if (before === null && after === null) return false;
+          if (before && after && before.equals(after)) return false;
+          return true;
+        }),
     )].sort();
     if (!toCommit.length) {
       throw new MarkError("Nothing changed to commit.", 409);
@@ -691,15 +727,21 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
     await assertOnReviewBranch(wt, branch);
-    await git(wt, ["add", "--", ...toCommit]);
-    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+    await assertNoStagedFiles(wt);
+    await git(wt, ["add", "-A", "--", ...toCommit], { literalPathspecs: true });
+    const staged = [...new Set(await getStagedFiles(wt))].sort();
+    if (!staged.length) {
       throw new MarkError("Nothing changed to commit.", 409);
+    }
+    const unexpected = staged.filter((f) => f !== mutated.file && !(reviewPackState === "ok" && f.startsWith(`${REVIEW_DIR}/`)));
+    if (unexpected.length) {
+      throw new MarkError(`Unexpected staged file${unexpected.length === 1 ? "" : "s"} (${unexpected.slice(0, 5).join(", ")}). Nothing was committed.`, 409);
     }
 
     const subject = `storybook author ${branch.replace(/^storybook\/review-/, "")}: ${mutated.summary}`;
     const body = [
       `Authoring action: ${cmd.action}`,
-      `Changed files: ${toCommit.join(", ")}`,
+      `Changed files: ${staged.join(", ")}`,
       reviewPackState === "ok"
         ? "Ran tools/review_pack.py --write to keep the review pack in sync."
         : reviewPackState === "missing"
@@ -710,7 +752,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
         : "",
     ].filter(Boolean).join("\n");
     await assertOnReviewBranch(wt, branch);
-    await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
+    await git(wt, ["commit", "--only", "-q", "-m", subject, "-m", body, "--", ...staged], { literalPathspecs: true });
     const committed = await git(wt, ["rev-parse", "HEAD"]);
     return {
       branch,
@@ -718,7 +760,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       subject,
       action: cmd.action,
       file: mutated.file,
-      files: toCommit,
+      files: staged,
       reviewPack: reviewPackState,
       result: mutated.result,
       ...(marksCommitted ? { marksCommitted } : {}),
@@ -726,6 +768,15 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     };
   } catch (err) {
     await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    if (marksCommitted?.committed) {
+      const mcLost = marksCommitted.lost ?? 0;
+      const lostNote = mcLost > 0 ? ` (${mcLost} mark${mcLost === 1 ? "" : "s"} lost in review_pack --write)` : "";
+      const note = `Your pending marks were saved first (${String(marksCommitted.committed).slice(0, 8)})${lostNote}.`;
+      if (err instanceof MarkError) {
+        throw new MarkError(`${err.message} ${note}`, err.status);
+      }
+      throw new MarkError(`${err?.message ?? String(err)} ${note}`, 500);
+    }
     throw err;
   }
 }
@@ -765,8 +816,11 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   const origAction = actionMatch[1];
 
   // Every touched file must be in the fixed data allowlist or docs/review/.
-  const touchedRaw = await git(wt, ["diff-tree", "--no-commit-id", "--name-only", "-r", targetCommit]);
-  const touched = touchedRaw.split("\n").map((s) => s.trim()).filter(Boolean);
+  const touchedRes = await runGit(wt, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", targetCommit]);
+  if (!touchedRes.ok) {
+    throw new MarkError(STALE_UNDO_MSG, 409);
+  }
+  const touched = touchedRes.out.split("\0").filter(Boolean);
   if (!touched.length) {
     throw new MarkError(STALE_UNDO_MSG, 409);
   }
@@ -777,6 +831,9 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
     if (ALLOWED_DATA_FILES.has(f)) assertSafeDataFile(wt, f);
     else assertSafeReviewPath(wt, f);
   }
+
+  // Refuse before editing if anything unexpected is already staged in the index.
+  await assertNoStagedFiles(wt);
 
   // Refuse if there are pending marks or unsaved edits on any file being reverted.
   if ((await pendingRows(wt)) > 0) {
@@ -807,42 +864,48 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   }
 
   try {
+    const touchedSet = new Set(touched);
     for (const f of touched) {
       const existsInParent = (await runGit(wt, ["cat-file", "-e", `${parent}:${f}`])).ok;
       if (existsInParent) {
-        await git(wt, ["checkout", parent, "--", f]);
+        await git(wt, ["checkout", parent, "--", f], { literalPathspecs: true });
       } else {
         const full = assertSafeReviewPath(wt, f);
         fs.rmSync(full, { force: true });
-        await runGit(wt, ["rm", "--cached", "--ignore-unmatch", "--", f]);
+        await runGit(wt, ["rm", "--cached", "--ignore-unmatch", "--", f], { literalPathspecs: true });
       }
     }
 
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
     await assertOnReviewBranch(wt, branch);
-    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+    const staged = [...new Set(await getStagedFiles(wt))].sort();
+    if (!staged.length) {
       throw new MarkError("Nothing changed to undo.", 409);
+    }
+    const unexpected = staged.filter((f) => !touchedSet.has(f));
+    if (unexpected.length) {
+      throw new MarkError(`Unexpected staged file${unexpected.length === 1 ? "" : "s"} (${unexpected.slice(0, 5).join(", ")}). Nothing was undone.`, 409);
     }
 
     const undoSubject = `storybook undo ${branch.replace(/^storybook\/review-/, "")}: ${origSummary}`;
     const undoBody = [
       `Reverted authoring commit ${targetCommit}`,
       `Original action: ${origAction}`,
-      `Changed files: ${touched.join(", ")}`,
+      `Changed files: ${staged.join(", ")}`,
     ].join("\n");
     await assertOnReviewBranch(wt, branch);
-    await git(wt, ["commit", "-q", "-m", undoSubject, "-m", undoBody]);
+    await git(wt, ["commit", "--only", "-q", "-m", undoSubject, "-m", undoBody, "--", ...staged], { literalPathspecs: true });
     const committed = await git(wt, ["rev-parse", "HEAD"]);
-    const dataFiles = touched.filter((f) => ALLOWED_DATA_FILES.has(f));
+    const dataFiles = staged.filter((f) => ALLOWED_DATA_FILES.has(f));
     return {
       branch,
       committed,
       reverted: targetCommit,
       subject: undoSubject,
       action: "undo",
-      file: dataFiles[0] ?? touched[0],
-      files: touched,
+      file: dataFiles[0] ?? staged[0],
+      files: staged,
       reviewPack: "reverted",
       result: { reverted: targetCommit, originalAction: origAction },
     };

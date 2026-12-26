@@ -295,3 +295,45 @@ test("sb-apply-to-game client: button gating, plain summaries, modal markup, and
   assert.match(tsx, /applyOpenBtnRef\.current\?\.focus\(\)/);
   assert.match(tsx, /applyCancelBtnRef\.current\?\.focus\(\)/);
 });
+
+test("sb-author-branch items 2 & 5: plain title summary, tooltip carries id+branch, marksCommitted.lost shown", () => {
+  const res = {
+    branch: "storybook/review-2026-12-26",
+    committed: "abcdef1234567890",
+    subject: "storybook author 2026-12-26: move quest step broker_2 up in broker",
+    action: "quest-step-reorder",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "ok",
+    result: { trader: "broker", id: "broker_2", from: 2, to: 1 },
+    marksCommitted: { committed: "1122334455667788", subject: "storybook review 2026-12-26: 1 redo", lost: 2 },
+  };
+  const meta = { label: "Pier Watch", traderName: "Broker", id: "broker_2", direction: "up" };
+  const text = M.authorResultSummary(res, meta);
+  assert.match(text, /Moved "Pier Watch" up in your review copy/);
+  assert.match(text, /2 marks lost when saving/);
+  assert.doesNotMatch(text, /broker_2/);
+  assert.doesNotMatch(text, /storybook\/review-/);
+
+  const tip = M.authorResultTooltip(res, meta);
+  assert.match(tip, /broker_2/);
+  assert.match(tip, /storybook\/review-2026-12-26/);
+  assert.match(tip, /abcdef12/);
+  assert.match(tip, /11223344 \(2 lost\)/);
+
+  const undoRes = {
+    branch: "storybook/review-2026-12-26",
+    committed: "fedcba0987654321",
+    reverted: res.committed,
+    subject: "storybook undo 2026-12-26: move quest step broker_2 up in broker",
+    action: "undo",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "reverted",
+    result: { reverted: res.committed, originalAction: "quest-step-reorder" },
+  };
+  const undoText = M.authorResultSummary(undoRes, meta);
+  assert.match(undoText, /Undone: moved "Pier Watch" up in your review copy/);
+  assert.doesNotMatch(undoText, /broker_2/);
+  assert.doesNotMatch(undoText, /storybook\/review-/);
+});

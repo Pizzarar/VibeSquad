@@ -2060,17 +2060,31 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, []);
 
   // Reset selected ref when switching projects so a review branch name never leaks across repos.
+  const selectedRefRef = useRef<string | null>(null);
+  selectedRefRef.current = selectedRef;
+  const curProjectRef = useRef(projectId);
+  curProjectRef.current = projectId;
+  const skipLoadForRef = useRef<string | null>(null);
+  const syncedBranchRef = useRef<string | null>(null);
+  const syncedApplyShaRef = useRef<string | null>(null);
   useEffect(() => {
     setSelectedRef(null);
     setLastKnownDefaultRef(null);
     setLastKnownAvailableRefs([]);
+    skipLoadForRef.current = null;
+    syncedBranchRef.current = null;
+    syncedApplyShaRef.current = null;
   }, [projectId]);
 
-  // One request sequence shared by the initial GET, ref switches, and refresh(): only the newest response may write state, and a project
-  // change (or unmount) invalidates everything in flight.
+  // One request sequence shared by the initial GET, ref switches, author refetches, and refresh(): only the newest response may write state,
+  // and a project change (or unmount) invalidates everything in flight.
   const seq = useRef(0);
   useEffect(() => {
     if (initial) { setState({ kind: "ok", snap: initial }); return; }
+    if (selectedRef && skipLoadForRef.current === selectedRef) {
+      skipLoadForRef.current = null;
+      return;
+    }
     const my = ++seq.current;
     setState({ kind: "loading" });
     setNotice(null);
@@ -2087,6 +2101,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     if (snap?.availableRefs?.length) setLastKnownAvailableRefs(snap.availableRefs);
   }, [snap?.defaultRef, snap?.availableRefs]);
   const defaultRef = snap?.defaultRef ?? lastKnownDefaultRef;
+  const defaultRefRef = useRef<string | null>(null);
+  defaultRefRef.current = defaultRef;
   const availableRefs = useMemo(() => {
     if (snap?.availableRefs?.length) return snap.availableRefs;
     if (lastKnownAvailableRefs.length) return lastKnownAvailableRefs;
@@ -2178,13 +2194,36 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     });
     setFollowKey(prev => (prev && storyMap.cast.some(c => c.key === prev) ? prev : null));
   }, [storyMap]);
-  const marks = useMarks(projectId, idx); // V6 owner marks
-  const syncedBranchRef = useRef<string | null>(null);
-  const syncedApplyShaRef = useRef<string | null>(null);
+  // After an author or undo commit succeeds, reload the snapshot from the review branch inline (without flashing loading or
+  // losing scroll position / open arc). Switches selectedRef to that branch cleanly if the user was viewing the game copy.
+  const syncAfterAuthor = useCallback(async (branch: string) => {
+    if (initial) return { ok: true };
+    const myProject = curProjectRef.current;
+    const my = ++seq.current;
+    syncedBranchRef.current = branch;
+    try {
+      const r = await call(snapshotUrl(myProject, branch, defaultRefRef.current));
+      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true };
+      const next = interpretLoad(r.status, r.body);
+      if (next.kind !== "ok") {
+        return { ok: false, error: next.kind === "error" ? next.message : "Could not load the updated snapshot." };
+      }
+      if (selectedRefRef.current !== branch) {
+        skipLoadForRef.current = branch;
+        setSelectedRef(branch);
+      }
+      setState(next);
+      return { ok: true };
+    } catch (e) {
+      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true };
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [initial]);
+  const marks = useMarks(projectId, idx, { onAuthorCommitted: syncAfterAuthor }); // V6 owner marks
   // Silently refresh snapshot metadata when a review branch first appears (so it shows in the ref selector)
   // or when edits are applied while previewing that review branch.
   useEffect(() => {
-    if (initial || !snap) return;
+    if (initial || !snap || marks.authorBusy || marks.authorStale) return;
     const branch = marks.state.branch;
     const applySha = marks.lastApply?.committed ?? null;
     const applyBranch = marks.lastApply?.branch ?? branch;
@@ -2201,7 +2240,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         if (next.kind === "ok") setState(next);
       })
       .catch(() => { /* silent background sync */ });
-  }, [initial, projectId, snap, marks.state.branch, marks.lastApply?.committed, marks.lastApply?.branch, availableRefs, selectedRef, defaultRef]);
+  }, [initial, projectId, snap, marks.authorBusy, marks.authorStale, marks.state.branch, marks.lastApply?.committed, marks.lastApply?.branch, availableRefs, selectedRef, defaultRef]);
   const items = useMemo(() => (snap ? buildListItems(snap, (e) => marks.stateOf(e).kind) : []), [snap, marks.stateOf]);
   const problems = useMemo(() => problemCount(items), [items]);
   const pick = useCallback((t: Tab) => (s: string) => pushNav({ tab: t, sel: { [t]: s } }), [pushNav]);
@@ -2277,32 +2316,48 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   const refresh = async () => {
     const my = ++seq.current;
+    const myProject = curProjectRef.current;
+    const targetRef = selectedRef ?? (marks.authorStale && marks.lastAuthor?.branch ? marks.lastAuthor.branch : null);
     setBusy(true);
     setNotice(null);
     setMockChatNote(null); // it shows in place of the notice, so an older one would hide this refresh's result
     try {
-      const refreshUrl = selectedRef
-        ? `${api(projectId)}/refresh?ref=${encodeURIComponent(selectedRef)}`
-        : `${api(projectId)}/refresh`;
+      const refreshUrl = targetRef
+        ? `${api(myProject)}/refresh?ref=${encodeURIComponent(targetRef)}`
+        : `${api(myProject)}/refresh`;
       const r = await call(refreshUrl, { method: "POST" });
-      if (seq.current !== my) return;
+      if (seq.current !== my || curProjectRef.current !== myProject) return;
       const out = interpretRefresh(r.status, r.body);
       if (out.error) setNotice(out.error);
       else {
-        if (out.snap) setState({ kind: "ok", snap: out.snap });
-        else {
-          const g = await call(snapshotUrl(projectId, selectedRef, defaultRef));
-          if (seq.current !== my) return;
-          setState(interpretLoad(g.status, g.body));
+        if (out.snap) {
+          if (targetRef && selectedRefRef.current !== targetRef) {
+            skipLoadForRef.current = targetRef;
+            setSelectedRef(targetRef);
+          }
+          setState({ kind: "ok", snap: out.snap });
+          marks.clearAuthorStale?.();
+        } else {
+          const g = await call(snapshotUrl(myProject, targetRef, defaultRef));
+          if (seq.current !== my || curProjectRef.current !== myProject) return;
+          const next = interpretLoad(g.status, g.body);
+          setState(next);
+          if (next.kind === "ok") {
+            if (targetRef && selectedRefRef.current !== targetRef) {
+              skipLoadForRef.current = targetRef;
+              setSelectedRef(targetRef);
+            }
+            marks.clearAuthorStale?.();
+          }
         }
         setNotice(out.notice);
         setChecked(out.status);
         void loadSuggestions();
       }
     } catch (e) {
-      if (seq.current === my) setNotice(`Refresh failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (seq.current === my && curProjectRef.current === myProject) setNotice(`Refresh failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      if (seq.current === my) setBusy(false);
+      if (seq.current === my && curProjectRef.current === myProject) setBusy(false);
     }
   };
 

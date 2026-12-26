@@ -919,7 +919,7 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
     }
   }
   if (trackedToRestore.length) {
-    await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore]);
+    await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore], { literalPathspecs: true });
   }
   for (const [rel, buf] of savedBuffers.entries()) {
     const root = path.resolve(wt);

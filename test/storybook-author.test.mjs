@@ -667,3 +667,181 @@ test("S5: undo reverts author HEAD via new commit, rejects stale/non-author comm
     fake.cleanup();
   }
 }));
+
+test("item 4: unexpected staged file refused with 409 before edit and undo; commit body matches real added+deleted files", async () => withGitEnv(async () => {
+  const toolScript = `
+import json, os, sys
+if "--write" in sys.argv:
+  with open("data/questlines.json", "r", encoding="utf-8") as f:
+    ql = json.load(f)
+  has_extra = any(s["id"] == "popper_extra" for v in ql.get("questlines", {}).values() for s in v.get("steps", []))
+  if has_extra:
+    os.makedirs("docs/review", exist_ok=True)
+    with open("docs/review/extra.md", "w", encoding="utf-8") as f:
+      f.write("extra review file\\n")
+    old = "docs/review/old.md"
+    if os.path.exists(old):
+      os.remove(old)
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript, "docs/review/old.md": "old review file\n" });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const seed = await api.mutate({ action: "line-add", speaker: "popper", key: "seed", text: "Seed." });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    // Stage an unrelated file in the index.
+    fs.writeFileSync(path.join(wt, "notes.txt"), "unrelated staged note\n", "utf8");
+    git(wt, "add", "notes.txt");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+
+    // Edit refuses with 409 and preserves staged file.
+    await assert.rejects(
+      api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_extra", title: "Extra" }),
+      (e) => e.status === 409 && /Unexpected staged file/.test(e.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore);
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "notes.txt");
+
+    // Undo also refuses with 409 and preserves staged file.
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: seed.committed }),
+      (e) => e.status === 409 && /Unexpected staged file/.test(e.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore);
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "notes.txt");
+
+    // Unstage and remove notes.txt so edit proceeds; verify added + deleted review files are committed cleanly and match body.
+    git(wt, "reset", "-q", "HEAD", "--", "notes.txt");
+    fs.rmSync(path.join(wt, "notes.txt"));
+    const added = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_extra", title: "Extra" });
+    const realAddedFiles = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", added.committed).split("\n").filter(Boolean).sort();
+    assert.deepEqual(realAddedFiles, ["data/questlines.json", "docs/review/extra.md", "docs/review/old.md"]);
+    assert.deepEqual(added.files, realAddedFiles);
+    const addedBody = git(wt, "show", "-s", "--format=%b", added.committed);
+    assert.ok(addedBody.includes(`Changed files: ${realAddedFiles.join(", ")}`), `expected matching Changed files body, got:\n${addedBody}`);
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/extra.md")), true);
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/old.md")), false);
+
+    // Undo must delete the added file, restore the deleted file, and match its Changed files body too.
+    const undone = await api.mutate({ action: "undo", commit: added.committed });
+    const realUndoFiles = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", undone.committed).split("\n").filter(Boolean).sort();
+    assert.deepEqual(realUndoFiles, ["data/questlines.json", "docs/review/extra.md", "docs/review/old.md"]);
+    assert.deepEqual(undone.files, realUndoFiles);
+    const undoBody = git(wt, "show", "-s", "--format=%b", undone.committed);
+    assert.ok(undoBody.includes(`Changed files: ${realUndoFiles.join(", ")}`), `expected matching undo Changed files body, got:\n${undoBody}`);
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/extra.md")), false);
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/old.md"), "utf8"), "old review file\n");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("item 6: literal pathspecs prevent glob matches on checkout / rm / add / commit", async () => withGitEnv(async () => {
+  const toolScript = `
+import json, os, sys
+if "--write" in sys.argv:
+  os.makedirs("docs/review", exist_ok=True)
+  with open("docs/review/note[1].txt", "w", encoding="utf-8") as f:
+    f.write("literal bracket file\\n")
+  with open("docs/review/a*b.md", "w", encoding="utf-8") as f:
+    f.write("updated star file\\n")
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({
+    ...FILES,
+    "tools/review_pack.py": toolScript,
+    "docs/review/a*b.md": "original star file\n",
+    "docs/review/axb.md": "original sibling file\n",
+  });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    // First create session worktree with a decoy untracked note1.txt and modified axb.md.
+    const opts = { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root], autoCommitMs: 0 };
+    const marks = marksFor(fake.clone, opts);
+    await marks.set([{
+      target: {
+        file: "data/questlines.json",
+        data_path: JSON.stringify(["questlines", "popper", "steps", 0, "story"]),
+        where_seen: "",
+        line: "11",
+        seen: "Bring two plugs.",
+      },
+      action: "ok",
+    }]);
+    await marks.commit();
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    fs.writeFileSync(path.join(wt, "docs/review/note1.txt"), "decoy untracked\n", "utf8");
+    fs.writeFileSync(path.join(wt, "docs/review/axb.md"), "modified sibling\n", "utf8");
+
+    const res = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_lit", title: "Literal" });
+    const committedFiles = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", res.committed).split("\n").filter(Boolean).sort();
+    assert.deepEqual(committedFiles, ["data/questlines.json", "docs/review/a*b.md", "docs/review/note[1].txt"]);
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/note1.txt"), "utf8"), "decoy untracked\n");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/axb.md"), "utf8"), "modified sibling\n");
+
+    // Undo deletes note[1].txt and restores a*b.md without touching note1.txt or axb.md.
+    const undone = await api.mutate({ action: "undo", commit: res.committed });
+    const undoFiles = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", undone.committed).split("\n").filter(Boolean).sort();
+    assert.deepEqual(undoFiles, ["data/questlines.json", "docs/review/a*b.md", "docs/review/note[1].txt"]);
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/note[1].txt")), false);
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/note1.txt"), "utf8"), "decoy untracked\n");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/a*b.md"), "utf8"), "original star file\n");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/axb.md"), "utf8"), "modified sibling\n");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("item 7: failed edit after pending marks committed says marks were saved and keeps them", async () => withGitEnv(async () => {
+  const toolScript = `
+import json, sys
+if "--write" in sys.argv:
+  with open("data/questlines.json", "r", encoding="utf-8") as f:
+    ql = json.load(f)
+  if any(s["id"] == "popper_boom" for v in ql.get("questlines", {}).values() for s in v.get("steps", [])):
+    print("simulated review_pack failure", file=sys.stderr)
+    sys.exit(2)
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const opts = { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root], autoCommitMs: 0 };
+    const marks = marksFor(fake.clone, opts);
+    const author = authorFor(fake.clone, opts);
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    await marks.set([{
+      target: {
+        file: "data/questlines.json",
+        data_path: JSON.stringify(["questlines", "popper", "steps", 1, "story"]),
+        where_seen: "",
+        line: "12",
+        seen: "Bring thirty casings,\nand \"he'll\" know you.",
+      },
+      action: "redo",
+      note: "keep this mark",
+    }]);
+
+    await assert.rejects(
+      author.mutate({ action: "quest-step-add", trader: "popper", id: "popper_boom", title: "Boom" }),
+      (e) => e.status === 409 && /Your pending marks were saved first \([0-9a-f]{8}\)/.test(e.message),
+    );
+    const stateAfter = await marks.get();
+    assert.equal(stateAfter.pending, 0, "pending marks were committed before failure");
+    assert.match(git(wt, "show", "HEAD:docs/review/text_review.csv"), /keep this mark/);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8")).questlines.popper.steps.some((s) => s.id === "popper_boom"),
+      false,
+      "failed edit was rolled back",
+    );
+  } finally {
+    fake.cleanup();
+  }
+}));

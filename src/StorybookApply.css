@@ -424,6 +424,17 @@
   flex-shrink: 0;
 }
 
+.sb-root .sb-author-undo-note {
+  font-size: 12px;
+  color: var(--sb-text2, #a8b0c0);
+}
+
+.sb-root .sb-arc-line > .sb-author-btn,
+.sb-root .sb-arc-line > .sb-author-confirm {
+  align-self: flex-start;
+  width: auto;
+}
+
 .sb-root .sb-author-result {
   margin-top: 6px;
   width: 100%;
@@ -523,5 +534,19 @@
   .sb-root .sb-author-form .sb-mbtn {
     min-height: 44px;
     padding: 6px 12px;
+  }
+
+  .sb-root .sb-arc-line > .sb-author-btn,
+  .sb-root .sb-arc-line > .sb-author-confirm {
+    align-self: stretch;
+    width: 100%;
+  }
+
+  .sb-root .sb-arc-line > .sb-author-confirm .sb-author-btn {
+    flex: 1 1 auto;
+  }
+
+  .sb-root .sb-author-confirm .sb-author-confirm-txt {
+    flex: 1 0 100%;
   }
 }

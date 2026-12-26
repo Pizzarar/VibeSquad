@@ -278,6 +278,16 @@ export type AuthorLostMark = {
   rewrite?: string;
 };
 
+export type AuthorDisplayMeta = {
+  label?: string;
+  traderName?: string;
+  speakerName?: string;
+  id?: string;
+  kind?: "trader" | "squad";
+  direction?: "up" | "down";
+  target?: "relation" | "quest-story";
+};
+
 export type AuthorResult = {
   branch: string;
   committed: string;
@@ -293,19 +303,89 @@ export type AuthorResult = {
   lostCount?: number;
 };
 
-export function authorResultSummary(r: AuthorResult | null | undefined): string {
-  if (!r?.committed) return "";
-  const short = String(r.committed).slice(0, 8);
-  if (r.action === "undo") {
-    const what = String(r.subject ?? "").replace(/^storybook undo [^\s:]+:\s*/, "");
-    return `Undone "${what || "last change"}" on side branch ${r.branch} (${short}) — main game untouched.`;
+function shortBranchLabel(branch: string): string {
+  if (!branch) return "your review copy";
+  if (branch.startsWith("storybook/review-")) return "your review copy";
+  return branch;
+}
+
+function plainActionPhrase(
+  action: AuthorPayload["action"],
+  result: Record<string, unknown> | undefined,
+  meta: AuthorDisplayMeta | null | undefined,
+  subject: string,
+  pastLower = false,
+): string {
+  const lbl = meta?.label?.trim();
+  const dir = meta?.direction ?? (typeof result?.from === "number" && typeof result?.to === "number" ? (result.to < result.from ? "up" : "down") : "");
+  const cap = (upper: string, lower: string) => (pastLower ? lower : upper);
+  switch (action) {
+    case "quest-step-add":
+      return lbl ? `${cap("Added", "added")} step "${lbl}"` : `${cap("Added", "added")} a quest step`;
+    case "quest-step-remove":
+      return lbl ? `${cap("Removed", "removed")} step "${lbl}"` : `${cap("Removed", "removed")} a quest step`;
+    case "quest-step-reorder":
+      return lbl
+        ? `${cap("Moved", "moved")} "${lbl}"${dir ? ` ${dir}` : ""}`
+        : `${cap("Moved", "moved")} a quest step${dir ? ` ${dir}` : ""}`;
+    case "character-add": {
+      const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
+      const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");
+      const noun = kind === "squad" ? "squad member" : "character";
+      return name ? `${cap("Added", "added")} ${noun} "${name}"` : `${cap("Added", "added")} a ${noun}`;
+    }
+    case "line-add":
+      return lbl ? `${cap("Added", "added")} line "${lbl}"` : `${cap("Added", "added")} a dialogue line`;
+    case "line-remove": {
+      const isStory = meta?.target === "quest-story" || result?.target === "quest-story";
+      if (isStory) {
+        return lbl ? `${cap("Cleared", "cleared")} story line from "${lbl}"` : `${cap("Cleared", "cleared")} a story line`;
+      }
+      return lbl ? `${cap("Removed", "removed")} line "${lbl}"` : `${cap("Removed", "removed")} a dialogue line`;
+    }
+    default: {
+      const stripped = String(subject ?? "").replace(/^storybook (?:author|undo) [^\s:]+:\s*/, "").trim();
+      return stripped || (pastLower ? "last change" : "Saved change");
+    }
   }
-  const parts = [`Saved "${r.subject}" on side branch ${r.branch} (${short}) — main game untouched.`];
+}
+
+export function authorResultSummary(r: AuthorResult | null | undefined, meta?: AuthorDisplayMeta | null): string {
+  if (!r?.committed) return "";
+  const where = shortBranchLabel(r.branch);
+  if (r.action === "undo") {
+    const origAction = typeof r.result?.originalAction === "string" ? (r.result.originalAction as AuthorPayload["action"]) : null;
+    const what = origAction
+      ? plainActionPhrase(origAction, r.result, meta, r.subject, true)
+      : String(r.subject ?? "").replace(/^storybook undo [^\s:]+:\s*/, "").trim() || "last change";
+    return `Undone: ${what} in ${where} — main game untouched.`;
+  }
+  const phrase = plainActionPhrase(r.action, r.result, meta, r.subject, false);
+  const parts = [`${phrase} in ${where} — main game untouched.`];
   if (r.marksCommitted?.committed) {
-    parts.push("Pending marks saved first.");
+    const mcLost = r.marksCommitted.lost ?? 0;
+    if (mcLost > 0) {
+      parts.push(`Pending marks saved first (${mcLost} mark${mcLost === 1 ? "" : "s"} lost when saving).`);
+    } else {
+      parts.push("Pending marks saved first.");
+    }
   }
   if (r.lostCount && r.lostCount > 0) {
     parts.push(`Warning: ${r.lostCount} mark${r.lostCount === 1 ? "" : "s"} did not survive this edit (saved in git history).`);
   }
   return parts.join(" ");
+}
+
+export function authorResultTooltip(r: AuthorResult | null | undefined, meta?: AuthorDisplayMeta | null): string {
+  if (!r?.committed) return "";
+  const short = String(r.committed).slice(0, 8);
+  const lines = [r.subject, `${r.branch} (${short})`];
+  const rawId = meta?.id ?? (typeof r.result?.id === "string" ? r.result.id : "");
+  if (rawId) lines.push(`ID: ${rawId}`);
+  if (r.reverted) lines.push(`Reverted commit: ${String(r.reverted).slice(0, 8)}`);
+  if (r.marksCommitted?.committed) {
+    const mcLost = r.marksCommitted.lost ?? 0;
+    lines.push(`Marks commit: ${String(r.marksCommitted.committed).slice(0, 8)}${mcLost > 0 ? ` (${mcLost} lost)` : ""}`);
+  }
+  return lines.filter(Boolean).join("\n");
 }

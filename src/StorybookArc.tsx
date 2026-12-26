@@ -169,9 +169,9 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
     return () => clearTimeout(timer);
   }, [movedStep, arc]);
   const canAuthor = Boolean(marks?.author);
-  const authorBusy = Boolean(marks?.authorBusy);
+  const authorDisabled = Boolean(marks?.authorBusy || marks?.authorStale);
   if (!arc) return <p className="sb-empty">No arc data in this snapshot.</p>;
-  const lineRow = (id: string, field?: string, stepMeta?: { trader: string; stepId: string }) => {
+  const lineRow = (id: string, field?: string, stepMeta?: { trader: string; stepId: string; stepTitle: string }) => {
     const l = idx.get("line", id);
     if (!l) return null;
     const text = cleanTodo(String(l.data?.text ?? l.data?.current_text ?? l.display));
@@ -183,11 +183,15 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
         {canAuthor && field === "story" && stepMeta && (
           <ConfirmRemoveButton
             label="Remove"
-            confirmText={`Clear story line from ${stepMeta.stepId}?`}
-            title="Clear this quest step's story line on the review branch"
-            disabled={authorBusy}
+            confirmText={`Clear story line from "${stepMeta.stepTitle}"?`}
+            title={`Clear story line from ${stepMeta.stepTitle} (${stepMeta.stepId}) on the review branch`}
+            disabled={authorDisabled}
             testId={`sb-author-remove-story-${stepMeta.stepId}`}
-            onConfirm={() => void marks!.author!({ action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId }, `step:${stepMeta.stepId}`)}
+            onConfirm={() => void marks!.author!(
+              { action: "line-remove", target: "quest-story", trader: stepMeta.trader, id: stepMeta.stepId },
+              `step:${stepMeta.stepId}`,
+              { label: stepMeta.stepTitle, id: stepMeta.stepId, target: "quest-story" },
+            )}
           />
         )}
         {actions && <div className="sb-arc-actions">{actions(l)}</div>}
@@ -272,7 +276,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                     className="sb-mbtn sb-author-btn"
                     data-testid={`sb-author-add-step-${a.trader}`}
                     aria-expanded={addingFor === a.trader}
-                    disabled={authorBusy}
+                    disabled={authorDisabled}
                     onClick={() => setAddingFor(addingFor === a.trader ? null : a.trader)}
                   >
                     + Add step
@@ -282,8 +286,8 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
               {canAuthor && addingFor === a.trader && (
                 <AddStepForm
                   trader={a.trader}
-                  busy={authorBusy}
-                  onSave={async (p) => Boolean(await marks!.author!(p, `arc:${a.trader}`))}
+                  busy={authorDisabled}
+                  onSave={async (p) => Boolean(await marks!.author!(p, `arc:${a.trader}`, { label: p.title, traderName: a.display, id: p.id }))}
                   onCancel={() => setAddingFor(null)}
                 />
               )}
@@ -293,38 +297,53 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
               <ol className="sb-arc-steps">
                 {a.steps.map((s, stepIdx) => {
                   const e = idx.get("quest_step", s.id);
+                  const stepTitle = e ? cleanTodo(e.display) : s.id;
                   const lineCount = s.lines.length;
                   const removeStepConfirm = lineCount > 0
-                    ? `Remove step ${s.id} and its ${lineCount} line${lineCount === 1 ? "" : "s"}?`
-                    : `Remove step ${s.id}?`;
+                    ? `Remove "${stepTitle}" and its ${lineCount} line${lineCount === 1 ? "" : "s"}?`
+                    : `Remove "${stepTitle}"?`;
                   return (
                     <li key={s.id} ref={(el) => { stepRefs.current[s.id] = el; }} className="sb-arc-step" data-testid={`sb-arc-step-${s.id}`}>
                       <div className="sb-arc-stephead">
                         <span className="sb-order-pos">{s.index}</span>
-                        {e ? chip(e, cleanTodo(e.display)) : s.id}
+                        {e ? chip(e, stepTitle) : s.id}
                         <StepTask e={e} idx={idx} chip={chip} />
                         {canAuthor && (
                           <span className="sb-author-row-btns" data-testid={`sb-author-step-controls-${s.id}`}>
-                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" aria-label={`Move ${s.id} up`} title="Move step up"
-                              disabled={authorBusy || stepIdx === 0}
-                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" }, `step:${s.id}`).then((res) => { if (res) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↑</button>
-                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" aria-label={`Move ${s.id} down`} title="Move step down"
-                              disabled={authorBusy || stepIdx === a.steps.length - 1}
-                              onClick={() => void marks!.author!({ action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" }, `step:${s.id}`).then((res) => { if (res) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↓</button>
+                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" data-step-id={s.id}
+                              aria-label={`Move ${stepTitle} up`} title={`Move "${stepTitle}" (${s.id}) up`}
+                              disabled={authorDisabled || stepIdx === 0}
+                              onClick={() => void marks!.author!(
+                                { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "up" },
+                                `step:${s.id}`,
+                                { label: stepTitle, traderName: a.display, id: s.id, direction: "up" },
+                              ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↑</button>
+                            <button type="button" className="sb-mbtn sb-author-btn sb-author-move-btn" data-step-id={s.id}
+                              aria-label={`Move ${stepTitle} down`} title={`Move "${stepTitle}" (${s.id}) down`}
+                              disabled={authorDisabled || stepIdx === a.steps.length - 1}
+                              onClick={() => void marks!.author!(
+                                { action: "quest-step-reorder", trader: a.trader, id: s.id, direction: "down" },
+                                `step:${s.id}`,
+                                { label: stepTitle, traderName: a.display, id: s.id, direction: "down" },
+                              ).then((res) => { if (res && !res.refreshFailed) setMovedStep((prev) => ({ id: s.id, n: (prev?.n ?? 0) + 1 })); })}>↓</button>
                             <ConfirmRemoveButton
                               label="Remove"
                               confirmText={removeStepConfirm}
-                              title={`Remove quest step ${s.id} on the review branch`}
-                              disabled={authorBusy}
+                              title={`Remove "${stepTitle}" (${s.id}) on the review branch`}
+                              disabled={authorDisabled}
                               testId={`sb-author-remove-step-${s.id}`}
-                              onConfirm={() => void marks!.author!({ action: "quest-step-remove", trader: a.trader, id: s.id }, `arc:${a.trader}`)}
+                              onConfirm={() => void marks!.author!(
+                                { action: "quest-step-remove", trader: a.trader, id: s.id },
+                                `arc:${a.trader}`,
+                                { label: stepTitle, traderName: a.display, id: s.id },
+                              )}
                             />
                           </span>
                         )}
                       </div>
                       <AuthorResultBanner m={marks} match={(slot) => slot === `step:${s.id}`} />
                       <Gates gates={s.gates} idx={idx} chip={chip} />
-                      {s.lines.map((l) => lineRow(l.id, l.field, { trader: a.trader, stepId: s.id }))}
+                      {s.lines.map((l) => lineRow(l.id, l.field, { trader: a.trader, stepId: s.id, stepTitle }))}
                     </li>
                   );
                 })}
