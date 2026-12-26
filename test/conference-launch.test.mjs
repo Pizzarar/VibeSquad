@@ -18,7 +18,7 @@ import {
   shouldPollConferenceCard,
 } from "../src/conferenceLaunch.ts";
 import { persistentValues } from "../src/conferenceRoomClient.ts";
-import { clearDraftTouched, isDraftTouched, markDraftTouched, retainDraftTouched, setCardDraftTouchedLimitForTest } from "../src/drafts.ts";
+import { clearDraftTouched, getDraft, isDraftTouched, markDraftTouched, onBeforeUnload, retainDraftTouched, setCardDraftTouchedLimitForTest, setDraft } from "../src/drafts.ts";
 
 test("launch fence preserves seat order, repeated docs and literal pitch lines", () => {
   const raw = [
@@ -334,36 +334,79 @@ test("second-pass: latest resolution, date format, staged images note, and ignor
   assert.equal(formatConferenceRoomDate("not-a-date"), "");
 });
 
-test("M1: resolveLatestConferenceRoom pins by message time and immutable createdAt, falling back when unknown", () => {
+test("M1: resolveLatestConferenceRoom pins by latest round start at or before message time", () => {
   const rooms = [
-    { id: "room-a", title: "Room A", squad: "alpha", archived: false, roundCount: 2, createdAt: "2026-12-26T17:00:00.000Z", updatedAt: "2026-12-26T20:00:00.000Z" },
-    { id: "room-b", title: "Room B", squad: "alpha", archived: false, roundCount: 1, createdAt: "2026-12-26T19:00:00.000Z", updatedAt: "2026-12-26T19:15:00.000Z" },
-    { id: "room-arch", title: "Archived", squad: "alpha", archived: true, roundCount: 1, createdAt: "2026-12-26T18:10:00.000Z", updatedAt: "2026-12-26T18:10:00.000Z" },
-    { id: "room-other", title: "Other", squad: "beta", archived: false, roundCount: 1, createdAt: "2026-12-26T18:20:00.000Z", updatedAt: "2026-12-26T18:20:00.000Z" },
-    { id: "room-empty", title: "Empty", squad: "alpha", archived: false, roundCount: 0, createdAt: "2026-12-26T18:25:00.000Z", updatedAt: "2026-12-26T18:25:00.000Z" },
+    {
+      id: "room-a", title: "Room A", squad: "alpha", archived: false, roundCount: 2,
+      createdAt: "2026-12-21T15:00:00.000Z", // Monday
+      roundTimes: ["2026-12-21T16:00:00.000Z", "2026-12-23T18:00:00.000Z"], // Mon + Wed
+      updatedAt: "2026-12-23T18:05:00.000Z",
+    },
+    {
+      id: "room-c", title: "Room C", squad: "alpha", archived: false, roundCount: 1,
+      createdAt: "2026-12-22T15:00:00.000Z", // Tuesday
+      roundTimes: ["2026-12-22T16:00:00.000Z"], // Tue
+      updatedAt: "2026-12-22T16:05:00.000Z",
+    },
+    {
+      id: "room-arch", title: "Archived", squad: "alpha", archived: true, roundCount: 1,
+      createdAt: "2026-12-23T18:30:00.000Z", roundTimes: ["2026-12-23T18:30:00.000Z"], updatedAt: "2026-12-23T18:30:00.000Z",
+    },
+    {
+      id: "room-other", title: "Other", squad: "beta", archived: false, roundCount: 1,
+      createdAt: "2026-12-23T18:35:00.000Z", roundTimes: ["2026-12-23T18:35:00.000Z"], updatedAt: "2026-12-23T18:35:00.000Z",
+    },
+    {
+      id: "room-empty", title: "Empty", squad: "alpha", archived: false, roundCount: 0,
+      createdAt: "2026-12-23T18:40:00.000Z", roundTimes: [], updatedAt: "2026-12-23T18:40:00.000Z",
+    },
   ];
-  // Message written at 18:30 (after A, before B) picks A, ignoring archived/other/empty rooms.
-  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T18:30:00.000Z")?.id, "room-a");
-  // Message written at 19:30 picks B even though A's updatedAt later moved to 20:00.
-  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T19:30:00.000Z")?.id, "room-b");
+  // Message written Wednesday after A's pass picks A (not C, even though C was created later).
+  const msgWed = "2026-12-23T19:00:00.000Z";
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", msgWed)?.id, "room-a");
+  // Message written Tuesday after C's pass (before A's Wednesday pass) picks C.
+  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-22T17:00:00.000Z")?.id, "room-c");
+  // A later pass in C on Thursday must NOT change what Wednesday's message resolves to.
+  const roomsAfterThu = rooms.map(r => r.id === "room-c"
+    ? { ...r, roundCount: 2, roundTimes: [...r.roundTimes, "2026-12-24T15:00:00.000Z"], updatedAt: "2026-12-24T15:05:00.000Z" }
+    : r);
+  assert.equal(resolveLatestConferenceRoom(roomsAfterThu, "alpha", msgWed)?.id, "room-a");
+  // Room with no round times falls back to createdAt.
+  const legacyRoom = {
+    id: "room-legacy", title: "Legacy", squad: "alpha", archived: false, roundCount: 1,
+    createdAt: "2026-12-23T18:50:00.000Z", updatedAt: "2026-12-24T20:00:00.000Z",
+  };
+  assert.equal(resolveLatestConferenceRoom([...roomsAfterThu, legacyRoom], "alpha", msgWed)?.id, "room-legacy");
   // Unknown, invalid, or pre-history message time falls back to newest room overall (by updatedAt).
-  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", undefined)?.id, "room-a");
-  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "not-a-date")?.id, "room-a");
-  assert.equal(resolveLatestConferenceRoom(rooms, "alpha", "2026-12-26T16:00:00.000Z")?.id, "room-a");
-  assert.equal(resolveLatestConferenceRoom(rooms, "missing", "2026-12-26T19:30:00.000Z"), undefined);
+  assert.equal(resolveLatestConferenceRoom(roomsAfterThu, "alpha", undefined)?.id, "room-c");
+  assert.equal(resolveLatestConferenceRoom(roomsAfterThu, "alpha", "not-a-date")?.id, "room-c");
+  assert.equal(resolveLatestConferenceRoom(roomsAfterThu, "alpha", "2026-12-20T12:00:00.000Z")?.id, "room-c");
+  assert.equal(resolveLatestConferenceRoom(roomsAfterThu, "missing", msgWed), undefined);
 });
 
-test("L3: persistentValues and card draft-touched markers cap oldest unretained entries without dropping mounted cards", () => {
+test("L3/L5: persistentValues, debounced merged card touched order, draft text survives eviction and full storage", () => {
+  const ORDER_KEY = "vs.draft-touched-order:conference:card";
   const map = new Map();
+  let orderWrites = 0;
+  let throwOnSet = false;
   const prevStorage = globalThis.localStorage;
   globalThis.localStorage = {
     get length() { return map.size; },
     key(i) { return [...map.keys()][i] ?? null; },
     getItem(k) { return map.has(k) ? map.get(k) : null; },
-    setItem(k, v) { map.set(k, String(v)); },
+    setItem(k, v) {
+      if (throwOnSet) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      if (k === ORDER_KEY) orderWrites += 1;
+      map.set(k, String(v));
+    },
     removeItem(k) { map.delete(k); },
     clear() { map.clear(); },
   };
+  const flushNow = () => onBeforeUnload({ preventDefault() {} });
   try {
     // Seed a legacy key written before the order index existed.
     map.set("vs.test.card.legacy", "r0");
@@ -395,28 +438,91 @@ test("L3: persistentValues and card draft-touched markers cap oldest unretained 
     assert.equal(store.get("c5"), "r5");
     r2(); r3(); r4();
 
-    // Draft-touched cap applies only to conference:card:* keys and respects retainDraftTouched.
+    // Draft-touched cap applies only to conference:card:* keys, respects retainDraftTouched,
+    // debounces order-index writes, and merges with another tab's stored order on flush.
     setCardDraftTouchedLimitForTest(2);
     markDraftTouched("room:keep-me");
     const k1 = "conference:card:one:draft";
     const k2 = "conference:card:two:draft";
     const k3 = "conference:card:three:draft";
     const k4 = "conference:card:four:draft";
+    const kTab2 = "conference:card:tab2:draft";
+    const draftTexts = new Map([
+      [k1, "draft one text"],
+      [k2, "draft two text"],
+      [k3, "draft three text"],
+      [k4, "draft four text"],
+      [kTab2, "draft tab2 text"],
+      ["room:keep-me", "room draft text"],
+    ]);
+    for (const [k, text] of draftTexts) setDraft(k, text);
+    flushNow();
+
     const releaseK1 = retainDraftTouched(k1);
+    orderWrites = 0;
     markDraftTouched(k1);
+    markDraftTouched(k1);
+    markDraftTouched(k1);
+    assert.equal(orderWrites, 0, "order index must not be written synchronously on each keystroke");
+    flushNow();
+    assert.equal(orderWrites, 1, "order index writes once on flush");
+
     markDraftTouched(k2);
     markDraftTouched(k3);
+    assert.equal(orderWrites, 1, "subsequent marker updates wait for flush");
+    flushNow();
+    assert.equal(orderWrites, 2);
     assert.equal(isDraftTouched(k1), true, "retained card touched marker stays");
     assert.equal(isDraftTouched(k2), false, "oldest unretained card touched marker evicted");
     assert.equal(isDraftTouched(k3), true);
     assert.equal(isDraftTouched("room:keep-me"), true, "non-card touched marker is untouched");
+    // L5: draft text survives eviction of its touched marker.
+    assert.equal(getDraft(k2), "draft two text");
+    assert.equal(map.get("vs.draft:" + k2), "draft two text");
+
+    // Evict k1 after releasing it; its draft text still survives.
     releaseK1();
     markDraftTouched(k4);
+    flushNow();
     assert.equal(isDraftTouched(k1), false, "unretained oldest marker evicted after release");
     assert.equal(isDraftTouched("room:keep-me"), true);
+    assert.equal(getDraft(k1), "draft one text");
+    assert.equal(map.get("vs.draft:" + k1), "draft one text");
+
+    // Simulate another tab writing its own marker and order index before this tab flushes.
+    setCardDraftTouchedLimitForTest(4);
+    markDraftTouched(k1);
+    map.set("vs.draft-touched:" + kTab2, "1");
+    map.set(ORDER_KEY, JSON.stringify([k3, k4, kTab2]));
+    flushNow();
+    const mergedOrder = JSON.parse(map.get(ORDER_KEY));
+    assert.ok(mergedOrder.includes(kTab2), "merge keeps the other tab's marker order entry");
+    assert.ok(mergedOrder.includes(k1), "merge keeps this tab's pending bump");
+    assert.equal(mergedOrder.at(-1), k1, "this tab's latest bump is most recent");
+
+    // L5: full/throwing localStorage loses no draft text (existing or newly typed).
+    const kFull = "conference:card:full:draft";
+    throwOnSet = true;
+    assert.doesNotThrow(() => {
+      markDraftTouched(kFull);
+      setDraft(kFull, "typed while storage is full");
+      setDraft(k2, "edited while storage is full");
+      flushNow();
+    });
+    assert.equal(getDraft(kFull), "typed while storage is full");
+    assert.equal(getDraft(k2), "edited while storage is full");
+    assert.equal(map.get("vs.draft:" + k1), "draft one text");
+    assert.equal(map.get("vs.draft:" + k3), "draft three text");
+    assert.equal(map.get("vs.draft:" + k4), "draft four text");
+    assert.equal(map.get("vs.draft:room:keep-me"), "room draft text");
+
+    throwOnSet = false;
     clearDraftTouched("room:keep-me");
     clearDraftTouched(k3);
     clearDraftTouched(k4);
+    clearDraftTouched(kTab2);
+    clearDraftTouched(kFull);
+    flushNow();
   } finally {
     setCardDraftTouchedLimitForTest(undefined);
     globalThis.localStorage = prevStorage;

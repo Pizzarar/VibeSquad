@@ -40,6 +40,7 @@ export const ConferenceLaunchContext = createContext<{
 const liveSeats = sharedSeatLoader(signal => conference.seats(signal));
 const CARD_POLL_MS = 1500;
 const CARD_MAX_POLL_FAILURES = 5;
+const CARD_SLOW_RETRY_MS = 10_000;
 
 // Multiple panes can show the same message. Lock synchronously, before awaiting the POST.
 const creating = new Set<string>();
@@ -222,6 +223,7 @@ export function ConferenceLaunchCard({ id, spec, squad, messageTs, openConferenc
           tabVisible: true,
           rejected: false,
         })) {
+          clearTimeout(timer);
           timer = setTimeout(refresh, CARD_POLL_MS);
         }
       } catch (err) {
@@ -241,9 +243,12 @@ export function ConferenceLaunchCard({ id, spec, squad, messageTs, openConferenc
             tabVisible: true,
             rejected: false,
           });
-          if (keepPolling && pollFailures < CARD_MAX_POLL_FAILURES) {
-            pollFailures += 1;
-            timer = setTimeout(refresh, Math.min(CARD_POLL_MS * pollFailures, 10_000));
+          if (keepPolling) {
+            clearTimeout(timer);
+            const delay = pollFailures < CARD_MAX_POLL_FAILURES
+              ? (pollFailures += 1, Math.min(CARD_POLL_MS * pollFailures, CARD_SLOW_RETRY_MS))
+              : CARD_SLOW_RETRY_MS;
+            timer = setTimeout(refresh, delay);
           }
         }
       }

@@ -1512,3 +1512,14 @@ test("second-pass memory: finalizer retry sees the round before the one being re
   await svcOneLive.retryFinalizer(idOne);
   assert.ok(!p1[2].includes("Previous round ("));
 });
+
+test("list returns read-only roundTimes matching each room's round start timestamps", async () => {
+  const room = await service.create(spec);
+  assert.deepEqual(service.list()[0].roundTimes, []);
+  const first = await service.round(room.id, { message: "pass 1" });
+  const second = await service.round(room.id, { message: "pass 2" });
+  const listed = service.list().find(r => r.id === room.id);
+  assert.equal(listed.roundCount, 2);
+  assert.deepEqual(listed.roundTimes, [first.round.ts, second.round.ts]);
+  assert.equal("rounds" in listed, false);
+});

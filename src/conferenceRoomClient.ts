@@ -69,7 +69,7 @@ type RoomFields = {
   updatedAt?: string;
 };
 export type Room = RoomFields & { rounds: Round[]; pendingImages?: RoomImage[] };
-export type RoomSummary = RoomFields & { roundCount: number; status?: Round["status"] };
+export type RoomSummary = RoomFields & { roundCount: number; roundTimes?: string[]; status?: Round["status"] };
 export type RoomEdit = Partial<Pick<RoomFields, "title" | "lineup" | "finalizer" | "slate" | "archived" | "draftPitch">>;
 
 export const MAX_LINEUP = 8;

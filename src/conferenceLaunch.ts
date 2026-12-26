@@ -137,22 +137,39 @@ type RecentRoomLike = {
   squad?: string;
   archived?: boolean;
   roundCount?: number;
-  rounds?: readonly unknown[];
+  rounds?: readonly { ts?: string }[];
+  roundTimes?: readonly string[];
   updatedAt?: string;
   createdAt?: string;
 };
 
+function parseTimeMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function roundStartTimes(room: RecentRoomLike): number[] {
+  const raw = room.roundTimes?.length
+    ? room.roundTimes
+    : room.rounds?.map(round => round?.ts) ?? [];
+  const times: number[] = [];
+  for (const iso of raw) {
+    const ms = parseTimeMs(iso);
+    if (ms > 0) times.push(ms);
+  }
+  return times;
+}
+
 function eligibleRecentRooms<T extends RecentRoomLike>(rooms: readonly T[], squad: string) {
-  const updatedMs = (room: T) => {
-    const ms = Date.parse(room.updatedAt || room.createdAt || "");
-    return Number.isFinite(ms) ? ms : 0;
-  };
-  const createdMs = (room: T) => {
-    const ms = Date.parse(room.createdAt || room.updatedAt || "");
-    return Number.isFinite(ms) ? ms : 0;
-  };
   return rooms
-    .map((room, index) => ({ room, index, updated: updatedMs(room), created: createdMs(room) }))
+    .map((room, index) => ({
+      room,
+      index,
+      updated: parseTimeMs(room.updatedAt || room.createdAt),
+      created: parseTimeMs(room.createdAt || room.updatedAt),
+      roundStarts: roundStartTimes(room),
+    }))
     .filter(({ room }) => {
       if (room.archived) return false;
       if (room.squad !== squad) return false;
@@ -175,9 +192,10 @@ export function pickRecentConferenceRooms<T extends RecentRoomLike>(
 }
 
 /** Resolve `room: latest` for a fence written at `messageTs`.
- * Picks the newest (by immutable createdAt so later updatedAt bumps don't shift old cards)
- * eligible squad room that existed at or before `messageTs`. Falls back to the newest room
- * overall when `messageTs` is unknown or no eligible room existed yet at that time. */
+ * Picks the eligible squad room with the latest round start at or before `messageTs`
+ * (falling back to `createdAt` for rooms that carry no round times), so later activity
+ * does not shift what an older message resolves to across reloads or devices.
+ * Falls back to the newest room by `updatedAt` when `messageTs` is unknown or no room qualifies. */
 export function resolveLatestConferenceRoom<T extends RecentRoomLike>(
   rooms: readonly T[],
   squad: string,
@@ -188,8 +206,18 @@ export function resolveLatestConferenceRoom<T extends RecentRoomLike>(
   const asOfMs = messageTs ? Date.parse(messageTs) : Number.NaN;
   if (Number.isFinite(asOfMs)) {
     const atOrBefore = eligible
-      .filter(entry => entry.created > 0 && entry.created <= asOfMs)
-      .sort((a, b) => (b.created - a.created) || (b.updated - a.updated) || (b.index - a.index));
+      .map(entry => {
+        if (entry.roundStarts.length) {
+          let latestAtOrBefore = 0;
+          for (const ts of entry.roundStarts) {
+            if (ts <= asOfMs && ts > latestAtOrBefore) latestAtOrBefore = ts;
+          }
+          return { ...entry, activity: latestAtOrBefore };
+        }
+        return { ...entry, activity: entry.created > 0 && entry.created <= asOfMs ? entry.created : 0 };
+      })
+      .filter(entry => entry.activity > 0)
+      .sort((a, b) => (b.activity - a.activity) || (b.created - a.created) || (b.index - a.index));
     if (atOrBefore.length) return atOrBefore[0].room;
   }
   return eligible

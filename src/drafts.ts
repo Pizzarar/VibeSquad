@@ -21,11 +21,17 @@ function persist(key: string) {
   }
 }
 
+function scheduleFlush() {
+  clearTimeout(timer);
+  timer = setTimeout(flush, DEBOUNCE_MS);
+}
+
 function flush() {
   clearTimeout(timer);
   timer = undefined;
   for (const k of pending) persist(k);
   pending.clear();
+  flushCardTouchedOrder();
 }
 
 // Settings "confirm before closing while agents run": App registers a guard; true = ask before unload.
@@ -74,14 +80,16 @@ let cardTouchedMax = DEFAULT_CARD_TOUCHED_MAX;
 const touchedMem = new Set<string>();
 const touchedGen = new Map<string, number>();
 const touchedRetained = new Map<string, number>();
-let cardTouchedOrderLoaded = false;
 let cardTouchedOrder: string[] = [];
+const cardOrderPendingBumps = new Set<string>();
+const cardOrderPendingDrops = new Set<string>();
+let cardOrderDirty = false;
 
-function loadCardTouchedOrder(): string[] {
-  if (cardTouchedOrderLoaded) return cardTouchedOrder;
-  cardTouchedOrderLoaded = true;
+function mergeCardTouchedOrder(bumps: readonly string[], drops: ReadonlySet<string>): string[] {
   const seen = new Set<string>();
   const discovered: string[] = [];
+  let merged: string[] = [];
+  let readOk = false;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const storageKey = localStorage.key(i);
@@ -93,36 +101,47 @@ function loadCardTouchedOrder(): string[] {
       }
     }
     const raw = localStorage.getItem(CARD_TOUCHED_ORDER_KEY);
+    readOk = true;
+    const orderedSet = new Set<string>();
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        const ordered: string[] = [];
-        const orderedSet = new Set<string>();
         for (const item of parsed) {
-          if (typeof item === "string" && item.startsWith(CARD_DRAFT_PREFIX) && !orderedSet.has(item) && (seen.has(item) || touchedMem.has(item))) {
+          if (typeof item !== "string" || !item.startsWith(CARD_DRAFT_PREFIX)) continue;
+          if (orderedSet.has(item) || drops.has(item)) continue;
+          const keepLocalRetained = (touchedRetained.get(item) ?? 0) > 0 && touchedMem.has(item);
+          if (seen.has(item) || keepLocalRetained) {
             orderedSet.add(item);
-            ordered.push(item);
+            merged.push(item);
           }
         }
-        for (const key of discovered) {
-          if (!orderedSet.has(key)) {
-            orderedSet.add(key);
-            ordered.unshift(key);
-          }
-        }
-        cardTouchedOrder = ordered;
-        return cardTouchedOrder;
       }
     }
-  } catch { /* storage unavailable or malformed order index */ }
-  for (const key of touchedMem) {
-    if (key.startsWith(CARD_DRAFT_PREFIX) && !seen.has(key)) {
-      seen.add(key);
-      discovered.push(key);
+    for (const key of discovered) {
+      if (!orderedSet.has(key) && !drops.has(key)) {
+        orderedSet.add(key);
+        merged.unshift(key);
+      }
+    }
+    for (const key of touchedMem) {
+      if (!key.startsWith(CARD_DRAFT_PREFIX) || orderedSet.has(key) || drops.has(key)) continue;
+      if ((touchedRetained.get(key) ?? 0) > 0) {
+        orderedSet.add(key);
+        merged.push(key);
+      }
+    }
+  } catch {
+    if (!readOk) {
+      merged = cardTouchedOrder.filter(k => !drops.has(k));
     }
   }
-  cardTouchedOrder = discovered;
-  return cardTouchedOrder;
+  for (const key of bumps) {
+    if (drops.has(key)) continue;
+    const idx = merged.indexOf(key);
+    if (idx !== -1) merged.splice(idx, 1);
+    merged.push(key);
+  }
+  return merged;
 }
 
 function saveCardTouchedOrder(): void {
@@ -132,8 +151,15 @@ function saveCardTouchedOrder(): void {
   } catch { /* memory only */ }
 }
 
-function pruneCardTouched(keepKey?: string): void {
-  const list = loadCardTouchedOrder();
+function flushCardTouchedOrder(): void {
+  if (!cardOrderDirty) return;
+  const bumps = [...cardOrderPendingBumps];
+  const drops = new Set(cardOrderPendingDrops);
+  cardOrderPendingBumps.clear();
+  cardOrderPendingDrops.clear();
+  cardOrderDirty = false;
+  const keepKey = bumps.at(-1);
+  const list = mergeCardTouchedOrder(bumps, drops);
   while (list.length > cardTouchedMax) {
     const victimIndex = list.findIndex(k => k !== keepKey && (touchedRetained.get(k) ?? 0) === 0);
     if (victimIndex === -1) break;
@@ -141,6 +167,7 @@ function pruneCardTouched(keepKey?: string): void {
     touchedMem.delete(victim);
     try { localStorage.removeItem(TOUCHED + victim); } catch { /* memory only */ }
   }
+  cardTouchedOrder = list;
   saveCardTouchedOrder();
 }
 
@@ -157,8 +184,10 @@ export function retainDraftTouched(key: string): () => void {
 /** Test helper: adjust the max retained conference-card touched markers (restored by calling with undefined). */
 export function setCardDraftTouchedLimitForTest(limit?: number): void {
   cardTouchedMax = limit ?? DEFAULT_CARD_TOUCHED_MAX;
-  cardTouchedOrderLoaded = false;
   cardTouchedOrder = [];
+  cardOrderPendingBumps.clear();
+  cardOrderPendingDrops.clear();
+  cardOrderDirty = false;
 }
 
 /** Per-key edit generation: every markDraftTouched bumps it, so a send can tell whether the owner edited since submit. */
@@ -171,11 +200,11 @@ export function markDraftTouched(key: string): void {
     try { localStorage.setItem(TOUCHED + key, "1"); } catch { /* memory copy still works */ }
   }
   if (isCardKey) {
-    const list = loadCardTouchedOrder();
-    const idx = list.indexOf(key);
-    if (idx !== -1) list.splice(idx, 1);
-    list.push(key);
-    pruneCardTouched(key);
+    cardOrderPendingDrops.delete(key);
+    cardOrderPendingBumps.delete(key);
+    cardOrderPendingBumps.add(key);
+    cardOrderDirty = true;
+    scheduleFlush();
   }
 }
 /** Forget the "owner edited this" marker (after a successful send; pass the generation captured at submit to skip it when edits landed meanwhile) so a later server draft can seed the room again. */
@@ -184,10 +213,10 @@ export function clearDraftTouched(key: string, ifGen?: number): void {
   touchedMem.delete(key);
   try { localStorage.removeItem(TOUCHED + key); } catch { /* memory copy already cleared */ }
   if (key.startsWith(CARD_DRAFT_PREFIX)) {
-    const list = loadCardTouchedOrder();
-    const idx = list.indexOf(key);
-    if (idx !== -1) list.splice(idx, 1);
-    saveCardTouchedOrder();
+    cardOrderPendingBumps.delete(key);
+    cardOrderPendingDrops.add(key);
+    cardOrderDirty = true;
+    flushCardTouchedOrder();
   }
 }
 export function isDraftTouched(key: string): boolean {
@@ -199,8 +228,7 @@ export function setDraft(key: string, value: string): void {
   if (getDraft(key) === value) return;
   mem.set(key, value);
   pending.add(key);
-  clearTimeout(timer);
-  timer = setTimeout(flush, DEBOUNCE_MS);
+  scheduleFlush();
   listeners.get(key)?.forEach((l) => l());
 }
 

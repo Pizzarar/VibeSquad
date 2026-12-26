@@ -58,7 +58,12 @@ function makeRoom(id, title, overrides = {}) {
 
 function summarize(room) {
   const { rounds, ...rest } = room;
-  return { ...rest, roundCount: rounds.length, status: rounds.at(-1)?.status };
+  return {
+    ...rest,
+    roundCount: rounds.length,
+    roundTimes: rounds.map(r => r.ts).filter(Boolean),
+    status: rounds.at(-1)?.status,
+  };
 }
 
 function timelineFor(text, seq = 2, ts = 1700000000001) {
@@ -412,53 +417,117 @@ test("standalone Continue in chat prefills Overlord draft without overwriting, e
   }
 });
 
-test("M1: room: latest resolves from the message time (card written before room B exists, opened after)", { timeout: 60_000 }, async () => {
-  const roomA = makeRoom("room-a", "Room A Earlier", {
-    createdAt: "2026-12-26T17:00:00.000Z",
-    updatedAt: "2026-12-26T20:00:00.000Z", // moved forward after room B existed
+test("M1: room: latest resolves from latest round start at or before message time, stable after later activity on another device", { timeout: 60_000 }, async () => {
+  const roomA = makeRoom("room-a", "Room A Monday", {
+    createdAt: "2026-12-21T15:00:00.000Z", // Monday
+    updatedAt: "2026-12-23T18:05:00.000Z",
+    rounds: [
+      { roundId: "a-r1", ts: "2026-12-21T16:00:00.000Z", status: "done", owner: "Mon", replies: [] },
+      { roundId: "a-r2", ts: "2026-12-23T18:00:00.000Z", status: "done", owner: "Wed pass", replies: [] },
+    ],
   });
-  const roomB = makeRoom("room-b", "Room B Later", {
-    createdAt: "2026-12-26T19:00:00.000Z",
-    updatedAt: "2026-12-26T19:15:00.000Z",
+  const roomC = makeRoom("room-c", "Room C Tuesday", {
+    createdAt: "2026-12-22T15:00:00.000Z", // Tuesday
+    updatedAt: "2026-12-22T16:05:00.000Z",
+    rounds: [
+      { roundId: "c-r1", ts: "2026-12-22T16:00:00.000Z", status: "done", owner: "Tue", replies: [] },
+    ],
   });
-  const state = { rooms: [roomA, roomB], pitches: [] };
-  const msgBeforeB = Date.parse("2026-12-26T18:00:00.000Z");
-  const entries = timelineFor("```vs:conference\ntitle: Earlier card\nroom: latest\npitch: Check room A\n```", 2, msgBeforeB);
+  const state = { rooms: [roomA, roomC], pitches: [] };
+  const msgWed = Date.parse("2026-12-23T19:00:00.000Z");
+  const entries = timelineFor("```vs:conference\ntitle: Wednesday card\nroom: latest\npitch: Check room A\n```", 2, msgWed);
 
-  // Desktop opens after room B exists -> must pick room A.
+  // Desktop opens Wednesday's message -> must pick room A (latest pass Wed > Tue).
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  // Fresh phone context with empty localStorage -> must also pick room A (not room B).
+  // Second device (fresh phone context with empty localStorage) opens after a later pass in C.
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     const d = await setupChatPage(desktop, { entries, state });
     await d.page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
     const cardD = d.page.getByTestId("conference-launch");
-    await cardD.locator("strong").getByText("Room A Earlier", { exact: true }).waitFor();
+    await cardD.locator("strong").getByText("Room A Monday", { exact: true }).waitFor();
     assert.equal(await cardD.getByTestId("conference-launch-room-select").inputValue(), "room-a");
+
+    // Later pass in room C on Thursday moves C's updatedAt forward.
+    roomC.rounds.push({ roundId: "c-r2", ts: "2026-12-24T15:00:00.000Z", status: "done", owner: "Thu pass", replies: [] });
+    roomC.updatedAt = "2026-12-24T15:05:00.000Z";
 
     const p = await setupChatPage(phone, { entries, state });
     await p.page.goto(`${staticHost.baseUrl}/?team=vibesquad`, { waitUntil: "domcontentloaded" });
     await p.page.getByTestId("phone-more").click();
     await p.page.getByTestId("phone-open-riffbot-btn").click();
     const cardP = p.page.getByTestId("conference-launch");
-    await cardP.locator("strong").getByText("Room A Earlier", { exact: true }).waitFor();
+    await cardP.locator("strong").getByText("Room A Monday", { exact: true }).waitFor();
     assert.equal(await cardP.getByTestId("conference-launch-room-select").inputValue(), "room-a");
-
-    // Card written after room B exists picks room B even though room A's updatedAt is newer (20:00).
-    const msgAfterB = Date.parse("2026-12-26T19:30:00.000Z");
-    const entriesAfter = timelineFor("```vs:conference\ntitle: Later card\nroom: latest\npitch: Check room B\n```", 2, msgAfterB);
-    const d2 = await setupChatPage(desktop, { entries: entriesAfter, state });
-    await d2.page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
-    const cardD2 = d2.page.getByTestId("conference-launch");
-    await cardD2.locator("strong").getByText("Room B Later", { exact: true }).waitFor();
-    assert.equal(await cardD2.getByTestId("conference-launch-room-select").inputValue(), "room-b");
 
     assert.deepEqual(d.errors, []);
     assert.deepEqual(p.errors, []);
-    assert.deepEqual(d2.errors, []);
   } finally {
     await desktop.close();
     await phone.close();
+  }
+});
+
+test("L1: polling continues slowly every 10s after quick retries fail and recovers without pressing Retry", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const runningRoom = makeRoom("room-slow-retry", "Restarting Room", {
+      relayActive: true,
+      rounds: [
+        {
+          roundId: "r1",
+          ts: "2026-12-26T18:30:00.000Z",
+          status: "running",
+          owner: "Live pitch",
+          replies: [],
+        },
+      ],
+    });
+    const state = { rooms: [runningRoom], pitches: [] };
+    const entries = timelineFor("```vs:conference\ntitle: Slow retry\nroom: room-slow-retry\npitch: Follow up\n```");
+    let getCount = 0;
+    const { page, errors } = await setupChatPage(context, {
+      entries,
+      state,
+      onGet: (_id, route) => {
+        getCount += 1;
+        // Fail 6 polls in a row (5 quick backoff retries + 1 slow 10s retry), then recover on GET #8.
+        if (getCount >= 2 && getCount <= 7) {
+          return route.fulfill({ status: 503, json: { ok: false, error: "server restarting" } });
+        }
+        if (getCount >= 8) {
+          runningRoom.rounds[0].status = "done";
+          runningRoom.relayActive = false;
+        }
+        return undefined;
+      },
+    });
+    await page.clock.install({ time: Date.now() });
+    await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${RIFF.id}`, { waitUntil: "domcontentloaded" });
+    const card = page.getByTestId("conference-launch");
+    await card.getByText("Round 1 · Running (0/2 answered)").waitFor();
+    assert.equal(getCount, 1);
+
+    // Step through each retry delay (1.5s, 1.5s, 3s, 4.5s, 6s, 7.5s, 10s) and verify single timer + recovery.
+    const steps = [1500, 1500, 3000, 4500, 6000, 7500, 10_000];
+    for (let i = 0; i < steps.length; i += 1) {
+      const expected = i + 2;
+      const done = page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/room-slow-retry"));
+      await page.clock.fastForward(steps[i]);
+      await done;
+      assert.equal(getCount, expected, `expected exactly GET #${expected} after ${steps[i]}ms`);
+      if (expected <= 7) {
+        await card.getByRole("alert").getByText(/server restarting/i).waitFor();
+      }
+    }
+    await card.getByText("Round 1 · Complete").waitFor();
+    assert.equal(await card.getByRole("alert").count(), 0, "error must clear after slow-retry recovery");
+    // Once finished, advancing time must not poll again.
+    await page.clock.fastForward(20_000);
+    assert.equal(getCount, 8);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
   }
 });
 
