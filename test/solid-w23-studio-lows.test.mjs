@@ -209,7 +209,7 @@ test("M2: closeWork treats an open attempt missing from a stale listAgents snaps
   assert.equal(closed.retired?.outcome, "retired");
 });
 
-test("M2/M1: closeWork and removeWave see archived agents via includeArchived while running/starting still refuse", async (t) => {
+test("M2/M1: closeWork and removeWave see archived agents via includeArchived while running/initializing still refuse", async (t) => {
   const opts = setupTeams([{ id: "vibesquad", lanes: [{ id: "desk" }] }]);
   const w = await scheduler.createWork({
     project: "vibesquad",
@@ -244,8 +244,8 @@ test("M2/M1: closeWork and removeWave see archived agents via includeArchived wh
   assert.equal(archBackend.calls[0]?.filter?.includeArchived, true);
   assert.equal(archBackend.calls[0]?.filter?.includeBackground, true);
 
-  // Running or starting agent must still refuse closeWork.
-  for (const status of ["running", "starting"]) {
+  // Running or initializing agent must still refuse closeWork.
+  for (const status of ["running", "initializing"]) {
     const liveOpts = setupTeams([{ id: "vibesquad", lanes: [{ id: "desk" }] }]);
     const wLive = await scheduler.createWork({
       project: "vibesquad",
@@ -365,7 +365,7 @@ test("L1: HTTP wave remove passes backend for live-agent check and writes no kep
       attempts: [{ id: "att-stale-1", agentId: "rn-wave-dead", profile: "Implement" }],
     };
   });
-  agents = [{ id: "rn-wave-dead", status: "error", archivedAt: "2026-12-26T00:00:00Z", labels: { "vs.work-id": w.workId } }];
+  agents = [{ id: "rn-wave-dead", status: "closed", archivedAt: "2026-12-26T00:00:00Z", labels: { "vs.work-id": w.workId } }];
   const r2 = await postRemove();
   assert.equal(r2.status, 200, `expected 200 after agent ended, got ${r2.status}`);
   const b2 = await r2.json();
@@ -504,4 +504,202 @@ test("H1: a parked RETRY_CAP wave row leaves an unrelated idle-lane kick allowed
     role: "kick",
   });
   assert.equal(gate.allowed, true, `expected unrelated kick allowed with parked RETRY_CAP row, got ${JSON.stringify(gate)}`);
+});
+
+test("archived + active (running/initializing) refuses closeWork and removeWave via attempt or label until turn ends", async (t) => {
+  const archivedAt = "2026-12-26T12:00:00Z";
+
+  for (const activeStatus of ["running", "initializing"]) {
+    for (const via of ["attempt", "label"]) {
+      // closeWork
+      const opts = setupTeams([{ id: "vibesquad", lanes: [{ id: "desk" }] }]);
+      const w = await scheduler.createWork({
+        project: "vibesquad",
+        lane: "desk",
+        kind: "deliver",
+        nextAction: `closeWork archived+${activeStatus} via ${via}`,
+        state: "active",
+      }, opts);
+      if (via === "attempt") {
+        editState(opts, st => {
+          st.work[w.workId].dispatch = {
+            attempts: [{ id: `att-cw-${activeStatus}`, agentId: `rn-cw-${activeStatus}`, profile: "Implement" }],
+          };
+        });
+      }
+      let agent = {
+        id: `rn-cw-${activeStatus}`,
+        status: activeStatus,
+        archivedAt,
+        labels: via === "label" ? { "vs.work-id": w.workId } : {},
+      };
+      const backend = {
+        async listAgents(q) {
+          return [agent].filter(a => q?.filter?.includeArchived || !a.archivedAt);
+        },
+      };
+      await assert.rejects(
+        () => scheduler.closeWork(w.workId, { reason: "superseded" }, { ...opts, backend }),
+        err => err?.code === "WORK_RUNNING" && err?.status === 409,
+        `expected closeWork to refuse archived+${activeStatus} via ${via}`,
+      );
+      assert.equal(scheduler.getWork(w.workId, opts).state, "active");
+
+      // Same row closes normally once the archived agent's turn ends (idle or closed).
+      agent = { ...agent, status: via === "attempt" ? "closed" : "idle" };
+      const closed = await scheduler.closeWork(w.workId, { reason: "superseded" }, { ...opts, backend });
+      assert.equal(closed.state, "done");
+
+      // removeWave
+      const f = await waveFixture(t);
+      await f.create();
+      const wave = f.wave();
+      const ww = await scheduler.createWork({
+        project: WAVE_PROJECT,
+        lane: wave.lane,
+        kind: "deliver",
+        waveRef: `wave:${wave.wave}/${wave.units[0].id}`,
+        nextAction: `removeWave archived+${activeStatus} via ${via}`,
+        state: "active",
+      }, f.opts);
+      if (via === "attempt") {
+        editState(f.opts, st => {
+          st.work[ww.workId].dispatch = {
+            attempts: [{ id: `att-rw-${activeStatus}`, agentId: `rn-rw-${activeStatus}`, profile: "Implement" }],
+          };
+        });
+      }
+      let waveAgent = {
+        id: `rn-rw-${activeStatus}`,
+        status: activeStatus,
+        archivedAt,
+        labels: via === "label" ? { "vs.work-id": ww.workId } : {},
+      };
+      const waveBackend = {
+        async listAgents(q) {
+          return [waveAgent].filter(a => q?.filter?.includeArchived || !a.archivedAt);
+        },
+      };
+      await assert.rejects(
+        () => removeWave(WAVE_PROJECT, { ...f.opts, backend: waveBackend }),
+        err => err?.code === "WORK_RUNNING" && err?.status === 409,
+        `expected removeWave to refuse archived+${activeStatus} via ${via}`,
+      );
+      assert.ok(f.wave());
+      assert.equal(scheduler.getWork(ww.workId, f.opts).state, "active");
+
+      // Same wave row removes normally once the archived agent's turn ends.
+      waveAgent = { ...waveAgent, status: via === "attempt" ? "idle" : "closed" };
+      const removed = await removeWave(WAVE_PROJECT, { ...f.opts, backend: waveBackend });
+      assert.equal(removed.ok, true);
+      assert.ok(removed.retiredWorkIds.includes(ww.workId));
+    }
+  }
+});
+
+test("archived + idle or closed closes in one step; unarchived lost+resumable still refuses", async (t) => {
+  const archivedAt = "2026-12-26T12:00:00Z";
+
+  for (const endedStatus of ["idle", "closed"]) {
+    const opts = setupTeams([{ id: "vibesquad", lanes: [{ id: "desk" }] }]);
+    const w = await scheduler.createWork({
+      project: "vibesquad",
+      lane: "desk",
+      kind: "deliver",
+      nextAction: `closeWork archived+${endedStatus}`,
+    }, opts);
+    editState(opts, st => {
+      st.work[w.workId].dispatch = {
+        attempts: [{ id: `att-end-${endedStatus}`, agentId: `rn-end-${endedStatus}`, profile: "Implement" }],
+      };
+    });
+    const backend = {
+      async listAgents(q) {
+        const rows = [{ id: `rn-end-${endedStatus}`, status: endedStatus, archivedAt, labels: { "vs.work-id": w.workId } }];
+        return rows.filter(a => q?.filter?.includeArchived || !a.archivedAt);
+      },
+    };
+    const closed = await scheduler.closeWork(w.workId, { reason: "superseded" }, { ...opts, backend });
+    assert.equal(closed.state, "done");
+
+    const f = await waveFixture(t);
+    await f.create();
+    const wave = f.wave();
+    const ww = await scheduler.createWork({
+      project: WAVE_PROJECT,
+      lane: wave.lane,
+      kind: "deliver",
+      waveRef: `wave:${wave.wave}/${wave.units[0].id}`,
+      nextAction: `removeWave archived+${endedStatus}`,
+    }, f.opts);
+    editState(f.opts, st => {
+      st.work[ww.workId].dispatch = {
+        attempts: [{ id: `att-wend-${endedStatus}`, agentId: `rn-wend-${endedStatus}`, profile: "Implement" }],
+      };
+    });
+    const waveBackend = {
+      async listAgents(q) {
+        const rows = [{ id: `rn-wend-${endedStatus}`, status: endedStatus, archivedAt, labels: { "vs.work-id": ww.workId } }];
+        return rows.filter(a => q?.filter?.includeArchived || !a.archivedAt);
+      },
+    };
+    const removed = await removeWave(WAVE_PROJECT, { ...f.opts, backend: waveBackend });
+    assert.equal(removed.ok, true);
+    assert.ok(removed.retiredWorkIds.includes(ww.workId));
+  }
+
+  // Unarchived lost-but-resumable agent (both toAgent's closed+lost and raw lost) still refuses.
+  for (const agentShape of [
+    { status: "closed", lost: true, resumable: true, archivedAt: null },
+    { status: "lost", resumable: true, archivedAt: null },
+  ]) {
+    const opts = setupTeams([{ id: "vibesquad", lanes: [{ id: "desk" }] }]);
+    const w = await scheduler.createWork({
+      project: "vibesquad",
+      lane: "desk",
+      kind: "deliver",
+      nextAction: `resumable ${agentShape.status}`,
+      state: "active",
+    }, opts);
+    editState(opts, st => {
+      st.work[w.workId].dispatch = {
+        attempts: [{ id: "att-lost-res", agentId: "rn-lost-res", profile: "Implement" }],
+      };
+    });
+    const backend = {
+      async listAgents() {
+        return [{ id: "rn-lost-res", ...agentShape, labels: { "vs.work-id": w.workId } }];
+      },
+    };
+    await assert.rejects(
+      () => scheduler.closeWork(w.workId, { reason: "superseded" }, { ...opts, backend }),
+      err => err?.code === "WORK_RUNNING" && err?.status === 409,
+    );
+
+    const f = await waveFixture(t);
+    await f.create();
+    const wave = f.wave();
+    const ww = await scheduler.createWork({
+      project: WAVE_PROJECT,
+      lane: wave.lane,
+      kind: "deliver",
+      waveRef: `wave:${wave.wave}/${wave.units[0].id}`,
+      nextAction: `wave resumable ${agentShape.status}`,
+      state: "active",
+    }, f.opts);
+    editState(f.opts, st => {
+      st.work[ww.workId].dispatch = {
+        attempts: [{ id: "att-wlost-res", agentId: "rn-wlost-res", profile: "Implement" }],
+      };
+    });
+    const waveBackend = {
+      async listAgents() {
+        return [{ id: "rn-wlost-res", ...agentShape, labels: { "vs.work-id": ww.workId } }];
+      },
+    };
+    await assert.rejects(
+      () => removeWave(WAVE_PROJECT, { ...f.opts, backend: waveBackend }),
+      err => err?.code === "WORK_RUNNING" && err?.status === 409,
+    );
+  }
 });

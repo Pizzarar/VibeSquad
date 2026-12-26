@@ -1558,12 +1558,18 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
   });
 }
 
-const ACTIVE_AGENT_STATUSES = new Set(["running", "queued", "starting", "initializing"]);
-const ENDED_ATTEMPT_STATUSES = new Set(["closed", "lost", "archived", "error", "failed", "exited", "stopped", "cancelled"]);
-const isEndedAttemptAgent = a => Boolean(a && (
-  a.archivedAt || a.archived ||
-  (a.status === "closed" || a.status === "lost" ? a.resumable !== true : ENDED_ATTEMPT_STATUSES.has(a.status))
-));
+// Active statuses toAgent() actually returns (server/backend/runner-backend.mjs:48). An archived agent whose turn
+// is still winding down reports "running" (runner/runner.mjs:3570-3579) until the turn ends.
+const ACTIVE_AGENT_STATUSES = new Set(["running", "initializing"]);
+// "closed" comes from toAgent(); "error" from RunnerBackend's overlay (runner-backend.mjs:1648,2565); "lost" and
+// "exited" from raw runner status records. "archived"/"failed"/"stopped"/"cancelled" are never emitted as agent statuses.
+const ENDED_ATTEMPT_STATUSES = new Set(["closed", "lost", "error", "exited"]);
+const isActiveAgent = a => Boolean(a && ACTIVE_AGENT_STATUSES.has(a.status));
+const isEndedAttemptAgent = a => {
+  if (!a || isActiveAgent(a)) return false;
+  if (a.archivedAt || a.archived) return true;
+  return a.status === "closed" || a.status === "lost" ? a.resumable !== true : ENDED_ATTEMPT_STATUSES.has(a.status);
+};
 
 function workRunningReason(w, state, agents) {
   if (!w || w.state === "done") return null;
@@ -1582,8 +1588,7 @@ function workRunningReason(w, state, agents) {
       return `has an open ${who}; stop or wait for the agent${resetHint}`;
     }
   }
-  if (Array.isArray(agents) && agents.some(a => a && !a.archivedAt && !a.archived &&
-    ACTIVE_AGENT_STATUSES.has(a.status) && a.labels?.["vs.work-id"] === w.workId)) {
+  if (Array.isArray(agents) && agents.some(a => isActiveAgent(a) && a.labels?.["vs.work-id"] === w.workId)) {
     return "has a running agent; stop or wait for it before closing";
   }
   return null;
