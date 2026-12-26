@@ -1289,7 +1289,7 @@ function preserveLocFromPrevious(units, ...prevLists) {
   return units;
 }
 
-export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
+export function readMergedUnits(git = defaultGit, { pushedTip = null, ref = null } = {}) {
   let head = "";
   try { head = git(["rev-parse", "HEAD"]).trim(); } catch { return []; }
   const cached = mergedCache.get(git);
@@ -1307,6 +1307,7 @@ export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
   let numstatFailed = false;
   try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]); } catch { numstatFailed = true; }
   const units = buildMergedUnits([head, tip], raw, numstatRaw);
+  units.source = { ref: tip ? (ref ?? "pushed") : "HEAD", sha: tip ?? head, headSha: head, pushedTip: tip ?? null, locIncomplete: numstatFailed };
   if (numstatFailed) {
     if (cached && cached.head === head && cached.pushedTip === tip) return cached.units;
     return preserveLocFromPrevious(units, cached?.units);
@@ -1570,6 +1571,7 @@ function readSquadReposUncached(home) {
 function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = {}) {
   const out = [];
   const excluded = new Map();
+  const gitSource = [];
   for (const r of readSquadRepos(home, now)) {
     const key = normRepoKey(r.root);
     const t = now();
@@ -1577,11 +1579,14 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = 
     if (spawn && (!hc || t - hc.at >= HEAD_CHECK_TTL_MS)) {
       let git = repoGitFns.get(key);
       if (!git) { git = gitIn(r.root); repoGitFns.set(key, git); }
-      const pushedTip = readPushedTipFs(r.root);
-      const units = readMergedUnits(git, { pushedTip });
-      hc = { at: t, units, head: mergedCache.get(git)?.head ?? null, pushedTip };
+      const integ = readIntegrationRefFs(r.root);
+      const pushedTip = integ?.sha ?? null;
+      const units = readMergedUnits(git, { pushedTip, ref: integ?.ref ?? null });
+      hc = { at: t, units, head: mergedCache.get(git)?.head ?? null, pushedTip, source: units.source ?? null };
       repoHeadCheck.set(key, hc);
     }
+    const src = hc?.source ?? hc?.units?.source ?? null;
+    if (src) gitSource.push({ repo: r.name, ...src });
     for (const u of hc?.units ?? []) {
       const lane = laneOf(u, r.teams);
       out.push({ ...u, lane, repo: r.name, squad: (lane && r.laneTeam.get(lane)) || r.teams[0] || null, scopeTeams: r.teams });
@@ -1589,6 +1594,7 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = 
     for (const [sha, why] of hc?.units?.excluded ?? []) excluded.set(sha, why);
   }
   out.excluded = excluded; // usa-54: non-unit merges across every repo, for the ledger re-fold
+  out.gitSource = gitSource; // idea-2787: integration ref + sha used for merge walk, LOC walk and cache key
   out.logTokens = new Set(); for (const r of readSquadRepos(home, now)) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
   return out;
 }
@@ -1619,15 +1625,34 @@ export function readHeadShaFs(root) {
   } catch { return null; }
 }
 
-/** Where the checked-out main branch (main/master) was last seen on origin, read like readHeadShaFs. Null on any other
- * branch, a detached HEAD, no such remote ref, or anything unsure: the caller then uses HEAD alone. */
-export function readPushedTipFs(root) {
+/** Canonical integration ref (`refs/remotes/origin/main` or `refs/remotes/origin/master`) read straight from .git files.
+ * Follows the checked-out main/master branch, or checks origin/master then origin/main on a detached HEAD.
+ * Null on any other named branch, no such remote ref, or anything unsure: the caller then uses HEAD alone. */
+export function readIntegrationRefFs(root) {
   try {
     const dirs = gitDirsFs(root);
     if (!dirs) return null;
-    const branch = /^ref:\s*refs\/heads\/(main|master)$/.exec(readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim())?.[1];
-    return branch ? readRefShaFs(dirs.commonDir, `refs/remotes/origin/${branch}`) : null;
+    const head = readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim();
+    const branch = /^ref:\s*refs\/heads\/(main|master)$/.exec(head)?.[1];
+    if (branch) {
+      const ref = `refs/remotes/origin/${branch}`;
+      const sha = readRefShaFs(dirs.commonDir, ref);
+      return sha ? { ref, sha } : null;
+    }
+    if (SHA_RE.test(head)) {
+      for (const ref of ["refs/remotes/origin/master", "refs/remotes/origin/main"]) {
+        const sha = readRefShaFs(dirs.commonDir, ref);
+        if (sha) return { ref, sha };
+      }
+    }
+    return null;
   } catch { return null; }
+}
+
+/** Where the checked-out main branch (main/master) or detached HEAD was last seen on origin, read like readHeadShaFs.
+ * Null on any other named branch, no such remote ref, or anything unsure: the caller then uses HEAD alone. */
+export function readPushedTipFs(root) {
+  return readIntegrationRefFs(root)?.sha ?? null;
 }
 
 /** The checkout's git dir and the common dir its refs live in; null when `root` is not a checkout. Throws on unreadable files. */
@@ -1701,35 +1726,47 @@ function refreshRepoMergedUnits(r, now, readHead) {
     if (!git) { git = gitIn(r.root); repoGitFns.set(key, git); }
     const gitA = gitAsyncIn(r.root);
     let units = repoHeadCheck.get(key)?.units ?? []; // kept when git fails: a failure never replaces a good list
+    let source = repoHeadCheck.get(key)?.source ?? units.source ?? null;
     let head = null;
-    const pushedTip = readPushedTipFs(r.root);
+    const integ = readIntegrationRefFs(r.root);
+    const pushedTip = integ?.sha ?? null;
     try {
       head = readHead(r.root) ?? (await gitA(["rev-parse", "HEAD"])).trim();
       const cached = mergedCache.get(git);
-      if (cached && cached.head === head && cached.pushedTip === pushedTip) units = cached.units;
-      else {
+      if (cached && cached.head === head && cached.pushedTip === pushedTip) {
+        units = cached.units;
+        source = units.source ?? source;
+      } else {
         let tip = pushedTip;
         let raw = null;
         try { raw = await gitA([...MERGED_LOG_ARGS, ...mergedRevs(head, tip)]); } catch (e) {
           if (!mergedRevs(head, tip).length) throw e;
           tip = null; // the pushed tip can name a commit this clone doesn't have: HEAD alone, retried with the tip after the TTL
         }
-        if (raw === null && cached && cached.head === head && cached.pushedTip === null) units = cached.units;
-        else {
+        if (raw === null && cached && cached.head === head && cached.pushedTip === null) {
+          units = cached.units;
+          source = units.source ?? source;
+        } else {
           raw ??= await gitA(MERGED_LOG_ARGS);
           let numstatFailed = false;
           const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]).catch(() => { numstatFailed = true; return ""; });
           units = await drainSliced(mergedUnitsSteps([head, tip], raw, numstatRaw));
+          source = { ref: tip ? (integ?.ref ?? "pushed") : "HEAD", sha: tip ?? head, headSha: head, pushedTip: tip ?? null, locIncomplete: numstatFailed };
+          units.source = source;
           if (numstatFailed) {
-            if (cached && cached.head === head && cached.pushedTip === tip) units = cached.units;
-            else preserveLocFromPrevious(units, cached?.units, repoHeadCheck.get(key)?.units);
+            if (cached && cached.head === head && cached.pushedTip === tip) {
+              units = cached.units;
+              source = units.source ?? source;
+            } else {
+              preserveLocFromPrevious(units, cached?.units, repoHeadCheck.get(key)?.units);
+            }
           } else {
             mergedCache.set(git, { head, pushedTip: tip, units });
           }
         }
       }
     } catch { /* rev-parse/log failed: the last good list stays for the TTL; a known head keeps it from retrying per request */ }
-    repoHeadCheck.set(key, { at: now(), units, head, pushedTip });
+    repoHeadCheck.set(key, { at: now(), units, head, pushedTip, source });
   })().finally(() => pooledRefresh.delete(key));
   pooledRefresh.set(key, p);
   return p;
@@ -5828,6 +5865,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const cachedMerged = git ? mergedCache.get(git) : null;
   const routeChangedAt = git ? readRouteChangedAt(git, { head: cachedMerged?.units === mergedSrc ? cachedMerged?.head : undefined }) : readRouteChangedAtForRepo(now, { spawn: !noSyncGit });
   const mergedRawAll = mergedSrc ? mergedSrc.map((u) => { const lane = laneOf(u); return { ...u, lane, repo: null, squad: (lane && laneTeams.get(lane)) || null }; }) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit });
+  const gitSource = mergedSrc ? (mergedSrc.source ? [{ repo: null, ...mergedSrc.source }] : []) : (mergedRawAll.gitSource ?? []);
   const mergedExcluded = (mergedSrc ?? mergedRawAll).excluded ?? new Map(); // usa-54: sha -> reason, for the ledger re-fold
   const unitSquad = (u) => u.squad ?? laneTeams.get(u.lane) ?? null;
   const mergedRaw = squad ? mergedRawAll.filter((u) => unitSquad(u) === squad) : mergedRawAll;
@@ -6344,7 +6382,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const { spawnHygiene, templateDrift } = yield* usageLogSignalsSteps(home, { sinceMs: now() - 7 * 86400_000, squad }); // idea-2743: same 7d window as the rest of routing health
   yield;
   const result = {
-    squad, squads, autonomy,
+    squad, squads, autonomy, gitSource,
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
     providers,
     planScores,
@@ -6559,6 +6597,10 @@ export function usageToMarkdown(u) {
   lines.push(`- turns: ${t.turns ?? 0}`);
   lines.push(`- API-equivalent cost: $${round2(t.costUsd ?? 0)}`);
   lines.push(`- tokens: ${t.inputTokens ?? 0} in / ${t.outputTokens ?? 0} out`);
+  if (Array.isArray(u.gitSource) && u.gitSource.length) {
+    const refs = u.gitSource.filter((g) => g?.sha).map((g) => `${g.repo ? `${g.repo}: ` : ""}${g.ref ?? "HEAD"}@${String(g.sha).slice(0, 12)}${g.locIncomplete ? " (LOC incomplete)" : ""}`);
+    if (refs.length) lines.push(`- git refs: ${refs.join("; ")}`);
+  }
   if (u[EXPORT_SCOPE]) lines.push("", TOTALS_NOTE, HISTORICAL_EXPORT_NOTE);
   if (u.ledgerCoverage?.hasGap) {
     lines.push("", "## Coverage gaps");

@@ -521,3 +521,34 @@ test("an unchanged packed-refs file is read once, a changed one is read again", 
     assert.equal(reads, 2);
   } finally { fs.readFileSync = real; syncBuiltinESMExports(); }
 });
+
+test("idea-2787/2671/2681: detached HEAD still follows origin/master, and getUsage/usageToMarkdown expose git ref+sha", async () => {
+  const repo = mkRepo();
+  const home = tmp();
+  await withRoot(repo, async () => {
+    const old = g(repo, "rev-parse", "HEAD");
+    addMerge(repo);
+    const tip = g(repo, "rev-parse", "HEAD");
+    g(repo, "update-ref", "refs/remotes/origin/master", tip);
+    g(repo, "checkout", "-q", "--detach", old);
+
+    assert.equal(typeof catalog.readIntegrationRefFs, "function", "readIntegrationRefFs exported");
+    assert.deepEqual(catalog.readIntegrationRefFs(repo), { ref: "refs/remotes/origin/master", sha: tip });
+    assert.equal(readPushedTipFs(repo), tip, "detached HEAD still resolves refs/remotes/origin/master");
+
+    clearUsageCache();
+    await hooks.warm(home, () => 30_000_000);
+    const u = catalog.getUsage({ home, now: () => 30_000_000, usageReview: { suppressSchedule: true } });
+    assert.equal(u.merged.units.length, 2, "merge on origin/master counted even on detached stale HEAD");
+    assert.ok(Array.isArray(u.gitSource) && u.gitSource.length >= 1, "gitSource exposed on usage");
+    const src = u.gitSource[0];
+    assert.equal(src.ref, "refs/remotes/origin/master");
+    assert.equal(src.sha, tip);
+    assert.equal(src.headSha, old);
+    assert.equal(src.pushedTip, tip);
+    assert.equal(src.locIncomplete, false);
+
+    const md = catalog.usageToMarkdown(u);
+    assert.match(md, new RegExp(`refs/remotes/origin/master@${tip.slice(0, 12)}`));
+  });
+});
