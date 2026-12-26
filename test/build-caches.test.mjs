@@ -104,6 +104,13 @@ test("vs remote --build-clone --sh: refuses a folder with no .git before any git
   assert.ok(!sh.includes("mkdir"), sh);
 });
 
+test("idea-2185: vs remote --build-clone --ps checks .git before changing dir and never creates an empty clone dir", () => {
+  const ps = buildPsWrapper("cargo build", { pidFileName: "p.pid", buildProject: "drat", buildRef: "main" });
+  assert.ok(!ps.includes("New-Item"), ps);
+  assert.ok(ps.indexOf("Test-Path -LiteralPath (Join-Path $env:VS_BUILD_CLONE '.git')") < ps.indexOf("Set-Location -LiteralPath $env:VS_BUILD_CLONE"), ps);
+  assert.ok(ps.indexOf("Test-Path -LiteralPath (Join-Path $env:VS_BUILD_CLONE '.git')") < ps.indexOf("git fetch"), ps);
+});
+
 test("vs remote --build-clone --ref <hex>: origin's branch of that name wins over reading it as a sha (ps and sh)", () => {
   const branch = "refs/remotes/origin/cafe1234";
   const ps = buildPsWrapper("cargo build", { pidFileName: "p.pid", buildProject: "drat", buildRef: "cafe1234" });

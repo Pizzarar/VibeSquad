@@ -439,8 +439,6 @@ function psBuildCloneLines(project) {
     `$__vsCache = Join-Path (Join-Path $env:USERPROFILE 'vs-cache') '${p}'`,
     "$env:VS_BUILD_CLONE = Join-Path $__vsCache 'clone'",
     "$env:CARGO_TARGET_DIR = Join-Path $__vsCache 'cargo-target'",
-    "New-Item -ItemType Directory -Force -Path $env:VS_BUILD_CLONE | Out-Null",
-    "Set-Location -LiteralPath $env:VS_BUILD_CLONE",
   ];
 }
 
@@ -453,6 +451,7 @@ function psBuildCheckoutLines(ref) {
     : [];
   return [
     "if (-not (Test-Path -LiteralPath (Join-Path $env:VS_BUILD_CLONE '.git'))) { [Console]::Error.WriteLine(\"vs remote: no git clone at $env:VS_BUILD_CLONE; clone it there once with a plain vs remote call\"); exit 2 }",
+    "Set-Location -LiteralPath $env:VS_BUILD_CLONE",
     ...git("fetch --quiet --prune origin"),
     ...pick,
     ...git(`checkout --quiet --force --detach ${commit ? "$__vsRef" : `'${branch}'`}`),
