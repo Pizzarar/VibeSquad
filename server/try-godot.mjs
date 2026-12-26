@@ -33,6 +33,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -50,10 +51,19 @@ const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
 const SYSTEMCTL_PATH = "/usr/bin/systemctl";
 const SANDBOX_WORK = "/work";
 const SANDBOX_HOME = "/vs-home";
+const SANDBOX_SCRATCH = "/vs-scratch";
+const SANDBOX_SRC = "/vs-src";
+const SANDBOX_DRIVER = "/vs-driver.sh";
 const SANDBOX_ENGINE = "/opt/godot/engine";
 const SANDBOX_TPL_DIR = "/opt/godot/templates";
 const SANDBOX_TPL_RELEASE = `${SANDBOX_TPL_DIR}/web_nothreads_release.zip`;
 const SANDBOX_TPL_DEBUG = `${SANDBOX_TPL_DIR}/web_nothreads_debug.zip`;
+const DISK_LIMIT_MESSAGE = "The build used too much disk space and was stopped.";
+const DISK_CHECK_FAILED_MESSAGE = "The build was stopped because its disk-space check could not verify running processes.";
+const OUTPUT_TOO_LARGE_PREFIX = "The built game is larger than the ";
+const MAX_DRIVER_HEADER_BYTES = 64;
+const TAR_BLOCK_BYTES = 512;
+const TMPFS_MAGIC = 0x01021994;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const CAPTURE_EDGE_BYTES = 64 * 1024;
 // Caps chosen with generous headroom from a measured real headless import + web export (~29.5 s total):
@@ -774,7 +784,711 @@ function assertBwrapAvailable(bwrapPath) {
 }
 
 const systemdProbeCache = new Map();
+const bwrapTmpfsProbeCache = new Map();
 let warnedNoSystemd = false;
+let warnedNoTmpfsScratch = false;
+
+/** Probe whether bubblewrap supports unprivileged --size --tmpfs, --ro-bind-data, and basic /usr/bin tools. */
+export function canUseBwrapTmpfsSize(bwrapPath = BWRAP_PATH) {
+  if (process.platform !== "linux" || !bwrapPath) return false;
+  if (bwrapTmpfsProbeCache.has(bwrapPath)) return bwrapTmpfsProbeCache.get(bwrapPath);
+  let ok = false;
+  try {
+    const st = statSync(bwrapPath);
+    if (st.isFile()) {
+      accessSync(bwrapPath, FS.X_OK);
+      const usrReal = realpathSync("/usr");
+      const probeArgs = [
+        "--unshare-all", "--unshare-user", "--disable-userns",
+        "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+        "--proc", "/proc", "--dev", "/dev",
+        "--ro-bind", usrReal, "/usr",
+      ];
+      for (const [link, target] of [
+        ["/bin", "usr/bin"],
+        ["/sbin", "usr/sbin"],
+        ["/lib", "usr/lib"],
+        ["/lib64", "usr/lib64"],
+      ]) {
+        if (existsSync(join(usrReal, target.slice(4)))) probeArgs.push("--symlink", target, link);
+      }
+      probeArgs.push(
+        "--size", "65536", "--tmpfs", SANDBOX_SCRATCH,
+        "--", "/usr/bin/sh", "-c", "test -x /usr/bin/cp && test -x /usr/bin/tar && test -x /usr/bin/mkdir && test -x /usr/bin/chmod",
+      );
+      const r = spawnSync(bwrapPath, probeArgs, { env: {}, stdio: "ignore", timeout: 5000 });
+      ok = r.status === 0;
+    }
+  } catch {
+    ok = false;
+  }
+  bwrapTmpfsProbeCache.set(bwrapPath, ok);
+  if (!ok && !warnedNoTmpfsScratch) {
+    warnedNoTmpfsScratch = true;
+    console.warn("[vibesquad] bwrap --size --tmpfs is not available; falling back to /proc disk-cap walk.");
+  }
+  return ok;
+}
+
+function buildTmpfsDriverScript() {
+  return [
+    "#!/bin/sh",
+    "set -u",
+    'ENGINE="$1"',
+    'OUT_DIR="$2"',
+    'PRESET="$3"',
+    'EXPORT_HTML="$4"',
+    'export PATH="/usr/bin:/bin"',
+    `export HOME="${SANDBOX_HOME}"`,
+    'export TMPDIR="/tmp"',
+    'export TEMP="/tmp"',
+    'export TMP="/tmp"',
+    `export XDG_DATA_HOME="${SANDBOX_HOME}/.local/share"`,
+    `export XDG_CONFIG_HOME="${SANDBOX_HOME}/.config"`,
+    `export XDG_CACHE_HOME="${SANDBOX_HOME}/.cache"`,
+    'export CI="1"',
+    'export LANG="C.UTF-8"',
+    `mkdir -p "${SANDBOX_SCRATCH}/work" "${SANDBOX_SCRATCH}/home/.local/share" "${SANDBOX_SCRATCH}/home/.config" "${SANDBOX_SCRATCH}/home/.cache" || { printf "ERR:disk\\n" >&5; exit 94; }`,
+    `cp_err=$(cp -r --no-dereference --preserve=mode,timestamps "${SANDBOX_SRC}/." "${SANDBOX_SCRATCH}/work/" 2>&1)`,
+    "cp_rc=$?",
+    'if [ "$cp_rc" -ne 0 ]; then',
+    '  case "$cp_err" in',
+    '    *"No space left on device"*) printf "ERR:disk\\n" >&5; exit 94 ;;',
+    '    *) printf "ERR:stage\\n" >&5; exit 95 ;;',
+    "  esac",
+    "fi",
+    `chmod u+rwx "${SANDBOX_SCRATCH}/work" 2>/dev/null || true`,
+    `cd "${SANDBOX_WORK}" || { printf "ERR:stage\\n" >&5; exit 95; }`,
+    '"$ENGINE" --headless --path . --import 5>&- 6>&- 7>&-',
+    "imp_rc=$?",
+    'if [ "$imp_rc" -ne 0 ]; then',
+    '  printf "ERR:import\\n" >&5',
+    '  exit "$imp_rc"',
+    "fi",
+    '"$ENGINE" --headless --path . --export-release "$PRESET" "$EXPORT_HTML" >&6 2>&7 5>&- 6>&- 7>&-',
+    "exp_rc=$?",
+    'if [ "$exp_rc" -ne 0 ]; then',
+    '  printf "ERR:export\\n" >&5',
+    '  exit "$exp_rc"',
+    "fi",
+    'if [ ! -d "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then',
+    '  printf "ERR:output_missing\\n" >&5',
+    "  exit 96",
+    "fi",
+    'printf "OK\\n" >&5',
+    'tar -C "$OUT_DIR" --format=ustar -cf - . >&5 5>&- 6>&- 7>&-',
+    "exit $?",
+    "",
+  ].join("\n");
+}
+
+function buildBwrapTmpfsArgs({
+  cwdReal,
+  engineReal,
+  releaseTplReal,
+  debugTplReal,
+  outputDirRel,
+  presetName,
+  exportHtmlRel,
+  tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
+}) {
+  const args = [
+    "--unshare-all",
+    "--unshare-user",
+    "--disable-userns",
+    "--die-with-parent",
+    "--new-session",
+    "--cap-drop", "ALL",
+    "--clearenv",
+    "--proc", "/proc",
+    "--dev", "/dev",
+    "--size", String(tmpfsBytes),
+    "--tmpfs", "/tmp",
+    "--size", String(maxScratchBytes),
+    "--tmpfs", SANDBOX_SCRATCH,
+    "--symlink", `${SANDBOX_SCRATCH}/work`, SANDBOX_WORK,
+    "--symlink", `${SANDBOX_SCRATCH}/home`, SANDBOX_HOME,
+  ];
+
+  const usrReal = assertNonSymlinkEntry("/usr", "dir", "/usr");
+  args.push("--ro-bind", usrReal, "/usr");
+  for (const [link, target] of [
+    ["/bin", "usr/bin"],
+    ["/sbin", "usr/sbin"],
+    ["/lib", "usr/lib"],
+    ["/lib64", "usr/lib64"],
+  ]) {
+    if (existsSync(join(usrReal, target.slice(4)))) {
+      args.push("--symlink", target, link);
+    }
+  }
+  for (const [sysPath, kind] of [
+    ["/etc/ld.so.cache", "file"],
+    ["/etc/fonts", "dir"],
+  ]) {
+    let st = null;
+    try { st = lstatSync(sysPath); } catch { continue; }
+    if (st.isSymbolicLink()) {
+      throw new PreviewError("UNSAFE_SCRATCH", `${sysPath} must not be a symlink.`);
+    }
+    if ((kind === "file" && st.isFile()) || (kind === "dir" && st.isDirectory())) {
+      args.push("--ro-bind", realpathSync(sysPath), sysPath);
+    }
+  }
+
+  args.push(
+    "--dir", "/opt/godot",
+    "--dir", SANDBOX_TPL_DIR,
+    "--ro-bind", engineReal, SANDBOX_ENGINE,
+    "--ro-bind", releaseTplReal, SANDBOX_TPL_RELEASE,
+    "--ro-bind", debugTplReal, SANDBOX_TPL_DEBUG,
+    "--ro-bind", cwdReal, SANDBOX_SRC,
+    "--ro-bind-data", "3", SANDBOX_DRIVER,
+  );
+
+  // Mask .git on the read-only source mount so neither history/hooks nor host worktree pointer is exposed.
+  let maskGitFile = false;
+  const gitEntry = join(cwdReal, ".git");
+  let gitStat = null;
+  try { gitStat = lstatSync(gitEntry); } catch { /* no .git */ }
+  if (gitStat) {
+    if (gitStat.isSymbolicLink()) {
+      throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
+    }
+    if (gitStat.isDirectory()) {
+      args.push("--size", "65536", "--tmpfs", `${SANDBOX_SRC}/.git`);
+    } else if (gitStat.isFile()) {
+      args.push("--ro-bind-data", "4", `${SANDBOX_SRC}/.git`);
+      maskGitFile = true;
+    }
+  }
+
+  args.push(
+    "--chdir", SANDBOX_SCRATCH,
+    "--",
+    "/usr/bin/sh",
+    SANDBOX_DRIVER,
+    SANDBOX_ENGINE,
+    outputDirRel.replace(/\\/g, "/"),
+    presetName,
+    exportHtmlRel,
+  );
+
+  return { args, maskGitFile };
+}
+
+function parseTarString(buf, start, len) {
+  const slice = buf.subarray(start, start + len);
+  const nul = slice.indexOf(0);
+  return slice.subarray(0, nul === -1 ? len : nul).toString("utf8");
+}
+
+function parseTarOctal(buf, start, len) {
+  const s = parseTarString(buf, start, len).trim();
+  if (!s) return 0;
+  if (!/^[0-7]+$/.test(s)) return null;
+  return parseInt(s, 8);
+}
+
+function isValidTarChecksum(header) {
+  const expected = parseTarOctal(header, 148, 8);
+  if (expected === null) return false;
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+    const b = i >= 148 && i < 156 ? 0x20 : header[i];
+    unsignedSum += b;
+    signedSum += b >= 128 ? b - 256 : b;
+  }
+  return unsignedSum === expected || signedSum === expected;
+}
+
+function sanitizeTarEntryPath(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.includes("\0") || rawPath.includes("\\")) return null;
+  if (rawPath.startsWith("/")) return null;
+  let p = rawPath.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!p || p === ".") return ".";
+  const parts = p.split("/");
+  const clean = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    clean.push(part);
+  }
+  return clean.length ? clean.join("/") : ".";
+}
+
+function ensureSafeSubdir(rootReal, relPath) {
+  if (!relPath || relPath === ".") return rootReal;
+  let cur = rootReal;
+  for (const part of relPath.split("/")) {
+    const next = join(cur, part);
+    let st = null;
+    try { st = lstatSync(next); } catch { /* create */ }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error("TAR_UNSAFE_PATH");
+      }
+    } else {
+      mkdirSync(next, { mode: 0o755 });
+    }
+    cur = next;
+  }
+  const real = realpathSync(cur);
+  if (real !== rootReal && !real.startsWith(rootReal + sep)) {
+    throw new Error("TAR_UNSAFE_PATH");
+  }
+  return real;
+}
+
+/**
+ * Pure-JS streaming bounded ustar extractor for sandbox output (fd 5).
+ * Reads a newline-terminated status header first; only extracts entries into `stageDir` when status is `"OK"`.
+ * Strictly enforces `maxOutputBytes` on total regular-file bytes (plus a bounded archive-overhead cap),
+ * skips symlinks/hardlinks/devices/FIFOs without creating them, refuses path traversal or duplicate files,
+ * and writes files with O_CREAT|O_EXCL|O_NOFOLLOW.
+ */
+export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
+  const stageReal = realpathSync(stageDir);
+  const maxStreamBytes = maxOutputBytes + Math.max(256 * 1024, Math.min(64 * 1024 * 1024, Math.ceil(maxOutputBytes * 0.25) + 256 * 1024));
+  let headerDone = false;
+  let status = null;
+  let headerBuf = Buffer.alloc(0);
+  let buf = Buffer.alloc(0);
+  let streamBytes = 0;
+  let fileBytes = 0;
+  let curFd = null;
+  let curRemaining = 0;
+  let curPad = 0;
+  let skipRemaining = 0;
+  let tarError = null;
+  let outputTooLarge = false;
+  let eof = false;
+  const seenFiles = new Set();
+
+  const closeCurrentFile = () => {
+    if (curFd !== null) {
+      try { closeSync(curFd); } catch {}
+      curFd = null;
+    }
+  };
+
+  const fail = (err, tooLarge = false) => {
+    closeCurrentFile();
+    if (tooLarge) outputTooLarge = true;
+    if (!tarError) tarError = err;
+  };
+
+  const processTar = () => {
+    while (!tarError && !eof) {
+      if (curRemaining > 0) {
+        if (buf.length === 0) return;
+        const take = Math.min(curRemaining, buf.length);
+        const chunk = buf.subarray(0, take);
+        buf = buf.subarray(take);
+        if (curFd !== null) {
+          try {
+            let off = 0;
+            while (off < chunk.length) {
+              off += writeSync(curFd, chunk, off, chunk.length - off);
+            }
+          } catch (err) {
+            return fail(err);
+          }
+        }
+        curRemaining -= take;
+        if (curRemaining === 0) closeCurrentFile();
+        continue;
+      }
+      if (curPad > 0) {
+        if (buf.length === 0) return;
+        const take = Math.min(curPad, buf.length);
+        buf = buf.subarray(take);
+        curPad -= take;
+        continue;
+      }
+      if (skipRemaining > 0) {
+        if (buf.length === 0) return;
+        const take = Math.min(skipRemaining, buf.length);
+        buf = buf.subarray(take);
+        skipRemaining -= take;
+        continue;
+      }
+      if (buf.length < TAR_BLOCK_BYTES) return;
+      const block = buf.subarray(0, TAR_BLOCK_BYTES);
+      buf = buf.subarray(TAR_BLOCK_BYTES);
+
+      // Zero block signals end of tar archive.
+      if (block.every((b) => b === 0)) {
+        eof = true;
+        return;
+      }
+      if (!isValidTarChecksum(block)) {
+        return fail(new Error("TAR_BAD_CHECKSUM"));
+      }
+      const size = parseTarOctal(block, 124, 12);
+      if (size === null || size < 0) {
+        return fail(new Error("TAR_BAD_SIZE"));
+      }
+      const typeFlag = block[156] === 0 ? "0" : String.fromCharCode(block[156]);
+      const rawName = parseTarString(block, 0, 100);
+      const rawPrefix = parseTarString(block, 345, 155);
+      const combined = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+      const pad = (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES;
+
+      if (typeFlag === "5") {
+        const rel = sanitizeTarEntryPath(combined);
+        if (rel === null) return fail(new Error("TAR_UNSAFE_PATH"));
+        try { ensureSafeSubdir(stageReal, rel); } catch (err) { return fail(err); }
+        skipRemaining = size + pad;
+        continue;
+      }
+      if (typeFlag === "0") {
+        const rel = sanitizeTarEntryPath(combined);
+        if (rel === null || rel === ".") return fail(new Error("TAR_UNSAFE_PATH"));
+        if (seenFiles.has(rel)) return fail(new Error("TAR_DUPLICATE_FILE"));
+        seenFiles.add(rel);
+        fileBytes += size;
+        if (fileBytes > maxOutputBytes) {
+          return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+        }
+        try {
+          const parentRel = posix.dirname(rel);
+          const parentDir = ensureSafeSubdir(stageReal, parentRel === "." ? "." : parentRel);
+          const dest = join(parentDir, posix.basename(rel));
+          const flags = FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0);
+          curFd = openSync(dest, flags, 0o644);
+        } catch (err) {
+          return fail(err);
+        }
+        curRemaining = size;
+        curPad = pad;
+        if (curRemaining === 0) closeCurrentFile();
+        continue;
+      }
+      // Skip symlinks ('2'), hardlinks ('1'), devices ('3','4'), FIFOs ('6'), PAX/GNU headers ('x','g','L','K')
+      // without creating anything on the host filesystem.
+      skipRemaining = size + pad;
+    }
+  };
+
+  return {
+    get status() { return status; },
+    get tarError() { return tarError; },
+    get outputTooLarge() { return outputTooLarge; },
+    get fileBytes() { return fileBytes; },
+    get shouldAbort() { return outputTooLarge || (headerDone && status === "OK" && tarError !== null); },
+    push(chunk) {
+      if (tarError) return;
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (data.length === 0) return;
+      if (!headerDone) {
+        const nl = data.indexOf(0x0a);
+        if (nl === -1) {
+          headerBuf = Buffer.concat([headerBuf, data]);
+          if (headerBuf.length > MAX_DRIVER_HEADER_BYTES) {
+            fail(new Error("BAD_DRIVER_HEADER"));
+          }
+          return;
+        }
+        const before = data.subarray(0, nl);
+        if (headerBuf.length + before.length > MAX_DRIVER_HEADER_BYTES) {
+          return fail(new Error("BAD_DRIVER_HEADER"));
+        }
+        status = Buffer.concat([headerBuf, before]).toString("utf8").trim();
+        headerDone = true;
+        headerBuf = Buffer.alloc(0);
+        const rest = data.subarray(nl + 1);
+        if (status !== "OK" || rest.length === 0) return;
+        streamBytes += rest.length;
+        if (streamBytes > maxStreamBytes) return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+        buf = Buffer.concat([buf, rest]);
+        processTar();
+        return;
+      }
+      if (status !== "OK") return;
+      streamBytes += data.length;
+      if (streamBytes > maxStreamBytes) return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+      buf = buf.length === 0 ? data : Buffer.concat([buf, data]);
+      processTar();
+    },
+    finish() {
+      if (status === "OK" && !tarError && (curRemaining > 0 || curPad > 0 || skipRemaining > 0 || (buf.length > 0 && !eof))) {
+        fail(new Error("TAR_TRUNCATED"));
+      }
+      closeCurrentFile();
+    },
+  };
+}
+
+function findDirectChildPid(parentPid) {
+  if (process.platform !== "linux" || !Number.isInteger(parentPid) || parentPid <= 1) return null;
+  let entries;
+  try { entries = readdirSync("/proc"); } catch { return null; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const res = readProcStatDetailed(pid);
+    if (res.ok && res.stat.ppid === parentPid) return pid;
+  }
+  return null;
+}
+
+function isTmpfsFullForSandbox(rootPid, maxScratchBytes, cachedInnerPid) {
+  let innerPid = cachedInnerPid;
+  if (innerPid) {
+    try {
+      const sf = statfsSync(`/proc/${innerPid}/root${SANDBOX_SCRATCH}`);
+      const totalBytes = sf.blocks * sf.bsize;
+      if (sf.type === TMPFS_MAGIC && sf.blocks > 0 && totalBytes >= maxScratchBytes && sf.bfree === 0) {
+        return { full: true, innerPid };
+      }
+      return { full: false, innerPid };
+    } catch {
+      innerPid = null;
+    }
+  }
+  // bwrap may have 1 or 2 process hops (systemd-run -> bwrap -> inner init).
+  const queue = [rootPid];
+  const seen = new Set();
+  let hops = 0;
+  while (queue.length > 0 && hops < 6) {
+    const pid = queue.shift();
+    if (!pid || seen.has(pid)) continue;
+    seen.add(pid);
+    hops += 1;
+    try {
+      const sf = statfsSync(`/proc/${pid}/root${SANDBOX_SCRATCH}`);
+      const totalBytes = sf.blocks * sf.bsize;
+      if (sf.type === TMPFS_MAGIC && sf.blocks > 0 && totalBytes >= maxScratchBytes) {
+        return { full: sf.bfree === 0, innerPid: pid };
+      }
+    } catch { /* try child */ }
+    const childPid = findDirectChildPid(pid);
+    if (childPid && !seen.has(childPid)) queue.push(childPid);
+  }
+  return { full: false, innerPid: null };
+}
+
+function looksLikeNoSpaceError(text) {
+  return /No space left on device|\bENOSPC\b/i.test(String(text ?? ""));
+}
+
+/**
+ * Run both Godot import and export inside a single bubblewrap invocation whose /work, /vs-home, and /tmp
+ * are all kernel-size-bounded tmpfs mounts (zero writable host filesystem mounts inside the sandbox).
+ * Unlinked fds, SCM_RIGHTS, io_uring fixed files, fallocate -n, deleted mmaps, and PR_SET_DUMPABLE=0
+ * are all enforced directly by the kernel tmpfs size limit.
+ */
+function runGodotInBwrapTmpfs({
+  bwrapPath = BWRAP_PATH,
+  systemdRunPath = SYSTEMD_RUN_PATH,
+  systemctlPath = SYSTEMCTL_PATH,
+  cwdReal,
+  stageDir,
+  outputDirRel,
+  presetName,
+  exportHtmlRel,
+  engineReal,
+  releaseTplReal,
+  debugTplReal,
+  timeoutMs,
+  signal,
+  captureEdgeBytes = CAPTURE_EDGE_BYTES,
+  memoryMax = DEFAULT_MEMORY_MAX,
+  tasksMax = DEFAULT_TASKS_MAX,
+  tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+  diskCheckIntervalMs = DEFAULT_DISK_CHECK_INTERVAL_MS,
+}) {
+  assertBwrapAvailable(bwrapPath);
+  const { args: bwrapArgs, maskGitFile } = buildBwrapTmpfsArgs({
+    cwdReal,
+    engineReal,
+    releaseTplReal,
+    debugTplReal,
+    outputDirRel,
+    presetName,
+    exportHtmlRel,
+    tmpfsBytes,
+    maxScratchBytes,
+  });
+
+  const cwdScanInit = scanDirectoryBytes(cwdReal, { skipGitDir: true });
+  if (cwdScanInit.unreadable > 0 || cwdScanInit.bytes > maxScratchBytes) {
+    return Promise.resolve({
+      code: null, signal: null, timedOut: false, cancelled: false,
+      diskExceeded: true, diskCheckFailed: false, bwrapFailed: false,
+      outputTooLarge: false, driverStatus: "ERR:disk", tarError: null,
+      importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
+    });
+  }
+
+  const useScope = canUseSystemdScope(systemdRunPath);
+  const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
+  const spawnBin = useScope ? systemdRunPath : bwrapPath;
+  const spawnArgs = useScope
+    ? [
+      "--user", "--scope", "--quiet", "--collect",
+      `--unit=${unitName}`,
+      "-p", `MemoryMax=${memoryMax}`,
+      "-p", "MemorySwapMax=0",
+      "-p", `TasksMax=${tasksMax}`,
+      "--",
+      bwrapPath,
+      ...bwrapArgs,
+    ]
+    : bwrapArgs;
+  const spawnEnv = useScope ? systemdHostEnv() : {};
+
+  return new Promise((resolveRun) => {
+    if (signal?.aborted) {
+      return resolveRun({
+        code: null, signal: null, timedOut: false, cancelled: true,
+        diskExceeded: false, diskCheckFailed: false, bwrapFailed: false,
+        outputTooLarge: false, driverStatus: null, tarError: null,
+        importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
+      });
+    }
+    const stdio = ["ignore", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe"];
+    let child;
+    try {
+      child = spawn(spawnBin, spawnArgs, {
+        cwd: cwdReal,
+        env: spawnEnv,
+        stdio,
+        shell: false,
+      });
+    } catch {
+      return resolveRun({
+        code: null, signal: null, timedOut: false, cancelled: false,
+        diskExceeded: false, diskCheckFailed: false, bwrapFailed: true,
+        outputTooLarge: false, driverStatus: null, tarError: null,
+        importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
+      });
+    }
+
+    child.stdio[3].on("error", () => {});
+    child.stdio[4].on("error", () => {});
+    try { child.stdio[3].end(buildTmpfsDriverScript()); } catch {}
+    try { child.stdio[4].end(""); } catch {}
+
+    const impOutCap = createHeadTailCapture(captureEdgeBytes);
+    const impErrCap = createHeadTailCapture(captureEdgeBytes);
+    const expOutCap = createHeadTailCapture(captureEdgeBytes);
+    const expErrCap = createHeadTailCapture(captureEdgeBytes);
+    const extractor = createBoundedTarExtractor(stageDir, maxOutputBytes);
+
+    child.stdout?.on("data", (chunk) => impOutCap.push(chunk));
+    child.stderr?.on("data", (chunk) => impErrCap.push(chunk));
+    child.stdio[6]?.on("data", (chunk) => expOutCap.push(chunk));
+    child.stdio[7]?.on("data", (chunk) => expErrCap.push(chunk));
+    child.stdio[6]?.on("error", () => {});
+    child.stdio[7]?.on("error", () => {});
+
+    let timedOut = false;
+    let cancelled = false;
+    let diskExceeded = false;
+    let spawnError = false;
+    let exited = false;
+    let done = false;
+    let cachedInnerPid = null;
+
+    const killSandbox = () => {
+      if (!exited && child.pid) {
+        try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      if (unitName && !exited) {
+        try {
+          const killer = spawn(systemctlPath, ["--user", "kill", "-s", "SIGKILL", `${unitName}.scope`], {
+            env: systemdHostEnv(),
+            stdio: "ignore",
+            shell: false,
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch { /* best effort alongside PID kill */ }
+      }
+    };
+
+    child.stdio[5]?.on("error", () => {});
+    child.stdio[5]?.on("data", (chunk) => {
+      extractor.push(chunk);
+      if (extractor.shouldAbort && !done) {
+        killSandbox();
+      }
+    });
+
+    const closed = new Promise((r) => child.once("close", r));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killSandbox();
+    }, timeoutMs);
+    const diskTimer = setInterval(() => {
+      if (done || diskExceeded || !child.pid) return;
+      const check = isTmpfsFullForSandbox(child.pid, maxScratchBytes, cachedInnerPid);
+      cachedInnerPid = check.innerPid;
+      if (check.full) {
+        diskExceeded = true;
+        killSandbox();
+      }
+    }, Math.max(50, diskCheckIntervalMs));
+    diskTimer.unref?.();
+    const onAbort = () => {
+      cancelled = true;
+      killSandbox();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const finish = async (code, exitSignal) => {
+      if (done) return;
+      done = true;
+      exited = true;
+      clearTimeout(timer);
+      clearInterval(diskTimer);
+      signal?.removeEventListener("abort", onAbort);
+      await closed;
+      extractor.finish();
+      const importStdout = impOutCap.toString();
+      const importStderr = impErrCap.toString();
+      const exportStdout = expOutCap.toString();
+      const exportStderr = expErrCap.toString();
+      const driverStatus = extractor.status;
+      if (!diskExceeded && code !== 0 && !timedOut && !cancelled) {
+        if (driverStatus === "ERR:disk" || looksLikeNoSpaceError(importStderr) || looksLikeNoSpaceError(exportStderr)) {
+          diskExceeded = true;
+        }
+      }
+      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && !diskExceeded && !extractor.outputTooLarge && /^bwrap:\s/m.test(importStderr));
+      resolveRun({
+        code,
+        signal: exitSignal,
+        timedOut,
+        cancelled,
+        diskExceeded,
+        diskCheckFailed: false,
+        bwrapFailed,
+        outputTooLarge: extractor.outputTooLarge,
+        driverStatus,
+        tarError: extractor.tarError,
+        importStdout,
+        importStderr,
+        exportStdout,
+        exportStderr,
+      });
+    };
+
+    child.once("error", () => {
+      spawnError = true;
+      void finish(null, null);
+    });
+    child.once("exit", (code, exitSignal) => {
+      void finish(code, exitSignal);
+    });
+  });
+}
 
 function systemdHostEnv() {
   const env = { PATH: "/usr/bin:/bin" };
@@ -844,9 +1558,10 @@ function runGodotInBwrap({
     homeScanInit.unreadable > 0 ||
     cwdScanInit.bytes + homeScanInit.bytes > maxScratchBytes
   ) {
-    return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, bwrapFailed: false, stdout: "", stderr: "" });
+    return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, diskCheckFailed: false, bwrapFailed: false, stdout: "", stderr: "" });
   }
-  const allowedDevs = statDevSet([cwdReal, homeReal]);
+  const devInfo = resolveAllowedDevs([cwdReal, homeReal]);
+  const allowedDevs = devInfo.devs;
 
   const useScope = canUseSystemdScope(systemdRunPath);
   const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
@@ -868,7 +1583,7 @@ function runGodotInBwrap({
 
   return new Promise((resolveRun) => {
     if (signal?.aborted) {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, diskExceeded: false, bwrapFailed: false, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, diskExceeded: false, diskCheckFailed: false, bwrapFailed: false, stdout: "", stderr: "" });
     }
     const stdio = maskGitFile ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
     let child;
@@ -880,7 +1595,7 @@ function runGodotInBwrap({
         shell: false,
       });
     } catch {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, bwrapFailed: true, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, diskCheckFailed: false, bwrapFailed: true, stdout: "", stderr: "" });
     }
     let childStartTime = null;
     let initialProcFailed = false;
@@ -905,6 +1620,7 @@ function runGodotInBwrap({
     let timedOut = false;
     let cancelled = false;
     let diskExceeded = false;
+    let diskCheckFailed = false;
     let spawnError = false;
     let exited = false;
     let done = false;
@@ -932,7 +1648,7 @@ function runGodotInBwrap({
       killSandbox();
     }, timeoutMs);
     const diskTimer = setInterval(() => {
-      if (done || diskExceeded) return;
+      if (done || diskExceeded || diskCheckFailed) return;
       const cwdScan = scanDirectoryBytes(cwdReal, { skipGitDir: true });
       const homeScan = scanDirectoryBytes(homeReal);
       let deletedScan = { bytes: 0, unreadable: 0 };
@@ -942,13 +1658,15 @@ function runGodotInBwrap({
             deletedScan = { bytes: 0, unreadable: 1 };
           }
         } else {
-          deletedScan = scanSandboxDeletedBytes(child.pid, childStartTime, allowedDevs);
+          deletedScan = scanSandboxDeletedBytes(child.pid, childStartTime, allowedDevs, { btrfsDevInfo: devInfo.btrfsDevInfo });
         }
       }
-      if (
+      if (deletedScan.unreadable > 0) {
+        diskCheckFailed = true;
+        killSandbox();
+      } else if (
         cwdScan.unreadable > 0 ||
         homeScan.unreadable > 0 ||
-        deletedScan.unreadable > 0 ||
         cwdScan.bytes + homeScan.bytes + deletedScan.bytes > maxScratchBytes
       ) {
         diskExceeded = true;
@@ -973,8 +1691,8 @@ function runGodotInBwrap({
       await closed;
       const stdout = outCap.toString();
       const stderr = errCap.toString();
-      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && !diskExceeded && /^bwrap:\s/m.test(stderr));
-      resolveRun({ code, signal: exitSignal, timedOut, cancelled, diskExceeded, bwrapFailed, stdout, stderr });
+      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && !diskExceeded && !diskCheckFailed && /^bwrap:\s/m.test(stderr));
+      resolveRun({ code, signal: exitSignal, timedOut, cancelled, diskExceeded, diskCheckFailed, bwrapFailed, stdout, stderr });
     };
 
     child.once("error", () => {
@@ -985,7 +1703,7 @@ function runGodotInBwrap({
       void finish(code, exitSignal);
     });
     if (initialProcFailed) {
-      diskExceeded = true;
+      diskCheckFailed = true;
       killSandbox();
     }
   });
@@ -1061,12 +1779,91 @@ function isPidLiveNonZombie(pid, opts) {
   return !stRes.gone;
 }
 
-function statDevSet(dirs) {
-  const devs = new Set();
-  for (const dir of dirs) {
-    try { devs.add(statSync(dir).dev); } catch { /* ignore */ }
+function unescapeMountPath(raw) {
+  return String(raw ?? "").replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+/** Parse `/proc/self/mountinfo` lines into `{ dev, mountPoint, fsType, source }`. */
+export function parseMountInfo(text) {
+  const entries = [];
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    const sepIdx = line.indexOf(" - ");
+    if (sepIdx === -1) continue;
+    const left = line.slice(0, sepIdx).trim().split(/\s+/);
+    const right = line.slice(sepIdx + 3).trim().split(/\s+/);
+    if (left.length < 5 || right.length < 1) continue;
+    const devMatch = /^(\d+):(\d+)$/.exec(left[2]);
+    if (!devMatch) continue;
+    const dev = linuxMakeDev(Number(devMatch[1]), Number(devMatch[2]));
+    const mountPoint = unescapeMountPath(left[4]);
+    const fsType = right[0];
+    const source = right[1] ?? "";
+    entries.push({ dev, mountPoint, fsType, source });
   }
-  return devs;
+  return entries;
+}
+
+/**
+ * Build the set of device IDs backing `dirs`, including `/proc/self/mountinfo` superblock `s_dev`
+ * entries so btrfs subvolumes (where `stat(2)` reports a per-subvolume `anon_dev` while `/proc/<pid>/maps`
+ * reports `i_sb->s_dev`) and nested subvolume mounts are matched and deduplicated cleanly.
+ */
+export function resolveAllowedDevs(dirs, {
+  mountinfoPath = "/proc/self/mountinfo",
+  mountinfoText = null,
+  readFile = readFileSync,
+  stat = statSync,
+  platform = process.platform,
+} = {}) {
+  const devs = new Set();
+  const btrfsSbDevs = new Set();
+  const devToSb = new Map();
+  let mounts = [];
+  if (mountinfoText !== null) {
+    mounts = parseMountInfo(mountinfoText);
+  } else if (platform === "linux") {
+    try { mounts = parseMountInfo(readFile(mountinfoPath, "utf8")); } catch { mounts = []; }
+  }
+  for (const dir of dirs) {
+    let dirDev = null;
+    try { dirDev = stat(dir).dev; } catch { /* ignore */ }
+    if (dirDev !== null) devs.add(dirDev);
+    if (mounts.length === 0) continue;
+    // Longest matching mountpoint prefix identifies the mount backing `dir`.
+    let best = null;
+    for (const m of mounts) {
+      const mp = m.mountPoint;
+      const matches = mp === "/" || dir === mp || dir.startsWith(mp + "/");
+      if (matches && (!best || mp.length > best.mountPoint.length)) {
+        best = m;
+      }
+    }
+    if (best) {
+      if (best.dev !== 0) devs.add(best.dev);
+      if (best.fsType === "btrfs" && best.dev !== 0) {
+        btrfsSbDevs.add(best.dev);
+        if (dirDev !== null) devToSb.set(dirDev, best.dev);
+      }
+    }
+    // Also include any submounts (e.g. nested btrfs subvolumes) mounted strictly beneath `dir`.
+    for (const m of mounts) {
+      if (m.mountPoint !== dir && m.mountPoint.startsWith(dir + "/")) {
+        if (m.dev !== 0) devs.add(m.dev);
+        let subDev = null;
+        try { subDev = stat(m.mountPoint).dev; } catch { /* ignore */ }
+        if (subDev !== null) devs.add(subDev);
+        if (m.fsType === "btrfs" && m.dev !== 0) {
+          btrfsSbDevs.add(m.dev);
+          if (subDev !== null) devToSb.set(subDev, m.dev);
+        }
+      }
+    }
+  }
+  return {
+    devs,
+    btrfsDevInfo: btrfsSbDevs.size > 0 ? { btrfsSbDevs, devToSb } : null,
+  };
 }
 
 /**
@@ -1170,7 +1967,9 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
   if (pids.length === 0) return { bytes: 0, unreadable };
 
   const fdInodes = new Map();
+  const btrfsFdKeys = new Set();
   const mapInodes = new Map();
+  const btrfsDevInfo = opts.btrfsDevInfo ?? null;
 
   // Pass 1: collect all unlinked open fds across every sandbox PID first so Pass 2 does not
   // falsely fail closed when a deleted mapping in one PID still has an open fd in another PID.
@@ -1206,6 +2005,10 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
         const key = `${st.dev}:${st.ino}`;
         if (!fdInodes.has(key)) {
           fdInodes.set(key, fileDiskBytes(st));
+        }
+        const sbDev = btrfsDevInfo?.devToSb?.get(st.dev);
+        if (sbDev !== undefined) {
+          btrfsFdKeys.add(`${sbDev}:${st.ino}`);
         }
       }
     }
@@ -1244,6 +2047,11 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
           entryBytes = fileDiskBytes(st);
         } catch (err) {
           if (isGoneProcError(err)) continue;
+          // On btrfs, /proc/<pid>/maps reports i_sb->s_dev while stat(fd) reports the subvolume's
+          // anon_dev; avoid falsely failing closed when Pass 1 already observed the open fd on that subvolume.
+          if (btrfsDevInfo?.btrfsSbDevs?.has(dev) && btrfsFdKeys.has(`${dev}:${inodeStr}`)) {
+            continue;
+          }
           // On unprivileged Linux hosts, stat() on /proc/<pid>/map_files/<range> returns EPERM/EACCES
           // due to the kernel capability check (proc_map_files_get_link requires CAP_CHECKPOINT_RESTORE
           // or CAP_SYS_ADMIN), not only inside bwrap's user namespace. Do not trust offset + (end - start)
@@ -1538,9 +2346,21 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
+  const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes >= 0 ? opts.maxOutputBytes : DEFAULT_MAX_OUTPUT_BYTES;
+  const maxGzipFileBytes = Number.isFinite(opts.maxGzipFileBytes) && opts.maxGzipFileBytes >= 0 ? opts.maxGzipFileBytes : DEFAULT_MAX_GZIP_FILE_BYTES;
+  const maxGzipTotalBytes = Number.isFinite(opts.maxGzipTotalBytes) && opts.maxGzipTotalBytes >= 0 ? opts.maxGzipTotalBytes : DEFAULT_MAX_GZIP_TOTAL_BYTES;
+  const gzipConcurrency = Number.isInteger(opts.gzipConcurrency) && opts.gzipConcurrency > 0 ? opts.gzipConcurrency : DEFAULT_GZIP_CONCURRENCY;
+
   // Prepare private HOME outside the preview checkout so a committed .vs-home symlink is never touched.
-  const { homeReal, ownsHome } = prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
+  const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
+  const useTmpfsScratch = opts.useTmpfsScratch !== undefined
+    ? Boolean(opts.useTmpfsScratch)
+    : canUseBwrapTmpfsSize(bwrapPath);
+  const { homeReal, ownsHome } = useTmpfsScratch
+    ? { homeReal: null, ownsHome: false }
+    : prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
   let sandboxRan = false;
+  let stageDir = null;
   try {
     const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
     const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
@@ -1558,7 +2378,6 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
     const timeoutMsg = formatTimeoutMessage(timeoutMs);
     const deadline = Date.now() + timeoutMs;
-    const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
     const systemdRunPath = opts.systemdRunPath !== undefined ? opts.systemdRunPath : SYSTEMD_RUN_PATH;
     const systemctlPath = opts.systemctlPath ?? SYSTEMCTL_PATH;
     const signal = opts.signal ?? ctx?.signal;
@@ -1569,96 +2388,199 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
       memoryMax: opts.memoryMax ?? DEFAULT_MEMORY_MAX,
       tasksMax: Number.isInteger(opts.tasksMax) && opts.tasksMax > 0 ? opts.tasksMax : DEFAULT_TASKS_MAX,
       tmpfsBytes: Number.isFinite(opts.tmpfsBytes) && opts.tmpfsBytes > 0 ? Math.trunc(opts.tmpfsBytes) : DEFAULT_TMPFS_BYTES,
-      maxScratchBytes: Number.isFinite(opts.maxScratchBytes) && opts.maxScratchBytes > 0 ? opts.maxScratchBytes : DEFAULT_MAX_SCRATCH_BYTES,
+      maxScratchBytes: Number.isFinite(opts.maxScratchBytes) && opts.maxScratchBytes > 0 ? Math.trunc(opts.maxScratchBytes) : DEFAULT_MAX_SCRATCH_BYTES,
       diskCheckIntervalMs: Number.isFinite(opts.diskCheckIntervalMs) && opts.diskCheckIntervalMs > 0 ? opts.diskCheckIntervalMs : DEFAULT_DISK_CHECK_INTERVAL_MS,
     };
 
-    // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
-    sandboxRan = true;
-    const importRes = await runGodotInBwrap({
-      bwrapPath,
-      systemdRunPath,
-      systemctlPath,
-      cwdReal,
-      homeReal,
-      engineReal,
-      releaseTplReal,
-      debugTplReal,
-      commandArgs: ["--headless", "--path", ".", "--import"],
-      timeoutMs: Math.max(1, deadline - Date.now()),
-      signal,
-      captureEdgeBytes,
-      ...resourceOpts,
-    });
-    if (importRes.cancelled) {
-      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-    }
-    if (importRes.diskExceeded) {
-      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
-    }
-    if (importRes.timedOut) {
-      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-    }
-    if (importRes.bwrapFailed) {
-      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-    }
-    if (importRes.code !== 0) {
-      const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
-      const err = new PreviewError(
-        "GODOT_IMPORT_FAILED",
-        loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
-      );
-      if (loc) err.scriptLocation = loc;
-      throw err;
-    }
+    if (useTmpfsScratch) {
+      const outParentReal = assertNonSymlinkEntry(dirname(outDir), "dir", "output parent folder");
+      stageDir = mkdtempSync(join(outParentReal, ".vs-godot-stage-"));
+      sandboxRan = true;
+      const runRes = await runGodotInBwrapTmpfs({
+        bwrapPath,
+        systemdRunPath,
+        systemctlPath,
+        cwdReal,
+        stageDir,
+        outputDirRel: normOut,
+        presetName,
+        exportHtmlRel,
+        engineReal,
+        releaseTplReal,
+        debugTplReal,
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        signal,
+        captureEdgeBytes,
+        maxOutputBytes,
+        ...resourceOpts,
+      });
+      if (runRes.cancelled) {
+        throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+      }
+      if (runRes.diskCheckFailed) {
+        throw new PreviewError("GODOT_DISK_CHECK_FAILED", DISK_CHECK_FAILED_MESSAGE);
+      }
+      if (runRes.diskExceeded) {
+        throw new PreviewError("GODOT_DISK_LIMIT", DISK_LIMIT_MESSAGE);
+      }
+      if (runRes.outputTooLarge) {
+        throw new PreviewError(
+          "GODOT_OUTPUT_TOO_LARGE",
+          `${OUTPUT_TOO_LARGE_PREFIX}${formatByteLimit(maxOutputBytes)} preview limit.`,
+        );
+      }
+      if (runRes.timedOut) {
+        throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+      }
+      if (runRes.bwrapFailed) {
+        throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+      }
+      if (runRes.code !== 0 || runRes.driverStatus !== "OK" || runRes.tarError) {
+        if (runRes.driverStatus === "ERR:import") {
+          const loc = extractBranchScriptErrorLocation(cwd, runRes.importStderr, runRes.importStdout);
+          const err = new PreviewError(
+            "GODOT_IMPORT_FAILED",
+            loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
+          );
+          if (loc) err.scriptLocation = loc;
+          throw err;
+        }
+        if (runRes.driverStatus === "ERR:output_missing") {
+          throw new PreviewError("UNSAFE_SCRATCH", "Godot web output escaped the preview directory or produced no index.html.");
+        }
+        if (runRes.driverStatus === "ERR:stage") {
+          throw new PreviewError("GODOT_IMPORT_FAILED", "The game could not be opened for a browser build.");
+        }
+        if (runRes.driverStatus === "ERR:export" || runRes.tarError) {
+          const loc = extractBranchScriptErrorLocation(cwd, runRes.exportStderr, runRes.exportStdout);
+          const err = new PreviewError(
+            "GODOT_EXPORT_FAILED",
+            loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
+          );
+          if (loc) err.scriptLocation = loc;
+          throw err;
+        }
+        const loc = extractBranchScriptErrorLocation(cwd, runRes.importStderr, runRes.importStdout);
+        const err = new PreviewError(
+          "GODOT_IMPORT_FAILED",
+          loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
+        );
+        if (loc) err.scriptLocation = loc;
+        throw err;
+      }
 
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-    }
+      // Swap the verified staging directory into outDir atomically on the same directory.
+      let walkSwap = cwd;
+      for (const part of normOut.split(sep).filter(Boolean)) {
+        walkSwap = join(walkSwap, part);
+        assertNotSymlink(walkSwap, "output folder");
+      }
+      const stagedIndex = join(stageDir, "index.html");
+      assertNotSymlink(stagedIndex, "index.html");
+      if (!existsSync(stagedIndex) || !insideReal(stageDir, stagedIndex)) {
+        throw new PreviewError("UNSAFE_SCRATCH", "Godot web output escaped the preview directory or produced no index.html.");
+      }
+      rmSync(outDir, { recursive: true, force: true });
+      renameSync(stageDir, outDir);
+      stageDir = null;
+    } else {
+      // Fallback: bind-mounted scratch/HOME with fail-closed /proc deleted-fd & mmap walk.
+      sandboxRan = true;
+      const importRes = await runGodotInBwrap({
+        bwrapPath,
+        systemdRunPath,
+        systemctlPath,
+        cwdReal,
+        homeReal,
+        engineReal,
+        releaseTplReal,
+        debugTplReal,
+        commandArgs: ["--headless", "--path", ".", "--import"],
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        signal,
+        captureEdgeBytes,
+        ...resourceOpts,
+      });
+      if (importRes.cancelled) {
+        throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+      }
+      if (importRes.diskCheckFailed) {
+        throw new PreviewError("GODOT_DISK_CHECK_FAILED", DISK_CHECK_FAILED_MESSAGE);
+      }
+      if (importRes.diskExceeded) {
+        throw new PreviewError("GODOT_DISK_LIMIT", DISK_LIMIT_MESSAGE);
+      }
+      if (importRes.timedOut) {
+        throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+      }
+      if (importRes.bwrapFailed) {
+        throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+      }
+      if (importRes.code !== 0) {
+        const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
+        const err = new PreviewError(
+          "GODOT_IMPORT_FAILED",
+          loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
+        );
+        if (loc) err.scriptLocation = loc;
+        throw err;
+      }
 
-    // Step 2: headless single-threaded web release export inside bubblewrap.
-    const exportRes = await runGodotInBwrap({
-      bwrapPath,
-      systemdRunPath,
-      systemctlPath,
-      cwdReal,
-      homeReal,
-      engineReal,
-      releaseTplReal,
-      debugTplReal,
-      commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
-      timeoutMs: remaining,
-      signal,
-      captureEdgeBytes,
-      ...resourceOpts,
-    });
-    if (exportRes.cancelled) {
-      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-    }
-    if (exportRes.diskExceeded) {
-      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
-    }
-    if (exportRes.timedOut) {
-      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-    }
-    if (exportRes.bwrapFailed) {
-      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-    }
-    if (exportRes.code !== 0) {
-      const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
-      const err = new PreviewError(
-        "GODOT_EXPORT_FAILED",
-        loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
-      );
-      if (loc) err.scriptLocation = loc;
-      throw err;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+      }
+
+      // Step 2: headless single-threaded web release export inside bubblewrap.
+      const exportRes = await runGodotInBwrap({
+        bwrapPath,
+        systemdRunPath,
+        systemctlPath,
+        cwdReal,
+        homeReal,
+        engineReal,
+        releaseTplReal,
+        debugTplReal,
+        commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
+        timeoutMs: remaining,
+        signal,
+        captureEdgeBytes,
+        ...resourceOpts,
+      });
+      if (exportRes.cancelled) {
+        throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+      }
+      if (exportRes.diskCheckFailed) {
+        throw new PreviewError("GODOT_DISK_CHECK_FAILED", DISK_CHECK_FAILED_MESSAGE);
+      }
+      if (exportRes.diskExceeded) {
+        throw new PreviewError("GODOT_DISK_LIMIT", DISK_LIMIT_MESSAGE);
+      }
+      if (exportRes.timedOut) {
+        throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+      }
+      if (exportRes.bwrapFailed) {
+        throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+      }
+      if (exportRes.code !== 0) {
+        const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
+        const err = new PreviewError(
+          "GODOT_EXPORT_FAILED",
+          loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
+        );
+        if (loc) err.scriptLocation = loc;
+        throw err;
+      }
     }
   } finally {
-    if (sandboxRan) {
+    if (stageDir) {
+      makeTreeRemovable(stageDir);
+      try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
+    if (sandboxRan && !useTmpfsScratch) {
       makeTreeRemovable(cwdReal, { skipGitDir: true });
     }
-    if (ownsHome) {
+    if (ownsHome && homeReal) {
       makeTreeRemovable(homeReal);
       try {
         rmSync(homeReal, { recursive: true, force: true });
@@ -1679,11 +2601,6 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   if (!insideReal(cwd, outDir) || !existsSync(indexPath) || !insideReal(outDir, indexPath)) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output escaped the preview directory or produced no index.html.");
   }
-
-  const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes >= 0 ? opts.maxOutputBytes : DEFAULT_MAX_OUTPUT_BYTES;
-  const maxGzipFileBytes = Number.isFinite(opts.maxGzipFileBytes) && opts.maxGzipFileBytes >= 0 ? opts.maxGzipFileBytes : DEFAULT_MAX_GZIP_FILE_BYTES;
-  const maxGzipTotalBytes = Number.isFinite(opts.maxGzipTotalBytes) && opts.maxGzipTotalBytes >= 0 ? opts.maxGzipTotalBytes : DEFAULT_MAX_GZIP_TOTAL_BYTES;
-  const gzipConcurrency = Number.isInteger(opts.gzipConcurrency) && opts.gzipConcurrency > 0 ? opts.gzipConcurrency : DEFAULT_GZIP_CONCURRENCY;
 
   const gzManifest = opts.precompress !== false
     ? await precompressWebAssets(outDir, cwd, { maxOutputBytes, maxGzipFileBytes, maxGzipTotalBytes, concurrency: gzipConcurrency })

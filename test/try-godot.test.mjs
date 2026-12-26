@@ -12,6 +12,8 @@ import { runGrouped, scrubbedEnv } from "../server/preview-safe.mjs";
 import {
   applyWebRendererOverride,
   buildGodotWeb,
+  canUseBwrapTmpfsSize,
+  createBoundedTarExtractor,
   createGzipByteBudget,
   createHeadTailCapture,
   discoverGodotEngines,
@@ -21,10 +23,12 @@ import {
   isGodotProject,
   linuxMakeDev,
   parseGodotVersion,
+  parseMountInfo,
   pickGodotEngine,
   precompressWebAssets,
   readGodotFeatures,
   requiredGodotMinor,
+  resolveAllowedDevs,
   scanSandboxDeletedBytes,
   upsertWebExportPreset,
 } from "../server/try-godot.mjs";
@@ -145,6 +149,7 @@ test("stub engine builds single-threaded web release, scrubs env, writes preset 
       const outDir = path.dirname(outHtml);
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(outHtml, "<!doctype html><head></head><canvas></canvas>");
+      fs.writeFileSync(path.join(outDir, ".stub-calls.json"), JSON.stringify(calls));
       fs.writeFileSync(path.join(outDir, "index.wasm"), Buffer.alloc(4096, 0x61));
       fs.writeFileSync(path.join(outDir, "index.pck"), Buffer.alloc(2048, 0x62));
       fs.writeFileSync(path.join(outDir, "index.js"), "console.log('ok');");
@@ -180,7 +185,8 @@ test("stub engine builds single-threaded web release, scrubs env, writes preset 
   });
 
   // Verify scrubbed env + private HOME/XDG + import then export order
-  const calls = JSON.parse(readFileSync(join(proj, ".stub-calls.json"), "utf8"));
+  // (in tmpfs mode only outDir is copied back to host, so the stub mirrors the report inside distDir).
+  const calls = JSON.parse(readFileSync(join(distDir, ".stub-calls.json"), "utf8"));
   assert.equal(calls.length, 2);
   assert.ok(calls[0].args.includes("--import"));
   assert.ok(calls[1].args.includes("--export-release"));
@@ -264,7 +270,7 @@ test("H1/L3: detached grandchild and setsid child spawned inside bwrap are dead 
   writeTemplates(tplRoot, "4.8.dev7");
   const detachedMarker = join(proj, ".detached-later");
   const setsidMarker = join(proj, ".setsid-later");
-  const reportFile = join(proj, ".spawned.json");
+  const reportFile = join(proj, ".vs-godot-dist", ".spawned.json");
 
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
@@ -281,10 +287,10 @@ test("H1/L3: detached grandchild and setsid child spawned inside bwrap are dead 
         stdio: "ignore",
       });
       ss.unref();
-      fs.writeFileSync("/work/.spawned.json", JSON.stringify({ gc: gc.pid, ss: ss.pid }));
       const outHtml = args[args.length - 1];
       const outDir = path.dirname(outHtml);
       fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, ".spawned.json"), JSON.stringify({ gc: gc.pid, ss: ss.pid }));
       fs.writeFileSync(outHtml, "<!doctype html><head></head>");
     }
   `);
@@ -313,7 +319,7 @@ test("L3: sandbox hides host files outside the box, masks worktree .git, blocks 
   t.after(() => tcpSrv.close());
   const port = tcpSrv.address().port;
 
-  const probeReport = join(proj, ".probe.json");
+  const probeReport = join(proj, ".vs-godot-dist", ".probe.json");
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
     const path = require("node:path");
@@ -338,16 +344,16 @@ test("L3: sandbox hides host files outside the box, masks worktree .git, blocks 
         sock.once("error", (e) => res(e.code || "error"));
       });
       connectResult.then((netErr) => {
-        fs.writeFileSync("/work/.probe.json", JSON.stringify({
+        const outHtml = args[args.length - 1];
+        const outDir = path.dirname(outHtml);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, ".probe.json"), JSON.stringify({
           secretReadable,
           gitContent,
           vsHomeExists,
           nonLoopbackIfaces,
           netErr,
         }));
-        const outHtml = args[args.length - 1];
-        const outDir = path.dirname(outHtml);
-        fs.mkdirSync(outDir, { recursive: true });
         fs.writeFileSync(outHtml, "<!doctype html><head></head>");
       });
     }
@@ -696,7 +702,7 @@ test("L3: bubblewrap disables nested user namespaces inside the sandbox", async 
   const { proj, binDir, tplRoot } = makeWorkspace(t);
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   writeTemplates(tplRoot, "4.8.dev7");
-  const report = join(proj, ".userns.json");
+  const report = join(proj, ".vs-godot-dist", ".userns.json");
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
     const path = require("node:path");
@@ -704,9 +710,10 @@ test("L3: bubblewrap disables nested user namespaces inside the sandbox", async 
     const args = process.argv.slice(2);
     if (args.includes("--export-release")) {
       const r = spawnSync("/usr/bin/unshare", ["-U", "/usr/bin/true"], { encoding: "utf8" });
-      fs.writeFileSync("/work/.userns.json", JSON.stringify({ status: r.status, stderr: r.stderr || "" }));
       const outHtml = args[args.length - 1];
-      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      const outDir = path.dirname(outHtml);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, ".userns.json"), JSON.stringify({ status: r.status, stderr: r.stderr || "" }));
       fs.writeFileSync(outHtml, "<!doctype html><head></head>");
     }
   `);
@@ -721,7 +728,7 @@ test("M3: tmpfs --size cap, scratch disk cap, systemd MemoryMax, abort signal ki
   writeTemplates(tplRoot, "4.8.dev7");
 
   // 1) tmpfs --size cap enforced inside sandbox
-  const tmpfsReport = join(proj, ".tmpfs.json");
+  const tmpfsReport = join(proj, ".vs-godot-dist", ".tmpfs.json");
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
     const path = require("node:path");
@@ -733,9 +740,10 @@ test("M3: tmpfs --size cap, scratch disk cap, systemd MemoryMax, abort signal ki
       } catch (e) {
         errCode = e.code || String(e);
       }
-      fs.writeFileSync("/work/.tmpfs.json", JSON.stringify({ errCode }));
       const outHtml = args[args.length - 1];
-      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      const outDir = path.dirname(outHtml);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, ".tmpfs.json"), JSON.stringify({ errCode }));
       fs.writeFileSync(outHtml, "<!doctype html><head></head>");
     }
   `);
@@ -980,9 +988,11 @@ test("Hub764: fileDiskBytes counts allocated blocks, and fallocate -n trips GODO
       maxScratchBytes: 128 * 1024,
       diskCheckIntervalMs: 50,
       timeoutMs: 5000,
+      useTmpfsScratch: false,
     }),
     { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
   );
+  rmSync(join(proj, "falloc.bin"), { force: true });
 });
 
 test("Hub764: scanSandboxDeletedBytes accounts for deleted /proc/<pid>/maps entries and deduplicates with open fds", () => {
@@ -1264,7 +1274,7 @@ test("Hub764: unreadable /proc stat, fd, and maps on live processes fail closed;
   );
 });
 
-test("Hub764: unlinked closed-fd mmap and PR_SET_DUMPABLE=0 inside bwrap trip GODOT_DISK_LIMIT", async (t) => {
+test("Hub764/L2: fallback /proc walk reports distinct GODOT_DISK_CHECK_FAILED on unlinked closed-fd mmap and PR_SET_DUMPABLE=0", async (t) => {
   if (!existsSync("/usr/bin/python3")) return;
   const { proj, binDir, tplRoot } = makeWorkspace(t);
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
@@ -1301,8 +1311,9 @@ test("Hub764: unlinked closed-fd mmap and PR_SET_DUMPABLE=0 inside bwrap trip GO
       maxScratchBytes: 128 * 1024,
       diskCheckIntervalMs: 200,
       timeoutMs: 5000,
+      useTmpfsScratch: false,
     }),
-    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
+    { code: "GODOT_DISK_CHECK_FAILED", message: "The build was stopped because its disk-space check could not verify running processes." },
   );
 
   // Case 2: PR_SET_DUMPABLE=0 makes /proc/<pid>/fd and /proc/<pid>/maps EACCES on a live sandbox process
@@ -1328,7 +1339,261 @@ test("Hub764: unlinked closed-fd mmap and PR_SET_DUMPABLE=0 inside bwrap trip GO
       maxScratchBytes: 128 * 1024,
       diskCheckIntervalMs: 50,
       timeoutMs: 5000,
+      useTmpfsScratch: false,
+    }),
+    { code: "GODOT_DISK_CHECK_FAILED", message: "The build was stopped because its disk-space check could not verify running processes." },
+  );
+});
+
+test("Hub832 M1: kernel-bounded tmpfs enforces cap against unlinked closed-fd mmap, fallocate -n, SCM_RIGHTS, and allows PR_SET_DUMPABLE=0", async (t) => {
+  assert.equal(canUseBwrapTmpfsSize(), true, "expected bwrap --size --tmpfs support on Linux host");
+  if (!existsSync("/usr/bin/python3")) return;
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+
+  // 1) Unlinked closed-fd mmap > maxScratchBytes hits kernel ENOSPC / GODOT_DISK_LIMIT in tmpfs mode
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const py = [
+        "import ctypes, os, time",
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)",
+        "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]",
+        "libc.mmap.restype = ctypes.c_void_p",
+        "fd = os.open('/work/mapped.bin', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "os.write(fd, b'm' * (512 * 1024))",
+        "addr = libc.mmap(None, 4096, 1, 1, fd, 0)",
+        "assert addr != ctypes.c_void_p(-1).value",
+        "os.close(fd)",
+        "os.unlink('/work/mapped.bin')",
+        "time.sleep(5)",
+      ].join("\\n");
+      const child = spawn("/usr/bin/python3", ["-c", py], { stdio: "ignore" });
+      child.on("error", () => process.exit(2));
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
     }),
     { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
   );
+
+  // 2) fallocate -n past maxScratchBytes fails with ENOSPC at the kernel level in tmpfs mode
+  if (existsSync("/usr/bin/fallocate")) {
+    const fallocReport = join(proj, ".vs-godot-dist", ".falloc.json");
+    writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const { spawnSync } = require("node:child_process");
+      const args = process.argv.slice(2);
+      if (args.includes("--export-release")) {
+        fs.closeSync(fs.openSync("/work/falloc.bin", "w"));
+        const r = spawnSync("/usr/bin/fallocate", ["-n", "-l", "1M", "/work/falloc.bin"], { encoding: "utf8" });
+        const st = fs.statSync("/work/falloc.bin");
+        const outHtml = args[args.length - 1];
+        const outDir = path.dirname(outHtml);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, ".falloc.json"), JSON.stringify({ status: r.status, stderr: r.stderr, size: st.size, blocks: st.blocks }));
+        fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+      }
+    `);
+    await buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      timeoutMs: 5000,
+    });
+    const fr = JSON.parse(readFileSync(fallocReport, "utf8"));
+    assert.notEqual(fr.status, 0, "fallocate -n must fail inside bounded tmpfs");
+    assert.match(fr.stderr, /No space left on device/i);
+    assert.equal(fr.blocks, 0);
+    rmSync(join(proj, ".vs-godot-dist"), { recursive: true, force: true });
+  }
+
+  // 3) SCM_RIGHTS passed unlinked fd cannot grow past kernel tmpfs size even under PR_SET_DUMPABLE=0
+  const scmReport = join(proj, ".vs-godot-dist", ".scm.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { spawnSync } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const py = [
+        "import array, ctypes, errno, json, os, socket",
+        "libc = ctypes.CDLL('libc.so.6')",
+        "libc.prctl(4, 0, 0, 0, 0)",
+        "s1, s2 = socket.socketpair()",
+        "fd = os.open('/work/scm.bin', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "os.unlink('/work/scm.bin')",
+        "s1.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])",
+        "os.close(fd)",
+        "_, ancdata, _, _ = s2.recvmsg(1, socket.CMSG_SPACE(array.array('i', [0]).itemsize))",
+        "arr = array.array('i'); arr.frombytes(ancdata[0][2][:arr.itemsize])",
+        "rfd = arr[0]",
+        "written = 0; err = None",
+        "try:",
+        "    for _ in range(16):",
+        "        written += os.write(rfd, b's' * (64 * 1024))",
+        "except OSError as e:",
+        "    err = errno.errorcode.get(e.errno, str(e.errno))",
+        "os.close(rfd); s1.close(); s2.close()",
+        "print(json.dumps({'written': written, 'err': err}))",
+      ].join("\\n");
+      const r = spawnSync("/usr/bin/python3", ["-c", py], { encoding: "utf8" });
+      const outHtml = args[args.length - 1];
+      const outDir = path.dirname(outHtml);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, ".scm.json"), r.stdout.trim() || "{}");
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, {
+    engineDirs: [binDir],
+    templatesRoot: tplRoot,
+    maxScratchBytes: 128 * 1024,
+    timeoutMs: 5000,
+  });
+  const sr = JSON.parse(readFileSync(scmReport, "utf8"));
+  assert.equal(sr.err, "ENOSPC", "SCM_RIGHTS unlinked fd must hit kernel ENOSPC");
+  assert.ok(sr.written <= 128 * 1024, `expected written <= 128KB, got ${sr.written}`);
+});
+
+test("Hub832 L1: parseMountInfo and resolveAllowedDevs handle btrfs subvolume anon_dev vs s_dev mismatch", () => {
+  const btrfsSubvolDev = linuxMakeDev(0, 42);
+  const btrfsSbDev = linuxMakeDev(0, 25);
+  const mountinfo = [
+    "48 1 252:0 / / rw,relatime shared:1 - ext4 /dev/mapper/root rw",
+    "91 48 0:25 /@home /home/my\\040user rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/@home",
+    "92 91 0:25 /@proj /home/my\\040user/proj/sub rw,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,subvol=/@proj",
+  ].join("\n");
+
+  const parsed = parseMountInfo(mountinfo);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[1].mountPoint, "/home/my user");
+  assert.equal(parsed[1].fsType, "btrfs");
+  assert.equal(parsed[1].dev, btrfsSbDev);
+
+  const subDev = linuxMakeDev(0, 43);
+  const devInfo = resolveAllowedDevs(["/home/my user/proj"], {
+    mountinfoText: mountinfo,
+    stat: (p) => {
+      if (p === "/home/my user/proj") return { dev: btrfsSubvolDev };
+      if (p === "/home/my user/proj/sub") return { dev: subDev };
+      throw new Error("unexpected stat " + p);
+    },
+  });
+  assert.equal(devInfo.devs.has(btrfsSubvolDev), true, "subvolume anon_dev included");
+  assert.equal(devInfo.devs.has(btrfsSbDev), true, "btrfs mountinfo s_dev included");
+  assert.equal(devInfo.devs.has(subDev), true, "nested btrfs submount anon_dev included");
+  assert.equal(devInfo.btrfsDevInfo?.btrfsSbDevs.has(btrfsSbDev), true);
+  assert.equal(devInfo.btrfsDevInfo?.devToSb.get(btrfsSubvolDev), btrfsSbDev);
+
+  const makeStatLine = (pid, ppid, starttime, state = "S") =>
+    `${pid} (node) ${state} ${ppid} ${pid} ${pid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ${starttime} 0 0`;
+  const procErr = (code) => Object.assign(new Error(code), { code });
+
+  // Open fd on btrfs subvolume (dev 0:42, ino 222) + mmap reported with s_dev (0:25, ino 222) + map_files EPERM:
+  // must NOT falsely fail closed and must count the open fd once.
+  const openBtrfsRes = scanSandboxDeletedBytes(100, "1000", devInfo.devs, {
+    platform: "linux",
+    procRoot: "/proc",
+    myUid: 1000,
+    btrfsDevInfo: devInfo.btrfsDevInfo,
+    readdir: (p) => (p === "/proc" ? ["100"] : p === "/proc/100/fd" ? ["3"] : []),
+    readFile: (p) => {
+      if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000");
+      if (p === "/proc/100/maps") {
+        return "7fff00100000-7fff00140000 rw-s 00000000 00:19 222                        /work/shared.bin (deleted)";
+      }
+      throw procErr("ENOENT");
+    },
+    readlink: (p) => (p === "/proc/100/fd/3" ? "/work/shared.bin (deleted)" : (() => { throw procErr("ENOENT"); })()),
+    stat: (p) => {
+      if (p === "/proc/100/fd/3") return { isFile: () => true, nlink: 0, dev: btrfsSubvolDev, ino: 222, size: 64 * 1024, blocks: 128 };
+      if (p.startsWith("/proc/100/map_files/")) throw procErr("EPERM");
+      throw procErr("ENOENT");
+    },
+    lstat: () => ({ uid: 1000 }),
+  });
+  assert.equal(openBtrfsRes.unreadable, 0);
+  assert.equal(openBtrfsRes.bytes, 64 * 1024);
+
+  // Truly closed-fd deleted mapping on btrfs (ino 333, NOT in open fds) + map_files EPERM: STILL fails closed.
+  const closedBtrfsRes = scanSandboxDeletedBytes(100, "1000", devInfo.devs, {
+    platform: "linux",
+    procRoot: "/proc",
+    myUid: 1000,
+    btrfsDevInfo: devInfo.btrfsDevInfo,
+    readdir: (p) => (p === "/proc" ? ["100"] : p === "/proc/100/fd" ? [] : []),
+    readFile: (p) => {
+      if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000");
+      if (p === "/proc/100/maps") {
+        return "7fff00100000-7fff00140000 rw-s 00000000 00:19 333                        /work/closed.bin (deleted)";
+      }
+      throw procErr("ENOENT");
+    },
+    readlink: () => { throw procErr("ENOENT"); },
+    stat: (p) => {
+      if (p.startsWith("/proc/100/map_files/")) throw procErr("EPERM");
+      throw procErr("ENOENT");
+    },
+    lstat: () => ({ uid: 1000 }),
+  });
+  assert.equal(closedBtrfsRes.unreadable >= 1, true);
+});
+
+test("Hub832 M1: bounded tar extractor rejects traversal, skips symlinks, and enforces maxOutputBytes", (t) => {
+  const { proj } = makeWorkspace(t);
+  const makeTarHeader = (name, size, typeFlag = "0") => {
+    const hdr = Buffer.alloc(512, 0);
+    hdr.write(name, 0, Math.min(100, name.length), "utf8");
+    hdr.write("0000644\0", 100, 8, "ascii");
+    hdr.write("0001750\0", 108, 8, "ascii");
+    hdr.write("0001750\0", 116, 8, "ascii");
+    hdr.write(size.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+    hdr.write("00000000000\0", 136, 12, "ascii");
+    hdr.fill(0x20, 148, 156);
+    hdr[156] = typeFlag.charCodeAt(0);
+    hdr.write("ustar\0", 257, 6, "ascii");
+    hdr.write("00", 263, 2, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+    return hdr;
+  };
+  const eof = Buffer.alloc(1024, 0);
+
+  // 1) Path traversal rejected
+  const stageTrav = join(proj, "s-trav");
+  mkdirSync(stageTrav);
+  const exTrav = createBoundedTarExtractor(stageTrav, 4096);
+  exTrav.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("../evil.txt", 4), Buffer.alloc(512, 0x41), eof]));
+  exTrav.finish();
+  assert.equal(exTrav.tarError?.message, "TAR_UNSAFE_PATH");
+
+  // 2) Symlink skipped without creating on host
+  const stageSym = join(proj, "s-sym");
+  mkdirSync(stageSym);
+  const exSym = createBoundedTarExtractor(stageSym, 4096);
+  exSym.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("link.gz", 0, "2"), makeTarHeader("index.html", 5, "0"), Buffer.concat([Buffer.from("hello"), Buffer.alloc(507)]), eof]));
+  exSym.finish();
+  assert.equal(exSym.tarError, null);
+  assert.equal(existsSync(join(stageSym, "link.gz")), false);
+  assert.equal(readFileSync(join(stageSym, "index.html"), "utf8"), "hello");
+
+  // 3) maxOutputBytes enforced
+  const stageBig = join(proj, "s-big");
+  mkdirSync(stageBig);
+  const exBig = createBoundedTarExtractor(stageBig, 10);
+  exBig.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("big.bin", 16, "0"), Buffer.alloc(512, 0x42), eof]));
+  exBig.finish();
+  assert.equal(exBig.outputTooLarge, true);
 });
