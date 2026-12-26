@@ -115,10 +115,10 @@ const defaultPostChat = (backend, appendLog) => async ({ team, lane, targetAgent
       refs: askId ? [`chat-grant:${askId}`] : [],
     });
   }
-  // Closed-by-non-yes logs the short note without sending a server ping / starting a turn on the Overlord.
-  if (kind !== "closed" && typeof backend?.sendAgentPrompt === "function" && targetAgentId) {
-    await backend.sendAgentPrompt(targetAgentId, text, { serverPing: true });
+  if (typeof backend?.sendAgentPrompt === "function" && targetAgentId) {
+    return await backend.sendAgentPrompt(targetAgentId, text, { serverPing: true });
   }
+  return undefined;
 };
 
 function bad(status, error) { return Object.assign(new Error(error), { status }); }
@@ -137,11 +137,14 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   const targetCaller = String(body?.caller ?? "").trim();
   const lane = String(body?.lane ?? "").trim();
   const rawBranch = body?.branch === undefined || body?.branch === null ? "" : String(body.branch).trim();
-  const wording = typeof body?.wording === "string" ? body.wording.trim() : "";
+  const wording = typeof body?.wording === "string"
+    ? body.wording.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").replace(/ {2,}/g, " ").trim()
+    : "";
   if (!RN_ID_RE.test(targetCaller)) throw bad(400, "caller must be a valid agent id (rn-...)");
   if (!ID_RE.test(lane)) throw bad(400, "lane must be a valid lane id");
   if (rawBranch && (rawBranch.length > MAX_BRANCH_CHARS || /[\u0000-\u001f\u007f]/.test(rawBranch))) throw bad(400, "branch must be a single-line string");
   if (!wording || wording.length > MAX_WORDING_CHARS) throw bad(400, "wording is required (max 2000 chars)");
+  if (/^grants:/i.test(wording)) throw bad(400, "wording must not start with Grants:");
   const target = Array.isArray(agents) ? agents.find((a) => a?.id === targetCaller) : null;
   if (!target || !isLiveAgent(target) || isRetiredAgent(target)) throw bad(400, `target caller ${targetCaller} is not live`);
   const tLabels = agentLabels(target);
@@ -183,8 +186,9 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   try {
     if (typeof postChat === "function") {
       const postRes = await postChat({ team, lane, targetAgentId: askBase.overlordId, askId, kind: "ask", text: postedText });
-      if (postRes && typeof postRes === "object" && postRes.ok === false) {
-        throw new Error(postRes.error || "postChat returned ok: false");
+      if (postRes && typeof postRes === "object" && (postRes.ok === false || postRes.queued === true || postRes.deliveryBlocked === true)) {
+        const why = postRes.error || (postRes.deliveryBlocked ? "delivery blocked" : postRes.queued ? "delivery queued" : "postChat returned ok: false");
+        throw new Error(why);
       }
     }
   } catch (e) {
@@ -192,7 +196,17 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
     throw bad(502, `could not post ask wording to chat: ${e?.message ?? e}`);
   }
   const registeredAt = readNow();
-  if (!openAsks.has(askId)) {
+  if (!openAsks.has(askId) || registeredAt >= askBase.expiresAt) {
+    openAsks.delete(askId);
+    if (typeof postChat === "function") {
+      try {
+        await postChat({
+          team, lane, targetAgentId: askBase.overlordId, askId, kind: "closed",
+          text: "Ask closed, nothing granted",
+          logText: `chat-grant closed (${askId}): Ask closed, nothing granted`,
+        });
+      } catch { /* best-effort close notice */ }
+    }
     throw bad(409, "chat grant ask expired or was removed while posting");
   }
   const ask = Object.freeze({ ...askBase, posted: true, registeredAt });
@@ -216,7 +230,12 @@ export async function handleChatGrantOwnerInput({ actor, targetAgentId, text, ms
   const clearYes = isClearYes(text);
   const say = async (replyText, meta = {}, rethrow = false) => {
     try {
-      if (typeof postChat === "function") await postChat({ targetAgentId: target, kind: "reply", text: replyText, ...meta });
+      if (typeof postChat === "function") {
+        const res = await postChat({ targetAgentId: target, kind: "reply", text: replyText, ...meta });
+        if (rethrow && res && typeof res === "object" && (res.ok === false || res.deliveryBlocked === true)) {
+          throw new Error(res.error || "postChat delivery failed");
+        }
+      }
     } catch (e) {
       console.warn(`[vibesquad] chat-grant reply failed for ${meta.askId ?? "none"}: ${e?.message ?? e}`);
       if (rethrow) throw e;
@@ -246,13 +265,27 @@ export async function handleChatGrantOwnerInput({ actor, targetAgentId, text, ms
     await say("Message id is invalid — nothing granted.", { team: ask.team, lane: ask.lane, askId: ask.askId });
     return { handled: true, minted: false, reason: "invalid-msg-id" };
   }
-  if (!claimMessageLedger(ask.team, rawMsgId, ask.askId, { homeDir, now })) {
-    openAsks.delete(ask.askId);
+  openAsks.delete(ask.askId); // single use, synchronous before ledger/mint/await
+  let claimed;
+  try {
+    claimed = claimMessageLedger(ask.team, rawMsgId, ask.askId, { homeDir, now });
+  } catch (e) {
+    console.warn(`[vibesquad] chat-grant ledger failed for ${ask.askId}: ${e?.message ?? e}`);
+    await say("Could not record the review-override approval — nothing granted.", { team: ask.team, lane: ask.lane, askId: ask.askId });
+    return { handled: true, minted: false, reason: "ledger-error" };
+  }
+  if (!claimed) {
     await say(`Message ${rawMsgId} was already used for a review-override approval — nothing granted.`, { team: ask.team, lane: ask.lane, askId: ask.askId });
     return { handled: true, minted: false, reason: "replay" };
   }
-  openAsks.delete(ask.askId); // single use, synchronous before mint/await
-  const { grant } = mintGrant({ team: ask.team, lane: ask.lane, caller: ask.caller, cardId: ask.askId, issuer: "owner", now, homeDir });
+  let grant;
+  try {
+    ({ grant } = mintGrant({ team: ask.team, lane: ask.lane, caller: ask.caller, cardId: ask.askId, issuer: "owner", now, homeDir }));
+  } catch (e) {
+    console.warn(`[vibesquad] chat-grant mint failed for ${ask.askId}: ${e?.message ?? e}`);
+    await say("Could not record the review-override grant — nothing granted.", { team: ask.team, lane: ask.lane, askId: ask.askId });
+    return { handled: true, minted: false, reason: "mint-error" };
+  }
   const replyText = `Review override granted for lane @${grant.lane}, agent ${grant.caller}, expires ${etClock(Date.parse(grant.expiresAt))}. Pass overrideAuthRef ${GRANT_REF_PREFIX}${grant.id} (single use).`;
   const logText = `chat-grant granted (${ask.askId}): lane @${grant.lane}, agent ${grant.caller}, refHash ${grantIdHash(grant.id)}`;
   let delivered = false;
