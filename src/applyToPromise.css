@@ -61,8 +61,8 @@
 }
 .tl-assistant .promise-action { font-size: 11px; line-height: 1.2; padding: 1px 6px; }
 .tl-assistant > .promise-actions { flex-wrap: wrap; max-width: calc(100% - 16px); }
-/* Keep Apply to Promise pinned in the timestamp row so it reserves no idle space, never shifts scroll on hover/focus, and never covers bubble text (idea-3542). */
-.tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+/* Keep Apply to Promise pinned in the timestamp row when one exists so it reserves no idle space, never shifts scroll on hover/focus, and never covers bubble text (idea-3542). */
+.tl-assistant:not(:has(.decision-card)):not(.tl-selected):has(> .tl-stamp, > .shell-v2-chat-meta) > .promise-actions {
   position: absolute;
   top: auto;
   right: 0;
@@ -76,12 +76,24 @@
   background: transparent;
   box-shadow: none;
 }
-.boring-drawer .tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+.boring-drawer .tl-assistant:not(:has(.decision-card)):not(.tl-selected):has(> .tl-stamp, > .shell-v2-chat-meta) > .promise-actions {
   bottom: 12px;
 }
-.shell-v2-right-chat .timeline .tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+.shell-v2-right-chat .timeline .tl-assistant:not(:has(.decision-card)):not(.tl-selected):has(> .tl-stamp, > .shell-v2-chat-meta) > .promise-actions {
   right: 10px;
   bottom: 7px;
+}
+/* Without a timestamp/meta row there is no safe band to float inside, so keep Apply to Promise in flow below the message text. */
+.tl-assistant:not(:has(.decision-card)):not(.tl-selected):not(:has(> .tl-stamp, > .shell-v2-chat-meta)) > .promise-actions {
+  position: static;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  margin: 4px 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
 }
 /* Selected bubbles also carry Copy / Park in Inbox, so keep that fuller bar in flow below the message. */
 .tl-assistant.tl-selected:not(:has(.decision-card)) > .promise-actions {
@@ -97,6 +109,12 @@
 /* Narrow rail (<= 340px): hide timestamp text while hovered/focused (keeping its height) so Apply to Promise fits with zero shift or overlap. */
 @container one-chat-rail (max-width: 340px) {
   .tl-assistant:not(:has(.decision-card)):not(.tl-selected):is(:hover, :focus-within) > :is(.shell-v2-chat-meta, .tl-stamp) {
+    visibility: hidden;
+  }
+}
+/* In final-mock the DotGothic16 speaker name + time exceed the top row next to Apply to Promise up to ~400px rail width; hide only the time so the speaker stays visible. */
+@container one-chat-rail (max-width: 400px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline .tl-assistant:not(:has(.decision-card)):not(.tl-selected):is(:hover, :focus-within) > .shell-v2-chat-meta > time {
     visibility: hidden;
   }
 }

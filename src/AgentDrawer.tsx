@@ -1173,6 +1173,7 @@ ${draft}`);
         {boringChat ? (
           <div className="boring-convo-col">
             {permCards?.length ? <div className="boring-perm-stack">{permCards}</div> : null}
+            <PermStackScrollCue count={permCards?.length ?? 0} />
             {timelineEl}
             {contextAnswerForm}
           </div>
@@ -1283,3 +1284,49 @@ ${draft}`);
     </ChatDecisionContext.Provider>
   );
 });
+
+/** Shows a bottom fade and scroll button while .boring-perm-stack has cards clipped below the fold. */
+function PermStackScrollCue({ count }: { count: number }) {
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+
+  useEffect(() => {
+    const stack = count > 0 ? (anchorRef.current?.previousElementSibling as HTMLElement | null) : null;
+    if (!stack || !stack.classList.contains("boring-perm-stack")) {
+      setMore(false);
+      return;
+    }
+    const update = () => setMore(stack.scrollHeight - stack.clientHeight - stack.scrollTop > 4);
+    update();
+    const raf = requestAnimationFrame(update);
+    stack.addEventListener("scroll", update, { passive: true });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    ro?.observe(stack);
+    const mo = typeof MutationObserver === "function" ? new MutationObserver(update) : null;
+    mo?.observe(stack, { childList: true, subtree: true });
+    window.addEventListener("resize", update);
+    return () => {
+      cancelAnimationFrame(raf);
+      stack.removeEventListener("scroll", update);
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [count]);
+
+  const scrollDown = () => {
+    const stack = anchorRef.current?.previousElementSibling as HTMLElement | null;
+    if (!stack) return;
+    stack.scrollBy({ top: Math.max(120, Math.round(stack.clientHeight * 0.8)), behavior: "smooth" });
+  };
+
+  return (
+    <div ref={anchorRef} className="boring-perm-stack-cue" data-testid="boring-perm-stack-cue" hidden={!more}>
+      {more && (
+        <button type="button" onClick={scrollDown} aria-label="Scroll to more pending questions below">
+          More below ↓
+        </button>
+      )}
+    </div>
+  );
+}

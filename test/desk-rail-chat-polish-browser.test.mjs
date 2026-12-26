@@ -347,3 +347,236 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
     });
   });
 });
+
+test("w19-followups: no-timestamp Apply flow, final-mock top anchor, perm-stack scroll cue, and Workers panel clearance", {
+  skip: browserSkipReason({ pw, exe }),
+}, async t => {
+  const Q = [
+    { id: "q1", kind: "question", name: "AskUserQuestion", title: "Question", input: { questions: [{ header: "Name", question: "What should we name the new lane?" }] } },
+    { id: "q2", kind: "question", name: "AskUserQuestion", title: "Question", input: { questions: [{ header: "Scope", question: "Which scope?", options: [{ label: "Small", description: "x" }, { label: "Big", description: "y" }] }] } },
+  ];
+  const worker = {
+    id: "rn-run1", title: "Desk1 · quiet-fold-rule", status: "running", provider: "claude",
+    cwd: "/workspace/project", pendingPermissions: Q, requiresAttention: true,
+    labels: { team: "vibesquad", lane: "desk", role: "worker", job: "quiet-fold-rule" },
+  };
+  const teamsWithDesk = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "desk", name: "Desk Redesign" }] }];
+  const noTsEntries = Array.from({ length: 4 }, (_, i) => ({
+    item: { type: "assistant_message", text: `Update ${i + 1}: short agent note without a parseable timestamp, wrapped across enough words to reach the right edge if it ever floated over text.` },
+    timestamp: "not-a-timestamp",
+    seqStart: i + 1,
+  }));
+  const tsEntries = Array.from({ length: 6 }, (_, i) => ({
+    item: { type: "assistant_message", text: `Final-mock message ${i + 1}: checking that Apply to Promise anchors on the top meta row without overlapping speaker or text.` },
+    timestamp: timestamp(i),
+    seqStart: i + 1,
+  }));
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const baseRoutes = (timelineEntries) => [
+      ["**/api/teams", route => route.fulfill({ json: { teams: teamsWithDesk, folders: [] } })],
+      [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+      ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+      ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+      ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+      ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+      ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+      [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries: timelineEntries, hasOlder: false } })],
+    ];
+    const mkInit = (skin, agents, extra = "") => `
+      localStorage.setItem("vs.skin", "${skin}");
+      localStorage.setItem("vs.vibeMigratedNormal", "1");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.shell", "v2");
+      localStorage.setItem("vs.firstRunDone", "1");
+      ${extra}
+      window.EventSource = class {
+        constructor() {
+          setTimeout(() => {
+            this.onopen && this.onopen();
+            this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+            this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+          }, 0);
+        }
+        close() {}
+      };
+    `;
+
+    await t.test("7: Apply to Promise sits below text when a message has no timestamp row", async () => {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 } },
+        initScript: mkInit("off", [agent]),
+        routeHandlers: baseRoutes(noTsEntries),
+        url: baseUrl + "/?team=vibesquad&focus=1&agent=rn-overlord",
+      });
+      const msg = page.locator(".boring-drawer .tl-assistant").nth(1);
+      await msg.waitFor();
+      await msg.hover();
+      await msg.locator(".promise-action").waitFor({ state: "visible" });
+      const m = await msg.evaluate(el => {
+        const act = el.querySelector(".promise-actions");
+        const btn = el.querySelector(".promise-action");
+        const md = el.querySelector(".tl-md");
+        const br = btn.getBoundingClientRect();
+        const textRects = [];
+        const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (!node.textContent.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const cr of range.getClientRects()) if (cr.width > 0 && cr.height > 0) textRects.push(cr);
+        }
+        return {
+          hasStamp: Boolean(el.querySelector(".tl-stamp")),
+          hasMeta: Boolean(el.querySelector(".shell-v2-chat-meta")),
+          actPos: getComputedStyle(act).position,
+          overlapsText: textRects.some(r => br.left < r.right - 0.5 && br.right > r.left + 0.5 && br.top < r.bottom - 0.5 && br.bottom > r.top + 0.5),
+          btnTop: br.top,
+          lastTextBottom: Math.max(...textRects.map(r => r.bottom)),
+        };
+      });
+      assert.equal(m.hasStamp, false);
+      assert.equal(m.hasMeta, false);
+      assert.equal(m.actPos, "static");
+      assert.equal(m.overlapsText, false);
+      assert.ok(m.btnTop >= m.lastTextBottom - 0.5, `Apply (${m.btnTop}) should sit below last text line (${m.lastTextBottom})`);
+      await context.close();
+    });
+
+    await t.test("8: final-mock anchors Apply to Promise at the top meta line without overlapping text or visible speaker", async () => {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 } },
+        initScript: mkInit("final-mock", [agent]),
+        routeHandlers: baseRoutes(tsEntries),
+        url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Ausage",
+      });
+      const msg = page.locator(".shell-v2-right-chat .tl-assistant").nth(2);
+      await msg.waitFor();
+      await msg.scrollIntoViewIfNeeded();
+      await page.mouse.move(1, 1);
+      const idle = await msg.evaluate(el => ({
+        h: el.getBoundingClientRect().height,
+        scrollTop: el.closest(".timeline").scrollTop,
+      }));
+      const checkAnchor = async (phase) => {
+        const m = await msg.evaluate(el => {
+          const act = el.querySelector(".promise-actions");
+          const btn = el.querySelector(".promise-action");
+          const meta = el.querySelector(".shell-v2-chat-meta");
+          const md = el.querySelector(".tl-md");
+          const mr = meta.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          const visibleTextRects = (root) => {
+            const out = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              if (!node.textContent.trim()) continue;
+              const cs = getComputedStyle(node.parentElement);
+              if (cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const cr of range.getClientRects()) if (cr.width > 0 && cr.height > 0) out.push(cr);
+            }
+            return out;
+          };
+          const overlaps = (list) => list.some(r => br.left < r.right - 0.5 && br.right > r.left + 0.5 && br.top < r.bottom - 0.5 && br.bottom > r.top + 0.5);
+          const mdRects = visibleTextRects(md);
+          const metaRects = visibleTextRects(meta);
+          const speaker = meta.querySelector("span");
+          const time = meta.querySelector("time");
+          return {
+            h: el.getBoundingClientRect().height,
+            scrollTop: el.closest(".timeline").scrollTop,
+            metaOrder: getComputedStyle(meta).order,
+            actTop: getComputedStyle(act).top,
+            actBottom: getComputedStyle(act).bottom,
+            actOpacity: getComputedStyle(act).opacity,
+            btnTop: br.top,
+            btnBottom: br.bottom,
+            metaTop: mr.top,
+            firstMdTop: Math.min(...mdRects.map(r => r.top)),
+            overlapsMd: overlaps(mdRects),
+            overlapsVisibleMeta: overlaps(metaRects),
+            speakerVis: speaker ? getComputedStyle(speaker).visibility : null,
+            timeVis: time ? getComputedStyle(time).visibility : null,
+          };
+        });
+        assert.equal(m.metaOrder, "-1", `${phase}: meta line sits at top in final-mock`);
+        assert.equal(m.actTop, "0px", `${phase}: Apply anchors to top: 0px`);
+        assert.equal(m.actOpacity, "1", `${phase}: Apply visible`);
+        assert.ok(Math.abs(m.btnTop - m.metaTop) <= 1, `${phase}: Apply (${m.btnTop}) aligns with meta top (${m.metaTop})`);
+        assert.ok(m.btnBottom <= m.firstMdTop + 0.5, `${phase}: Apply (${m.btnBottom}) sits above message text (${m.firstMdTop})`);
+        assert.equal(m.overlapsMd, false, `${phase}: Apply must not cover message text`);
+        assert.equal(m.overlapsVisibleMeta, false, `${phase}: Apply must not cover visible speaker/time`);
+        assert.equal(m.speakerVis, "visible", `${phase}: speaker stays visible`);
+        assert.equal(m.timeVis, "hidden", `${phase}: time hides to make room in <=400px rail`);
+        assert.ok(Math.abs(m.h - idle.h) <= 0.5, `${phase}: height shift ${idle.h} -> ${m.h}`);
+        assert.ok(Math.abs(m.scrollTop - idle.scrollTop) <= 0.5, `${phase}: scrollTop shift ${idle.scrollTop} -> ${m.scrollTop}`);
+      };
+      await msg.hover();
+      await msg.locator(".promise-action").waitFor({ state: "visible" });
+      await checkAnchor("hover");
+      await page.mouse.move(1, 1);
+      await msg.locator(".promise-action").focus();
+      await checkAnchor("focus");
+      await context.close();
+    });
+
+    await t.test("9: stacked question cards show scroll cue at 1440x900 and side-by-side Workers panel clears cards at 1920x1080", async () => {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 } },
+        initScript: mkInit("off", [agent, worker], `localStorage.setItem("vs.context-panel.open", "1");`),
+        routeHandlers: baseRoutes(noTsEntries),
+        url: baseUrl + "/?team=vibesquad&focus=1&agent=rn-run1",
+      });
+      await page.locator(".perm-card").nth(1).waitFor();
+      await page.waitForTimeout(200);
+      const cue = page.getByTestId("boring-perm-stack-cue");
+      const m1440 = await page.evaluate(() => {
+        const stack = document.querySelector(".boring-perm-stack");
+        const ctx = document.querySelector(".boring-context-panel");
+        const cards = [...document.querySelectorAll(".perm-card")].map(c => c.getBoundingClientRect());
+        return {
+          ctxPos: getComputedStyle(ctx).position,
+          ctxLeft: ctx.getBoundingClientRect().left,
+          maxCardRight: Math.max(...cards.map(r => r.right)),
+          scrollH: stack.scrollHeight,
+          clientH: stack.clientHeight,
+        };
+      });
+      assert.notEqual(m1440.ctxPos, "absolute", "1440x900: Workers panel should stay side-by-side");
+      assert.ok(m1440.maxCardRight <= m1440.ctxLeft + 0.5, `1440x900: card right (${m1440.maxCardRight}) overlapped Workers panel (${m1440.ctxLeft})`);
+      assert.ok(m1440.scrollH > m1440.clientH + 4, `1440x900: expected perm stack to overflow (${m1440.scrollH} vs ${m1440.clientH})`);
+      assert.equal(await cue.isVisible(), true, "1440x900: scroll cue must be visible when second Submit is below the fold");
+      await cue.locator("button").click();
+      await page.evaluate(() => {
+        const stack = document.querySelector(".boring-perm-stack");
+        stack.scrollTo({ top: stack.scrollHeight, behavior: "instant" });
+        stack.dispatchEvent(new Event("scroll"));
+      });
+      await cue.waitFor({ state: "hidden" });
+
+      await page.setViewportSize({ width: 1920, height: 1080 });
+      await page.waitForTimeout(150);
+      const m1920 = await page.evaluate(() => {
+        const stack = document.querySelector(".boring-perm-stack");
+        const ctx = document.querySelector(".boring-context-panel");
+        const cards = [...document.querySelectorAll(".perm-card")].map(c => c.getBoundingClientRect());
+        return {
+          ctxPos: getComputedStyle(ctx).position,
+          ctxLeft: ctx.getBoundingClientRect().left,
+          maxCardRight: Math.max(...cards.map(r => r.right)),
+          scrollH: stack.scrollHeight,
+          clientH: stack.clientHeight,
+        };
+      });
+      assert.notEqual(m1920.ctxPos, "absolute", "1920x1080: Workers panel should stay side-by-side");
+      assert.ok(m1920.maxCardRight <= m1920.ctxLeft + 0.5, `1920x1080: card right (${m1920.maxCardRight}) overlapped Workers panel (${m1920.ctxLeft})`);
+      assert.ok(m1920.scrollH <= m1920.clientH + 2, `1920x1080: both cards fit without scrolling (${m1920.scrollH} vs ${m1920.clientH})`);
+      assert.equal(await cue.isVisible(), false, "1920x1080: scroll cue stays hidden when both cards fit");
+      await context.close();
+    });
+  });
+});
