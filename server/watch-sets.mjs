@@ -727,6 +727,21 @@ function itemLabel(item) {
   return item.ref ? `restart ${item.ref}` : "restart";
 }
 
+// Restore a closing ** / __ when stampReviewer placed ` reviewer=<profile>` inside it
+// (e.g. `**PASS 0/2/0 abc1234 reviewer=Review** — ok` -> `**PASS 0/2/0 abc1234**`).
+const STAMP_IN_BOLD_RE = /^([ \t]*(?:(?:[-*+]|\d{1,3}[.)]|#{1,6})[ \t]+)?(?:[Vv][Ee][Rr][Dd][Ii][Cc][Tt][ \t]*:[ \t]*)?(\*\*|__)(?:(?!\2)[^\r\n])+)[ \t]+reviewer=(?:(?!\2)[^\r\n\u2014:])+\2(?=[ \t]*(?:[\u2014:]|$))/;
+
+function stripDigestStamp(report) {
+  return stripUnverifiedPrefix(report)
+    .split(/\r?\n/)
+    .map((line) => {
+      const m = STAMP_IN_BOLD_RE.exec(line);
+      if (m) return `${m[1]}${m[2]}`;
+      return line.replace(/[ \t]+reviewer=.*/, "");
+    })
+    .join("\n");
+}
+
 /**
  * The agent's own final is authoritative, even when unparseable. An attested
  * verdict takes priority over the digest's summary if the timeline is missing.
@@ -734,7 +749,7 @@ function itemLabel(item) {
 export function itemVerdict(item) {
   if (item?.kind !== "agent") return null;
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
-  const source = item.final ?? item.verdictLine ?? stripUnverifiedPrefix(item.report).replace(/[ \t]+reviewer=.*/g, "");
+  const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
   const v = reviewVerdict(source);
   if (!v) {
     // idea-3381: a FAIL the gate cannot type (rn-b7f53029fa4f `VERDICT: FAIL 4/3/0`, no target) is still a FAIL, never NO VERDICT
