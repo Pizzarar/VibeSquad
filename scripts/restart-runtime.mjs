@@ -925,6 +925,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const d = { ...defaultDeps, ...deps, runVs: (args) => injectedRunVs(args, env) };
   opts = { resumeVerifySec: 90, ...opts };
   const outDir = opts.outDir ?? vsHome(env);
+  const confHome = opts.vsHome ?? outDir;
   const configDir = opts.configDir ?? desktopConfigDir(env);
   const result = { startedAt: new Date(d.now()).toISOString(), dryRun: !!opts.dryRun, steps: [], cutAgents: [], resumedAgents: [], resumeFailed: [], errors: [], oldHash: null, newHash: null, forced: [], ok: false };
   const step = (name, detail = {}) => {
@@ -937,6 +938,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     const det = await detect(opts, d, env);
     let agents = [];
     if (det.runner.health) { try { agents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body); } catch { /* listed below as unknown */ } }
+    let runningConferences = [];
+    try {
+      const coord = await d.coord();
+      if (coord?.liveConferenceRounds) runningConferences = coord.liveConferenceRounds(confHome, { now: d.now(), alive: d.pidAlive });
+    } catch { /* best effort */ }
     result.plan = {
       detected: {
         runner: { pid: det.runner.pid, alive: det.runner.alive, identity: det.runner.identity ?? null, port: det.runner.port, parentPid: det.runner.parent, cmd: det.runner.cmd, health: det.runner.health, hasToken: !!det.runner.token },
@@ -944,6 +950,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         runningAgents: agents.filter((a) => a.status === 'running').map(brief),
         heldAgents: det.runner.health?.heldAgents ?? [],
         lostAgents: agents.filter((a) => a.status === 'lost').map(brief),
+        runningConferences,
         markerFile: path.join(det.configDir, 'server.restarting'),
         ...(det.systemd ? { systemd: det.systemd } : {}),
       },
@@ -1055,6 +1062,54 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       result.errors.push(`deferred: ${description} still running, nothing was stopped`);
       throw new Error('abort');
     };
+    // idea-3830: running conference rounds live on the server, not the runner, so /health does not see them.
+    // Wait for live rounds (bounded by waitTimeoutSec and each seat's timeout + grace in liveConferenceRounds);
+    // --no-wait and --kill-background remain the explicit overrides.
+    let confCoord = null;
+    if (opts.wait && !opts.killBackground) {
+      try { confCoord = await d.coord(); } catch { confCoord = null; }
+    }
+    const readConferences = () => {
+      if (!confCoord?.liveConferenceRounds) return [];
+      try { return confCoord.liveConferenceRounds(confHome, { now: d.now(), alive: d.pidAlive }); }
+      catch { return []; }
+    };
+    const deferForConferences = (confs) => {
+      const description = confCoord?.conferenceDescription ? confCoord.conferenceDescription(confs) : `${confs.length} running conference round(s)`;
+      result.deferred = { conferences: confs, blocking: [description], held: 0, heldAgents: [], leads: [], unresolved: [] };
+      step('deferred: conference round still running', { conferences: confs });
+      result.errors.push(`deferred: ${description} still running, nothing was stopped`);
+      throw new Error('abort');
+    };
+
+    // idea-673: extend or abort the wait (vs restart extend / abort). An extend refreshes the drain to cover the new deadline.
+    const makeApplyControl = ({ getDeadline, setDeadline, target = 'runner idle' }) => async () => {
+      const c = takeControl(outDir);
+      if (!c || (lastControl && c.nonce && c.nonce === lastControl.nonce)) return;
+      const by = String(c.by ?? 'owner').slice(0, 64);
+      if (c.abort) {
+        const reason = String(c.abort.reason ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200);
+        result.controlAbort = { by, reason, at: new Date(d.now()).toISOString() };
+        lastControl = { nonce: c.nonce ?? null, kind: 'abort', by, at: result.controlAbort.at };
+        step('aborted while waiting', result.controlAbort);
+        result.errors.unshift(`aborted by ${by} while waiting for ${target}${reason ? `: ${reason}` : ''}; nothing was stopped`);
+        progress('aborted', { control: lastControl });
+        throw new Error('abort');
+      }
+      const until = Number(c.extendUntil);
+      if (!Number.isFinite(until)) return;
+      const to = Math.min(until, Date.parse(result.startedAt) + EXTEND_MAX_MS);
+      if (to > getDeadline()) {
+        setDeadline(to);
+        if (drainOn) {
+          const ttlMs = Math.min(DRAIN_TTL_MAX_MS, Math.max(1000, getDeadline() - d.now() + ((Number(opts.stopTimeoutSec) || 0) + DRAIN_MARGIN_SEC) * 1000));
+          try { await runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason: `vs restart pid ${process.pid}` }); } catch (e) { result.errors.push(`extend: drain refresh failed (${e.message}); the drain may lapse before the new deadline`); }
+        }
+      }
+      lastControl = { nonce: c.nonce ?? null, kind: 'extend', by, at: new Date(d.now()).toISOString(), waitDeadline: new Date(getDeadline()).toISOString() };
+      result.waitExtended = [...(result.waitExtended ?? []), lastControl];
+      step('wait extended', lastControl);
+    };
 
     // 2. wait for the runner to go idle: no open turns and no idle agent holding background work (a held park). A runner
     // build without the `held` field reports none.
@@ -1088,36 +1143,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       // idea-604: the last /health as read (the settle below reads its held list the restart request's way).
       let lastHealth = health0;
       let suite = readSuite();
-      step('waiting for runner idle', { running, held, ...(suite ? { suite } : {}), timeoutSec: opts.waitTimeoutSec, ...(opts.requester ? { requester: opts.requester } : {}) });
-      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, ...(suite ? { suite } : {}), heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
-      // idea-673: extend or abort the wait (vs restart extend / abort). An extend refreshes the drain to cover the new deadline.
-      const applyControl = async () => {
-        const c = takeControl(outDir);
-        if (!c || (lastControl && c.nonce && c.nonce === lastControl.nonce)) return;
-        const by = String(c.by ?? 'owner').slice(0, 64);
-        if (c.abort) {
-          const reason = String(c.abort.reason ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200);
-          result.controlAbort = { by, reason, at: new Date(d.now()).toISOString() };
-          lastControl = { nonce: c.nonce ?? null, kind: 'abort', by, at: result.controlAbort.at };
-          step('aborted while waiting', result.controlAbort);
-          result.errors.unshift(`aborted by ${by} while waiting for runner idle${reason ? `: ${reason}` : ''}; nothing was stopped`);
-          progress('aborted', { control: lastControl });
-          throw new Error('abort');
-        }
-        const until = Number(c.extendUntil);
-        if (!Number.isFinite(until)) return;
-        const to = Math.min(until, Date.parse(result.startedAt) + EXTEND_MAX_MS);
-        if (to > deadline) {
-          deadline = to;
-          if (drainOn) {
-            const ttlMs = Math.min(DRAIN_TTL_MAX_MS, Math.max(1000, deadline - d.now() + ((Number(opts.stopTimeoutSec) || 0) + DRAIN_MARGIN_SEC) * 1000));
-            try { await runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason: `vs restart pid ${process.pid}` }); } catch (e) { result.errors.push(`extend: drain refresh failed (${e.message}); the drain may lapse before the new deadline`); }
-          }
-        }
-        lastControl = { nonce: c.nonce ?? null, kind: 'extend', by, at: new Date(d.now()).toISOString(), waitDeadline: new Date(deadline).toISOString() };
-        result.waitExtended = [...(result.waitExtended ?? []), lastControl];
-        step('wait extended', lastControl);
-      };
+      let conferences = readConferences();
+      step('waiting for runner idle', { running, held, ...(suite ? { suite } : {}), ...(conferences.length ? { conferences } : {}), timeoutSec: opts.waitTimeoutSec, ...(opts.requester ? { requester: opts.requester } : {}) });
+      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, ...(suite ? { suite } : {}), ...(conferences.length ? { conferences } : {}), heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
+      const applyControl = makeApplyControl({ getDeadline: () => deadline, setDeadline: (to) => { deadline = to; } });
       waitProgress();
       let waitErr = null; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
       const fetchHealth = async () => mine((await runnerCall(det, d, 'GET', '/health', 5000)).body ?? {});
@@ -1157,6 +1186,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       };
       const applyHealth = (h) => {
         suite = readSuite();
+        conferences = readConferences();
         lastHealth = h;
         running = h.running ?? running;
         heldAgents = h.heldAgents ?? [];
@@ -1164,7 +1194,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         heldWork = h.heldWork ?? {};
         critical = Array.isArray(h.critical) ? h.critical : [];
       };
-      while ((initialRunningLeft() > 0 || held > 0 || suite) && d.now() < deadline) {
+      while ((initialRunningLeft() > 0 || held > 0 || suite || conferences.length > 0) && d.now() < deadline) {
         await d.sleep(2000);
         await applyControl();
         try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; initialRunningIds?.clear(); waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
@@ -1234,6 +1264,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         const current = readSuite();
         if (current) deferForSuite(current);
       }
+      if (conferences.length > 0) {
+        const current = readConferences();
+        if (current.length > 0) deferForConferences(current);
+      }
       if (running !== 0 || held > 0 || critical.length > 0) {
         try { result.cutAgents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body).filter((a) => a.status === 'running').map(brief); } catch (e) { fail('list cut agents', e); }
         if (held > 0) result.killedBackground = heldAgents;
@@ -1245,6 +1279,21 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         step('wait timed out, proceeding', { running, cutAgents: result.cutAgents, ...(held > 0 ? { killedBackground: heldAgents } : {}), ...(critical.length > 0 ? { cutCritical: critical } : {}) });
       } else if (waitErr) step('runner unreachable during idle wait', { error: waitErr, note: 'not confirmed idle: /health failed; re-detected below before any stop' });
       else step('runner idle');
+    } else if (opts.wait && !opts.killBackground && readConferences().length > 0) {
+      let deadline = d.now() + opts.waitTimeoutSec * 1000;
+      const applyControl = makeApplyControl({ getDeadline: () => deadline, setDeadline: (to) => { deadline = to; }, target: 'conference rounds' });
+      let conferences = readConferences();
+      const confProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, runnerUnhealthy: true, ...(conferences.length ? { conferences } : {}), ...(lastControl ? { control: lastControl } : {}) });
+      step('waiting for running conference rounds', { conferences, timeoutSec: opts.waitTimeoutSec });
+      confProgress();
+      while (conferences.length > 0 && d.now() < deadline) {
+        await d.sleep(2000);
+        await applyControl();
+        conferences = readConferences();
+        confProgress();
+      }
+      if (conferences.length > 0) deferForConferences(conferences);
+      step('conference rounds finished');
     } else step('wait skipped', { reason: det.runner.health ? 'no-wait' : 'runner not healthy' });
     progress('restarting'); // idea-653: past the wait: stopping and relaunching (no abort from here on)
 
@@ -1405,6 +1454,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // Also covers absent/unhealthy runners. Never defer halfway through a stop.
     const atStop = readSuite();
     if (atStop) deferForSuite(atStop);
+    const atStopConf = readConferences();
+    if (atStopConf.length > 0) deferForConferences(atStopConf);
     if (!(await stopRunner())) throw new Error('runner did not stop');
 
     // 4. stop the server. serve.mjs has no state to flush: its only exit hooks (onServerExit: terminals.mjs, workspace-scripts.mjs)

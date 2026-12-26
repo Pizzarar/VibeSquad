@@ -12,8 +12,12 @@ import { spawnFamily } from "./provider-failover.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
+import {
+  CONFERENCE_SEAT_TIMEOUT_MS as SEAT_TIMEOUT_MS,
+  CONFERENCE_FINALIZER_TIMEOUT_MS as FINALIZER_TIMEOUT_MS,
+} from "./restart-coord.mjs";
 
-export { parseSlateItems };
+export { parseSlateItems, SEAT_TIMEOUT_MS, FINALIZER_TIMEOUT_MS };
 
 export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
@@ -24,8 +28,6 @@ export const MAX_ROOM_DOCS_CHARS = 400_000;
 export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = council.MAX_OUTPUT_CHARS;
 export const MAX_LINEUP_SEATS = 8;
-export const SEAT_TIMEOUT_MS = 10 * 60_000;
-export const FINALIZER_TIMEOUT_MS = 20 * 60_000;
 
 export function formatSeatTimeoutError(timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return "Ran out of time";
@@ -554,6 +556,7 @@ export function createConferenceRoom(opts = {}) {
       const round = current.rounds.at(-1);
       if (running(current) && (!expectedRoundId || round.roundId === expectedRoundId)) {
         round.status = "stopped";
+        delete round.serverPid;
         current.slateFlagged = !round.slateParseOk;
       }
       return current;
@@ -588,6 +591,7 @@ export function createConferenceRoom(opts = {}) {
         if (!running(room)) throw new RoomError(409, "round is not running, nothing to mark interrupted");
         if (controllers.has(round.roundId)) throw new RoomError(409, "round is live, use Stop");
         round.status = "interrupted";
+        delete round.serverPid;
         round.interruptedLabel = INTERRUPTED_LABEL;
         changed = true;
         return room;
@@ -621,7 +625,7 @@ export function createConferenceRoom(opts = {}) {
           .filter(d => d.enabled && (d.pinned || d.sentInRound == null))
           .map(d => d.id);
         current.rounds.push({
-          roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
+          roundId, ts, seatStartedAt: ts, serverPid: process.pid, owner, status: "running", replies: [],
           docIds: roundDocIds,
           slateBefore: current.slate, slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
@@ -685,6 +689,7 @@ export function createConferenceRoom(opts = {}) {
         latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
         latest.status = "running";
         latest.seatStartedAt = timestamp();
+        latest.serverPid = process.pid;
         latest.slateParseOk = false;
         roundId = latest.roundId;
         controllers.set(roundId, controller);
@@ -749,6 +754,7 @@ export function createConferenceRoom(opts = {}) {
                 active.slateAfter = current.slate;
               }
               active.status = "done";
+              delete active.serverPid;
               const included = new Set(activeDocs.map(d => d.id));
               for (const doc of current.docs) {
                 if (included.has(doc.id)) doc.sentInRound ??= roundId;
@@ -823,6 +829,7 @@ export function createConferenceRoom(opts = {}) {
           }
           if (i === current.lineup.length - 1) {
             active.status = "done";
+            delete active.serverPid;
             const included = new Set(activeDocs.map(d => d.id));
             for (const doc of current.docs) {
               if (included.has(doc.id)) doc.sentInRound ??= roundId;

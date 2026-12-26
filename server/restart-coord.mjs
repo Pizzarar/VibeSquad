@@ -13,6 +13,7 @@ import { toAgent } from "./backend/runner-backend.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { effectiveAgentRole, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
+import { pidAlive } from "../runner/lock.mjs";
 import { shellCmdTail } from "../runner/background.mjs";
 import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -643,4 +644,93 @@ export async function reconcileRestartWithCommitments(req, {
     stampCommit: check.stampCommit ?? verifiedStampCommit ?? null,
     ...reconciled,
   };
+}
+
+// ---- conference-room drain awareness (idea-3830) --------------------------------------------------------------------
+
+export const CONFERENCE_ROOMS_FILE = "conference-rooms.json";
+export const CONFERENCE_SEAT_TIMEOUT_MS = 10 * 60_000;
+export const CONFERENCE_FINALIZER_TIMEOUT_MS = 20 * 60_000;
+export const CONFERENCE_SEAT_GRACE_MS = 2 * 60_000;
+
+/**
+ * idea-3830: active running conference rounds from `<vsHome>/conference-rooms.json`.
+ * Guards against stale/zombie `status: "running"` rounds left by a dead or restarted server:
+ *   1. If `round.serverPid` is recorded and that PID is no longer alive, the round is orphaned and ignored.
+ *   2. Every round is bounded by its current seat's timeout (10 min normal seat, 20 min finalizer seat) plus
+ *      CONFERENCE_SEAT_GRACE_MS from `seatStartedAt` (falling back to `round.ts` / `room.updatedAt`).
+ *   3. Missing, unreadable, or corrupt files/records fail safe (return `[]`), never crashing or deadlocking a restart.
+ */
+export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAlive } = {}) {
+  if (!vsHome) return [];
+  let doc;
+  try {
+    const raw = fs.readFileSync(path.join(vsHome, CONFERENCE_ROOMS_FILE), "utf8");
+    doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  } catch {
+    return [];
+  }
+  const rooms = Array.isArray(doc?.rooms) ? doc.rooms : null;
+  if (!rooms) return [];
+  const out = [];
+  for (const room of rooms) {
+    if (!room || typeof room !== "object" || !Array.isArray(room.rounds) || !room.rounds.length) continue;
+    const round = room.rounds.at(-1);
+    if (!round || typeof round !== "object" || round.status !== "running") continue;
+    if (Number.isInteger(round.serverPid) && round.serverPid > 0) {
+      let up = true;
+      try { up = Boolean(alive(round.serverPid)); } catch { up = true; }
+      if (!up) continue;
+    }
+    const lineup = Array.isArray(room.lineup) ? room.lineup : [];
+    const replies = Array.isArray(round.replies) ? round.replies : [];
+    const finIdx = lineup.length
+      ? (Number.isInteger(room.finalizer) && room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : lineup.length - 1)
+      : -1;
+    const hasFinalizerReply = finIdx >= 0 && replies.some((r) => r && r.seatIndex === finIdx);
+    const isFinalizer = lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
+    const seatLimitMs = isFinalizer ? CONFERENCE_FINALIZER_TIMEOUT_MS : CONFERENCE_SEAT_TIMEOUT_MS;
+    const startedIso = typeof round.seatStartedAt === "string" && round.seatStartedAt
+      ? round.seatStartedAt
+      : typeof round.ts === "string" && round.ts
+        ? round.ts
+        : typeof room.updatedAt === "string" && room.updatedAt
+          ? room.updatedAt
+          : null;
+    const startedMs = Date.parse(startedIso ?? "");
+    if (!Number.isFinite(startedMs)) continue;
+    const staleAtMs = startedMs + seatLimitMs + CONFERENCE_SEAT_GRACE_MS;
+    if (now >= staleAtMs) continue;
+    const title = String(room.title ?? "Conference").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Conference";
+    out.push({
+      roomId: String(room.id ?? ""),
+      title,
+      squad: String(room.squad ?? ""),
+      roundId: String(round.roundId ?? ""),
+      seatStartedAt: startedIso,
+      seatIndex: lineup.length ? Math.min(replies.length, lineup.length - 1) : 0,
+      seatCount: lineup.length,
+      isFinalizer,
+      seatLimitMs,
+      staleAt: new Date(staleAtMs).toISOString(),
+      ...(Number.isInteger(round.serverPid) && round.serverPid > 0 ? { serverPid: round.serverPid } : {}),
+    });
+  }
+  return out;
+}
+
+/** Concise human-readable description of live conference rounds for `vs restart status`, logs, and deferral messages. */
+export function conferenceDescription(rounds) {
+  const list = Array.isArray(rounds) ? rounds : [];
+  if (!list.length) return "0 running conference rounds";
+  const label = (r) => {
+    const title = String(r?.title ?? "Conference").replace(/["`\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60) || "Conference";
+    const seat = Number.isInteger(r?.seatCount) && r.seatCount > 0 ? `, seat ${Math.min((r.seatIndex ?? 0) + 1, r.seatCount)}/${r.seatCount}` : "";
+    const id = r?.roomId ? `, room ${String(r.roomId).slice(0, 12)}` : "";
+    return `${title}${seat}${id}`;
+  };
+  if (list.length === 1) return `1 running conference round (${label(list[0])})`;
+  const shown = list.slice(0, 3).map(label).join("; ");
+  const extra = list.length > 3 ? `; +${list.length - 3} more` : "";
+  return `${list.length} running conference rounds (${shown}${extra})`;
 }

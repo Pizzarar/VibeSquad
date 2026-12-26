@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { buildHolderIndex, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { buildHolderIndex, conferenceDescription, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -193,6 +193,7 @@ const ABORT_REASON_MAX = 900;
 export function deferredAbortReason(r) {
   const d = r?.deferred;
   if (d?.suite) return cleanHead(`the restart deferred on ${suiteDescription(d.suite)}`, ABORT_REASON_MAX);
+  if (Array.isArray(d?.conferences) && d.conferences.length) return cleanHead(`the restart deferred on ${conferenceDescription(d.conferences)}`, ABORT_REASON_MAX);
   const lines = Array.isArray(d?.blocking) && d.blocking.length ? d.blocking
     : (d?.heldAgents ?? []).map((id) => {
       const lead = (d.leads ?? []).find((l) => (l.heldAgents ?? []).includes(id));
@@ -736,9 +737,15 @@ export function progressLine(p, now = Date.now()) {
   const head = `  vs restart pid ${p.pid}${p.alive ? "" : " (EXITED)"}: ${p.phase ?? "?"}`;
   if (p.phase === "waiting") {
     const left = Math.round((Date.parse(p.waitDeadline ?? "") - now) / 60_000);
+    if (p.runnerUnhealthy) {
+      const conf = Array.isArray(p.conferences) && p.conferences.length ? conferenceDescription(p.conferences) : "conference rounds";
+      const dlConf = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then defers)` : "";
+      return `${head} for ${conf} (runner not healthy)${dlConf}; updated ${p.at ?? "?"}`;
+    }
     const who = Array.isArray(p.heldAgents) && p.heldAgents.length ? `: ${p.heldAgents.slice(0, 6).join(", ")}` : "";
     const dl = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then held work defers, running turns are cut)` : "";
-    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who}${p.suite ? `, waiting for ${suiteDescription(p.suite)}` : ""})${dl}; updated ${p.at ?? "?"}`;
+    const conf = Array.isArray(p.conferences) && p.conferences.length ? `, waiting for ${conferenceDescription(p.conferences)}` : "";
+    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who}${p.suite ? `, waiting for ${suiteDescription(p.suite)}` : ""}${conf})${dl}; updated ${p.at ?? "?"}`;
   }
   if (p.phase === "finished") return `${head}${p.ok === false ? " (not ok)" : ""}${p.resultFile ? `, result ${path.basename(p.resultFile)}` : ""}; updated ${p.at ?? "?"}`;
   return `${head}; updated ${p.at ?? "?"}`;
@@ -818,7 +825,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -850,6 +857,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
 
   // A foreground holder need not appear in runner health or belong to an asked
   // lane. Keep collecting lead drains, but gate both paths to fire independently.
+  const liveConfs = Array.isArray(conferences) && conferences.length ? conferences : null;
   if (["requested", "draining", "ready"].includes(req.state)) {
     if (suite) {
       if (req.suite?.pid !== suite.pid || req.suite?.startedAt !== suite.startedAt) {
@@ -864,6 +872,21 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       }
       if (req.state === "ready") return actions;
     } else delete req.suite;
+    if (liveConfs) {
+      const prevIds = (Array.isArray(req.conferences) ? req.conferences : []).map((c) => c.roundId).join(",");
+      const nextIds = liveConfs.map((c) => c.roundId).join(",");
+      if (prevIds !== nextIds) {
+        const text = `waiting for ${conferenceDescription(liveConfs)}`;
+        event(req, at, text);
+        actions.push({ kind: "log", text: `restart-request ${req.id} ${text}` });
+      }
+      req.conferences = liveConfs;
+      if (now >= Date.parse(req.deadline)) {
+        abort(req, at, `deadline passed with ${conferenceDescription(liveConfs)} still running, nothing fired`);
+        return close();
+      }
+      if (req.state === "ready") return actions;
+    } else delete req.conferences;
   }
   if (req.state === "requested" || req.state === "draining") {
     const cap = parseAutoDrainCap(autoDrainCap);
@@ -990,6 +1013,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} drained`);
     }
     if (suite) return actions;
+    if (liveConfs) return actions;
     const past = now >= Date.parse(req.deadline);
     if (req.state === "requested") {
       if (!past) return actions;
@@ -1314,6 +1338,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   else if (req.cooldownUntil && req.requestedAt) lines.push(`  cooldown ended at ${req.cooldownUntil}; drain started ${req.requestedAt}`);
   else if (req.windowAt && !queued) lines.push(`  window ${req.windowAt}; drain started ${req.requestedAt ?? "?"}`);
   if (req.suite && !TERMINAL.has(req.state)) lines.push(`  waiting for ${suiteDescription(req.suite)}`);
+  if (Array.isArray(req.conferences) && req.conferences.length && !TERMINAL.has(req.state)) lines.push(`  waiting for ${conferenceDescription(req.conferences)}`);
   const asked = Object.entries(req.asked ?? {});
   const settled = asked.filter(([id]) => req.drained?.[id] || req.gone?.[id]).length;
   if (asked.length) lines.push(`  leads: ${settled}/${asked.length} drained or gone`);
@@ -1647,6 +1672,8 @@ export function createRestartRequestLoop({
   drain = null,
   // idea-653: the firing request's script progress (readRestartProgress); a test seam for the pid check.
   progressOf = (req) => readRestartProgress(home, req),
+  // idea-3830: live running conference rounds from <vsHome>/conference-rooms.json; a test seam.
+  conferencesOf = (ms) => liveConferenceRounds(vsHomeOf(home), { now: ms }),
   // idea-1856: does the request's requester have its own `vs watch --restart` (armed, or fired since the request)? Then the
   // watch pings it and the close notice skips it. Fail open to "not watched" (it gets the notice) on an unreadable registry.
   requesterWatch = (req) => requesterHasRestartWatch(req, { home }),
@@ -1836,7 +1863,8 @@ export function createRestartRequestLoop({
       const req = doc.current;
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
-      const actions = stepRequest(req, { suite, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs });
+      const conferences = open && queueDue(req, ms) ? conferencesOf(ms) : null;
+      const actions = stepRequest(req, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs });
       if (req.state === "done" && Number.isFinite(Date.parse(req.result?.finishedAt))) {
         doc.lastSuccessfulFinishedAt = req.result.finishedAt;
       }
