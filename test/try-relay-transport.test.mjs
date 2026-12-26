@@ -14,7 +14,12 @@ import { createRelayServer, CSP, TRY_SANDBOX_CSP, TRY_SANDBOX_HEADERS } from "..
 import { createInProcessDispatcher } from "../server/relay-tunnel.mjs";
 import { createTryFrameStore, TRY_FRAME_PREFIX } from "../server/try-frame.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
-import { createTryRelayFetch, DEFAULT_SLICE_BYTES } from "../src/tryRelayFetch.ts";
+import {
+  createTryRelayFetch,
+  createTryRelayRequestQueue,
+  DEFAULT_MAX_RELAY_REQUESTS,
+  DEFAULT_SLICE_BYTES,
+} from "../src/tryRelayFetch.ts";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub681");
 mkdirSync(tmpRoot, { recursive: true });
@@ -218,8 +223,9 @@ describe("relay-server /try-sandbox route and /assets CORS", () => {
     const relay = createRelayServer({ port: 0, staticDir });
     const { port } = await relay.listen();
     try {
-      // Main page headers byte-identical
+      // Main page headers byte-identical (must never gain 'unsafe-eval')
       assert.equal(CSP, PLAN_CSP);
+      assert.doesNotMatch(CSP, /unsafe-eval/i);
       for (const p of ["/", "/pair"]) {
         const r = await httpReq(port, "GET", p);
         assert.equal(r.status, 200, p);
@@ -240,6 +246,7 @@ describe("relay-server /try-sandbox route and /assets CORS", () => {
         assert.equal(csp, TRY_SANDBOX_CSP);
         assert.match(csp, /(?:^|;\s*)sandbox allow-scripts allow-forms allow-pointer-lock(?:;|$)/);
         assert.doesNotMatch(csp, /allow-same-origin|allow-top-navigation|allow-popups/i);
+        assert.match(csp, /(?:^|;\s*)script-src [^;]*'unsafe-eval'[^;]*(?:;|$)/, "sandbox script-src must allow 'unsafe-eval' for Godot JavaScriptBridge.eval");
         assert.match(csp, /(?:^|;\s*)connect-src blob: data:(?:;|$)/);
         assert.match(csp, /(?:^|;\s*)frame-ancestors 'self'(?:;|$)/);
         assert.doesNotMatch(csp, /https?:|wss?:|\*/i, "no external hosts or wildcards in sandbox CSP");
@@ -255,9 +262,13 @@ describe("relay-server /try-sandbox route and /assets CORS", () => {
       assert.equal(head.body.length, 0);
       assert.equal(head.headers["content-security-policy"], TRY_SANDBOX_HEADERS["Content-Security-Policy"]);
 
-      // Direct /try-sandbox.html and /sw.js stay 404
+      // Direct /try-sandbox.html and /sw.js stay 404; /favicon.ico returns 204 (no console 404 spam)
       assert.equal((await httpReq(port, "GET", "/try-sandbox.html")).status, 404);
       assert.equal((await httpReq(port, "GET", "/sw.js")).status, 404);
+      const fav = await httpReq(port, "GET", "/favicon.ico");
+      assert.equal(fav.status, 204);
+      assert.equal(fav.body.length, 0);
+      assert.equal(fav.headers["content-security-policy"], PLAN_CSP);
 
       // Missing try-sandbox.html -> 503 with sandbox headers
       const emptyDir = mkdtempSync(join(tmp, "empty-dist-"));
@@ -399,11 +410,28 @@ describe("createTryRelayFetch", () => {
     }
     assert.equal(calls, 0);
 
-    // Invalid basePaths also fail without echoing the token.
-    for (const b of ["", "/", "//evil/x", "/a/../b", `/a\\b/${SECRET_TOKEN}`, `/a?${SECRET_TOKEN}`]) {
+    // Invalid basePaths also fail without echoing the token (only /__vibesquad/try-frame/<token> is allowed).
+    for (const b of [
+      "",
+      "/",
+      "//evil/x",
+      "/a/../b",
+      `/a\\b/${SECRET_TOKEN}`,
+      `/a?${SECRET_TOKEN}`,
+      "/api/projects",
+      "/__vibesquad/try-frame",
+      "/__vibesquad/try-frame/",
+      "/__vibesquad/try-frame/too-short",
+      `${BASE}/extra`,
+      `${BASE}//`,
+      `${BASE}?x=1`,
+      `${BASE}#hash`,
+      `/__vibesquad/try-frame/%41${"A".repeat(28)}`,
+    ]) {
       assert.throws(
         () => createTryRelayFetch({ basePath: b, fetch: async () => new Response() }),
         (err) => err instanceof TypeError && !String(err.message).includes(SECRET_TOKEN),
+        `expected TypeError for basePath=${JSON.stringify(b)}`,
       );
     }
     // Already-aborted signal rejects before calling fetch.
@@ -411,6 +439,64 @@ describe("createTryRelayFetch", () => {
     ac.abort(new Error("cancelled"));
     await assert.rejects(() => f("index.html", { signal: ac.signal }), /cancelled/);
     assert.equal(calls, 0);
+  });
+
+  test("passes HEAD through without a Range GET, drops content-encoding, and caps real requests via shared queue", async () => {
+    const seen = [];
+    const queue = createTryRelayRequestQueue(DEFAULT_MAX_RELAY_REQUESTS);
+    assert.equal(DEFAULT_MAX_RELAY_REQUESTS, 6);
+
+    const f = createTryRelayFetch({
+      basePath: BASE,
+      requestQueue: queue,
+      fetch: async (url, init) => {
+        seen.push({ url, method: init?.method, range: init?.headers?.range ?? null });
+        if (init?.method === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: { "content-length": "1234567", "content-encoding": "gzip", "content-type": "application/wasm" },
+          });
+        }
+        await new Promise((r) => setTimeout(r, 8));
+        return new Response("ok", {
+          status: 200,
+          headers: { "content-length": "2", "content-encoding": "gzip", "content-type": "text/plain" },
+        });
+      },
+    });
+
+    const head = await f("game.wasm", { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.body, null);
+    assert.equal(head.headers["content-length"], "1234567");
+    assert.equal(head.headers["content-encoding"], undefined, "content-encoding must be dropped");
+    assert.deepEqual(seen[0], { url: `${BASE}/game.wasm`, method: "HEAD", range: null });
+
+    // 40 small files concurrently: max active never exceeds 6, zero errors
+    const results = await Promise.all(
+      Array.from({ length: 40 }, (_, i) => f(`f${i}.txt`).then(async (r) => ({ status: r.status, enc: r.headers["content-encoding"], text: new TextDecoder().decode(await readAll(r.body)) }))),
+    );
+    assert.equal(results.length, 40);
+    assert.ok(results.every((r) => r.status === 200 && r.enc === undefined && r.text === "ok"));
+    assert.ok(queue.getStats().maxObservedActive <= 6, `expected <= 6 active, got ${queue.getStats().maxObservedActive}`);
+    assert.equal(queue.getStats().active, 0);
+    assert.equal(queue.getStats().queued, 0);
+
+    // Round-robin fairness: stream A queues 3 slices, stream B queues 1; B runs before A's 3rd slice.
+    const fairQ = createTryRelayRequestQueue(1);
+    const order = [];
+    const r0 = await fairQ.acquire("hold");
+    const pA1 = fairQ.run("A", undefined, async () => { order.push("A1"); });
+    const pA2 = fairQ.run("A", undefined, async () => { order.push("A2"); });
+    const pA3 = fairQ.run("A", undefined, async () => { order.push("A3"); });
+    const pB1 = fairQ.run("B", undefined, async () => { order.push("B1"); });
+    const abortC = new AbortController();
+    const pC1 = fairQ.run("C", abortC.signal, async () => { order.push("C1"); });
+    abortC.abort(new Error("stop"));
+    await assert.rejects(() => pC1, /stop/);
+    r0();
+    await Promise.all([pA1, pA2, pA3, pB1]);
+    assert.deepEqual(order, ["A1", "B1", "A2", "A3"]);
   });
 
   test("maps empty path to index.html and streams multi-MiB file in paced 512 KiB slices (max 2 in flight)", async () => {

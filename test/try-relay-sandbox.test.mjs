@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { build as viteBuild } from "vite";
 import { findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
-import { createTryRelayBridge, isValidRelayAssetPath } from "../src/tryRelayBridge.ts";
+import { createTryRelayBridge, DEFAULT_BRIDGE_LIMITS, isValidRelayAssetPath } from "../src/tryRelayBridge.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const TMP_ROOT = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub682");
@@ -20,7 +20,7 @@ const TMP_ROOT = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-tes
 const EXACT_SANDBOX_CSP = [
   "sandbox allow-scripts allow-forms allow-pointer-lock",
   "default-src 'none'",
-  "script-src 'self' blob: 'unsafe-inline' 'wasm-unsafe-eval'",
+  "script-src 'self' blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'",
   "style-src 'unsafe-inline' blob:",
   "img-src blob: data:",
   "media-src blob: data:",
@@ -146,7 +146,7 @@ test("tryRelayBridge rejects hostile messages, enforces caps, strips sensitive h
 
   const bridge = createTryRelayBridge({
     targetWindow: target,
-    limits: { maxInFlight: 2, maxOpenStreams: 2, maxQueuedBytes: 128 * 1024, maxStreamWindowBytes: 64 * 1024 },
+    limits: { maxInFlight: 2, maxOpenStreams: 2, maxPendingRequests: 0, maxQueuedBytes: 128 * 1024, maxStreamWindowBytes: 64 * 1024 },
     fetcher: async (path, opts) => {
       fetchCalls += 1;
       if (path === "leak.txt") {
@@ -158,6 +158,7 @@ test("tryRelayBridge rejects hostile messages, enforces caps, strips sensitive h
           headers: {
             "content-type": "text/plain; charset=utf-8",
             "content-length": "5",
+            "content-encoding": "gzip",
             "set-cookie": "session=secret",
             authorization: "Bearer xyz",
             location: SECRET_BASE,
@@ -254,6 +255,7 @@ test("tryRelayBridge rejects hostile messages, enforces caps, strips sensitive h
   assert.equal(r5.headers.location, undefined);
   assert.equal(r5.headers["x-vibesquad-token"], undefined);
   assert.equal(r5.headers["cache-control"], undefined);
+  assert.equal(r5.headers["content-encoding"], undefined, "content-encoding must be dropped on already-decoded bytes");
   assert.equal(r5.headers["content-type"], "text/plain; charset=utf-8");
   port.postMessage({ op: "abort", id: 5 });
 
@@ -304,6 +306,87 @@ test("tryRelayBridge rejects hostile messages, enforces caps, strips sensitive h
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(client.inbox.length, 0, "no late messages sent after destroy");
   assert.ok(fetchCalls >= 5);
+});
+
+test("tryRelayBridge defaults maxInFlight to 6, queues 40 small files with zero 429, and times out stuck streams", async () => {
+  assert.equal(DEFAULT_BRIDGE_LIMITS.maxInFlight, 6);
+
+  // 1. 40 small files all succeed with zero 429 and at most maxInFlight concurrent fetches.
+  const target = makeFakeTargetWindow();
+  let active = 0;
+  let maxActive = 0;
+  const bridge = createTryRelayBridge({
+    targetWindow: target,
+    limits: { maxInFlight: 6, maxOpenStreams: 6 },
+    fetcher: async (path) => {
+      active += 1;
+      if (active > maxActive) maxActive = active;
+      await new Promise((r) => setTimeout(r, 4));
+      active -= 1;
+      return {
+        status: 200,
+        headers: { "content-type": "text/plain", "content-length": String(path.length) },
+        body: streamFromBytes(new TextEncoder().encode(path)),
+      };
+    },
+  });
+  const port = target.sent[0].port;
+  const statuses = new Map();
+  const ended = new Set();
+  port.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.op === "res") {
+      statuses.set(m.id, m.status);
+      if (m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 1024 });
+    } else if (m.op === "chunk") {
+      port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+    } else if (m.op === "end") {
+      ended.add(m.id);
+    } else if (m.op === "err") {
+      statuses.set(m.id, m.status);
+    }
+  };
+  port.start();
+  for (let i = 1; i <= 40; i += 1) {
+    port.postMessage({ op: "req", id: i, method: "GET", path: `file-${i}.txt` });
+  }
+  const deadline = Date.now() + 5000;
+  while (ended.size < 40 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(ended.size, 40, `expected all 40 files to complete, got ${ended.size}`);
+  for (let i = 1; i <= 40; i += 1) assert.equal(statuses.get(i), 200, `file ${i} must return 200 (no 429)`);
+  assert.ok(maxActive <= 6, `maxActive must be <= 6, got ${maxActive}`);
+  assert.equal(bridge.getStats().pendingRequests, 0);
+  bridge.destroy();
+
+  // 2. Stuck/idle stream times out and unblocks queued request.
+  const target2 = makeFakeTargetWindow();
+  const bridge2 = createTryRelayBridge({
+    targetWindow: target2,
+    limits: { maxInFlight: 1, maxOpenStreams: 1, idleStreamTimeoutMs: 60, requestTimeoutMs: 60 },
+    fetcher: async (path, opts) => {
+      if (path === "stuck") {
+        return await new Promise((_, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      return { status: 200, headers: { "content-length": "2" }, body: streamFromBytes(new TextEncoder().encode("ok")) };
+    },
+  });
+  const port2 = target2.sent[0].port;
+  const client2 = makePortClient(port2);
+  port2.postMessage({ op: "req", id: 1, method: "GET", path: "stuck" });
+  port2.postMessage({ op: "req", id: 2, method: "GET", path: "after.txt" });
+  const m1 = await client2.next();
+  assert.equal(m1.op, "err");
+  assert.equal(m1.id, 1);
+  assert.equal(m1.status, 504);
+  const m2 = await client2.next();
+  assert.equal(m2.op, "res");
+  assert.equal(m2.id, 2);
+  assert.equal(m2.status, 200);
+  bridge2.destroy();
 });
 
 test("tryRelayBridge streams 24 MiB file with pull/ack backpressure and bounded queued memory", async () => {
@@ -1030,5 +1113,108 @@ test("Chromium E2E: WASM streaming, Range, 404, XHR, Worker, real Godot 4.7.2 lo
   const allowedHits = new Set(["/", "/try-sandbox", "/favicon.ico", ...builtAssetFiles]);
   for (const hit of srv.httpHits) {
     assert.ok(allowedHits.has(hit), `unexpected HTTP hit from sandboxed build: ${hit}`);
+  }
+});
+
+test("real Chromium: /try-sandbox fails closed on non-null origin and preserves importmap/json/shader scripts", { timeout: 90_000 }, async (t) => {
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  assert.ok(pw && exe, `Playwright/Chromium required (no skip allowed): pw=${!!pw} exe=${exe}`);
+
+  mkdirSync(TMP_ROOT, { recursive: true });
+  const tmpDir = mkdtempSync(join(TMP_ROOT, "sandbox-hardening-"));
+  const outDir = join(tmpDir, "dist");
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const sandboxHtml = await buildTrySandboxBundle(outDir);
+  const files = {
+    "index.html": {
+      type: "text/html; charset=utf-8",
+      body: `<!doctype html><html><head><meta charset="utf-8">
+        <script type="importmap">{"imports":{"my-alias":"./assets/helper.js"}}</script>
+        <script type="application/json" id="cfg-data">{"answer":42}</script>
+        <script type="x-shader/x-fragment" id="frag-src">void main(){}</script>
+      </head><body>
+        <script>
+          window.parent.postMessage({
+            __testDone: true,
+            result: {
+              cfgType: document.getElementById("cfg-data")?.getAttribute("type"),
+              cfgParsed: JSON.parse(document.getElementById("cfg-data")?.textContent || "{}"),
+              fragType: document.getElementById("frag-src")?.getAttribute("type"),
+              fragText: document.getElementById("frag-src")?.textContent?.trim(),
+              mapType: document.querySelector('script[type="importmap"]')?.getAttribute("type"),
+            },
+          }, "*");
+        </script>
+      </body></html>`,
+    },
+    "assets/helper.js": {
+      type: "text/javascript; charset=utf-8",
+      body: `export const ok = true;`,
+    },
+  };
+  const parentHtml = makeParentHarnessHtml(encodeFiles(files));
+  const srv = await serveSandboxHost({ sandboxHtml, sandboxOutDir: outDir, parentHtml });
+  t.after(() => srv.close());
+
+  const browser = await pw.chromium.launch({ executablePath: exe, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+
+  // 1. Inside opaque sandbox: importmap, application/json, and x-shader/* keep their type and are not executed as JS.
+  await page.goto(srv.url, { waitUntil: "load" });
+  const dataCheck = await page.evaluate(() => Promise.race([
+    window.__done,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("timed out waiting for __done")), 15_000)),
+  ]));
+  assert.deepEqual(pageErrors, [], `non-JS inline scripts must not throw JS errors: ${pageErrors.join("; ")}`);
+  assert.equal(dataCheck.cfgType, "application/json");
+  assert.deepEqual(dataCheck.cfgParsed, { answer: 42 });
+  assert.equal(dataCheck.fragType, "x-shader/x-fragment");
+  assert.equal(dataCheck.fragText, "void main(){}");
+  assert.equal(dataCheck.mapType, "importmap");
+
+  // 2. Directly on a normal origin (without sandbox CSP): /try-sandbox must fail closed and ignore init port.
+  const normalPage = await browser.newPage();
+  const normalHtml = readFileSync(join(outDir, "try-sandbox.html"), "utf8");
+  const normalSrv = createServer((req, res) => {
+    const u = (req.url || "/").split("?")[0];
+    if (u === "/try-sandbox") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(normalHtml);
+      return;
+    }
+    if (u.startsWith("/assets/")) {
+      const f = join(outDir, u.slice(1));
+      if (existsSync(f)) {
+        res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+        res.end(readFileSync(f));
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => normalSrv.listen(0, "127.0.0.1", r));
+  try {
+    const np = normalSrv.address().port;
+    await normalPage.goto(`http://127.0.0.1:${np}/try-sandbox`, { waitUntil: "load" });
+    const gotReply = await normalPage.evaluate(async () => {
+      if (self.origin === "null") return "was-null";
+      const ch = new MessageChannel();
+      let replied = false;
+      ch.port1.onmessage = () => { replied = true; };
+      ch.port1.start();
+      window.postMessage({ vsTryRelayInit: 1 }, "*", [ch.port2]);
+      await new Promise((r) => setTimeout(r, 150));
+      return replied;
+    });
+    assert.equal(gotReply, false, "try-sandbox must fail closed and ignore init on non-null origin");
+  } finally {
+    await normalPage.close();
+    await new Promise((r) => normalSrv.close(r));
   }
 });

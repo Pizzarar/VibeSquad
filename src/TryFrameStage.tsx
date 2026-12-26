@@ -18,7 +18,7 @@ import {
   type TryFrameCacheEntry,
 } from "./shellV2TryMonitorLogic";
 import { createTryRelayBridge, type TryRelayAssetFetcher, type TryRelayBridge } from "./tryRelayBridge";
-import { createTryRelayFetch } from "./tryRelayFetch";
+import { createTryRelayFetch, createTryRelayRequestQueue, DEFAULT_MAX_RELAY_REQUESTS } from "./tryRelayFetch";
 import { createIndexedDbTrySaveStore, createTrySaveHandler } from "./trySaveVault";
 import "./tryFrameStage.css";
 
@@ -28,6 +28,28 @@ const TRY_SANDBOX_URL = "/try-sandbox";
 const MAX_TIMER_MS = 0x7fffffff;
 const PLAY_SETTLE_MS = 250;
 const PLAY_IDLE_FALLBACK_MS = 650;
+
+// Per-window save gate for relay sandbox iframes: immediately blocks save reads/writes on teardown,
+// build switch, or self-navigation/reload, and requires a per-mount saveToken on relay writes so
+// trailing messages from an unloading build can never land in the next build's save slot.
+const relayManagedWindows = new WeakSet<object>();
+const relaySaveAllowed = new WeakMap<object, boolean>();
+
+function isRelaySaveWindow(source: unknown): boolean {
+  return Boolean(source && typeof source === "object" && relayManagedWindows.has(source));
+}
+
+function isRelaySaveWindowAllowed(source: unknown): boolean {
+  if (!source || typeof source !== "object") return true;
+  if (!relayManagedWindows.has(source)) return true;
+  return relaySaveAllowed.get(source) === true;
+}
+
+function setRelaySaveWindowState(win: Window | null | undefined, allowed: boolean): void {
+  if (!win || typeof win !== "object") return;
+  relayManagedWindows.add(win);
+  relaySaveAllowed.set(win, allowed);
+}
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
 export function useTryFrameHref(
@@ -117,6 +139,8 @@ export function useTrySaveVault({
           store: saveStore,
           getMainWindow,
           getCompareWindow,
+          isSaveAllowed: isRelaySaveWindowAllowed,
+          requireSaveToken: isRelaySaveWindow,
         })
       : null
   ), [normalizedProject, saveStore, getMainWindow, getCompareWindow]);
@@ -147,6 +171,7 @@ type RelayPhase =
   | "confirm-size"
   | "loading"
   | "playing"
+  | "reloaded"
   | "cancelled"
   | "lost"
   | "expired"
@@ -171,6 +196,9 @@ function RelayTrySandboxedFrame({
 }) {
   const localFrameRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<TryRelayBridge | null>(null);
+  const bridgeWindowRef = useRef<Window | null>(null);
+  const bridgeMountKeyRef = useRef<string | null>(null);
+  const ignoringTeardownLoadRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -183,6 +211,7 @@ function RelayTrySandboxedFrame({
   const [sizeBytes, setSizeBytes] = useState<number | null>(null);
   const [loadedBytes, setLoadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
+  const mountKey = `${basePath}:${attempt}`;
 
   const setFrameNode = useCallback((node: HTMLIFrameElement | null) => {
     localFrameRef.current = node;
@@ -206,11 +235,19 @@ function RelayTrySandboxedFrame({
       abortRef.current.abort();
       abortRef.current = null;
     }
+    if (bridgeWindowRef.current) {
+      setRelaySaveWindowState(bridgeWindowRef.current, false);
+      bridgeWindowRef.current = null;
+    }
+    if (localFrameRef.current?.contentWindow) {
+      setRelaySaveWindowState(localFrameRef.current.contentWindow, false);
+    }
     if (bridgeRef.current) {
       bridgeRef.current.destroy();
       bridgeRef.current = null;
     }
     if (blankFrame && localFrameRef.current) {
+      ignoringTeardownLoadRef.current = true;
       try {
         localFrameRef.current.src = "about:blank";
       } catch {
@@ -219,10 +256,12 @@ function RelayTrySandboxedFrame({
     }
   }, [clearTimers]);
 
-  // Reset confirmation when the build token changes.
+  // Reset confirmation and bridge mount tracking when the build token changes.
   useEffect(() => {
     confirmedRef.current = false;
     probedTotalRef.current = null;
+    bridgeMountKeyRef.current = null;
+    ignoringTeardownLoadRef.current = false;
     setSizeBytes(null);
     setLoadedBytes(0);
     setTotalBytes(null);
@@ -299,17 +338,34 @@ function RelayTrySandboxedFrame({
 
   const handleFrameLoad: ReactEventHandler<HTMLIFrameElement> = useCallback((event) => {
     const iframe = event.currentTarget;
+    // Ignore our own about:blank teardown navigations.
+    if (ignoringTeardownLoadRef.current) return;
     if (phase !== "loading" && phase !== "playing") return;
     if (!iframe.contentWindow) return;
 
+    // One bridge per mount: any later load on this same frame means the build navigated or reloaded itself.
+    if (bridgeMountKeyRef.current === mountKey) {
+      runIdRef.current += 1;
+      teardownBridge(true);
+      setPhase("reloaded");
+      return;
+    }
+
     teardownBridge(false);
+    ignoringTeardownLoadRef.current = false;
+    bridgeMountKeyRef.current = mountKey;
+    bridgeWindowRef.current = iframe.contentWindow;
+    setRelaySaveWindowState(iframe.contentWindow, true);
+
     const runId = ++runIdRef.current;
     const abort = new AbortController();
     abortRef.current = abort;
     let sawBytes = false;
     let knownTotalFromStreams = 0;
 
-    const rawFetcher = createTryRelayFetch({ fetch: window.fetch.bind(window), basePath });
+    // Share one fair 6-request budget across all streams and Range slices for this build.
+    const requestQueue = createTryRelayRequestQueue(DEFAULT_MAX_RELAY_REQUESTS);
+    const rawFetcher = createTryRelayFetch({ fetch: window.fetch.bind(window), basePath, requestQueue });
     const wrappedFetcher: TryRelayAssetFetcher = async (path, opts) => {
       if (abort.signal.aborted || runId !== runIdRef.current) {
         throw new DOMException("Aborted", "AbortError");
@@ -364,6 +420,7 @@ function RelayTrySandboxedFrame({
     const bridge = createTryRelayBridge({
       targetWindow: iframe.contentWindow,
       fetcher: wrappedFetcher,
+      requestQueue,
       onProgress: (progress) => {
         if (abort.signal.aborted || runId !== runIdRef.current) return;
         const nextTotal = Math.max(progress.totalBytes ?? 0, probedTotalRef.current ?? 0) || null;
@@ -380,6 +437,9 @@ function RelayTrySandboxedFrame({
           idleTimerRef.current = null;
         }
 
+        // Godot loads its two small AudioWorklet scripts asynchronously right around VSDEMO_READY
+        // (openStreams is briefly 2 until they finish). Keep the 99% / 650 ms settle fallback so the
+        // loading overlay clears promptly once the main bundle is ready.
         const nearlyDone = nextTotal !== null && nextTotal > 0 && progress.loadedBytes >= nextTotal * 0.99;
         if (sawBytes && progress.activeRequests === 0 && (progress.openStreams === 0 || nearlyDone)) {
           settleTimerRef.current = setTimeout(() => {
@@ -396,7 +456,7 @@ function RelayTrySandboxedFrame({
     });
     bridgeRef.current = bridge;
     onLoad?.(event);
-  }, [basePath, onLoad, phase, teardownBridge]);
+  }, [basePath, mountKey, onLoad, phase, teardownBridge]);
 
   const handleCancel = useCallback(() => {
     runIdRef.current += 1;
@@ -406,13 +466,16 @@ function RelayTrySandboxedFrame({
   }, [teardownBridge]);
 
   const handleConfirmDownload = useCallback(() => {
+    ignoringTeardownLoadRef.current = false;
     confirmedRef.current = true;
     setLoadedBytes(0);
+    setAttempt(count => count + 1);
     setPhase("loading");
   }, []);
 
   const handleRetry = useCallback(() => {
     runIdRef.current += 1;
+    ignoringTeardownLoadRef.current = false;
     teardownBridge(true);
     setLoadedBytes(0);
     if (phase === "expired" && onRetry) {
@@ -422,6 +485,15 @@ function RelayTrySandboxedFrame({
     setAttempt(count => count + 1);
     setPhase("checking");
   }, [onRetry, phase, teardownBridge]);
+
+  const handleReload = useCallback(() => {
+    runIdRef.current += 1;
+    ignoringTeardownLoadRef.current = false;
+    teardownBridge(true);
+    setLoadedBytes(0);
+    setAttempt(count => count + 1);
+    setPhase("loading");
+  }, [teardownBridge]);
 
   const showIframe = phase === "loading" || phase === "playing";
   const pct = totalBytes && totalBytes > 0 ? Math.min(100, Math.max(0, Math.round((loadedBytes / totalBytes) * 100))) : null;
@@ -435,7 +507,7 @@ function RelayTrySandboxedFrame({
     <div className="vs-try-relay-wrap" data-relay-state={phase}>
       {showIframe && (
         <iframe
-          key={attempt}
+          key={mountKey}
           ref={setFrameNode}
           src={TRY_SANDBOX_URL}
           title={title}
@@ -488,6 +560,17 @@ function RelayTrySandboxedFrame({
             <p className="vs-try-relay-bytes">{progressText}</p>
             <div className="vs-try-relay-actions">
               <button type="button" className="vs-try-relay-btn" onClick={handleCancel}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {phase === "reloaded" && (
+        <div className="vs-try-relay-overlay" role="alert">
+          <div className="vs-try-relay-card">
+            <p className="vs-try-relay-title">Build reloaded itself</p>
+            <p className="vs-try-relay-text">The connection and saves were stopped so it cannot reset its own sandbox. Reload to start fresh.</p>
+            <div className="vs-try-relay-actions">
+              <button type="button" className="vs-try-relay-btn vs-try-relay-btn-primary" onClick={handleReload}>Reload</button>
             </div>
           </div>
         </div>

@@ -104,6 +104,8 @@ func _ready() -> void:
 \taudio_player.stream = wav
 \tadd_child(audio_player)
 \t_update_label()
+\tvar js_eval_res = JavaScriptBridge.eval("6 * 7")
+\tprint("VSDEMO_EVAL=%s" % str(js_eval_res))
 \tprint("VSDEMO_READY taps=%d" % tap_count)
 func _load_save() -> void:
 \tif FileAccess.file_exists(SAVE_PATH):
@@ -507,6 +509,10 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
       await page.click(".vs-try-relay-btn-primary");
       const ready1 = await waitLog("VSDEMO_READY", gStartIdx, 45_000);
       assert.ok(ready1, "Godot must start");
+      const evalLog = await waitLog("VSDEMO_EVAL=42", gStartIdx, 5_000);
+      assert.ok(evalLog, "Godot JavaScriptBridge.eval must return 42 without EvalError");
+      const evalErr = consoleLogs.slice(gStartIdx).find((l) => l.includes("EvalError"));
+      assert.equal(evalErr, undefined, `unexpected EvalError: ${evalErr}`);
       const godotLoadMs = Date.now() - gT0;
       await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
       const shot1 = await page.locator(".vs-try-relay-wrap > iframe").screenshot();
@@ -604,6 +610,34 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
       assert.equal(await page.locator(".vs-try-relay-card").innerText(), TRY_RELAY_UNAVAILABLE_MESSAGE);
       await page.unroute("**/try-sandbox");
     }
+
+    // 4b. Self-navigation / reload inside the sandboxed frame destroys the bridge, stops saves, and shows Reload.
+    await page.evaluate(() => window.__ui.open("vite-a", "pv_vitea001", "Demo A", 4));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    const fReload = page.frames().find((f) => f !== page.mainFrame());
+    await fReload.waitForFunction(() => window.__viteReady === true);
+    await fReload.evaluate(() => { location.href = "/try-sandbox"; });
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="reloaded"]', { timeout: 10_000 });
+    const reloadCardText = await page.locator(".vs-try-relay-card").innerText();
+    assert.match(reloadCardText, /reloaded|Reload/i);
+    await page.click('button:has-text("Reload")');
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    const fAfterReload = page.frames().find((f) => f !== page.mainFrame());
+    await fAfterReload.waitForFunction(() => window.__viteReady === true);
+    assert.equal(await fAfterReload.evaluate(() => window.__viteCount), 2, "save survives intentional Reload");
+
+    // 4c. Rapid switch between two builds: trailing put from unloading vite-a must NOT land in vite-b.
+    await page.evaluate(() => window.__ui.open("vite-a", "pv_vitea001", "Demo A", 5));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    const fRapidA = page.frames().find((f) => f !== page.mainFrame());
+    await fRapidA.waitForFunction(() => window.__viteReady === true);
+    await fRapidA.click("#tap"); // now count 3 in vite-a memory (debounced)
+    await page.evaluate(() => window.__ui.open("vite-b", "pv_viteb001", "Demo B", 5));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    await page.waitForTimeout(700);
+    const fRapidB = page.frames().find((f) => f !== page.mainFrame());
+    await fRapidB.waitForFunction(() => window.__viteReady === true);
+    assert.equal(await fRapidB.evaluate(() => window.__viteCount), 1, "rapid switch must not leak vite-a trailing save into vite-b");
 
     // 5. Teardown on leaving Try leaves no mounted iframe.
     await page.evaluate(() => window.__ui.close());

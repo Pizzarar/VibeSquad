@@ -36,7 +36,7 @@ const SECURITY_HEADERS = {
   "Cross-Origin-Opener-Policy": "same-origin",
 };
 export const TRY_SANDBOX_CSP =
-  "sandbox allow-scripts allow-forms allow-pointer-lock; default-src 'none'; script-src 'self' blob: 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' blob: 'unsafe-inline'; img-src blob: data:; media-src blob: data:; font-src blob: data:; worker-src blob:; child-src blob:; connect-src blob: data:; object-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+  "sandbox allow-scripts allow-forms allow-pointer-lock; default-src 'none'; script-src 'self' blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' blob: 'unsafe-inline'; img-src blob: data:; media-src blob: data:; font-src blob: data:; worker-src blob:; child-src blob:; connect-src blob: data:; object-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
 export const TRY_SANDBOX_HEADERS = {
   "Content-Security-Policy": TRY_SANDBOX_CSP,
   "X-Content-Type-Options": "nosniff",
@@ -716,6 +716,10 @@ export function createRelayServer(opts = {}) {
     if (req.method !== "GET" && req.method !== "HEAD") return send(405, "Method Not Allowed\n", { Allow: "GET, HEAD" });
     const raw = String(req.url ?? "");
     if (raw.split("?", 1)[0] === "/ws") return send(426, "Upgrade Required\n", { Upgrade: "websocket" });
+    if (raw.split("?", 1)[0] === "/favicon.ico") {
+      res.writeHead(204, { ...SECURITY_HEADERS, "Cache-Control": DAY });
+      return res.end();
+    }
     const target = resolveStaticTarget(raw, staticRoot);
     if (target.status) return send(target.status, target.status === 400 ? "Bad Request\n" : "Not Found\n");
     if (target.sandbox) {

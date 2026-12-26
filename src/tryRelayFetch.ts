@@ -1,14 +1,19 @@
 // Pure Range-sliced streaming fetcher for remote Try builds over the E2EE relay.
-// Enforces strict build-relative path confinement, paced pull()-driven slicing (at most 2 in flight),
-// abort cancellation, and consistency checks across slices (never mixes bytes if a file changes).
+// Enforces strict build-relative path confinement, paced pull()-driven slicing (at most 2 in flight per stream),
+// optional shared fair request queuing across streams, abort cancellation, and header-based consistency checks
+// across slices (rejects if ETag, Last-Modified, or total length changes between slices; cannot detect same-size
+// in-place overwrites if those headers do not change).
 
 export const DEFAULT_SLICE_BYTES = 512 * 1024;
 export const MAX_SLICE_BYTES = 1024 * 1024;
+export const DEFAULT_MAX_RELAY_REQUESTS = 6;
 const MAX_IN_FLIGHT = 2;
 
+export type TryRelayFetchMethod = "GET" | "HEAD";
 export type TryRelayFetchRange = { start: number; end?: number };
 
 export type TryRelayFetchOptions = {
+  method?: TryRelayFetchMethod;
   range?: TryRelayFetchRange;
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number | null) => void;
@@ -22,11 +27,27 @@ export type TryRelayFetchResponse = {
 
 export type TryRelayFetchFn = (path: string, opts?: TryRelayFetchOptions) => Promise<TryRelayFetchResponse>;
 
+export type TryRelayRequestQueueStats = {
+  active: number;
+  queued: number;
+  maxConcurrent: number;
+  maxObservedActive: number;
+};
+
+export type TryRelayRequestQueue = {
+  acquire(streamKey: string, signal?: AbortSignal): Promise<() => void>;
+  run<T>(streamKey: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T>;
+  getStats(): TryRelayRequestQueueStats;
+};
+
 export type CreateTryRelayFetchConfig = {
   fetch: typeof globalThis.fetch;
   basePath: string;
   sliceBytes?: number;
+  requestQueue?: TryRelayRequestQueue;
 };
+
+const TRY_FRAME_BASE_PATH_RE = /^\/__vibesquad\/try-frame\/([A-Za-z0-9_-]{24,64})\/?$/;
 
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
@@ -43,35 +64,137 @@ function makeAbortError(reason?: unknown): Error {
 }
 
 function normalizeBasePath(raw: string): string {
-  if (typeof raw !== "string" || !raw.startsWith("/") || raw.startsWith("//")) {
+  if (typeof raw !== "string") {
     throw new TypeError("invalid try relay base path");
   }
-  if (CTRL_RE.test(raw) || raw.includes("\\") || raw.includes("?") || raw.includes("#")) {
+  const match = TRY_FRAME_BASE_PATH_RE.exec(raw);
+  if (!match) {
     throw new TypeError("invalid try relay base path");
   }
-  const trimmed = raw.endsWith("/") ? raw.slice(0, -1) : raw;
-  if (!trimmed || trimmed === "/") {
-    throw new TypeError("invalid try relay base path");
+  return `/__vibesquad/try-frame/${match[1]}`;
+}
+
+/**
+ * Fair round-robin concurrency limiter shared across all streams and Range slices.
+ * Ensures at most `maxConcurrent` real relay HTTP requests are in flight at once.
+ */
+export function createTryRelayRequestQueue(maxConcurrent: number = DEFAULT_MAX_RELAY_REQUESTS): TryRelayRequestQueue {
+  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1) {
+    throw new TypeError("maxConcurrent must be a positive integer");
   }
-  const segs = trimmed.slice(1).split("/");
-  const encoded: string[] = [];
-  for (const seg of segs) {
-    if (!seg || seg === "." || seg === "..") throw new TypeError("invalid try relay base path");
-    let decoded: string;
+  let active = 0;
+  let queued = 0;
+  let maxObservedActive = 0;
+  const streamOrder: string[] = [];
+  type Waiter = {
+    grant: (release: () => void) => void;
+    reject: (err: unknown) => void;
+    cleanup: () => void;
+    cancelled: boolean;
+  };
+  const queues = new Map<string, Waiter[]>();
+
+  const makeRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      active = Math.max(0, active - 1);
+      dispatch();
+    };
+  };
+
+  const removeStreamKey = (key: string) => {
+    const idx = streamOrder.indexOf(key);
+    if (idx >= 0) streamOrder.splice(idx, 1);
+  };
+
+  const dispatch = () => {
+    while (active < maxConcurrent && streamOrder.length > 0) {
+      const key = streamOrder.shift()!;
+      const list = queues.get(key);
+      if (!list || list.length === 0) {
+        queues.delete(key);
+        continue;
+      }
+      const waiter = list.shift()!;
+      queued = Math.max(0, queued - 1);
+      if (list.length > 0) {
+        streamOrder.push(key);
+      } else {
+        queues.delete(key);
+      }
+      if (waiter.cancelled) continue;
+      waiter.cleanup();
+      active += 1;
+      if (active > maxObservedActive) maxObservedActive = active;
+      waiter.grant(makeRelease());
+    }
+  };
+
+  const acquire = (streamKey: string, signal?: AbortSignal): Promise<() => void> => {
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError(signal.reason));
+    }
+    if (active < maxConcurrent && queued === 0) {
+      active += 1;
+      if (active > maxObservedActive) maxObservedActive = active;
+      return Promise.resolve(makeRelease());
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      let waiter!: Waiter;
+      const onAbort = () => {
+        if (waiter.cancelled) return;
+        waiter.cancelled = true;
+        waiter.cleanup();
+        const list = queues.get(streamKey);
+        if (list) {
+          const i = list.indexOf(waiter);
+          if (i >= 0) {
+            list.splice(i, 1);
+            queued = Math.max(0, queued - 1);
+          }
+          if (list.length === 0) {
+            queues.delete(streamKey);
+            removeStreamKey(streamKey);
+          }
+        }
+        reject(makeAbortError(signal?.reason));
+      };
+      waiter = {
+        grant: resolve,
+        reject,
+        cancelled: false,
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        },
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      let list = queues.get(streamKey);
+      if (!list) {
+        list = [];
+        queues.set(streamKey, list);
+        streamOrder.push(streamKey);
+      }
+      list.push(waiter);
+      queued += 1;
+    });
+  };
+
+  const run = async <T>(streamKey: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> => {
+    const release = await acquire(streamKey, signal);
     try {
-      decoded = decodeURIComponent(seg);
-    } catch {
-      throw new TypeError("invalid try relay base path");
+      return await fn();
+    } finally {
+      release();
     }
-    if (!decoded || decoded === "." || decoded === ".." || CTRL_RE.test(decoded) || decoded.includes("/") || decoded.includes("\\")) {
-      throw new TypeError("invalid try relay base path");
-    }
-    if (decoded !== seg && ENCODED_HEX_RE.test(decoded)) {
-      throw new TypeError("invalid try relay base path");
-    }
-    encoded.push(encodeURIComponent(decoded));
-  }
-  return `/${encoded.join("/")}`;
+  };
+
+  return {
+    acquire,
+    run,
+    getStats: () => ({ active, queued, maxConcurrent, maxObservedActive }),
+  };
 }
 
 function validateAndEncodeRelPath(raw: string): string {
@@ -116,7 +239,10 @@ function validateRange(range: TryRelayFetchRange | undefined): { start: number; 
 function headersToRecord(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
-    out[key.toLowerCase()] = value;
+    const lower = key.toLowerCase();
+    // fetch() already transparently decodes compressed bodies; forwarding content-encoding corrupts consumers.
+    if (lower === "content-encoding") return;
+    out[lower] = value;
   });
   return out;
 }
@@ -248,6 +374,7 @@ function trackFullBody(
   expectedLength: number | null,
   signal: AbortSignal | undefined,
   onProgress: TryRelayFetchOptions["onProgress"],
+  onRelease?: () => void,
 ): ReadableStream<Uint8Array> {
   const { controller: streamAbort, detach } = linkAbortController(signal);
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -263,6 +390,7 @@ function trackFullBody(
       // ignore
     }
     reader = null;
+    onRelease?.();
   };
   return new ReadableStream<Uint8Array>({
     start(ctrl) {
@@ -349,18 +477,26 @@ type SliceJob = {
   bytes: Promise<Uint8Array>;
 };
 
-export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = DEFAULT_SLICE_BYTES }: CreateTryRelayFetchConfig): TryRelayFetchFn {
+export function createTryRelayFetch({
+  fetch: fetchImpl,
+  basePath,
+  sliceBytes = DEFAULT_SLICE_BYTES,
+  requestQueue,
+}: CreateTryRelayFetchConfig): TryRelayFetchFn {
   if (typeof fetchImpl !== "function") throw new TypeError("createTryRelayFetch requires a fetch function");
   const normalizedBase = normalizeBasePath(basePath);
   if (!Number.isSafeInteger(sliceBytes) || sliceBytes < 1 || sliceBytes > MAX_SLICE_BYTES) {
     throw new TypeError(`sliceBytes must be an integer between 1 and ${MAX_SLICE_BYTES}`);
   }
+  let nextStreamSeq = 1;
 
   return async function tryRelayFetch(path: string, opts?: TryRelayFetchOptions): Promise<TryRelayFetchResponse> {
     const encodedPath = validateAndEncodeRelPath(path);
-    const requestedRange = validateRange(opts?.range);
+    const method: TryRelayFetchMethod = opts?.method === "HEAD" ? "HEAD" : "GET";
+    const requestedRange = method === "HEAD" ? null : validateRange(opts?.range);
     const signal = opts?.signal;
     const onProgress = opts?.onProgress;
+    const streamKey = `s${nextStreamSeq++}:${encodedPath}`;
 
     if (signal?.aborted) {
       throw makeAbortError(signal.reason);
@@ -371,44 +507,78 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
       throw new TypeError("invalid try relay path");
     }
 
-    const isFullRequest = requestedRange === null;
-    const reqStart = requestedRange ? requestedRange.start : 0;
-    const reqEnd = requestedRange?.end;
-    const firstSliceEnd = reqEnd !== undefined ? Math.min(reqEnd, reqStart + sliceBytes - 1) : reqStart + sliceBytes - 1;
-
     const { controller: streamAbort, detach } = linkAbortController(signal);
     const detachOnFailure = (err: unknown): never => {
       detach();
       throw err;
     };
 
+    const acquireSlot = async (): Promise<() => void> => {
+      if (!requestQueue) return () => {};
+      return requestQueue.acquire(streamKey, streamAbort.signal);
+    };
+
+    // Pass HEAD through directly instead of issuing a 512 KiB Range GET.
+    if (method === "HEAD") {
+      let releaseSlot = () => {};
+      try {
+        releaseSlot = await acquireSlot();
+        const headRes = await fetchImpl(url, {
+          method: "HEAD",
+          signal: streamAbort.signal,
+        });
+        const headers = headersToRecord(headRes.headers);
+        cancelBodyQuietly(headRes.body);
+        detach();
+        return { status: headRes.status, headers, body: null };
+      } catch (err) {
+        return detachOnFailure(err);
+      } finally {
+        releaseSlot();
+      }
+    }
+
+    const isFullRequest = requestedRange === null;
+    const reqStart = requestedRange ? requestedRange.start : 0;
+    const reqEnd = requestedRange?.end;
+    const firstSliceEnd = reqEnd !== undefined ? Math.min(reqEnd, reqStart + sliceBytes - 1) : reqStart + sliceBytes - 1;
+
+    let firstSlotRelease = () => {};
     let firstRes: Response;
     try {
+      firstSlotRelease = await acquireSlot();
       firstRes = await fetchImpl(url, {
         method: "GET",
         headers: { range: `bytes=${reqStart}-${firstSliceEnd}` },
         signal: streamAbort.signal,
       });
     } catch (err) {
+      firstSlotRelease();
       return detachOnFailure(err);
     }
 
     // Empty file handling: server/try-frame.mjs answers Range on a 0-byte file with 416 bytes */0.
     if (firstRes.status === 416 && isFullRequest && parseUnsatisfiedTotal(firstRes.headers.get("content-range")) === 0) {
       cancelBodyQuietly(firstRes.body);
+      firstSlotRelease();
+      let plainRelease = () => {};
       let plainRes: Response;
       try {
+        plainRelease = await acquireSlot();
         plainRes = await fetchImpl(url, { method: "GET", signal: streamAbort.signal });
       } catch (err) {
+        plainRelease();
         return detachOnFailure(err);
       }
       const plainHeaders = headersToRecord(plainRes.headers);
       if (plainRes.status !== 200) {
+        plainRelease();
         detach();
         return { status: plainRes.status, headers: plainHeaders, body: plainRes.body };
       }
       const expectedLength = parseContentLength(plainRes.headers.get("content-length"));
       if (expectedLength === 0 && !plainRes.body) {
+        plainRelease();
         safeNotify(onProgress, 0, 0);
         detach();
         return { status: 200, headers: plainHeaders, body: emptyStream() };
@@ -417,7 +587,7 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
       return {
         status: 200,
         headers: plainHeaders,
-        body: trackFullBody(plainRes, expectedLength, signal, onProgress),
+        body: trackFullBody(plainRes, expectedLength, signal, onProgress, plainRelease),
       };
     }
 
@@ -430,9 +600,10 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
         return {
           status: 200,
           headers,
-          body: trackFullBody(firstRes, expectedLength, signal, onProgress),
+          body: trackFullBody(firstRes, expectedLength, signal, onProgress, firstSlotRelease),
         };
       }
+      firstSlotRelease();
       detach();
       if (firstRes.status === 204 || firstRes.status === 304) {
         cancelBodyQuietly(firstRes.body);
@@ -445,21 +616,25 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
     const firstRange = parseContentRange(firstRes.headers.get("content-range"));
     if (!firstRange) {
       cancelBodyQuietly(firstRes.body);
+      firstSlotRelease();
       return detachOnFailure(new Error("try relay received invalid Content-Range header"));
     }
     if (firstRange.start !== reqStart) {
       cancelBodyQuietly(firstRes.body);
+      firstSlotRelease();
       return detachOnFailure(new Error("try relay received mismatched Content-Range start"));
     }
     const maxAllowedEnd = reqEnd !== undefined ? Math.min(reqEnd, firstRange.total - 1) : firstRange.total - 1;
     if (firstRange.end > firstSliceEnd || firstRange.end > maxAllowedEnd) {
       cancelBodyQuietly(firstRes.body);
+      firstSlotRelease();
       return detachOnFailure(new Error("try relay received mismatched Content-Range end"));
     }
     const firstContentLen = parseContentLength(firstRes.headers.get("content-length"));
     const firstExpectedLen = firstRange.end - firstRange.start + 1;
     if (firstContentLen !== null && firstContentLen !== firstExpectedLen) {
       cancelBodyQuietly(firstRes.body);
+      firstSlotRelease();
       return detachOnFailure(new Error("try relay received mismatched Content-Length on 206 slice"));
     }
 
@@ -489,7 +664,9 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
         rejectMeta = rej;
       });
       const bytes = (async () => {
+        let sliceRelease = () => {};
         try {
+          sliceRelease = await acquireSlot();
           const res = await fetchImpl(url, {
             method: "GET",
             headers: { range: `bytes=${start}-${end}` },
@@ -536,6 +713,7 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
           rejectMeta(err);
           throw err;
         } finally {
+          sliceRelease();
           inFlight--;
         }
       })();
@@ -573,6 +751,7 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
         start(ctrl) {
           if (streamAbort.signal.aborted) {
             cancelBodyQuietly(firstRes.body);
+            firstSlotRelease();
             cleanup();
             ctrl.error(makeAbortError(streamAbort.signal.reason));
             return;
@@ -580,7 +759,10 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
           streamAbort.signal.addEventListener(
             "abort",
             () => {
-              if (!firstConsumed) cancelBodyQuietly(firstRes.body);
+              if (!firstConsumed) {
+                cancelBodyQuietly(firstRes.body);
+                firstSlotRelease();
+              }
               if (closed) return;
               cleanup();
               try {
@@ -599,6 +781,7 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
               firstConsumed = true;
               inFlight++;
               const firstBytesPromise = readExactSlice(firstRes.body, firstExpectedLen, streamAbort.signal).finally(() => {
+                firstSlotRelease();
                 inFlight--;
               });
               firstBytesPromise.catch(() => {});
@@ -649,7 +832,10 @@ export function createTryRelayFetch({ fetch: fetchImpl, basePath, sliceBytes = D
           }
         },
         cancel(reason) {
-          if (!firstConsumed) cancelBodyQuietly(firstRes.body);
+          if (!firstConsumed) {
+            cancelBodyQuietly(firstRes.body);
+            firstSlotRelease();
+          }
           cleanup();
           streamAbort.abort(makeAbortError(reason));
         },

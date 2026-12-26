@@ -53,6 +53,27 @@ function guessMime(relPath: string, headerMime?: string | null): string {
   return MIME_BY_EXT[ext] ?? clean ?? "application/octet-stream";
 }
 
+const CLASSIC_JS_MIME_RE = /^(?:text\/(?:javascript|ecmascript|jscript|livescript|x-javascript|x-ecmascript|javascript1\.[0-5])|application\/(?:javascript|ecmascript|x-javascript|x-ecmascript))$/i;
+
+function isJavaScriptScriptType(rawType: string | null | undefined): boolean {
+  const mime = (rawType ?? "").split(";", 1)[0].trim().toLowerCase();
+  if (!mime) return true;
+  return CLASSIC_JS_MIME_RE.test(mime);
+}
+
+/** Fail closed: /try-sandbox must only boot inside an opaque-origin sandboxed frame. */
+export function isAllowedSandboxOrigin(origin: unknown): boolean {
+  return origin === "null";
+}
+
+function getCurrentSelfOrigin(): string {
+  try {
+    return typeof self !== "undefined" ? String((self as { origin?: unknown }).origin ?? "") : "";
+  } catch {
+    return "";
+  }
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -372,6 +393,7 @@ function installTryPlaceCompat(getVirtualPath: () => string) {
   const savedKv = new Map<string, string>();
   const idbDbs = new Map<string, Map<string, { timestamp: Date; mode: number; contents?: Uint8Array }>>();
   let saveReadOnly = false;
+  let saveToken: string | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let resolveHydrated!: () => void;
   const hydratedReady = new Promise<void>((resolve) => { resolveHydrated = resolve; });
@@ -423,7 +445,7 @@ function installTryPlaceCompat(getVirtualPath: () => string) {
     }
     const files = collectFiles();
     try {
-      window.parent.postMessage({ vsTrySave: 1, op: "put", kv, files }, "*");
+      window.parent.postMessage({ vsTrySave: 1, op: "put", ...(saveToken ? { saveToken } : {}), kv, files }, "*");
     } catch { /* parent unavailable */ }
   };
   const scheduleSave = () => {
@@ -652,6 +674,7 @@ function installTryPlaceCompat(getVirtualPath: () => string) {
     if (event.source !== window.parent) return;
     if (event.data?.vsTrySave === 1 && event.data.op === "hydrated" && !hydratedDone) {
       saveReadOnly = event.data.readOnly === true;
+      saveToken = typeof event.data.saveToken === "string" ? event.data.saveToken : null;
       if (event.data.kv && typeof event.data.kv === "object") {
         for (const [k, v] of Object.entries(event.data.kv)) {
           if (validKey(k) && typeof v === "string") savedKv.set(k, v);
@@ -698,6 +721,7 @@ interface ActiveBodyStream {
 }
 
 function createSandboxRuntime(port: MessagePort) {
+  if (!isAllowedSandboxOrigin(getCurrentSelfOrigin())) return;
   const blobUrls = new Set<string>();
   const assetBlobCache = new Map<string, Promise<string | null>>();
   const moduleBlobCache = new Map<string, string>();
@@ -917,7 +941,7 @@ function createSandboxRuntime(port: MessagePort) {
     if (existing) return existing;
     const p = (async () => {
       const res = await portFetch(relPath);
-      if (!res.ok) return null;
+      if (!res.ok) { void res.body?.cancel().catch(() => {}); return null; }
       const buf = await res.arrayBuffer();
       const mime = guessMime(relPath, res.headers.get("content-type"));
       return registerBlob(new Blob([buf], { type: mime }));
@@ -965,7 +989,7 @@ function createSandboxRuntime(port: MessagePort) {
 
   const fetchCssBlobUrl = async (relPath: string, seen = new Set<string>()): Promise<string | null> => {
     const res = await portFetch(relPath);
-    if (!res.ok) return null;
+    if (!res.ok) { void res.body?.cancel().catch(() => {}); return null; }
     const text = await res.text();
     const rewritten = await rewriteCssText(text, relPath, seen);
     return registerBlob(new Blob([rewritten], { type: "text/css; charset=utf-8" }));
@@ -987,7 +1011,7 @@ function createSandboxRuntime(port: MessagePort) {
         if (moduleBlobCache.has(relPath) || rawSources.has(relPath) || moduleGraphFetched.has(relPath)) return;
         moduleGraphFetched.add(relPath);
         const res = await portFetch(relPath);
-        if (!res.ok) return;
+        if (!res.ok) { void res.body?.cancel().catch(() => {}); return; }
         const src = await res.text();
         rawSources.set(relPath, src);
         const deps = new Set<string>();
@@ -1304,7 +1328,10 @@ function createSandboxRuntime(port: MessagePort) {
       const rel = resolveRelativePath(String(moduleURL), virtualPath.slice(1));
       if (rel === null) return origAddModule.call(this, moduleURL, options);
       return portFetch(rel).then(async (res) => {
-        if (!res.ok) throw new DOMException(`Failed to load worklet module (${res.status})`, "AbortError");
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          throw new DOMException(`Failed to load worklet module (${res.status})`, "AbortError");
+        }
         const buf = await res.arrayBuffer();
         const blobUrl = registerBlob(new Blob([buf], { type: "text/javascript; charset=utf-8" }));
         return origAddModule.call(this, blobUrl, options);
@@ -1583,12 +1610,44 @@ function createSandboxRuntime(port: MessagePort) {
     document.body.innerHTML = "";
     document.body.appendChild(staging);
 
-    const allScripts = [...headScripts, ...bodyScripts];
+    const allScripts: Array<{ orig: HTMLScriptElement; inHead: boolean }> = [
+      ...headScripts.map((orig) => ({ orig, inHead: true })),
+      ...bodyScripts.map((orig) => ({ orig, inHead: false })),
+    ];
+
+    const copyDataScriptAttrs = (from: HTMLScriptElement, to: HTMLScriptElement) => {
+      for (const attr of from.attributes) {
+        const name = attr.name.toLowerCase();
+        if (name === "src" || name === "integrity" || name === "crossorigin") continue;
+        origSetAttr.call(to, attr.name, attr.value);
+      }
+    };
+
+    const insertDataScript = (orig: HTMLScriptElement, inHead: boolean) => {
+      const el = document.createElement("script");
+      copyDataScriptAttrs(orig, el);
+      el.textContent = orig.textContent ?? "";
+      (inHead ? document.head : document.body).appendChild(el);
+    };
+
+    // Preserve non-executable data scripts (importmap, application/json, x-shader/*, etc.) with their original
+    // type/attributes before executing any module or classic script.
+    const executableScripts: HTMLScriptElement[] = [];
+    for (const { orig, inHead } of allScripts) {
+      const rawType = (orig.getAttribute("type") ?? "").trim();
+      const lowerType = rawType.toLowerCase();
+      if (lowerType === "module" || isJavaScriptScriptType(rawType)) {
+        executableScripts.push(orig);
+        continue;
+      }
+      // Inline importmaps must be in <head> before module graphs execute; data scripts stay in place without running as JS.
+      insertDataScript(orig, lowerType === "importmap" ? true : inHead);
+    }
 
     // Preload all <script type="module"> graphs and emit the importmap before any module executes.
     const moduleEntries: string[] = [];
     const inlineModules = new Map<HTMLScriptElement, string>();
-    for (const s of allScripts) {
+    for (const s of executableScripts) {
       if ((s.type ?? "").toLowerCase() !== "module") continue;
       const src = s.getAttribute("src");
       if (src) {
@@ -1611,7 +1670,7 @@ function createSandboxRuntime(port: MessagePort) {
     }
 
     // Execute scripts in document order.
-    for (const orig of allScripts) {
+    for (const orig of executableScripts) {
       if (tornDown) return;
       const isModule = (orig.type ?? "").toLowerCase() === "module";
       const src = orig.getAttribute("src");
@@ -1648,6 +1707,8 @@ function createSandboxRuntime(port: MessagePort) {
           document.body.appendChild(el);
         });
       } else {
+        const rawType = (orig.getAttribute("type") ?? "").trim();
+        if (rawType) el.type = rawType;
         el.textContent = orig.textContent ?? "";
         document.body.appendChild(el);
       }
@@ -1662,10 +1723,11 @@ function createSandboxRuntime(port: MessagePort) {
   });
 }
 
-// Strict one-time initialization handshake.
+// Strict one-time initialization handshake (fail closed on non-opaque origins).
 let initialized = false;
 function onInitMessage(event: MessageEvent) {
   if (initialized) return;
+  if (!isAllowedSandboxOrigin(getCurrentSelfOrigin())) return;
   if (event.source !== window.parent) return;
   const data: unknown = event.data;
   if (!isPlainObject(data) || data.vsTryRelayInit !== 1) return;
@@ -1674,4 +1736,6 @@ function onInitMessage(event: MessageEvent) {
   window.removeEventListener("message", onInitMessage);
   createSandboxRuntime(event.ports[0]);
 }
-window.addEventListener("message", onInitMessage);
+if (typeof window !== "undefined" && isAllowedSandboxOrigin(getCurrentSelfOrigin())) {
+  window.addEventListener("message", onInitMessage);
+}

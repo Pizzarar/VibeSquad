@@ -9,12 +9,19 @@
  *   (e.g. 86 MB+ game packs) are never buffered whole in the parent.
  */
 
+import {
+  DEFAULT_MAX_RELAY_REQUESTS,
+  type TryRelayFetchMethod,
+  type TryRelayRequestQueue,
+} from "./tryRelayFetch.ts";
+
 export interface TryRelayFetchRange {
   start: number;
   end: number;
 }
 
 export interface TryRelayFetchOptions {
+  method?: TryRelayFetchMethod;
   range?: TryRelayFetchRange;
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number | null) => void;
@@ -35,10 +42,13 @@ export interface TryRelayBridgeLimits {
   maxPathLength?: number;
   maxInFlight?: number;
   maxOpenStreams?: number;
+  maxPendingRequests?: number;
   maxQueuedBytes?: number;
   maxStreamWindowBytes?: number;
   maxChunkBytes?: number;
   maxHeaderValueLength?: number;
+  idleStreamTimeoutMs?: number;
+  requestTimeoutMs?: number;
 }
 
 export interface TryRelayBridgeProgress {
@@ -51,6 +61,7 @@ export interface TryRelayBridgeProgress {
 export interface TryRelayBridgeStats {
   activeRequests: number;
   openStreams: number;
+  pendingRequests: number;
   queuedBytes: number;
   loadedBytes: number;
   totalBytes: number | null;
@@ -66,6 +77,7 @@ export interface TryRelayBridgeOptions {
   fetcher: TryRelayAssetFetcher;
   onProgress?: (progress: TryRelayBridgeProgress) => void;
   limits?: TryRelayBridgeLimits;
+  requestQueue?: TryRelayRequestQueue;
   MessageChannelImpl?: new () => MessageChannel;
 }
 
@@ -78,12 +90,15 @@ export const TRY_RELAY_INIT_MESSAGE = "vsTryRelayInit" as const;
 
 export const DEFAULT_BRIDGE_LIMITS = {
   maxPathLength: 1024,
-  maxInFlight: 16,
+  maxInFlight: DEFAULT_MAX_RELAY_REQUESTS, // 6 — leave headroom under relay's 16/session cap for VS calls
   maxOpenStreams: 12,
+  maxPendingRequests: 256,
   maxQueuedBytes: 2 * 1024 * 1024, // 2 MiB global unacked cap across all open streams
   maxStreamWindowBytes: 512 * 1024, // 512 KiB max credit window per stream
   maxChunkBytes: 256 * 1024, // 256 KiB max transferred chunk per postMessage
   maxHeaderValueLength: 512,
+  idleStreamTimeoutMs: 30_000,
+  requestTimeoutMs: 30_000,
 } as const;
 
 const MAX_REQUEST_ID = 0x7fffffff;
@@ -100,7 +115,6 @@ const ALLOWED_RESPONSE_HEADERS = new Set([
   "etag",
   "last-modified",
   "cache-control",
-  "content-encoding",
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -219,6 +233,14 @@ interface ActiveStream {
   reqLoaded: number;
   reqTotal: number | null;
   progressReported: number;
+  lastActivityAt: number;
+}
+
+interface PendingReq {
+  id: number;
+  method: TryRelayFetchMethod;
+  path: string;
+  range: TryRelayFetchRange | null;
 }
 
 /**
@@ -238,15 +260,20 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     maxPathLength: rawLimits?.maxPathLength ?? DEFAULT_BRIDGE_LIMITS.maxPathLength,
     maxInFlight: rawLimits?.maxInFlight ?? DEFAULT_BRIDGE_LIMITS.maxInFlight,
     maxOpenStreams: rawLimits?.maxOpenStreams ?? DEFAULT_BRIDGE_LIMITS.maxOpenStreams,
+    maxPendingRequests: rawLimits?.maxPendingRequests ?? DEFAULT_BRIDGE_LIMITS.maxPendingRequests,
     maxQueuedBytes: rawLimits?.maxQueuedBytes ?? DEFAULT_BRIDGE_LIMITS.maxQueuedBytes,
     maxStreamWindowBytes: rawLimits?.maxStreamWindowBytes ?? DEFAULT_BRIDGE_LIMITS.maxStreamWindowBytes,
     maxChunkBytes: rawLimits?.maxChunkBytes ?? DEFAULT_BRIDGE_LIMITS.maxChunkBytes,
     maxHeaderValueLength: rawLimits?.maxHeaderValueLength ?? DEFAULT_BRIDGE_LIMITS.maxHeaderValueLength,
+    idleStreamTimeoutMs: rawLimits?.idleStreamTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.idleStreamTimeoutMs,
+    requestTimeoutMs: rawLimits?.requestTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.requestTimeoutMs,
   };
 
   const channel = new MessageChannelImpl();
   const port = channel.port1;
   const streams = new Map<number, ActiveStream>();
+  const pendingReqs: PendingReq[] = [];
+  const pendingReqIds = new Set<number>();
 
   let destroyed = false;
   let activeInFlight = 0;
@@ -254,6 +281,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   let totalLoadedBytes = 0;
   let totalKnownBytes = 0;
   let hasUnknownTotal = false;
+  let sweepTimer: ReturnType<typeof setTimeout> | null = null;
 
   const postSafe = (msg: unknown, transfer?: Transferable[]) => {
     if (destroyed) return;
@@ -279,6 +307,31 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     postSafe({ op: "err", id, status, message });
   };
 
+  const clearSweepTimer = () => {
+    if (sweepTimer !== null) {
+      clearTimeout(sweepTimer);
+      sweepTimer = null;
+    }
+  };
+
+  const scheduleSweep = () => {
+    clearSweepTimer();
+    if (destroyed || streams.size === 0) return;
+    const now = Date.now();
+    let earliestRemaining = Infinity;
+    for (const stream of streams.values()) {
+      const limit = stream.fetchingHeaders ? limits.requestTimeoutMs : limits.idleStreamTimeoutMs;
+      if (!Number.isFinite(limit) || limit <= 0) continue;
+      const remaining = limit - (now - stream.lastActivityAt);
+      if (remaining < earliestRemaining) earliestRemaining = remaining;
+    }
+    if (!Number.isFinite(earliestRemaining)) return;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      sweepIdleStreams();
+    }, Math.max(10, Math.min(earliestRemaining, 60_000)));
+  };
+
   const releaseStream = (stream: ActiveStream) => {
     if (stream.fetchingHeaders) {
       stream.fetchingHeaders = false;
@@ -295,16 +348,52 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     }
     stream.pending = null;
     streams.delete(stream.id);
+    if (streams.size === 0) clearSweepTimer();
     emitProgress();
   };
 
+  const sweepIdleStreams = () => {
+    if (destroyed || streams.size === 0) return;
+    const now = Date.now();
+    const expired: Array<{ id: number; message: string }> = [];
+    for (const stream of streams.values()) {
+      const limit = stream.fetchingHeaders ? limits.requestTimeoutMs : limits.idleStreamTimeoutMs;
+      if (!Number.isFinite(limit) || limit <= 0) continue;
+      if (now - stream.lastActivityAt >= limit) {
+        expired.push({
+          id: stream.id,
+          message: stream.fetchingHeaders ? "Request timeout" : "Stream idle timeout",
+        });
+      }
+    }
+    for (const item of expired) {
+      const stream = streams.get(item.id);
+      if (!stream || stream.aborted) continue;
+      stream.aborted = true;
+      stream.abortController.abort();
+      releaseStream(stream);
+      sendError(item.id, 504, item.message);
+    }
+    drainPendingReqs();
+    pumpAll();
+    scheduleSweep();
+  };
+
   const abortStream = (id: number) => {
+    if (pendingReqIds.has(id)) {
+      pendingReqIds.delete(id);
+      const idx = pendingReqs.findIndex((item) => item.id === id);
+      if (idx >= 0) pendingReqs.splice(idx, 1);
+      return;
+    }
     const stream = streams.get(id);
     if (!stream || stream.aborted) return;
     stream.aborted = true;
     stream.abortController.abort();
     releaseStream(stream);
+    drainPendingReqs();
     pumpAll();
+    scheduleSweep();
   };
 
   const sendChunkSlice = (stream: ActiveStream, data: Uint8Array, availableGlobal: number): boolean => {
@@ -323,6 +412,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     const buf = toTightArrayBuffer(toSend);
     stream.creditBytes -= sendLen;
     stream.unackedBytes += sendLen;
+    stream.lastActivityAt = Date.now();
     queuedBytes += sendLen;
     postSafe({ op: "chunk", id: stream.id, buf }, [buf]);
     return true;
@@ -347,12 +437,15 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
         (res) => {
           stream.reading = false;
           if (destroyed || stream.aborted || stream.reader !== reader) return;
+          stream.lastActivityAt = Date.now();
           if (res.done) {
             stream.done = true;
             const sid = stream.id;
             releaseStream(stream);
             postSafe({ op: "end", id: sid });
+            drainPendingReqs();
             pumpAll();
+            scheduleSweep();
             return;
           }
           const value = res.value;
@@ -377,7 +470,9 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           const sid = stream.id;
           releaseStream(stream);
           sendError(sid, 502, "Stream error");
+          drainPendingReqs();
           pumpAll();
+          scheduleSweep();
         },
       );
       return;
@@ -391,32 +486,10 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     }
   };
 
-  const handleReq = (msg: Record<string, unknown>, id: number) => {
-    if (streams.has(id)) {
-      sendError(id, 400, "Duplicate request id");
-      return;
-    }
-    const method = msg.method;
-    if (method !== "GET" && method !== "HEAD") {
-      sendError(id, 405, "Method not allowed");
-      return;
-    }
-    const path = msg.path;
-    if (!isValidRelayAssetPath(path, limits.maxPathLength)) {
-      sendError(id, 400, "Invalid path");
-      return;
-    }
-    const parsedRange = parseValidRange(msg.range);
-    if (parsedRange === "invalid") {
-      sendError(id, 400, "Invalid range");
-      return;
-    }
-    if (activeInFlight >= limits.maxInFlight || streams.size >= limits.maxOpenStreams) {
-      sendError(id, 429, "Too many requests");
-      return;
-    }
-
+  const startReq = (req: PendingReq) => {
+    const { id, method, path, range: parsedRange } = req;
     const abortController = new AbortController();
+    const now = Date.now();
     const stream: ActiveStream = {
       id,
       abortController,
@@ -431,15 +504,19 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       reqLoaded: 0,
       reqTotal: null,
       progressReported: 0,
+      lastActivityAt: now,
     };
     streams.set(id, stream);
     activeInFlight += 1;
     emitProgress();
+    scheduleSweep();
 
     const fetchOpts: TryRelayFetchOptions = {
+      ...(method === "HEAD" ? { method: "HEAD" } : {}),
       signal: abortController.signal,
       onProgress: (loaded, total) => {
         if (destroyed || stream.aborted) return;
+        stream.lastActivityAt = Date.now();
         const delta = Math.max(0, loaded - stream.reqLoaded);
         stream.reqLoaded = Math.max(stream.reqLoaded, loaded);
         totalLoadedBytes += delta;
@@ -459,6 +536,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     } catch {
       releaseStream(stream);
       sendError(id, 502, "Asset fetch failed");
+      drainPendingReqs();
       return;
     }
 
@@ -468,6 +546,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           void res?.body?.cancel().catch(() => {});
           return;
         }
+        stream.lastActivityAt = Date.now();
         if (stream.fetchingHeaders) {
           stream.fetchingHeaders = false;
           activeInFlight = Math.max(0, activeInFlight - 1);
@@ -476,11 +555,12 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           void res?.body?.cancel().catch(() => {});
           releaseStream(stream);
           sendError(id, 502, "Asset fetch failed");
+          drainPendingReqs();
           return;
         }
 
         const headers = sanitizeResponseHeaders(res.headers, limits.maxHeaderValueLength);
-        if (stream.reqTotal === null) {
+        if (stream.reqTotal === null && method === "GET") {
           const cl = headers["content-length"];
           if (cl && /^\d+$/.test(cl)) {
             const parsed = Number(cl);
@@ -488,7 +568,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
               stream.reqTotal = parsed;
               totalKnownBytes += parsed;
             }
-          } else if (method === "GET" && res.status === 200) {
+          } else if (res.status === 200) {
             hasUnknownTotal = true;
           }
         }
@@ -498,6 +578,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           if (res.body) void res.body.cancel().catch(() => {});
           releaseStream(stream);
           postSafe({ op: "res", id, status: res.status, headers, hasBody: false });
+          drainPendingReqs();
           return;
         }
 
@@ -507,18 +588,71 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           void res.body?.cancel().catch(() => {});
           releaseStream(stream);
           sendError(id, 502, safeStatusErrorMessage(502));
+          drainPendingReqs();
           return;
         }
 
         postSafe({ op: "res", id, status: res.status, headers, hasBody: true });
         emitProgress();
+        drainPendingReqs();
+        scheduleSweep();
       },
       () => {
         if (destroyed || stream.aborted) return;
         releaseStream(stream);
         sendError(id, 502, "Asset fetch failed");
+        drainPendingReqs();
       },
     );
+  };
+
+  const drainPendingReqs = () => {
+    if (destroyed) return;
+    while (
+      pendingReqs.length > 0 &&
+      activeInFlight < limits.maxInFlight &&
+      streams.size < limits.maxOpenStreams
+    ) {
+      const next = pendingReqs.shift()!;
+      pendingReqIds.delete(next.id);
+      startReq(next);
+    }
+  };
+
+  const handleReq = (msg: Record<string, unknown>, id: number) => {
+    if (streams.has(id) || pendingReqIds.has(id)) {
+      sendError(id, 400, "Duplicate request id");
+      return;
+    }
+    const method = msg.method;
+    if (method !== "GET" && method !== "HEAD") {
+      sendError(id, 405, "Method not allowed");
+      return;
+    }
+    const path = msg.path;
+    if (!isValidRelayAssetPath(path, limits.maxPathLength)) {
+      sendError(id, 400, "Invalid path");
+      return;
+    }
+    const parsedRange = parseValidRange(msg.range);
+    if (parsedRange === "invalid") {
+      sendError(id, 400, "Invalid range");
+      return;
+    }
+
+    const req: PendingReq = { id, method, path, range: parsedRange };
+    if (activeInFlight >= limits.maxInFlight || streams.size >= limits.maxOpenStreams) {
+      if (pendingReqs.length >= limits.maxPendingRequests) {
+        sendError(id, 429, "Too many requests");
+        return;
+      }
+      pendingReqs.push(req);
+      pendingReqIds.add(id);
+      scheduleSweep();
+      return;
+    }
+
+    startReq(req);
   };
 
   const handlePull = (msg: Record<string, unknown>, id: number) => {
@@ -526,9 +660,11 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     if (!stream || stream.aborted || stream.done) return;
     const bytes = msg.bytes;
     if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes <= 0) return;
+    stream.lastActivityAt = Date.now();
     const grant = Math.min(bytes, limits.maxStreamWindowBytes);
     stream.creditBytes = Math.min(limits.maxStreamWindowBytes, stream.creditBytes + grant);
     pumpStream(stream);
+    scheduleSweep();
   };
 
   const handleAck = (msg: Record<string, unknown>, id: number) => {
@@ -536,11 +672,13 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     if (!stream || stream.aborted) return;
     const bytes = msg.bytes;
     if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes <= 0) return;
+    stream.lastActivityAt = Date.now();
     const release = Math.min(bytes, stream.unackedBytes);
     if (release <= 0) return;
     stream.unackedBytes -= release;
     queuedBytes = Math.max(0, queuedBytes - release);
     pumpAll();
+    scheduleSweep();
   };
 
   port.onmessage = (ev: MessageEvent) => {
@@ -567,7 +705,10 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
+    clearSweepTimer();
     port.onmessage = null;
+    pendingReqs.length = 0;
+    pendingReqIds.clear();
     for (const stream of [...streams.values()]) {
       stream.aborted = true;
       stream.abortController.abort();
@@ -591,6 +732,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   const getStats = (): TryRelayBridgeStats => ({
     activeRequests: activeInFlight,
     openStreams: streams.size,
+    pendingRequests: pendingReqs.length,
     queuedBytes,
     loadedBytes: totalLoadedBytes,
     totalBytes: hasUnknownTotal || totalKnownBytes === 0 ? null : totalKnownBytes,
