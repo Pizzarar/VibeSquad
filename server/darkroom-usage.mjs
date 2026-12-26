@@ -124,13 +124,14 @@ export function _getScanQueueState() {
 const CREDENTIAL_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube", "credentials"]);
 const CREDENTIAL_EXTS = new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn"]);
 const CREDENTIAL_NAMES = new Set([
-  ".npmrc", ".pypirc", ".netrc", ".pgpass", ".htpasswd", ".git-credentials",
-  ".dockercfg", "shadow", "master.key", "secret.key", "private.key",
+  ".envrc", ".npmrc", ".pypirc", ".netrc", "_netrc", ".pgpass", ".htpasswd", ".git-credentials", ".git_credentials",
+  ".dockercfg", ".s3cfg", ".boto", ".vault-token", ".curlrc", ".wgetrc", ".my.cnf", ".pg_service.conf", ".yarnrc",
+  "shadow", "master.key", "secret.key", "private.key",
   "credentials", "secrets", ".secret", ".secrets",
 ]);
-const CREDENTIAL_DATA_NAME_RE = /^(?:credentials|secrets?|auth|tokens?)\.(?:json|ya?ml|toml|ini|cfg|conf|env|txt|xml|properties)$/i;
-const CREDENTIAL_PREFIX_RE = /^(?:service[-_]?account|client[-_]?secret).*\.(?:json|ya?ml|toml|ini|cfg|conf|env)$/i;
-const SSH_KEY_RE = /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?$/i;
+const CREDENTIAL_DATA_NAME_RE = /(?:^|[._-])(?:credentials?|secrets?|apikeys?|api[-_]?keys?|auth|tokens?|passwd|passwords?)(?:\.(?:json|ya?ml|toml|ini|cfg|conf|env|txt|xml|properties|bak|old|local|enc|gpg|age))+$/i;
+const CREDENTIAL_PREFIX_RE = /^(?:service[-_]?account|client[-_]?secret|aws[-_]?credentials|gcp[-_]?credentials).*\.(?:json|ya?ml|toml|ini|cfg|conf|env)(?:\.(?:bak|old|local|enc|gpg|age))?$/i;
+const SSH_KEY_RE = /^id_(?:rsa|dsa|ecdsa|ed25519|ecdsa_sk|ed25519_sk)(?:[._-].+)?$/i;
 
 const CODE_EXTS = new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro"]);
 const CSS_EXTS = new Set([".css", ".scss", ".sass", ".less"]);
@@ -212,7 +213,7 @@ export function isCredentialFile(relPath) {
   if (!parts.length) return false;
   if (parts.slice(0, -1).some((seg) => CREDENTIAL_DIRS.has(seg))) return true;
   const base = parts[parts.length - 1];
-  if (base === ".env" || base.startsWith(".env.") || base.startsWith(".env-")) return true;
+  if (base === ".env" || base === ".envrc" || /^\.env(?:rc)?[._-]/.test(base) || base.endsWith(".env")) return true;
   if (CREDENTIAL_NAMES.has(base)) return true;
   if (base.startsWith("credentials.") || base.endsWith(".credentials")) return true;
   if (base.endsWith(".secret") || base.endsWith(".secrets")) return true;
@@ -334,6 +335,11 @@ export function parseGodotImportUid(text) {
   return match ? match[1] : null;
 }
 
+/** True when a Godot `.import` file contains an explicit `uid=` key line (absent in Godot 3). */
+function hasGodotImportUidLine(text) {
+  return typeof text === "string" && /^\s*uid\s*=/m.test(text);
+}
+
 /** Parse `uid://...` from a Godot `.uid` sidecar file. */
 export function parseGodotUidSidecar(text) {
   if (typeof text !== "string") return null;
@@ -390,11 +396,43 @@ function isCompressedResourceHeader(realCwd, absPath) {
  * Walk `realCwd` (skipping only regenerated SKIP_MATCH_DIRS) to detect:
  * - compressed (.scn/.res with RSCC header) or unreadable binary resources
  * - nested .gitmodules files
- * - unreadable or symlinked directories
+ * - unreadable dirs, unreadable/special entries, and symlinked dirs or files
+ * - skipped node_modules folders (recorded via `recordSkipped` without marking incomplete)
  */
-function inspectProjectGuards(realCwd, markIncomplete) {
+export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infinity, signal, recordSkipped } = {}) {
+  const checkBudget = () => {
+    if (signal?.aborted) {
+      markIncomplete("aborted");
+      return false;
+    }
+    if (Date.now() >= deadline) {
+      markIncomplete("timeout");
+      return false;
+    }
+    return true;
+  };
+  const checkSymlinkEntry = (childAbs, rel, lower) => {
+    if (rel !== "" && lower === ".gitmodules") {
+      markIncomplete("submodule");
+      return;
+    }
+    if (BINARY_RESOURCE_EXTS.has(posix.extname(lower))) {
+      markIncomplete("unreadable-resource");
+      return;
+    }
+    // Symlinked directories and files cannot be safely followed; record each distinctly.
+    let targetStat = null;
+    try {
+      targetStat = statSync(childAbs);
+    } catch {
+      targetStat = null;
+    }
+    markIncomplete(targetStat?.isDirectory() ? "symlink-dir" : "symlink-file");
+  };
+
   const stack = [""];
   while (stack.length > 0) {
+    if (!checkBudget()) return;
     const rel = stack.pop();
     const absDir = rel ? join(realCwd, ...rel.split("/")) : realCwd;
     let entries;
@@ -404,36 +442,47 @@ function inspectProjectGuards(realCwd, markIncomplete) {
       markIncomplete("unreadable-dir");
       continue;
     }
-    for (const entry of entries) {
+    for (let i = 0; i < entries.length; i++) {
+      if (i > 0 && (i & 63) === 0 && !checkBudget()) return;
+      const entry = entries[i];
       const name = entry.name;
       const lower = name.toLowerCase();
-      if (SKIP_MATCH_DIRS.has(lower)) continue;
       const childRel = rel ? `${rel}/${name}` : name;
+      if (SKIP_MATCH_DIRS.has(lower)) {
+        if (lower === "node_modules") recordSkipped?.(childRel);
+        continue;
+      }
       const childAbs = join(absDir, name);
       if (entry.isSymbolicLink()) {
-        if (rel !== "" && lower === ".gitmodules") {
-          markIncomplete("submodule");
-          continue;
-        }
-        if (BINARY_RESOURCE_EXTS.has(posix.extname(lower))) {
-          markIncomplete("unreadable-resource");
-          continue;
-        }
-        // Symlinked directory cannot be safely traversed; mark incomplete.
-        let targetIsDir = false;
-        try {
-          targetIsDir = statSync(childAbs).isDirectory();
-        } catch {
-          targetIsDir = false;
-        }
-        if (targetIsDir) markIncomplete("symlink-dir");
+        checkSymlinkEntry(childAbs, rel, lower);
         continue;
       }
       if (entry.isDirectory()) {
         stack.push(childRel);
         continue;
       }
-      if (!entry.isFile()) continue;
+      if (!entry.isFile()) {
+        // Resolve DT_UNKNOWN / special filesystem entries explicitly instead of skipping silently.
+        let lst;
+        try {
+          lst = lstatSync(childAbs);
+        } catch {
+          markIncomplete("unreadable-entry");
+          continue;
+        }
+        if (lst.isSymbolicLink()) {
+          checkSymlinkEntry(childAbs, rel, lower);
+          continue;
+        }
+        if (lst.isDirectory()) {
+          stack.push(childRel);
+          continue;
+        }
+        if (!lst.isFile()) {
+          markIncomplete("unreadable-entry");
+          continue;
+        }
+      }
       if (rel !== "" && lower === ".gitmodules") {
         markIncomplete("submodule");
         continue;
@@ -445,10 +494,19 @@ function inspectProjectGuards(realCwd, markIncomplete) {
       }
     }
   }
+  checkBudget();
 }
 
 /** Check submodule status via .gitmodules and git ls-files (mode 160000). */
-async function inspectSubmodules(realCwd, inGit, env, markIncomplete) {
+async function inspectSubmodules(realCwd, inGit, env, markIncomplete, { deadline = Infinity, signal } = {}) {
+  if (signal?.aborted) {
+    markIncomplete("aborted");
+    return;
+  }
+  if (Date.now() >= deadline) {
+    markIncomplete("timeout");
+    return;
+  }
   const subPaths = new Set();
   const gmState = readConfinedTextState(realCwd, join(realCwd, ".gitmodules"));
   if (gmState.status === "error") {
@@ -459,13 +517,14 @@ async function inspectSubmodules(realCwd, inGit, env, markIncomplete) {
     for (const p of parseGitmodulesPaths(gmState.text)) subPaths.add(p);
   }
   if (inGit) {
+    const left = Math.max(1, Math.min(5000, deadline - Date.now()));
     const gitlinks = await new Promise((ok) => {
       try {
         execFile("git", [...SAFE_GIT_CONFIG_ARGS, "ls-files", "-s", "-z"], {
           cwd: realCwd,
           env,
           windowsHide: true,
-          timeout: 5000,
+          timeout: left,
           encoding: "utf8",
           maxBuffer: 8 * 1024 * 1024,
         }, (err, out) => {
@@ -482,6 +541,10 @@ async function inspectSubmodules(realCwd, inGit, env, markIncomplete) {
         ok(null);
       }
     });
+    if (Date.now() >= deadline) {
+      markIncomplete("timeout");
+      return;
+    }
     if (gitlinks === null) {
       markIncomplete("submodule");
       return;
@@ -539,19 +602,21 @@ function findGodotRootRel(realCwd, relPath) {
   return null;
 }
 
-const isGitRepo = (cwd, env = safeGitEnv()) => new Promise((ok) => {
+const isGitRepo = (cwd, env = safeGitEnv(), timeoutMs = 5000) => new Promise((ok) => {
   try {
     execFile("git", [...SAFE_GIT_CONFIG_ARGS, "rev-parse", "--is-inside-work-tree"], {
       cwd,
       env,
       windowsHide: true,
-      timeout: 5000,
+      timeout: Math.max(1, Math.min(5000, timeoutMs)),
       encoding: "utf8",
-    }, (err, out) =>
-      ok(!err && String(out).trim() === "true"),
-    );
+    }, (err, out, stderr) => {
+      if (!err && String(out).trim() === "true") return ok({ inGit: true, error: false });
+      const notRepo = err && /not a git repository/i.test(String(stderr ?? ""));
+      return ok({ inGit: false, error: Boolean(err && !notRepo) });
+    });
   } catch {
-    ok(false);
+    ok({ inGit: false, error: true });
   }
 });
 
@@ -571,10 +636,11 @@ function usageRgArgs(literal) {
 }
 
 function parseGitGrepRawBuffer(lineBuf) {
+  if (!lineBuf || lineBuf.length === 0) return null;
   const a = lineBuf.indexOf(0x00);
   const b = a < 0 ? -1 : lineBuf.indexOf(0x00, a + 1);
   const c = b < 0 ? -1 : lineBuf.indexOf(0x00, b + 1);
-  if (c < 0) return null;
+  if (c < 0) return { unparseable: true };
   let file;
   try {
     file = slash(FATAL_UTF8.decode(lineBuf.subarray(0, a)));
@@ -583,7 +649,7 @@ function parseGitGrepRawBuffer(lineBuf) {
   }
   const lineNo = Number(lineBuf.subarray(a + 1, b).toString("ascii"));
   const col = Number(lineBuf.subarray(b + 1, c).toString("ascii"));
-  if (!Number.isInteger(lineNo) || lineNo < 1) return null;
+  if (!Number.isInteger(lineNo) || lineNo < 1) return { unparseable: true };
   let rest = lineBuf.subarray(c + 1);
   if (rest.length > 0 && rest[rest.length - 1] === 0x0d) {
     rest = rest.subarray(0, rest.length - 1);
@@ -685,6 +751,9 @@ async function runLiteralSearch(cwd, literal, {
     let stopped = false;
     let buf = rg ? "" : Buffer.alloc(0);
     let bytesRead = 0;
+    let hasStderr = false;
+    let stderrPermission = false;
+    let stderrSample = "";
     let settled = false;
     let killTimer = null;
     const addIncomplete = (reason) => {
@@ -744,7 +813,16 @@ async function runLiteralSearch(cwd, literal, {
       }
       return true;
     };
-    child.stderr.on("data", () => {});
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      if (!hasStderr && text.trim().length > 0) hasStderr = true;
+      if (!stderrPermission && stderrSample.length < 2048) {
+        stderrSample += text.slice(0, 2048 - stderrSample.length);
+        if (/permission denied|failed to (?:stat|open|read)|eacces|eperm|os error 13/i.test(stderrSample)) {
+          stderrPermission = true;
+        }
+      }
+    });
     if (rg) {
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => {
@@ -839,9 +917,14 @@ async function runLiteralSearch(cwd, literal, {
           }
         }
       }
-      // exit 0 = matches, exit 1 = no matches; exit > 1 or signal = failed/incomplete
-      if ((code === null || code > 1) && !stopped && !timedOut) {
-        addIncomplete("search-error");
+      // exit 0 = matches, exit 1 = no matches; exit > 1, signal, or non-empty stderr = failed/incomplete.
+      // (git grep exits 0/1 even when skipping an unreadable file after writing to stderr.)
+      if (!stopped && !timedOut) {
+        if (code === null || code > 1) {
+          addIncomplete(stderrPermission ? "unreadable-file" : "search-error");
+        } else if (hasStderr) {
+          addIncomplete(stderrPermission ? "unreadable-file" : "search-error");
+        }
       }
       finish();
     });
@@ -1063,8 +1146,26 @@ function hasBoundedLiteral(text, literal) {
 const isFolderPrefixBoundary = (ch) =>
   ch === undefined || /[\s"'`()[\]{},;=<>:\x00-\x1f\ufffd]/u.test(ch);
 
+const isQuote = (ch) => ch === '"' || ch === "'" || ch === "`";
+
 const isFolderAfterSlash = (ch) =>
   ch === undefined || /[\s"'`()[\]{},;>*<$%+\x00-\x1f\ufffd]/u.test(ch);
+
+function hasValidQuotedPathStart(lineText, idx) {
+  const before = lineText.slice(0, idx);
+  if (isQuote(before[before.length - 1])) return true;
+  if (before.endsWith("res://") && isQuote(before[before.length - 7])) return true;
+  if ((before.endsWith("@/") || before.endsWith("~/") || before.endsWith("./")) && isQuote(before[before.length - 3])) {
+    return true;
+  }
+  if (before.endsWith("../")) {
+    let p = before.length;
+    while (p >= 3 && before.slice(p - 3, p) === "../") p -= 3;
+    return isQuote(before[p - 1]);
+  }
+  if (before.endsWith("/") && isQuote(before[before.length - 2])) return true;
+  return false;
+}
 
 function hasValidFolderPrefix(lineText, idx, isResPath) {
   const before = lineText.slice(0, idx);
@@ -1092,15 +1193,22 @@ function hasValidFolderPrefix(lineText, idx, isResPath) {
  * True when `lineText` mentions `folder` as a directory (no trailing slash or a trailing slash
  * followed by a delimiter or template/wildcard marker), rather than a concrete sibling file like
  * `docs/art_templates/other.png`.
+ * When `quotedPathStart` is true (depth-1 non-res:// folders), require a quote-anchored path start
+ * and a trailing `/` so ordinary prose mentions of words like "art" do not trigger maybe/unsure.
  */
-function lineMentionsFolder(lineText, folder, isResPath) {
+function lineMentionsFolder(lineText, folder, isResPath, { quotedPathStart = false } = {}) {
   let pos = 0;
   while (pos <= lineText.length - folder.length) {
     const idx = lineText.indexOf(folder, pos);
     if (idx < 0) return false;
     pos = idx + folder.length;
-    if (!hasValidFolderPrefix(lineText, idx, isResPath)) continue;
     const after = lineText[idx + folder.length];
+    if (quotedPathStart) {
+      if (!hasValidQuotedPathStart(lineText, idx)) continue;
+      if (after === "/" && isFolderAfterSlash(lineText[idx + folder.length + 1])) return true;
+      continue;
+    }
+    if (!hasValidFolderPrefix(lineText, idx, isResPath)) continue;
     if (isBoundaryAfter(after)) return true;
     if (after === "/" && isFolderAfterSlash(lineText[idx + folder.length + 1])) return true;
   }
@@ -1113,9 +1221,9 @@ function lineMentionsFolder(lineText, folder, isResPath) {
  * Depth rule: check every ancestor folder at depth >= 2, ordered deepest first
  * (for example, "docs/art_templates/boards/customs_depot/ground_template.png" checks
  * "docs/art_templates/boards/customs_depot", "docs/art_templates/boards", and
- * "docs/art_templates"). Skip depth 1 (for example, "art/", "assets/", "docs/", "src/")
- * because broad top-level folders are mentioned routinely and would falsely mark nearly
- * every picture in a project as possibly used.
+ * "docs/art_templates"). For depth 1 (for example, "art/", "assets/"), check both
+ * `res://<top>/` and quote-anchored `<top>/` (such as `"art/" + name` or `'assets/' + file`)
+ * without matching ordinary prose words.
  */
 function getSearchableParentFolders(relPath, resRelPath) {
   const seen = new Set();
@@ -1129,35 +1237,39 @@ function getSearchableParentFolders(relPath, resRelPath) {
       const key = `${isResPath ? "res:" : "rel:"}${folder}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push({ folder, isResPath });
+      out.push({ folder, isResPath, quotedPathStart: false });
     }
   };
   addAncestors(relPath, false, 2);
   if (resRelPath && resRelPath !== relPath) {
     addAncestors(resRelPath, true, 2);
   }
-  // L1: For depth-1 folders, also check res://<top>/ so dynamic loads like "res://art/" + name
-  // yield maybe/unsure rather than unused (without matching unrelated prose mentions of "art/").
+  // Depth-1 folder checks: res://<top>/ and quoted path start "<top>/" (no bare word matching).
   const resDir = posix.dirname(resRelPath || relPath);
   if (resDir && resDir !== ".") {
     const top = resDir.split("/").filter(Boolean)[0];
     if (top) {
-      const key = `res:${top}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push({ folder: top, isResPath: true });
+      const resKey = `res:${top}`;
+      if (!seen.has(resKey)) {
+        seen.add(resKey);
+        out.push({ folder: top, isResPath: true, quotedPathStart: false });
+      }
+      const quotedKey = `quoted:${top}`;
+      if (!seen.has(quotedKey)) {
+        seen.add(quotedKey);
+        out.push({ folder: top, isResPath: false, quotedPathStart: true });
       }
     }
   }
   return out;
 }
 
-function buildUsageNote(state, incompleteReasons) {
+function buildUsageNote(state, incompleteReasons, skipped = []) {
   if (state === "used") {
     if (incompleteReasons.length) {
       return `Direct use found, but the scan did not finish completely (${incompleteReasons.join(", ")}); the reference list may be incomplete.`;
     }
-    return "Static scan of direct references and folder mentions (including top-level res:// folder paths).";
+    return "Static scan of direct references and folder mentions (including top-level res:// and quoted folder paths).";
   }
   if (state === "incomplete") {
     const detail = incompleteReasons.length ? ` (${incompleteReasons.join(", ")})` : "";
@@ -1166,7 +1278,8 @@ function buildUsageNote(state, incompleteReasons) {
   if (state === "maybe") {
     return "No direct file reference found, but a parent folder of this asset is mentioned; treat it as possibly used.";
   }
-  return "No direct use or parent-folder mention found. Runtime names built without a folder literal cannot be found by a static scan.";
+  const skippedNote = skipped.length ? ` (Skipped: ${skipped.join(", ")}.)` : "";
+  return `No direct use or parent-folder mention found. Runtime names built without a folder literal cannot be found by a static scan.${skippedNote}`;
 }
 
 /**
@@ -1204,7 +1317,8 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         truncated: true,
         incomplete: true,
         incompleteReasons: ["aborted"],
-        note: buildUsageNote("incomplete", ["aborted"]),
+        skipped: [],
+        note: buildUsageNote("incomplete", ["aborted"], []),
       };
     }
     return { error: slot.error, status: slot.status };
@@ -1223,6 +1337,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     const fileSafetyCache = new Map();
     const dataLookupCache = new Map();
     const incompleteReasonsSet = new Set();
+    const skippedSet = new Set();
     let truncated = false;
     let incomplete = false;
 
@@ -1232,10 +1347,16 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       if (reason) incompleteReasonsSet.add(reason);
     };
 
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+
     const importRes = readConfinedTextState(realCwd, `${absPath}.import`);
     let importUid = null;
     if (importRes.status === "ok") {
       importUid = parseGodotImportUid(importRes.text);
+      if (!importUid && hasGodotImportUidLine(importRes.text)) {
+        markIncomplete("uid-unresolved");
+      }
     } else if (importRes.status === "error") {
       markIncomplete("unreadable-sidecar");
     }
@@ -1253,12 +1374,24 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     const uid = uids[0] ?? null;
 
     const gitEnv = customGitEnv ?? safeGitEnv();
-    const inGit = await isGitRepo(realCwd, gitEnv);
-    inspectProjectGuards(realCwd, markIncomplete);
-    await inspectSubmodules(realCwd, inGit, gitEnv, markIncomplete);
-
-    const deadline = Date.now() + timeoutMs;
-    const remaining = () => Math.max(0, deadline - Date.now());
+    let inGit = false;
+    if (signal?.aborted) {
+      markIncomplete("aborted");
+    } else if (remaining() <= 0) {
+      markIncomplete("timeout");
+    } else {
+      const gitProbe = await isGitRepo(realCwd, gitEnv, remaining());
+      inGit = gitProbe.inGit;
+      if (gitProbe.error && lstatSync(join(realCwd, ".git"), { throwIfNoEntry: false })) {
+        markIncomplete(remaining() <= 0 ? "timeout" : "submodule");
+      }
+    }
+    inspectProjectGuards(realCwd, markIncomplete, {
+      deadline,
+      signal,
+      recordSkipped: (dir) => skippedSet.add(dir),
+    });
+    await inspectSubmodules(realCwd, inGit, gitEnv, markIncomplete, { deadline, signal });
 
     const absorbSearchMeta = (r) => {
       if (r.incomplete || r.truncated) {
@@ -1359,6 +1492,8 @@ export async function scanDarkroomUsage(cwd, rawPath, {
           addMatch(m.file, m.line, "godot-res", m.text, m.binary);
         }
       }
+    } else if (signal?.aborted) {
+      markIncomplete("aborted");
     }
 
     // 3. Basename search + path resolution against relPath (catches relative, root-relative, alias, CSS, HTML, JSON, Godot)
@@ -1373,22 +1508,27 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       markIncomplete("aborted");
     }
 
-    // 4. Parent-folder mention search (depth >= 2, plus depth 1 res://) to flag folder-only / runtime-built loads.
-    // Filter while streaming so concrete sibling paths do not consume the match cap.
+    // 4. Parent-folder mention search (depth >= 2, plus depth 1 res:// and quoted path starts) to flag
+    // folder-only / runtime-built loads. Filter while streaming so concrete sibling paths do not consume the match cap.
     if (!signal?.aborted) {
       const parentFolders = getSearchableParentFolders(relPath, resRelPath);
-      for (const { folder, isResPath } of parentFolders) {
+      for (const { folder, isResPath, quotedPathStart } of parentFolders) {
         if (signal?.aborted) {
           markIncomplete("aborted");
           break;
         }
-        const matches = await runSearch(isResPath ? `res://${folder}` : folder, {
-          filter: (m) => !isSkippedMatchFile(m.file, relPath) && lineMentionsFolder(m.text, folder, isResPath),
+        const literal = isResPath ? `res://${folder}` : quotedPathStart ? `${folder}/` : folder;
+        const matches = await runSearch(literal, {
+          filter: (m) =>
+            !isSkippedMatchFile(m.file, relPath) &&
+            lineMentionsFolder(m.text, folder, isResPath, { quotedPathStart }),
         });
         for (const m of matches) {
           addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text, m.binary);
         }
       }
+    } else {
+      markIncomplete("aborted");
     }
 
     let usedBy = Array.from(byKey.values()).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
@@ -1503,6 +1643,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     }
 
     const incompleteReasons = Array.from(incompleteReasonsSet);
+    const skipped = Array.from(skippedSet).sort();
     const state = usedBy.length > 0
       ? "used"
       : incomplete
@@ -1529,7 +1670,8 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       truncated,
       incomplete,
       incompleteReasons,
-      note: buildUsageNote(state, incompleteReasons),
+      skipped,
+      note: buildUsageNote(state, incompleteReasons, skipped),
     };
   } finally {
     slot.release();

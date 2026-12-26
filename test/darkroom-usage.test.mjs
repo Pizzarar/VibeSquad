@@ -8,6 +8,8 @@ import test from "node:test";
 import {
   _getScanQueueState,
   handleDarkroomUsage,
+  inspectProjectGuards,
+  isCredentialFile,
   MAX_ACTIVE_SCANS,
   MAX_QUEUED_SCANS,
   parseGodotUidSidecar,
@@ -1066,4 +1068,293 @@ test("L2: in-flight concurrency cap (2 running, short queue, then 429) releases 
   const okResp = await get({ path: "art/slow.png" });
   assert.equal(okResp.status, 200);
   assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
+});
+
+test("Round 3 H1: quoted depth-1 folder path starts without res:// report maybe/unsure without matching prose words", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cases = [
+      { asset: "art/orphan.png", code: 'var p = "art/" + name\n', file: "scripts/dyn.gd" },
+      { asset: "assets/banner.png", code: "const p = 'assets/' + file;\n", file: "src/load.ts" },
+      { asset: "assets/banner.png", code: "const p = `assets/${file}`;\n", file: "src/load.ts" },
+      { asset: "assets/banner.png", code: 'const p = "/assets/" + file;\n', file: "src/load.ts" },
+      { asset: "art/orphan.png", code: 'const p = "./art/" + file;\n', file: "src/load.ts" },
+      { asset: "art/orphan.png", code: 'const p = "../art/" + file;\n', file: "src/load.ts" },
+      { asset: "assets/banner.png", code: 'const p = "@/assets/" + file;\n', file: "src/load.ts" },
+    ];
+    for (const c of cases) {
+      const cwd = mkdtempSync(join(temp, `r3-h1-hit-${engineMode.label}-`));
+      put(join(cwd, c.asset));
+      put(join(cwd, c.file), c.code);
+      const res = await scanDarkroomUsage(cwd, c.asset, { rg: engineMode.rg });
+      assert.equal(res.ok, true);
+      assert.equal(res.state, "maybe", `${engineMode.label} ${c.code.trim()}`);
+      assert.equal(res.inGame, "unsure", `${engineMode.label} ${c.code.trim()}`);
+      assert.equal(res.unused, false, `${engineMode.label} ${c.code.trim()}`);
+      assert.equal(res.incomplete, false, `${engineMode.label} ${c.code.trim()}`);
+      assert.ok(res.possibleUses.length >= 1, `${engineMode.label} ${c.code.trim()}`);
+    }
+
+    // Ordinary prose, bare words, nested/different folders, and sibling files must NOT trigger maybe.
+    const cwdNeg = mkdtempSync(join(temp, `r3-h1-neg-${engineMode.label}-`));
+    put(join(cwdNeg, "art", "orphan.png"));
+    put(join(cwdNeg, "scripts", "prose.gd"), [
+      'var label = "art"',
+      'var note = "check art/ for details"',
+      'var other = "other/art/" + name',
+      'var start = "start/" + name',
+      'var sibling = "art/different.png"',
+      'var sub = "art/sub/" + name',
+    ].join("\n") + "\n");
+    const rNeg = await scanDarkroomUsage(cwdNeg, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(rNeg.ok, true);
+    assert.equal(rNeg.state, "none-found", `${engineMode.label}: ${JSON.stringify(rNeg.possibleUses)}`);
+    assert.equal(rNeg.unused, true, engineMode.label);
+    assert.equal(rNeg.inGame, "no", engineMode.label);
+    assert.deepEqual(rNeg.possibleUses, []);
+  }
+});
+
+test("Round 3 H2: symlinked file or broken symlink marks incomplete with symlink-file (distinct from symlink-dir)", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // Symlink to a regular file
+    const cwdFile = mkdtempSync(join(temp, `r3-h2-file-${engineMode.label}-`));
+    const outside = mkdtempSync(join(temp, `r3-h2-out-${engineMode.label}-`));
+    const targetScene = put(join(outside, "level.tscn"), '[ext_resource type="Texture2D" path="res://art/hero.png" id="1"]\n');
+    put(join(cwdFile, "art", "hero.png"));
+    mkdirSync(join(cwdFile, "scenes"), { recursive: true });
+    symlinkSync(targetScene, join(cwdFile, "scenes", "linked.tscn"));
+
+    const rFile = await scanDarkroomUsage(cwdFile, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rFile.ok, true);
+    assert.equal(rFile.state, "incomplete", engineMode.label);
+    assert.equal(rFile.unused, false, engineMode.label);
+    assert.equal(rFile.inGame, "unsure", engineMode.label);
+    assert.ok(rFile.incompleteReasons.includes("symlink-file"), `${engineMode.label}: ${JSON.stringify(rFile.incompleteReasons)}`);
+    assert.equal(rFile.incompleteReasons.includes("symlink-dir"), false);
+
+    // Broken symlink
+    const cwdBroken = mkdtempSync(join(temp, `r3-h2-brk-${engineMode.label}-`));
+    put(join(cwdBroken, "art", "hero.png"));
+    symlinkSync(join(outside, "does-not-exist.tscn"), join(cwdBroken, "broken.tscn"));
+
+    const rBroken = await scanDarkroomUsage(cwdBroken, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rBroken.ok, true);
+    assert.equal(rBroken.state, "incomplete", engineMode.label);
+    assert.equal(rBroken.unused, false, engineMode.label);
+    assert.ok(rBroken.incompleteReasons.includes("symlink-file"), `${engineMode.label}: ${JSON.stringify(rBroken.incompleteReasons)}`);
+
+    // Symlinked directory keeps distinct symlink-dir reason
+    const cwdDir = mkdtempSync(join(temp, `r3-h2-dir-${engineMode.label}-`));
+    put(join(cwdDir, "art", "hero.png"));
+    symlinkSync(outside, join(cwdDir, "linked-dir"), "dir");
+
+    const rDir = await scanDarkroomUsage(cwdDir, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rDir.ok, true);
+    assert.equal(rDir.state, "incomplete", engineMode.label);
+    assert.equal(rDir.unused, false, engineMode.label);
+    assert.ok(rDir.incompleteReasons.includes("symlink-dir"), `${engineMode.label}: ${JSON.stringify(rDir.incompleteReasons)}`);
+    assert.equal(rDir.incompleteReasons.includes("symlink-file"), false);
+  }
+});
+
+test("Round 3 M1: readable .import with unparseable uid= marks uid-unresolved; Godot 3 .import without uid= stays complete", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // Malformed uid= line in .import -> uid-unresolved, never unused
+    const cwdBad = mkdtempSync(join(temp, `r3-m1-bad-${engineMode.label}-`));
+    put(join(cwdBad, "project.godot"), "[application]\n");
+    put(join(cwdBad, "art", "item.png"));
+    put(join(cwdBad, "art", "item.png.import"), [
+      "[remap]",
+      'importer="texture"',
+      'uid="not-a-valid-uid"',
+      "",
+      "[deps]",
+      'source_file="res://art/item.png"',
+    ].join("\n"));
+
+    const rBad = await scanDarkroomUsage(cwdBad, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rBad.ok, true);
+    assert.equal(rBad.state, "incomplete", engineMode.label);
+    assert.equal(rBad.unused, false, engineMode.label);
+    assert.equal(rBad.inGame, "unsure", engineMode.label);
+    assert.ok(rBad.incompleteReasons.includes("uid-unresolved"), `${engineMode.label}: ${JSON.stringify(rBad.incompleteReasons)}`);
+
+    // Godot 3 .import with legitimately no uid= line -> complete, unused: true
+    const cwdG3 = mkdtempSync(join(temp, `r3-m1-g3-${engineMode.label}-`));
+    put(join(cwdG3, "project.godot"), "[application]\n");
+    put(join(cwdG3, "art", "item.png"));
+    put(join(cwdG3, "art", "item.png.import"), [
+      "[remap]",
+      'importer="texture"',
+      'type="StreamTexture"',
+      'path="res://.import/item.png-abc.stex"',
+      "",
+      "[deps]",
+      'source_file="res://art/item.png"',
+      "",
+      "[params]",
+      "; uid=commented-out",
+    ].join("\n"));
+
+    const rG3 = await scanDarkroomUsage(cwdG3, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rG3.ok, true);
+    assert.equal(rG3.state, "none-found", engineMode.label);
+    assert.equal(rG3.unused, true, engineMode.label);
+    assert.equal(rG3.incomplete, false, engineMode.label);
+    assert.deepEqual(rG3.incompleteReasons, [], engineMode.label);
+  }
+});
+
+test("Round 3 M2: isCredentialFile covers .envrc and common credential names case-insensitively; previews withheld, uses counted", async () => {
+  const credentialSamples = [
+    ".envrc",
+    ".ENVRC",
+    ".envrc.local",
+    "sub/.npmrc",
+    ".NETRC",
+    "_netrc",
+    ".pypirc",
+    ".git-credentials",
+    ".git_credentials",
+    "cert.PEM",
+    "tls.KEY",
+    "bundle.P12",
+    "app.KEYSTORE",
+    "keys/ID_RSA",
+    "keys/id_ed25519_sk.pub",
+    "config/my_credentials.json",
+    "config/prod-secrets.yaml",
+    "config/app.secrets.toml",
+    "local.env",
+    "api_keys.json",
+    ".vault-token",
+    ".s3cfg",
+  ];
+  for (const sample of credentialSamples) {
+    assert.equal(isCredentialFile(sample), true, `expected credential file: ${sample}`);
+  }
+  assert.equal(isCredentialFile("scenes/secrets.tscn"), false);
+  assert.equal(isCredentialFile("scripts/auth.gd"), false);
+  assert.equal(isCredentialFile("src/App.tsx"), false);
+
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `r3-m2-${engineMode.label}-`));
+    const secretVal = "TOP_SECRET_ENVRC_VALUE_42";
+    put(join(cwd, "art", "brand", "logo.png"));
+    put(join(cwd, ".envrc"), `export TOKEN=${secretVal} # art/brand/logo.png\n`);
+    put(join(cwd, ".NPMRC"), `//reg/:_authToken=${secretVal} # art/brand/logo.png\n`);
+    put(join(cwd, "ID_RSA"), `${secretVal} art/brand/logo.png\n`);
+    put(join(cwd, "prod-secrets.yaml"), `key: ${secretVal}\nlogo: art/brand/logo.png\n`);
+
+    const res = await scanDarkroomUsage(cwd, "art/brand/logo.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "used", engineMode.label);
+    assert.equal(res.unused, false, engineMode.label);
+    assert.equal(JSON.stringify(res).includes(secretVal), false, `${engineMode.label}: secret leaked`);
+    const byFile = new Map(res.usedBy.map((u) => [u.file, u]));
+    for (const f of [".envrc", ".NPMRC", "ID_RSA", "prod-secrets.yaml"]) {
+      assert.ok(byFile.has(f), `${engineMode.label}: missing ${f}`);
+      assert.equal(byFile.get(f).preview, null, `${engineMode.label}: ${f} preview must be null`);
+      assert.equal(byFile.get(f).redacted, true, `${engineMode.label}: ${f} must be redacted`);
+    }
+  }
+});
+
+test("Round 3 L1: node_modules stays skipped without marking incomplete and is reported in result.skipped", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `r3-l1-${engineMode.label}-`));
+    put(join(cwd, "art", "orphan.png"));
+    put(join(cwd, "node_modules", "pkg", "index.js"), '"art/orphan.png"\n');
+    put(join(cwd, "packages", "web", "node_modules", "dep", "index.js"), '"art/orphan.png"\n');
+
+    const res = await scanDarkroomUsage(cwd, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "none-found", engineMode.label);
+    assert.equal(res.unused, true, engineMode.label);
+    assert.equal(res.incomplete, false, engineMode.label);
+    assert.deepEqual(res.skipped, ["node_modules", "packages/web/node_modules"], engineMode.label);
+
+    const cwdClean = mkdtempSync(join(temp, `r3-l1-clean-${engineMode.label}-`));
+    put(join(cwdClean, "art", "orphan.png"));
+    const rClean = await scanDarkroomUsage(cwdClean, "art/orphan.png", { rg: engineMode.rg });
+    assert.deepEqual(rClean.skipped, [], engineMode.label);
+  }
+});
+
+test("Round 3 L2: deadline starts before the guard walk and stops guard walk on timeout or abort", async () => {
+  const cwd = mkdtempSync(join(temp, "r3-l2-"));
+  put(join(cwd, "art", "orphan.png"));
+  put(join(cwd, "scripts", "a.gd"), "extends Node\n");
+
+  const reasons = [];
+  inspectProjectGuards(cwd, (r) => reasons.push(r), { deadline: Date.now() - 1 });
+  assert.deepEqual(reasons, ["timeout"]);
+
+  const ac = new AbortController();
+  ac.abort();
+  const abortReasons = [];
+  inspectProjectGuards(cwd, (r) => abortReasons.push(r), { signal: ac.signal });
+  assert.deepEqual(abortReasons, ["aborted"]);
+
+  // Guard walk must expire before spawning the search engine when timeoutMs is 0.
+  const sentinel = join(cwd, ".search-ran");
+  const spyRg = makeFakeRg(
+    "fake-rg-spy-l2",
+    `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(sentinel)}, "yes"); process.exit(1);`,
+  );
+  const res = await scanDarkroomUsage(cwd, "art/orphan.png", { timeoutMs: 0, rg: spyRg });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, "incomplete");
+  assert.equal(res.unused, false);
+  assert.equal(res.inGame, "unsure");
+  assert.ok(res.incompleteReasons.includes("timeout"));
+  const { existsSync } = await import("node:fs");
+  assert.equal(existsSync(sentinel), false, "search must not start after guard walk deadline expires");
+});
+
+test("Round 3 audit: unreadable file marks incomplete/unsure in both rg and git-grep (even when git grep exits 0 or 1)", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root can read chmod 000 files");
+    return;
+  }
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `r3-unreadable-${engineMode.label}-`));
+    t.after(() => {
+      try { chmodSync(join(cwd, "scenes", "locked.tscn"), 0o644); } catch {}
+    });
+    put(join(cwd, "art", "orphan.png"));
+    const locked = put(join(cwd, "scenes", "locked.tscn"), '[ext_resource type="Texture2D" path="res://art/orphan.png" id="1"]\n');
+    chmodSync(locked, 0o000);
+
+    const res = await scanDarkroomUsage(cwd, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "incomplete", `${engineMode.label}: ${JSON.stringify(res)}`);
+    assert.equal(res.unused, false, engineMode.label);
+    assert.equal(res.inGame, "unsure", engineMode.label);
+    assert.ok(res.incompleteReasons.includes("unreadable-file"), `${engineMode.label}: ${JSON.stringify(res.incompleteReasons)}`);
+  }
 });
