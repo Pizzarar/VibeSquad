@@ -33,6 +33,8 @@ export type ActionableItem =
 
 export type FeatureRow = {
   key: string; name: string;
+  /** Full untruncated feature name when `name` was clipped at NAME_MAX (idea-3545). */
+  fullName?: string;
   nameSource: "work" | "promise" | "proposal" | "unit" | "job" | "lane";
   state: WorkState;
   next: string | null;
@@ -251,14 +253,23 @@ export function ownerText(raw: unknown): string {
   ownerTextCache.set(text, result);
   return result;
 }
-/** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
-export function featureName(raw: unknown): string {
+/** Clean a raw feature name without length clipping. Returns "" when the text is not fit to show. */
+function cleanFeatureText(raw: unknown): string {
   let text = clean(raw);
   if (text.includes("·")) text = text.slice(text.indexOf("·") + 1).trim();
   if (unshowable(text)) return "";
   if (/\s/.test(text)) text = ownerText(text);
   if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(text)) text = text.replace(/[-_]+/g, " ");
-  text = text.replace(/\s+/g, " ");
+  return text.replace(/\s+/g, " ");
+}
+/** Full untruncated feature name for open detail views and hover titles (idea-3545). */
+export function featureFullName(raw: unknown): string {
+  const text = cleanFeatureText(raw);
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+/** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
+export function featureName(raw: unknown): string {
+  let text = cleanFeatureText(raw);
   if (text.length > NAME_MAX) text = `${text.slice(0, NAME_MAX - 1).trimEnd()}…`;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -328,7 +339,14 @@ function jobOf(m: Member, banned: (text: string) => boolean): string {
   return "";
 }
 
-type Cand = { rank: Rank; text: string };
+type Cand = { rank: Rank; text: string; full?: string };
+function pushCand(a: Acc, rank: Rank, raw: unknown, dedupe = false): void {
+  const text = featureName(raw);
+  if (!text) return;
+  if (dedupe && a.cands.some(c => c.rank === rank && c.text === text)) return;
+  const full = featureFullName(raw);
+  a.cands.push(full && full !== text ? { rank, text, full } : { rank, text });
+}
 type Acc = {
   key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
@@ -605,8 +623,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
             workKeyByPromiseGroup.set(g.groupKey, a.key);
           }
           if (g.entry) {
-            const pt = featureName(g.entry.title);
-            if (pt && !a.cands.some(c => c.rank === "promise" && c.text === pt)) a.cands.push({ rank: "promise", text: pt });
+            pushCand(a, "promise", g.entry.title, true);
           }
         }
       }
@@ -615,8 +632,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       const pt = promiseTitle(w); if (pt && !a.cands.some(c => c.rank === "promise" && c.text === pt)) a.cands.push({ rank: "promise", text: pt });
       const pp = proposalTitle(w); if (pp) a.cands.push({ rank: "proposal", text: pp });
       const u = units.get(low(w.workId));
-      const unitText = featureName(u?.goal) || (readableId(w.workId) ? featureName(w.workId) : "");
-      if (unitText) a.cands.push({ rank: "unit", text: unitText });
+      if (featureName(u?.goal)) pushCand(a, "unit", u?.goal);
+      else if (readableId(w.workId)) pushCand(a, "unit", w.workId);
       const head = own ? "" : headOf(w.nextAction ?? ""); if (head) a.cands.push({ rank: "head", text: head });
       if (!own && !a.rawNext) a.rawNext = clean(w.nextAction) || null;
       if (item.bucket === "active") {
@@ -639,7 +656,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       const id = item.key.split(":").slice(2).join(":");
       const a = acc(`unit:${low(id)}`, item.lane);
       a.ids.add(low(id));
-      const goal = featureName(item.title); if (goal) a.cands.push({ rank: "unit", text: goal });
+      pushCand(a, "unit", item.title);
       a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
       a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
       if (item.waitsOn === "owner") {
@@ -843,16 +860,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     }
     const unit = clean(labelsOf(m.agent).unit);
     const u = unit ? units.get(low(unit)) : undefined;
-    if (u) { a.ids.add(low(unit)); if (featureName(u.goal)) a.cands.push({ rank: "unit", text: featureName(u.goal) }); }
+    if (u) { a.ids.add(low(unit)); pushCand(a, "unit", u.goal); }
     // A reviewer or helper never names a row while the worktree or a writer can: its own feature/job ranks last.
     const writer = isWriter(m);
     const rawFeat = labelsOf(m.agent).feature;
-    const feat = resolveCanonicalFeature(projectId, rawFeat) ?? featureName(rawFeat);
-    if (feat) a.cands.push({ rank: writer ? "feature" : "helper", text: feat });
+    const canonFeat = resolveCanonicalFeature(projectId, rawFeat);
+    if (canonFeat) a.cands.push({ rank: writer ? "feature" : "helper", text: canonFeat });
+    else pushCand(a, writer ? "feature" : "helper", rawFeat);
     const wt = managedWorktree(m.agent.cwd);
     if (wt && sameStr(wt.project, projectId)) {
-      const wn = featureName(worktreeSlug(wt.unit, lanePrefixes(laneDefs.get(low(m.lane)), m.lane)));
-      if (wn) a.cands.push({ rank: "worktree", text: wn });
+      pushCand(a, "worktree", worktreeSlug(wt.unit, lanePrefixes(laneDefs.get(low(m.lane)), m.lane)));
     }
     const job = jobOf(m, banned);
     if (job) a.cands.push({ rank: writer ? "writer" : "helper", text: job });
@@ -979,7 +996,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
           ? { id: actionableItems[0].kind === "ask-agent" ? actionableItems[0].id : null, text: actionableItems[0].text }
           : a.ask;
     rows.push({
-      key: a.key, name: finalName, nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
+      key: a.key, name: finalName,
+      ...(pick?.full && pick.full !== finalName ? { fullName: pick.full } : {}),
+      nameSource: pick ? SOURCE_OF[pick.rank] : "lane", state,
       next: nextLine(a.rawNext, finalName), reason: state === "needs-owner" || state === "errored" || state === "idle" ? a.reason : null,
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: resolvedAsk, tool: state === "running" ? a.tool : null,
@@ -1416,8 +1435,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       const onPage = quiet.find(r => r.state === "idle" && (r.key === rowKey || names.has(titleKey(r.name))));
       if (built && onPage) Object.assign(onPage, { built, reason: BUILT_REASON });
       if ([...names].some(n => shownNames.has(n) || (!built && donePromiseNames.has(n))) || landedKeys.has(rowKey) || open.every(unit => rowUnitsShown.has(unit))) continue;
+      const seedName = featureName(seed.raw.feature);
+      const seedFull = featureFullName(seed.raw.feature);
       quiet.push({
-        key: rowKey, name: featureName(seed.raw.feature), nameSource: "job", state: "idle", next: null, reason: built ? BUILT_REASON : IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
+        key: rowKey, name: seedName,
+        ...(seedFull && seedFull !== seedName ? { fullName: seedFull } : {}),
+        nameSource: "job", state: "idle", next: null, reason: built ? BUILT_REASON : IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
         agentIds: [], laneIds: [], dismissAgent: null, errors: [], onlyErrors: false, stopped: false, ...(built ? { built } : {}),
       });
     }

@@ -130,7 +130,7 @@ function FeatureRowView({ row, live, clockNow, selected, onSelect, canJump, onJu
     data-name-source={row.nameSource} data-testid="fx-row">
     <span className="fx-state"><i aria-hidden="true" />{pill}</span>
     <div className="fx-main">
-      <button type="button" className="fx-name" aria-pressed={selected} onClick={onSelect} title="Show details">{row.name}</button>
+      <button type="button" className="fx-name" aria-pressed={selected} onClick={onSelect} title={row.fullName ?? "Show details"}>{row.name}</button>
       {row.next && <div className="fx-next"><b>Next:</b> {row.next}</div>}
       {row.state !== "needs-owner" && <ReasonLine row={row} live={live} />}
       {errs.map(e => <div className="fx-next fx-reason fx-agent-err" data-testid="fx-agent-error" data-agent={e.id} key={e.id}>
@@ -178,13 +178,26 @@ export function comingLineText(coming: readonly ComingRow[] | null): string {
   const { names, more } = comingLineParts(coming);
   return more ? `${names} ${more}` : names;
 }
-/** Only the names truncate: "+N more" and the ▸ cue (it is a button, like Quiet's "▸ Show") stay on screen (Desk197 minor 2). */
+/** Only the names truncate: "+N more" (or "N total" when names clip, idea-3545) and the ▸ cue stay on screen (Desk197 minor 2). */
 function ComingLine({ coming, onOpen }: { coming: readonly ComingRow[] | null; onOpen: () => void }) {
   const { names, more } = comingLineParts(coming);
+  const namesRef = useRef<HTMLSpanElement>(null);
+  const [clipped, setClipped] = useState(false);
+  useEffect(() => {
+    const el = namesRef.current;
+    if (!el || !coming?.length) { setClipped(false); return; }
+    const measure = () => setClipped(el.scrollWidth > el.clientWidth + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [names, coming?.length]);
+  const tail = clipped && coming?.length ? `· ${coming.length} total` : more;
   return <button type="button" className="fx-coming-line" data-testid="fx-coming-line" data-unknown={coming === null || undefined} onClick={onOpen}
     title={coming?.length ? `${coming.map(c => c.name).join(" · ")}. Show the Coming list` : "Show the Coming list"}>
-    <span className="fx-cl-names">{names}</span>
-    <span className="fx-cl-tail">{more && <span data-testid="fx-coming-more">{more}</span>}<span className="chev" aria-hidden="true">▸ Show</span></span>
+    <span className="fx-cl-names" ref={namesRef}>{names}</span>
+    <span className="fx-cl-tail">{tail && <span data-testid="fx-coming-more">{tail}</span>}<span className="chev" aria-hidden="true">▸ Show</span></span>
   </button>;
 }
 
@@ -410,13 +423,13 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         {listBody}
       </div>
       {selected && <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
-        <div><strong title={selected.name}>{selected.name}</strong>
+        <div><strong title={selected.fullName ?? selected.name}>{selected.fullName ?? selected.name}</strong>
           <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
           {selected.next && <p><b>Next:</b> {selected.next}</p>}
           {(selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}
           {selected.tool && <p>{known ? "Running" : "Last known tool"}: {selected.tool.name}</p>}
-          {selected.laneIds.length > 0 && <small data-testid="fx-detail-lanes">Lanes: {selected.laneIds.map(id => `${laneName(id)} (@${id})`).join(", ")}</small>}
+          {selected.laneIds.length > 1 && <small data-testid="fx-detail-lanes">Lanes: {selected.laneIds.map(laneName).join(", ")}</small>}
         </div>
         <div className="tb-detail-actions">
           <button type="button" className="tb-ask" onClick={() => onAsk(selected)}>Ask about this</button>
@@ -462,6 +475,16 @@ export const seenKeyOf = (projectId: string, text: string) => `${projectId}\u000
 function readSeen(): Record<string, string[]> {
   try { return JSON.parse(sessionStorage.getItem(SEEN_KEY) ?? "{}") ?? {}; } catch { return {}; }
 }
+/** Deterministic DOM id for an error group; includes a short hash so errors sharing the first 40 chars stay unique (idea-3546). */
+export function errorGroupDomId(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const slug = text.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40).replace(/-+$/, "");
+  return `fx-eg-${slug || "err"}-${(h >>> 0).toString(36)}`;
+}
 function ErrorGroup({ group, live, render, projectId, baseline }: { group: ErrorGroupPart; live: boolean; render: (row: FeatureRow) => ReactNode; projectId: string; baseline?: ReadonlySet<string> }) {
   const [open, setOpen] = useState(false);
   const storeKey = seenKeyOf(projectId, group.text);
@@ -481,7 +504,7 @@ function ErrorGroup({ group, live, render, projectId, baseline }: { group: Error
   useEffect(() => { if (open && fresh > 0) markSeen(); }, [open, fresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = group.rows.length;
   const why = group.text === "no error text was recorded" || group.text === NO_REASON_TEXT ? ", no reason recorded" : `: ${group.text}`;
-  const id = `fx-eg-${group.text.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}`;
+  const id = errorGroupDomId(group.text);
   return <div className="fx-errgroup" data-testid="fx-error-group" data-open={open || undefined} data-new={fresh > 0 || undefined}>
     <button type="button" className="fx-eg-head" aria-expanded={open} aria-controls={id} onClick={toggle}>
       <span className="fx-state"><i aria-hidden="true" />{live ? "Errored" : "last known: errored"}</span>

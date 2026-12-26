@@ -644,7 +644,7 @@ export function FeatureGantt({
   const kpiDefs: Array<{ id: FeatureGroupCategory; label: string; title: string }> = [
     { id: "moving", label: "moving", title: "Show only features being built now" },
     { id: "frozen", label: "frozen", title: "Show only features with work that stopped or never started" },
-    { id: "waiting", label: "waiting on you", title: "Show only features waiting on your answer or ready to try" },
+    { id: "waiting", label: "features waiting on you", title: "Show only features waiting on your answer or ready to try" },
     { id: "builtNotLive", label: "built, not live", title: "Show only features that are built but not live yet" },
     { id: "planned", label: "planned", title: "Show only features that are idle or not started" },
   ];
