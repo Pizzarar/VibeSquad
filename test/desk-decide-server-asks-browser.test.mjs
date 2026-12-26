@@ -343,9 +343,9 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab tit
     assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /—/, "Home menu/nav badge must show —");
     assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /—/, "Home rail badge must show —");
     for (const id of ["alpha", "beta"]) {
-      const rowText = (await page.getByTestId(`home-project-needs-${id}`).innerText()).trim();
+      const rowText = (await page.getByTestId(`home-needs-count-${id}`).innerText()).trim();
       assert.equal(rowText, "Count unavailable", `Home project row for ${id} must show Count unavailable (got: ${rowText})`);
-      assert.match(await page.getByTestId(`home-project-needs-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
+      assert.match(await page.getByTestId(`home-needs-count-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
       assert.doesNotMatch(rowText, /\d/, `Home project row for ${id} must not show a numeric count (got: ${rowText})`);
     }
     assert.equal(await page.title(), "(—) VibeSquad", "Home tab title must show (—)");
@@ -362,9 +362,9 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab tit
     assert.match(await mockPage.getByTestId("home-kpi-decide").innerText(), /—/, "default Home KPI total must show —");
     assert.equal(await mockPage.getByTestId("home-kpi-decide").getAttribute("data-tone"), "unknown");
     for (const id of ["alpha", "beta"]) {
-      const rowText = (await mockPage.getByTestId(`home-project-needs-${id}`).innerText()).trim();
+      const rowText = (await mockPage.getByTestId(`home-needs-count-${id}`).innerText()).trim();
       assert.equal(rowText, "Count unavailable", `default Home project row for ${id} must show Count unavailable (got: ${rowText})`);
-      assert.match(await mockPage.getByTestId(`home-project-needs-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
+      assert.match(await mockPage.getByTestId(`home-needs-count-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
       assert.doesNotMatch(rowText, /\d/, `default Home project row for ${id} must not show a numeric count (got: ${rowText})`);
     }
     assert.equal(await mockPage.title(), "(—) VibeSquad", "default Home tab title must show (—)");
