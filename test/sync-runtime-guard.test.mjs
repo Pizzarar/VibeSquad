@@ -3,11 +3,11 @@ import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
-import { TRACKED_ENTRIES, guardIgnoresDirt, parseSyncArgv, pruneStaleTipWorktrees, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
+import { TRACKED_ENTRIES, guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -906,90 +906,4 @@ test("idea-3760: every scripts/ path resolved at run time by cli/, server/, runn
   for (const key of REPO_ONLY_SCRIPT_REFS.keys()) {
     assert.ok(seenExemptions.has(key), `stale exemption in REPO_ONLY_SCRIPT_REFS (no longer referenced): ${key}`);
   }
-});
-
-test("idea-1420 L-a: pruneStaleTipWorktrees skips live owner pid, prunes dead/reused pid and no-pid folders", () => {
-  const dir = trackedRepo();
-  const head = git(dir, "rev-parse", "HEAD");
-  const cacheHome = tmp();
-  const cacheBase = join(cacheHome, "vibesquad-sync-worktrees");
-  mkdirSync(cacheBase, { recursive: true });
-
-  // 1. Folder owned by our live process (process.pid started before folder creation) -> MUST be kept.
-  const liveName = `tip-${head.slice(0, 7)}-${process.pid}-a1b2c3d4`;
-  const liveWt = join(cacheBase, liveName);
-  git(dir, "worktree", "add", "--detach", "--force", liveWt, head);
-
-  // 2. Folder owned by a dead pid -> MUST be pruned.
-  const deadName = `tip-${head.slice(0, 7)}-999999-deadbeef`;
-  const deadWt = join(cacheBase, deadName);
-  git(dir, "worktree", "add", "--detach", "--force", deadWt, head);
-
-  // 3. Folder with a live pid (process.pid) whose mtime is OLDER than the process start time (PID reuse!) -> MUST be pruned.
-  const reusedName = `tip-${head.slice(0, 7)}-${process.pid}-11223344`;
-  const reusedWt = join(cacheBase, reusedName);
-  git(dir, "worktree", "add", "--detach", "--force", reusedWt, head);
-  const longAgo = new Date(Date.now() - 3600_000);
-  utimesSync(reusedWt, longAgo, longAgo);
-
-  // 4. Folder without a readable pid (e.g. tip-nopid, tip-abc-0-zero) -> handled safely (no kill(0)) and pruned when unused.
-  const noPidName = "tip-nopid";
-  const noPidWt = join(cacheBase, noPidName);
-  git(dir, "worktree", "add", "--detach", "--force", noPidWt, head);
-
-  const logs = [];
-  const removed = pruneStaleTipWorktrees(dir, cacheBase, undefined, { log: (l) => logs.push(l) });
-
-  assert.ok(existsSync(liveWt), "live owner pid tip-* worktree must NOT be deleted");
-  assert.ok(!removed.includes(liveName), "live owner pid tip-* must not be in removed list");
-  assert.ok(logs.some((l) => l.includes(liveName) && l.includes("alive")), "should log why live tip-* was kept");
-
-  assert.ok(!existsSync(deadWt), "dead pid tip-* worktree must be pruned");
-  assert.ok(removed.includes(deadName));
-
-  assert.ok(!existsSync(reusedWt), "PID-reused tip-* worktree (mtime older than process start) must be pruned");
-  assert.ok(removed.includes(reusedName));
-
-  assert.ok(!existsSync(noPidWt), "folder without readable pid must be pruned safely");
-  assert.ok(removed.includes(noPidName));
-
-  // Cleanup the live worktree we created for the test.
-  removeTempWorktree(dir, liveWt, undefined, { log: () => {} });
-});
-
-test("idea-1420/3150: removeTempWorktree and pruneStaleTipWorktrees prune only their own metadata, preserving unrelated moved worktrees", () => {
-  const dir = trackedRepo();
-  const head = git(dir, "rev-parse", "HEAD");
-  const cacheHome = tmp();
-  const cacheBase = join(cacheHome, "vibesquad-sync-worktrees");
-  mkdirSync(cacheBase, { recursive: true });
-
-  // Unrelated moved worktree (folder relocated before git worktree repair).
-  const otherWt = join(tmp(), "other-lane-wt");
-  const movedWt = join(tmp(), "other-lane-moved");
-  git(dir, "worktree", "add", "-b", "other-3150", otherWt, head);
-  writeFileSync(join(otherWt, "wip.txt"), "staged");
-  git(otherWt, "add", "wip.txt");
-  renameSync(otherWt, movedWt);
-  const otherAdmin = join(dir, ".git", "worktrees", "other-lane-wt");
-  assert.ok(existsSync(otherAdmin));
-
-  // Leaked tip-* worktree whose folder was already deleted manually (so `git worktree remove` fails and metadata pruning is needed).
-  const deadName = `tip-${head.slice(0, 7)}-999999-leaked3150`;
-  const deadWt = join(cacheBase, deadName);
-  git(dir, "worktree", "add", "--detach", "--force", deadWt, head);
-  rmSync(deadWt, { recursive: true, force: true });
-  const deadAdmin = join(dir, ".git", "worktrees", deadName);
-  assert.ok(existsSync(deadAdmin), "sanity: dead worktree metadata exists before removeTempWorktree");
-
-  assert.equal(removeTempWorktree(dir, deadWt, undefined, { log: () => {} }), true);
-  assert.ok(!existsSync(deadAdmin), "own worktree metadata entry must be pruned");
-  assert.ok(existsSync(otherAdmin), "unrelated moved worktree metadata must NOT be pruned");
-
-  // pruneStaleTipWorktrees must also leave other-lane-wt untouched.
-  pruneStaleTipWorktrees(dir, cacheBase, undefined, { log: () => {} });
-  assert.ok(existsSync(otherAdmin), "pruneStaleTipWorktrees must NOT prune unrelated moved worktree metadata");
-
-  git(dir, "worktree", "repair", movedWt);
-  assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
 });

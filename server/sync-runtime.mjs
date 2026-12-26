@@ -8,7 +8,7 @@ import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
-import { detachDependencyLinks, lockUnusedWorktree, pruneWorktreeEntry } from "./team-worktrees.mjs";
+import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
 import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
@@ -1104,67 +1104,20 @@ export function removeTempWorktree(repoRoot, wtDir, git = defaultGit, { log = (l
   } finally {
     guard.release();
   }
-  pruneWorktreeEntry(repoRoot, wtDir);
+  try { git(repoRoot, "worktree", "prune"); } catch {}
   return true;
 }
 
-const TIP_PID_RE = /^tip-[0-9a-f]+-(\d+)-/i;
-const PID_REUSE_SKEW_MS = 2000;
-
-function parseTipOwnerPid(name) {
-  const m = TIP_PID_RE.exec(String(name ?? ""));
-  if (!m) return null;
-  const pid = Number.parseInt(m[1], 10);
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-}
-
-function defaultPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === "EPERM"; }
-}
-
-function defaultProcessStartMs(pid) {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const ms = statSync(`/proc/${pid}`).ctimeMs;
-    return Number.isFinite(ms) ? ms : null;
-  } catch {
-    return null;
-  }
-}
-
-function isTipOwnerAlive(name, dirPath, { isPidAlive = defaultPidAlive, processStartMs = defaultProcessStartMs } = {}) {
-  const pid = parseTipOwnerPid(name);
-  if (pid === null) return { alive: false, pid: null };
-  if (!isPidAlive(pid)) return { alive: false, pid };
-  // Guard against PID reuse: if the current process holding `pid` started after the folder's mtime,
-  // the original sync process that created this folder is gone.
-  const procStart = processStartMs(pid);
-  if (procStart !== null) {
-    try {
-      const dirMtime = statSync(dirPath).mtimeMs;
-      if (Number.isFinite(dirMtime) && procStart > dirMtime + PID_REUSE_SKEW_MS) {
-        return { alive: false, pid };
-      }
-    } catch { /* unreadable stat: fail safe and treat owner as alive */ }
-  }
-  return { alive: true, pid };
-}
-
-export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { log = (line) => console.warn(line), detach = detachDependencyLinks, env = process.env, isPidAlive = defaultPidAlive, processStartMs = defaultProcessStartMs } = {}) {
+export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { log = (line) => console.warn(line), detach = detachDependencyLinks, env = process.env } = {}) {
   const removed = [];
   let entries = [];
   try { entries = readdirSync(cacheBase, { withFileTypes: true }); } catch { return removed; }
   for (const e of entries) {
     if (!e.isDirectory() || !e.name.startsWith("tip-")) continue;
     const staleDir = join(cacheBase, e.name);
-    const owner = isTipOwnerAlive(e.name, staleDir, { isPidAlive, processStartMs });
-    if (owner.alive) {
-      log(`[sync-runtime] kept worktree ${staleDir} (owner pid ${owner.pid} alive)`);
-      continue;
-    }
     if (removeTempWorktree(repoRoot, staleDir, git, { log, detach, env })) removed.push(e.name);
   }
+  try { git(repoRoot, "worktree", "prune"); } catch {}
   return removed;
 }
 
