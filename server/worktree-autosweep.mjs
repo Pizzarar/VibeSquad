@@ -209,8 +209,8 @@ export const AUTOSWEEP_HEAVY = {
           git,
           now,
           heartbeat: apply ? release.beat : null,
-          refreshLiveCwds: apply && refreshRoster ? (completeRoster ? throttledLiveCwds(completeRoster) : () => null) : null,
-          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledSweepLiveAgentIds(completeRoster, { idleMs }) : () => null) : null,
+          refreshLiveCwds: apply && refreshRoster ? (completeRoster ? throttledLiveCwds(completeRoster, { intervalMs: 0 }) : () => null) : null,
+          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledSweepLiveAgentIds(completeRoster, { intervalMs: 0, idleMs }) : () => null) : null,
           // forceScratch (disk alarm): inspect every local record; the per-unit judge keeps all .vs-keep / live-cwd / dirty / unmerged guards.
           only: (rec) => forceScratch || (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.

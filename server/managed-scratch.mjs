@@ -28,6 +28,8 @@ import {
   defaultGit,
   detectDefaultBranch,
   listRepoWorktrees,
+  liveAgentCwds,
+  lockUnusedWorktree,
   mergedStatus,
   normPath,
   removeTreeNoFollow,
@@ -1395,7 +1397,34 @@ export function sweepScratch({
         const finalPin = pinReason();
         return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit);
       };
-      const res = guardRemoval ? guardRemoval(r, latestRec, remove) : remove();
+      // idea-3793 L2: when no outer guardRemoval holds the runner lock, take lockUnusedWorktree here so the delete step
+      // always checks a fresh complete roster under the runner create/unarchive lock.
+      const removeLocked = () => {
+        const guard = lockUnusedWorktree(real, {
+          alsoHold: unitWt ? [unitWt] : [],
+          alsoHoldAgentIds: latestHolderIds,
+          pick: (agents) => liveAgentCwds(agents, { now }),
+          pickIds: (agents) => sweepLiveAgentIds(agents, { now, idleMs }),
+        });
+        if (guard.reason) return { action: "kept", reason: guard.reason };
+        try {
+          if (!unregistered && rec.file) {
+            const lockedRec = readScratchRecordFile(rec.file, rec);
+            if (lockedRec.error) return { action: "kept", reason: "record-unreadable" };
+            if (lockedRec.branch !== rec.branch) return { action: "kept", reason: "record-changed" };
+            const added = scratchHolderIds(lockedRec).filter((id) => !latestHolderIds.includes(id));
+            if (added.length) {
+              const idsNow = readLiveIdsFromRunner();
+              if (!idsNow) return { action: "kept", reason: "live-creator-unknown" };
+              if (added.some((id) => idsNow.has(id))) return { action: "kept", reason: "live-creator" };
+            }
+          }
+          return remove();
+        } finally {
+          guard.release();
+        }
+      };
+      const res = guardRemoval ? guardRemoval(r, latestRec, remove) : removeLocked();
       Object.assign(r, res);
       if (res.action !== "kept") dropRecord(rec);
     }

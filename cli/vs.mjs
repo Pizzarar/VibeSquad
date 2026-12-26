@@ -4981,8 +4981,8 @@ function commandWorktree(flags) {
     // idea-2040: managed scratch is judged in the same pass under the same lock (forge dirs); remote records that pass every
     // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
     const scratchRoot = resolveManagedScratchRoot();
-    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
-    const refreshScratchIds = apply ? throttledSweepLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
+    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
+    const refreshScratchIds = apply ? throttledSweepLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds: wtLiveCwds,
