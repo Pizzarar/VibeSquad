@@ -106,9 +106,10 @@ html[data-theme="light"] .sb-readonly-tag {
   background: #e6f6f8;
 }
 .sb-ref-select {
-  min-height: 32px; max-width: 260px; padding: 2px 8px; font: inherit; font-size: 12px; font-weight: 600;
+  min-height: 32px; max-width: 360px; padding: 2px 8px; font: inherit; font-size: 12px; font-weight: 600;
   border-radius: 6px; background: var(--sb-panel2); color: var(--sb-text); border: 1px solid var(--sb-line); cursor: pointer;
 }
+.sb-ref-full { display: none; }
 .sb-ref-select:hover { border-color: var(--sb-accent); }
 .sb-ref-select:focus-visible { outline: 2px solid var(--sb-accent); outline-offset: 2px; }
 .sb-err-wrap, .sb-err-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -198,7 +199,11 @@ html[data-theme="light"] .sb-readonly-tag {
     margin: 6px 10px 0; min-width: 0; max-width: calc(100% - 20px);
   }
   .sb-ref-row .sb-ref-select {
-    flex: 1 1 150px; min-width: 0; max-width: 100%; min-height: 44px; padding: 0 10px; font-size: 13px;
+    flex: 1 1 100%; width: 100%; min-width: 0; max-width: 100%; min-height: 44px; padding: 0 10px; font-size: 13px;
+  }
+  .sb-ref-row .sb-ref-full {
+    display: block; flex: 1 1 100%; min-width: 0; max-width: 100%;
+    font-size: 12px; line-height: 1.3; color: var(--sb-text2); overflow-wrap: anywhere;
   }
   .sb-ref-row .sb-freshness {
     flex: 0 1 auto; min-height: 32px; padding: 4px 10px; font-size: 12px; max-width: 100%;
@@ -786,7 +791,7 @@ html[data-skin="final-mock"] .sb-mock-subbar-right {
   flex-wrap: nowrap;
 }
 
-/* A toolbar that does not fit wraps to a second line instead of sliding under the station buttons. */
+/* A toolbar that does not fit wraps to a second line instead of sliding under the station buttons or clipping summary text. */
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.sb-mock-subbar) {
   height: auto;
   min-height: 34px;
@@ -794,28 +799,39 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.s
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
   height: auto;
   min-height: 33px;
-  flex-wrap: nowrap;
-  overflow: hidden;
+  flex-wrap: wrap;
+  overflow: visible;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  row-gap: 3px;
 }
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
   flex: 0 0 auto;
   flex-wrap: nowrap;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .sb-mock-subbar-left button.mock-t,
+html[data-skin="final-mock"] .sb-mock-subbar-left button.mock-t {
+  padding: 3px 6px;
+  font-size: 12px;
+}
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right {
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  min-width: 0;
   justify-content: flex-end;
   max-width: 100%;
   margin-left: auto;
-  overflow: hidden;
+  flex-wrap: wrap;
+  overflow: visible;
+  gap: 3px 5px;
 }
 @media (max-width: 1450px) {
   html[data-skin="final-mock"] .sb-mock-subbar,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
     flex-wrap: wrap;
     overflow: visible;
-    padding-top: 4px;
-    padding-bottom: 4px;
-    row-gap: 4px;
+    padding-top: 3px;
+    padding-bottom: 3px;
+    row-gap: 3px;
   }
   html[data-skin="final-mock"] .sb-mock-subbar-left,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
@@ -829,11 +845,22 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right
     margin-left: 0;
     flex-wrap: wrap;
     overflow: visible;
-    gap: 4px 6px;
+    gap: 3px 5px;
   }
-  html[data-skin="final-mock"] .sb-mock-readonly-tag {
-    flex: 0 1 auto;
-    max-width: 100%;
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-ref-select {
+    max-width: 210px;
+    margin-right: 0;
+  }
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-freshness {
+    margin-right: 0;
+  }
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-readonly-tag {
+    display: block;
+    flex: 1 1 0;
+    min-width: 68px;
+    max-width: max-content;
+    margin-right: 0;
+    line-height: 20px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -858,19 +885,37 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right
     min-width: 0;
     max-width: 100%;
   }
-  html[data-skin="final-mock"] .sb-mock-ref-select {
-    flex: 1 1 140px;
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-ref-select {
+    flex: 1 1 100%;
+    width: 100%;
     min-width: 0;
     max-width: 100%;
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: 13px;
     margin-right: 0;
   }
-  html[data-skin="final-mock"] .sb-mock-readonly-tag,
-  html[data-skin="final-mock"] .sb-mock-freshness {
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-ref-full {
+    display: block;
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.3;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-readonly-tag,
+  html[data-skin="final-mock"] .sb-mock-subbar .sb-mock-freshness {
+    display: inline-flex;
     flex: 0 1 auto;
     min-width: 0;
     max-width: 100%;
     margin-right: 0;
+    line-height: normal;
     white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
     overflow-wrap: anywhere;
   }
 }
@@ -914,7 +959,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .sb-mo
 html[data-skin="final-mock"] .sb-mock-summary {
   flex: 0 0 auto;
   min-width: 0;
-  padding-right: 6px;
+  padding-right: 2px;
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
@@ -922,10 +967,10 @@ html[data-skin="final-mock"] .sb-mock-summary {
 
 html[data-skin="final-mock"] .sb-mock-ref-select {
   flex: 0 1 auto;
-  min-width: 112px;
+  min-width: 140px;
   min-height: 26px;
-  max-width: 215px;
-  margin-right: 4px;
+  max-width: 360px;
+  margin-right: 2px;
   padding: 1px 6px;
   border-radius: 0;
   font-size: 12px;
@@ -935,8 +980,10 @@ html[data-skin="final-mock"] .sb-mock-ref-select {
 }
 
 html[data-skin="final-mock"] .sb-mock-readonly-tag {
-  flex: 0 0 auto;
-  margin-right: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-right: 2px;
   padding: 2px 6px;
   border-radius: 0;
   font-size: 12px;
@@ -954,7 +1001,7 @@ html[data-skin="final-mock"][data-theme="light"] .sb-mock-readonly-tag {
 
 html[data-skin="final-mock"] .sb-mock-freshness {
   flex: 0 0 auto;
-  margin-right: 6px;
+  margin-right: 2px;
   padding: 2px 6px;
   border-radius: 0;
   font-size: 12px;
