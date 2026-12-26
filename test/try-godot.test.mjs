@@ -843,12 +843,11 @@ test("M1/L4: chmod 0300 hidden dir and unlinked open file trip GODOT_DISK_LIMIT 
     }),
     { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
   );
-  chmodSync(hiddenDir, 0o700);
   rmSync(hiddenDir, { recursive: true, force: true });
   const leftoverHomes = readdirSync(dirname(proj)).filter((n) => n.startsWith(".vs-godot-home-"));
   assert.deepEqual(leftoverHomes, [], "private HOME containing chmod 0000 dir must be cleaned up cleanly");
 
-  // Case 2: unlinked-but-open file exceeding cap is caught via statfsSync free-space delta
+  // Case 2: unlinked-but-open file held by a sandbox process exceeding cap trips GODOT_DISK_LIMIT via /proc/<pid>/fd
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
     const args = process.argv.slice(2);
@@ -857,6 +856,84 @@ test("M1/L4: chmod 0300 hidden dir and unlinked open file trip GODOT_DISK_LIMIT 
       fs.writeSync(fd, Buffer.alloc(2 * 1024 * 1024, 0x5a));
       fs.unlinkSync("/work/unlinked.bin");
       globalThis.__keepOpenFd = fd;
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    }),
+    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
+  );
+});
+
+test("M1: unrelated filesystem writes and dup'd unlinked fds do not falsely trip GODOT_DISK_LIMIT; detached child unlinked file does", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+  const unrelatedFile = join(dirname(proj), "unrelated-host-growth.bin");
+  t.after(() => { rmSync(unrelatedFile, { force: true }); });
+
+  // 1) Unrelated 2 MB write on the same filesystem + 96 KB unlinked file held via 3 fds (deduped) must pass 128 KB cap
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const fd1 = fs.openSync("/work/dup.bin", "w+");
+      fs.writeSync(fd1, Buffer.alloc(96 * 1024, 0x41));
+      const fd2 = fs.openSync("/proc/self/fd/" + fd1, "r");
+      const fd3 = fs.openSync("/proc/self/fd/" + fd1, "r");
+      fs.unlinkSync("/work/dup.bin");
+      globalThis.__fds = [fd1, fd2, fd3];
+      // Also create a regular file named with " (deleted)" suffix to ensure nlink === 0 avoids double counting
+      const fdNamed = fs.openSync("/work/keep (deleted)", "w+");
+      fs.writeSync(fdNamed, Buffer.alloc(16 * 1024, 0x42));
+      globalThis.__fdNamed = fdNamed;
+      setTimeout(() => {
+        fs.mkdirSync(".vs-godot-dist", { recursive: true });
+        fs.writeFileSync(path.join(".vs-godot-dist", "index.html"), "<!doctype html><title>ok</title>");
+        fs.closeSync(fd1);
+        fs.closeSync(fd2);
+        fs.closeSync(fd3);
+        fs.closeSync(fdNamed);
+      }, 250);
+    }
+  `);
+  const growthTimer = setInterval(() => {
+    writeFileSync(unrelatedFile, Buffer.alloc(2 * 1024 * 1024, 0x58));
+  }, 20);
+  try {
+    const res = await buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    });
+    assert.equal(res.isGodot, true);
+  } finally {
+    clearInterval(growthTimer);
+  }
+
+  // 2) Detached grandchild (own setsid/pgrp) holding an unlinked-but-open file past cap DOES trip GODOT_DISK_LIMIT
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const gc = spawn(process.execPath, ["-e", \`
+        const fs = require("node:fs");
+        const fd = fs.openSync("/work/gc-unlinked.bin", "w+");
+        fs.writeSync(fd, Buffer.alloc(512 * 1024, 0x5c));
+        fs.unlinkSync("/work/gc-unlinked.bin");
+        globalThis.__gcFd = fd;
+        setInterval(() => {}, 1000);
+      \`], { detached: true, stdio: "ignore" });
+      gc.unref();
       setInterval(() => {}, 1000);
     }
   `);

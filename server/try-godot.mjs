@@ -29,10 +29,10 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
-  statfsSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -43,7 +43,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { gitExecOffLoop } from "./git-spawn.mjs";
-import { PreviewError } from "./preview-safe.mjs";
+import { PreviewError, readProcStat } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
 const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
@@ -846,7 +846,7 @@ function runGodotInBwrap({
   ) {
     return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, bwrapFailed: false, stdout: "", stderr: "" });
   }
-  const fsBaseline = snapshotFsFreeBytes([cwdReal, homeReal]);
+  const allowedDevs = statDevSet([cwdReal, homeReal]);
 
   const useScope = canUseSystemdScope(systemdRunPath);
   const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
@@ -882,6 +882,9 @@ function runGodotInBwrap({
     } catch {
       return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, bwrapFailed: true, stdout: "", stderr: "" });
     }
+    const childStartTime = process.platform === "linux" && child.pid
+      ? (readProcStat(child.pid)?.starttime ?? null)
+      : null;
     if (maskGitFile && child.stdio?.[3]) {
       child.stdio[3].on("error", () => {});
       try { child.stdio[3].end(); } catch {}
@@ -925,12 +928,11 @@ function runGodotInBwrap({
       if (done || diskExceeded) return;
       const cwdScan = scanDirectoryBytes(cwdReal, { skipGitDir: true });
       const homeScan = scanDirectoryBytes(homeReal);
-      const fsDropped = fsFreeBytesDropped(fsBaseline);
+      const deletedBytes = scanSandboxDeletedBytes(child.pid, childStartTime, allowedDevs);
       if (
         cwdScan.unreadable > 0 ||
         homeScan.unreadable > 0 ||
-        cwdScan.bytes + homeScan.bytes > maxScratchBytes ||
-        fsDropped > maxScratchBytes
+        cwdScan.bytes + homeScan.bytes + deletedBytes > maxScratchBytes
       ) {
         diskExceeded = true;
         killSandbox();
@@ -968,41 +970,90 @@ function runGodotInBwrap({
   });
 }
 
-function readFreeBytes(dir) {
-  if (typeof statfsSync !== "function") return null;
-  try {
-    const st = statfsSync(dir);
-    const free = Number(st.bavail) * Number(st.bsize);
-    return Number.isFinite(free) && free >= 0 ? free : null;
-  } catch {
-    return null;
-  }
-}
-
-function snapshotFsFreeBytes(dirs) {
-  const seenDevs = new Set();
-  const out = [];
+function statDevSet(dirs) {
+  const devs = new Set();
   for (const dir of dirs) {
-    let dev = null;
-    try { dev = statSync(dir).dev; } catch { /* ignore */ }
-    if (dev !== null) {
-      if (seenDevs.has(dev)) continue;
-      seenDevs.add(dev);
-    }
-    const startFree = readFreeBytes(dir);
-    if (startFree !== null) out.push({ dir, startFree });
+    try { devs.add(statSync(dir).dev); } catch { /* ignore */ }
   }
-  return out;
+  return devs;
 }
 
-function fsFreeBytesDropped(snapshots) {
-  let dropped = 0;
-  for (const snap of snapshots) {
-    const curFree = readFreeBytes(snap.dir);
-    if (curFree === null) continue;
-    if (curFree < snap.startFree) dropped += snap.startFree - curFree;
+/**
+ * Collect the live descendant PIDs rooted at `rootPid` (inclusive), verifying `rootStartTime` so a reused root PID
+ * can never pull in unrelated processes and skipping any candidate older than `rootStartTime`.
+ * Uses the PPID tree rather than pgrp alone because bwrap runs with --new-session and branch scripts may call setsid().
+ */
+function collectSandboxPids(rootPid, rootStartTime) {
+  if (process.platform !== "linux" || !Number.isInteger(rootPid) || rootPid <= 1 || !rootStartTime) return [];
+  const rootStat = readProcStat(rootPid);
+  if (!rootStat || rootStat.starttime !== rootStartTime) return [];
+  let entries;
+  try { entries = readdirSync("/proc"); } catch { return []; }
+  const rootStartBig = BigInt(rootStartTime);
+  const childrenByParent = new Map();
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const st = readProcStat(pid);
+    if (!st || st.state === "Z") continue;
+    if (BigInt(st.starttime) < rootStartBig) continue;
+    let list = childrenByParent.get(st.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(st.ppid, list);
+    }
+    list.push(pid);
   }
-  return dropped;
+  const result = [];
+  const visited = new Set();
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    if (visited.has(pid)) continue;
+    visited.add(pid);
+    result.push(pid);
+    const kids = childrenByParent.get(pid);
+    if (kids) {
+      for (const kid of kids) {
+        if (!visited.has(kid)) queue.push(kid);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Measure total bytes held in unlinked-but-open regular files (nlink === 0, readlink ending with " (deleted)")
+ * by the sandbox's own verified descendant processes on the writable host filesystems backing cwdReal/homeReal.
+ * Deduplicates by (dev, ino) so dup'd or inherited fds to the same unlinked inode are counted only once.
+ */
+function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs) {
+  if (allowedDevs.size === 0) return 0;
+  const pids = collectSandboxPids(rootPid, rootStartTime);
+  if (pids.length === 0) return 0;
+  const seenInodes = new Set();
+  let bytes = 0;
+  for (const pid of pids) {
+    const fdDir = `/proc/${pid}/fd`;
+    let fds;
+    try { fds = readdirSync(fdDir); } catch { continue; }
+    for (const fd of fds) {
+      if (!/^\d+$/.test(fd)) continue;
+      const fdPath = `${fdDir}/${fd}`;
+      let target;
+      try { target = readlinkSync(fdPath); } catch { continue; }
+      if (!target.endsWith(" (deleted)")) continue;
+      let st;
+      try { st = statSync(fdPath); } catch { continue; }
+      if (!st.isFile() || st.nlink !== 0) continue;
+      if (!allowedDevs.has(st.dev)) continue;
+      const key = `${st.dev}:${st.ino}`;
+      if (seenInodes.has(key)) continue;
+      seenInodes.add(key);
+      bytes += st.size;
+    }
+  }
+  return bytes;
 }
 
 function scanDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
@@ -1043,7 +1094,7 @@ function sumDirectoryBytes(rootDir, opts) {
 }
 
 /** Best-effort non-symlink chmod 0700 pass on directories so rmSync can remove chmod 0300/0000 scratch dirs cleanly. */
-function makeTreeRemovable(rootDir) {
+function makeTreeRemovable(rootDir, { skipGitDir = false } = {}) {
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
@@ -1056,6 +1107,7 @@ function makeTreeRemovable(rootDir) {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
+      if (skipGitDir && dir === rootDir && entry.name === ".git") continue;
       const full = join(dir, entry.name);
       let childStat;
       try { childStat = lstatSync(full); } catch { continue; }
@@ -1277,6 +1329,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
 
   // Prepare private HOME outside the preview checkout so a committed .vs-home symlink is never touched.
   const { homeReal, ownsHome } = prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
+  let sandboxRan = false;
   try {
     const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
     const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
@@ -1310,6 +1363,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     };
 
     // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
+    sandboxRan = true;
     const importRes = await runGodotInBwrap({
       bwrapPath,
       systemdRunPath,
@@ -1390,6 +1444,9 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
       throw err;
     }
   } finally {
+    if (sandboxRan) {
+      makeTreeRemovable(cwdReal, { skipGitDir: true });
+    }
     if (ownsHome) {
       makeTreeRemovable(homeReal);
       try {

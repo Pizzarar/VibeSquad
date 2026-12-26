@@ -46,8 +46,8 @@ export function scrubbedEnv(tmpDir) {
   return { PATH: [dirname(process.execPath), ...sys].join(delimiter), HOME: tmpDir, USERPROFILE: tmpDir, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir, CI: "1" };
 }
 
-/** Read process state, group id, and boot-relative start time from Linux /proc/<pid>/stat. */
-function readProcStat(pid) {
+/** Read process state, parent pid, group id, and boot-relative start time from Linux /proc/<pid>/stat. */
+export function readProcStat(pid) {
   if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 1) return null;
   let raw;
   try { raw = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return null; }
@@ -57,10 +57,11 @@ function readProcStat(pid) {
   // Fields after "<pid> (<comm>) ": 0=state, 1=ppid, 2=pgrp, ..., 19=starttime
   if (fields.length < 20) return null;
   const state = fields[0];
+  const ppid = Number(fields[1]);
   const pgrp = Number(fields[2]);
   const starttime = fields[19];
-  if (!Number.isInteger(pgrp) || !/^\d+$/.test(starttime)) return null;
-  return { state, pgrp, starttime };
+  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !/^\d+$/.test(starttime)) return null;
+  return { state, ppid, pgrp, starttime };
 }
 
 /**
