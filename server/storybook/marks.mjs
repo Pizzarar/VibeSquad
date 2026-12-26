@@ -822,24 +822,24 @@ function isDeterministicBranchError(r, { allowExit1 = false } = {}) {
   return false;
 }
 
-function branchSkipWarning(branch, reason) {
-  if (reason === "unrelated-history") {
-    return `Skipped old review branch ${branch} because it has unrelated history.`;
-  }
-  if (reason === "missing-object") {
-    return `Skipped old review branch ${branch} because git could not read one of its saved objects.`;
-  }
-  return `Skipped old review branch ${branch} because git could not check it.`;
+function isTodayBranch(branch, todayBase) {
+  if (!branch || !todayBase) return false;
+  const re = new RegExp(`^${escapeRe(todayBase)}(?:-r(\\d+))?$`);
+  return re.test(branch);
 }
 
-function branchPendingBlockMsg(branch, reason) {
-  if (reason === "unrelated-history") {
-    return `Review branch ${branch} has unrelated history and has unsaved edits; check it before continuing.`;
+function branchSkipWarning(branch, reason, { isToday = false, pendingPath = null } = {}) {
+  const label = isToday ? "review branch" : "old review branch";
+  const why = reason === "unrelated-history"
+    ? "it has unrelated history"
+    : reason === "missing-object"
+      ? "git could not read one of its saved objects"
+      : "git could not check it";
+  const notesPart = "Its notes and applied lines are not shown here.";
+  if (pendingPath) {
+    return `Skipped ${label} ${branch} because ${why}. ${notesPart} Unsaved edits are still in ${pendingPath} and are not shown here.`;
   }
-  if (reason === "missing-object") {
-    return `Review branch ${branch} has a missing or unreadable git object and cannot be used safely right now.`;
-  }
-  return `Review branch ${branch} could not be checked right now.`;
+  return `Skipped ${label} ${branch} because ${why}. ${notesPart}`;
 }
 
 function pushUniqueWarning(list, msg) {
@@ -1587,7 +1587,7 @@ async function collectCarryoverStaleMarks(
   excludeBranches,
   todaySheet,
   main,
-  { mainSha = null, mainSheet, expectedCommonDir, dismissed, seedStale = [], allBranches = null, wtMap = null, ancestorOfBranches = null, warnings = null } = {},
+  { mainSha = null, mainSheet, expectedCommonDir, dismissed, seedStale = [], allBranches = null, wtMap = null, ancestorOfBranches = null, warnings = null, todayBase = null } = {},
 ) {
   const skipSet = new Set(
     (Array.isArray(excludeBranches) ? excludeBranches : (excludeBranches ? [excludeBranches] : [])).filter(Boolean),
@@ -1623,10 +1623,8 @@ async function collectCarryoverStaleMarks(
       const ancRes = await runGit(repo, ["merge-base", "--is-ancestor", b, target]);
       if (!ancRes.ok && ancRes.code !== 1) {
         if (isDeterministicBranchError(ancRes)) {
-          if (live && await hasPendingOrUnreadableSheet(live)) {
-            throw new MarkError(branchPendingBlockMsg(b, "missing-object"), 503);
-          }
-          pushUniqueWarning(warnings, branchSkipWarning(b, "missing-object"));
+          const pendingPath = await skippedBranchPendingPath(live);
+          pushUniqueWarning(warnings, branchSkipWarning(b, "missing-object", { isToday: isTodayBranch(b, todayBase), pendingPath }));
           skipAncErr = true;
           break;
         }
@@ -1638,10 +1636,8 @@ async function collectCarryoverStaleMarks(
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet, expectedCommonDir });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
     if (info.statusSkipped) {
-      if (info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
-        throw new MarkError(branchPendingBlockMsg(b, info.skipReason), 503);
-      }
-      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason));
+      const pendingPath = await skippedBranchPendingPath(live, info.pending);
+      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason, { isToday: isTodayBranch(b, todayBase), pendingPath }));
       continue;
     }
     if (!info.isOpen) continue;
@@ -1759,24 +1755,25 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   };
 
   // 1. Existing branch(es) from today
-  let skippedTodayBranch = null;
-  if (existing.length > 0) {
-    const todayB = existing[0];
+  const skippedTodayBranches = [];
+  for (const todayB of existing) {
     const wt = lookupWorktree(wtMap, todayB);
     const live = wt && fs.existsSync(wt) ? wt : null;
     const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, mainSha, mainSheet, expectedCommonDir: repoInfo.commonDirReal });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
     if (info.statusSkipped) {
-      // Never skip today's branch on writes (create) or when it holds unsaved/unverifiable edits on disk.
-      if (create || info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
-        throw new MarkError(branchPendingBlockMsg(todayB, info.skipReason), 503);
-      }
-      pushUniqueWarning(warnings, branchSkipWarning(todayB, info.skipReason));
-      skippedTodayBranch = todayB;
-    } else if (info.behindCount === 0 || info.hasAppliedEdits) {
+      // Never block on a permanently broken branch and never touch its worktree.
+      // Record it in warnings (with folder path when unsaved/unreadable edits live on disk) and fall through
+      // so writes allocate the next free sibling (-r02, ...).
+      const pendingPath = await skippedBranchPendingPath(live, info.pending);
+      pushUniqueWarning(warnings, branchSkipWarning(todayB, info.skipReason, { isToday: true, pendingPath }));
+      skippedTodayBranches.push(todayB);
+      continue;
+    }
+    if (info.behindCount === 0 || info.hasAppliedEdits) {
       const todaySheet = await readBranchSheet(todayB, live);
       const common = {
-        skipBranches: [todayB],
+        skipBranches: [todayB, ...skippedTodayBranches],
         ancestorOfBranches: [todayB],
         currentSheet: todaySheet,
         allBranchesEmpty: false,
@@ -1784,6 +1781,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
         mainSha,
         allBranches,
         wtMap,
+        todayBase: base,
       };
       if (live) {
         const wtInfo = assertSafeRepo(live, { expectedCommonDir: repoInfo.commonDirReal });
@@ -1854,91 +1852,92 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
       };
     }
 
-    if (!skippedTodayBranch) {
-      // Today's branch is behind origin/<default> (or already merged while main moved on) with NO unmerged applied edits:
-      // leave it untouched, compare reads with origin/<default>, and allocate a fresh sibling branch on writes.
-      const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
-      const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
-      const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
-      const freshBranch = nextTodayBranchName(base, existing);
-      if (!create) {
-        return {
-          skipBranches: [todayB],
-          ancestorOfBranches: [todayB],
-          currentSheet: null, // todayB is behind main; don't let its stale marks suppress older branches
-          allBranchesEmpty: false,
-          mainSheet,
-          mainSha,
-          allBranches,
-          wtMap,
-          session: {
-            branch: carrySource && live ? todayB : freshBranch,
-            freshBranch,
-            path: carrySource ? live : null,
-            created: false,
-            base: main,
-            baseKind: carrySource ? "main-plus-carry" : "main",
-            compareRef: main,
-            behindMain: info.behindCount,
-            hasAppliedEdits: false,
-            appliedFiles: [],
-            staleMarks: visibleStale,
-            carryMarks: carrySource ? info.carryMarks : [],
-            carryMarkCount: carrySource ? info.carryMarks.length : 0,
-            carriedMarks: 0,
-            sourceReviewBranch: carrySource ? todayB : null,
-          },
-        };
-      }
-      assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
-      const dest = makeDest(freshBranch);
-      if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
-      const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
-      assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
-      const baseline = await baselinePack(dest, freshBranch, repoInfo.commonDirReal);
-      const carried = carrySource
-        ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
-        : { carriedMarks: 0, staleMarks: [] };
-      const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
+    // Today's branch is behind origin/<default> (or already merged while main moved on) with NO unmerged applied edits:
+    // leave it untouched, compare reads with origin/<default>, and allocate a fresh sibling branch on writes.
+    const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
+    const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
+    const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
+    const freshBranch = nextTodayBranchName(base, existing);
+    if (!create) {
       return {
-        skipBranches: [freshBranch, todayB],
-        ancestorOfBranches: [freshBranch, todayB],
-        currentSheet: destSheet,
+        skipBranches: [todayB, ...skippedTodayBranches],
+        ancestorOfBranches: [todayB],
+        currentSheet: null, // todayB is behind main; don't let its stale marks suppress older branches
         allBranchesEmpty: false,
         mainSheet,
         mainSha,
         allBranches,
         wtMap,
+        todayBase: base,
         session: {
-          branch: freshBranch,
-          path: dest,
-          created: true,
+          branch: carrySource && live ? todayB : freshBranch,
+          freshBranch,
+          path: carrySource ? live : null,
+          created: false,
           base: main,
           baseKind: carrySource ? "main-plus-carry" : "main",
-          compareRef: freshBranch,
-          behindMain: 0,
+          compareRef: main,
+          behindMain: info.behindCount,
           hasAppliedEdits: false,
           appliedFiles: [],
-          baseline,
-          carriedMarks: carried.carriedMarks,
-          carryMarkCount: carried.carriedMarks,
-          staleMarks: carried.staleMarks,
+          staleMarks: visibleStale,
+          carryMarks: carrySource ? info.carryMarks : [],
+          carryMarkCount: carrySource ? info.carryMarks.length : 0,
+          carriedMarks: 0,
           sourceReviewBranch: carrySource ? todayB : null,
         },
       };
     }
+    assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
+    const dest = makeDest(freshBranch);
+    if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
+    const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
+    assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
+    const baseline = await baselinePack(dest, freshBranch, repoInfo.commonDirReal);
+    const carried = carrySource
+      ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
+      : { carriedMarks: 0, staleMarks: [] };
+    const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
+    return {
+      skipBranches: [freshBranch, todayB, ...skippedTodayBranches],
+      ancestorOfBranches: [freshBranch, todayB],
+      currentSheet: destSheet,
+      allBranchesEmpty: false,
+      mainSheet,
+      mainSha,
+      allBranches,
+      wtMap,
+      todayBase: base,
+      session: {
+        branch: freshBranch,
+        path: dest,
+        created: true,
+        base: main,
+        baseKind: carrySource ? "main-plus-carry" : "main",
+        compareRef: freshBranch,
+        behindMain: 0,
+        hasAppliedEdits: false,
+        appliedFiles: [],
+        baseline,
+        carriedMarks: carried.carriedMarks,
+        carryMarkCount: carried.carriedMarks,
+        staleMarks: carried.staleMarks,
+        sourceReviewBranch: carrySource ? todayB : null,
+      },
+    };
   }
 
-  // 2. No branch from today yet: look for the newest review branch with real open work.
-  const candidateBranches = skippedTodayBranch ? allBranches.filter((b) => b !== skippedTodayBranch) : allBranches;
-  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches: candidateBranches, wtMap, mainSha, mainSheet, warnings });
+  // 2. No usable branch from today yet: look for the newest review branch with real open work.
+  const targetBranch = skippedTodayBranches.length ? nextTodayBranchName(base, existing) : base;
+  const candidateBranches = skippedTodayBranches.length ? allBranches.filter((b) => !skippedTodayBranches.includes(b)) : allBranches;
+  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches: candidateBranches, wtMap, mainSha, mainSheet, warnings, todayBase: base });
   const openNeedsMainBase = Boolean(open && !open.hasAppliedEdits && (open.behindCount > 0 || (open.undecidedAppliedFiles?.length ?? 0) > 0));
   if (!create) {
     if (!open) {
       return {
-        skipBranches: [],
+        skipBranches: [...skippedTodayBranches],
         ancestorOfBranches: [],
         currentSheet: null,
         allBranchesEmpty: true,
@@ -1946,8 +1945,11 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
         mainSha,
         allBranches,
         wtMap,
+        todayBase: base,
         session: {
-          branch: base, path: null, created: false, base: main, baseKind: "main", compareRef: main,
+          branch: targetBranch,
+          ...(skippedTodayBranches.length ? { freshBranch: targetBranch } : {}),
+          path: null, created: false, base: main, baseKind: "main", compareRef: main,
           behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarks: [], carryMarkCount: 0,
           carriedMarks: 0, sourceReviewBranch: null,
         },
@@ -1957,7 +1959,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     if (openNeedsMainBase) {
       // Review page still sees open.path's marks; vault and Apply start from origin/<default> (never from the old branch).
       return {
-        skipBranches: skippedTodayBranch ? [open.branch, skippedTodayBranch] : [open.branch],
+        skipBranches: [open.branch, ...skippedTodayBranches],
         ancestorOfBranches: [open.branch],
         currentSheet: null,
         allBranchesEmpty: false,
@@ -1965,9 +1967,10 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
         mainSha,
         allBranches,
         wtMap,
+        todayBase: base,
         session: {
-          branch: open.path ? open.branch : base,
-          freshBranch: base,
+          branch: open.path ? open.branch : targetBranch,
+          freshBranch: targetBranch,
           path: open.path,
           created: false,
           base: main,
@@ -1988,7 +1991,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     if (open.path) assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
     const openSheet = await readBranchSheet(open.branch, open.path);
     return {
-      skipBranches: skippedTodayBranch ? [open.branch, skippedTodayBranch] : [open.branch],
+      skipBranches: [open.branch, ...skippedTodayBranches],
       ancestorOfBranches: [open.branch],
       currentSheet: openSheet,
       allBranchesEmpty: false,
@@ -1996,8 +1999,9 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
       mainSha,
       allBranches,
       wtMap,
+      todayBase: base,
       session: {
-        branch: open.path || open.hasAppliedEdits ? open.branch : base,
+        branch: open.path || open.hasAppliedEdits ? open.branch : targetBranch,
         path: open.path,
         created: false,
         base: open.branch,
@@ -2015,23 +2019,23 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     };
   }
 
-  // Create today's new branch.
-  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, base);
-  const dest = makeDest(base);
-  if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${base}; remove it or finish that session`, 409);
+  // Create today's new branch (or next free sibling -r02, ... if today's earlier branch was skipped as broken).
+  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, targetBranch);
+  const dest = makeDest(targetBranch);
+  if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${targetBranch}; remove it or finish that session`, 409);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
 
   const startFromMain = !open || openNeedsMainBase;
   const startRef = startFromMain ? main : open.branch;
-  await addWorktree(repo, ["worktree", "add", "-b", base, dest, startRef], base);
+  await addWorktree(repo, ["worktree", "add", "-b", targetBranch, dest, startRef], targetBranch);
   const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
-  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, base);
-  const baseline = await baselinePack(dest, base, repoInfo.commonDirReal);
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, targetBranch);
+  const baseline = await baselinePack(dest, targetBranch, repoInfo.commonDirReal);
 
   let carried = { carriedMarks: 0, staleMarks: [] };
   if (open) {
     if (startFromMain) {
-      carried = await carryMarksOntoWorktree(dest, base, open, { expectedCommonDir: repoInfo.commonDirReal });
+      carried = await carryMarksOntoWorktree(dest, targetBranch, open, { expectedCommonDir: repoInfo.commonDirReal });
     } else if (open.path && open.pending > 0) {
       // Carry uncommitted marks from open.path onto the new branch without touching open.path.
       const headSheet = await readSheetAtRef(repo, open.branch);
@@ -2040,7 +2044,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
         const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
         const pendingAnalysis = analyzeReviewMarks(headSheet, liveSheet, destSheet);
         if (pendingAnalysis.carryMarks.length || pendingAnalysis.staleMarks.length) {
-          carried = await carryMarksOntoWorktree(dest, base, {
+          carried = await carryMarksOntoWorktree(dest, targetBranch, {
             branch: open.branch,
             carryMarks: pendingAnalysis.carryMarks,
             staleMarks: tagStaleMarks(pendingAnalysis.staleMarks, open.branch),
@@ -2051,23 +2055,25 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   }
 
   const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
-  const skipBranches = open ? [base, open.branch] : [base];
+  const ancestorOfBranches = open ? [targetBranch, open.branch] : [targetBranch];
+  const skipBranches = [...ancestorOfBranches, ...skippedTodayBranches];
   return {
     skipBranches,
-    ancestorOfBranches: skipBranches,
+    ancestorOfBranches,
     currentSheet: destSheet,
     allBranchesEmpty: !open,
     mainSheet,
     mainSha,
     allBranches,
     wtMap,
+    todayBase: base,
     session: {
-      branch: base,
+      branch: targetBranch,
       path: dest,
       created: true,
       base: startRef,
       baseKind: !open ? "main" : (startFromMain ? "main-plus-carry" : (open.behindCount > 0 ? "open-review-behind" : "open-review")),
-      compareRef: base,
+      compareRef: targetBranch,
       behindMain: startFromMain ? 0 : (open?.behindCount ?? 0),
       hasAppliedEdits: startFromMain ? false : Boolean(open?.hasAppliedEdits),
       appliedFiles: startFromMain ? [] : (open?.appliedFiles ?? []),
@@ -2102,6 +2108,7 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
       wtMap: resolved.wtMap,
       ancestorOfBranches: resolved.ancestorOfBranches,
       warnings,
+      todayBase: resolved.todayBase,
     });
 
   const out = { ...resolved.session, staleMarks, ...(warnings.length ? { warnings } : {}) };
@@ -2114,7 +2121,7 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
  * docs/review/, or net open marks vs its merge-base that are not already in origin/<default>.
  * Branches whose marks are all cleared or already in main (and with no applied edits) count as finished.
  */
-async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined, warnings = null } = {}) {
+async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined, warnings = null, todayBase = null } = {}) {
   let resolvedMainSheet = mainSheet;
   if (resolvedMainSheet === undefined) {
     const msRes = await readSheetAtRefChecked(repo, main);
@@ -2128,10 +2135,8 @@ async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranc
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet: resolvedMainSheet, expectedCommonDir });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
     if (info.statusSkipped) {
-      if (info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
-        throw new MarkError(branchPendingBlockMsg(b, info.skipReason), 503);
-      }
-      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason));
+      const pendingPath = await skippedBranchPendingPath(live, info.pending);
+      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason, { isToday: isTodayBranch(b, todayBase), pendingPath }));
       continue;
     }
     if (info.isOpen) return info;
@@ -2290,9 +2295,18 @@ export async function pendingRows(wt) {
 async function hasPendingOrUnreadableSheet(wt) {
   if (!wt || !fs.existsSync(wt)) return false;
   const r = await runGit(wt, ["diff", "--numstat", "HEAD", "--", SHEET]);
-  if (!r.ok) return true;
+  if (!r.ok) {
+    if (isTransientGitResult(r)) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+    return true;
+  }
   const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
   return Boolean(m && Number(m[1]) > 0);
+}
+
+async function skippedBranchPendingPath(live, pendingCount = 0) {
+  if (!live) return null;
+  if (pendingCount > 0) return path.resolve(live);
+  return (await hasPendingOrUnreadableSheet(live)) ? path.resolve(live) : null;
 }
 
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
@@ -3347,16 +3361,24 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
           created: ses.created, baseline: ses.baseline ?? null,
           ...(staleMarks.length ? { staleMarks } : {}),
           ...(ses.carriedMarks ? { carriedMarks: ses.carriedMarks } : {}),
+          ...(ses.warnings?.length ? { warnings: ses.warnings } : {}),
         };
       });
     },
     commit: () => locked(repo, async () => {
       const ses = await ensureSession(repo, { ...o, now: now(), create: false });
       const s = session();
-      if (!ses.path) { if (s) s.autoError = null; return { branch: ses.branch, committed: null, pending: 0 }; }
+      if (!ses.path) {
+        if (s) s.autoError = null;
+        return { branch: ses.branch, committed: null, pending: 0, ...(ses.warnings?.length ? { warnings: ses.warnings } : {}) };
+      }
       clearTimeout(s?.timer);
       const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
-      const out = { branch: ses.branch, ...(await commitIn(ses.path, ses.branch, { expectedCommonDir: repoInfo.commonDirReal })) };
+      const out = {
+        branch: ses.branch,
+        ...(await commitIn(ses.path, ses.branch, { expectedCommonDir: repoInfo.commonDirReal })),
+        ...(ses.warnings?.length ? { warnings: ses.warnings } : {}),
+      };
       if (s) s.autoError = null;
       return out;
     }),

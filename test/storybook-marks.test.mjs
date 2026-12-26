@@ -2895,50 +2895,183 @@ test("H1 round 5: transient git failure (spawn error) returns 503 unknown and is
   }
 }));
 
-test("H1 round 5: missing-object branch with uncommitted edits still blocks, and broken today branch blocks Apply", async () => withGitEnv(async () => {
-  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
-  const wtRoot = path.join(fake.root, "wt");
-  const mp = wtPathFor(wtRoot);
+test("H1/M1/L1 round 6: broken old branch with uncommitted edit skips safely and keeps edit intact; broken today branch uses sibling -r02 and reuses it", async () => withGitEnv(async () => {
+  // 1. Old broken branch (missing object) WITH an uncommitted edit in its live worktree.
+  const fakeOld = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const mpOld = wtPathFor(path.join(fakeOld.root, "wt"));
   try {
     clearBranchInspectCache();
-    // Create today's branch with an unrelated history (orphan) -> read skips with warning, write/create blocks!
-    git(fake.clone, "checkout", "-q", "--orphan", "storybook/review-2026-12-26");
+    const apiOld = marksFor(fakeOld.clone, { now: () => new Date("2026-01-04T12:00:00Z"), autoCommitMs: 0, managedPath: mpOld });
+    await apiOld.set([{ target: WARY, action: "redo", note: "committed note" }]);
+    await apiOld.commit();
+    await apiOld.set([{ target: WARY, action: "redo", note: "uncommitted owner edit" }]);
+    const oldBranch = "storybook/review-2026-01-04";
+    const oldWt = path.resolve(mpOld(fakeOld.clone, oldBranch));
+    const sheetPath = path.join(oldWt, SHEET);
+    const editBytesBefore = fs.readFileSync(sheetPath);
+    const oldBlob = git(fakeOld.clone, "rev-parse", `${oldBranch}:${SHEET}`).trim();
+    fs.rmSync(path.join(fakeOld.clone, ".git", "objects", oldBlob.slice(0, 2), oldBlob.slice(2)));
+    clearBranchInspectCache();
+
+    const api = marksFor(fakeOld.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mpOld });
+    const g = await api.get();
+    assert.equal(g.exists, false);
+    const oldWarn = (g.warnings ?? []).find((w) => w.includes(oldBranch));
+    assert.ok(oldWarn, `expected warning naming ${oldBranch}, got: ${JSON.stringify(g.warnings)}`);
+    assert.match(oldWarn, /old review branch/i);
+    assert.match(oldWarn, /notes and applied lines are not shown here/i);
+    assert.match(oldWarn, /unsaved edits/i);
+    assert.ok(oldWarn.includes(oldWt), `expected full folder path ${oldWt} in warning: ${oldWarn}`);
+    assert.match(oldWarn, /not shown here/i);
+
+    const ses = await ensureSession(fakeOld.clone, { now: new Date("2026-12-26T12:00:00Z"), create: true, managedPath: mpOld });
+    assert.equal(ses.branch, "storybook/review-2026-12-26");
+    assert.ok(ses.warnings?.some((w) => w.includes(oldBranch) && w.includes(oldWt)));
+
+    const saved = await api.set([{ target: WARY, action: "redo", note: "fresh mark today" }]);
+    assert.equal(saved.branch, "storybook/review-2026-12-26");
+    assert.equal(saved.marks.length, 1);
+    assert.ok(saved.warnings?.some((w) => w.includes(oldBranch) && w.includes(oldWt)));
+
+    const committed = await api.commit();
+    assert.equal(committed.branch, "storybook/review-2026-12-26");
+    assert.ok(committed.committed);
+    assert.ok(committed.warnings?.some((w) => w.includes(oldBranch) && w.includes(oldWt)));
+
+    assert.ok(fs.existsSync(oldWt), "old broken worktree must remain on disk");
+    assert.deepEqual(fs.readFileSync(sheetPath), editBytesBefore, "uncommitted edit must remain byte for byte");
+  } finally {
+    fakeOld.cleanup();
+  }
+
+  // 2. Old broken branch (unrelated history via commit-tree + reset --soft) WITH an uncommitted edit.
+  const fakeOrph = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const mpOrph = wtPathFor(path.join(fakeOrph.root, "wt"));
+  try {
+    clearBranchInspectCache();
+    const apiOld = marksFor(fakeOrph.clone, { now: () => new Date("2026-01-05T12:00:00Z"), autoCommitMs: 0, managedPath: mpOrph });
+    await apiOld.set([{ target: WARY, action: "redo", note: "committed note" }]);
+    await apiOld.commit();
+    await apiOld.set([{ target: WARY, action: "redo", note: "unsaved orphan edit" }]);
+    const oldBranch = "storybook/review-2026-01-05";
+    const oldWt = path.resolve(mpOrph(fakeOrph.clone, oldBranch));
+    const sheetPath = path.join(oldWt, SHEET);
+    const editBytesBefore = fs.readFileSync(sheetPath);
+    const treeSha = git(oldWt, "rev-parse", "HEAD^{tree}").trim();
+    const orphanSha = git(oldWt, "commit-tree", treeSha, "-m", "unrelated root").trim();
+    git(oldWt, "reset", "--soft", orphanSha);
+    clearBranchInspectCache();
+
+    const api = marksFor(fakeOrph.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mpOrph });
+    const g = await api.get();
+    const oldWarn = (g.warnings ?? []).find((w) => w.includes(oldBranch));
+    assert.ok(oldWarn, `expected warning naming ${oldBranch}, got: ${JSON.stringify(g.warnings)}`);
+    assert.match(oldWarn, /notes and applied lines are not shown here/i);
+    assert.match(oldWarn, /unsaved edits/i);
+    assert.ok(oldWarn.includes(oldWt), `expected full folder path ${oldWt} in warning: ${oldWarn}`);
+    await api.set([{ target: WARY, action: "redo", note: "works anyway" }]);
+    await api.commit();
+    assert.deepEqual(fs.readFileSync(sheetPath), editBytesBefore, "uncommitted edit must remain byte for byte");
+  } finally {
+    fakeOrph.cleanup();
+  }
+
+  // 3. Broken TODAY branch WITHOUT pending edits: read warns (not "old", no "unsaved edits"); writes land on -r02 and reuse it.
+  const fakeToday = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const mpToday = wtPathFor(path.join(fakeToday.root, "wt"));
+  try {
+    clearBranchInspectCache();
+    const todayBranch = "storybook/review-2026-12-26";
+    git(fakeToday.clone, "checkout", "-q", "--orphan", todayBranch);
+    git(fakeToday.clone, "rm", "-rf", "-q", ".");
+    fs.writeFileSync(path.join(fakeToday.clone, "orphan.txt"), "today orphan\n", "utf8");
+    git(fakeToday.clone, "add", "orphan.txt");
+    git(fakeToday.clone, "commit", "-q", "-m", "today orphan");
+    git(fakeToday.clone, "checkout", "-q", "main");
+
+    const api = marksFor(fakeToday.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mpToday });
+    const g = await api.get();
+    const w = (g.warnings ?? []).find((msg) => msg.includes(todayBranch));
+    assert.ok(w, `expected warning naming ${todayBranch}, got: ${JSON.stringify(g.warnings)}`);
+    assert.doesNotMatch(w, /\bold\b/i, `today branch warning must not say "old": ${w}`);
+    assert.doesNotMatch(w, /unsaved edits/i, `clean broken today branch must not claim unsaved edits: ${w}`);
+    assert.match(w, /notes and applied lines are not shown here/i);
+
+    const saved1 = await api.set([{ target: WARY, action: "redo", note: "first write on sibling" }]);
+    assert.equal(saved1.branch, `${todayBranch}-r02`);
+    await api.commit();
+
+    const saved2 = await api.set([{ target: WARY, action: "redo", note: "second write reuses sibling" }]);
+    assert.equal(saved2.branch, `${todayBranch}-r02`);
+    assert.ok(saved2.warnings?.some((msg) => msg.includes(todayBranch) && !/\bold\b/i.test(msg)));
+    await api.commit();
+
+    const branches = git(fakeToday.clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/storybook/review-2026-12-26*").trim().split("\n").sort();
+    assert.deepEqual(branches, [todayBranch, `${todayBranch}-r02`], "second write must reuse -r02 and not create -r03");
+  } finally {
+    fakeToday.cleanup();
+  }
+
+  // 4. Broken TODAY branch WITH pending edits: allocates -r02, warns with folder path (not "old"), keeps edit byte-for-byte, second write reuses -r02.
+  const fakeTodayDirty = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const mpTodayDirty = wtPathFor(path.join(fakeTodayDirty.root, "wt"));
+  try {
+    clearBranchInspectCache();
+    const todayBranch = "storybook/review-2026-12-26";
+    const apiInit = marksFor(fakeTodayDirty.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mpTodayDirty });
+    await apiInit.set([{ target: WARY, action: "redo", note: "committed today" }]);
+    await apiInit.commit();
+    await apiInit.set([{ target: WARY, action: "redo", note: "unsaved today edit" }]);
+    const brokenWt = path.resolve(mpTodayDirty(fakeTodayDirty.clone, todayBranch));
+    const sheetPath = path.join(brokenWt, SHEET);
+    const editBytesBefore = fs.readFileSync(sheetPath);
+    const treeSha = git(brokenWt, "rev-parse", "HEAD^{tree}").trim();
+    const orphanSha = git(brokenWt, "commit-tree", treeSha, "-m", "today unrelated root").trim();
+    git(brokenWt, "reset", "--soft", orphanSha);
+    clearBranchInspectCache();
+
+    const api = marksFor(fakeTodayDirty.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mpTodayDirty });
+    const g = await api.get();
+    const w = (g.warnings ?? []).find((msg) => msg.includes(todayBranch));
+    assert.ok(w, `expected warning naming ${todayBranch}, got: ${JSON.stringify(g.warnings)}`);
+    assert.doesNotMatch(w, /\bold\b/i, `today branch warning must not say "old": ${w}`);
+    assert.match(w, /unsaved edits/i);
+    assert.ok(w.includes(brokenWt), `expected full folder path ${brokenWt} in warning: ${w}`);
+    assert.match(w, /notes and applied lines are not shown here/i);
+
+    const saved1 = await api.set([{ target: WARY, action: "redo", note: "fresh sibling mark" }]);
+    assert.equal(saved1.branch, `${todayBranch}-r02`);
+    await api.commit();
+    const saved2 = await api.set([{ target: WARY, action: "redo", note: "reused sibling mark" }]);
+    assert.equal(saved2.branch, `${todayBranch}-r02`);
+    const g2 = await api.get();
+    const w2 = (g2.warnings ?? []).find((msg) => msg.includes(todayBranch));
+    assert.ok(w2 && !/\bold\b/i.test(w2) && w2.includes(brokenWt) && /unsaved edits/i.test(w2),
+      `subsequent read after -r02 must still warn properly without "old": ${w2}`);
+    assert.deepEqual(fs.readFileSync(sheetPath), editBytesBefore, "uncommitted edit on broken today branch must remain byte for byte");
+  } finally {
+    fakeTodayDirty.cleanup();
+  }
+}));
+
+test("L1 round 6: skip warning for clean old branch includes notes-not-shown wording and never claims unsaved edits", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const mp = wtPathFor(path.join(fake.root, "wt"));
+  try {
+    clearBranchInspectCache();
+    git(fake.clone, "checkout", "-q", "--orphan", "storybook/review-2026-01-01");
     git(fake.clone, "rm", "-rf", "-q", ".");
-    fs.writeFileSync(path.join(fake.clone, "orphan.txt"), "today orphan\n", "utf8");
+    fs.writeFileSync(path.join(fake.clone, "orphan.txt"), "unrelated\n", "utf8");
     git(fake.clone, "add", "orphan.txt");
-    git(fake.clone, "commit", "-q", "-m", "today orphan");
+    git(fake.clone, "commit", "-q", "-m", "orphan");
     git(fake.clone, "checkout", "-q", "main");
 
     const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
     const g = await api.get();
-    assert.ok(Array.isArray(g.warnings) && g.warnings.some((w) => w.includes("storybook/review-2026-12-26")));
-    await assert.rejects(
-      () => api.set([{ target: WARY, action: "redo", note: "should block on broken today branch" }]),
-      (err) => err?.status === 503 && err.message.includes("storybook/review-2026-12-26"),
-    );
-
-    // Separate old branch with missing object AND pending uncommitted mark on its worktree -> must block!
-    const fake2 = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
-    const mp2 = wtPathFor(path.join(fake2.root, "wt"));
-    try {
-      const apiOld = marksFor(fake2.clone, { now: () => new Date("2026-01-04T12:00:00Z"), autoCommitMs: 0, managedPath: mp2 });
-      await apiOld.set([{ target: WARY, action: "redo", note: "committed note" }]);
-      await apiOld.commit();
-      // Leave an uncommitted mark in the old worktree.
-      await apiOld.set([{ target: WARY, action: "redo", note: "uncommitted owner edit" }]);
-      const oldBranch = "storybook/review-2026-01-04";
-      const oldBlob = git(fake2.clone, "rev-parse", `${oldBranch}:${SHEET}`).trim();
-      fs.rmSync(path.join(fake2.clone, ".git", "objects", oldBlob.slice(0, 2), oldBlob.slice(2)));
-      clearBranchInspectCache();
-      const api2 = marksFor(fake2.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp2 });
-      await assert.rejects(
-        () => api2.get(),
-        (err) => err?.status === 503 && err.message.includes(oldBranch),
-        "must not hide uncommitted edits on a corrupt branch",
-      );
-    } finally {
-      fake2.cleanup();
-    }
+    const w = (g.warnings ?? []).find((msg) => msg.includes("storybook/review-2026-01-01"));
+    assert.ok(w);
+    assert.match(w, /notes and applied lines are not shown here/i);
+    assert.doesNotMatch(w, /unsaved edits/i);
   } finally {
     fake.cleanup();
   }

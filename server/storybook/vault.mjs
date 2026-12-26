@@ -49,6 +49,7 @@ const HISTORY_DIR = "vault-history";
 const STORY_TODO_RE = /^STORY-TODO:\s*/;
 const MAX_PENDING_APPLIED = 500;
 const MAX_LANDED_PICKAXE_COMMITS = 200;
+const MAX_COUNT_NEUTRAL_COMMITS = 50;
 const LANDED_PICKAXE_TIMEOUT_MS = 15_000;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const MISSING_OBJ_OR_PATH_RE = /does not exist in|exists on disk, but not in|bad object|not a valid object name|unknown revision|ambiguous argument|invalid object|does not point to a commit/i;
@@ -587,7 +588,7 @@ async function isAncestorCommit(repoPath, ancestorSha, sha, ancestorCache) {
  * Returns `"landed"`, `"not_landed"`, or `"unknown"` (never guesses when a search can't finish).
  * Uses `git log --first-parent -m -S` so there is no fixed commit-count cap.
  */
-async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache }) {
+async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache, baseTextCache = null }) {
   if (!entry || typeof entry.file !== "string" || !entry.file) return "not_landed";
   if (!Array.isArray(entry.dataPath) || !entry.dataPath.length) return "not_landed";
   if (typeof entry.text !== "string") return "not_landed";
@@ -631,6 +632,8 @@ async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeC
     return sawUnknown ? "unknown" : "not_landed";
   }
 
+  const checkedCommits = new Set();
+  let sawPickaxeHit = false;
   for (const needle of needles) {
     const cacheKey = `${searchBase}\0${mainSha}\0${entry.file}\0${needle}`;
     let commits = pickaxeCache.get(cacheKey);
@@ -646,8 +649,10 @@ async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeC
       commits = r.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s));
       pickaxeCache.set(cacheKey, commits);
     }
+    if (commits.length > 0) sawPickaxeHit = true;
     for (const cSha of commits) {
       if (cSha === mainSha) continue;
+      checkedCommits.add(cSha);
       const f = await readJsonFieldAtRefChecked(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
       if (f.ok && f.value === entry.text) return "landed";
       if (!f.ok && f.reason === "git-error") sawUnknown = true;
@@ -656,6 +661,40 @@ async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeC
       sawUnknown = true;
     }
   }
+  if (sawUnknown) return "unknown";
+
+  // L2: A count-neutral move (added at this path while the same string was removed elsewhere in the file)
+  // is invisible to `git log -S`. It is only possible if the string already existed in the file at
+  // searchBase or appeared in a pickaxe hit above; when possible, run a small bounded log check.
+  let possibleCountNeutral = sawPickaxeHit;
+  if (!possibleCountNeutral) {
+    const baseKey = `${searchBase}\0${entry.file}`;
+    let baseRaw = baseTextCache?.get(baseKey);
+    if (baseRaw === undefined) {
+      baseRaw = await readFileAtRefChecked(repoPath, searchBase, entry.file);
+      baseTextCache?.set(baseKey, baseRaw);
+    }
+    if (!baseRaw.ok) {
+      if (!baseRaw.missing) return "unknown";
+    } else if (needles.some((n) => baseRaw.text.includes(n))) {
+      possibleCountNeutral = true;
+    }
+  }
+  if (!possibleCountNeutral) return "not_landed";
+
+  const scanRes = await runGit(repoPath, [
+    "log", "--first-parent", "-m", "--no-renames", `--max-count=${MAX_COUNT_NEUTRAL_COMMITS}`,
+    "--format=%H", `${searchBase}..${mainSha}`, "--", entry.file,
+  ], { literalPathspecs: true, timeoutMs: LANDED_PICKAXE_TIMEOUT_MS });
+  if (!scanRes.ok) return "unknown";
+  const scanCommits = scanRes.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s));
+  for (const cSha of scanCommits) {
+    if (cSha === mainSha || checkedCommits.has(cSha)) continue;
+    const f = await readJsonFieldAtRefChecked(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
+    if (f.ok && f.value === entry.text) return "landed";
+    if (!f.ok && f.reason === "git-error") sawUnknown = true;
+  }
+  if (scanCommits.length >= MAX_COUNT_NEUTRAL_COMMITS) return "unknown";
   return sawUnknown ? "unknown" : "not_landed";
 }
 
@@ -783,6 +822,7 @@ async function advanceLandedBaselines(state, repoPath, mainSha) {
   const jsonCache = new Map();
   const pickaxeCache = new Map();
   const ancestorCache = new Map();
+  const baseTextCache = new Map();
   const landedIndices = new Set();
   const dropIndices = new Set();
   const maxLandedIdxById = new Map();
@@ -816,7 +856,7 @@ async function advanceLandedBaselines(state, repoPath, mainSha) {
       continue;
     }
 
-    const result = await didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache });
+    const result = await didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache, baseTextCache });
     if (result === "unknown") {
       unknownCount++;
       continue;
