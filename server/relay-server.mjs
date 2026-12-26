@@ -35,6 +35,17 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "Cross-Origin-Opener-Policy": "same-origin",
 };
+export const TRY_SANDBOX_CSP =
+  "sandbox allow-scripts allow-forms allow-pointer-lock; default-src 'none'; script-src 'self' blob: 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' blob: 'unsafe-inline'; img-src blob: data:; media-src blob: data:; font-src blob: data:; worker-src blob:; child-src blob:; connect-src blob: data:; object-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+export const TRY_SANDBOX_HEADERS = {
+  "Content-Security-Policy": TRY_SANDBOX_CSP,
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
+const HASHED_ASSET_RE = /-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i;
+const NO_CORS_EXTS = new Set([".html", ".htm", ".json", ".webmanifest"]);
+const isCorsPublicAsset = (dir, name) => dir === "assets" && HASHED_ASSET_RE.test(name) && !NO_CORS_EXTS.has(extname(name).toLowerCase());
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HOST_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -376,6 +387,7 @@ export function resolveStaticTarget(rawUrl, staticDir) {
   if (!raw.startsWith("/") || raw.startsWith("//")) return { status: 400 };
   const path = raw.split(/[?#]/, 1)[0];
   if (path === "/" || path === "/pair") return { file: join(staticDir, "index.html"), html: true };
+  if (path === "/try-sandbox") return { file: join(staticDir, "try-sandbox.html"), html: true, sandbox: true };
   const dir = /^\/([a-z]+)\//.exec(path)?.[1];
   const cfg = dir === undefined ? { cache: DAY, depth: 1, exts: PUBLIC_EXTS } : Object.hasOwn(STATIC_DIRS, dir) ? STATIC_DIRS[dir] : null;
   if (!cfg) return { status: 404 };
@@ -386,7 +398,12 @@ export function resolveStaticTarget(rawUrl, staticDir) {
   const root = dir === undefined ? resolve(staticDir) : resolve(staticDir, dir);
   const file = resolve(root, ...seg.names);
   if (!file.startsWith(root + sep)) return { status: 404 };
-  return { file, root, cache: dir === undefined ? (Object.hasOwn(ROOT_CACHE, last) ? ROOT_CACHE[last] : DAY) : cfg.cache };
+  return {
+    file,
+    root,
+    cache: dir === undefined ? (Object.hasOwn(ROOT_CACHE, last) ? ROOT_CACHE[last] : DAY) : cfg.cache,
+    cors: isCorsPublicAsset(dir, last),
+  };
 }
 
 function readContained(file, root) {
@@ -689,8 +706,8 @@ export function createRelayServer(opts = {}) {
   }
 
   function onRequest(req, res) {
-    const send = (status, body, extra = {}) => {
-      const h = { ...SECURITY_HEADERS, "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8", ...extra };
+    const send = (status, body, extra = {}, baseHeaders = SECURITY_HEADERS) => {
+      const h = { ...baseHeaders, "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8", ...extra };
       const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
       h["Content-Length"] = String(buf.length);
       res.writeHead(status, h);
@@ -701,6 +718,11 @@ export function createRelayServer(opts = {}) {
     if (raw.split("?", 1)[0] === "/ws") return send(426, "Upgrade Required\n", { Upgrade: "websocket" });
     const target = resolveStaticTarget(raw, staticRoot);
     if (target.status) return send(target.status, target.status === 400 ? "Bad Request\n" : "Not Found\n");
+    if (target.sandbox) {
+      const body = readContained(target.file, staticRoot);
+      if (!body) return send(503, "Try sandbox is not built (npx vite build --mode remote)\n", {}, TRY_SANDBOX_HEADERS);
+      return send(200, body, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }, TRY_SANDBOX_HEADERS);
+    }
     if (target.html) {
       const body = readContained(target.file, staticRoot);
       if (!body) return send(503, "Relay client is not built (npx vite build --mode remote)\n");
@@ -711,6 +733,7 @@ export function createRelayServer(opts = {}) {
     send(200, body, {
       "Content-Type": MIME[extname(target.file).toLowerCase()] ?? "application/octet-stream",
       "Cache-Control": target.cache,
+      ...(target.cors ? { "Access-Control-Allow-Origin": "*" } : {}),
     });
   }
 
