@@ -5,7 +5,7 @@
 // metric            source                                                                                   
 // leadHandoffs      type "handoff" with role "lead" or text starting "lead " (lead -> successor, not "buddy -> lead plan handoff")
 // compactOk/Failed/Timeout  type "metric" text "compact-step <kind> ... outcome=ok|failed|timeout" (buildCompaction's source)
-// buddyRestarts     type "metric" text starting "brainstorm-restart"
+// buddyRestarts     type "metric" text starting "brainstorm-restart " or "brainstorm-restart(" (never skipped/deduped/drain/lead entries)
 // reviewRounds      type "done" carrying a server-attested verdict object, or a reviewer verdict line `PASS|FAIL c/m/n <hash>` (worker `PASS: ...` finals are not review rounds; NO-VERDICT / UNVERIFIED are not rounds)
 // A metric is null (not 0) when `sources` says its log was not readable at all.
 
@@ -22,7 +22,15 @@ export function lifecycleMetricOf(e) {
   const text = typeof e.text === "string" ? e.text : "";
   if (e.type === "handoff") return e.role === "lead" || /^lead\b/i.test(text) ? "leadHandoffs" : null;
   if (e.type === "metric") {
-    if (text.startsWith("brainstorm-restart")) return "buddyRestarts";
+    if (/^brainstorm-restart(?: |\()/.test(text)) {
+      // idea-3018: never count drained leads, restart-request drains, or non-buddy entries as buddy restarts.
+      if (/\brole=(?:lead|worker|digest)\b/i.test(text)) return null;
+      const cause = /\bcause=([a-z0-9_-]+)/i.exec(text)?.[1]?.toLowerCase();
+      if (cause === "restart_drain") return null;
+      // Legacy lines without a cause= code: match only exact restart-request/drain reason tokens, not free-text mentions.
+      if (!cause && /\((?:restart-request|drain)(?:[-_][^\s):]*)?\)/i.test(text)) return null;
+      return "buddyRestarts";
+    }
     if (text.startsWith("compact-step ")) {
       const o = /outcome=(\S+)/.exec(text)?.[1];
       return o === "ok" ? "compactOk" : o === "failed" ? "compactFailed" : o === "timeout" ? "compactTimeout" : null;
@@ -61,6 +69,44 @@ export function buildLifecyclePerDay(records, { nowMs, sources = {} } = {}) {
     return { metric, prior, last, priorPerDay: Math.round((prior / 7) * 10) / 10, lastPerDay: Math.round((last / 7) * 10) / 10, ratio, flag };
   });
   return { days, rows, shifts, window: { prior7: `${days[0]}..${days[6]}`, last7: `${days[7]}..${days[13]}` }, partialDay: days[13] };
+}
+
+/**
+ * idea-3231: detect whether buddyRestarts in the last 7 days exceeds `ratio` (default 2x) times baseline
+ * (prior 7 days, or explicit `baselinePerDay` if given), and return a cause breakdown parsed from `cause=<code>`.
+ */
+export function checkBuddyRestartSpike(records, { nowMs, minCount = LIFECYCLE_MIN_COUNT, ratio = LIFECYCLE_SHIFT_RATIO, baselinePerDay = null } = {}) {
+  const today = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  const lastStart = today - 6 * DAY_MS;
+  const priorStart = today - 13 * DAY_MS;
+  let prior = 0;
+  let last = 0;
+  const causes = {};
+  for (const e of records ?? []) {
+    if (!e || !Number.isFinite(e.t) || lifecycleMetricOf(e) !== "buddyRestarts") continue;
+    if (e.t >= lastStart && e.t < today + DAY_MS) {
+      last += 1;
+      const cause = /\bcause=([a-z0-9_-]+)/i.exec(String(e.text ?? ""))?.[1]?.toLowerCase() ?? "unspecified";
+      causes[cause] = (causes[cause] ?? 0) + 1;
+    } else if (e.t >= priorStart && e.t < lastStart) {
+      prior += 1;
+    }
+  }
+  const basePerDay = baselinePerDay !== null && Number.isFinite(baselinePerDay) && baselinePerDay >= 0
+    ? baselinePerDay
+    : prior / 7;
+  const lastPerDay = last / 7;
+  const computedRatio = basePerDay > 0 ? Math.round((lastPerDay / basePerDay) * 100) / 100 : null;
+  const spiked = last >= minCount && (basePerDay === 0 ? true : lastPerDay >= basePerDay * ratio);
+  return {
+    spiked,
+    prior,
+    last,
+    priorPerDay: Math.round(basePerDay * 10) / 10,
+    lastPerDay: Math.round(lastPerDay * 10) / 10,
+    ratio: computedRatio,
+    causes,
+  };
 }
 
 /** Prompt lines: the table (oldest first) + the shift summary with explicit >=2x flags. Reuses the existing "Lifecycle drift check" prompt wording. */

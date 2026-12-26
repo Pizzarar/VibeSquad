@@ -323,7 +323,13 @@ test("Buddy restart migrates inherited Claude profiles by lane and keeps explici
 test("Buddy restart and first spawn use Codex Astra medium when Gemini and Claude are capped (medium-all: coordinators resolve medium)", async (t) => {
   const lane = "codex-fallback";
   const env = makeTestEnv(lane, "Brainstorm - Gemini");
-  t.after(() => env.cleanup());
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
   resetBrainstormRestartState();
   const oldAgent = {
     id: "old-buddy", title: "Buddy", cwd: env.dir, provider: "antigravity-cli",

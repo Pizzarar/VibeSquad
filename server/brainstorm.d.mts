@@ -24,7 +24,7 @@ export function appendVsLogEntry(opts: {
   );
   actionRefusal?: { verb: string | null; cardId: string | null; code: string; caller: string };
   closes?: string[];
-}, storage?: { homeDir?: string }): { entry: any; path: string; teamLogPath: string; deduped?: boolean };
+}, storage?: { homeDir?: string }): { entry: any; path: string; teamLogPath: string; deduped?: boolean; skipped?: boolean };
 export function buildBrainstormInitialPrompt(opts: { laneId: string; laneUpper: string; summaryContent: string; latestPlan: string; pendingPrompt?: string }): string;
 export function authorizeBuddyRestartRequest(body: any, rootDir?: string): Promise<void>;
 export function performBrainstormRestart(body: any, rootDir?: string): Promise<any>;

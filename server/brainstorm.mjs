@@ -6,7 +6,7 @@ import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
-import { linesFromEndSync } from "./log-tail.mjs";
+import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
 import { FAILOVER_FROM_LABEL, isModelHardDisabled, isProfileDisabled, defaultCoordinatorProfile, customCoordinatorProfiles } from "./provider-failover.mjs";
@@ -26,6 +26,8 @@ import { assertTeamCanStart, resolveTeamsFilePath as resolveSharedTeamsFilePath 
 import { effectiveCrunch } from "./crunch-pure.mjs";
 import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
 import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-override.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
+import { checkBuddyRestartSpike } from "./usage-lifecycle.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -273,6 +275,10 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const laneLogPath = join(logsDir, `${safeTeam}--${safeLane}.jsonl`);
   const tDir = join(baseHome, "teams", safeTeam);
   const teamLogPath = join(tDir, "log.jsonl");
+  // Under a test runner without VS_ALLOW_REAL_HOME=1, never write into the developer's real ~/.vibesquad logs.
+  if (isForbiddenRealHome(baseHome)) {
+    return { entry, path: laneLogPath, teamLogPath, skipped: true };
+  }
   if (actionAudit) {
     // The team log controls replay. Persist it before attempting the lane copy.
     mkdirSync(tDir, { recursive: true });
@@ -477,10 +483,122 @@ function formatSpawnSubParts(parts) {
 
 const restartedAgents = new Map();
 const lastAutoRestartByLane = new Map();
+const buddySpikeAlertedDay = new Set();
+const buddySpikeCheckInFlight = new Set();
+let buddySpikeGeneration = 0;
+
+/** idea-3557: default cooldown window for deduping repeat automated Buddy restarts in the same lane/cause (5 min). */
+export const BUDDY_RESTART_DEDUPE_COOLDOWN_MS = 5 * 60_000;
+const DEDUPE_FILE = "buddy-restart-dedupe.json";
+const DEDUPE_KEEP_MS = 24 * 60 * 60_000;
+
+/** idea-3231 + idea-3557: map a free-form restart reason to a structured cause code. */
+export function classifyBuddyRestartCause(reason, { isStart = false } = {}) {
+  const r = String(reason ?? "").trim().toLowerCase();
+  if (isStart || r === "start-brainstorm") return "first_start";
+  if (/^auto.*(?:token|limit|cap|\d+k)/.test(r)) return "token_limit";
+  if (/^auto.*(?:crash|error|exit|dead)/.test(r)) return "crash_recovery";
+  if (/^auto/.test(r)) return "auto_other";
+  if (r === "handoff") return "handoff";
+  if (/^buddy-restart-verb\b/.test(r)) return "cli_restart";
+  if (r === "manual" || !r) return "manual";
+  if (/^(?:restart-request|drain)(?:$|[\s:_-])/.test(r)) return "restart_drain";
+  return "other";
+}
+
+function dedupeFileOf(baseHome) {
+  const dir = baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+  if (!dir || isForbiddenRealHome(dir)) return null;
+  return join(dir, DEDUPE_FILE);
+}
+
+function loadDedupeMap(baseHome) {
+  const file = dedupeFileOf(baseHome);
+  if (!file) return {};
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDedupeMap(baseHome, map) {
+  const file = dedupeFileOf(baseHome);
+  if (!file) return;
+  try {
+    const now = Date.now();
+    const pruned = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v && Number.isFinite(v.ts) && now - v.ts < DEDUPE_KEEP_MS) pruned[k] = v;
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(pruned, null, 2));
+  } catch { /* best-effort persistence */ }
+}
+
+const LOG_TS_RE = /"ts"\s*:\s*"([^"]+)"/;
+const SPIKE_YIELD_EVERY = 2000;
+
+export function maybeWarnBuddyRestartSpike({ teamId, laneId, agentId, baseHome, nowMs = Date.now() }) {
+  try {
+    const home = baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    if (!home || isForbiddenRealHome(home)) return false;
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    const key = `${teamId}:${day}`;
+    if (buddySpikeAlertedDay.has(key) || buddySpikeCheckInFlight.has(key)) return false;
+    const logFile = join(home, "teams", safeSegment(teamId || "vibesquad"), "log.jsonl");
+    const gen = buddySpikeGeneration;
+    buddySpikeCheckInFlight.add(key);
+    setImmediate(() => {
+      void (async () => {
+        if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+        const recs = [];
+        let scanned = 0;
+        for await (const line of linesFromEnd(logFile)) {
+          scanned += 1;
+          if (scanned % SPIKE_YIELD_EVERY === 0) {
+            await new Promise((r) => setImmediate(r));
+            if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+          }
+          const tsMatch = LOG_TS_RE.exec(line);
+          if (tsMatch) {
+            const t = Date.parse(tsMatch[1]);
+            if (Number.isFinite(t) && nowMs - t > 14 * 86_400_000) break;
+          }
+          if (!line.includes("brainstorm-restart")) continue;
+          try {
+            const e = JSON.parse(line);
+            const t = Date.parse(e?.ts ?? "");
+            if (!Number.isFinite(t)) continue;
+            if (nowMs - t > 14 * 86_400_000) break;
+            recs.push({ t, type: e.type, text: e.text });
+          } catch { /* skip bad line */ }
+        }
+        if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+        const spike = checkBuddyRestartSpike(recs, { nowMs });
+        if (!spike.spiked) return;
+        buddySpikeAlertedDay.add(key);
+        const causeList = Object.entries(spike.causes).map(([k, n]) => `${k}=${n}`).join(",");
+        const text = `buddy-restart-spike: ${spike.lastPerDay}/day vs ${spike.priorPerDay}/day (ratio=${spike.ratio ?? "new"}) causes=${causeList || "none"}`;
+        console.warn(`[vibesquad] ${text}`);
+        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text }, { homeDir: home });
+      })()
+        .catch(() => { /* alerting never blocks a restart */ })
+        .finally(() => {
+          if (gen === buddySpikeGeneration) buddySpikeCheckInFlight.delete(key);
+        });
+    });
+    return true;
+  } catch { /* alerting never blocks a restart */ return false; }
+}
 
 export function resetBrainstormRestartState() {
   restartedAgents.clear();
   lastAutoRestartByLane.clear();
+  buddySpikeAlertedDay.clear();
+  buddySpikeCheckInFlight.clear();
+  buddySpikeGeneration += 1;
 }
 
 function parseBrainstormTopic(agent) {
@@ -770,16 +888,32 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       }
     }
 
+    const cause = classifyBuddyRestartCause(reason, { isStart: agentId === "start-brainstorm" || reason === "start-brainstorm" });
+    const safeReasonToken = reason.replace(/\s+/g, "_").slice(0, 64) || "manual";
     let liveForBoot; // live agent list for the boot prompt's In-flight block (undefined = not read yet)
     const laneCooldownKey = `${teamId}:${laneId}:${topic.toLowerCase()}`;
     if (reason.startsWith("auto")) {
-      const cooldownMs = typeof body.cooldownMs === "number" ? body.cooldownMs : 60_000;
-      const lastEntry = lastAutoRestartByLane.get(laneCooldownKey);
+      const cooldownMs = typeof body.cooldownMs === "number" ? body.cooldownMs : BUDDY_RESTART_DEDUPE_COOLDOWN_MS;
+      const disk = loadDedupeMap(body.baseHome);
+      const memEntry = lastAutoRestartByLane.get(laneCooldownKey);
+      const diskEntry = disk[laneCooldownKey];
+      const lastEntry = !memEntry ? diskEntry : !diskEntry ? memEntry : (diskEntry.ts > memEntry.ts ? diskEntry : memEntry);
       if (lastEntry && Date.now() - lastEntry.ts < cooldownMs) {
+        const ageMs = Date.now() - lastEntry.ts;
+        try {
+          appendVsLogEntry({
+            teamId,
+            laneId,
+            agent: agentId,
+            type: "metric",
+            text: `buddy-restart-deduped (${reason}) cause=${cause} prev=${lastEntry.newAgentId ?? "?"} ageMs=${ageMs}`,
+          });
+        } catch { /* best-effort metric */ }
         return {
           ok: true,
           skipped: true,
           reason: "cooldown-active",
+          cause,
           oldAgentId: agentId,
           newAgentId: lastEntry.newAgentId,
           laneId,
@@ -895,26 +1029,6 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     const cwd = oldAgent?.cwd || laneWorkingDir(teamId, laneId, rootDir) || rootDir;
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
 
-    if (reason === "handoff") {
-      appendVsLogEntry({
-        teamId,
-        laneId,
-        agent: agentId,
-        type: "metric",
-        text: `tokens-per-plan-handoff: ${tokens} tok (${latestPlan})`,
-        refs: [latestPlan, summary.path],
-      });
-    }
-
-    appendVsLogEntry({
-      teamId,
-      laneId,
-      agent: agentId,
-      type: "metric",
-      text: `brainstorm-restart (${reason}): ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
-      refs: [summary.path, latestPlan],
-    });
-
     const newTitle = buddyTitle(laneId, resolved.laneName, topic, rootDir);
 
     const profileOpts = { profilesPath: body.profilesPath, lane: laneId };
@@ -1023,6 +1137,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       "vs.restarted-from": agentId,
       "vs.restart-tokens": String(tokens),
       "vs.restart-reason": reason,
+      "vs.restart-cause": cause,
       // Pinned-team quick start: the drawer shows "── Fresh session · from brief ⋯ ──" for this label.
       ...(body.mode === "quick-start" ? { "vs.fresh-session": "brief" } : {}),
     };
@@ -1266,12 +1381,39 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     }
     timer.flush({ teamId, laneId, agent: created.id });
 
+    // idea-3018 / idea-3231: record buddy restart metric only after the successor spawn succeeds, with structured cause/reason codes.
+    if (reason === "handoff") {
+      appendVsLogEntry({
+        teamId,
+        laneId,
+        agent: agentId,
+        type: "metric",
+        text: `tokens-per-plan-handoff: ${tokens} tok (${latestPlan})`,
+        refs: [latestPlan, summary.path],
+      });
+    }
+    appendVsLogEntry({
+      teamId,
+      laneId,
+      agent: agentId,
+      type: "metric",
+      text: `brainstorm-restart (${reason}) cause=${cause} reason=${safeReasonToken}: ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
+      refs: [summary.path, latestPlan],
+    });
+    maybeWarnBuddyRestartSpike({ teamId, laneId, agentId: created.id, baseHome: body.baseHome });
+
     if (reason.startsWith("auto")) {
-      lastAutoRestartByLane.set(laneCooldownKey, {
+      const entry = {
         newAgentId: created.id,
         ts: Date.now(),
         oldAgentId: agentId,
-      });
+        cause,
+        reason: safeReasonToken,
+      };
+      lastAutoRestartByLane.set(laneCooldownKey, entry);
+      const disk = loadDedupeMap(body.baseHome);
+      disk[laneCooldownKey] = entry;
+      saveDedupeMap(body.baseHome, disk);
     }
 
     return {
@@ -1282,6 +1424,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       title: created.title || newTitle,
       laneId,
       teamId,
+      cause,
       usedTokens: tokens,
       summaryPath: summary.path,
       latestPlan,
