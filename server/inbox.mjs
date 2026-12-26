@@ -473,6 +473,42 @@ export function matchesTeamFilter(card, teamFilter, teams = []) {
   return false;
 }
 
+const PARK_UNTIL_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Parse a stored or supplied `parkUntil` value (YYYY-MM-DD = 00:00Z of that UTC day, or ISO timestamp) to UTC ms, or NaN. */
+export function parkUntilMs(raw) {
+  if (typeof raw !== "string") return NaN;
+  const trimmed = raw.trim();
+  if (!trimmed) return NaN;
+  const m = PARK_UNTIL_DATE_RE.exec(trimmed);
+  if (m) {
+    const [, yStr, mStr, dStr] = m;
+    const y = Number(yStr), mo = Number(mStr), d = Number(dStr);
+    const ms = Date.UTC(y, mo - 1, d);
+    const dt = new Date(ms);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return NaN;
+    return ms;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+/** Validate a `parkUntil` input for parking: must be a valid date/timestamp strictly after `nowMs`. */
+export function parseParkUntil(raw, nowMs = Date.now()) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw Object.assign(new Error("parkUntil (--until) must be a date (YYYY-MM-DD) or ISO timestamp"), { status: 400 });
+  }
+  const trimmed = raw.trim();
+  const ms = parkUntilMs(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw Object.assign(new Error(`Invalid parkUntil (--until) date "${trimmed}": use YYYY-MM-DD or ISO timestamp`), { status: 400 });
+  }
+  if (ms <= nowMs) {
+    throw Object.assign(new Error(`parkUntil (--until) date "${trimmed}" must be in the future`), { status: 400 });
+  }
+  return { value: PARK_UNTIL_DATE_RE.test(trimmed) ? trimmed : new Date(ms).toISOString(), ms };
+}
+
 /** New cards share the parked status with held cards. Only a triage stamp makes the hold explicit. */
 export function parkedByTriage(card) {
   return card.status === "parked" && !!card.parkedAt;
@@ -490,6 +526,29 @@ export function reopenParkedCard(card, { date, reason }) {
   const text = String(card.text || "");
   card.text = text ? `${text}\n${line}` : line;
   return true;
+}
+
+/**
+ * Reopen every explicitly held card whose `parkUntil` date/timestamp has arrived (<= nowMs).
+ * Never touches unheld, accepted, handed-off, rejected, or archived cards. Never wakes agents.
+ */
+export async function reopenDueParkedCards({ baseHome, nowMs = Date.now() } = {}) {
+  const date = new Date(nowMs).toISOString().slice(0, 10);
+  const nowIso = new Date(nowMs).toISOString();
+  const reopenedIds = [];
+  await updateInboxCards(baseHome, (cards) => {
+    for (const card of cards) {
+      if (!parkedByTriage(card)) continue;
+      const untilMs = parkUntilMs(card.parkUntil);
+      if (!Number.isFinite(untilMs) || untilMs > nowMs) continue;
+      const label = String(card.parkUntil).trim();
+      if (reopenParkedCard(card, { date, reason: `park date ${label} reached.` })) {
+        card.updatedAt = nowIso;
+        reopenedIds.push(card.id);
+      }
+    }
+  });
+  return { reopenedIds };
 }
 
 export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
@@ -648,6 +707,10 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
   const requestId = rawReqId || `req-${randomBytes(6).toString("hex")}`;
 
   const typed = normalizeCardType(body);
+  if (body.ownerPrinciple !== undefined && typeof body.ownerPrinciple !== "boolean") {
+    throw Object.assign(new Error("ownerPrinciple must be a boolean"), { status: 400 });
+  }
+  const ownerPrinciple = body.ownerPrinciple === true;
 
   let added = [];
   let replayed = false;
@@ -699,6 +762,7 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
         source,
         requestId,
         ...(typed.cardType ? { cardType: typed.cardType, payload: JSON.parse(JSON.stringify(typed.payload)) } : {}),
+        ...(ownerPrinciple ? { ownerPrinciple: true } : {}),
         createdAt: typeof scope?.createdAt === "string" && scope.createdAt ? scope.createdAt : now,
         updatedAt: now,
       };
@@ -855,6 +919,9 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         target.mergedTyped = JSON.parse(JSON.stringify([...byId.values()]));
       }
       target.mergedFromIds = [...mergedFrom];
+      if (sources.some((s) => s.ownerPrinciple === true)) {
+        target.ownerPrinciple = true;
+      }
       if (sourceIds.includes(target.relatedCardId)) {
         target.relatedCardId = null;
         target.relatedReason = null;
@@ -918,6 +985,30 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
       if (patch.status !== undefined && patch.status !== null && !INBOX_STATUSES.includes(patch.status)) {
         throw new Error(`Unknown inbox status "${patch.status}"`);
       }
+      if (patch.ownerPrinciple !== undefined && patch.ownerPrinciple !== null && typeof patch.ownerPrinciple !== "boolean") {
+        throw Object.assign(new Error("ownerPrinciple must be a boolean"), { status: 400 });
+      }
+      const nowMs = Date.parse(now);
+      const parsedUntil = patch.parkUntil !== undefined && patch.parkUntil !== null
+        ? parseParkUntil(patch.parkUntil, nowMs)
+        : null;
+      const effectiveOwnerPrinciple = patch.ownerPrinciple !== undefined && patch.ownerPrinciple !== null
+        ? patch.ownerPrinciple === true
+        : card.ownerPrinciple === true;
+      const parkingNow = patch.status === "parked" && patch.parkedAt !== null;
+      const staysHeld = parkedByTriage(card)
+        && (patch.status === undefined || patch.status === null || parkingNow);
+      const effectiveUntilMs = patch.parkUntil === null
+        ? NaN
+        : parsedUntil
+          ? parsedUntil.ms
+          : parkUntilMs(card.parkUntil);
+      if (effectiveOwnerPrinciple && (parkingNow || staysHeld) && !(Number.isFinite(effectiveUntilMs) && effectiveUntilMs > nowMs)) {
+        throw Object.assign(
+          new Error(`Owner-principle (R12) card ${card.id} cannot be parked without a future reopen date (parkUntil / --until YYYY-MM-DD)`),
+          { status: 400 },
+        );
+      }
 
       // Same door as add/bounce: a lane patch must exist and is stored canonical; a real move re-opens delivery.
       if (patch.laneId !== undefined && patch.laneId !== null && String(patch.laneId).trim()) {
@@ -970,12 +1061,26 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         }
       }
       card.updatedAt = now;
+      if (patch.ownerPrinciple === true) card.ownerPrinciple = true;
+      else if (patch.ownerPrinciple === false) delete card.ownerPrinciple;
       // idea-481: an explicit park (triage --park / --set-status parked) is distinguishable from a new card's
       // default "parked": stamp parkedAt so the idle nudger skips it. Re-triaging away from parked clears it.
       // Unpark is status "parked" with parkedAt null: back to a plain new card, without accepting it.
-      if (patch.status === "parked" && patch.parkedAt === null) delete card.parkedAt;
-      else if (patch.status === "parked") card.parkedAt = now;
-      else if (patch.status !== undefined && patch.status !== null) delete card.parkedAt;
+      if (patch.status === "parked" && patch.parkedAt === null) {
+        delete card.parkedAt;
+        delete card.parkUntil;
+      } else if (patch.status === "parked") {
+        card.parkedAt = now;
+        if (parsedUntil) card.parkUntil = parsedUntil.value;
+        else if (patch.parkUntil === null) delete card.parkUntil;
+      } else if (patch.status !== undefined && patch.status !== null) {
+        delete card.parkedAt;
+        delete card.parkUntil;
+      } else if (parsedUntil && parkedByTriage(card)) {
+        card.parkUntil = parsedUntil.value;
+      } else if (patch.parkUntil === null) {
+        delete card.parkUntil;
+      }
       // Like parkedAt: the 14-day usage-review block counts from the hand-off, not from older delivery stamps.
       if (patch.status === "handed-off" && !patch.handedOffAt) card.handedOffAt = now;
       if (card.status === "archived") removeInboxMedia(cardId, baseHome);
@@ -992,6 +1097,7 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
       if (action === "archive" || body.archive === true) {
         cards[idx].status = "archived";
         delete cards[idx].parkedAt;
+        delete cards[idx].parkUntil;
         if (typeof body.summaryNote === "string" && body.summaryNote.trim()) {
           cards[idx].summaryNote = body.summaryNote.trim();
         }

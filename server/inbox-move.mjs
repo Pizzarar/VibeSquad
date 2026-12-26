@@ -33,6 +33,7 @@ const STRIP_ON_MOVE = new Set([
   "mergedFromIds",
   "status",
   "parkedAt",
+  "parkUntil",
   "topicAgentId",
   "summaryNote",
   "source",

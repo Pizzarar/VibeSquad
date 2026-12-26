@@ -5,8 +5,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { addInboxCards, readInboxCards, triageInboxCards } from "../server/inbox.mjs";
+import { addInboxCards, readInboxCards, reopenDueParkedCards, triageInboxCards } from "../server/inbox.mjs";
 import { runUsageReview } from "../server/providers-catalog.mjs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
 
 const TMP_ROOT = path.join(os.homedir(), ".cache", "vs-test-tmp", "bug767");
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -117,4 +121,127 @@ test("F1: handed-off card does not gain a Reopened line on later-day repeat", as
   const card = readInboxCards(home).find((c) => c.id === id);
   assert.equal(card.status, "handed-off");
   assert.doesNotMatch(card.text, /^Reopened /m);
+});
+
+test("F8: owner-principle card cannot be parked without a future reopen date", (t) => {
+  const home = mkHome(t);
+  const { added: [card] } = addInboxCards({
+    ideas: ["Owner principle: every gate is reachable in one tap"],
+    laneId: "bug-chaser",
+    teamId: "vibesquad",
+    ownerPrinciple: true,
+    baseHome: home,
+  }, ROOT);
+  assert.equal(card.ownerPrinciple, true);
+
+  assert.throws(
+    () => triageInboxCards({ action: "update", cardId: card.id, patch: { status: "parked" }, baseHome: home }, ROOT),
+    /reopen date|parkUntil|--until/i,
+  );
+  assert.throws(
+    () => triageInboxCards({ action: "update", cardId: card.id, patch: { status: "parked", parkUntil: "2020-01-01" }, baseHome: home }, ROOT),
+    /future|past|date/i,
+  );
+  assert.throws(
+    () => triageInboxCards({ action: "update", cardId: card.id, patch: { status: "parked", parkUntil: "2026-02-31" }, baseHome: home }, ROOT),
+    /invalid|date/i,
+  );
+  assert.equal(readInboxCards(home)[0].parkedAt, undefined, "refused park must not stamp parkedAt");
+
+  const future = new Date(Date.now() + 7 * DAY_MS).toISOString().slice(0, 10);
+  const res = triageInboxCards({
+    action: "update",
+    cardId: card.id,
+    patch: { status: "parked", parkUntil: future },
+    baseHome: home,
+  }, ROOT);
+  assert.ok(res.card.parkedAt);
+  assert.equal(res.card.parkUntil, future);
+});
+
+test("F8: marking an already-held card ownerPrinciple without a date is refused; merging preserves ownerPrinciple", (t) => {
+  const home = mkHome(t);
+  const plainId = seedCard(home, "Plain target card");
+  const heldId = seedCard(home, "Held card");
+  triageInboxCards({ action: "update", cardId: heldId, patch: { status: "parked" }, baseHome: home }, ROOT);
+  assert.throws(
+    () => triageInboxCards({ action: "update", cardId: heldId, patch: { ownerPrinciple: true }, baseHome: home }, ROOT),
+    /reopen date|parkUntil|--until/i,
+  );
+  const { added: [prin] } = addInboxCards({
+    ideas: ["Principle source card"],
+    laneId: "bug-chaser",
+    teamId: "vibesquad",
+    ownerPrinciple: true,
+    baseHome: home,
+  }, ROOT);
+  const merged = triageInboxCards({ action: "merge", targetId: plainId, sourceIds: [prin.id], baseHome: home }, ROOT);
+  assert.equal(merged.card.ownerPrinciple, true);
+});
+
+test("F8: dated parked card reopens automatically at its parkUntil date (and closed cards do not)", async (t) => {
+  const home = mkHome(t);
+  const due = new Date(BASE_MS - DAY_MS).toISOString().slice(0, 10);
+  const later = new Date(BASE_MS + 5 * DAY_MS).toISOString().slice(0, 10);
+  const dueId = seedCard(home, "Principle due now", {
+    status: "parked",
+    parkedAt: "2026-12-20T00:00:00.000Z",
+    parkUntil: due,
+    ownerPrinciple: true,
+  });
+  const laterId = seedCard(home, "Principle due later", {
+    status: "parked",
+    parkedAt: "2026-12-20T00:00:00.000Z",
+    parkUntil: later,
+    ownerPrinciple: true,
+  });
+  const closedId = seedCard(home, "Rejected with stale parkUntil", {
+    status: "rejected",
+    parkedAt: "2026-12-20T00:00:00.000Z",
+    parkUntil: due,
+    ownerPrinciple: true,
+  });
+
+  const res = await reopenDueParkedCards({ baseHome: home, nowMs: BASE_MS });
+  assert.deepEqual(res.reopenedIds, [dueId]);
+
+  const cards = readInboxCards(home);
+  const dueCard = cards.find((c) => c.id === dueId);
+  const laterCard = cards.find((c) => c.id === laterId);
+  const closedCard = cards.find((c) => c.id === closedId);
+  assert.equal(dueCard.parkedAt, undefined);
+  assert.equal(dueCard.parkUntil, undefined);
+  assert.match(dueCard.text, new RegExp(`^Reopened 2026-12-26: park date ${due} reached\\.$`, "m"));
+  assert.ok(laterCard.parkedAt, "future parkUntil must stay held");
+  assert.equal(laterCard.parkUntil, later);
+  assert.equal(closedCard.status, "rejected");
+  assert.doesNotMatch(closedCard.text, /^Reopened /m);
+});
+
+test("F8 CLI: vs inbox add --owner-principle and triage --park --until enforce the reopen date", (t) => {
+  const home = mkHome(t);
+  const run = (...args) => spawnSync(process.execPath, [CLI, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, VIBESQUAD_HOME: home, VS_API_URL: "http://127.0.0.1:1" },
+  });
+  const added = run("inbox", "add", "--lane", "bug-chaser", "--owner-principle", "R12 test principle");
+  assert.equal(added.status, 0, added.stderr);
+  assert.equal(readInboxCards(home)[0].ownerPrinciple, true);
+
+  const token = "ab".repeat(32);
+  fs.writeFileSync(path.join(home, "local-token"), token);
+  const runOwner = (...args) => spawnSync(process.execPath, [CLI, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, VIBESQUAD_HOME: home, VS_API_URL: "http://127.0.0.1:1" },
+  });
+  const refused = runOwner("inbox", "triage", "--park", "idea-1");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /reopen date|parkUntil|--until/i);
+
+  const future = new Date(Date.now() + 7 * DAY_MS).toISOString().slice(0, 10);
+  const ok = runOwner("inbox", "triage", "--park", "idea-1", "--until", future);
+  assert.equal(ok.status, 0, ok.stderr);
+  const c = readInboxCards(home)[0];
+  assert.ok(c.parkedAt);
+  assert.equal(c.parkUntil, future);
 });
