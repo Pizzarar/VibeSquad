@@ -324,9 +324,16 @@ function commitJson({ tmp, target }) {
 const MANIFEST_LOCK_STALE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 5_000;
 
-async function withUnitManifestLock(root, dir, fn) {
-  if (!confinedStat(root, dir)?.isDirectory()) {
-    throw new Error("Unit directory is inaccessible");
+async function withUnitManifestLock(root, dir, fn, { optional = false } = {}) {
+  const parts = dir.split("/");
+  let parent = root;
+  for (const part of parts) {
+    const dirStat = confinedStat(parent, part, optional);
+    if (dirStat === undefined) return fn(false);
+    if (!dirStat?.isDirectory()) {
+      throw new Error("Unit directory is inaccessible");
+    }
+    parent = join(parent, part);
   }
   const lockBase = join(root, dir, ".manifest");
   const st = lstatSync(`${lockBase}.lock`, { throwIfNoEntry: false });
@@ -336,7 +343,7 @@ async function withUnitManifestLock(root, dir, fn) {
   if (st && !st.isFile()) {
     throw new Error("Unit manifest lock path is invalid");
   }
-  return withFileLock(lockBase, fn, {
+  return withFileLock(lockBase, () => fn(true), {
     timeoutMs: MANIFEST_LOCK_WAIT_MS,
     staleMs: MANIFEST_LOCK_STALE_MS,
     checkProcessStart: true,
@@ -344,11 +351,15 @@ async function withUnitManifestLock(root, dir, fn) {
   });
 }
 
-async function withUnitManifestLocks(unitTargets, fn) {
+async function withUnitManifestLocks(unitTargets, fn, opts = {}) {
   const ordered = [...unitTargets].sort((a, b) => a.key.localeCompare(b.key));
+  const unlockedKeys = new Set();
   const acquire = (idx) => idx >= ordered.length
-    ? fn()
-    : withUnitManifestLock(ordered[idx].root, ordered[idx].dir, () => acquire(idx + 1));
+    ? fn(unlockedKeys)
+    : withUnitManifestLock(ordered[idx].root, ordered[idx].dir, (locked) => {
+      if (!locked) unlockedKeys.add(ordered[idx].key);
+      return acquire(idx + 1);
+    }, opts);
   return acquire(0);
 }
 
@@ -445,7 +456,7 @@ async function pruneAssets(home, { project, items }) {
     prepared.push({ source, root, path });
   }
 
-  return withUnitManifestLocks(lockMap.values(), () => {
+  return withUnitManifestLocks(lockMap.values(), (unlockedKeys) => {
     const files = new Map();
     const units = new Map();
     const budget = { remaining: MANIFEST_BUDGET };
@@ -457,6 +468,10 @@ async function pruneAssets(home, { project, items }) {
       const [lane, unit, ...file] = path.split("/");
       if (!file.length) continue;
       const dir = lane + "/" + unit;
+      if (unlockedKeys.has(`${root}\0${dir}`)) {
+        requireValid(!stat);
+        continue;
+      }
       if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget) });
       const record = units.get(dir);
       const entry = record.manifest?.entries.get(file.join("/"));
@@ -486,7 +501,7 @@ async function pruneAssets(home, { project, items }) {
       for (const { tmp } of staged) discardTemp(tmp);
     }
     return { ok: true, prunedCount: files.size, reclaimedBytes };
-  });
+  }, { optional: true });
 }
 
 export async function handleDarkroomMutation(req, res, roots, sendJson, readBody, owner) {

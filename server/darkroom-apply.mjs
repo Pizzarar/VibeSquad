@@ -45,6 +45,7 @@ const SAFE_GIT_ENV = Object.freeze({
   GIT_NO_LAZY_FETCH: "1",
   GIT_NO_REPLACE_OBJECTS: "1",
   GIT_ATTR_NOSYSTEM: "1",
+  GIT_ALLOW_PROTOCOL: "",
   LC_ALL: "C",
 });
 
@@ -348,7 +349,7 @@ function parseLsTreeZ(out) {
 
 function isMissingObjectError(error) {
   const msg = String(error?.stderr ?? error?.message ?? "");
-  return /missing (blob|tree|commit|object)|bad (tree |commit |blob )?object|could not read [0-9a-f]{40,}|unable to read (tree|blob|object)|promisor|lazy fetch|not a valid object name/i.test(msg);
+  return /missing (blob|tree|commit|object)|bad (tree |commit |blob )?object|not a tree object|could not (read|fetch) [0-9a-f]{40,}|unable to read (tree|blob|object)|promisor|lazy fetch|not a valid object name/i.test(msg);
 }
 
 function isRefClashError(error) {
@@ -471,10 +472,32 @@ function assertNoGitRedirections(gitDirReal, commonDirReal, refName = null) {
     if (logsSt && (logsSt.isSymbolicLink() || !logsSt.isDirectory() || realpathSync(logsPath) !== logsPath)) {
       throw new ApplyError(403, "Repository logs directory is not allowed");
     }
+    const reftablePath = join(dir, "reftable");
+    const reftableSt = lstatSync(reftablePath, { throwIfNoEntry: false });
+    if (reftableSt && (reftableSt.isSymbolicLink() || !reftableSt.isDirectory() || realpathSync(reftablePath) !== reftablePath)) {
+      throw new ApplyError(403, "Repository reftable directory is not allowed");
+    }
   }
   const refParts = refName ? refName.split("/").filter(Boolean) : ["refs", "heads"];
   assertNoSymlinkPath(commonDirReal, refParts, "refs");
   assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
+}
+
+function assertSupportedRefFormat(safeGit, repoRoot) {
+  let refFormat = "files";
+  try {
+    const raw = safeGit(["rev-parse", "--show-ref-format"], repoRoot).trim().toLowerCase();
+    // Git < 2.45 echoes unknown flags literally with exit 0 and only supports "files".
+    if (raw && raw !== "--show-ref-format") refFormat = raw;
+  } catch (error) {
+    const msg = String(error?.stderr ?? error?.message ?? "");
+    if (!/unknown option|ambiguous argument.*--show-ref-format|usage:/i.test(msg)) {
+      throw error;
+    }
+  }
+  if (refFormat !== "files") {
+    throw new ApplyError(400, `Unsupported git ref storage format '${refFormat}'; only 'files' is supported`);
+  }
 }
 
 function snapshotDirIdentity(path, message) {
@@ -577,6 +600,7 @@ async function resolveAndVerifyRepo(safeGit, cwd, roots) {
       throw new ApplyError(403, "Repository commondir redirection is not allowed");
     }
     assertNoGitRedirections(gitDirReal, commonDirReal);
+    assertSupportedRefFormat(safeGit, repoRoot);
     const gitDirId = snapshotDirIdentity(gitDirReal, "Repository .git directory escapes project folder");
     return {
       repoRoot,
@@ -665,6 +689,7 @@ async function resolveAndVerifyRepo(safeGit, cwd, roots) {
   }
 
   assertNoGitRedirections(gitDirReal, commonDirReal);
+  assertSupportedRefFormat(safeGit, repoRoot);
   const gitDirId = snapshotDirIdentity(gitDirReal, "Linked worktree git directory is invalid");
   const commonDirId = snapshotDirIdentity(commonDirReal, "Linked worktree common git directory is invalid");
   return {
@@ -1021,6 +1046,7 @@ export async function applyDarkroomAsset({
       // Limit: we do not defend against another program running as the same user winning a
       // microsecond race after this last check before git update-ref writes the ref.
       assertRepoPinnedAndSafe(repoInfo, refName);
+      assertSupportedRefFormat(pinnedGit, repoRoot);
 
       const zeroOid = "0".repeat(commit.length);
       try {

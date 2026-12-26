@@ -313,6 +313,14 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
   const item = items.find((item) => item.path === take.path);
   assert.deepEqual([item.takeLabel, item.layer, item.anchorRef, item.verdict, item.pinned], ["Rain", "sky", "a1", "PASS", false]);
   assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const missingLane = { source: "generated", path: "no-such-lane/no-such-unit/r1/a.png" };
+  const missingUnit = { source: "generated", path: "lane/no-such-unit/r1/a.png" };
+  assert.deepEqual(await (await post("prune", { items: [missingLane, missingUnit] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const live = { source: "generated", path: "lane/unit/r1/b.png" };
+  put(join(generated, live.path));
+  assert.deepEqual(await (await post("prune", { items: [missingUnit, live] })).json(), { ok: true, prunedCount: 1, reclaimedBytes: bytes.length });
+  symlinkSync(join(generated, "lane/unit"), join(generated, "lane/sym-unit"), "dir");
+  assert.equal((await post("prune", { items: [{ source: "generated", path: "lane/sym-unit/r1/a.png" }] })).status, 400);
 });
 
 test("project and scratch verdicts survive cache reset without editing the project", async (t) => {

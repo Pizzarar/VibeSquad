@@ -1679,3 +1679,196 @@ test("L2: include.path, config.worktree, core.attributesFile, and core.logAllRef
     "core.logAllRefUpdates=false must suppress reflog writes",
   );
 });
+
+test("H1: reftable repos and symlinked .git/reftable directories are refused without writing outside", async () => {
+  const workDir = mkdtempSync(join(temp, "h1-reftable-"));
+  let supportsReftable = false;
+  try {
+    gitRun(["init", "-q", "--ref-format=reftable", join(workDir, "probe")], workDir);
+    supportsReftable = true;
+  } catch {
+    supportsReftable = false;
+  }
+  if (!supportsReftable) return;
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/rt.png"), makePng(16, 16, 105));
+
+  // 1) Plain reftable repo with a commit on origin/main is refused with 400.
+  const rtOrigin = join(workDir, "rt-origin.git");
+  gitRun(["init", "--bare", "--initial-branch=main", rtOrigin], workDir);
+  const rtRepo = join(workDir, "rt-repo");
+  gitRun(["init", "--ref-format=reftable", "--initial-branch=main", rtRepo], workDir);
+  gitRun(["config", "user.name", "Test Author"], rtRepo);
+  gitRun(["config", "user.email", "test@example.com"], rtRepo);
+  put(join(rtRepo, "README.md"), "hello\n");
+  gitRun(["add", "README.md"], rtRepo);
+  gitRun(["commit", "-m", "init"], rtRepo);
+  gitRun(["remote", "add", "origin", rtOrigin], rtRepo);
+  gitRun(["push", "-u", "origin", "main"], rtRepo);
+  const rtRefsBefore = gitRun(["for-each-ref"], rtRepo);
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: rtRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/rt.png",
+        targetPath: "art/rt.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 400 && /reftable|ref storage format/i.test(e.message),
+  );
+  assert.equal(gitRun(["for-each-ref"], rtRepo), rtRefsBefore);
+
+  // 2) Reftable repo with .git/reftable symlinked outside is refused and writes nothing outside.
+  const outsideReftable = join(workDir, "outside-reftable");
+  renameSync(join(rtRepo, ".git/reftable"), outsideReftable);
+  symlinkSync(outsideReftable, join(rtRepo, ".git/reftable"), "dir");
+  const outsideBefore = readFileSync(join(outsideReftable, "tables.list"), "utf8");
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: rtRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/rt.png",
+        targetPath: "art/rt-sym.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => (e.status === 403 || e.status === 400) && /reftable|symlink|ref storage format/i.test(e.message),
+  );
+  assert.equal(readFileSync(join(outsideReftable, "tables.list"), "utf8"), outsideBefore);
+
+  // 3) Standard files repo with a symlinked .git/reftable is also refused with 403.
+  const { repoDir: filesRepo } = createRepoWithOrigin(join(workDir, "files-repo"));
+  const decoyDir = join(workDir, "decoy-reftable");
+  mkdirSync(decoyDir, { recursive: true });
+  symlinkSync(decoyDir, join(filesRepo, ".git/reftable"), "dir");
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: filesRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/rt.png",
+        targetPath: "art/rt-files-sym.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403 && /reftable/i.test(e.message),
+  );
+
+  // 4) Git < 2.45 fallback: echoed literal "--show-ref-format" is treated as "files".
+  const { repoDir: oldGitRepo } = createRepoWithOrigin(join(workDir, "old-git-repo"));
+  const fakeOldGit = (args, cwd, opts) => {
+    if (args.includes("--show-ref-format")) return "--show-ref-format\n";
+    return defaultGit(args, cwd, opts);
+  };
+  const oldRes = await applyDarkroomAsset({
+    cwd: oldGitRepo,
+    project,
+    source: "generated",
+    path: "art/u1/r1/rt.png",
+    targetPath: "art/old-git.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+    git: fakeOldGit,
+  });
+  assert.equal(oldRes.ok, true);
+});
+
+test("M1: GIT_ALLOW_PROTOCOL is empty and overrides protocol.file.allow=always with remote.origin.uploadpack", async () => {
+  const workDir = mkdtempSync(join(temp, "m1-proto-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const pngOld = makePng(16, 16, 106);
+  put(join(repoDir, "art/old.png"), pngOld);
+  gitRun(["add", "art/old.png"], repoDir);
+  gitRun(["commit", "-m", "add old"], repoDir);
+  gitRun(["push", "origin", "main"], repoDir);
+
+  const blobSha = gitRun(["rev-parse", "origin/main:art/old.png"], repoDir);
+  const upMarker = join(workDir, "uploadpack-ran.marker");
+  const upScript = put(join(workDir, "uploadpack.sh"), `#!/bin/sh\necho ran > "${upMarker}"\nexit 1\n`);
+  chmodSync(upScript, 0o755);
+
+  gitRun(["config", "protocol.file.allow", "always"], repoDir);
+  gitRun(["config", "remote.origin.url", `file://${join(workDir, "nonexistent")}`], repoDir);
+  gitRun(["config", "remote.origin.uploadpack", upScript], repoDir);
+  gitRun(["config", "extensions.partialClone", "origin"], repoDir);
+  gitRun(["config", "remote.origin.promisor", "true"], repoDir);
+  gitRun(["config", "remote.origin.partialclonefilter", "blob:none"], repoDir);
+  const looseObj = join(repoDir, ".git/objects", blobSha.slice(0, 2), blobSha.slice(2));
+  if (existsSync(looseObj)) unlinkSync(looseObj);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/new.png"), makePng(24, 24, 107));
+
+  let capturedEnv = null;
+  const spyGit = (args, cwd, opts) => {
+    if (!capturedEnv && opts?.env) capturedEnv = { ...opts.env };
+    return defaultGit(args, cwd, opts);
+  };
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/new.png",
+        targetPath: "art/old.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home, GIT_ALLOW_PROTOCOL: "file" },
+        git: spyGit,
+      }),
+    (e) => e.status === 409 && /missing/i.test(e.message),
+  );
+  assert.ok(capturedEnv);
+  assert.equal(capturedEnv.GIT_ALLOW_PROTOCOL, "");
+  assert.equal(existsSync(upMarker), false, "uploadpack must not run during apply");
+
+  // Directly prove GIT_ALLOW_PROTOCOL="" blocks file:// transport even with protocol.file.allow=always.
+  assert.throws(
+    () => defaultGit(["-c", "protocol.allow=never", "ls-remote", "origin"], repoDir, { replaceEnv: true, env: capturedEnv }),
+    (err) => /transport 'file' not allowed/i.test(String(err?.stderr ?? err?.message ?? "")),
+  );
+  assert.equal(existsSync(upMarker), false, "GIT_ALLOW_PROTOCOL='' must override protocol.file.allow=always");
+});
+
+test("L1: partial clone missing tree returns 409 on git ls-tree exit 128", async () => {
+  const workDir = mkdtempSync(join(temp, "l1-tree0-"));
+  const srcRepo = join(workDir, "src");
+  mkdirSync(srcRepo, { recursive: true });
+  gitRun(["init", "--initial-branch=main", srcRepo], workDir);
+  gitRun(["config", "user.name", "Test Author"], srcRepo);
+  gitRun(["config", "user.email", "test@example.com"], srcRepo);
+  gitRun(["config", "uploadpack.allowFilter", "true"], srcRepo);
+  gitRun(["config", "uploadpack.allowAnySHA1InWant", "true"], srcRepo);
+  put(join(srcRepo, "art/hero.png"), makePng(16, 16, 108));
+  gitRun(["add", "art/hero.png"], srcRepo);
+  gitRun(["commit", "-m", "init"], srcRepo);
+
+  const cloneDir = join(workDir, "clone");
+  gitRun(["clone", "--filter=tree:0", "--no-checkout", `file://${srcRepo}`, cloneDir], workDir);
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/new.png"), makePng(24, 24, 109));
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: cloneDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/new.png",
+        targetPath: "art/hero.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 409 && /missing a required git object/i.test(e.message),
+  );
+});
