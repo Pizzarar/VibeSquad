@@ -4537,7 +4537,7 @@ export function BoringDecisionDesk({
       const otherParts = [
         ...(otherShown > 0 ? [`${otherShown} shown`] : []),
         ...(otherDeferred > 0 ? [`${otherDeferred} deferred`] : []),
-        ...(otherChat > 0 ? [`${otherChat} in chat`] : []),
+        ...(otherChat > 0 ? [`${otherChat} from chat`] : []),
         ...(otherOffscreen > 0 ? [`${otherOffscreen} off-screen`] : []),
         ...(otherProposals > 0 ? [`${otherProposals} ${otherProposals === 1 ? "proposal" : "proposals"}`] : []),
       ];
@@ -6468,20 +6468,22 @@ export function BoringDecisionDesk({
           const activeDeferredCount = deferred.filter((i) => !i.older).length;
           const olderDeferredCount = deferred.length - activeDeferredCount;
           const activeOffscreenCount = offscreenItems.filter((i) => !i.older).length;
+          const hasChatAsks = visibleChatAsks.length > 0;
           const extraParts = [
             ...(activeDeferredCount > 0 ? [`${activeDeferredCount} deferred`] : []),
-            ...(visibleChatAsks.length > 0 ? [`${visibleChatAsks.length} in chat`] : []),
+            ...(hasChatAsks ? [`${visibleChatAsks.length} from chat`] : []),
             ...(activeOffscreenCount > 0 ? [`${activeOffscreenCount} off-screen`] : []),
             ...(waitingProposals > 0 ? [`${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"}`] : []),
           ];
           const activeFeedTotal = prominent.length + activeDeferredCount + visibleChatAsks.length + activeOffscreenCount + waitingProposals;
-          const showHead = !isOneDecide || deferred.length > 0 || waitingProposals > 0 || visibleChatAsks.length > 0 || activeOffscreenCount > 0;
+          const showHead = !isOneDecide || deferred.length > 0 || waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0;
           if (!showHead) return null;
-          const showExtra = isOneDecide && (waitingProposals > 0 || visibleChatAsks.length > 0 || activeOffscreenCount > 0 || olderDeferredCount > 0);
+          const showExtra = isOneDecide && (waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0 || olderDeferredCount > 0);
+          const leadingPart = hasChatAsks ? `${prominent.length} logged` : `${prominent.length} shown`;
           const metaContent = showExtra
             ? decideCounts.total === null
-              ? `Oldest first · ${[`${prominent.length} shown`, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : "in view"}: ${[`${prominent.length} shown`, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+              ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : "in view"}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
             : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred"];
           return (
             <div className="boring-decision-section-head">

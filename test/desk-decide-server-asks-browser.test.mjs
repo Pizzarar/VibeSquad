@@ -276,8 +276,12 @@ test("idea-3561: Classic top-bar badge includes server chat asks and matches Dec
     assert.equal(state.timelineHits.length, 0, "Classic mode makes 0 transcript fetches");
     const pageCount = parseFirstInt(await page.getByTestId("one-decide-count").innerText());
     const navCount = parseFirstInt(await page.getByTestId("boring-decisions-nav").innerText());
+    const meta = (await page.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
+    const squadCount = (await page.getByTestId("boring-decision-squad-alpha").locator(".boring-decision-squad-count").innerText()).trim();
     assert.equal(pageCount, 4);
     assert.equal(navCount, 4, "Classic top-bar badge must equal Decide page count (4)");
+    assert.match(meta, /4 asks · 1 logged, 3 from chat/, `feed meta must not say 'shown'/'in chat' when chat asks are listed (got: ${meta})`);
+    assert.match(squadCount, /1 decision here \(3 total: 2 from chat\)/, `per-squad label must say 'from chat' (got: ${squadCount})`);
     await maybeShot(page, "desktop-classic-decide.png");
   });
 });
