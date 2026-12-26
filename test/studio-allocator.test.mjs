@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "../server/file-lock.mjs";
-import { createWork, getWork, holdHere, checkpointWork, readSchedulerState, setProjectPosture } from "../server/studio-scheduler.mjs";
+import { createWork, getWork, holdHere, checkpointWork, readSchedulerState, retireWork, setProjectPosture } from "../server/studio-scheduler.mjs";
 import { markWorkBlocked, unblockWork, markExploreEvidenceReady, recordOwnerReaction, recordWorkSpend,
   checkStudioSpawnGate, allocateSlots, setStudioCaps, studioSlots } from "../server/studio-allocator.mjs";
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
@@ -285,4 +285,32 @@ test("a hold and a revoked sibling grant drain both sets of runner RPCs outside 
   await holdHere({ workId: a.workId }, opts);
   assert.deepEqual(calls, ["cancel0", "update0", "archive0", "cancel1", "update1", "archive1"]);
   assert.deepEqual(readSchedulerState(opts).pending, {});
+});
+
+test("idea-3145: plain dispatch checks dependency eligibility and pending release before attaching legacy active work", async () => {
+  const opts = setup();
+  const dep = await create(opts, "a", { lane: "dep" });
+  const w = await create(opts, "a", { state: "active", dependencies: [dep.workId] });
+  const blocked = gate(opts, "a");
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.code, "DEPENDENCY_PENDING");
+  assert.equal(blocked.workId, undefined);
+
+  const roBlocked = gate(opts, "a", { role: "review", profile: "Review" });
+  assert.equal(roBlocked.allowed, false);
+  assert.equal(roBlocked.code, "DEPENDENCY_PENDING");
+  assert.equal(roBlocked.workId, undefined);
+
+  await retireWork(dep.workId, { outcome: "merged", verificationSha: "a".repeat(40) }, opts);
+  const allowed = gate(opts, "a");
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.workId, w.workId);
+
+  const state = readSchedulerState(opts);
+  state.pending.a = { id: "rel-1", project: "a", release: true, workId: w.workId };
+  writeFileSync(stateFile(opts), JSON.stringify(state));
+  const pending = gate(opts, "a");
+  assert.equal(pending.allowed, false);
+  assert.equal(pending.code, "RELEASE_PENDING");
+  assert.equal(pending.workId, undefined);
 });
