@@ -105,15 +105,15 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
-  throttledLiveAgentIds,
+  throttledSweepLiveAgentIds,
   throttledSweepLiveCwds,
   landOrDropReport,
   formatLandOrDrop,
   throttledHoldCwds,
   worktreeInUse,
   liveAgentCwds,
-  liveAgentIds,
   sweepLiveAgentCwds,
+  sweepLiveAgentIds,
   holdAgentCwds,
   cleanupProjectsFolder,
   resolveManagedWorktreeRoot,
@@ -4957,7 +4957,7 @@ function commandWorktree(flags) {
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
-        liveIds = liveAgentIds(agents);
+        liveIds = sweepLiveAgentIds(agents);
         // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
         wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
@@ -4982,7 +4982,7 @@ function commandWorktree(flags) {
     // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
     const scratchRoot = resolveManagedScratchRoot();
     const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
-    const refreshScratchIds = apply ? throttledLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
+    const refreshScratchIds = apply ? throttledSweepLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds: wtLiveCwds,
@@ -5031,7 +5031,7 @@ function commandWorktree(flags) {
           const agents = listRunnerAgentsSync({ requireComplete: true });
           if (agents.length) {
             remoteLiveCwds = liveAgentCwds(agents);
-            remoteLiveIds = liveAgentIds(agents);
+            remoteLiveIds = sweepLiveAgentIds(agents);
           }
         } catch {}
         const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds, liveAgentIds: remoteLiveIds });

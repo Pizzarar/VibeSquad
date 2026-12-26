@@ -737,3 +737,86 @@ test("Case (a) usedBy retains all live holders even when >20 live holders share 
   }
 });
 
+// ── idea-3793 follow-ups (M1, L1, L2, L3) ────────────────────────────────────────────────────────────────────────────
+
+test("idea-3793 M1: idleFinishedWorker no longer holds scratch folders forever (sweepScratch, autosweep disk-alarm, owner sweep), while active/young/lead/unfinished workers still protect", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const prevWt = process.env.VIBESQUAD_WORKTREES_DIR;
+  const prevSc = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = sanct;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevWt === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = prevWt;
+    if (prevSc === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevSc;
+  });
+
+  // Unarchived idle finished worker (10h idle > 6h default SWEEP_IDLE_WORKER_MS)
+  const finishedId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 10 * HOUR_MS });
+  // Must-stay-protected holders:
+  const youngIdleId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 1 * HOUR_MS });
+  const idleLeadId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", role: "lead", profile: "Lead - Claude", ageMs: 10 * HOUR_MS });
+  const lostId = writeRunnerAgent(t, { cwd: elsewhere, status: "lost", ageMs: 10 * HOUR_MS });
+
+  const scDirect = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-direct", agentId: finishedId });
+  const scAuto = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-auto", agentId: finishedId });
+  const scOwner = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner", agentId: finishedId });
+  const scYoung = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-young", agentId: youngIdleId });
+  const scLead = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-lead", agentId: idleLeadId });
+  const scLost = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-lost", agentId: lostId });
+
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+
+  // 1. Direct sweepScratch removes finished worker's scratch but keeps young idle, idle lead, and lost worker.
+  const direct = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    only: (rec) => ["u-m1-direct", "u-m1-young", "u-m1-lead", "u-m1-lost"].includes(rec.unit),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.equal(direct.results.find((r) => r.unit === "u-m1-direct")?.action, "removed", `idleFinishedWorker scratch must be removed: ${JSON.stringify(direct.results)}`);
+  assert.equal(existsSync(scDirect.path), false);
+  for (const [unit, sc] of [
+    ["u-m1-young", scYoung],
+    ["u-m1-lead", scLead],
+    ["u-m1-lost", scLost],
+  ]) {
+    assert.deepEqual(
+      [direct.results.find((r) => r.unit === unit)?.action, direct.results.find((r) => r.unit === unit)?.reason],
+      ["kept", "live-creator"],
+      `${unit} must remain protected`,
+    );
+    assert.equal(existsSync(sc.path), true);
+  }
+
+  // 2. Autosweep disk-alarm pass (forceScratch: true) removes u-m1-auto.
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => listRunnerAgentsSync({ requireComplete: true }),
+    readRoster: (o) => listRunnerAgentsSync(o),
+    log: () => {},
+  });
+  const autoRes = await sweep.tick({ forceScratch: true });
+  assert.equal(autoRes.scratch?.find((r) => r.unit === "u-m1-auto")?.action, "removed", `autosweep disk-alarm must remove finished worker scratch: ${JSON.stringify(autoRes.scratch)}`);
+  assert.equal(existsSync(scAuto.path), false);
+  assert.equal(existsSync(scYoung.path), true);
+  assert.equal(existsSync(scLead.path), true);
+  assert.equal(existsSync(scLost.path), true);
+
+  // 3. Owner sweep plans and removes u-m1-owner (through lockUnusedWorktree too).
+  // Re-create u-m1-owner if autosweep removed it (since forceScratch inspects every local record).
+  const scOwner2 = existsSync(scOwner.path) ? scOwner : setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner2", agentId: finishedId });
+  const plan = sweepOwnerProject({ project: "repo", approved: null, readRoster: (o) => listRunnerAgentsSync(o) });
+  const target = plan.targets.find((x) => x.path === scOwner2.path);
+  assert.ok(target, `owner sweep must target idleFinishedWorker scratch: ${JSON.stringify(plan.targets)}`);
+  const applied = sweepOwnerProject({ project: "repo", approved: [target], readRoster: (o) => listRunnerAgentsSync(o) });
+  assert.deepEqual(applied.outcomes, [{ path: scOwner2.path, action: "removed", reason: null }]);
+  assert.equal(existsSync(scOwner2.path), false);
+});
+

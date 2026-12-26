@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
-  listRepoWorktrees, liveAgentCwds, liveAgentIds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees, worktreeInUse,
+  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepLiveAgentIds, sweepMergedWorktrees, worktreeInUse,
 } from "./team-worktrees.mjs";
 import { assertManagedScratchPath, LOCAL_HOST, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
@@ -11,7 +11,7 @@ function rosterSnapshot(readRoster) {
   try {
     const agents = readRoster({ requireComplete: true });
     const live = liveAgentCwds(agents);
-    const liveIds = liveAgentIds(agents);
+    const liveIds = sweepLiveAgentIds(agents);
     const hold = holdAgentCwds(agents);
     // idea-3484: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch keeps `live`.
     const sweepLive = sweepLiveAgentCwds(agents);

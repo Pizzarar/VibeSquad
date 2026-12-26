@@ -28,13 +28,14 @@ import {
   defaultGit,
   detectDefaultBranch,
   listRepoWorktrees,
-  liveAgentIds,
   mergedStatus,
   normPath,
   removeTreeNoFollow,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
   sweepBases,
+  sweepIdleWorkerMs,
+  sweepLiveAgentIds,
   worktreeDirt,
 } from "./team-worktrees.mjs";
 import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
@@ -1030,7 +1031,7 @@ function trimUsedBy(ids, { now = Date.now(), max = SCRATCH_USED_BY_MAX } = {}) {
   try {
     const home = runnerHome();
     if (!isForbiddenRealHome(home)) {
-      live = new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+      live = new Set(sweepLiveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
     }
   } catch {
     live = null;
@@ -1105,6 +1106,7 @@ export function sweepScratch({
   guardRemoval = null,
   generatedRepos = [],
   worktreeRoot = resolveManagedWorktreeRoot(),
+  idleMs = sweepIdleWorkerMs(),
 } = {}) {
   const wtRootAbs = worktreeRoot ? resolve(worktreeRoot) : null;
   const assumeGone = !apply && dryRunGoneBranches instanceof Set ? dryRunGoneBranches : null;
@@ -1116,7 +1118,7 @@ export function sweepScratch({
     try {
       const home = runnerHome();
       if (isForbiddenRealHome(home)) return null;
-      return new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+      return new Set(sweepLiveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now, idleMs }));
     } catch {
       return null;
     }

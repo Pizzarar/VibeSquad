@@ -1258,11 +1258,20 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
 
 /**
  * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
- * idleFinishedWorker records. Holds (holdAgentCwds) and the scratch sweep keep the full live set.
+ * idleFinishedWorker records. Holds (holdAgentCwds) keep the full live set.
  */
 export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
   return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+}
+
+/**
+ * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records,
+ * reusing the same idleFinishedWorker rule as sweepLiveAgentCwds (idea-3484).
+ */
+export function sweepLiveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  return liveAgentIds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
 }
 
 /** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
@@ -1480,7 +1489,7 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
  * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
  * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
  */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds, pickIds = sweepLiveAgentIds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1500,7 +1509,7 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], a
     if ([wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) {
       reason = "live-cwd";
     } else if (alsoHoldAgentIds.length) {
-      const liveIds = new Set(liveAgentIds(agents, { now }));
+      const liveIds = new Set(pickIds(agents, { now }));
       if (alsoHoldAgentIds.some((id) => liveIds.has(id))) reason = "live-creator";
       else return { release };
     } else {
@@ -1947,6 +1956,11 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
 /** idea-2463: throttledLiveCwds for live/revivable agent IDs (scratch creator guard). */
 export function throttledLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => liveAgentIds(agents, { now: clock(), holdMs }) });
+}
+
+/** idea-3793: throttledLiveCwds for live agent IDs with the sweep's idleFinishedWorker rule (sweepLiveAgentIds). */
+export function throttledSweepLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => sweepLiveAgentIds(agents, { now: clock(), holdMs, idleMs }) });
 }
 
 /** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */

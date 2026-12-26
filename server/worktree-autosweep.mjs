@@ -35,16 +35,16 @@ import {
   discoverSanctuaryRepos,
   holdAgentCwds,
   liveAgentCwds,
-  liveAgentIds,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
   sweepBases,
   sweepMergedWorktrees,
   throttledHoldCwds,
-  throttledLiveAgentIds,
   throttledLiveCwds,
+  throttledSweepLiveAgentIds,
   throttledSweepLiveCwds,
   sweepLiveAgentCwds,
+  sweepLiveAgentIds,
   sweepIdleWorkerMs,
   worktreeInUse,
 } from "./team-worktrees.mjs";
@@ -205,11 +205,12 @@ export const AUTOSWEEP_HEAVY = {
           apply,
           liveCwds,
           liveAgentIds: liveIds,
+          idleMs,
           git,
           now,
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (completeRoster ? throttledLiveCwds(completeRoster) : () => null) : null,
-          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledLiveAgentIds(completeRoster) : () => null) : null,
+          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledSweepLiveAgentIds(completeRoster, { idleMs }) : () => null) : null,
           // forceScratch (disk alarm): inspect every local record; the per-unit judge keeps all .vs-keep / live-cwd / dirty / unmerged guards.
           only: (rec) => forceScratch || (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.
@@ -355,7 +356,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), liveAgentIds: liveAgentIds(agents, { now: now() }), worktreeLiveCwds: sweepLiveAgentCwds(agents, { now: now(), idleMs }), idleMs, holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), liveAgentIds: sweepLiveAgentIds(agents, { now: now(), idleMs }), worktreeLiveCwds: sweepLiveAgentCwds(agents, { now: now(), idleMs }), idleMs, holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
@@ -406,7 +407,7 @@ export function createWorktreeAutoSweep({
           fresh = await listAgents();
         } catch {}
         const remoteLiveCwds = Array.isArray(fresh) && fresh.length ? liveAgentCwds(fresh, { now: now() }) : null;
-        const remoteLiveIds = Array.isArray(fresh) && fresh.length ? liveAgentIds(fresh, { now: now() }) : null;
+        const remoteLiveIds = Array.isArray(fresh) && fresh.length ? sweepLiveAgentIds(fresh, { now: now(), idleMs }) : null;
         const remote = await sweepRemoteScratchPhase({
           candidates: res.scratch.remote,
           apply,
