@@ -14,6 +14,7 @@ import { sweepOwnerProject } from "../server/owner-action-sweep.mjs";
 import { acquireSweepLock } from "../server/team-worktrees.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
+import { prepareOwnerAction } from "../server/owner-actions.mjs";
 import { createReviewWaivers } from "../server/review-waiver.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -621,16 +622,20 @@ async function makeWaiverCard(args) {
 test("a review-waiver card uses the owner API and records the grant and both run audit rows", async () => {
   const args = { team, lane, branch: "desk/oa4-review", reason: "Independent families capped" };
   const preview = await makeWaiverCard(args);
-  const target = { ...args, scope: "branch", maxUses: 1, expiresInMs: 7 * 86_400_000 };
+  const target = { ...args, scope: "branch", maxUses: 1, expiresInMs: 24 * 3_600_000 };
   assert.deepEqual(preview.targets, [target]);
   assert.equal(preview.reviewerGate, "Tier A reviewer independence");
-  assert.equal(preview.expiresAfterMs, 7 * 86_400_000);
+  assert.equal(preview.expiresAfterMs, 24 * 3_600_000);
+  assert.equal(preview.maxUses, 1);
   assert.deepEqual(preview.existingGrants, []);
   const before = waiverGrantCalls;
   await request(waiverPath, 403, { headers: agent, body: args });
   await request(waiverPath, 403, { headers: agent });
   await request(previewPath(preview.cardId), 403, { headers: agent });
   await request("/owner-actions/run", 403, { headers: { ...agent, ...owner }, body: approval(preview) });
+  // Tampered previewHash is refused with 409 OWNER_ACTION_STALE.
+  const tamperedHash = preview.previewHash.replace(/^./, (c) => (c === "0" ? "1" : "0"));
+  assert.equal((await request("/owner-actions/run", 409, { body: { ...approval(preview), previewHash: tamperedHash } })).code, "OWNER_ACTION_STALE");
   assert.equal(waiverGrantCalls, before);
 
   const { result } = await runAction(preview, 200);
@@ -655,25 +660,25 @@ test("a review-waiver card uses the owner API and records the grant and both run
   assert.equal((await runAction(duplicate, 409)).code, "OWNER_ACTION_WAIVER_EXISTS");
   assert.deepEqual(readAudit(duplicate.cardId), []);
   await request(waiverPath, 200, { method: "DELETE", body: { id: grant.id } });
+  // Replayed approval with the same cardId + previewHash returns 404.
   await runAction(preview, 404);
   assert.equal(waiverGrantCalls, before + 1);
 });
 
-test("pending, reserved and revoked promise grants invalidate approval of the same slot", async () => {
-  const args = { team, lane, promiseRef: "proposal:oa4", branches: ["oa4/a", "oa4/b"], reason: "All independent families capped" };
+test("pending, reserved and revoked branch grants invalidate approval of the same slot", async () => {
+  const args = { team, lane, branch: "oa4/a", reason: "All independent families capped" };
   const preview = await makeWaiverCard(args);
-  const directArgs = { ...args, branches: ["oa4/earlier"] };
-  const grant = await request(waiverPath, 201, { body: directArgs });
+  const grant = await request(waiverPath, 201, { body: args });
   const before = waiverGrantCalls;
   const pending = await runAction(preview, 409);
   assert.equal(pending.code, "OWNER_ACTION_STALE");
   assert.notEqual(pending.preview.previewHash, preview.previewHash);
   assert.deepEqual(pending.preview.existingGrants.map(({ id, branches, status }) => ({ id, branches, status })), [
-    { id: grant.id, branches: directArgs.branches, status: "pending" },
+    { id: grant.id, branches: [args.branch], status: "pending" },
   ]);
 
-  const active = waiverBook.active({ ...args, branch: directArgs.branches[0] });
-  await waiverBook.reserve(active, { branch: directArgs.branches[0], base: "a", tip: "b", family: "codex", promiseRef: args.promiseRef });
+  const active = waiverBook.active(args);
+  await waiverBook.reserve(active, { branch: args.branch, base: "a", tip: "b", family: "codex" });
   const reserved = await runAction(pending.preview, 409);
   assert.equal(reserved.code, "OWNER_ACTION_STALE");
   assert.equal(reserved.preview.existingGrants[0].status, "reserved");
@@ -688,53 +693,92 @@ test("pending, reserved and revoked promise grants invalidate approval of the sa
 
   const { result } = await runAction(cleared.preview, 200);
   const { grants } = await request(waiverPath, 200);
-  assert.deepEqual(grants.find(({ id }) => id === result.grant.id).branches, args.branches);
+  assert.deepEqual(grants.find(({ id }) => id === result.grant.id).branches, [args.branch]);
+  await request(waiverPath, 200, { method: "DELETE", body: { id: result.grant.id } });
 });
 
-test("review-waiver cards reject implicit standing scopes, mixed targets and invalid limits", async () => {
+test("idea-3606: agent-proposed review-waiver cards refuse wider scopes, extra fields and expiry outside 1h-24h", async () => {
   const scope = { team, lane, reason: "Independent families capped" };
-  for (const args of [scope, { ...scope, promiseRef: "proposal:oa4" },
-    { ...scope, branch: "*" }, { ...scope, branch: "oa4", expires: waiverTime },
-    { ...scope, scope: "lane", branch: "oa4" }, { ...scope, scope: "lane", maxUses: 11 },
-    { ...scope, scope: "lane", expiresInMs: 3599999 }, { ...scope, scope: "lane", expiresInMs: 604800001 },
-    { ...scope, scope: "promise", promiseRef: "proposal:oa4", branch: "oa4" },
-    { ...scope, scope: "promise", promiseRef: "proposal:oa4", maxUses: 0 }, { ...scope, scope: "unknown" },
-    { ...scope, branches: ["oa4"] }, { ...scope, promiseRef: "proposal:oa4", branches: [] }]) {
-    await request("/vs-log", 400, { headers: agent, body: waiverBody(args) });
+  for (const args of [
+    scope,
+    { ...scope, branch: "*" },
+    { ...scope, branch: "oa4", expires: waiverTime },
+    { ...scope, scope: "lane" },
+    { ...scope, scope: "lane", branch: "oa4" },
+    { ...scope, scope: "branch", branch: "oa4" },
+    { ...scope, promiseRef: "proposal:oa4" },
+    { ...scope, scope: "promise", promiseRef: "proposal:oa4" },
+    { ...scope, promiseRef: "proposal:oa4", branches: ["oa4/a", "oa4/b"] },
+    { ...scope, branches: ["oa4"] },
+    { ...scope, branch: "oa4", maxUses: 1 },
+    { ...scope, branch: "oa4", maxUses: 2 },
+    { ...scope, branch: "oa4", expiresInMs: 3_599_999 },
+    { ...scope, branch: "oa4", expiresInMs: 24 * 3_600_000 + 1 },
+    { ...scope, branch: "oa4", expiresInMs: 48 * 3_600_000 },
+    { ...scope, branch: "oa4", expiresInMs: "3600000" },
+    { ...scope, branch: "oa4", expiresInMs: null },
+  ]) {
+    const res = await request("/vs-log", 400, { headers: agent, body: waiverBody(args) });
+    assert.match(res.error, /./);
   }
+  // Valid custom expiry within 1h-24h succeeds.
+  const preview = await makeWaiverCard({ ...scope, branch: "oa4-short", expiresInMs: 3_600_000 });
+  assert.equal(preview.expiresAfterMs, 3_600_000);
+  assert.equal(preview.maxUses, 1);
 });
 
-test("Decide binds standing scope, deadline and use cap to preview, approval and owner GET", async () => {
+test("idea-3606: owner-direct waiver route keeps wider lane/promise/multi-use/7d scopes", async () => {
   for (const target of [
     { scope: "lane", expiresInMs: 3_600_000, maxUses: 10 },
     { scope: "promise", promiseRef: "proposal:open" },
     { scope: "promise", promiseRef: "proposal:listed", branches: ["one", "two"], maxUses: 1 },
-    { scope: "branch", branch: "one", maxUses: 2, expiresInMs: 7_200_000 },
+    { scope: "branch", branch: "one", maxUses: 2, expiresInMs: 7 * 86_400_000 },
   ]) {
     const args = { team, lane, reason: "Independent families capped", ...target };
-    const expected = { expiresInMs: 604800000, maxUses: 3, ...args };
-    const preview = await makeWaiverCard(args);
-    assert.deepEqual(preview.targets, [expected]);
-    assert.equal(preview.expiresAfterMs, expected.expiresInMs);
-    assert.equal(preview.maxUses, expected.maxUses);
-    const { result } = await runAction(preview, 200);
+    const expected = { expiresInMs: 7 * 86_400_000, maxUses: 3, ...args };
+    const created = await request(waiverPath, 201, { body: args });
     const { grants } = await request(waiverPath, 200);
-    const grant = grants.find(g => g.id === result.grant.id);
+    const grant = grants.find(g => g.id === created.id);
     for (const [key, value] of Object.entries(expected)) assert.deepEqual(grant[key], value);
     assert.equal(grant.expires, waiverTime + expected.expiresInMs);
     assert.equal(grant.usesLeft, expected.maxUses);
-    if (target.scope === "promise" && !target.branches) {
-      assert.equal(grant.branches, undefined);
-      const duplicate = await makeWaiverCard({ ...args, branches: ["formerly-open"] });
-      assert.deepEqual(duplicate.existingGrants, [grant]);
-      assert.equal((await runAction(duplicate, 409)).code, "OWNER_ACTION_WAIVER_EXISTS");
-    }
     await request(waiverPath, 200, { method: "DELETE", body: { id: grant.id } });
   }
 });
 
+test("idea-3606: pre-existing wide waiver card in log never crashes /decisions and is refused on preview and run", async () => {
+  const legacyAction = {
+    verb: "review-waiver",
+    args: { team, lane, scope: "lane", reason: "Legacy wide card", expiresInMs: 7 * 86_400_000, maxUses: 3 },
+  };
+  const legacyEntry = {
+    ts: new Date().toISOString(),
+    agent: lead.id,
+    lane,
+    type: "needs-you",
+    text: "Legacy wide waiver card",
+    summary: "Legacy wide waiver card",
+    kind: "action",
+    action: legacyAction,
+  };
+  appendFileSync(teamLog, JSON.stringify(legacyEntry) + "\n");
+  const { items } = await request("/decisions", 200);
+  assert.ok(Array.isArray(items));
+  assert.equal(items.some((item) => item.ask === "Legacy wide waiver card"), false);
+  // Direct prepareOwnerAction also re-validates and refuses with 400 OWNER_ACTION_INVALID.
+  await assert.rejects(
+    prepareOwnerAction({ id: "ny-legacy-wide", squad: team, lane, action: legacyAction }, { caller: { kind: "owner" } }),
+    (err) => err.status === 400 && err.code === "OWNER_ACTION_INVALID",
+  );
+  // Preview and run endpoints refuse a pre-existing wide card id instead of granting.
+  const { logItemId } = await import("../server/decisions.mjs");
+  const legacyId = logItemId(team, legacyEntry);
+  await request(previewPath(legacyId), 404);
+  await request("/owner-actions/run", 404, { body: { cardId: legacyId, verb: "review-waiver", previewHash: "0".repeat(64) } });
+});
+
 test("a waiver card cannot request a grant in a different Squad", async () => {
-  const args = { team: "another", lane, scope: "lane", reason: "Capped" };
+  const args = { team: "another", lane, branch: "other-branch", reason: "Capped" };
   const { decisionId } = await request("/vs-log", 200, { headers: agent, body: waiverBody(args) });
   const before = waiverGrantCalls;
   await request(previewPath(decisionId), 400);

@@ -220,7 +220,7 @@ test("hard security invariant: button-only approvals are NEVER annotated and NEV
   const eWaiver = nyEntry(LEAD_UI.id, "ui", -600, "Approve review waiver for ui", {
     summary: "Approve review waiver for ui",
     kind: "action",
-    action: { verb: "review-waiver", args: { team: "alpha", lane: "ui", scope: "lane", reason: "emergency waiver", expiresInMs: 3600000, maxUses: 1 } },
+    action: { verb: "review-waiver", args: { team: "alpha", lane: "ui", branch: "ui-fix", reason: "emergency waiver", expiresInMs: 3600000 } },
   });
   const eSweep = nyEntry(LEAD_UI.id, "ui", -500, "Sweep stale worktrees", {
     summary: "Sweep stale worktrees",
