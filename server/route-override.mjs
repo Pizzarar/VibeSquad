@@ -1,7 +1,7 @@
 // H1 (PLAN_PER_ROLES_LADDER_1125 R1 fix, idea-974): the label that carries a caller's own provider/model on a role-name
 // spawn from spawn_worker (server/mcp/tools.mjs) to the spawn hook (server/hooks/agent-duties.ts). Kept light: tools.mjs
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
-import { UNASSIGNED_TEAM_ID } from "./identity.mjs";
+import { isRemovedLane, laneCodesForTeam, UNASSIGNED_TEAM_ID } from "./identity.mjs";
 import { routeProviderFamily } from "./stakes-ladder.mjs";
 import { lineageOfModel, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
@@ -244,7 +244,38 @@ export function reviewOverrideAuthMatches(text, caller, lane) {
 }
 
 /**
+ * Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
+ * Exact live lane id (case-insensitive) wins before alias, name or code; fails closed ("") when the team
+ * is missing/ambiguous, more than one live lane shares that id case-insensitively, the lane is removed,
+ * or the fallback lookup hits zero or multiple live lanes.
+ */
+export function canonicalOverrideLane(rawLane, teams, team) {
+  const q = String(rawLane ?? "").trim().replace(/^@+/, "").trim().toLowerCase();
+  if (!q || !Array.isArray(teams)) return "";
+  const teamLower = String(team ?? "").trim().toLowerCase();
+  const matches = teams.filter((t) => String(t?.id ?? "").trim().toLowerCase() === teamLower);
+  if (matches.length !== 1) return "";
+  const teamRec = matches[0];
+  const liveLanes = (teamRec.lanes || []).filter((l) => !isRemovedLane(l));
+  const idHits = liveLanes.filter((l) => String(l?.id ?? "").trim().toLowerCase() === q);
+  if (idHits.length === 1) return String(idHits[0]?.id ?? "").trim();
+  if (idHits.length > 1) return "";
+  const codes = laneCodesForTeam(teamRec);
+  const hits = liveLanes.filter((l) => {
+    if (Array.isArray(l?.aliases) && l.aliases.some((a) => String(a ?? "").trim().toLowerCase() === q)) return true;
+    if (String(l?.name ?? "").trim().toLowerCase() === q) return true;
+    const storedCode = String(l?.code ?? "").trim().toLowerCase();
+    const computedCode = l?.id != null ? String(codes[l.id] ?? "").trim().toLowerCase() : "";
+    return storedCode === q || computedCode === q;
+  });
+  if (hits.length !== 1) return "";
+  return String(hits[0]?.id ?? "").trim();
+}
+
+/**
  * Match either a caller-bound 15-min record or a standing lane-scoped window record (max 12h cap).
+ * idea-3666: caller-bound records must store the canonical lane id (issued via canonicalizeLane);
+ * `rec.lane` is never re-canonicalized at redeem time so a registry change within 15m cannot rebind it.
  * @param {string} text
  * @param {{ caller?: string, lane?: string, model?: string, issuedAt?: number, now?: number, canonicalizeLane?: (lane: string) => string }} [opts]
  * @returns {"" | "caller" | "window"}
@@ -261,8 +292,7 @@ export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = 
   const targetLane = canon(lane);
   if (!targetLane) return "";
   if ("caller" in rec) {
-    const recLane = canon(rec.lane);
-    if (!caller || !recLane || rec.caller !== caller || recLane !== targetLane) return "";
+    if (!caller || !REVIEW_OVERRIDE_ID.test(rec.lane) || rec.caller !== caller || rec.lane !== targetLane) return "";
     return now - issuedAt < REVIEW_DECISION_TTL_MS ? "caller" : "";
   }
   if (!reviewOverrideLaneMatches(rec.lanes, targetLane)) return "";
@@ -301,12 +331,16 @@ export function resolveOverrideUntil(raw, now = Date.now()) {
   return new Date(abs).toISOString();
 }
 
-/** `{caller, lane, note}` -> decision text. Throws on ids the parser would refuse; the note follows "; ". */
-export function formatReviewOverrideAuth({ caller, lane, note } = {}) {
+/** `{caller, lane, note, canonicalizeLane}` -> decision text. Canonicalizes lane at issue when provided; refuses raw `@code` handles. */
+export function formatReviewOverrideAuth({ caller, lane, note, canonicalizeLane } = {}) {
   const c = String(caller ?? "").trim();
-  const l = String(lane ?? "").trim();
+  let l = String(lane ?? "").trim();
   if (!REVIEW_OVERRIDE_ID.test(c)) throw new Error(`review-override-auth: invalid caller id "${c}"`);
-  if (!REVIEW_OVERRIDE_LANE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  if (typeof canonicalizeLane === "function") {
+    l = String(canonicalizeLane(l) ?? "").trim();
+    if (!l) throw new Error(`review-override-auth: lane "${String(lane ?? "").trim()}" could not be resolved to a unique live lane id`);
+  }
+  if (!REVIEW_OVERRIDE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
   const n = String(note ?? "").trim();
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
 }

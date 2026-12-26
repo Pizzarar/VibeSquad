@@ -11,6 +11,7 @@ import { closeSync, constants as fsc, lstatSync, mkdirSync, openSync, readdirSyn
 import { join } from "node:path";
 import { isLiveAgent, isLiveOverlordWinner, isRetiredAgent, loadTeamsRegistry } from "./identity.mjs";
 import { GRANT_REF_PREFIX, GRANT_TTL_MS, grantDir, markGrantDelivered, mintGrant } from "./review-override-grants.mjs";
+import { canonicalOverrideLane } from "./route-override.mjs";
 import { etClock } from "./spawn-streak.mjs";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -135,20 +136,24 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
     throw bad(403, "caller is not the Squad's unique live Overlord");
   }
   const targetCaller = String(body?.caller ?? "").trim();
-  const lane = String(body?.lane ?? "").trim();
+  const rawLane = String(body?.lane ?? "").trim();
   const rawBranch = body?.branch === undefined || body?.branch === null ? "" : String(body.branch).trim();
   const wording = typeof body?.wording === "string"
     ? body.wording.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").replace(/ {2,}/g, " ").trim()
     : "";
   if (!RN_ID_RE.test(targetCaller)) throw bad(400, "caller must be a valid agent id (rn-...)");
-  if (!ID_RE.test(lane)) throw bad(400, "lane must be a valid lane id");
+  if (!rawLane || !/^@?[A-Za-z0-9_-]{1,64}$/.test(rawLane)) throw bad(400, "lane must be a valid lane id");
   if (rawBranch && (rawBranch.length > MAX_BRANCH_CHARS || /[\u0000-\u001f\u007f]/.test(rawBranch))) throw bad(400, "branch must be a single-line string");
   if (!wording || wording.length > MAX_WORDING_CHARS) throw bad(400, "wording is required (max 2000 chars)");
   if (/^grants:/i.test(wording)) throw bad(400, "wording must not start with Grants:");
   const target = Array.isArray(agents) ? agents.find((a) => a?.id === targetCaller) : null;
   if (!target || !isLiveAgent(target) || isRetiredAgent(target)) throw bad(400, `target caller ${targetCaller} is not live`);
   const tLabels = agentLabels(target);
-  if (String(tLabels.team ?? "") !== team || String(tLabels.lane ?? "") !== lane) {
+  // idea-3666: canonicalize lane at issue and store the id so a registry change cannot rebind it.
+  const lane = Array.isArray(teams) ? canonicalOverrideLane(rawLane, teams, team) : (ID_RE.test(rawLane) ? rawLane : "");
+  if (!lane || !ID_RE.test(lane)) throw bad(400, `lane ${rawLane} is not a live unique lane in ${team}`);
+  const targetLane = Array.isArray(teams) ? canonicalOverrideLane(String(tLabels.lane ?? ""), teams, team) : String(tLabels.lane ?? "");
+  if (String(tLabels.team ?? "") !== team || targetLane !== lane) {
     throw bad(400, `target caller ${targetCaller} does not belong to ${team}/${lane}`);
   }
   const targetBranch = typeof tLabels.branch === "string" ? tLabels.branch.trim() : "";
