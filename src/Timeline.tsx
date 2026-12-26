@@ -54,7 +54,7 @@ import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } fro
 import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
-import { refreshDecisions, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
+import { refreshDecisions, useDecisionKnown, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { ChatReviewWaiverCard, ChatReviewWaiverReadOnly, extractWaiverCardIds, indexOpenWaiverDecisions, type RetainedWaiverOutcome } from "./ChatReviewWaiverCard";
 import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
@@ -3341,6 +3341,7 @@ export function Timeline({
   });
   const dismissed = useSyncExternalStore(subscribeDismissed, dismissedVersion);
   const openDecisions = useOpenDecisions();
+  const decisionsKnown = useDecisionKnown();
   const proposalTeam = findPinForAgent(agentId)?.squad.id;
   const slots = useMemo(() => indexProposalSlots(proposalTeam ? shown.flatMap(row => {
     if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return [];
@@ -3369,11 +3370,14 @@ export function Timeline({
   useEffect(() => {
     if (canDecide && hasCandidateWaiverId) void refreshDecisions();
   }, [canDecide, hasCandidateWaiverId, scopeKey]);
+  const liveWaiverMap = useMemo(
+    () => (canDecide ? indexOpenWaiverDecisions(openDecisions, proposalTeam) : new Map<string, DecisionItem>()),
+    [canDecide, openDecisions, proposalTeam],
+  );
   const waiverByEntry = useMemo(() => {
     const out = new Map<Entry, DecisionItem[]>();
     if (!canDecide) return out;
-    const live = indexOpenWaiverDecisions(openDecisions, proposalTeam);
-    if (live.size === 0 && retainedWaivers.size === 0) return out;
+    if (liveWaiverMap.size === 0 && retainedWaivers.size === 0) return out;
     const claimed = new Set<string>();
     for (const row of shown) {
       if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
@@ -3385,7 +3389,7 @@ export function Timeline({
       const ids = extractWaiverCardIds(text);
       for (const id of ids) {
         if (claimed.has(id)) continue;
-        const item = live.get(id) ?? retainedWaivers.get(id)?.item;
+        const item = liveWaiverMap.get(id) ?? retainedWaivers.get(id)?.item;
         if (!item) continue;
         claimed.add(id);
         const list = out.get(row.entry) ?? [];
@@ -3861,6 +3865,8 @@ export function Timeline({
             item={item}
             phoneChat={phoneChat}
             outcome={retainedWaivers.get(item.id)?.outcome}
+            stillOpen={liveWaiverMap.has(item.id)}
+            decisionsKnown={decisionsKnown}
             onRevealResult={() => {
               pinned.current = false;
               setIsPinned((p) => (p ? false : p));
@@ -3870,6 +3876,14 @@ export function Timeline({
                 const baseMap = prev.scope === scopeKey ? prev.map : new Map<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>();
                 const next = new Map(baseMap);
                 next.set(item.id, { item, outcome });
+                return { scope: scopeKey, map: next };
+              });
+            }}
+            onClearOutcome={() => {
+              setRetainedWaiversState((prev) => {
+                if (prev.scope !== scopeKey || !prev.map.has(item.id)) return prev;
+                const next = new Map(prev.map);
+                next.delete(item.id);
                 return { scope: scopeKey, map: next };
               });
             }}

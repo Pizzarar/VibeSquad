@@ -53,6 +53,6 @@ export const reviewWaiverAction = {
 
   async run([target], _args, context) {
     const grant = await ownerReviewWaiver("POST", { ...context, readInput: () => target });
-    return { grant: { id: grant.id, expires: grant.expires } };
+    return { grant: { id: grant.id, expires: grant.expires, maxUses: grant.maxUses } };
   },
 };

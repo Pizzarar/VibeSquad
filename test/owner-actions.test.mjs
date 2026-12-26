@@ -639,6 +639,7 @@ test("a review-waiver card uses the owner API and records the grant and both run
 
   const { result } = await runAction(preview, 200);
   assert.equal(result.grant.expires, waiverTime + preview.expiresAfterMs);
+  assert.equal(result.grant.maxUses, 1);
   const { grants } = await request(waiverPath, 200);
   const grant = grants.find(({ id }) => id === result.grant.id);
   assert.deepEqual(grant, {
