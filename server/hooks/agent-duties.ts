@@ -1671,6 +1671,7 @@ export function buildReviewMediumsCard(input: {
   workerText: string;
   workerLabels?: Labels;
   reviewerId: string;
+  repoRoots?: string[];
 }): ReviewMediumsCardSpec | null {
   if (!input.verdict) return null;
   const parsed = entryVerdict({ type: "done", verdict: input.verdict });
@@ -3504,15 +3505,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       workerLabels?: Labels;
       verdict: LogEntry["verdict"] | null | undefined;
       workerText: string;
+      workerCwd?: string;
     }): Promise<{ ok: boolean; skipped?: boolean; replayed?: boolean; error?: string }> => {
-      const spec = buildReviewMediumsCard({
-        verdict: args.verdict,
-        workerText: args.workerText,
-        workerLabels: args.workerLabels,
-        reviewerId: args.workerId,
-      });
-      if (!spec) return { ok: true, skipped: true };
+      let branchForLog = String(
+        args.workerLabels?.["vs.review-branch"] || args.workerLabels?.branch || args.workerLabels?.unit || "",
+      ).trim() || "unknown";
       try {
+        const spec = buildReviewMediumsCard({
+          verdict: args.verdict,
+          workerText: args.workerText,
+          workerLabels: args.workerLabels,
+          reviewerId: args.workerId,
+          repoRoots: args.workerCwd ? [args.workerCwd] : undefined,
+        });
+        if (!spec) return { ok: true, skipped: true };
+        branchForLog = spec.meta.branch;
         const add = deps.queueInboxCard
           ?? ((body: any, scope: any) => addInboxCardsAsync({ ...body, baseHome: baseDir() }, REPO_ROOT, scope));
         const res = await add(
@@ -3537,13 +3544,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return { ok: true, replayed: Boolean(res?.replayed) };
       } catch (err) {
         const errMsg = String((err as any)?.message ?? err).slice(0, 160);
-        log(`review mediums inbox card failed for ${args.workerId} (${spec.meta.branch}): ${errMsg}`);
+        log(`review mediums inbox card failed for ${args.workerId} (${branchForLog}): ${errMsg}`);
         try {
           appendLog(args.teamId, {
             agent: "plugin",
             lane: args.lane,
             type: "blocker",
-            text: `FAIL: failed to file review mediums inbox card for ${spec.meta.branch} (${args.workerId}): ${errMsg}`,
+            text: `Review mediums inbox card write error for ${branchForLog} (${args.workerId}): ${errMsg}`,
             refs: [args.workerId],
           });
         } catch (logErr) {
@@ -6984,7 +6991,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const isRev = isReviewerAgent(workerDesc);
       const text = formatInlineDigest(entry.rawLast, workerDesc, isRev ? { includeFindings: true } : undefined);
       if (!text) return;
-      const verdict = isRev ? attestedVerdict({ worker: workerDesc, workerText: entry.rawLast }) : null;
+      // H1: context-resume fallback runs on an unfinished wrap-up (`CONTINUE:`), so never record a PASS verdict
+      // or file a Mediums card here. Recording a FAIL is fine.
+      const rawVerdict = isRev ? attestedVerdict({ worker: workerDesc, workerText: entry.rawLast }) : null;
+      const verdict = rawVerdict && entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL" ? rawVerdict : null;
       const teamId = teamIdOf(entry.where.team, currentTeams());
       try {
         appendLog(teamId, {
@@ -6995,16 +7005,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           refs: [entry.deadId],
           ...(verdict ? { verdict } : {}),
         }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
-        if (verdict) {
-          void queueReviewMediumsCard({
-            teamId,
-            lane: entry.where.lane,
-            workerId: entry.deadId,
-            workerLabels: entry.labels,
-            verdict,
-            workerText: entry.rawLast,
-          });
-        }
         if (tid) persistDigestedTurn(entry.deadId, tid);
       } catch (e) {
         log(`context-resume fallback digest failed for ${entry.deadId}: ${e}`);

@@ -44,6 +44,7 @@ writeFileSync(path.join(VS_ROOT, "teams.json"), teamsJson, "utf8");
 const { createRunnerHookHost } = await import("../server/backend/runner-hooks.mjs");
 const { readInboxCards } = await import("../server/inbox.mjs");
 const {
+  CONTEXT_RESUME_PENDING_FILE,
   REVIEW_FINDINGS_MAX,
   appendLog,
   buildReviewMediumsCard,
@@ -52,7 +53,7 @@ const {
   formatInlineDigest,
   reviewMediumCardRequestId,
 } = await import("../server/hooks/agent-duties.ts");
-const { attestedVerdict, entryVerdict } = await import("../server/verdict.mjs");
+const { attestedVerdict, entryVerdict, latestRecordedVerdict, recordedVerdictsForTip } = await import("../server/verdict.mjs");
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/review-audit/${name}.txt`, import.meta.url), "utf8");
 const LOG = path.join(VS_HOME, "teams", "vibesquad", "log.jsonl");
@@ -479,4 +480,115 @@ test("Point 3: wake message to the lead stays short for a multi-line review done
   } finally {
     host.dispose();
   }
+});
+
+// --- H1: writeArchivedContextDigest must never record PASS or file a Mediums card on CONTINUE wrap-up ---
+
+test("H1: context-resume fallback never records PASS or files a Mediums card for PASS + CONTINUE, but still records FAIL", async () => {
+  clearTeamLog();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const passTip = "1111111111111111111111111111111111111111";
+  const failTip = "2222222222222222222222222222222222222222";
+  const passRevId = "rn-rev-h1-pass";
+  const failRevId = "rn-rev-h1-fail";
+
+  const passWrap = [
+    `PASS 0/1/0 ${passTip}`,
+    "",
+    "Findings:",
+    "- M1 [state] server/foo.mjs:10 needs cleanup",
+    "",
+    "CONTINUE: run the tests",
+  ].join("\n");
+  const failWrap = [
+    `FAIL 1/0/0 ${failTip}`,
+    "",
+    "Findings:",
+    "- H1 [auth] server/auth.mjs:42 missing check",
+    "",
+    "CONTINUE: finish remaining files",
+  ].join("\n");
+
+  const mkPending = (deadId, rawLast, tip, branch) => ({
+    deadId,
+    title: `Bug805 · review ${branch}`,
+    cwd: CWD,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    profileName: "Review",
+    fromProvider: "antigravity-cli",
+    fromModel: "gemini-4-pro",
+    modeId: "bypassPermissions",
+    thinkingOptionId: "medium",
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      job: "review",
+      profile: "Review",
+      "vs.model": "gemini-4-pro",
+      "vs.review-branch": branch,
+      "vs.review-tip": tip,
+      "vs.parent": "lead-1",
+    },
+    depth: 0,
+    nextStep: "run the tests",
+    rawLast,
+    originalPrompt: "Review the branch.",
+    createdAt: Date.now(),
+  });
+
+  const cardsBefore = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const f = makeFakeBackend({ reviewerId: passRevId, reviewerText: passWrap });
+  f.agents.get(passRevId).archivedAt = new Date().toISOString();
+  f.agents.set(failRevId, {
+    ...f.agents.get(passRevId),
+    id: failRevId,
+    title: "Bug805 · review h1-fail",
+    archivedAt: new Date().toISOString(),
+    labels: {
+      ...f.agents.get(passRevId).labels,
+      "vs.review-branch": "bug-h1-fail",
+      "vs.review-tip": failTip,
+    },
+  });
+
+  writeFileSync(
+    pendingPath,
+    JSON.stringify({
+      [passRevId]: mkPending(passRevId, passWrap, passTip, "bug-h1-pass"),
+      [failRevId]: mkPending(failRevId, failWrap, failTip, "bug-h1-fail"),
+    }),
+    "utf8",
+  );
+
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host.dispose.recoverPendingContextResumes();
+  } finally {
+    host.dispose();
+  }
+
+  const logEntries = readTeamLog();
+  const passDone = logEntries.find((e) => e.type === "done" && e.agent === passRevId);
+  assert.ok(passDone, "fallback still writes a done log entry for the PASS+CONTINUE wrap-up");
+  assert.equal(passDone.verdict, undefined, "PASS+CONTINUE wrap-up must NOT record a verdict");
+  assert.equal(entryVerdict(passDone), null, "entryVerdict must be null for PASS+CONTINUE fallback");
+  assert.deepEqual(
+    recordedVerdictsForTip(logEntries, passTip),
+    [],
+    "recordedVerdictsForTip must not count PASS+CONTINUE fallback",
+  );
+  assert.equal(
+    latestRecordedVerdict(logEntries, passTip),
+    null,
+    "vs verdict (latestRecordedVerdict) must not count PASS+CONTINUE fallback",
+  );
+
+  const cardsAfter = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  assert.equal(cardsAfter, cardsBefore, "PASS+CONTINUE fallback must NOT file a Mediums inbox card");
+
+  const failDone = logEntries.find((e) => e.type === "done" && e.agent === failRevId);
+  assert.ok(failDone, "fallback writes a done log entry for the FAIL+CONTINUE wrap-up");
+  assert.equal(entryVerdict(failDone)?.verdict, "FAIL", "recording a FAIL on context-resume fallback is fine");
+  assert.equal(recordedVerdictsForTip(logEntries, failTip).length, 1, "FAIL verdict is still counted");
 });
