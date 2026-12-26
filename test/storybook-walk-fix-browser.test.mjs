@@ -529,8 +529,8 @@ test("sb-walk-and-fix desktop 1280: all breaks visible, fix inline, switch prese
 
       // Test switch-to-review-copy preserves picked value:
       // Switch dropdown back to game branch (origin/main), open Fix it, pick "iron_bolt", click Save
-      await page.getByTestId("sb-ref-select").selectOption("origin/main");
-      await page.waitForFunction(() => document.querySelector('[data-testid="sb-ref-select"]')?.value === "origin/main");
+      await page.getByTestId("sb-mock-ref-select").selectOption("origin/main");
+      await page.waitForFunction(() => document.querySelector('[data-testid="sb-mock-ref-select"]')?.value === "origin/main");
       await page.getByTestId("sb-mock-break-row").nth(0).getByTestId("sb-mock-fix-btn").click();
       const form2 = page.getByTestId("sb-break-fix-form");
       await form2.getByTestId("sb-break-fix-select").selectOption("iron_bolt");

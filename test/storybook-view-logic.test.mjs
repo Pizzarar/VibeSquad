@@ -1006,4 +1006,18 @@ describe("V2 Home + findings split", () => {
     assert.match(css, /\.sb-ref-row\s*\{[^}]*display:\s*none/s, "desktop hides phone ref row");
     assert.match(css, /@media\s*\(max-width:\s*600px\)[\s\S]*?\.sb-ref-row\s*\{[^}]*display:\s*flex/s, "phone shows ref row");
   });
+
+  test("sb-freshness-residuals: unique ref-select testids, phone full-width 44px select, wrapping long-ref caption, desktop subbar rules", () => {
+    const view = readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../src/storybook.css", import.meta.url), "utf8");
+    const exactRefSelectMatches = view.match(/data-testid="sb-ref-select"/g) ?? [];
+    assert.equal(exactRefSelectMatches.length, 1, "classic header has the sole data-testid=\"sb-ref-select\"");
+    assert.equal((view.match(/data-testid="sb-mock-ref-select"/g) ?? []).length, 1, "final-mock subbar uses distinct sb-mock-ref-select");
+    assert.equal((view.match(/data-testid="sb-ref-select-mobile"/g) ?? []).length, 1, "phone row keeps distinct sb-ref-select-mobile");
+    assert.ok(view.includes('data-testid="sb-mock-ref-full"'), "final-mock renders full ref caption for long labels on phone");
+    assert.ok(view.includes('data-testid="sb-ref-full-mobile"'), "classic phone row renders full ref caption for long labels");
+    assert.match(css, /\.sb-ref-row\s+\.sb-ref-select\s*\{[^}]*flex:\s*1\s+1\s+100%[^}]*min-height:\s*44px/s, "classic phone ref select spans full row at 44px");
+    assert.match(css, /html\[data-skin="final-mock"\]\s+\.sb-mock-subbar\s+\.sb-mock-ref-select\s*\{[^}]*flex:\s*1\s+1\s+100%[^}]*min-height:\s*44px/s, "mock phone ref select spans full row at 44px with higher specificity than base");
+    assert.match(css, /html\[data-skin="final-mock"\]\s+\.shell-v2-station-subbar-slot\s+\.sb-mock-subbar\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s, "mock subbar wraps instead of clipping summary at 1920px");
+  });
 });

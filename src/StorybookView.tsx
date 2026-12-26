@@ -2287,6 +2287,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const isReviewRef = Boolean(freshness?.isReviewBranch);
   const activeRefIsReview = activeRefValue.startsWith("storybook/review-");
   const showRefSelect = availableRefs.length > 1;
+  const activeRefLabel = refDisplayLabel(activeRefValue, defaultRef);
+  const showFullRefCaption = showRefSelect && activeRefLabel.length > 34;
   const refSelectTitle = activeRefValue
     ? `${activeRefValue}${activeRefIsReview ? " (your review copy: edits go here, not the game)" : ""} — switch Storybook branch`
     : "Switch between the game branch (read-only) and your local review copy";
@@ -2908,7 +2910,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           {showRefSelect && (
             <select
               className="sb-ref-select sb-mock-ref-select"
-              data-testid="sb-ref-select"
+              data-testid="sb-mock-ref-select"
               aria-label="Storybook branch"
               aria-busy={isLoading || undefined}
               title={refSelectTitle}
@@ -2919,6 +2921,11 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
                 <option key={r} value={r} title={r}>{refDisplayLabel(r, defaultRef)}</option>
               ))}
             </select>
+          )}
+          {showFullRefCaption && (
+            <span className="sb-ref-full sb-mock-ref-full" data-testid="sb-mock-ref-full" title={activeRefValue}>
+              {activeRefLabel}
+            </span>
           )}
           {snap && isReviewRef && (
             <span
@@ -3106,6 +3113,11 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
                 <option key={r} value={r} title={r}>{refDisplayLabel(r, defaultRef)}</option>
               ))}
             </select>
+          )}
+          {showFullRefCaption && (
+            <span className="sb-ref-full" data-testid="sb-ref-full-mobile" title={activeRefValue}>
+              {activeRefLabel}
+            </span>
           )}
           {snap && freshness && (
             <span

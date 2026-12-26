@@ -891,7 +891,7 @@ test("regressions A & F: add in one arc then move in another shows one banner; P
   try {
     await openStorybookQuests(page, false);
     // Load the existing review copy via ref selector so edits operate directly on it.
-    await page.getByTestId("sb-ref-select").selectOption(REVIEW_BRANCH);
+    await page.getByTestId("sb-mock-ref-select").selectOption(REVIEW_BRANCH);
     await page.getByTestId("sb-arc-medic").waitFor();
     await page.getByTestId("sb-arc-step-night_signal").waitFor();
 
