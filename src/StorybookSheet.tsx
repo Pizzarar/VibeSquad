@@ -461,7 +461,7 @@ function RenameCharacterForm({
     }
     const idChanged = nid !== id;
     const nameChanged = nm !== initialName;
-    const descChanged = desc !== initialDesc;
+    const descChanged = desc !== initialDesc.trim();
     if (!idChanged && !nameChanged && !descChanged) {
       setLocalErr("Make a change before saving.");
       return;

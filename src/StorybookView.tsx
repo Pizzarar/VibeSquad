@@ -543,7 +543,7 @@ function Characters({ idx, findings, sel, setSel, renderChip, onReview, progress
             )}
             <div ref={sheetRef} className="sb-cast-sheet" data-testid="sb-cast-sheet">
               <AuthorResultBanner m={marks} match={(slot) => Boolean(slot && slot.startsWith("char:") && slot !== (ch ? `char:${ch.id}` : ""))} />
-              {ch && <CharacterSheet ch={ch} idx={idx} findings={findings} renderChip={renderChip} onReview={onReview} marks={marks}
+              {ch && <CharacterSheet key={`${ch.kind}:${ch.id}`} ch={ch} idx={idx} findings={findings} renderChip={renderChip} onReview={onReview} marks={marks}
                 progress={progress?.entities[ch.id] ?? null}
                 onProgress={onProgressEntity ? (st) => onProgressEntity(ch.id, ch.speaker, st) : undefined} />}
             </div>

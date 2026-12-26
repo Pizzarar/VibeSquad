@@ -845,8 +845,9 @@ function deepEqualJson(a, b) {
   const ak = Object.keys(a);
   const bk = Object.keys(b);
   if (ak.length !== bk.length) return false;
-  for (const k of ak) {
-    if (!Object.hasOwn(b, k)) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i];
+    if (k !== bk[i]) return false;
     if (!deepEqualJson(a[k], b[k])) return false;
   }
   return true;

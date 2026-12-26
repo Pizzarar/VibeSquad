@@ -680,11 +680,20 @@ test("json-span rename-key and swap-keys preserve untouched bytes, floats, escap
   assert.deepEqual(changedLineNumbers(raw, renamed), [5]);
   assert.equal(renamed.endsWith("\n"), false);
 
-  const swapped = applyJsonEdits(raw, [{ op: "swap-keys", path: ["items"], keyA: "alpha", keyB: "beta" }]);
+  const expectedSwapped = JSON.parse(raw);
+  expectedSwapped.items = { beta: 2.0, alpha: expectedSwapped.items.alpha, gamma: expectedSwapped.items.gamma };
+  const swapped = applyJsonEdits(raw, [{ op: "swap-keys", path: ["items"], keyA: "alpha", keyB: "beta" }], expectedSwapped);
   assert.ok(swapped.includes('\t"keep": 1.0,\r\n'));
   assert.ok(swapped.includes('\t\t"beta": 2.0,\r\n\t\t"alpha": "caf\\u00e9",\r\n'));
   assert.ok(swapped.includes('\t\t"gamma": { "n": 3.0 }'));
   assert.deepEqual(Object.keys(JSON.parse(swapped).items), ["beta", "alpha", "gamma"]);
+
+  // deepEqualJson checks object own-key order so a mismatched swap-keys order is rejected.
+  const wrongOrder = JSON.parse(raw);
+  assert.throws(
+    () => applyJsonEdits(raw, [{ op: "swap-keys", path: ["items"], keyA: "alpha", keyB: "beta" }], wrongOrder),
+    (e) => e instanceof JsonSpanError && /did not match/i.test(e.message),
+  );
 
   // Reject duplicate target, missing key, forbidden key, and non-object target.
   assert.throws(

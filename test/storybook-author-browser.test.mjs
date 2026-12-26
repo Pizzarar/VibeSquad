@@ -1013,9 +1013,22 @@ test("sb-author-cast-more: Cast controls for character move/rename/remove and li
     await page.getByTestId("sb-author-undo").click();
     await page.waitForFunction(() => /Undone: updated character/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
 
-    // Switch to Broker (relation lines start with greeting, wary) -> reorder line -> undo.
+    // Switching characters while Rename is open resets the form cleanly (no stale draft leak).
+    await page.getByTestId("sb-author-rename-char-toggle").click();
+    const draftForm = page.getByTestId("sb-author-rename-char-form");
+    await draftForm.getByLabel("New display name").fill("Stale Medic Draft");
+    await draftForm.getByLabel("New description").fill("Wrong description.");
     await page.getByTestId("sb-cast-traders").getByRole("tab", { name: /Broker/ }).click();
     await page.getByTestId("sb-sheet-character-trader:broker").waitFor();
+    await page.getByTestId("sb-author-rename-char-form").waitFor({ state: "hidden" });
+    await page.getByTestId("sb-author-rename-char-toggle").click();
+    const brokerRenameForm = page.getByTestId("sb-author-rename-char-form");
+    assert.equal(await brokerRenameForm.getByLabel("New display name").inputValue(), "Broker");
+    assert.equal(await brokerRenameForm.getByLabel("New description").inputValue(), "Pier-side quartermaster.");
+    await brokerRenameForm.getByRole("button", { name: "Cancel" }).click();
+    await brokerRenameForm.waitFor({ state: "hidden" });
+
+    // Switch to Broker (already selected; relation lines start with greeting, wary) -> reorder line -> undo.
     const brokerKeysBefore = Object.keys(JSON.parse(fs.readFileSync(wtRelPath(), "utf8")).traders.broker.lines);
     assert.deepEqual(brokerKeysBefore.slice(0, 2), ["greeting", "wary"]);
     await page.getByTestId("sb-author-move-line-down-rel:broker:greeting").click();

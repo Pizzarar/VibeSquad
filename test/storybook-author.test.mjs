@@ -1537,3 +1537,126 @@ test("sb-author-cast-more: line rename and line move (reorder + transfer between
     fake.cleanup();
   }
 }));
+
+test("sb-author-cast-more: findTraderReferences blocks remove and ID rename on empty/rivals-only relations, empty questline, and quest_req stock rows", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo(FILES);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout" });
+
+    const commitFile = (rel, obj, msg) => {
+      fs.writeFileSync(path.join(wt, rel), JSON.stringify(obj, null, 2) + "\n");
+      git(wt, "add", rel);
+      git(wt, "commit", "-q", "-m", msg);
+    };
+    const readWt = (rel) => JSON.parse(fs.readFileSync(path.join(wt, rel), "utf8"));
+    const assertBlocked = async (label, pattern) => {
+      await assert.rejects(
+        api.mutate({ action: "character-remove", kind: "trader", id: "scout" }),
+        (e) => e.status === 409 && pattern.test(e.message),
+        `${label}: remove should be blocked`,
+      );
+      await assert.rejects(
+        api.mutate({ action: "character-rename", kind: "trader", id: "scout", newId: "lookout" }),
+        (e) => e.status === 409 && pattern.test(e.message),
+        `${label}: ID rename should be blocked`,
+      );
+    };
+
+    // 1. Rivals-only relation entry
+    const relBase = readWt("data/trader_relations.json");
+    commitFile("data/trader_relations.json", { ...relBase, traders: { ...relBase.traders, scout: { rivals: ["doc"], lines: {} } } }, "rivals-only rel");
+    await assertBlocked("rivals-only relation", /relation entry with 1 rival/i);
+
+    // 2. Empty relation entry { rivals: [], lines: {} }
+    commitFile("data/trader_relations.json", { ...relBase, traders: { ...relBase.traders, scout: { rivals: [], lines: {} } } }, "empty rel");
+    await assertBlocked("empty relation", /relation entry "scout"/i);
+    commitFile("data/trader_relations.json", relBase, "restore rel");
+
+    // 3. Empty questline key { steps: [] }
+    const qlBase = readWt("data/questlines.json");
+    commitFile("data/questlines.json", { ...qlBase, questlines: { ...qlBase.questlines, scout: { steps: [] } } }, "empty questline");
+    await assertBlocked("empty questline", /questline entry "scout"/i);
+    commitFile("data/questlines.json", qlBase, "restore questline");
+
+    // 4. quest_req in static_stock
+    const trBase = readWt("data/traders.json");
+    commitFile(
+      "data/traders.json",
+      {
+        ...trBase,
+        traders: {
+          ...trBase.traders,
+          popper: {
+            ...trBase.traders.popper,
+            static_stock: [...trBase.traders.popper.static_stock, { item_id: "compass", cost: 40, quest_req: "scout" }],
+          },
+        },
+      },
+      "static_stock quest_req",
+    );
+    await assertBlocked("static_stock quest_req", /stock row "compass" on "popper" \(quest_req\)/i);
+
+    // 5. quest_req in rotating_pool
+    commitFile(
+      "data/traders.json",
+      {
+        ...trBase,
+        traders: {
+          ...trBase.traders,
+          popper: {
+            ...trBase.traders.popper,
+            rotating_pool: [{ item_id: "flare", cost: 25, quest_req: "scout" }],
+          },
+        },
+      },
+      "rotating_pool quest_req",
+    );
+    await assertBlocked("rotating_pool quest_req", /stock row "flare" on "popper" \(quest_req\)/i);
+
+    // Restoring traders.json unblocks removal.
+    commitFile("data/traders.json", trBase, "restore traders");
+    await api.mutate({ action: "character-remove", kind: "trader", id: "scout" });
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-cast-more: line-move fails closed (409) when destination lines is a non-object, initializes missing lines", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo(FILES);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout" });
+
+    const relPath = path.join(wt, "data/trader_relations.json");
+    const relBase = JSON.parse(fs.readFileSync(relPath, "utf8"));
+    for (const badLines of [null, [], "invalid"]) {
+      const next = { ...relBase, traders: { ...relBase.traders, scout: { rivals: [], lines: badLines } } };
+      const raw = JSON.stringify(next, null, 2) + "\n";
+      fs.writeFileSync(relPath, raw);
+      git(wt, "add", "data/trader_relations.json");
+      git(wt, "commit", "-q", "-m", `bad lines ${JSON.stringify(badLines)}`);
+      await assert.rejects(
+        api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout" }),
+        (e) => e.status === 409 && /lines for "scout" are invalid/i.test(e.message),
+      );
+      assert.equal(fs.readFileSync(relPath, "utf8"), raw, "file must remain unchanged on 409");
+    }
+
+    // Omitted lines property is still valid and initialized to {}.
+    const noLines = { ...relBase, traders: { ...relBase.traders, scout: { rivals: [] } } };
+    fs.writeFileSync(relPath, JSON.stringify(noLines, null, 2) + "\n");
+    git(wt, "add", "data/trader_relations.json");
+    git(wt, "commit", "-q", "-m", "omitted lines");
+    await api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout" });
+    const after = JSON.parse(fs.readFileSync(relPath, "utf8")).traders;
+    assert.equal(Object.hasOwn(after.popper.lines, "wary"), false);
+    assert.equal(after.scout.lines.wary, "Popper doesn't look up from his press.");
+  } finally {
+    fake.cleanup();
+  }
+}));

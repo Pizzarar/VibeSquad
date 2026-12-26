@@ -894,30 +894,60 @@ function readContractEntries(contractsDoc) {
 function findTraderReferences(wt, traderId) {
   const hits = [];
   const questDoc = readOptionalJsonSafe(wt, DATA_FILES.questlines);
-  const chain = questDoc?.questlines && typeof questDoc.questlines === "object" && Object.hasOwn(questDoc.questlines, traderId)
-    ? questDoc.questlines[traderId]
-    : null;
-  const stepCount = Array.isArray(chain?.steps) ? chain.steps.length : 0;
-  if (stepCount > 0) {
-    hits.push(`${stepCount} quest step${stepCount === 1 ? "" : "s"}`);
+  if (
+    questDoc?.questlines
+    && typeof questDoc.questlines === "object"
+    && !Array.isArray(questDoc.questlines)
+    && Object.hasOwn(questDoc.questlines, traderId)
+  ) {
+    const chain = questDoc.questlines[traderId];
+    const stepCount = Array.isArray(chain?.steps) ? chain.steps.length : 0;
+    if (stepCount > 0) {
+      hits.push(`${stepCount} quest step${stepCount === 1 ? "" : "s"}`);
+    } else {
+      hits.push(`questline entry "${traderId}"`);
+    }
   }
   const relDoc = readOptionalJsonSafe(wt, DATA_FILES.relations);
   const relTraders = relDoc?.traders && typeof relDoc.traders === "object" && !Array.isArray(relDoc.traders) ? relDoc.traders : {};
   if (Object.hasOwn(relTraders, traderId)) {
     const entry = relTraders[traderId];
     const lineCount = entry?.lines && typeof entry.lines === "object" && !Array.isArray(entry.lines) ? Object.keys(entry.lines).length : 0;
+    const encCount = Array.isArray(entry?.encouragement) ? entry.encouragement.length : 0;
+    const rivalCount = Array.isArray(entry?.rivals) ? entry.rivals.length : 0;
     if (lineCount > 0) {
       hits.push(`${lineCount} dialogue line${lineCount === 1 ? "" : "s"}`);
     }
-    const encCount = Array.isArray(entry?.encouragement) ? entry.encouragement.length : 0;
     if (encCount > 0) {
       hits.push(`${encCount} encouragement line${encCount === 1 ? "" : "s"}`);
+    }
+    if (lineCount === 0 && encCount === 0) {
+      if (rivalCount > 0) {
+        hits.push(`relation entry with ${rivalCount} rival${rivalCount === 1 ? "" : "s"}`);
+      } else {
+        hits.push(`relation entry "${traderId}"`);
+      }
     }
   }
   for (const [otherId, entry] of Object.entries(relTraders)) {
     if (otherId === traderId || !entry || typeof entry !== "object") continue;
     if (Array.isArray(entry.rivals) && entry.rivals.includes(traderId)) {
       hits.push(`listed as a rival of "${otherId}"`);
+    }
+  }
+  const tradersDoc = readOptionalJsonSafe(wt, DATA_FILES.traders);
+  const traders = tradersDoc?.traders && typeof tradersDoc.traders === "object" && !Array.isArray(tradersDoc.traders) ? tradersDoc.traders : {};
+  for (const [otherId, entry] of Object.entries(traders)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    for (const stockKey of ["static_stock", "rotating_pool"]) {
+      const rows = Array.isArray(entry[stockKey]) ? entry[stockKey] : [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        if (row.quest_req === traderId) {
+          const itemLabel = typeof row.item_id === "string" && row.item_id.trim() ? ` "${row.item_id.trim()}"` : "";
+          hits.push(`stock row${itemLabel} on "${otherId}" (quest_req)`);
+        }
+      }
     }
   }
   const contractsDoc = readOptionalJsonSafe(wt, "data/contracts.json");
@@ -1978,9 +2008,11 @@ async function applyMutation(wt, cmd, scanOpts = {}) {
     if (!destEntry || typeof destEntry !== "object" || Array.isArray(destEntry)) {
       throw new MarkError(`Relations entry for "${cmd.toSpeaker}" is invalid`, 409);
     }
-    if (!destEntry.lines || typeof destEntry.lines !== "object" || Array.isArray(destEntry.lines)) {
+    if (!Object.hasOwn(destEntry, "lines")) {
       destEntry.lines = {};
       ops.push({ op: "set", path: ["traders", cmd.toSpeaker, "lines"], value: {} });
+    } else if (!destEntry.lines || typeof destEntry.lines !== "object" || Array.isArray(destEntry.lines)) {
+      throw new MarkError(`Relations lines for "${cmd.toSpeaker}" are invalid`, 409);
     }
     if (Object.hasOwn(destEntry.lines, destKey)) {
       throw new MarkError(`Line "${destKey}" already exists for "${cmd.toSpeaker}"`, 409);
