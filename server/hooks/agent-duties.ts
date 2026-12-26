@@ -562,18 +562,31 @@ export function formatMidRunResumeBrief(spec: {
   diff: string;
   lastReport: string;
   originalPrompt: string;
+  droppedInputs?: string[];
+  interruptedTurn?: boolean;
 }): string {
   const orig = spec.originalPrompt.length > MIDRUN_PROMPT_MAX_CHARS
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
     : spec.originalPrompt;
   const reportMax = spec.mode === "context" ? MIDRUN_CONTEXT_REPORT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
+  const lateClipped = spec.droppedInputs?.length
+    ? clampHeadTail(
+        spec.droppedInputs
+          .map((m, i) => (spec.droppedInputs!.length > 1 ? `${i + 1}. ${m}` : m))
+          .join("\n\n"),
+        3_000,
+      )
+    : "";
+  // Bug707 M1: carve any late-message section out of the diff budget so all capped sections + 12k prompt stay under MIDRUN_BRIEF_MAX_CHARS.
+  const lateReserve = lateClipped ? lateClipped.length + 140 : (spec.interruptedTurn ? 160 : 0);
+  const diffMax = Math.max(1_000, MIDRUN_DIFF_MAX_CHARS - lateReserve);
   // idea-1101 M2: every section is bounded here too (the formatter is exported; callers may pass raw git output).
   spec = {
     ...spec,
     commits: clampLines(spec.commits, MIDRUN_COMMITS_MAX_CHARS, "commits"),
     status: clampLines(spec.status, MIDRUN_STATUS_MAX_CHARS, "status lines"),
     diffStat: clampLines(spec.diffStat, MIDRUN_DIFFSTAT_MAX_CHARS, "diff-stat lines"),
-    diff: spec.diff.length > MIDRUN_DIFF_MAX_CHARS ? `${spec.diff.slice(0, MIDRUN_DIFF_MAX_CHARS)}\n...(diff truncated)` : spec.diff,
+    diff: spec.diff.length > diffMax ? `${spec.diff.slice(0, diffMax)}\n...(diff truncated)` : spec.diff,
     lastReport: clampHeadTail(spec.lastReport, reportMax),
   };
   const header = spec.mode === "context"
@@ -599,6 +612,11 @@ export function formatMidRunResumeBrief(spec: {
   if (spec.diff) sections.push("### Diff so far", "```diff", spec.diff, "```");
   if (!spec.commits && !spec.status && !spec.diff) sections.push("(no commits or uncommitted diff yet)");
   if (spec.lastReport) sections.push("", "## Previous worker's last message", spec.lastReport);
+  if (lateClipped) {
+    sections.push("", `## Late message(s) sent to ${spec.deadId} during archive (handle these too)`, lateClipped);
+  } else if (spec.interruptedTurn) {
+    sections.push("", `## Note: ${spec.deadId} had an in-flight turn interrupted during archive; check with the lead if any follow-up was sent.`);
+  }
   const prefix = sections.join("\n").replaceAll(ORIGINAL_PROMPT_MARKER, "<!-- vs:orig-prompt (quoted) -->");
   const brief = `${prefix}\n\n${ORIGINAL_PROMPT_MARKER}\n## Original task prompt\n${orig}`;
   return brief.length > MIDRUN_BRIEF_MAX_CHARS ? `${brief.slice(0, MIDRUN_BRIEF_MAX_CHARS)}\n...(resume brief truncated)` : brief;
@@ -2411,6 +2429,14 @@ export interface Deps {
   refuseAgent?(agentId: string): Promise<void>;
   /** Delay after agent.created before checking whether an idle 0-token agent needs its initial prompt redelivered. */
   firstPromptRedeliverMs?: number;
+  /** Initial backoff delay for retrying pending context-resume recovery after a transient list/ping outage (default 2000ms). */
+  contextResumeRecoveryRetryMs?: number;
+  /** Maximum backoff delay for retrying pending context-resume recovery (default 60000ms). */
+  contextResumeRecoveryMaxRetryMs?: number;
+  /** Maximum fallback retry attempts before logging and removing a stuck pending entry (default 20). */
+  contextResumeFallbackMaxAttempts?: number;
+  /** Maximum age in fallback state before logging and removing a stuck pending entry (default 2h). */
+  contextResumeFallbackMaxAgeMs?: number;
   /** Provider usage snapshot (array or () => array) used to fail over capped providers before spawn. */
   dispatchSlots?: ReturnType<typeof createDispatchSlots>;
   usageProviders?: any[] | (() => any[]);
@@ -5930,6 +5956,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 2a: idea-2067 context-limit wrap-up auto-resume ---------------
     const contextResumeInFlight = new Set<string>();
     const contextResumeDone = new Set<string>();
+    const contextResumeFallbackPinged = new Set<string>();
+    const contextResumeFallbackDigested = new Set<string>();
+    const contextResumeFallbackTaken = new Set<string>();
+    const contextResumeFallbackAttempts = new Map<string, number>();
+
+    const isAgentNotFoundError = (err: any): boolean => {
+      const st = Number(err?.status ?? err?.statusCode ?? 0);
+      return st === 404 || /\b404\b|no such agent|unknown agent|agent not found/i.test(String(err?.message ?? err));
+    };
 
     interface PendingContextResume {
       deadId: string;
@@ -5949,6 +5984,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       nextStep: string;
       rawLast: string;
       originalPrompt: string;
+      droppedInputs?: string[];
+      interruptedTurn?: boolean;
+      pendingFallbackReason?: string;
+      pendingFallbackMarkAutoArchived?: boolean;
+      fallbackDigestWritten?: boolean;
+      fallbackLabelSet?: boolean;
+      fallbackPingSent?: boolean;
+      fallbackAttempts?: number;
+      fallbackStartedAt?: number;
       createdAt: number;
     }
 
@@ -5987,7 +6031,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return {};
       }
     };
-    const setPendingContextResume = (deadId: string, entry: PendingContextResume | null) => {
+    const setPendingContextResume = (deadId: string, entry: PendingContextResume | null): boolean => {
       try {
         const file = pendingContextResumePath();
         const cur = readPendingContextResumes();
@@ -5999,8 +6043,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const tmp = `${file}.${process.pid}.tmp`;
         fs.writeFileSync(tmp, JSON.stringify(cur), "utf8");
         fs.renameSync(tmp, file);
+        return true;
       } catch (e) {
         log(`context-resume pending mark write failed for ${deadId}: ${e}`);
+        return false;
       }
     };
 
@@ -6042,16 +6088,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       try { appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text: line }); } catch {}
     };
 
-    async function notifyContextResumeLead(paseo: Paseo, where: { team: string; lane: string }, labels: Labels, text: string) {
+    async function notifyContextResumeLead(
+      paseo: Paseo,
+      where: { team: string; lane: string },
+      labels: Labels,
+      text: string,
+    ): Promise<"sent" | "no-lead" | "failed"> {
       let lead: AgentSnap | null = null;
       const pid = parentOf({ labels });
       if (pid) {
         const p = await snap(paseo, pid).catch(() => null);
         if (p && effectiveAgentRole(p) === "lead" && !isRetiredAgent(p)) lead = p;
       }
-      if (!lead) lead = await findLead(paseo, teamIdOf(where.team, currentTeams()), where.lane).catch(() => null);
-      if (!lead) return;
-      await paseo.agents.ref(lead.id).send(text, { serverPing: true }).catch((e: unknown) => log(`context-resume lead ping failed: ${e}`));
+      if (!lead) {
+        try {
+          lead = await findLead(paseo, teamIdOf(where.team, currentTeams()), where.lane);
+        } catch (e: unknown) {
+          log(`context-resume lead lookup failed: ${e}`);
+          return "failed";
+        }
+      }
+      if (!lead) return "no-lead";
+      try {
+        await paseo.agents.ref(lead.id).send(text, { serverPing: true });
+        return "sent";
+      } catch (e: unknown) {
+        log(`context-resume lead ping failed: ${e}`);
+        return "failed";
+      }
     }
 
     function writeArchivedContextDigest(entry: PendingContextResume) {
@@ -6082,27 +6146,132 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    let pendingContextRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingContextRecoveryAttempts = 0;
+
+    function clearPendingContextRecoveryTimer() {
+      if (pendingContextRecoveryTimer) {
+        clearTimeout(pendingContextRecoveryTimer);
+        pendingContextRecoveryTimer = null;
+      }
+    }
+
+    function schedulePendingContextRecoveryRetry(paseo: Paseo) {
+      if (lifetime.signal.aborted) return;
+      if (pendingContextRecoveryTimer) return;
+      const baseMs = Math.max(10, deps.contextResumeRecoveryRetryMs ?? 2_000);
+      const maxMs = Math.max(baseMs, deps.contextResumeRecoveryMaxRetryMs ?? 60_000);
+      const delayMs = Math.min(maxMs, baseMs * (2 ** Math.min(pendingContextRecoveryAttempts, 10)));
+      pendingContextRecoveryAttempts++;
+      pendingContextRecoveryTimer = setTimeout(() => {
+        pendingContextRecoveryTimer = null;
+        if (lifetime.signal.aborted) return;
+        void recoverPendingContextResumes(paseo).catch((err) => log(`context-resume recovery retry failed: ${err}`));
+      }, delayMs);
+      pendingContextRecoveryTimer.unref?.();
+    }
+
     async function fallbackAfterArchive(
       paseo: Paseo,
       entry: PendingContextResume,
       reason: string,
       { markAutoArchived = true, pendingKey }: { markAutoArchived?: boolean; pendingKey?: string } = {},
-    ): Promise<{ handled: boolean }> {
-      setPendingContextResume(entry.deadId, null);
-      if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
-      contextResumeDone.add(entry.deadId);
-      if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
-      if (markAutoArchived) {
-        await deps.setLabels(entry.deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume fallback auto-archive label failed for ${entry.deadId}: ${e}`));
+    ): Promise<{ handled: boolean; retryNeeded?: boolean }> {
+      const effReason = entry.pendingFallbackReason || reason;
+      const effMarkAutoArchived = entry.pendingFallbackMarkAutoArchived ?? markAutoArchived;
+      contextResumeFallbackTaken.add(entry.deadId);
+      if (contextResumeFallbackTaken.size > 500) contextResumeFallbackTaken.delete(contextResumeFallbackTaken.values().next().value as string);
+      let curEntry: PendingContextResume = {
+        ...entry,
+        pendingFallbackReason: effReason,
+        pendingFallbackMarkAutoArchived: effMarkAutoArchived,
+        fallbackStartedAt: entry.fallbackStartedAt ?? Date.now(),
+      };
+      // Bug707 M2: persist fallback intent BEFORE setLabels/ping so a crash mid-fallback never resumes into a second writer.
+      if (!entry.pendingFallbackReason) {
+        setPendingContextResume(entry.deadId, curEntry);
+        if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
       }
-      logContextResumeMetric(entry.where, `result=skipped reason=${reason} agent=${entry.deadId}`);
-      writeArchivedContextDigest(entry);
-      const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
-      const pingText =
-        `${entry.title} (${entry.deadId}) wrapped up (not auto-resumed: ${reason}); spawn a fresh worker from its final note.` +
-        (noteSnippet ? `\n\nFinal note:\n${noteSnippet}` : "");
-      await notifyContextResumeLead(paseo, entry.where, entry.labels, pingText);
-      return { handled: true };
+      let labelDone = !effMarkAutoArchived || curEntry.fallbackLabelSet === true;
+      if (!labelDone) {
+        try {
+          await deps.setLabels(entry.deadId, { [AUTO_ARCHIVED_LABEL]: "1" });
+          labelDone = true;
+          curEntry = { ...curEntry, fallbackLabelSet: true };
+        } catch (e: unknown) {
+          if (isAgentNotFoundError(e)) {
+            labelDone = true;
+            curEntry = { ...curEntry, fallbackLabelSet: true };
+          } else {
+            log(`context-resume fallback auto-archive label failed for ${entry.deadId}: ${e}`);
+          }
+        }
+      }
+      if (!curEntry.fallbackDigestWritten && !contextResumeFallbackDigested.has(entry.deadId)) {
+        logContextResumeMetric(entry.where, `result=skipped reason=${effReason} agent=${entry.deadId}`);
+        writeArchivedContextDigest(entry);
+        contextResumeFallbackDigested.add(entry.deadId);
+        if (contextResumeFallbackDigested.size > 500) contextResumeFallbackDigested.delete(contextResumeFallbackDigested.values().next().value as string);
+        curEntry = { ...curEntry, fallbackDigestWritten: true };
+      }
+      let pingDone = curEntry.fallbackPingSent === true || contextResumeFallbackPinged.has(entry.deadId);
+      if (!pingDone) {
+        const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
+        const droppedSnippet = entry.droppedInputs?.length
+          ? defangPromptFences(entry.droppedInputs.join("\n\n").slice(0, 2000)).trim()
+          : "";
+        const droppedPart = droppedSnippet
+          ? `\n\nLate message(s) sent to ${entry.deadId} during archive (not delivered):\n${droppedSnippet}`
+          : (entry.interruptedTurn ? `\n\nNote: ${entry.deadId} had an in-flight turn interrupted during archive.` : "");
+        const pingText =
+          `${entry.title} (${entry.deadId}) wrapped up (not auto-resumed: ${effReason}); spawn a fresh worker from its final note.` +
+          droppedPart +
+          (noteSnippet ? `\n\nFinal note:\n${noteSnippet}` : "");
+        const pingRes = await notifyContextResumeLead(paseo, entry.where, entry.labels, pingText);
+        if (pingRes !== "failed") {
+          pingDone = true;
+          contextResumeFallbackPinged.add(entry.deadId);
+          if (contextResumeFallbackPinged.size > 500) contextResumeFallbackPinged.delete(contextResumeFallbackPinged.values().next().value as string);
+          curEntry = { ...curEntry, fallbackPingSent: true };
+          // Bug707 M2: persist fallbackPingSent right after ping so a crash before clear never double-pings.
+          setPendingContextResume(entry.deadId, curEntry);
+        }
+      }
+      if (labelDone && pingDone) {
+        setPendingContextResume(entry.deadId, null);
+        if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
+        contextResumeDone.add(entry.deadId);
+        if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
+        return { handled: true, retryNeeded: false };
+      }
+      // Bug707 M3: bound fallback retries by attempt count and age so stuck entries terminate cleanly.
+      const attempts = Math.max(curEntry.fallbackAttempts ?? 0, contextResumeFallbackAttempts.get(entry.deadId) ?? 0) + 1;
+      contextResumeFallbackAttempts.set(entry.deadId, attempts);
+      if (contextResumeFallbackAttempts.size > 500) contextResumeFallbackAttempts.delete(contextResumeFallbackAttempts.keys().next().value as string);
+      const startedAt = curEntry.fallbackStartedAt ?? Date.now();
+      const maxAttempts = Math.max(1, deps.contextResumeFallbackMaxAttempts ?? 20);
+      const maxAgeMs = Math.max(1_000, deps.contextResumeFallbackMaxAgeMs ?? 2 * 60 * 60_000);
+      if (attempts >= maxAttempts || Date.now() - startedAt >= maxAgeMs) {
+        log(`context-resume fallback retry cap reached for ${entry.deadId} (attempts=${attempts}, labelDone=${labelDone}, pingDone=${pingDone}); removing pending entry`);
+        setPendingContextResume(entry.deadId, null);
+        if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
+        contextResumeDone.add(entry.deadId);
+        if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
+        return { handled: true, retryNeeded: false };
+      }
+      // Bug703 M2: keep entry on disk and retry via bounded backoff until both label and lead ping succeed.
+      curEntry = {
+        ...curEntry,
+        fallbackDigestWritten: true,
+        fallbackLabelSet: labelDone,
+        fallbackPingSent: pingDone,
+        fallbackAttempts: attempts,
+        fallbackStartedAt: startedAt,
+      };
+      setPendingContextResume(entry.deadId, curEntry);
+      if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
+      schedulePendingContextRecoveryRetry(paseo);
+      return { handled: true, retryNeeded: true };
     }
 
     async function finishArchivedContextResume(
@@ -6122,6 +6291,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         ...gitState,
         lastReport: rawLast,
         originalPrompt,
+        ...(entry.droppedInputs?.length ? { droppedInputs: entry.droppedInputs } : {}),
+        ...(entry.interruptedTurn ? { interruptedTurn: true } : {}),
       });
       const baseRespawn = respawnLabels(labels, profileName, deadId);
       if (!profileName) delete baseRespawn.profile;
@@ -6150,8 +6321,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           contextResumeDone.add(deadId);
           await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
           setPendingContextResume(deadId, null);
+          if (entry.droppedInputs?.length) {
+            const fwdText = `[Forwarded late message(s) sent to ${deadId} during archive]\n${entry.droppedInputs.join("\n\n").slice(0, 4000)}`;
+            try {
+              // Bug707 L5: forward late messages without serverPing: true so they are delivered as normal messages.
+              await paseo.agents.ref(priorNow.id).send(fwdText);
+            } catch {
+              await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) was already continued on ${priorNow.id}, but late message(s) arrived during archive and could not be forwarded:\n${defangPromptFences(entry.droppedInputs.join("\n\n").slice(0, 2000))}`);
+            }
+          }
           logContextResumeMetric(where, `result=skipped reason=already-resumed(${priorNow.id}) agent=${deadId}`);
           return { handled: true };
+        }
+        const deadNow = curAll.find((a: any) => a?.id === deadId);
+        if (deadNow && (!deadNow.archivedAt || deadNow.labels?.[AUTO_ARCHIVED_LABEL] === "1")) {
+          return await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: Boolean(deadNow.archivedAt && deadNow.labels?.[AUTO_ARCHIVED_LABEL] !== "1") });
         }
         const busyNow = findBusyWorktreeAgent(curAll, deadId, worktreePath);
         if (busyNow) {
@@ -6236,6 +6420,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         nextStep: String(raw?.nextStep ?? "").trim(),
         rawLast: String(raw?.rawLast ?? "").trim() || rawLastFallback,
         originalPrompt: String(raw?.originalPrompt ?? "").trim(),
+        ...(Array.isArray(raw?.droppedInputs) && raw.droppedInputs.length ? { droppedInputs: raw.droppedInputs.map((x: any) => String(x)) } : {}),
+        ...(raw?.interruptedTurn === true ? { interruptedTurn: true } : {}),
+        ...(typeof raw?.pendingFallbackReason === "string" && raw.pendingFallbackReason ? { pendingFallbackReason: raw.pendingFallbackReason } : {}),
+        ...(typeof raw?.pendingFallbackMarkAutoArchived === "boolean" ? { pendingFallbackMarkAutoArchived: raw.pendingFallbackMarkAutoArchived } : {}),
+        ...(raw?.fallbackDigestWritten === true ? { fallbackDigestWritten: true } : {}),
+        ...(raw?.fallbackLabelSet === true ? { fallbackLabelSet: true } : {}),
+        ...(raw?.fallbackPingSent === true ? { fallbackPingSent: true } : {}),
+        ...(typeof raw?.fallbackAttempts === "number" && Number.isFinite(raw.fallbackAttempts) ? { fallbackAttempts: raw.fallbackAttempts } : {}),
+        ...(typeof raw?.fallbackStartedAt === "number" && Number.isFinite(raw.fallbackStartedAt) ? { fallbackStartedAt: raw.fallbackStartedAt } : {}),
         createdAt: typeof raw?.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
       };
     }
@@ -6243,8 +6436,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     async function runRecoverPendingContextResumes(paseo: Paseo): Promise<void> {
       const pending = readPendingContextResumes();
       const entries = Object.entries(pending);
-      if (!entries.length) return;
+      if (!entries.length) {
+        pendingContextRecoveryAttempts = 0;
+        clearPendingContextRecoveryTimer();
+        return;
+      }
+      // Bug707 M3: read the agent list once per recovery run (finishArchivedContextResume keeps its own fresh pre-create read).
+      let all: any[] = [];
+      try {
+        const { entries: allEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
+        all = (allEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
+      } catch (listErr) {
+        log(`context-resume recovery list failed; keeping ${entries.length} pending entry(ies) for retry: ${listErr}`);
+        schedulePendingContextRecoveryRetry(paseo);
+        return;
+      }
+      let anyRetryNeeded = false;
       for (const [key, entry] of entries) {
+        if (lifetime.signal.aborted) break;
         const valid = isValidPendingContextResume(entry);
         const deadId = valid
           ? entry.deadId.trim()
@@ -6261,23 +6470,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (contextResumeInFlight.has(deadId) || contextResumeDone.has(deadId)) continue;
         contextResumeInFlight.add(deadId);
         try {
-          let all: any[] = [];
-          try {
-            const { entries: allEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
-            all = (allEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
-          } catch {
-            if (valid) {
-              await fallbackAfterArchive(paseo, entry, isStale ? "stale-pending" : "recovery-list-failed", { pendingKey: key });
-            } else {
-              const fb = buildFallbackEntryFromPartial(deadId, entry, null);
-              if (fb) await fallbackAfterArchive(paseo, fb, "malformed-pending", { markAutoArchived: false, pendingKey: key });
-              else {
-                log(`context-resume dropping malformed pending entry: ${key}`);
-                setPendingContextResume(key, null);
-              }
-            }
-            continue;
-          }
           const deadSnap = all.find((a) => a?.id === deadId);
           const prior = all.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
           const existingId = String(prior?.id ?? deadSnap?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim();
@@ -6315,17 +6507,29 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             const fb = buildFallbackEntryFromPartial(deadId, entry, deadSnap, rawLastFallback);
             if (fb) {
-              await fallbackAfterArchive(paseo, fb, "malformed-pending", { markAutoArchived: Boolean(deadSnap?.archivedAt), pendingKey: key });
+              const fbRes = await fallbackAfterArchive(paseo, fb, "malformed-pending", { markAutoArchived: Boolean(deadSnap?.archivedAt), pendingKey: key });
+              if (fbRes.retryNeeded) anyRetryNeeded = true;
             } else {
               log(`context-resume dropping malformed pending entry: ${key}`);
               setPendingContextResume(key, null);
             }
             continue;
           }
-          if (isStale) {
-            await fallbackAfterArchive(paseo, entry, "stale-pending", { markAutoArchived: Boolean(!deadSnap || deadSnap.archivedAt), pendingKey: key });
+          if (entry.pendingFallbackReason || contextResumeFallbackTaken.has(deadId)) {
+            const entryForFb = !deadSnap ? { ...entry, fallbackLabelSet: true } : entry;
+            const fbRes = await fallbackAfterArchive(paseo, entryForFb, entry.pendingFallbackReason || "fallback-taken", {
+              markAutoArchived: Boolean(deadSnap?.archivedAt) && (entry.pendingFallbackMarkAutoArchived ?? true),
+              pendingKey: key,
+            });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
+          if (isStale) {
+            const fbRes = await fallbackAfterArchive(paseo, entry, "stale-pending", { markAutoArchived: Boolean(deadSnap?.archivedAt), pendingKey: key });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
+            continue;
+          }
+          // Bug707 M2: a dead worker that is no longer archived or carries vs.auto-archived=1 means fallback was already taken; never create a successor.
           if (deadSnap && !deadSnap.archivedAt) {
             if (isWorkerBusy(deadSnap)) {
               setPendingContextResume(deadId, null);
@@ -6333,44 +6537,54 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logContextResumeMetric(entry.where, `result=skipped reason=worker-busy(${deadSnap.status}) agent=${deadId}`);
               continue;
             }
-            let archived = false;
-            try {
-              await paseo.agents.ref(deadId).archive();
-              archived = true;
-            } catch {
-              try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume recovery archive failed for ${deadId}: ${e}`); }
-            }
-            if (!archived) {
-              await fallbackAfterArchive(paseo, entry, "archive-failed", { markAutoArchived: false });
-              continue;
-            }
+            const fbRes = await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: false, pendingKey: key });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
+            continue;
+          }
+          if (deadSnap?.labels?.[AUTO_ARCHIVED_LABEL] === "1") {
+            const fbRes = await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: false, pendingKey: key });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
+            continue;
           }
           if (entry.labels["vs.scheduler-attempt"]) {
-            await fallbackAfterArchive(paseo, entry, "scheduler-owned");
+            const fbRes = await fallbackAfterArchive(paseo, entry, "scheduler-owned");
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
           if (!isWorkerAutoResumeEnabled({ id: deadId, cwd: entry.cwd, labels: entry.labels }, REPO_ROOT)) {
-            await fallbackAfterArchive(paseo, entry, "disabled");
+            const fbRes = await fallbackAfterArchive(paseo, entry, "disabled");
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
           const depth = walkRespawnDepth(deadId, entry.labels, all);
           if (depth >= CONTEXT_RESUME_MAX_DEPTH) {
-            await fallbackAfterArchive(paseo, entry, `resume-cap(${depth}/${CONTEXT_RESUME_MAX_DEPTH})`);
+            const fbRes = await fallbackAfterArchive(paseo, entry, `resume-cap(${depth}/${CONTEXT_RESUME_MAX_DEPTH})`);
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
           const busyOther = findBusyWorktreeAgent(all, deadId, entry.worktreePath);
           if (busyOther) {
-            await fallbackAfterArchive(paseo, entry, `worktree-busy(${busyOther.id})`);
+            const fbRes = await fallbackAfterArchive(paseo, entry, `worktree-busy(${busyOther.id})`);
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
           const gitState = await gatherWorktreeResumeState(entry.worktreePath, null);
-          await finishArchivedContextResume(paseo, { ...entry, depth }, gitState);
+          const finRes: any = await finishArchivedContextResume(paseo, { ...entry, depth }, gitState);
+          if (finRes?.retryNeeded) anyRetryNeeded = true;
         } catch (err) {
           log(`context-resume recovery error for ${deadId}: ${err}`);
-          await fallbackAfterArchive(paseo, entry, `recovery-error(${String((err as any)?.message ?? err).slice(0, 80)})`).catch(() => {});
+          const fbRes = await fallbackAfterArchive(paseo, entry, `recovery-error(${String((err as any)?.message ?? err).slice(0, 80)})`).catch(() => ({ handled: true, retryNeeded: false }));
+          if (fbRes?.retryNeeded) anyRetryNeeded = true;
         } finally {
           contextResumeInFlight.delete(deadId);
         }
+      }
+      if (anyRetryNeeded) {
+        schedulePendingContextRecoveryRetry(paseo);
+      } else if (Object.keys(readPendingContextResumes()).length === 0) {
+        // Bug707 L1: only clear the retry timer when the pending file is empty after re-reading.
+        pendingContextRecoveryAttempts = 0;
+        clearPendingContextRecoveryTimer();
       }
     }
 
@@ -6381,6 +6595,49 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       });
       pendingContextRecoveryPromise = run;
       return run;
+    }
+
+    function isCarryableUserMessage(item: any): boolean {
+      if (item?.type !== "user_message") return false;
+      // Bug707 L2: skip server pings and background wakes.
+      if (item.serverPing === true) return false;
+      const origin = String(item.origin ?? "").trim().toLowerCase();
+      if (origin === "bg-wake" || origin === "background-wake" || origin === "server" || origin === "server-ping") return false;
+      return typeof item.text === "string" && item.text.trim().length > 0;
+    }
+
+    function extractMessagesAfterWrapUp(
+      tlEntries: any[],
+      afterSeq: number | null,
+      wrapUpText: string,
+    ): string[] {
+      if (!Array.isArray(tlEntries) || !tlEntries.length) return [];
+      const msgs: string[] = [];
+      if (afterSeq !== null) {
+        for (const e of tlEntries) {
+          const seq = e?.seqStart ?? e?.seqEnd;
+          if (typeof seq === "number" && Number.isFinite(seq) && seq > afterSeq && isCarryableUserMessage(e?.item)) {
+            msgs.push(e.item.text.trim());
+          }
+        }
+        return msgs;
+      }
+      let cut = -1;
+      for (let i = tlEntries.length - 1; i >= 0; i--) {
+        const it = tlEntries[i]?.item;
+        if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim() === wrapUpText) {
+          cut = i;
+          break;
+        }
+      }
+      if (cut < 0) return [];
+      for (let i = cut + 1; i < tlEntries.length; i++) {
+        const it = tlEntries[i]?.item;
+        if (isCarryableUserMessage(it)) {
+          msgs.push(it.text.trim());
+        }
+      }
+      return msgs;
     }
 
     async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null, turnId: string | null = null): Promise<{ handled: boolean }> {
@@ -6406,15 +6663,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return { handled: false };
         }
         let rawLast = "";
+        let wrapUpSeq: number | null = null;
         for (let i = entries.length - 1; i >= 0; i--) {
           const it = entries[i]?.item;
           if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
             rawLast = it.text.trim();
+            const s = entries[i]?.seqEnd ?? entries[i]?.seqStart;
+            wrapUpSeq = typeof s === "number" && Number.isFinite(s) ? s : null;
             break;
           }
         }
         const nextStep = parseContinueSignal(rawLast);
         if (!nextStep) return { handled: false };
+        if (extractMessagesAfterWrapUp(entries, wrapUpSeq, rawLast).length > 0) return { handled: false };
 
         const cwd = String(me?.cwd ?? agent?.cwd ?? "").trim();
         const where = teamOf(labels, cwd || undefined);
@@ -6467,15 +6728,31 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const busyOther = findBusyWorktreeAgent(all, deadId, wt.path);
         if (busyOther) return await fallbackToLead(`worktree-busy(${busyOther.id})`);
 
+        // Bug703 M1: gather git state BEFORE the final fresh check so slow git subprocesses never sit between check and archive.
+        const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
+
         const fresh = await snap(paseo, deadId);
         if (fresh?.archivedAt) return { handled: true };
         if (fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: false };
         if (isWorkerBusy(fresh) || fresh?.status === "cancelled" || fresh?.status === "closed") return { handled: false };
+        // Bug707 L3: re-read timeline tail at fresh check and confirm the last assistant message is still the wrap-up line.
+        const freshTl = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: 20 }).catch(() => null))?.entries;
+        if (Array.isArray(freshTl)) {
+          let freshLast = "";
+          for (let i = freshTl.length - 1; i >= 0; i--) {
+            const it = freshTl[i]?.item;
+            if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
+              freshLast = it.text.trim();
+              break;
+            }
+          }
+          if (freshLast !== rawLast) return { handled: false };
+          if (extractMessagesAfterWrapUp(freshTl, wrapUpSeq, rawLast).length > 0) return { handled: false };
+        }
         const fromProvider = String(fresh?.provider ?? me?.provider ?? agent?.provider ?? "").trim();
         const fromModel = String(fresh?.model ?? me?.model ?? agent?.model ?? "").trim();
         if (!fromProvider) return await fallbackToLead("no-provider");
 
-        const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
         const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
         const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;
         const thinkingOptionId = (fresh as any)?.thinkingOptionId ?? (me as any)?.thinkingOptionId ?? srcCfg.thinkingOptionId;
@@ -6501,7 +6778,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           createdAt: Date.now(),
         };
         // Persist the pending mark BEFORE archiving so a crash/restart between archive and create finishes the one spawn or falls back to digest + ping.
-        setPendingContextResume(deadId, pendingEntry);
+        // Bug703 L1: if the pending mark cannot be persisted, abort before archiving and fall back to the manual path.
+        if (!setPendingContextResume(deadId, pendingEntry)) {
+          return await fallbackToLead("pending-write-failed");
+        }
         // Archive the finished worker BEFORE spawning the successor (without vs.auto-archived=1 so it cannot be woken
         // in the window before create; fallbackAfterArchive re-adds vs.auto-archived=1 if no successor is created).
         let archived = false;
@@ -6514,6 +6794,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (!archived) {
           setPendingContextResume(deadId, null);
           return await fallbackToLead("archive-failed");
+        }
+
+        // Bug703 M1: re-check after archive for any input accepted or turn started in the remaining window between fresh check and archive.
+        const postSnap = await snap(paseo, deadId).catch(() => null);
+        const interruptedTurn = isWorkerBusy(postSnap);
+        const postTl = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: 20 }).catch(() => ({ entries: [] }))).entries ?? [];
+        const droppedInputs = extractMessagesAfterWrapUp(postTl, wrapUpSeq, rawLast);
+        if (droppedInputs.length > 0 || interruptedTurn) {
+          if (droppedInputs.length > 0) pendingEntry.droppedInputs = droppedInputs;
+          if (interruptedTurn) pendingEntry.interruptedTurn = true;
+          setPendingContextResume(deadId, pendingEntry);
         }
 
         return await finishArchivedContextResume(paseo, pendingEntry, gitState);
@@ -8969,6 +9260,7 @@ ${detail}` : text, refs: [d.setId] };
     const dispose = () => {
       reviewWaivers.dispose();
       lifetime.abort();
+      clearPendingContextRecoveryTimer();
       if (interval) clearInterval(interval);
       for (const t of timers) clearTimeout(t);
       for (const t of deferredWakeTimers.values()) clearTimeout(t);
