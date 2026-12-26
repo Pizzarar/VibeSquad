@@ -3,8 +3,8 @@
 // only, imports, exports web release into the preview output folder, and precompresses large web assets (.wasm, .pck, .js).
 //
 // Security: Godot import runs branch scripts (@tool / EditorImportPlugin), so every Godot import and export runs
-// inside bubblewrap (own PID/net/ipc/uts/cgroup/user namespaces, --unshare-all without --share-net, --die-with-parent,
-// --new-session, --cap-drop ALL, --clearenv). Only /usr, minimal system read-only paths (ld cache, fonts), the resolved
+// inside bubblewrap (own PID/net/ipc/uts/cgroup/user namespaces, --unshare-all --unshare-user --disable-userns without
+// --share-net, --die-with-parent, --new-session, --cap-drop ALL, --clearenv). Only /usr, minimal system read-only paths (ld cache, fonts), the resolved
 // engine binary and web export templates are bound read-only; only the preview's own scratch checkout and private HOME
 // are writable, with fresh /tmp, /proc, /dev. Any worktree .git file or .git dir is masked so the host repo is never
 // exposed. Every bound path is resolved and checked against symlinks before binding. If bubblewrap is missing or fails
@@ -13,10 +13,11 @@
 // We deliberately do NOT share a per-project .godot/ import cache across branches because one branch's import scripts
 // could poison another branch's cache. Every write inside the managed copy refuses symlinks and uses
 // O_CREAT|O_EXCL|O_NOFOLLOW temp files + atomic rename. Raw Godot output is never forwarded to the UI or server logs.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants as FS,
   createReadStream,
@@ -24,12 +25,14 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -39,17 +42,28 @@ import { basename, dirname, extname, isAbsolute, join, normalize, posix, resolve
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
+import { gitExecOffLoop } from "./git-spawn.mjs";
 import { PreviewError } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
+const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
+const SYSTEMCTL_PATH = "/usr/bin/systemctl";
 const SANDBOX_WORK = "/work";
-const SANDBOX_HOME = "/work/.vs-home";
+const SANDBOX_HOME = "/vs-home";
 const SANDBOX_ENGINE = "/opt/godot/engine";
 const SANDBOX_TPL_DIR = "/opt/godot/templates";
 const SANDBOX_TPL_RELEASE = `${SANDBOX_TPL_DIR}/web_nothreads_release.zip`;
 const SANDBOX_TPL_DEBUG = `${SANDBOX_TPL_DIR}/web_nothreads_debug.zip`;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const CAPTURE_EDGE_BYTES = 64 * 1024;
+// Caps chosen with generous headroom from a measured real headless import + web export (~29.5 s total):
+//   import: 18.0 s, 1536 MB peak RAM, 29 peak tasks, 291 MB scratch + 3.4 MB private HOME
+//   export: 11.5 s,  821 MB peak RAM, 28 peak tasks, 342 MB scratch + 3.4 MB private HOME
+const DEFAULT_MEMORY_MAX = "4G"; // ~2.7x measured 1.5 GB peak
+const DEFAULT_TASKS_MAX = 128; // ~4.4x measured 29 peak tasks
+const DEFAULT_TMPFS_BYTES = 512 * 1024 * 1024; // 512 MB cap on sandbox /tmp tmpfs
+const DEFAULT_MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024; // ~6x measured 345 MB scratch + HOME peak
+const DEFAULT_DISK_CHECK_INTERVAL_MS = 3000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024; // 1 GB total raw output cap
 const DEFAULT_MAX_GZIP_FILE_BYTES = 128 * 1024 * 1024; // 128 MB per-file .gz cap
 const DEFAULT_MAX_GZIP_TOTAL_BYTES = 512 * 1024 * 1024; // 512 MB total .gz cap
@@ -206,6 +220,55 @@ function safeWriteFileInRoot(rootDir, targetPath, content) {
     rmSync(tmpPath, { force: true });
     throw err;
   }
+}
+
+export const GODOT_MAINLINES = Object.freeze([
+  "refs/heads/master",
+  "refs/heads/main",
+  "refs/remotes/origin/master",
+  "refs/remotes/origin/main",
+]);
+
+/**
+ * Inspect `project.godot` in the git tree of `ref` (branch name or commit SHA), reading git objects only (never the checkout).
+ * Returns `{ isGodot, kind }` where `kind` is `"file"` (regular blob 100644/100755), `"missing"`, `"symlink"` (120000),
+ * `"dir"` (040000), or `"other"` (e.g. gitlink 160000).
+ */
+export async function inspectGodotRef(repoRoot, ref) {
+  if (!repoRoot || typeof ref !== "string" || !ref.trim() || ref.startsWith("-")) {
+    throw new PreviewError("BAD_REF", `invalid ref: ${JSON.stringify(ref)}`);
+  }
+  const res = await gitExecOffLoop(repoRoot, ["ls-tree", "-z", ref, "--", "project.godot"], 10_000, { maxBuffer: 64 * 1024 });
+  if (!res.ok) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not read project.godot from git history.");
+  }
+  const entries = res.out.split("\0").filter(Boolean);
+  if (!entries.length) return { isGodot: false, kind: "missing" };
+  const [meta, path] = entries[0].split("\t");
+  if (path !== "project.godot") return { isGodot: false, kind: "missing" };
+  const [mode, type] = (meta ?? "").trim().split(/\s+/);
+  if (type === "blob" && (mode === "100644" || mode === "100755")) {
+    return { isGodot: true, kind: "file" };
+  }
+  if (mode === "120000") return { isGodot: false, kind: "symlink" };
+  if (type === "tree" || mode === "040000") return { isGodot: false, kind: "dir" };
+  return { isGodot: false, kind: "other" };
+}
+
+/** True when the repository's newest mainline ref has a regular `project.godot` file in its git tree. */
+export async function isGodotMainline(repoRoot) {
+  const res = await gitExecOffLoop(
+    repoRoot,
+    ["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", ...GODOT_MAINLINES],
+    10_000,
+    { maxBuffer: 64 * 1024 },
+  );
+  if (!res.ok) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not read the project's mainline from git history.");
+  }
+  const baseSha = res.out.split("\n").map((s) => s.trim()).find(Boolean);
+  if (!baseSha) return false;
+  return (await inspectGodotRef(repoRoot, baseSha)).isGodot;
 }
 
 /** True when `dir` contains a regular (non-symlink) `project.godot` inside `dir`. */
@@ -567,33 +630,56 @@ export function extractBranchScriptErrorLocation(cwd, stderr, stdout = "") {
   return null;
 }
 
-function prepareGodotHome(cwd) {
-  assertNonSymlinkEntry(cwd, "dir", "preview directory");
-  const home = join(cwd, ".vs-home");
-  assertNotSymlink(home, ".vs-home");
-  const xdgData = join(home, ".local", "share");
-  const xdgConfig = join(home, ".config");
-  const xdgCache = join(home, ".cache");
-  for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
-    assertNotSymlink(d, basename(d));
-    mkdirSync(d, { recursive: true });
-    assertNonSymlinkEntry(d, "dir", basename(d));
-    if (!insideReal(cwd, d)) {
-      throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes the preview directory.");
+function prepareGodotHome(cwdReal, externalHome = null) {
+  let home;
+  let ownsHome = false;
+  if (externalHome) {
+    assertNotSymlink(externalHome, "private Godot HOME");
+    mkdirSync(externalHome, { recursive: true });
+    home = assertNonSymlinkEntry(externalHome, "dir", "private Godot HOME");
+    if (insideReal(cwdReal, home)) {
+      throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME must be outside the preview directory.");
     }
+  } else {
+    const parent = dirname(cwdReal);
+    assertNonSymlinkEntry(parent, "dir", "preview parent directory");
+    home = mkdtempSync(join(parent, ".vs-godot-home-"));
+    ownsHome = true;
   }
-  return realpathSync(home);
+  try {
+    const xdgData = join(home, ".local", "share");
+    const xdgConfig = join(home, ".config");
+    const xdgCache = join(home, ".cache");
+    for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
+      assertNotSymlink(d, basename(d));
+      mkdirSync(d, { recursive: true });
+      assertNonSymlinkEntry(d, "dir", basename(d));
+      if (!insideReal(home, d)) {
+        throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes its directory.");
+      }
+    }
+    return { homeReal: realpathSync(home), ownsHome };
+  } catch (err) {
+    if (ownsHome) {
+      makeTreeRemovable(home);
+      try { rmSync(home, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
+    throw err;
+  }
 }
 
-function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
+function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes = DEFAULT_TMPFS_BYTES }) {
   const args = [
     "--unshare-all",
+    "--unshare-user",
+    "--disable-userns",
     "--die-with-parent",
     "--new-session",
     "--cap-drop", "ALL",
     "--clearenv",
     "--proc", "/proc",
     "--dev", "/dev",
+    "--size", String(tmpfsBytes),
     "--tmpfs", "/tmp",
   ];
 
@@ -633,8 +719,9 @@ function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, com
     "--ro-bind", debugTplReal, SANDBOX_TPL_DEBUG,
   );
 
-  // Only this build's own scratch checkout (including .vs-home) is writable.
+  // Only this build's own scratch checkout and its external private HOME are writable.
   args.push("--bind", cwdReal, SANDBOX_WORK);
+  args.push("--bind", homeReal, SANDBOX_HOME);
 
   // Hide .git completely so neither git history/hooks nor a worktree pointer to the host repo is exposed.
   let maskGitFile = false;
@@ -646,7 +733,7 @@ function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, com
       throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
     }
     if (gitStat.isDirectory()) {
-      args.push("--tmpfs", `${SANDBOX_WORK}/.git`);
+      args.push("--size", "65536", "--tmpfs", `${SANDBOX_WORK}/.git`);
     } else if (gitStat.isFile()) {
       args.push("--ro-bind-data", "3", `${SANDBOX_WORK}/.git`);
       maskGitFile = true;
@@ -686,14 +773,54 @@ function assertBwrapAvailable(bwrapPath) {
   }
 }
 
+const systemdProbeCache = new Map();
+let warnedNoSystemd = false;
+
+function systemdHostEnv() {
+  const env = { PATH: "/usr/bin:/bin" };
+  if (process.env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+  if (process.env.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS;
+  return env;
+}
+
+function canUseSystemdScope(systemdRunPath) {
+  if (process.platform !== "linux" || !systemdRunPath) return false;
+  if (systemdProbeCache.has(systemdRunPath)) return systemdProbeCache.get(systemdRunPath);
+  let ok = false;
+  try {
+    const st = statSync(systemdRunPath);
+    if (st.isFile()) {
+      accessSync(systemdRunPath, FS.X_OK);
+      const r = spawnSync(
+        systemdRunPath,
+        ["--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "TasksMax=16", "--", "/usr/bin/true"],
+        { env: systemdHostEnv(), stdio: "ignore", timeout: 5000 },
+      );
+      ok = r.status === 0;
+    }
+  } catch {
+    ok = false;
+  }
+  systemdProbeCache.set(systemdRunPath, ok);
+  if (!ok && !warnedNoSystemd) {
+    warnedNoSystemd = true;
+    console.warn("[vibesquad] systemd-run --user --scope is not available; building Godot with tmpfs and disk limits only.");
+  }
+  return ok;
+}
+
 /**
- * Run a single Godot command inside bubblewrap. Because bwrap creates a new PID namespace (--unshare-all) and runs with
- * --die-with-parent, killing bwrap or having it exit kills every descendant (including detached/setsid processes).
- * We always wait for bwrap itself to exit/close before returning. Never falls back to running unboxed.
+ * Run a single Godot command inside bubblewrap, wrapped in a systemd user scope when available for MemoryMax /
+ * MemorySwapMax=0 / TasksMax limits. Because bwrap creates a new PID namespace (--unshare-all) and runs with
+ * --die-with-parent, killing bwrap (and the scope when active) kills every descendant (including detached/setsid
+ * processes). We always wait for bwrap itself to exit/close before returning. Never falls back to running unboxed.
  */
 function runGodotInBwrap({
   bwrapPath = BWRAP_PATH,
+  systemdRunPath = SYSTEMD_RUN_PATH,
+  systemctlPath = SYSTEMCTL_PATH,
   cwdReal,
+  homeReal,
   engineReal,
   releaseTplReal,
   debugTplReal,
@@ -701,25 +828,59 @@ function runGodotInBwrap({
   timeoutMs,
   signal,
   captureEdgeBytes = CAPTURE_EDGE_BYTES,
+  memoryMax = DEFAULT_MEMORY_MAX,
+  tasksMax = DEFAULT_TASKS_MAX,
+  tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
+  diskCheckIntervalMs = DEFAULT_DISK_CHECK_INTERVAL_MS,
 }) {
   assertBwrapAvailable(bwrapPath);
-  const { args, maskGitFile } = buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs });
+  const { args: bwrapArgs, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes });
+
+  const cwdScanInit = scanDirectoryBytes(cwdReal, { skipGitDir: true });
+  const homeScanInit = scanDirectoryBytes(homeReal);
+  if (
+    cwdScanInit.unreadable > 0 ||
+    homeScanInit.unreadable > 0 ||
+    cwdScanInit.bytes + homeScanInit.bytes > maxScratchBytes
+  ) {
+    return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, bwrapFailed: false, stdout: "", stderr: "" });
+  }
+  const fsBaseline = snapshotFsFreeBytes([cwdReal, homeReal]);
+
+  const useScope = canUseSystemdScope(systemdRunPath);
+  const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
+  const spawnBin = useScope ? systemdRunPath : bwrapPath;
+  const spawnArgs = useScope
+    ? [
+      "--user", "--scope", "--quiet", "--collect",
+      `--unit=${unitName}`,
+      "-p", `MemoryMax=${memoryMax}`,
+      "-p", "MemorySwapMax=0",
+      "-p", `TasksMax=${tasksMax}`,
+      "--",
+      bwrapPath,
+      ...bwrapArgs,
+    ]
+    : bwrapArgs;
+  // bwrap --clearenv wipes the sandbox env; systemd-run only needs XDG_RUNTIME_DIR / DBUS to reach the user manager.
+  const spawnEnv = useScope ? systemdHostEnv() : {};
 
   return new Promise((resolveRun) => {
     if (signal?.aborted) {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, bwrapFailed: false, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, diskExceeded: false, bwrapFailed: false, stdout: "", stderr: "" });
     }
     const stdio = maskGitFile ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
     let child;
     try {
-      child = spawn(bwrapPath, args, {
+      child = spawn(spawnBin, spawnArgs, {
         cwd: cwdReal,
-        env: {},
+        env: spawnEnv,
         stdio,
         shell: false,
       });
     } catch {
-      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, bwrapFailed: true, stdout: "", stderr: "" });
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, bwrapFailed: true, stdout: "", stderr: "" });
     }
     if (maskGitFile && child.stdio?.[3]) {
       child.stdio[3].on("error", () => {});
@@ -733,36 +894,68 @@ function runGodotInBwrap({
 
     let timedOut = false;
     let cancelled = false;
+    let diskExceeded = false;
     let spawnError = false;
+    let exited = false;
     let done = false;
 
-    const killBwrap = () => {
-      if (!child.pid) return;
-      try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+    const killSandbox = () => {
+      if (!exited && child.pid) {
+        try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      if (unitName && !exited) {
+        try {
+          const killer = spawn(systemctlPath, ["--user", "kill", "-s", "SIGKILL", `${unitName}.scope`], {
+            env: systemdHostEnv(),
+            stdio: "ignore",
+            shell: false,
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch { /* best effort alongside PID kill */ }
+      }
     };
 
     const closed = new Promise((r) => child.once("close", r));
     const timer = setTimeout(() => {
       timedOut = true;
-      killBwrap();
+      killSandbox();
     }, timeoutMs);
+    const diskTimer = setInterval(() => {
+      if (done || diskExceeded) return;
+      const cwdScan = scanDirectoryBytes(cwdReal, { skipGitDir: true });
+      const homeScan = scanDirectoryBytes(homeReal);
+      const fsDropped = fsFreeBytesDropped(fsBaseline);
+      if (
+        cwdScan.unreadable > 0 ||
+        homeScan.unreadable > 0 ||
+        cwdScan.bytes + homeScan.bytes > maxScratchBytes ||
+        fsDropped > maxScratchBytes
+      ) {
+        diskExceeded = true;
+        killSandbox();
+      }
+    }, Math.max(50, diskCheckIntervalMs));
+    diskTimer.unref?.();
     const onAbort = () => {
       cancelled = true;
-      killBwrap();
+      killSandbox();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const finish = async (code, exitSignal) => {
       if (done) return;
       done = true;
+      exited = true;
       clearTimeout(timer);
+      clearInterval(diskTimer);
       signal?.removeEventListener("abort", onAbort);
       // Wait for bwrap itself to exit and close stdio before any post-build check.
       await closed;
       const stdout = outCap.toString();
       const stderr = errCap.toString();
-      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && /^bwrap:\s/m.test(stderr));
-      resolveRun({ code, signal: exitSignal, timedOut, cancelled, bwrapFailed, stdout, stderr });
+      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && !diskExceeded && /^bwrap:\s/m.test(stderr));
+      resolveRun({ code, signal: exitSignal, timedOut, cancelled, diskExceeded, bwrapFailed, stdout, stderr });
     };
 
     child.once("error", () => {
@@ -775,26 +968,127 @@ function runGodotInBwrap({
   });
 }
 
-function sumDirectoryBytes(rootDir) {
-  let total = 0;
+function readFreeBytes(dir) {
+  if (typeof statfsSync !== "function") return null;
+  try {
+    const st = statfsSync(dir);
+    const free = Number(st.bavail) * Number(st.bsize);
+    return Number.isFinite(free) && free >= 0 ? free : null;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotFsFreeBytes(dirs) {
+  const seenDevs = new Set();
+  const out = [];
+  for (const dir of dirs) {
+    let dev = null;
+    try { dev = statSync(dir).dev; } catch { /* ignore */ }
+    if (dev !== null) {
+      if (seenDevs.has(dev)) continue;
+      seenDevs.add(dev);
+    }
+    const startFree = readFreeBytes(dir);
+    if (startFree !== null) out.push({ dir, startFree });
+  }
+  return out;
+}
+
+function fsFreeBytesDropped(snapshots) {
+  let dropped = 0;
+  for (const snap of snapshots) {
+    const curFree = readFreeBytes(snap.dir);
+    if (curFree === null) continue;
+    if (curFree < snap.startFree) dropped += snap.startFree - curFree;
+  }
+  return dropped;
+}
+
+function scanDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
+  let bytes = 0;
+  let unreadable = 0;
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === "EACCES" || err?.code === "EPERM") {
+        let st = null;
+        try { st = lstatSync(dir); } catch { /* vanished mid-walk */ }
+        if (st && !st.isSymbolicLink() && st.isDirectory()) unreadable += 1;
+      }
+      continue;
+    }
     for (const entry of entries) {
       const full = join(dir, entry.name);
       let st;
       try { st = lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
+        if (skipGitDir && dir === rootDir && entry.name === ".git") continue;
         stack.push(full);
       } else if (st.isFile()) {
-        total += st.size;
+        bytes += st.size;
       }
     }
   }
-  return total;
+  return { bytes, unreadable };
+}
+
+function sumDirectoryBytes(rootDir, opts) {
+  return scanDirectoryBytes(rootDir, opts).bytes;
+}
+
+/** Best-effort non-symlink chmod 0700 pass on directories so rmSync can remove chmod 0300/0000 scratch dirs cleanly. */
+function makeTreeRemovable(rootDir) {
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let st;
+    try { st = lstatSync(dir); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    if ((st.mode & 0o700) !== 0o700) {
+      try { chmodSync(dir, (st.mode & 0o777) | 0o700); } catch { continue; }
+    }
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      let childStat;
+      try { childStat = lstatSync(full); } catch { continue; }
+      if (childStat.isSymbolicLink()) continue;
+      if (childStat.isDirectory()) stack.push(full);
+    }
+  }
+}
+
+/** Shared live byte budget for concurrent gzip streams: counts bytes as chunks flow and refunds on abort/error. */
+export function createGzipByteBudget(maxFileBytes, maxTotalBytes) {
+  let total = 0;
+  return {
+    get total() { return total; },
+    createStream() {
+      let fileBytes = 0;
+      let reserved = 0;
+      return {
+        reserve(n) {
+          if (fileBytes + n > maxFileBytes || total + n > maxTotalBytes) return false;
+          fileBytes += n;
+          reserved += n;
+          total += n;
+          return true;
+        },
+        release() {
+          total = Math.max(0, total - reserved);
+          reserved = 0;
+        },
+        get bytes() { return fileBytes; },
+      };
+    },
+  };
 }
 
 /**
@@ -803,7 +1097,7 @@ function sumDirectoryBytes(rootDir) {
  * Over-cap files have any pre-existing `.gz` removed and are skipped so they are served plain.
  * Refuses the build if the total raw output directory exceeds `maxOutputBytes` (default 1 GB).
  */
-async function precompressWebAssets(outDir, cwd, {
+export async function precompressWebAssets(outDir, cwd, {
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   maxGzipFileBytes = DEFAULT_MAX_GZIP_FILE_BYTES,
   maxGzipTotalBytes = DEFAULT_MAX_GZIP_TOTAL_BYTES,
@@ -829,7 +1123,7 @@ async function precompressWebAssets(outDir, cwd, {
     .sort((a, b) => a.name.localeCompare(b.name));
   const manifest = {};
   let totalRawCompressed = 0;
-  let totalGzBytes = 0;
+  const gzBudget = createGzipByteBudget(maxGzipFileBytes, maxGzipTotalBytes);
   let nextIdx = 0;
   const workers = Math.max(1, Math.min(2, Math.trunc(concurrency) || DEFAULT_GZIP_CONCURRENCY));
 
@@ -873,8 +1167,8 @@ async function precompressWebAssets(outDir, cwd, {
 
     const srcHash = createHash("sha256");
     const gzHash = createHash("sha256");
+    const gzStream = gzBudget.createStream();
     let srcSize = 0;
-    let gzSize = 0;
     let overCap = false;
     const hashSrc = new Transform({
       transform(chunk, _enc, cb) {
@@ -889,8 +1183,7 @@ async function precompressWebAssets(outDir, cwd, {
     });
     const hashGz = new Transform({
       transform(chunk, _enc, cb) {
-        gzSize += chunk.length;
-        if (gzSize > maxGzipFileBytes || totalGzBytes + gzSize > maxGzipTotalBytes) {
+        if (!gzStream.reserve(chunk.length)) {
           overCap = true;
           return cb(new Error("GZIP_CAP"));
         }
@@ -907,19 +1200,15 @@ async function precompressWebAssets(outDir, cwd, {
         hashGz,
         createWriteStream("", { fd: dstFd, autoClose: true }),
       );
-      if (totalGzBytes + gzSize > maxGzipTotalBytes) {
-        overCap = true;
-        throw new Error("GZIP_TOTAL_CAP");
-      }
-      totalGzBytes += gzSize;
       renameSync(tmpPath, dst);
       manifest[`/${entry.name}`] = {
         srcSize,
         srcSha256: srcHash.digest("hex"),
-        gzSize,
+        gzSize: gzStream.bytes,
         gzSha256: gzHash.digest("hex"),
       };
     } catch (err) {
+      gzStream.release();
       rmSync(tmpPath, { force: true });
       totalRawCompressed = Math.max(0, totalRawCompressed - srcStat.size);
       if (overCap) return;
@@ -986,96 +1275,129 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
-  // Validate private HOME inside cwd before writing anything or binding into the sandbox (refuses committed .vs-home symlink).
-  prepareGodotHome(cwd);
+  // Prepare private HOME outside the preview checkout so a committed .vs-home symlink is never touched.
+  const { homeReal, ownsHome } = prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
+  try {
+    const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
+    const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
+    const updatedPresets = upsertWebExportPreset(existingPresets, {
+      presetName,
+      exportPath: exportHtmlRel,
+      releaseTemplate: SANDBOX_TPL_RELEASE,
+      debugTemplate: SANDBOX_TPL_DEBUG,
+    });
 
-  const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
-  const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
-  const updatedPresets = upsertWebExportPreset(existingPresets, {
-    presetName,
-    exportPath: exportHtmlRel,
-    releaseTemplate: SANDBOX_TPL_RELEASE,
-    debugTemplate: SANDBOX_TPL_DEBUG,
-  });
+    // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
+    safeWriteFileInRoot(cwd, projectFile, applyWebRendererOverride(projectText));
+    safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
 
-  // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
-  safeWriteFileInRoot(cwd, projectFile, applyWebRendererOverride(projectText));
-  safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const timeoutMsg = formatTimeoutMessage(timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
+    const systemdRunPath = opts.systemdRunPath !== undefined ? opts.systemdRunPath : SYSTEMD_RUN_PATH;
+    const systemctlPath = opts.systemctlPath ?? SYSTEMCTL_PATH;
+    const signal = opts.signal ?? ctx?.signal;
+    const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
+      ? opts.captureEdgeBytes
+      : CAPTURE_EDGE_BYTES;
+    const resourceOpts = {
+      memoryMax: opts.memoryMax ?? DEFAULT_MEMORY_MAX,
+      tasksMax: Number.isInteger(opts.tasksMax) && opts.tasksMax > 0 ? opts.tasksMax : DEFAULT_TASKS_MAX,
+      tmpfsBytes: Number.isFinite(opts.tmpfsBytes) && opts.tmpfsBytes > 0 ? Math.trunc(opts.tmpfsBytes) : DEFAULT_TMPFS_BYTES,
+      maxScratchBytes: Number.isFinite(opts.maxScratchBytes) && opts.maxScratchBytes > 0 ? opts.maxScratchBytes : DEFAULT_MAX_SCRATCH_BYTES,
+      diskCheckIntervalMs: Number.isFinite(opts.diskCheckIntervalMs) && opts.diskCheckIntervalMs > 0 ? opts.diskCheckIntervalMs : DEFAULT_DISK_CHECK_INTERVAL_MS,
+    };
 
-  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
-  const timeoutMsg = formatTimeoutMessage(timeoutMs);
-  const deadline = Date.now() + timeoutMs;
-  const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
-  const signal = opts.signal ?? ctx?.signal;
-  const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
-    ? opts.captureEdgeBytes
-    : CAPTURE_EDGE_BYTES;
+    // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
+    const importRes = await runGodotInBwrap({
+      bwrapPath,
+      systemdRunPath,
+      systemctlPath,
+      cwdReal,
+      homeReal,
+      engineReal,
+      releaseTplReal,
+      debugTplReal,
+      commandArgs: ["--headless", "--path", ".", "--import"],
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      signal,
+      captureEdgeBytes,
+      ...resourceOpts,
+    });
+    if (importRes.cancelled) {
+      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (importRes.diskExceeded) {
+      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
+    }
+    if (importRes.timedOut) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
+    if (importRes.bwrapFailed) {
+      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+    }
+    if (importRes.code !== 0) {
+      const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
+      const err = new PreviewError(
+        "GODOT_IMPORT_FAILED",
+        loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
+      );
+      if (loc) err.scriptLocation = loc;
+      throw err;
+    }
 
-  // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
-  const importRes = await runGodotInBwrap({
-    bwrapPath,
-    cwdReal,
-    engineReal,
-    releaseTplReal,
-    debugTplReal,
-    commandArgs: ["--headless", "--path", ".", "--import"],
-    timeoutMs: Math.max(1, deadline - Date.now()),
-    signal,
-    captureEdgeBytes,
-  });
-  if (importRes.cancelled) {
-    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-  }
-  if (importRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-  if (importRes.bwrapFailed) {
-    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-  }
-  if (importRes.code !== 0) {
-    const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
-    const err = new PreviewError(
-      "GODOT_IMPORT_FAILED",
-      loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
-    );
-    if (loc) err.scriptLocation = loc;
-    throw err;
-  }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
 
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-
-  // Step 2: headless single-threaded web release export inside bubblewrap.
-  const exportRes = await runGodotInBwrap({
-    bwrapPath,
-    cwdReal,
-    engineReal,
-    releaseTplReal,
-    debugTplReal,
-    commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
-    timeoutMs: remaining,
-    signal,
-    captureEdgeBytes,
-  });
-  if (exportRes.cancelled) {
-    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-  }
-  if (exportRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-  if (exportRes.bwrapFailed) {
-    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-  }
-  if (exportRes.code !== 0) {
-    const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
-    const err = new PreviewError(
-      "GODOT_EXPORT_FAILED",
-      loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
-    );
-    if (loc) err.scriptLocation = loc;
-    throw err;
+    // Step 2: headless single-threaded web release export inside bubblewrap.
+    const exportRes = await runGodotInBwrap({
+      bwrapPath,
+      systemdRunPath,
+      systemctlPath,
+      cwdReal,
+      homeReal,
+      engineReal,
+      releaseTplReal,
+      debugTplReal,
+      commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
+      timeoutMs: remaining,
+      signal,
+      captureEdgeBytes,
+      ...resourceOpts,
+    });
+    if (exportRes.cancelled) {
+      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (exportRes.diskExceeded) {
+      throw new PreviewError("GODOT_DISK_LIMIT", "The build used too much disk space and was stopped.");
+    }
+    if (exportRes.timedOut) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
+    if (exportRes.bwrapFailed) {
+      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+    }
+    if (exportRes.code !== 0) {
+      const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
+      const err = new PreviewError(
+        "GODOT_EXPORT_FAILED",
+        loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
+      );
+      if (loc) err.scriptLocation = loc;
+      throw err;
+    }
+  } finally {
+    if (ownsHome) {
+      makeTreeRemovable(homeReal);
+      try {
+        rmSync(homeReal, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup so a stubborn scratch entry never masks the real build error.
+      }
+    }
   }
 
   // Re-verify outDir and index.html after branch code ran (refuse any symlink planted by branch scripts).

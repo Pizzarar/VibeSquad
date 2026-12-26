@@ -5,7 +5,7 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
@@ -13,7 +13,7 @@ import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteSt
 import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
-import { buildGodotWeb, isGodotProject } from "./try-godot.mjs";
+import { buildGodotWeb, inspectGodotRef, isGodotMainline } from "./try-godot.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import {
   getJudgingSession,
@@ -331,15 +331,19 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     if (activeEntry.cancelled) buildAbort.abort();
     const bKey = buildKey(project, ref);
     activeBuilds.set(bKey, activeEntry);
-    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")), signal: buildAbort.signal };
+    const previewStateDir = stateDir(project, home);
+    mkdirSync(previewStateDir, { recursive: true });
+    const buildHome = mkdtempSync(join(previewStateDir, ".vs-home-"));
     let buildOut;
     try {
+      const buildCtx = { project, ref, sha, repoRoot, buildHome, env: scrubbedEnv(buildHome), signal: buildAbort.signal };
       if (buildAbort.signal.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
       buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
       if (buildAbort.signal.aborted || activeEntry.cancelled) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
     } finally {
       if (activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
       if (cancelSignal) cancelSignal.removeEventListener("abort", onParentAbort);
+      rmSync(buildHome, { recursive: true, force: true });
     }
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
@@ -491,10 +495,21 @@ function waitReady(child, timeoutMs = 10_000) {
   });
 }
 
-/** `vite build` (or Godot web export when `project.godot` is present) with scrubbed env and own process group. */
+/** `vite build` (or Godot web export when git tree has `project.godot`) with scrubbed env and own process group. */
 async function defaultBuild(cwd, ctx) {
-  if (isGodotProject(cwd)) return buildGodotWeb(cwd, ctx);
-  const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
+  if (!ctx?.repoRoot || !ctx?.sha) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not verify project.godot from git history.");
+  }
+  const branchGodot = await inspectGodotRef(ctx.repoRoot, ctx.sha);
+  if (branchGodot.isGodot) return buildGodotWeb(cwd, ctx);
+  if (branchGodot.kind !== "missing") {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "This branch's project.godot is not a regular file.");
+  }
+  if (await isGodotMainline(ctx.repoRoot)) {
+    throw new PreviewError("GODOT_PROJECT_MISSING", "This branch is missing project.godot.");
+  }
+  const env = ctx.env;
+  if (!env) throw new PreviewError("BUILD_FAILED", "missing scrubbed build env");
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }

@@ -1,16 +1,18 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createTcpServer } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
-import { runGrouped } from "../server/preview-safe.mjs";
+import { runGrouped, scrubbedEnv } from "../server/preview-safe.mjs";
 import {
   applyWebRendererOverride,
   buildGodotWeb,
+  createGzipByteBudget,
   createHeadTailCapture,
   discoverGodotEngines,
   extractBranchScriptErrorLocation,
@@ -18,6 +20,7 @@ import {
   isGodotProject,
   parseGodotVersion,
   pickGodotEngine,
+  precompressWebAssets,
   readGodotFeatures,
   requiredGodotMinor,
   upsertWebExportPreset,
@@ -180,8 +183,8 @@ test("stub engine builds single-threaded web release, scrubs env, writes preset 
   assert.ok(calls[1].args.includes("--export-release"));
   for (const c of calls) {
     assert.equal(c.secret, null, "host secrets must not leak to Godot");
-    assert.equal(c.home, "/work/.vs-home", "HOME must stay inside sandboxed preview scratch");
-    assert.equal(c.xdg, "/work/.vs-home/.local/share", "XDG_DATA_HOME must stay inside private HOME");
+    assert.equal(c.home, "/vs-home", "HOME must live outside /work inside its own private dir");
+    assert.equal(c.xdg, "/vs-home/.local/share", "XDG_DATA_HOME must stay inside private HOME");
   }
 
   // Verify project.godot and export_presets.cfg were updated in the copy with sandbox template paths
@@ -237,15 +240,18 @@ test("H1: planted .gz symlink does not overwrite outside host file, and committe
   );
   assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
 
-  // Committed .vs-home symlink pointing outside must be refused before binding without touching victim
+  // Committed .vs-home symlink pointing outside must never be created into or touched
+  rmSync(join(proj, ".vs-godot-dist"), { recursive: true, force: true });
   rmSync(join(proj, "project.godot"), { force: true });
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   rmSync(join(proj, ".vs-home"), { recursive: true, force: true });
-  symlinkSync(outside, join(proj, ".vs-home"));
-  await assert.rejects(
-    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot }),
-    { code: "UNSAFE_SCRATCH" },
-  );
+  const symTarget = join(outside, "created-via-symlink");
+  symlinkSync(symTarget, join(proj, ".vs-home"));
+  assert.throws(() => scrubbedEnv(join(proj, ".vs-home")), { code: "UNSAFE_SCRATCH" });
+  assert.throws(() => scrubbedEnv(join(proj, ".vs-home", "nested")), { code: "UNSAFE_SCRATCH" });
+  assert.equal(existsSync(symTarget), false, "scrubbedEnv must never mkdir through a symlink");
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
+  assert.equal(existsSync(symTarget), false, "buildGodotWeb must keep private HOME outside the checkout and never touch .vs-home symlink");
   assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
 });
 
@@ -599,5 +605,269 @@ test("L2: head+tail capture keeps first and last 64 KB so a late script error is
       assert.equal(err.message, "The game could not be exported for the browser (res://scripts/late.gd:88).");
       return true;
     },
+  );
+});
+
+test("M2: runGrouped kills unref'd grandchildren after normal exit, never hits empty group or unrelated PID, and kills group on timeout", async (t) => {
+  const { proj } = makeWorkspace(t);
+  const groupSignals = [];
+  const positiveSignals = [];
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, sig) => {
+    if (pid < 0) groupSignals.push({ pid, sig });
+    else if (pid > 0) positiveSignals.push({ pid, sig });
+    return realKill(pid, sig);
+  });
+
+  // Case 1: leader spawns an unref'd grandchild and exits 0 -> grandchild is killed without negative-PID signal
+  const normalGcMarker = join(proj, ".normal-exit-gc-lived");
+  const okWithGc = await runGrouped(
+    [
+      process.execPath,
+      "-e",
+      `const { spawn } = require("node:child_process"); const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(normalGcMarker)}, "alive"), 300)'], { stdio: "ignore" }); gc.unref(); process.exit(0);`,
+    ],
+    { cwd: proj, env: process.env, timeoutMs: 5000 },
+  );
+  assert.equal(okWithGc.code, 0);
+  assert.deepEqual(groupSignals, [], "must never call process.kill(-pid) after leader has exited");
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(existsSync(normalGcMarker), false, "unref'd grandchild must be killed before runGrouped resolves");
+
+  // Case 2: empty group exits 0 -> zero negative-PID signals and an unrelated PID is never touched
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { realKill(unrelated.pid, "SIGKILL"); } catch {} });
+  positiveSignals.length = 0;
+  const okEmpty = await runGrouped([process.execPath, "-e", "process.exit(0)"], { cwd: proj, env: process.env, timeoutMs: 5000 });
+  assert.equal(okEmpty.code, 0);
+  assert.deepEqual(groupSignals, [], "must never call process.kill(-pid) after empty group exits");
+  assert.equal(positiveSignals.some((s) => s.pid === unrelated.pid), false, "must never signal an unrelated PID");
+  assert.doesNotThrow(() => realKill(unrelated.pid, 0), "unrelated process must still be alive");
+
+  // Case 3: leader + grandchild timed out while leader is alive -> both killed
+  const marker = join(proj, ".gc-lived");
+  const timed = await runGrouped(
+    [
+      process.execPath,
+      "-e",
+      `const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "alive"), 300)'], { stdio: "ignore" }); setInterval(() => {}, 1000);`,
+    ],
+    { cwd: proj, env: process.env, timeoutMs: 150 },
+  );
+  assert.equal(timed.timedOut, true);
+  assert.ok(groupSignals.length >= 1, "group kill fires while leader is verified alive");
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(existsSync(marker), false, "grandchild must be dead after timeout");
+});
+
+test("L2: gzip byte budget counts chunks while streaming so two compressors cannot both pass total cap", async (t) => {
+  const budget = createGzipByteBudget(80, 100);
+  const s1 = budget.createStream();
+  const s2 = budget.createStream();
+  assert.equal(s1.reserve(60), true);
+  assert.equal(budget.total, 60);
+  assert.equal(s2.reserve(50), false, "second concurrent stream must fail while first holds 60/100");
+  s2.release();
+  assert.equal(budget.total, 60, "failed stream release must only refund its own bytes");
+  assert.equal(s1.reserve(20), true);
+  assert.equal(budget.total, 80);
+
+  // Two small incompressible files (raw sum <= cap, gzip sum > cap due to header+trailer) via precompressWebAssets
+  const { proj } = makeWorkspace(t);
+  const outDir = join(proj, "dist");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "a.js"), Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+  writeFileSync(join(outDir, "b.js"), Buffer.from([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]));
+  const manifest = await precompressWebAssets(outDir, proj, {
+    maxOutputBytes: 1000,
+    maxGzipFileBytes: 100,
+    maxGzipTotalBytes: 40,
+    concurrency: 2,
+  });
+  const totalGz = Object.values(manifest).reduce((sum, entry) => sum + entry.gzSize, 0);
+  assert.ok(totalGz <= 40, `total gzip bytes ${totalGz} must stay <= 40`);
+  assert.equal(Object.keys(manifest).length, 1, "only one of the two concurrent files can fit inside 40B gzip cap");
+});
+
+test("L3: bubblewrap disables nested user namespaces inside the sandbox", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+  const report = join(proj, ".userns.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { spawnSync } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const r = spawnSync("/usr/bin/unshare", ["-U", "/usr/bin/true"], { encoding: "utf8" });
+      fs.writeFileSync("/work/.userns.json", JSON.stringify({ status: r.status, stderr: r.stderr || "" }));
+      const outHtml = args[args.length - 1];
+      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
+  const res = JSON.parse(readFileSync(report, "utf8"));
+  assert.notEqual(res.status, 0, "nested unshare -U must fail when --disable-userns is enabled");
+});
+
+test("M3: tmpfs --size cap, scratch disk cap, systemd MemoryMax, abort signal kill, and missing systemd-run fallback", async (t) => {
+  const { proj, binDir, tplRoot, outside } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+
+  // 1) tmpfs --size cap enforced inside sandbox
+  const tmpfsReport = join(proj, ".tmpfs.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      let errCode = null;
+      try {
+        fs.writeFileSync("/tmp/fill.bin", Buffer.alloc(4 * 1024 * 1024, 0x41));
+      } catch (e) {
+        errCode = e.code || String(e);
+      }
+      fs.writeFileSync("/work/.tmpfs.json", JSON.stringify({ errCode }));
+      const outHtml = args[args.length - 1];
+      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, tmpfsBytes: 1024 * 1024 });
+  assert.equal(JSON.parse(readFileSync(tmpfsReport, "utf8")).errCode, "ENOSPC", "/tmp tmpfs must enforce --size cap");
+
+  // 2) Missing systemd-run still builds with other limits and warns only once
+  const warns = [];
+  t.mock.method(console, "warn", (...args) => { warns.push(args.join(" ")); });
+  const noSystemd = join(outside, "no-such-systemd-run");
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, systemdRunPath: noSystemd, tmpfsBytes: 1024 * 1024 });
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, systemdRunPath: noSystemd, tmpfsBytes: 1024 * 1024 });
+  assert.equal(warns.filter((w) => /systemd-run/.test(w)).length, 1, "missing systemd-run warning must be logged once");
+
+  // 3) Scratch disk cap kills build and detached grandchild with GODOT_DISK_LIMIT
+  const diskMarker = join(proj, ".disk-gc-survived");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.disk-gc-survived", "yes"), 400)'], { detached: true, stdio: "ignore" });
+      gc.unref();
+      fs.writeFileSync("/work/blob.bin", Buffer.alloc(512 * 1024, 0x58));
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    }),
+    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
+  );
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(existsSync(diskMarker), false, "detached grandchild must be killed when disk cap trips");
+  rmSync(join(proj, "blob.bin"), { force: true });
+
+  // 4) AbortSignal stops a build running inside systemd-run scope and kills detached grandchild
+  const abortMarker = join(proj, ".abort-gc-survived");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const { spawn } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.abort-gc-survived", "yes"), 400)'], { detached: true, stdio: "ignore" });
+      gc.unref();
+      setInterval(() => {}, 1000);
+    }
+  `);
+  const ac = new AbortController();
+  const abortTimer = setTimeout(() => ac.abort(), 250);
+  try {
+    await assert.rejects(
+      buildGodotWeb(proj, { signal: ac.signal }, { engineDirs: [binDir], templatesRoot: tplRoot, timeoutMs: 5000 }),
+      { code: "GODOT_BUILD_CANCELLED", message: "The build was stopped." },
+    );
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(existsSync(abortMarker), false, "detached grandchild must be killed when AbortSignal fires");
+
+  // 5) systemd-run MemoryMax stops a runaway allocator
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const chunks = [];
+      while (true) chunks.push(Buffer.alloc(16 * 1024 * 1024, 0x77));
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, memoryMax: "64M", timeoutMs: 10_000 }),
+    (err) => err?.code === "GODOT_EXPORT_FAILED",
+  );
+});
+
+test("M1/L4: chmod 0300 hidden dir and unlinked open file trip GODOT_DISK_LIMIT and home cleanup chmods before rmSync", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+  const hiddenDir = join(proj, "hidden");
+  t.after(() => { try { chmodSync(hiddenDir, 0o700); } catch {} });
+
+  // Case 1: write past cap into /work/hidden and chmod 0300 it (and lock a /vs-home subdir too)
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      fs.mkdirSync("/work/hidden", { recursive: true });
+      fs.writeFileSync("/work/hidden/blob.bin", Buffer.alloc(512 * 1024, 0x59));
+      fs.chmodSync("/work/hidden", 0o300);
+      fs.mkdirSync("/vs-home/locked", { recursive: true });
+      fs.writeFileSync("/vs-home/locked/x.bin", "locked");
+      fs.chmodSync("/vs-home/locked", 0o000);
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    }),
+    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
+  );
+  chmodSync(hiddenDir, 0o700);
+  rmSync(hiddenDir, { recursive: true, force: true });
+  const leftoverHomes = readdirSync(dirname(proj)).filter((n) => n.startsWith(".vs-godot-home-"));
+  assert.deepEqual(leftoverHomes, [], "private HOME containing chmod 0000 dir must be cleaned up cleanly");
+
+  // Case 2: unlinked-but-open file exceeding cap is caught via statfsSync free-space delta
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const fd = fs.openSync("/work/unlinked.bin", "w+");
+      fs.writeSync(fd, Buffer.alloc(2 * 1024 * 1024, 0x5a));
+      fs.unlinkSync("/work/unlinked.bin");
+      globalThis.__keepOpenFd = fd;
+      setInterval(() => {}, 1000);
+    }
+  `);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxScratchBytes: 128 * 1024,
+      diskCheckIntervalMs: 50,
+      timeoutMs: 5000,
+    }),
+    { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },
   );
 });

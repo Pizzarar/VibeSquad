@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { cancelActivePreviewBuild, checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview, stopPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
+import { GODOT_MAINLINES, inspectGodotRef } from "./try-godot.mjs";
 
 const SHOWN = 12;
 const SEARCH_SHOWN = 50;
@@ -42,7 +43,7 @@ async function git(repoRoot, args) {
   return result.out;
 }
 
-const MAINLINES = ["refs/heads/master", "refs/heads/main", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+const MAINLINES = GODOT_MAINLINES;
 const isMainline = ref => MAINLINES.includes(`refs/heads/${ref}`) || MAINLINES.includes(`refs/remotes/${ref}`);
 const ROW = "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)";
 /** A branch name read as words, for work whose last commit says nothing. */
@@ -53,8 +54,9 @@ const spoken = ref => {
 
 /** Web apps and Godot games can be built and opened in the browser here. */
 async function opensInBrowser(project, repoRoot, ref) {
-  return Boolean(getPreviewBuildHook(project))
-    || (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name) || name === "project.godot");
+  if (getPreviewBuildHook(project)) return true;
+  if ((await inspectGodotRef(repoRoot, ref)).isGodot) return true;
+  return (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name));
 }
 
 /** Everything finished so far comes first, then work already started here, then unfinished work, newest first. */
@@ -131,6 +133,12 @@ function validScriptLoc(error) {
 /** Never forward raw build/engine output to the Try UI or logs: map to fixed sentences by step. */
 function plainFailure(error) {
   const code = error?.code;
+  if (code === "GODOT_PROJECT_MISSING") {
+    return "This branch is missing project.godot.";
+  }
+  if (code === "GODOT_PROJECT_INVALID") {
+    return "This branch's project.godot is not a regular file.";
+  }
   if (code === "GODOT_ENGINE_MISSING") {
     const v = typeof error?.godotVersion === "string" && STRICT_GODOT_VER.test(error.godotVersion) ? error.godotVersion : null;
     return v ? `Godot ${v} is not installed on this computer.` : "No matching Godot version is installed on this computer.";
@@ -145,6 +153,9 @@ function plainFailure(error) {
   }
   if (code === "GODOT_BUILD_CANCELLED") {
     return "The build was stopped.";
+  }
+  if (code === "GODOT_DISK_LIMIT") {
+    return "The build used too much disk space and was stopped.";
   }
   if (code === "GODOT_SANDBOX_UNAVAILABLE") {
     return "The build sandbox (bubblewrap) is not available on this computer.";
