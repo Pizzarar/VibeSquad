@@ -208,7 +208,7 @@ export function runChainShapes({ registry }) {
       const chainIds = group.map((c) => c.chainId).sort(cmpStr);
       const fewNote = distinctTypes.size <= 3 ? `; only ${distinctTypes.size} step types in use` : "";
       out.push({
-        id: `check:#21:opener:${opener}:${chainIds.join("+")}`,
+        id: `check:#21:opener:${opener}:${group.length}of${chains.length}:${chainIds.join("+")}`,
         check: "#21",
         severity: "warn",
         entityRef: null,

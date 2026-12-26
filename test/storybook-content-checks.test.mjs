@@ -202,7 +202,7 @@ test("#21 quest-chain shape homogeneity: names chains on shared opener, flags id
     assert.ok(h.id.startsWith("check:#21:"));
     assert.match(h.msg, /hint, not an error/);
   }
-  const opener = hits.find((h) => h.id === "check:#21:opener:deliver:alpha+beta+delta+gamma");
+  const opener = hits.find((h) => h.id === "check:#21:opener:deliver:4of4:alpha+beta+delta+gamma");
   assert.ok(opener);
   for (const name of ["alpha", "beta", "gamma", "delta"]) assert.ok(opener.msg.includes(name), `should name ${name}`);
   assert.match(opener.msg, /only 3 step types in use/);
@@ -366,10 +366,29 @@ test("#21 treats task types dialogue_node and dialogue-node as the same type", (
   ]);
   const hits = runChainShapes(ctx);
   assert.equal(hits.length, 2, hits.map((f) => f.msg).join("\n"));
-  const opener = hits.find((h) => h.id === "check:#21:opener:dialogue-node:alpha+beta+delta+gamma");
+  const opener = hits.find((h) => h.id === "check:#21:opener:dialogue-node:4of4:alpha+beta+delta+gamma");
   assert.ok(opener, `expected normalized opener finding, got: ${hits.map((h) => h.id).join(", ")}`);
   assert.match(opener.msg, /4\/4 quest chains open with "dialogue-node"/);
   const seq = hits.find((h) => h.id === "check:#21:sequence:dialogue-node>deliver:alpha+beta");
   assert.ok(seq, `expected normalized sequence finding, got: ${hits.map((h) => h.id).join(", ")}`);
   assert.match(seq.msg, /"dialogue-node -> deliver"/);
+});
+
+test("#21 opener id changes when 4/4 becomes 4/5 so a dismissed opener shows again", () => {
+  const step = (trader, index, type, line) => entity({
+    id: `${trader}_${index}`, kind: "quest_step", display: `${trader} ${index}`, source: src("data/quests.json", line),
+    data: { trader, index, task: { type } },
+  });
+  const fourOfFour = [
+    step("alpha", 1, "deliver", 10),
+    step("beta", 1, "deliver", 20),
+    step("gamma", 1, "deliver", 30),
+    step("delta", 1, "deliver", 40),
+  ];
+  const h4 = runChainShapes(makeCtx(fourOfFour)).find((h) => h.id.startsWith("check:#21:opener:"));
+  const h5 = runChainShapes(makeCtx([...fourOfFour, step("epsilon", 1, "explore", 50)])).find((h) => h.id.startsWith("check:#21:opener:"));
+  assert.ok(h4 && h5);
+  assert.match(h4.msg, /^4\/4 quest chains open with "deliver"/);
+  assert.match(h5.msg, /^4\/5 quest chains open with "deliver"/);
+  assert.notEqual(h4.id, h5.id, "4/4 -> 4/5 must change id so dismissal does not hide the new ratio");
 });

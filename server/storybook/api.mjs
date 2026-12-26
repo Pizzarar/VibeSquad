@@ -18,7 +18,7 @@ import { diffChanges, readSeen, seenRecord, writeSeen } from "./changes.mjs";
 import { buildGlossary } from "./glossary.mjs";
 import { buildProgress } from "./progress.mjs";
 import { readDismissed, readSuggestions, updateDismissed, writeSuggestions } from "./suggestions.mjs";
-import { findingDismissId, readCheckDismissals, updateCheckDismissal } from "./check-dismissals.mjs";
+import { CHECK_ID_MAX_LEN, findingDismissId, readCheckDismissals, resetDamagedCheckDismissals, updateCheckDismissal } from "./check-dismissals.mjs";
 import { addStorybookInboxCard } from "../inbox.mjs";
 import { studioRequest, STUDIO_ROUTE, clearStudioCache } from "./studio-api.mjs";
 export { STUDIO_ROUTE };
@@ -242,7 +242,7 @@ export function auditLine(snap) {
 
 const CHANGES_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/changes(\/seen)?\/?$/;
 const SUGGESTIONS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/suggestions(\/dismiss)?\/?$/;
-const CHECKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/checks\/(dismissals|dismiss|send-to-lane)\/?$/;
+const CHECKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/checks\/(dismissals|dismiss|send-to-lane|reset-damaged)\/?$/;
 
 const sendJson = (res, status, body) => {
   res.statusCode = status;
@@ -363,11 +363,15 @@ function handleChecksRoute(req, res, project, action, deps) {
       }, storeOpts);
       return sendJson(res, 200, out);
     }
+    if (action === "reset-damaged") {
+      const out = resetDamagedCheckDismissals(key, storeOpts);
+      return sendJson(res, 200, out);
+    }
     // send-to-lane: reuse addStorybookInboxCard and verify the finding against the project snapshot
     const laneId = typeof body?.laneId === "string" ? body.laneId.trim() : "";
     const findingId = typeof body?.id === "string" ? body.id.trim() : "";
     if (!laneId || laneId.length > 256) throw new StorybookError(400, "laneId required");
-    if (!findingId || findingId.length > 512) throw new StorybookError(400, "finding id required");
+    if (!findingId || findingId.length > CHECK_ID_MAX_LEN) throw new StorybookError(400, "finding id required");
     const requestedRef = typeof body?.ref === "string" && body.ref.trim() ? body.ref.trim() : undefined;
     const snap = await buildSnapshot(key, { ...deps, ref: requestedRef });
     const finding = (snap.findings ?? []).find((f) => findingDismissId(f) === findingId);

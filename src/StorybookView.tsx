@@ -559,7 +559,7 @@ function Characters({ idx, findings, sel, setSel, renderChip, onReview, progress
 const PAGE = 200; // the text inventory is thousands of rows; render a page at a time
 
 type LaneOption = { id: string; name: string; code: string | null };
-type ActionResult = { ok: boolean; error?: string; reused?: boolean };
+type ActionResult = { ok: boolean; error?: string; reused?: boolean; backupName?: string };
 
 function Findings({
   items: allItems,
@@ -567,6 +567,7 @@ function Findings({
   dismissalsDamaged = null,
   onDismiss,
   onUndoDismiss,
+  onResetDamaged,
   lanes = [],
   onSendToLane,
   idx,
@@ -587,6 +588,7 @@ function Findings({
   dismissalsDamaged?: string | null;
   onDismiss?: (dismissId: string, reason: string) => Promise<ActionResult>;
   onUndoDismiss?: (dismissId: string) => Promise<ActionResult>;
+  onResetDamaged?: () => Promise<ActionResult>;
   lanes?: LaneOption[];
   onSendToLane?: (dismissId: string, laneId: string) => Promise<ActionResult>;
   idx: EntityIndex;
@@ -611,6 +613,8 @@ function Findings({
   const [sendKey, setSendKey] = useState<string | null>(null);
   const [sendLane, setSendLane] = useState<string>("");
   const [rowBusy, setRowBusy] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetNotice, setResetNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [rowNotice, setRowNotice] = useState<Record<string, { kind: "ok" | "err"; text: string }>>({});
   const dismissBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const sendBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -618,6 +622,19 @@ function Findings({
   useEffect(() => {
     if (dismissedItems.length === 0 && showDismissed) setShowDismissed(false);
   }, [dismissedItems.length, showDismissed]);
+  const handleResetDamaged = async () => {
+    if (!onResetDamaged || resetBusy) return;
+    setResetBusy(true);
+    setResetNotice(null);
+    const res = await onResetDamaged();
+    setResetBusy(false);
+    if (res.ok) {
+      const kept = res.backupName ? ` The damaged copy was kept aside as ${res.backupName}.` : "";
+      setResetNotice({ kind: "ok", text: `Started fresh.${kept}` });
+    } else {
+      setResetNotice({ kind: "err", text: res.error ?? "Could not start fresh." });
+    }
+  };
   const shown = useMemo(() => filtered.slice(0, limit), [filtered, limit]);
   const cats = SB_CATEGORIES.filter((c) => counts[c] > 0 || active.has(c));
   const openDismiss = (it: ListItem) => {
@@ -685,8 +702,27 @@ function Findings({
   return (
     <div>
       {dismissalsDamaged && (
-        <p className="sb-notice sb-dismiss-damaged" role="alert" data-testid="sb-dismiss-damaged">
-          {dismissalsDamaged}
+        <div className="sb-notice sb-dismiss-damaged" role="alert" data-testid="sb-dismiss-damaged">
+          <p className="sb-dismiss-damaged-msg">{dismissalsDamaged}</p>
+          {onResetDamaged && (
+            <button
+              type="button"
+              className="sb-btn sb-finding-inline-btn"
+              data-testid="sb-dismiss-reset"
+              disabled={resetBusy}
+              onClick={() => void handleResetDamaged()}
+            >
+              {resetBusy ? "Starting fresh…" : "Keep damaged copy aside and start fresh"}
+            </button>
+          )}
+          {resetNotice?.kind === "err" && (
+            <p className="sb-finding-note sb-err" role="alert">{resetNotice.text}</p>
+          )}
+        </div>
+      )}
+      {!dismissalsDamaged && resetNotice?.kind === "ok" && (
+        <p className="sb-notice sb-dismiss-damaged" role="status" data-testid="sb-dismiss-reset-done">
+          {resetNotice.text}
         </p>
       )}
       {allowed.length > 1 && <div className="sb-seg" role="group" aria-label="Findings scope" data-testid="sb-scope">
@@ -2774,13 +2810,18 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       .map((l) => ({ id: l.id, name: l.name || l.id, code: l.code ?? null }));
   }, [projectId, teamsRev]);
   const dismissCheckFinding = useCallback(async (dismissId: string, reason: string, undo = false): Promise<ActionResult> => {
+    const my = ++dismissalsSeq.current;
     try {
       const r = await call(`${api(projectId)}/checks/dismiss`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: dismissId, reason, ...(undo ? { undo: true } : {}) }),
       });
-      if (r.status === 200 && Array.isArray(r.body?.dismissals)) {
+      const ok = r.status === 200 && Array.isArray(r.body?.dismissals);
+      if (dismissalsSeq.current !== my) {
+        return ok ? { ok: true } : { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+      }
+      if (ok) {
         setCheckDismissals({ exists: true, damaged: false, error: null, dismissals: r.body.dismissals as SbCheckDismissal[] });
         return { ok: true };
       }
@@ -2793,6 +2834,27 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     }
   }, [projectId]);
   const undoDismissCheckFinding = useCallback((dismissId: string) => dismissCheckFinding(dismissId, "", true), [dismissCheckFinding]);
+  const resetDamagedCheckDismissals = useCallback(async (): Promise<ActionResult> => {
+    const my = ++dismissalsSeq.current;
+    try {
+      const r = await call(`${api(projectId)}/checks/reset-damaged`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const ok = r.status === 200 && Array.isArray(r.body?.dismissals);
+      if (dismissalsSeq.current !== my) {
+        return ok ? { ok: true, backupName: typeof r.body?.backupName === "string" ? r.body.backupName : undefined } : { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+      }
+      if (ok) {
+        setCheckDismissals({ exists: true, damaged: false, error: null, dismissals: r.body.dismissals as SbCheckDismissal[] });
+        return { ok: true, backupName: typeof r.body?.backupName === "string" ? r.body.backupName : undefined };
+      }
+      return { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [projectId]);
   const sendCheckFindingToLane = useCallback(async (dismissId: string, laneId: string): Promise<ActionResult> => {
     try {
       const r = await call(`${api(projectId)}/checks/send-to-lane`, {
@@ -3145,7 +3207,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-        {tab === "problems" && <Findings items={items} dismissedItems={dismissedItems} dismissalsDamaged={checkDismissals.damaged ? checkDismissals.error : null} onDismiss={(id, reason) => dismissCheckFinding(id, reason, false)} onUndoDismiss={undoDismissCheckFinding} lanes={projectLanes} onSendToLane={sendCheckFindingToLane} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
+        {tab === "problems" && <Findings items={items} dismissedItems={dismissedItems} dismissalsDamaged={checkDismissals.damaged ? checkDismissals.error : null} onDismiss={(id, reason) => dismissCheckFinding(id, reason, false)} onUndoDismiss={undoDismissCheckFinding} onResetDamaged={resetDamagedCheckDismissals} lanes={projectLanes} onSendToLane={sendCheckFindingToLane} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
         {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
       </main>
     </>
