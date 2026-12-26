@@ -1761,15 +1761,16 @@ export class Runner {
           // after idle, before the same-agent retry arrives. Preserve its
           // session (or the undelivered first prompt if setup failed).
           const limit = entry.limit === 'confirmed-quota-exhausted' ? entry.limit : providerLimitKind(info?.error) ?? entry.limit;
-          if (limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
-              this.adapters[provider].canPark && (entry.sessionId || entry.setupText)) {
+          const rateLimitParked = limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
+              this.adapters[provider].canPark && (entry.sessionId || entry.setupText);
+          if (rateLimitParked) {
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
               ...(!entry.sessionId ? { retryText: entry.setupText } : {}) });
             this.store.append(id, 'status', { status: 'parked' });
           } else this.store.append(id, 'exit', info);
           if (this.live.get(id) === entry) this.live.delete(id);
-          this._reapAfterEnd(id, entry, 'exit');
+          this._reapAfterEnd(id, entry, 'exit', { keepTmp: rateLimitParked });
           this._pump();
         },
       });
@@ -1777,8 +1778,10 @@ export class Runner {
     } catch (err) {
       this._clearSwapForSuccessor(id);
       if (this.live.get(id) === entry) this.live.delete(id);
-      this._cleanupWorkerTempDir(id, entry.workerTmpDir);
-      entry.workerTmpDir = null;
+      if (!resume) {
+        this._cleanupWorkerTempDir(id, entry.workerTmpDir);
+        entry.workerTmpDir = null;
+      }
       if (resume) this.store.append(id, 'error', { message: err.message }); // a failed resume must not end the agent: _failJob re-parks it
       else this.store.append(id, 'exit', { code: null, error: err.message });
       throw err;
@@ -2366,11 +2369,12 @@ export class Runner {
     removeWorkerTempDir(dir);
   }
 
-  _reapAfterEnd(id, entry, why) {
+  _reapAfterEnd(id, entry, why, { keepTmp = false } = {}) {
     const leftovers = why === 'exit' || why === 'stop';
-    const tmpDir = entry.workerTmpDir ?? (leftovers ? this._workerTmpById.get(id) : null);
+    const cleanTmp = leftovers && !keepTmp;
+    const tmpDir = entry.workerTmpDir ?? (cleanTmp ? this._workerTmpById.get(id) : null);
     if (!this.reaper || entry.reapArmed || entry.role !== 'worker' || this._shutDown) {
-      if (leftovers && tmpDir && entry.role === 'worker') {
+      if (cleanTmp && tmpDir && entry.role === 'worker') {
         entry.workerTmpDir = null;
         this._cleanupWorkerTempDir(id, tmpDir);
       }
@@ -2378,7 +2382,7 @@ export class Runner {
     }
     const token = this.tokensById.get(id);
     if (!token) {
-      if (leftovers && tmpDir) {
+      if (cleanTmp && tmpDir) {
         entry.workerTmpDir = null;
         this._cleanupWorkerTempDir(id, tmpDir);
       }
@@ -2404,7 +2408,7 @@ export class Runner {
       const protectedPids = [...own, ...[...this.live.values()].flatMap(shellPids), process.pid, process.ppid].filter((p) => Number.isInteger(p) && p > 0);
       const job = { agentId: id, token, since: this._tokenAt.get(id) ?? 0, endedAt, protectedPids, cliPid, stillOk, ...(leftovers ? { leftovers: true, liveCliPids: this._liveCliPids(), selfPid: process.pid } : {}) };
       Promise.resolve().then(() => this.reaper(job)).then(report, (err) => report({ error: String(err?.message ?? err) })).finally(() => {
-        if (leftovers && tmpDir && stillOk()) {
+        if (cleanTmp && tmpDir && stillOk()) {
           entry.workerTmpDir = null;
           this._cleanupWorkerTempDir(id, tmpDir);
         }
@@ -2417,10 +2421,11 @@ export class Runner {
   // leftovers are reaped from here: this runner lifetime still holds its token, the folded role says worker. endedAt = now.
   _reapArchivedNotLive(id) {
     if (!this.reaper || this._shutDown || this.live.has(id) || !this.tokensById.has(id)) return;
-    let meta = {};
-    try { meta = this._fold(id)?.meta ?? {}; } catch { return; }
+    let fold = null;
+    try { fold = this._fold(id); } catch { return; }
+    const meta = fold?.meta ?? {};
     const stub = { handle: null, role: roleOf(meta), team: meta.team ?? meta.labels?.team ?? null, lane: meta.lane ?? meta.labels?.lane ?? null };
-    this._reapAfterEnd(id, stub, 'stop');
+    this._reapAfterEnd(id, stub, 'stop', { keepTmp: fold?.status === 'parked' });
   }
 
   // Ends an agent's process for good measure but leaves it resumable: with a session it is logged as parked (so unarchive + send
@@ -2436,7 +2441,7 @@ export class Runner {
       this.store.append(id, 'status', { status: 'parked' });
       this.live.delete(id);
       entry.handle.kill();
-      this._reapAfterEnd(id, entry, 'stop');
+      this._reapAfterEnd(id, entry, 'stop', { keepTmp: true });
     } else entry.handle.kill(); // onExit logs the exit and frees the slot (and arms the reap)
   }
 

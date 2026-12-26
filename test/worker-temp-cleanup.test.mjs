@@ -159,3 +159,69 @@ test("idea-1827: checkTestTmp fails fast on low free inodes and ignores files=0 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("w27-l2: worker temp dir is kept on rate-limit park, _stopKeepingSession, and failed resume", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "vs-wt-resumable-"));
+  const createdDirs = [];
+  try {
+    let failNextResume = false;
+    const started = [];
+    const adapter = {
+      canPark: true,
+      start({ id, env, emit, onExit, resume }) {
+        if (resume && failNextResume) {
+          failNextResume = false;
+          throw new Error("transient resume failure");
+        }
+        const rec = { id, env, emit, onExit, resume, killed: false };
+        started.push(rec);
+        if (env.TMPDIR) createdDirs.push(env.TMPDIR);
+        return {
+          pid: 999999,
+          send() {},
+          kill() { rec.killed = true; },
+        };
+      },
+    };
+    const runner = new Runner({
+      dir: path.join(root, "agents"),
+      adapters: { claude: adapter },
+      reapDelayMs: 10,
+      reaper: async () => ({ reaped: [], skipped: [] }),
+      maxLive: 4,
+    });
+
+    // 1. Rate-limit park on exit: session is parked/resumable -> keep TMPDIR.
+    const w1 = runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
+    await new Promise((r) => setTimeout(r, 20));
+    const r1 = started.find((x) => x.id === w1);
+    assert.ok(r1);
+    r1.emit("session", { sessionId: "sess-1" });
+    writeFileSync(path.join(r1.env.TMPDIR, "keep.txt"), "state-1");
+    r1.onExit({ code: 1, error: "HTTP 429 too many requests" });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(existsSync(path.join(r1.env.TMPDIR, "keep.txt")), true, "rate-limit park must keep worker TMPDIR");
+
+    // 2. Failed resume: _start throws with resume set -> must keep worker TMPDIR.
+    failNextResume = true;
+    runner.send(w1, "resume-attempt");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(existsSync(path.join(r1.env.TMPDIR, "keep.txt")), true, "failed resume must keep worker TMPDIR");
+
+    // 3. _stopKeepingSession (archive live parkable worker): leaves session parked -> must keep TMPDIR even after reaper.
+    const w2 = runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
+    await new Promise((r) => setTimeout(r, 20));
+    const r2 = started.find((x) => x.id === w2);
+    assert.ok(r2);
+    r2.emit("session", { sessionId: "sess-2" });
+    writeFileSync(path.join(r2.env.TMPDIR, "keep2.txt"), "state-2");
+    runner.archive(w2);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(existsSync(path.join(r2.env.TMPDIR, "keep2.txt")), true, "_stopKeepingSession must keep worker TMPDIR");
+
+    runner.shutdown?.();
+  } finally {
+    for (const d of new Set(createdDirs)) removeWorkerTempDir(d);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
