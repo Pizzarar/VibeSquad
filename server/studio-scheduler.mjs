@@ -1619,7 +1619,7 @@ export async function closeWork(workId, { reason = "superseded", idempotencyKey 
   let agents = null;
   if (opts.backend && typeof opts.backend.listAgents === "function") {
     try {
-      agents = await opts.backend.listAgents();
+      agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
     } catch (e) {
       fail(`cannot verify running agents before closing work: ${e?.message ?? e}`, 503, "WORK_RUNNING_CHECK_FAILED");
     }

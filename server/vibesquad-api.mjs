@@ -2174,7 +2174,7 @@ export function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = R
   const status = st >= 400 && st < 500 ? st : refused ? 409 : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: redactErrorSecrets(String(e?.message ?? e)) };
-  if (status === 409 && ((refused && typeof e?.code === "string") || ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP", "HOLD_CHANGED", "NOT_HELD"].includes(e?.code))) {
+  if (status === 409 && ((refused && typeof e?.code === "string") || ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP", "HOLD_CHANGED", "NOT_HELD", "WORK_RUNNING"].includes(e?.code))) {
     body.code = e.code;
     if (e.hold) body.hold = e.hold; // the hold as it is now, so a refused Resume can show it
   }

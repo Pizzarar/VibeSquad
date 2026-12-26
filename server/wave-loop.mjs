@@ -526,7 +526,7 @@ export async function removeWave(project, opts = {}) {
     if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
     let agents = null;
     if (opts.backend && typeof opts.backend.listAgents === "function") {
-      try { agents = await opts.backend.listAgents(); }
+      try { agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } }); }
       catch (e) { waveFail(`cannot verify running agents before removing wave: ${e?.message ?? e}`, "WORK_RUNNING_CHECK_FAILED", 503); }
     }
     assertWaveWorkNotRunning(readSchedulerState(opts), wave, agents);

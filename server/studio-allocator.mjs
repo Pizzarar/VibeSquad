@@ -449,10 +449,6 @@ export const recordWorkSpend = (id, input, opts) => changeWork("spend", id, inpu
 const allow = Object.freeze({ ok: true, allowed: true });
 const refuse = code => ({ ok: false, allowed: false, code });
 const isClosedWork = w => Boolean(w && (w.state === "done" || w.state === "parked" || w.superseded === true));
-const isOwnerParkedWaveWork = w => Boolean(
-  w && w.state === "parked" && w.superseded !== true &&
-  (w.retired?.outcome === "needs-owner" || w.retired?.reason === "RETRY_CAP" || w.retired?.reasonCode === "RETRY_CAP"),
-);
 const workHolder = w => ({
   workId: w.workId,
   title: String(w.title || w.nextAction || w.waveRef || w.lane || w.workId).trim(),
@@ -492,9 +488,6 @@ function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId 
       hint = `ask the owner to resume (vs scheduler unhold ${blocked.project} --work-id ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (blocked.state === "blocked") {
       hint = `ask the owner to unblock (vs scheduler work unblock ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
-    } else if (isOwnerParkedWaveWork(blocked) && !workId) {
-      const why = blocked.retired?.reason || blocked.retired?.outcome || "needs-owner";
-      hint = `work ${blocked.workId} is parked (${why}); ask the owner to reset the wave unit or close it (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (isClosedWork(blocked)) {
       hint = `work ${blocked.workId} is ${blocked.state}; start a fresh work row or omit the closed workId`;
     } else {
@@ -707,7 +700,7 @@ export function checkStudioSpawnGate(opts = {}) {
     if (!candidates.length) {
       // Unmanaged S1 lanes may still wake before the first allocation.
       // idea-2873/2977: finished, parked or superseded work rows never block a fresh spawn unless explicitly targeted by workId.
-      const blocked = workId ? all.find(matches) : all.find(w => (!isClosedWork(w) || (role === "kick" && isOwnerParkedWaveWork(w))) && matches(w));
+      const blocked = workId ? all.find(matches) : all.find(w => !isClosedWork(w) && matches(w));
       // Before allocation, only a verified proposal can establish the kind
       // of unregistered work. TASKS and inbox items can identify work,
       // but cannot grant maintenance status unavailable to the spawn.
