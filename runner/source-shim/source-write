@@ -22,16 +22,17 @@ if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 1
 case "$cmd" in
   git)
     skip=
+    seen_sub=
     sub=
     next=
     for arg in "$@"; do
       if [ -n "$skip" ]; then skip=; continue; fi
-      if [ -n "$sub" ]; then next=$arg; break; fi
+      if [ -n "$seen_sub" ]; then next=$arg; break; fi
       case "$arg" in
         -C|-c|--git-dir|--work-tree) skip=1 ;;
         --no-pager|--no-optional-locks|--git-dir=*|--work-tree=*) ;;
         -*) break ;;
-        *) sub=$arg ;;
+        *) sub=$arg; seen_sub=1 ;;
       esac
     done
     fast=

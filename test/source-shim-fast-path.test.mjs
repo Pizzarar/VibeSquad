@@ -111,7 +111,8 @@ test('idea-2994: allowlisted git reads in MAIN run with no node start (a broken 
 // Every argv that is NOT on the fast path, including read-looking ones that carry a write word or --output.
 const NOT_FAST = [['commit', '--allow-empty', '-m', 'x'], ['log', '--output=server/x.mjs'], ['diff', '--output', 'server/x.mjs'],
   ['show', 'HEAD', '--', 'commit'], ['log', 'reset'], ['worktree', 'add', '../z'], ['worktree'], ['config', 'core.x', 'y'],
-  ['config', '--unset', 'user.name'], ['branch', '-D', 'side'], ['--version'], ['-p', 'status'], ['x-alias'], ['--git-dir=.git', 'stash']];
+  ['config', '--unset', 'user.name'], ['branch', '-D', 'side'], ['--version'], ['-p', 'status'], ['x-alias'], ['--git-dir=.git', 'stash'],
+  ['', 'status'], ['', 'log']];
 
 test('idea-2994: anything off the allowlist reaches the check; a broken check refuses it (fail closed)', { skip: !posix }, () => {
   const before = snapshot();
