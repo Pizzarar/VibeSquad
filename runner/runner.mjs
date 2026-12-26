@@ -2509,6 +2509,9 @@ export class Runner {
 
   _resumeAgent(id) {
     if (this.live.has(id) || this.queue.some((j) => j.id === id)) return true;
+    // idea-3186 Race 2: re-check retired/mid-swap state AFTER any async budget await so resume() never revives a retired lead.
+    const resolved = this._resolveRetiredLeadTarget(id);
+    if (resolved.retired && (resolved.targetId || !resolved.autoArchived)) return false;
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
     if (!spec) return false;
@@ -2874,7 +2877,15 @@ export class Runner {
   send(id, text, opts = {}) {
     let targetId = id;
     let redirectedTo = null;
-    if (opts.steerOnly !== true && opts.origin !== 'bg-wake') {
+    if (opts.origin === 'bg-wake') {
+      // idea-3186 Race 1: a background-shell exit wake must never start a new turn on a retired or mid-swap lead.
+      if (this._resolveRetiredLeadTarget(id).retired) {
+        const err = new Error(`agent ${id} is retired/swapping; skipping bg-wake`);
+        err.status = 409;
+        err.code = 'RETIRED_BG_WAKE';
+        throw err;
+      }
+    } else if (opts.steerOnly !== true) {
       const resolved = this._resolveRetiredLeadTarget(id);
       if (resolved.retired) {
         if (resolved.targetId) {
