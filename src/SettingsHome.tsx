@@ -243,19 +243,21 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     >
       <nav className="settings-nav" aria-label="Settings sections">
         <input data-testid="settings-search" autoFocus={!props.initialSection && props.autoFocusSearch !== false} placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
-        {NAV.map((n) => (
-          <button
-            key={n.id}
-            className={`settings-nav-item ${!searching && section === n.id ? "on" : ""}`}
-            data-testid={`settings-nav-${n.id}`}
-            onClick={() => {
-              setQ("");
-              go(n.id);
-            }}
-          >
-            {n.label}
-          </button>
-        ))}
+        <div className="settings-nav-items">
+          {NAV.map((n) => (
+            <button
+              key={n.id}
+              className={`settings-nav-item ${!searching && section === n.id ? "on" : ""}`}
+              data-testid={`settings-nav-${n.id}`}
+              onClick={() => {
+                setQ("");
+                go(n.id);
+              }}
+            >
+              {n.label}
+            </button>
+          ))}
+        </div>
       </nav>
       <div className="settings-pane" ref={paneRef} data-testid="settings-pane">
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
