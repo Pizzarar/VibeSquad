@@ -61,6 +61,7 @@ export function sortIdeaCard(
 export function splitIdeaDump(input: string | string[], splitDump?: boolean): string[];
 export function matchesTeamFilter(card: InboxCard, teamFilter: string, teams?: any[]): boolean;
 export function parkedByTriage(card: { status?: string; parkedAt?: string }): boolean;
+export function reopenParkedCard(card: { status?: string; parkedAt?: string; parkUntil?: string; text?: string }, opts: { date: string; reason: string }): boolean;
 export function listInboxCards(
   filter?: { teamId?: string; team?: string; laneId?: string; lane?: string; status?: string; cardType?: string; requestId?: string; baseHome?: string },
   rootDir?: string,

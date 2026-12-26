@@ -478,6 +478,20 @@ export function parkedByTriage(card) {
   return card.status === "parked" && !!card.parkedAt;
 }
 
+/**
+ * Clear an explicit park hold on a card and append one plain reason line.
+ * Never touches unheld, accepted, handed-off, rejected, or archived cards.
+ */
+export function reopenParkedCard(card, { date, reason }) {
+  if (!parkedByTriage(card)) return false;
+  delete card.parkedAt;
+  delete card.parkUntil;
+  const line = `Reopened ${date}: ${reason}`;
+  const text = String(card.text || "");
+  card.text = text ? `${text}\n${line}` : line;
+  return true;
+}
+
 export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
   const cards = readInboxCards(filter.baseHome);
   const teams = loadTeamsForInbox(rootDir);
