@@ -24,19 +24,33 @@ function snapshot(opts) {
   return { roles, ladder, routingModes, caps, usage, now: opts.now ?? Date.now() };
 }
 
-function candidates(role, stakes, state, writers = []) {
+function candidates(role, stakes, state, writers = [], pinnedOnly = null) {
   const def = state.roles[role] ?? ROLE_TABLE[role];
   const review = role === "review";
   const roleTier = review && def.tier === "top" ? "mid" : def.tier ?? "mid";
   const tier = stakesTier(stakes) ?? roleTier;
-  const found = candidatesAt(role, def, tier, stakes, state, writers);
+  const found = candidatesAt(role, def, tier, stakes, state, writers, pinnedOnly);
   // idea-2951: resolveRoute steps a mechanical Review up to the role tier when no
   // cheap Review route survives. Count the same routes here (grok-sub has no cheap rung).
   return review && !found.length && tier === "cheap" && roleTier !== "cheap"
-    ? candidatesAt(role, def, roleTier, stakes, state, writers) : found;
+    ? candidatesAt(role, def, roleTier, stakes, state, writers, pinnedOnly) : found;
 }
 
-function candidatesAt(role, def, tier, stakes, state, writers) {
+function pinnedReviewEntries(pool, choices, stakes, q, usage, quotaOpts) {
+  if (!q.hasRow || !q.autoCapOnly || typeof q.usedPct !== "number") return [];
+  const pinQ = poolQuota(pool, usage, { ...quotaOpts, explicitPick: true });
+  if (pinQ.overQuota || q.hard >= pinQ.hard || q.usedPct < q.hard || q.usedPct >= pinQ.hard) return [];
+  const out = [];
+  for (const { model } of choices) {
+    const family = familyOfProviderModel(pool, model);
+    if (!REVIEW_FAMILY_IDS.includes(family) || reviewModelRequiresTierA(model, stakes)) continue;
+    if (out.some((entry) => entry.family === family)) continue;
+    out.push({ family, pool, model, usedPct: q.usedPct, hard: q.hard, pinHard: pinQ.hard });
+  }
+  return out;
+}
+
+function candidatesAt(role, def, tier, stakes, state, writers, pinnedOnly = null) {
   const { ladder, routingModes, caps, usage, now } = state;
   const review = role === "review";
   const chain = def.providers ?? [];
@@ -56,7 +70,16 @@ function candidatesAt(role, def, tier, stakes, state, writers) {
     if (!choices.length) continue;
     // resolveRoute inserts hosted rungs only for a surviving direct route.
     for (const [id, host] of HOSTED_POOLS) if (host.direct === pool) pools.add(id);
-    if (poolQuota(pool, usage, { stakes, role, now, cappedProviders: caps, ignoreDiskCaps: true, routingModes }).overQuota) continue;
+    const quotaOpts = { stakes, role, now, cappedProviders: caps, ignoreDiskCaps: true, routingModes };
+    const q = poolQuota(pool, usage, quotaOpts);
+    if (q.overQuota) {
+      if (review && pinnedOnly) {
+        for (const entry of pinnedReviewEntries(pool, choices, stakes, q, usage, quotaOpts)) {
+          if (!pinnedOnly.some((e) => e.pool === entry.pool && e.family === entry.family)) pinnedOnly.push(entry);
+        }
+      }
+      continue;
+    }
     for (const { model } of choices) {
       const family = familyOfProviderModel(pool, model);
       // roleRungs applies the top-tier line floor here and in the spawn walk.
@@ -69,8 +92,12 @@ function candidatesAt(role, def, tier, stakes, state, writers) {
 
 function independent(family, stakes, state) {
   if (!REVIEW_FAMILY_IDS.includes(family)) return { eligible: [], reason: "writer-family-unknown" };
-  const eligible = candidates("review", stakes, state, [family]);
-  return { eligible, reason: eligible.length ? "" : "no-independent-reviewer" };
+  const pinnedOnly = [];
+  const eligible = candidates("review", stakes, state, [family], pinnedOnly);
+  if (eligible.length) return { eligible, reason: "" };
+  return pinnedOnly.length
+    ? { eligible, reason: "no-independent-reviewer", pinnedReviewers: pinnedOnly }
+    : { eligible, reason: "no-independent-reviewer" };
 }
 
 export function eligibleReviewersForWriter(writerFamily, opts = {}) {
@@ -92,7 +119,7 @@ export function eligibleReviewersForWriter(writerFamily, opts = {}) {
  * existing cross-line / binding self-review path (crossLineVerdict, mode=cross|self), which
  * queues the cross-family spot-check after merge. Unknown families and families with no
  * review lines still refuse. `selfReview: true` marks the admission for the caller's log/label.
- * @returns {{eligible: {family: string, pool: string, model: string}[], reason: string, waived?: boolean, selfReview?: boolean, independentReason?: string}}
+ * @returns {{eligible: {family: string, pool: string, model: string}[], reason: string, waived?: boolean, selfReview?: boolean, independentReason?: string, pinnedReviewers?: {family: string, pool: string, model: string, usedPct: number, hard: number, pinHard: number}[]}}
  */
 export function writerReviewAdmission(writerFamily, opts = {}) {
   const coverage = eligibleReviewersForWriter(writerFamily, opts);
@@ -127,7 +154,30 @@ export function reviewCoverageWarnings(opts = {}) {
   return warnings;
 }
 
-export function reviewerRefusal(family, reason) {
-  return Object.assign(new Error(`NO_ELIGIBLE_REVIEWER: cannot start writer ${family || "unknown"} (${reason}). Enable an independent Review route or wait for quota.`),
+function formatPinnedReviewersNote(pinnedReviewers) {
+  const list = Array.isArray(pinnedReviewers) ? pinnedReviewers.filter((r) => r && (r.pool || r.family)) : [];
+  if (!list.length) return "";
+  const seen = new Set();
+  const labels = [];
+  let minHard = Infinity;
+  let maxPin = -Infinity;
+  for (const r of list) {
+    const key = `${r.pool ?? ""}:${r.family ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const name = r.pool && r.family && r.pool !== r.family ? `${r.pool}/${r.family}` : (r.pool || r.family);
+    labels.push(typeof r.usedPct === "number" ? `${name} (${r.usedPct}%)` : name);
+    if (typeof r.hard === "number" && r.hard < minHard) minHard = r.hard;
+    if (typeof r.pinHard === "number" && r.pinHard > maxPin) maxPin = r.pinHard;
+  }
+  if (!labels.length) return "";
+  const hard = Number.isFinite(minHard) ? minHard : 95;
+  const pinHard = Number.isFinite(maxPin) ? maxPin : 99;
+  return ` Excluded by the automatic quota line (${hard}-${pinHard}%): ${labels.join(", ")}; an Overlord-pinned review is still allowed up to ${pinHard}% (Tier A review independence is unchanged).`;
+}
+
+export function reviewerRefusal(family, reason, opts = {}) {
+  const pinnedNote = reason === "no-independent-reviewer" ? formatPinnedReviewersNote(opts?.pinnedReviewers) : "";
+  return Object.assign(new Error(`NO_ELIGIBLE_REVIEWER: cannot start writer ${family || "unknown"} (${reason}). Enable an independent Review route or wait for quota.${pinnedNote}`),
     { spawnRefused: true, code: "NO_ELIGIBLE_REVIEWER", writerFamily: family, reason, status: 400 });
 }

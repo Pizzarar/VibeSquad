@@ -586,7 +586,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       const retry = canRetry ? resolveRoute({ ...base, writers: excluded }, routeOptions) : null;
       if (!retry?.provider || retry.capped) {
         if (!waiverFallback && !selfReviewFallback) {
-          return { profile: null, route, explicitCapped, override: applied, refusal: reviewerRefusal(family, coverage.reason || "no-independent-reviewer") };
+          return { profile: null, route, explicitCapped, override: applied, refusal: reviewerRefusal(family, coverage.reason || "no-independent-reviewer", { pinnedReviewers: coverage.pinnedReviewers }) };
         }
         route = waiverFallback ?? selfReviewFallback;
         break;

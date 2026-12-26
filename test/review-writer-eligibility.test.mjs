@@ -4,7 +4,10 @@ import test from "node:test";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eligibleReviewersForWriter as eligible } from "../server/review-writer.mjs";
+import { eligibleReviewersForWriter as eligible, reviewerRefusal } from "../server/review-writer.mjs";
+import { writerReviewAdmission } from "../server/review-eligibility.mjs";
+import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { OPENCODE_GO_POOL, GROK_SUB_POOL } from "../server/provider-registry.mjs";
 import { ROLE_TABLE } from "../server/role-route.mjs";
 import { DEFAULT_TIER_LADDER, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
 import { acpGateRefusal, hookRuleRefusal } from "../runner/rule-gates.mjs";
@@ -101,4 +104,79 @@ test("W1 counts independent Review headroom until each pool resets", () => {
   assert.deepEqual(pools(claudeReset - 1), new Set(["claude", "antigravity-cli"]));
   assert.deepEqual(pools(claudeReset), new Set(["antigravity-cli"]));
   assert.deepEqual(pools(agyReset), new Set());
+});
+
+test("idea-3256: Tier A refusal still refuses and notes Overlord-pinned review route only for 95-99% quota", () => {
+  const now = Date.parse("2026-12-26T06:00:00.000Z");
+  const baseReview = { ...ROLE_TABLE.review, providers: ["codex", "antigravity-cli"] };
+  const row = (id, usedPct, extra = {}) => ({ id, status: "ok", checkedAt: now, windows: [{ window: "weekly", usedPct, remainingPct: 100 - usedPct }], ...extra });
+
+  // Admission still refuses when codex is at 97% weekly and antigravity-cli is at 100%,
+  // and names only codex as reachable by an Overlord-pinned review up to 99%.
+  const usage97 = [row("claude", 20), row("codex", 97), row("antigravity-cli", 100)];
+  const admission = writerReviewAdmission("claude", { roles: { review: baseReview }, stakes: "tierA-security", caps: {}, usageList: usage97, now });
+  assert.equal(admission.reason, "no-independent-reviewer");
+  assert.deepEqual(admission.eligible, []);
+  assert.deepEqual(admission.pinnedReviewers?.map(r => [r.pool, r.family, r.usedPct, r.hard, r.pinHard]), [["codex", "codex", 97, 95, 99]]);
+  const msg97 = reviewerRefusal("claude", admission.reason, { pinnedReviewers: admission.pinnedReviewers }).message;
+  assert.match(msg97, /^NO_ELIGIBLE_REVIEWER: cannot start writer claude \(no-independent-reviewer\)\./);
+  assert.match(msg97, /codex \(97%\)/);
+  assert.doesNotMatch(msg97, /antigravity-cli/);
+  assert.match(msg97, /Overlord-pinned review is still allowed up to 99%/);
+
+  // Pool name and family name both appear when they differ (antigravity-cli/gemini).
+  const usageAgy96 = [row("claude", 20), row("codex", 99), row("antigravity-cli", 96)];
+  const admAgy = writerReviewAdmission("claude", { roles: { review: baseReview }, stakes: "tierA-security", caps: {}, usageList: usageAgy96, now });
+  assert.equal(admAgy.reason, "no-independent-reviewer");
+  const msgAgy = reviewerRefusal("claude", admAgy.reason, { pinnedReviewers: admAgy.pinnedReviewers }).message;
+  assert.match(msgAgy, /antigravity-cli\/gemini \(96%\)/);
+  assert.doesNotMatch(msgAgy, /codex/);
+  assert.match(msgAgy, /Overlord-pinned review is still allowed up to 99%/);
+
+  // Same-family writer does not claim itself as a pinned reviewer.
+  const admSame = writerReviewAdmission("codex", { roles: { review: baseReview }, stakes: "tierA-security", caps: {}, usageList: [row("codex", 97), row("antigravity-cli", 100)], now });
+  assert.deepEqual(admSame, { eligible: [], reason: "no-independent-reviewer" });
+
+  // No pinned-route claim when no independent family is in the 95-99% band.
+  const noPinCases = [
+    ["99% weekly", { usageList: [row("codex", 99), row("antigravity-cli", 100)] }],
+    ["exhausted at 97%", { usageList: [row("codex", 97, { status: "exhausted" }), row("antigravity-cli", 100)] }],
+    ["manually capped at 97%", { caps: { codex: { capped: true } }, usageList: [row("codex", 97), row("antigravity-cli", 100)] }],
+    ["weekly 96% + 5h 99%", { usageList: [{ id: "codex", status: "ok", checkedAt: now, windows: [{ window: "weekly", usedPct: 96 }, { window: "5h", usedPct: 99 }] }, row("antigravity-cli", 100)] }],
+    ["shared pool opencode-go at 97%", { roles: { review: { ...ROLE_TABLE.review, providers: [OPENCODE_GO_POOL] } }, usageList: [row(OPENCODE_GO_POOL, 97)] }],
+    ["grok-sub usage unknown", { roles: { review: { ...ROLE_TABLE.review, providers: [GROK_SUB_POOL] } }, usageList: [] }],
+    ["codex manual-only at 97%", { modes: { codex: "manual-only" }, usageList: [row("codex", 97), row("antigravity-cli", 100)] }],
+    ["Tier A model capped at 97%", { modelModes: { [tierAReviewer]: "off" }, usageList: [row("codex", 97), row("antigravity-cli", 100)] }],
+  ];
+  for (const [label, extra] of noPinCases) {
+    const res = writerReviewAdmission("claude", { roles: { review: baseReview }, stakes: "tierA-security", caps: {}, now, ...extra });
+    assert.deepEqual(res, { eligible: [], reason: "no-independent-reviewer" }, label);
+    const msg = reviewerRefusal("claude", res.reason, { pinnedReviewers: res.pinnedReviewers }).message;
+    assert.doesNotMatch(msg, /Overlord-pinned/i, label);
+    assert.doesNotMatch(msg, /99%/, label);
+  }
+
+  // roleSpawnProfile propagates the pinned-review note on refusal.
+  const prof = roleSpawnProfile("Implement", {
+    prefer: "claude",
+    stakes: "tierA-security",
+    now,
+    caps: ["codex", "antigravity-cli", "agy-claude", OPENCODE_GO_POOL, GROK_SUB_POOL],
+    usageList: [row("claude", 20), row("codex", 97), row("antigravity-cli", 100), row("agy-claude", 100), row(OPENCODE_GO_POOL, 100), row(GROK_SUB_POOL, 100)],
+  });
+  assert.equal(prof.profile, null);
+  assert.equal(prof.refusal?.code, "NO_ELIGIBLE_REVIEWER");
+  assert.match(prof.refusal.message, /codex \(97%\)/);
+  assert.match(prof.refusal.message, /Overlord-pinned review is still allowed up to 99%/);
+
+  const prof99 = roleSpawnProfile("Implement", {
+    prefer: "claude",
+    stakes: "tierA-security",
+    now,
+    caps: ["codex", "antigravity-cli", "agy-claude", OPENCODE_GO_POOL, GROK_SUB_POOL],
+    usageList: [row("claude", 20), row("codex", 99), row("antigravity-cli", 100), row("agy-claude", 100), row(OPENCODE_GO_POOL, 100), row(GROK_SUB_POOL, 100)],
+  });
+  assert.equal(prof99.profile, null);
+  assert.equal(prof99.refusal?.code, "NO_ELIGIBLE_REVIEWER");
+  assert.doesNotMatch(prof99.refusal.message, /Overlord-pinned/i);
 });
