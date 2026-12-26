@@ -272,6 +272,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-focus-ctx { display: flex; flex-direction: row; align-items: center; gap: 8px; width: 100%; height: 34px; min-height: 34px; max-height: 34px; padding: 0 10px; text-align: left; font: inherit; color: var(--sb-text2); background: var(--sb-panel); border: 1px solid var(--sb-line); border-radius: 8px; cursor: pointer; opacity: 0.9; overflow: hidden; }
 .sb-focus-ctx:hover { border-color: var(--sb-accent); opacity: 1; }
 .sb-focus-ctx-empty { cursor: default; opacity: 0.55; }
+.sb-focus-ctx-prev, .sb-focus-ctx-next { flex-shrink: 0; }
 .sb-focus-ctx-lbl { font-size: 12px; font-weight: 600; color: var(--sb-text2); flex-shrink: 0; white-space: nowrap; }
 .sb-focus-ctx-txt { font-size: 12px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
 
@@ -305,6 +306,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-failed-kind { font-weight: 700; }
 .sb-failed-err { color: var(--sb-text2); font-size: 12px; }
 .sb-failed-btns { display: inline-flex; gap: 4px; flex-shrink: 0; }
+.sb-failed-btn { white-space: nowrap; }
 .sb-focus-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .sb-root .sb-focus-act { min-height: 44px; padding: 8px 12px; font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
 .sb-focus-readonly { font-size: 13px; color: var(--sb-text2); display: flex; flex-direction: column; gap: 6px; }

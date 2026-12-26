@@ -1290,8 +1290,12 @@ test("Storybook Back follow-ups: M1 Open sheet/Show me, M2 overlay close keeps s
     await page.waitForFunction(() => !history.state?.__vsPhoneLayers && history.state?.sbNav?.tab === "review");
     const reviewUrl = page.url();
 
-    // Expand Ada's Review group so the tab overflows, then scroll down.
+    // Review opens in Focus mode by default; switch to List so Ada's grouped rows overflow for scroll checks.
     const grpHead = page.locator(".sb-tgroup-head").first();
+    await page.locator('[data-testid="sb-focus-view"], .sb-tgroup-head').first().waitFor();
+    if (await page.getByTestId("sb-focus-view").isVisible()) {
+      await page.getByTestId("sb-mode-list").tap();
+    }
     await grpHead.waitFor();
     if ((await grpHead.getAttribute("aria-expanded")) !== "true") await grpHead.tap();
     await page.locator("[data-sb-row]").first().waitFor();
