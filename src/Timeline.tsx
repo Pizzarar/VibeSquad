@@ -2674,7 +2674,7 @@ function loadSharedChatAsk(entry: SharedChatAskEntry): Promise<void> {
           entry.snapshot = { ...entry.snapshot, error: String(t.error), loaded: true };
           for (const cb of entry.subs) cb();
         } else {
-          const newEntries = coalesceReplies(t.entries as Entry[]);
+          const newEntries = coalesceReplies((t?.entries ?? []) as Entry[]);
           entry.baseEntries = newEntries;
           entry.lastSeq = maxEntrySeq(newEntries);
           entry.hasFetched = true;
