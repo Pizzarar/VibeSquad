@@ -5045,17 +5045,29 @@ const isBugLaneId = (laneId) => BUG_LANE_FALLBACK_IDS.includes(String(laneId || 
 /**
  * Best-effort: parse the review's actionable bullets and enqueue them into the target lane's inbox. A bullet that repeats
  * an existing card (findReviewMatch), including one filed earlier in this run, is recorded on that card instead.
- * Returns the enqueued card ids (never throws).
+ * Returns { sentCardIds, inboxError } (never throws).
  */
 async function routeReviewToInbox(results, dir, nowMs) {
   const sent = [];
-  if (!dir || isForbiddenRealHome(dir)) return sent;
+  const errors = [];
+  if (!dir || isForbiddenRealHome(dir)) return { sentCardIds: sent, inboxError: null };
   const thisRun = new Set(); // card ids filed or counted by this run: both models reporting a finding is one sighting
+  let existingCards;
   const process = async (result, source) => {
     if (!result?.ok || typeof result.text !== "string") return;
     for (const bullet of parseReviewBullets(result.text)) {
+      if (existingCards === undefined) {
+        try {
+          existingCards = readInboxCards(dir);
+        } catch (e) {
+          const msg = `failed to read inbox.json; skipping inbox routing: ${e?.message ?? e}`;
+          console.error(`usage-review: ${msg}`);
+          errors.push(msg);
+          return;
+        }
+      }
       const laneId = reviewBulletLane(bullet);
-      const match = findReviewMatch(bullet, laneId, readInboxCards(dir), nowMs);
+      const match = findReviewMatch(bullet, laneId, existingCards, nowMs);
       if (match) {
         await recordReviewRepeat(match, { bullet, source, dir, nowMs, sameRun: thisRun.has(match.id) });
         thisRun.add(match.id);
@@ -5063,14 +5075,24 @@ async function routeReviewToInbox(results, dir, nowMs) {
       }
       try {
         const res = await addInboxCardsAsync({ ideas: [bullet], laneId, teamId: "vibesquad", source, baseHome: dir });
-        for (const c of res.added ?? []) { sent.push(c.id); thisRun.add(c.id); }
+        const added = res.added ?? [];
+        for (const c of added) {
+          sent.push(c.id);
+          thisRun.add(c.id);
+          existingCards.push(c);
+        }
       } catch (e) {
-        console.error(`usage-review: failed to route ${source} bullets to ${laneId} inbox: ${e?.message ?? e}`);
+        const msg = `failed to route ${source} bullets to ${laneId} inbox: ${e?.message ?? e}`;
+        console.error(`usage-review: ${msg}`);
+        errors.push(msg);
       }
     }
   };
-  for (const [name, result] of results) await process(result, `usage-review:${name}`);
-  return sent;
+  for (const [name, result] of results) {
+    await process(result, `usage-review:${name}`);
+    if (errors.length && existingCards === undefined) break;
+  }
+  return { sentCardIds: sent, inboxError: errors.length ? errors.join("; ") : null };
 }
 
 /**
@@ -5102,7 +5124,14 @@ export function runUsageReview({ home, trigger = "manual", usage, promptPath, no
         console.log(`usage-review: ${name} ${r?.ok ? "ok" : "failed"} ms=${r?.ms ?? 0} timeoutMs=${timeoutMs} promptChars=${prompt.length}${r?.ok ? "" : ` error=${String(r?.error ?? "").slice(0, 120)}`}`);
       }
       const dir = home || vibesquadHome();
-      const sentCardIds = await routeReviewToInbox(results, dir, now());
+      let sentCardIds = [];
+      let inboxError = null;
+      try {
+        ({ sentCardIds, inboxError } = await routeReviewToInbox(results, dir, now()));
+      } catch (e) {
+        inboxError = `failed to route review to inbox: ${e?.message ?? e}`;
+        console.error(`usage-review: ${inboxError}`);
+      }
       const record = {
         at: new Date(now()).toISOString(),
         trigger,
@@ -5113,13 +5142,16 @@ export function runUsageReview({ home, trigger = "manual", usage, promptPath, no
         window: { since: sinceMs === null ? null : new Date(sinceMs).toISOString(), until: new Date(now()).toISOString() },
         ...Object.fromEntries(results),
         sentCardIds,
+        ...(inboxError ? { inboxError } : {}),
       };
       try {
         if (!isForbiddenRealHome(dir)) {
           mkdirSync(join(dir, "runner"), { recursive: true });
           appendFileSync(usageReviewsPath(dir), JSON.stringify(record) + "\n");
         }
-      } catch { /* best-effort: a failed append must not lose the review */ }
+      } catch (e) {
+        console.error(`usage-review: failed to write review record: ${e?.message ?? e}`);
+      }
       return record;
     } finally {
       usageReviewInFlight = null;
@@ -5171,8 +5203,12 @@ function maybeScheduleUsageReview(usage, home, opts = {}) {
     const nowMs = opts.now ? opts.now() : Date.now();
     if (lastAt !== null && nowMs - lastAt < ms) return; // not due
     if (!(usage.totals.turns > (last?.turnsAtRun ?? 0))) return; // no new turns
-    runUsageReview({ home, trigger: "scheduled", usage, runOpus: opts.runOpus, runGemini: opts.runGemini, now: opts.now }).catch(() => {});
-  } catch { /* best-effort */ }
+    runUsageReview({ home, trigger: "scheduled", usage, runOpus: opts.runOpus, runGemini: opts.runGemini, now: opts.now }).catch((e) => {
+      console.error(`usage-review: scheduled run failed: ${e?.message ?? e}`);
+    });
+  } catch (e) {
+    console.error(`usage-review: schedule check failed: ${e?.message ?? e}`);
+  }
 }
 
 /** usa-22: fold `boot-size` metrics (vs logs, deduped like readUsageLogSignals) into avg/p90 chars + estTok per role/provider/lane.
@@ -7080,7 +7116,9 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
         if (body?.runNow === true && !usageReviewInFlight) {
           // Compute the usage snapshot with the scheduled check suppressed, so a manual Run-now is always recorded as manual.
           usage = await getUsageAsync({ home, git: probeOpts.git, usageReview: { ...usageReview, suppressSchedule: true } });
-          runUsageReview({ home, trigger: "manual", usage, runOpus: usageReview?.runOpus, runGemini: usageReview?.runGemini, now: usageReview?.now }).catch(() => {});
+          runUsageReview({ home, trigger: "manual", usage, runOpus: usageReview?.runOpus, runGemini: usageReview?.runGemini, now: usageReview?.now }).catch((e) => {
+            console.error(`usage-review: manual run failed: ${e?.message ?? e}`);
+          });
         }
         return sendJson(res, 200, { ok: true, usageReview: usageReviewState(home, usage, usageReview ?? {}) });
       }

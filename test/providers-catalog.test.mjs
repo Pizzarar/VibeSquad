@@ -975,6 +975,53 @@ test('usage review: scheduled check fires when due + new turns, skips off / not-
   assert.equal(recs[1].turnsAtRun, 2);
 });
 
+test('usage review: damaged inbox.json still records the review, reports inboxError, and does not loop on next poll', async () => {
+  const home = tmp();
+  const dir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  const d = Date.UTC(2026, 10, 9, 12);
+  fs.writeFileSync(path.join(dir, 'rn-a.jsonl'),
+    ev({ seq: 0, ts: d, type: 'created', provider: 'claude', model: 'm', meta: { lane: 'x', role: 'worker' } }) +
+    ev({ seq: 1, ts: d, type: 'turn_done', costUsd: 1 }));
+  fs.writeFileSync(path.join(home, 'inbox.json'), '{damaged', 'utf8');
+  clearUsageCache();
+
+  let opusCalls = 0;
+  let geminiCalls = 0;
+  const runOpus = async () => { opusCalls++; return { ok: true, text: 'Grade: ok.\n- Fix cache invalidation in router', ms: 1 }; };
+  const runGemini = async () => { geminiCalls++; return { ok: true, text: 'Grade: ok.\n- Add retry cap on worker spawn', ms: 1 }; };
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    const opts = { runOpus, runGemini, now: () => d };
+    const settle = async () => {
+      for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    getUsage({ home, git: noGit, usageReview: opts });
+    await settle();
+    assert.equal(opusCalls, 1);
+    assert.equal(geminiCalls, 1);
+
+    const recs = readUsageReviews(home);
+    assert.equal(recs.length, 1, 'review record must be written even when inbox.json is damaged');
+    assert.deepEqual(recs[0].sentCardIds, []);
+    assert.match(String(recs[0].inboxError ?? ''), /inbox\.json cannot be read or parsed/);
+    assert.ok(logged.some((m) => /usage-review:.*inbox\.json cannot be read or parsed/.test(m)), 'failed inbox read must be logged visibly');
+    assert.equal(fs.readFileSync(path.join(home, 'inbox.json'), 'utf8'), '{damaged', 'damaged inbox.json stays intact');
+
+    // Next poll shortly after must NOT re-run the paid providers.
+    getUsage({ home, git: noGit, usageReview: { runOpus, runGemini, now: () => d + 60_000 } });
+    await settle();
+    assert.equal(opusCalls, 1, 'damaged inbox must not trigger a paid retry loop');
+    assert.equal(geminiCalls, 1);
+    assert.equal(readUsageReviews(home).length, 1);
+  } finally {
+    console.error = origError;
+  }
+});
+
 test('usage review: scheduled check skips when interval is off', async () => {
   const home = tmp();
   const dir = path.join(home, 'runner', 'agents');

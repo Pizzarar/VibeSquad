@@ -1,4 +1,4 @@
-export type ReturnPlayable = { noteCount?: number } & (
+export type ReturnPlayable = { noteCount?: number | null; noteCountUnavailable?: boolean } & (
   | { kind: "storybook" | "playtest"; label: string; href: string }
   | {
       kind: "version";
@@ -44,6 +44,8 @@ export type ReturnDigest = {
   since: string; generatedAt: string; studioBudget: string | null;
   /** One card for a whole-registry fault (case-colliding Squad/lane ids); null when the registry is clean. */
   registryFault?: ReturnRegistryFault | null;
+  /** Present when inbox.json could not be read and playtest note counts are unavailable. */
+  inboxWarning?: string | null;
   projects: ReturnProject[];
 };
 

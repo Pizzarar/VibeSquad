@@ -15,6 +15,7 @@ import { roleRungs } from "./headroom-spill.mjs";
 import { DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
 import { readRoutingModes, isProfileDisabled } from "./provider-failover.mjs";
 import { runnerProviderOf } from "./spawn-route.mjs";
+import { readJsonFileStrict } from "./user-settings.mjs";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
 
@@ -147,6 +148,12 @@ function validateExpiresAt(v) {
 
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
 const fail = (status, message) => Object.assign(new Error(message), { status });
+const isValidSchedulesDoc = (data) =>
+  Boolean(data) &&
+  typeof data === "object" &&
+  !Array.isArray(data) &&
+  Array.isArray(data.schedules) &&
+  (data.deletedSeeds === undefined || Array.isArray(data.deletedSeeds));
 
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
@@ -177,27 +184,28 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
   const pendingCadence = new Set(); // due ticks that hit an in-flight run: that run counts as the due one
   let lastPrune = 0;
 
-  const load = () => {
-    try {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
-      return Array.isArray(data?.schedules) ? data.schedules : [];
-    } catch {
-      return [];
-    }
+  const loadState = () => {
+    const res = readJsonFileStrict(file, {
+      label: "schedules.json",
+      validate: isValidSchedulesDoc,
+      code: "ESCHEDULES_UNREADABLE",
+      backup: true,
+    });
+    if (!res.exists) return { schedules: [], deletedSeeds: [] };
+    return {
+      schedules: res.data.schedules,
+      deletedSeeds: Array.isArray(res.data.deletedSeeds) ? res.data.deletedSeeds : [],
+    };
   };
+  const load = () => loadState().schedules;
   /** Seed keys of seeded schedules the user deleted: kept in schedules.json so a restart does not re-seed them. */
-  const loadDeletedSeeds = () => {
-    try {
-      const d = JSON.parse(fs.readFileSync(file, "utf8"))?.deletedSeeds;
-      return Array.isArray(d) ? d : [];
-    } catch {
-      return [];
-    }
-  };
-  const save = (schedules, deletedSeeds = loadDeletedSeeds()) => {
+  const loadDeletedSeeds = () => loadState().deletedSeeds;
+  const save = (schedules, deletedSeeds) => {
+    const existing = loadState(); // refuses to overwrite an unreadable/corrupt file even on direct save()
+    const seeds = deletedSeeds ?? existing.deletedSeeds;
     fs.mkdirSync(home, { recursive: true });
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, schedules, ...(deletedSeeds.length ? { deletedSeeds } : {}) }, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, schedules, ...(seeds.length ? { deletedSeeds: seeds } : {}) }, null, 2), "utf8");
     fs.renameSync(tmp, file);
   };
   const getRaw = (list, id) => {
@@ -217,10 +225,14 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     } catch {}
   };
 
-  const finishIfDone = (s, t) => {
+  const finishIfDone = (s, t, { lastFailed = false } = {}) => {
     if (s.status !== "active") return;
     const expired = s.expiresAt && Date.parse(s.expiresAt) <= t;
-    if (expired || (s.maxRuns && s.runCount >= s.maxRuns)) {
+    const reachedMax = Boolean(s.maxRuns && s.runCount >= s.maxRuns);
+    if (reachedMax && lastFailed) {
+      s.status = "failed";
+      s.nextRunAt = null;
+    } else if (expired || reachedMax) {
       s.status = "completed";
       s.nextRunAt = null;
     }
@@ -318,10 +330,12 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         log(id, entry);
         const t = now();
         cur.lastRunAt = t;
+        if (entry.ok) delete cur.lastError;
+        else cur.lastError = entry.error;
         if (advance) {
           cur.runCount = (cur.runCount ?? 0) + 1;
           cur.nextRunAt = cur.status === "active" ? nextRunFor(cur.cadence, t) : cur.nextRunAt;
-          finishIfDone(cur, t);
+          finishIfDone(cur, t, { lastFailed: !entry.ok });
         }
         save(fresh);
       }
@@ -425,7 +439,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       }
       if (req.maxRuns !== undefined || req.expiresAt !== undefined) {
         const t = now();
-        if (s.status === "completed") {
+        if (s.status === "completed" || s.status === "failed") {
           const done = (s.expiresAt && Date.parse(s.expiresAt) <= t) || (s.maxRuns && s.runCount >= s.maxRuns);
           if (!done) { // limits were extended or cleared: back to work
             s.status = "active";

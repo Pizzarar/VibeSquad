@@ -235,3 +235,29 @@ test("r1 M4: VS_USAGE_WEEKLY=0 opts out (no timer, no run, no state)", async () 
   assert.equal(timers, 0);
   assert.ok(!fs.existsSync(stateOf(home)));
 });
+
+test("damaged inbox.json does not break usage-weekly watcher or report 0 overdue drift", async () => {
+  const home = tmp("damaged-inbox");
+  fs.writeFileSync(path.join(home, "inbox.json"), "{damaged", "utf8");
+  const clock = { t: NOW };
+  const runs = [];
+  const w = startUsageWeeklyWatcher({
+    home,
+    now: () => clock.t,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    readLedger: () => ledger(),
+    readLimits: () => [],
+    researchDir: tmp("wr-dmg"),
+    runVs: async (a) => { runs.push(a); },
+  });
+  await new Promise((r) => setTimeout(r, 100));
+  await w.tick();
+  assert.equal(runs.length, 1, "damaged inbox must not cause watcher retry loop");
+  assert.match(runs[0].join(" "), /inbox unreadable/);
+  assert.equal(JSON.parse(fs.readFileSync(stateOf(home), "utf8")).lastRunAt, NOW);
+  const md = fs.readFileSync(path.join(home, "runner", "usage-weekly", "latest.md"), "utf8");
+  assert.match(md, /## Drift research: unavailable \(inbox\.json could not be read/);
+  assert.doesNotMatch(md, /0 overdue/);
+  w.stop();
+});

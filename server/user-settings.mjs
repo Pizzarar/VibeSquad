@@ -1,7 +1,8 @@
 // Owner display settings (~/.vibesquad/settings.json) plus the legacy owner-label aliases
 // and BOM-tolerant JSON readers with visible parse-error warnings.
 // The legacy names are assembled at runtime so the old literal never appears in tracked files.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -82,14 +83,17 @@ export function readJsonFileWithBom(
 ) {
   const shouldRewrite = rewriteIfBom !== undefined ? Boolean(rewriteIfBom) : Boolean(rewriteBom);
   const target = String(filePath ?? "");
-  if (!target || !existsSync(target)) {
-    if (recordWarning) clearConfigWarning(target);
+  if (!target) {
     return { ok: true, exists: false, data: fallback, value: fallback, error: null, hadBom: false };
   }
   let raw = "";
   try {
     raw = readFileSync(target, "utf8");
   } catch (err) {
+    if (err?.code === "ENOENT") {
+      if (recordWarning) clearConfigWarning(target);
+      return { ok: true, exists: false, data: fallback, value: fallback, error: null, hadBom: false };
+    }
     // idea-242 L1: Node's fs message names the path ("EACCES: ..., open '<path>'") and `error` reaches API answers
     // (teams GET, settings parseError, refused saves), so it carries the code only; `detail` keeps it for server logs.
     const detail = String(err?.message ?? err);
@@ -115,6 +119,92 @@ export function readJsonFileWithBom(
     if (recordWarning) recordConfigWarning(target, label || target, msg);
     return { ok: false, exists: true, data: fallback, value: fallback, error: msg, hadBom };
   }
+}
+
+/**
+ * Maximum `.corrupt-<sha256-12>` backups kept beside a damaged JSON file.
+ * Always keeps the first (oldest) backup plus the newest `MAX_CORRUPT_BACKUPS - 1` backups.
+ */
+export const MAX_CORRUPT_BACKUPS = 5;
+
+function pruneCorruptBackups(target, maxBackups = MAX_CORRUPT_BACKUPS) {
+  const limit = Number.isInteger(maxBackups) && maxBackups >= 1 ? maxBackups : MAX_CORRUPT_BACKUPS;
+  try {
+    const dir = dirname(target);
+    const prefix = `${basename(target)}.corrupt-`;
+    const entries = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      if (!/^[0-9a-f]{12}$/.test(name.slice(prefix.length))) continue;
+      const full = join(dir, name);
+      try {
+        const st = statSync(full, { bigint: true });
+        if (st.isFile()) entries.push({ name, path: full, mtimeNs: st.mtimeNs });
+      } catch { /* raced delete or unreadable */ }
+    }
+    if (entries.length <= limit) return;
+    entries.sort((a, b) => (a.mtimeNs < b.mtimeNs ? -1 : a.mtimeNs > b.mtimeNs ? 1 : a.name.localeCompare(b.name)));
+    // Always preserve entries[0] (the first/oldest damaged copy) and keep the newest (limit - 1) copies.
+    const dropEnd = entries.length - Math.max(0, limit - 1);
+    for (let i = 1; i < dropEnd; i++) {
+      try { rmSync(entries[i].path, { force: true }); } catch { /* best-effort */ }
+    }
+  } catch { /* best-effort */ }
+}
+
+/**
+ * Best-effort copy of a damaged JSON file's raw bytes beside it as `<file>.corrupt-<sha256-12>`.
+ * Keeps the original file intact, skips duplicating identical copies across repeated reads/restarts,
+ * and caps the total backup count while never deleting the first (oldest) backup.
+ * Returns the backup path if saved or already present, else null.
+ */
+export function backupDamagedJsonFile(filePath, { maxBackups = MAX_CORRUPT_BACKUPS } = {}) {
+  const target = String(filePath ?? "");
+  if (!target) return null;
+  let buf;
+  try {
+    buf = readFileSync(target);
+  } catch {
+    return null;
+  }
+  const digest = createHash("sha256").update(buf).digest("hex").slice(0, 12);
+  const backupPath = `${target}.corrupt-${digest}`;
+  let saved = false;
+  try {
+    writeFileSync(backupPath, buf, { flag: "wx" });
+    saved = true;
+  } catch (err) {
+    if (err?.code !== "EEXIST") return null;
+  }
+  if (saved) pruneCorruptBackups(target, maxBackups);
+  return backupPath;
+}
+
+/**
+ * Strict JSON reader distinguishing missing (`ENOENT` -> `{ exists: false, data: null }`) from unreadable/corrupt/invalid.
+ * On unreadable/corrupt/invalid, records a config warning, optionally copies the raw bytes beside the file, and throws a
+ * path-free Error (`status: 500`, `code`, `backupPath`) so callers never treat damaged state as empty or overwrite it.
+ */
+export function readJsonFileStrict(
+  filePath,
+  { label = "", validate = null, code = "EJSON_UNREADABLE", backup = false, recordWarning = true, rewriteBom = true } = {},
+) {
+  const target = String(filePath ?? "");
+  const name = label || basename(target);
+  const res = readJsonFileWithBom(target, { label: name, fallback: null, recordWarning, rewriteBom });
+  if (!res.exists) return { exists: false, data: null, hadBom: false };
+  const badShape = res.ok && typeof validate === "function" && !validate(res.data);
+  if (res.ok && !badShape) return { exists: true, data: res.data, hadBom: res.hadBom };
+  const reason = badShape ? `unexpected format in ${name}` : res.error || "invalid JSON";
+  if (badShape && recordWarning) recordConfigWarning(target, name, reason);
+  const backupPath = backup ? backupDamagedJsonFile(target) : null;
+  const msg = `${name} cannot be read or parsed; refusing to overwrite it.${backupPath ? " A copy was saved beside it." : ""}`;
+  const err = new Error(msg);
+  err.code = code;
+  err.status = 500;
+  err.detail = res.detail || reason;
+  if (backupPath) err.backupPath = backupPath;
+  throw err;
 }
 
 // Settings › Notifications per-event toggles, mirrored here so the push watcher can honour them.

@@ -3290,7 +3290,7 @@ async function handleInbox(req, res, rootDir) {
     res.end();
   } catch (e) {
     if (sendServerFsError(res, e, `inbox ${req.method === "GET" ? "list" : "add"}`, INBOX_BUSY)) return;
-    return sendJson(res, e?.status === 403 ? 403 : 400, { ok: false, error: String(e?.message ?? e) });
+    return sendJson(res, e?.status === 403 ? 403 : e?.status === 500 ? 500 : 400, { ok: false, error: String(e?.message ?? e) });
   }
 }
 
@@ -3313,7 +3313,7 @@ async function handleInboxTriage(req, res, rootDir) {
     return sendJson(res, 200, result);
   } catch (e) {
     if (sendServerFsError(res, e, "inbox triage", INBOX_BUSY)) return;
-    return sendJson(res, e?.status === 403 ? 403 : e?.status === 404 ? 404 : 400, { ok: false, error: String(e?.message ?? e) });
+    return sendJson(res, e?.status === 403 ? 403 : e?.status === 404 ? 404 : e?.status === 500 ? 500 : 400, { ok: false, error: String(e?.message ?? e) });
   }
 }
 
@@ -3344,7 +3344,7 @@ async function handleInboxReply(req, res) {
     return sendJson(res, 200, { ok: true, cardId: card.id, seq: line.seq });
   } catch (e) {
     if (sendServerFsError(res, e, "inbox reply", INBOX_BUSY)) return;
-    const status = [400, 403, 404, 413].includes(e?.status) ? e.status : 400;
+    const status = [400, 403, 404, 413, 500].includes(e?.status) ? e.status : 400;
     return sendJson(res, status, { ok: false, error: String(e?.message ?? e) });
   }
 }
@@ -3360,7 +3360,7 @@ async function handleInboxSend(req, res, rootDir) {
     return sendJson(res, 200, result);
   } catch (e) {
     if (sendServerFsError(res, e, "inbox send", INBOX_BUSY)) return;
-    return sendJson(res, 400, { ok: false, error: String(e?.message ?? e) });
+    return sendJson(res, e?.status === 500 ? 500 : 400, { ok: false, error: String(e?.message ?? e) });
   }
 }
 

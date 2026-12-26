@@ -126,6 +126,70 @@ test("failed runs are logged, not thrown", async () => {
   const [l] = store.logs(s.id);
   assert.equal(l.ok, false);
   assert.match(l.error, /boom/);
+  assert.equal(store.get(s.id).lastError, "boom");
+});
+
+test("failed one-shot schedule ends as failed with reason and does not run again", async () => {
+  let calls = 0;
+  const backend = { async createAgent() { calls += 1; throw new Error("provider down"); }, async sendAgentPrompt() {} };
+  const { store, clock, home } = mk({ backend });
+
+  // Via scheduled tick
+  const s1 = store.create({ prompt: "once", cadence: every, target: newAgent, maxRuns: 1 });
+  clock.t += 60_000;
+  await store.tick();
+  const after1 = store.get(s1.id);
+  assert.equal(after1.status, "failed");
+  assert.equal(after1.lastError, "provider down");
+  assert.equal(after1.nextRunAt, null);
+  assert.equal(after1.runCount, 1);
+
+  // Listed view and HTTP API show failed + reason
+  const listed = store.list().find((x) => x.id === s1.id);
+  assert.equal(listed.status, "failed");
+  assert.equal(listed.lastError, "provider down");
+  let apiOut;
+  await handleSchedulesApi(
+    { method: "GET", url: "/__vibesquad/schedules" },
+    {},
+    { store, readBody: async () => ({}), sendJson: (_r, status, json) => (apiOut = { status, json }) },
+  );
+  assert.equal(apiOut.status, 200);
+  const apiRow = apiOut.json.schedules.find((x) => x.id === s1.id);
+  assert.equal(apiRow.status, "failed");
+  assert.equal(apiRow.lastError, "provider down");
+
+  // Does not run again on future ticks or after restart recovery
+  clock.t += 600_000;
+  assert.deepEqual(await store.tick(), []);
+  assert.equal(calls, 1);
+  const store2 = createSchedulesStore({ home, backend, now: () => clock.t });
+  store2.recover();
+  assert.equal(store2.get(s1.id).status, "failed");
+  clock.t += 600_000;
+  assert.deepEqual(await store2.tick(), []);
+  assert.equal(calls, 1);
+
+  // Via runOnCreate with maxRuns: 1
+  const s2 = store.create({ prompt: "once-now", cadence: every, target: newAgent, maxRuns: 1, runOnCreate: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(store.get(s2.id).status, "failed");
+  assert.equal(store.get(s2.id).lastError, "provider down");
+  assert.equal(store.get(s2.id).nextRunAt, null);
+  clock.t += 600_000;
+  assert.deepEqual(await store.tick(), []);
+  assert.equal(calls, 2);
+
+  // Extending maxRuns reactivates a failed schedule; subsequent success clears lastError and completes
+  const reactivated = store.update({ id: s1.id, maxRuns: 2 });
+  assert.equal(reactivated.status, "active");
+  assert.ok(reactivated.nextRunAt);
+  const okStore = createSchedulesStore({ home, backend: fakeBackend(), now: () => clock.t });
+  clock.t += 60_000;
+  await okStore.tick();
+  const done = okStore.get(s1.id);
+  assert.equal(done.status, "completed");
+  assert.equal(done.lastError, undefined);
 });
 
 test("restart recovery: next run recomputed from now, missed runs not replayed", async () => {
@@ -155,14 +219,58 @@ test("heartbeat cleanup removes only self-targets for that agent", () => {
   assert.deepEqual(store.deleteHeartbeat("rn-none"), []);
 });
 
-test("atomic write: valid utf8 JSON, no temp files left, survives garbage", () => {
+test("atomic write: valid utf8 JSON, no temp files left, damaged file preserved and refuses writes", async () => {
   const { store, home } = mk();
+  const schFile = path.join(home, "schedules.json");
   store.create({ prompt: "é✓", cadence: every, target: newAgent });
   assert.deepEqual(fs.readdirSync(home).filter((n) => n.endsWith(".tmp")), []);
-  const data = JSON.parse(fs.readFileSync(path.join(home, "schedules.json"), "utf8"));
+  const data = JSON.parse(fs.readFileSync(schFile, "utf8"));
   assert.equal(data.schedules[0].prompt, "é✓");
-  fs.writeFileSync(path.join(home, "schedules.json"), "{not json", "utf8");
+
+  // Damaged JSON: never read as [], never overwritten, backup saved beside it once, API returns 500 error.
+  fs.writeFileSync(schFile, "{not json", "utf8");
+  assert.throws(() => store.list(), /schedules\.json cannot be read or parsed/);
+  assert.throws(() => store.create({ prompt: "new", cadence: every, target: newAgent }), /refusing to overwrite/);
+  assert.equal(fs.readFileSync(schFile, "utf8"), "{not json");
+
+  const backups = () => fs.readdirSync(home).filter((n) => n.startsWith("schedules.json.corrupt-"));
+  assert.equal(backups().length, 1);
+  assert.equal(fs.readFileSync(path.join(home, backups()[0]), "utf8"), "{not json");
+
+  let apiOut;
+  await handleSchedulesApi(
+    { method: "GET", url: "/__vibesquad/schedules" },
+    {},
+    { store, readBody: async () => ({}), sendJson: (_r, status, json) => (apiOut = { status, json }) },
+  );
+  assert.equal(apiOut.status, 500);
+  assert.match(apiOut.json.error, /schedules\.json cannot be read or parsed/);
+  assert.equal(apiOut.json.schedules, undefined);
+  assert.equal(backups().length, 1, "repeated reads must not duplicate backup copies");
+  assert.equal(fs.readFileSync(schFile, "utf8"), "{not json");
+
+  // Valid JSON with wrong shape is also treated as damaged and never overwritten.
+  fs.writeFileSync(schFile, JSON.stringify({ schedules: "bad" }), "utf8");
+  assert.throws(() => store.list(), /schedules\.json cannot be read or parsed/);
+  assert.throws(() => store.create({ prompt: "new", cadence: every, target: newAgent }), /refusing to overwrite/);
+  assert.equal(fs.readFileSync(schFile, "utf8"), JSON.stringify({ schedules: "bad" }));
+  assert.equal(backups().length, 2);
+
+  // Unreadable path (directory where file should be -> EISDIR) refuses read and write without masking as [].
+  const dirHome = tmp();
+  const dirStore = createSchedulesStore({ home: dirHome, backend: fakeBackend() });
+  fs.mkdirSync(path.join(dirHome, "schedules.json"));
+  assert.throws(() => dirStore.list(), /schedules\.json cannot be read or parsed/);
+  assert.throws(() => dirStore.create({ prompt: "new", cadence: every, target: newAgent }), /refusing to overwrite/);
+});
+
+test("missing schedules.json still lists as empty and allows create", () => {
+  const { store, home } = mk();
+  assert.equal(fs.existsSync(path.join(home, "schedules.json")), false);
   assert.deepEqual(store.list(), []);
+  const s = store.create({ prompt: "first", cadence: every, target: newAgent });
+  assert.equal(store.list().length, 1);
+  assert.equal(store.get(s.id).prompt, "first");
 });
 
 test("HTTP routes", async () => {

@@ -3055,10 +3055,57 @@ export class RunnerBackend {
 
   /** Polls the log-derived status; resolves like DaemonClient.waitForFinish (status idle | timeout | error). */
   async waitForFinish(id, timeoutMs = 0) {
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+    const start = Date.now();
+    const deadline = timeoutMs > 0 ? start + timeoutMs : Infinity;
+    const NOT_FINISHED_AFTER_MS = 60_000;
+    const seqOf = (e) => e.seqEnd ?? e.seqStart;
+    const readTurn = async (floor) => {
+      const page = await this.fetchAgentTimeline(id, { limit: 50 }).catch(() => null);
+      if (!page || !Array.isArray(page.entries)) return null;
+      const entries = page.entries;
+      const lastSeq = entries.reduce((m, e) => Math.max(m, seqOf(e) ?? -1), -1);
+      if (floor === null) {
+        const last = entries[entries.length - 1];
+        const pendingPrompt = last?.item?.type === "user_message";
+        const promptSeq = pendingPrompt ? (seqOf(last) ?? -1) : -1;
+        return { pendingPrompt, promptSeq, any: false, error: null, lastSeq };
+      }
+      const fresh = entries.filter((e) => e.item?.type !== "user_message" && (seqOf(e) ?? Infinity) > floor);
+      const err = fresh.findLast((e) => e.item?.type === "error");
+      return {
+        pendingPrompt: false,
+        promptSeq: floor,
+        any: fresh.length > 0,
+        error: err ? String(err.item.message ?? "turn failed") : null,
+        lastSeq,
+      };
+    };
+
+    let sawRunning = false;
+    let sawPending = false;
+    let floor = null;
     for (;;) {
       const { agent } = await this.fetchAgent(id);
+      if (agent.status === "running") sawRunning = true;
       if (agent.status === "idle") return { status: "idle", agent };
+      if (agent.status === "error") {
+        // Keep waiting when a newer prompt is pending so the previous turn's error is never returned (like runner-hooks.mjs).
+        const t = this.live.turn.get(id);
+        const livePending = Boolean(t?.awaiting && !t.errSinceInput);
+        const turn = await readTurn(floor);
+        if (!sawPending && (livePending || turn?.pendingPrompt)) {
+          sawPending = true;
+          floor = turn ? (turn.pendingPrompt ? turn.promptSeq : turn.lastSeq) : -1;
+        }
+        if (sawPending) {
+          if (turn?.error) return { status: "error", error: turn.error, agent };
+          if (!livePending && (sawRunning || Date.now() - start > NOT_FINISHED_AFTER_MS)) {
+            return { status: "error", error: String(agent.error || agent.lastMessage || "agent error"), agent };
+          }
+        } else {
+          return { status: "error", error: String(agent.error || agent.lastMessage || "agent error"), agent };
+        }
+      }
       if (agent.status === "closed") return { status: "error", error: "agent exited", agent };
       if (Date.now() >= deadline) return { status: "timeout", agent };
       await new Promise((r) => setTimeout(r, 500));

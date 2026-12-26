@@ -9,7 +9,7 @@ import { isAutoArchivedAgent } from "./backend/runner-backend.mjs";
 import { AUDIT_LANE_FALLBACK_IDS, BUG_LANE_FALLBACK_IDS, findLaneInRegistry, isRemovedLane, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { findBugLane, isHubLane } from "./lane-pure.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
-import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
+import { backupDamagedJsonFile, clearConfigWarning, readJsonFileStrict, readJsonFileWithBom, recordConfigWarning } from "./user-settings.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { thenMaybe, updateJsonFile, updateJsonFileSync } from "./file-lock.mjs";
 import { appendTesterThreadLine, isTesterCard } from "./tester-thread.mjs";
@@ -81,12 +81,28 @@ export function loadTeamsForInbox(rootDir = REPO_ROOT) {
   return Array.isArray(res.data?.teams) ? res.data.teams : [];
 }
 
+const isValidInboxDoc = (data) => Array.isArray(data) || Array.isArray(data?.cards);
+
+const unreadableInboxError = (file, backup = true) => {
+  const backupPath = backup ? backupDamagedJsonFile(file) : null;
+  const err = new Error(`inbox.json cannot be read or parsed; refusing to overwrite it.${backupPath ? " A copy was saved beside it." : ""}`);
+  err.code = "EINBOX_UNREADABLE";
+  err.status = 500;
+  if (backupPath) err.backupPath = backupPath;
+  return err;
+};
+
 export function readInboxCards(baseHome, { rewriteBom = true } = {}) {
   const file = getInboxPath(baseHome);
-  if (!existsSync(file)) return [];
-  const res = readJsonFileWithBom(file, { label: "~/.vibesquad/inbox.json", fallback: null, recordWarning: true, rewriteBom });
-  const parsed = res.data;
-  return Array.isArray(parsed) ? parsed : Array.isArray(parsed?.cards) ? parsed.cards : [];
+  const res = readJsonFileStrict(file, {
+    label: "inbox.json",
+    validate: isValidInboxDoc,
+    code: "EINBOX_UNREADABLE",
+    backup: true,
+    rewriteBom,
+  });
+  if (!res.exists) return [];
+  return Array.isArray(res.data) ? res.data : res.data.cards;
 }
 
 /**
@@ -95,25 +111,55 @@ export function readInboxCards(baseHome, { rewriteBom = true } = {}) {
  * write in the server and the CLI funnels through this so a concurrent add/triage can never lose cards or mint a
  * duplicate idea-N id.
  */
-const cardsMutation = (mutate) => (data) => {
-  const cards = Array.isArray(data) ? data : Array.isArray(data?.cards) ? data.cards : [];
+const cardsMutation = (file, mutate) => (data) => {
+  if (!isValidInboxDoc(data)) {
+    recordConfigWarning(file, "inbox.json", "unexpected format in inbox.json");
+    throw unreadableInboxError(file);
+  }
+  const cards = Array.isArray(data) ? data : data.cards;
   const out = mutate(cards);
   return out === undefined ? cards : out;
 };
 
+const wrapDamagedInboxWrite = (file, err) => {
+  if (err instanceof SyntaxError) {
+    recordConfigWarning(file, "inbox.json", err.message);
+    throw unreadableInboxError(file);
+  }
+  throw err;
+};
+
 /** Sync (blocks while waiting for the lock): the `vs` CLI and one-shot scripts. */
 function updateInboxCardsSync(baseHome, mutate, opts = {}) {
-  return updateJsonFileSync(getInboxPath(baseHome), cardsMutation(mutate), { fallback: [], ...opts });
+  const file = getInboxPath(baseHome);
+  try {
+    return updateJsonFileSync(file, cardsMutation(file, mutate), { fallback: [], ...opts });
+  } catch (err) {
+    wrapDamagedInboxWrite(file, err);
+  }
 }
 
 /** Async (never blocks the event loop while waiting, idea-227): every server request path. Resolves to the written cards. */
 export function updateInboxCards(baseHome, mutate, opts = {}) {
-  return updateJsonFile(getInboxPath(baseHome), cardsMutation(mutate), { fallback: [], ...opts });
+  const file = getInboxPath(baseHome);
+  return updateJsonFile(file, cardsMutation(file, mutate), { fallback: [], ...opts }).catch((err) => {
+    wrapDamagedInboxWrite(file, err);
+  });
 }
 
 export function writeInboxCards(cards, baseHome) {
   const file = getInboxPath(baseHome);
-  updateJsonFileSync(file, () => cards, { fallback: [] });
+  try {
+    updateJsonFileSync(file, (data) => {
+      if (!isValidInboxDoc(data)) {
+        recordConfigWarning(file, "inbox.json", "unexpected format in inbox.json");
+        throw unreadableInboxError(file);
+      }
+      return cards;
+    }, { fallback: [] });
+  } catch (err) {
+    wrapDamagedInboxWrite(file, err);
+  }
   clearConfigWarning(file);
   return cards;
 }
