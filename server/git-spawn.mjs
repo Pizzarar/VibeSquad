@@ -17,15 +17,19 @@ import path from "node:path";
 
 const WORKER_SRC = `const { parentPort } = require('node:worker_threads');
 const { execFile } = require('node:child_process');
-parentPort.on('message', ({ id, file, cwd, args, env, timeoutMs, maxBuffer }) => {
+parentPort.on('message', ({ id, file, cwd, args, env, timeoutMs, maxBuffer, input }) => {
   try {
     const opts = { cwd, encoding: 'utf8', timeout: timeoutMs, windowsHide: true };
     if (env) opts.env = env;
     if (maxBuffer) opts.maxBuffer = maxBuffer;
-    execFile(file, args, opts, (err, stdout, stderr) => {
+    const child = execFile(file, args, opts, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : null) : 0;
       parentPort.postMessage({ id, ok: !err, out: String(stdout ?? ''), err: String(stderr ?? ''), code, msg: err ? String(err.message ?? err).slice(0, 300) : '' });
     });
+    if (input != null && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
   } catch (e) {
     parentPort.postMessage({ id, ok: false, out: '', err: '', code: null, msg: String(e?.message ?? e).slice(0, 300) });
   }
@@ -97,7 +101,7 @@ const INFLIGHT = new Map();
  * ok) or null on a non-exit failure (timeout, spawn error, signal, wedged worker), `msg` the error text. Never rejects.
  * `env` omitted = the worker's own env (the server's at worker start).
  */
-export function execOffLoop(file, args, { cwd, env, timeoutMs = 5000, maxBuffer } = {}) {
+export function execOffLoop(file, args, { cwd, env, timeoutMs = 5000, maxBuffer, input } = {}) {
   return new Promise((resolve) => {
     const id = nextId++;
     let w;
@@ -116,7 +120,7 @@ export function execOffLoop(file, args, { cwd, env, timeoutMs = 5000, maxBuffer 
       pending.set(id, { w, resolve, guard });
       w.ref();
       gitSpawnStats.dispatches++;
-      w.postMessage({ id, file, cwd, args: args ?? [], env: env ?? null, timeoutMs, maxBuffer: maxBuffer ?? null });
+      w.postMessage({ id, file, cwd, args: args ?? [], env: env ?? null, timeoutMs, maxBuffer: maxBuffer ?? null, input: input ?? null });
     } catch {
       // Synchronous constructor/postMessage failure: still resolve (never reject).
       if (!settle(id, FAILED)) resolve(FAILED);
@@ -130,7 +134,11 @@ export function execOffLoop(file, args, { cwd, env, timeoutMs = 5000, maxBuffer 
  * error, signal, wedged worker). Never rejects: a worker that errors, exits, or is terminated resolves ok:false.
  * `maxBuffer` (optional) raises execFile's 1 MiB stdout cap for big `git log` reads (idea-572).
  */
-export function gitExecOffLoop(cwd, args, timeoutMs, { maxBuffer } = {}) {
+export function gitExecOffLoop(cwd, args, timeoutMs, { maxBuffer, input } = {}) {
+  if (input != null) {
+    return execOffLoop("git", ["--no-optional-locks", ...(args ?? [])], { cwd, timeoutMs: timeoutMs ?? 5000, maxBuffer, input })
+      .then((r) => ({ ok: r.ok, out: r.out, code: r.code }));
+  }
   const key = keyFor(cwd, args, timeoutMs, maxBuffer);
   const hit = INFLIGHT.get(key);
   if (hit) return hit;

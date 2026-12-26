@@ -5,13 +5,14 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
 import { clearVerdicts, recordVerdict } from "./helpers/recorded-verdict.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, readRunActivity, reviewScope } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, observeWorktree, readRunActivity, reviewScope } from "../server/review-writer-evidence.mjs";
+import { createManagedWorktree } from "../server/team-worktrees.mjs";
 import {
   CLAUDE_CROSS_LABEL,
   claudeCrossLabelText,
@@ -2778,3 +2779,239 @@ test("rn-6bb883c49166 H1 (b): a landed branch whose delta base hides the fork ne
     }
   }
 }));
+
+// ---- Solid151 M1 (w27-sparse-m1): sparse worktrees carry skip-worktree (`S`) on excluded files absent from disk.
+
+function ageWorktreeRefs(wtPath, commonGitDir, branch, ms) {
+  const dotGit = readFileSync(join(wtPath, ".git"), "utf8").trim();
+  const gitDir = dotGit.startsWith("gitdir:") ? path.resolve(wtPath, dotGit.slice(7).trim()) : join(wtPath, ".git");
+  for (const f of [
+    join(gitDir, "HEAD"),
+    join(gitDir, "logs", "HEAD"),
+    join(commonGitDir, "refs", "heads", branch),
+    join(commonGitDir, "logs", "refs", "heads", branch),
+    join(commonGitDir, "refs", "stash"),
+    join(commonGitDir, "logs", "refs", "stash"),
+    join(commonGitDir, "packed-refs"),
+    join(commonGitDir, "refs"),
+    join(commonGitDir, "logs", "refs"),
+  ]) {
+    try {
+      utimesSync(f, ms / 1000, ms / 1000);
+    } catch {}
+  }
+}
+
+test(
+  "Solid151 M1: clean sparse worktree (non-cone) is accepted; non-sparse worktree does no sparse git calls",
+  withRepo(async ({ dir, repo }) => {
+    mkdirSync(join(repo, "docs", "shots"), { recursive: true });
+    mkdirSync(join(repo, "artifacts"), { recursive: true });
+    writeFileSync(join(repo, "docs", "shots", "a.png"), "png\n");
+    writeFileSync(join(repo, "artifacts", "b.png"), "png\n");
+    writeFileSync(join(repo, "app.txt"), "hello\n");
+    git(repo, ["add", "."], T0 - 40 * MIN);
+    git(repo, ["commit", "-q", "-m", "media"], T0 - 40 * MIN);
+
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(dir, "sanctuary") };
+    const wt = createManagedWorktree(repo, UNIT, { env, baseRef: "master", warn: () => {} });
+    assert.equal(wt.sparse, true);
+    const commonGitDir = join(repo, ".git");
+
+    // Clean sparse worktree: accepted by observeWorktree.
+    const obs = await observeWorktree(wt.path, defaultGit, { branch: UNIT });
+    assert.equal(obs?.clean, true, "clean sparse worktree should be observed clean");
+    assert.equal(observedNoChangeSince(obs, obs.lastMoveMs + OBSERVED_CHANGE_SLACK_MS + 1000), true);
+
+    // End-to-end: a read-only maybe-only run in the sparse worktree is cleared.
+    const tBase = Date.now() + 10 * MIN;
+    commitFile(wt.path, "app.txt", tBase + 5 * MIN);
+    const home = join(dir, "runner");
+    mkdirSync(join(home, "agents"), { recursive: true });
+    const writeLog = (id, lines) => writeFileSync(join(home, "agents", `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+    writeLog("rn-claude1", [
+      { ts: tBase, type: "created", cwd: wt.path },
+      { ts: tBase + 4 * MIN, type: "tool", phase: "call", name: "Edit", input: { file_path: `${wt.path}/app.txt` } },
+      { ts: tBase + 5 * MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -m app" } },
+      { ts: tBase + 6 * MIN, type: "turn_done" },
+    ]);
+    writeLog("rn-gemini1", [
+      { ts: tBase + 20 * MIN, type: "created", cwd: wt.path },
+      { ts: tBase + 21 * MIN, type: "tool", phase: "call", kind: "execute", name: "npm test", command: "npm test" },
+      { ts: tBase + 25 * MIN, type: "turn_done" },
+    ]);
+    ageWorktreeRefs(wt.path, commonGitDir, UNIT, tBase + 5 * MIN);
+    const runs = [{ ...CLAUDE, cwd: wt.path }, { ...GEMINI, cwd: wt.path, status: "closed" }];
+    const ev = await loadWriterEvidence({ cwd: wt.path, branch: UNIT, runs, home, observe: true });
+    assert.equal(ev.observed["rn-gemini1"]?.clean, true);
+    assert.deepEqual(ids(writerRunsByEvidence(runs, ev)), ["rn-claude1"]);
+
+    // Non-sparse worktree (--full): unchanged, never calls config or sparse-checkout check-rules.
+    const fullWt = createManagedWorktree(repo, `${UNIT}-full`, { env, baseRef: "master", full: true, warn: () => {} });
+    assert.equal(fullWt.sparse, false);
+    const seen = [];
+    const spyingGit = async (cwd, args, opts) => {
+      seen.push(args.join(" "));
+      return defaultGit(cwd, args, opts);
+    };
+    ageWorktreeRefs(fullWt.path, commonGitDir, `${UNIT}-full`, T0 - 20 * MIN);
+    const fullObs = await observeWorktree(fullWt.path, spyingGit, { branch: `${UNIT}-full` });
+    assert.equal(fullObs?.clean, true);
+    assert.equal(seen.some((a) => a.includes("sparse-checkout") || a.includes("core.sparseCheckout")), false, seen.join("\n"));
+  }),
+);
+
+test(
+  "Solid151 M1: sparse worktree fails closed on in-pattern S, present file/symlink/parent-replaced, config off, assume-unchanged, staged-then-sparsed, cone sparse-index, and git/output errors",
+  withRepo(async ({ dir, repo }) => {
+    mkdirSync(join(repo, "docs", "shots"), { recursive: true });
+    mkdirSync(join(repo, "artifacts"), { recursive: true });
+    writeFileSync(join(repo, "docs", "shots", "a.png"), "png\n");
+    writeFileSync(join(repo, "artifacts", "b.png"), "png\n");
+    writeFileSync(join(repo, "app.txt"), "orig\n");
+    git(repo, ["add", "."], T0 - 40 * MIN);
+    git(repo, ["commit", "-q", "-m", "media"], T0 - 40 * MIN);
+
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(dir, "sanctuary") };
+    const wt = createManagedWorktree(repo, UNIT, { env, baseRef: "master", warn: () => {} });
+    const commonGitDir = join(repo, ".git");
+    const check = async (gitFn = defaultGit) => {
+      ageWorktreeRefs(wt.path, commonGitDir, UNIT, T0 - 20 * MIN);
+      return observeWorktree(wt.path, gitFn, { branch: UNIT });
+    };
+    assert.equal((await check())?.clean, true, "baseline sparse worktree clean");
+
+    // 1. skip-worktree on an in-pattern file (absent on disk, hiding deletion from git status) -> strict (null).
+    rmSync(join(wt.path, "app.txt"));
+    git(wt.path, ["update-index", "--skip-worktree", "app.txt"]);
+    assert.equal(git(wt.path, ["ls-files", "-v", "app.txt"]), "S app.txt");
+    assert.equal(git(wt.path, ["status", "--porcelain"]), "");
+    assert.equal(await check(), null, "skip-worktree on in-pattern file");
+    git(wt.path, ["update-index", "--no-skip-worktree", "app.txt"]);
+    git(wt.path, ["checkout", "-q", "--", "app.txt"]);
+    assert.equal((await check())?.clean, true);
+
+    // 2. Present file outside sparse patterns (at an S path) -> strict (clean: false if git clears S on present file, or null if S stays).
+    mkdirSync(join(wt.path, "docs", "shots"), { recursive: true });
+    writeFileSync(join(wt.path, "docs", "shots", "a.png"), "hidden edit\n");
+    const presentObs = await check();
+    assert.ok(presentObs === null || presentObs.clean === false, "present file at excluded S path must be strict");
+    assert.equal(observedNoChangeSince(presentObs, Date.now() + 60 * 1000), false);
+    // Also when ls-files reports `S` (older git or file created after ls-files / status) -> strictly null via lstat.
+    const presentAfterStatus = async (cwd, args, opts) => {
+      const out = await defaultGit(cwd, args, opts);
+      if (args.includes("status")) {
+        mkdirSync(join(wt.path, "docs", "shots"), { recursive: true });
+        writeFileSync(join(wt.path, "docs", "shots", "a.png"), "raced edit\n");
+      }
+      return out;
+    };
+    rmSync(join(wt.path, "docs", "shots"), { recursive: true, force: true });
+    assert.equal(await check(presentAfterStatus), null, "file created at excluded S path between status and lstat");
+    rmSync(join(wt.path, "docs", "shots"), { recursive: true, force: true });
+    assert.equal((await check())?.clean, true);
+
+    // 3. Dangling symlink at an S path -> strict (clean: false or null; strictly null when ls-files keeps S).
+    mkdirSync(join(wt.path, "docs", "shots"), { recursive: true });
+    symlinkSync(join(dir, "does-not-exist"), join(wt.path, "docs", "shots", "a.png"));
+    const symObs = await check();
+    assert.ok(symObs === null || symObs.clean === false, "dangling symlink at excluded S path must be strict");
+    assert.equal(observedNoChangeSince(symObs, Date.now() + 60 * 1000), false);
+    const keepSGit = async (cwd, args, opts) => {
+      const out = await defaultGit(cwd, args, opts);
+      return args.includes("ls-files") && typeof out === "string" ? out.replace("H docs/shots/a.png\0", "S docs/shots/a.png\0") : out;
+    };
+    assert.equal(await check(keepSGit), null, "dangling symlink caught by lstat when ls-files reports S");
+    rmSync(join(wt.path, "docs", "shots"), { recursive: true, force: true });
+    assert.equal((await check())?.clean, true);
+
+    // 4. Parent directory of an S path replaced by a file or symlink (even dangling) -> strict (null).
+    mkdirSync(join(wt.path, "docs"), { recursive: true });
+    writeFileSync(join(wt.path, "docs", "shots"), "not a dir\n");
+    assert.equal(await check(), null, "parent dir replaced by file");
+    rmSync(join(wt.path, "docs", "shots"));
+    symlinkSync(join(dir, "does-not-exist"), join(wt.path, "docs", "shots"));
+    assert.equal(await check(), null, "parent dir replaced by dangling symlink");
+    rmSync(join(wt.path, "docs", "shots"));
+    const emptyDir = join(dir, "empty-target");
+    mkdirSync(emptyDir, { recursive: true });
+    symlinkSync(emptyDir, join(wt.path, "docs", "shots"));
+    assert.equal(await check(), null, "parent dir replaced by symlink to empty dir");
+    rmSync(join(wt.path, "docs", "shots"));
+    assert.equal((await check())?.clean, true);
+
+    // 5. core.sparseCheckout off with S entries still in index -> strict (null).
+    git(wt.path, ["config", "--worktree", "core.sparseCheckout", "false"]);
+    assert.equal(await check(), null, "sparse config off with S entries");
+    git(wt.path, ["config", "--worktree", "core.sparseCheckout", "true"]);
+    assert.equal((await check())?.clean, true);
+
+    // 6. assume-unchanged on an excluded S path (lowercase 's') -> strict (null).
+    git(wt.path, ["update-index", "--assume-unchanged", "docs/shots/a.png"]);
+    assert.equal(await check(), null, "assume-unchanged on S entry");
+    git(wt.path, ["update-index", "--no-assume-unchanged", "docs/shots/a.png"]);
+    assert.equal((await check())?.clean, true);
+
+    // 7. Staged-then-sparsed edit: staged content differs from HEAD -> strict (clean: false).
+    writeFileSync(join(wt.path, "app.txt"), "staged secret\n");
+    git(wt.path, ["add", "app.txt"]);
+    execFileSync("git", ["sparse-checkout", "set", "--no-cone", "--stdin"], {
+      cwd: wt.path,
+      input: "/*\n!/docs/shots/**\n!/artifacts/**\n!/app.txt\n",
+      encoding: "utf8",
+    });
+    assert.equal(git(wt.path, ["ls-files", "-v", "app.txt"]).startsWith("S "), true);
+    const stagedObs = await check();
+    assert.deepEqual(stagedObs, { clean: false }, "staged-then-sparsed must show dirty");
+    assert.equal(observedNoChangeSince(stagedObs, T0 + 1000), false);
+    execFileSync("git", ["sparse-checkout", "set", "--no-cone", "--stdin"], {
+      cwd: wt.path,
+      input: "/*\n!/docs/shots/**\n!/artifacts/**\n",
+      encoding: "utf8",
+    });
+    git(wt.path, ["reset", "-q", "HEAD", "--", "app.txt"]);
+    git(wt.path, ["checkout", "-q", "--", "app.txt"]);
+    assert.equal((await check())?.clean, true);
+
+    // 8. Git failure and malformed output -> strict (null).
+    const failConfig = async (cwd, args, opts) => (args.includes("core.sparseCheckout") ? null : defaultGit(cwd, args, opts));
+    assert.equal(await check(failConfig), null, "git config failure");
+    const failCheckRules = async (cwd, args, opts) => (args.includes("check-rules") ? null : defaultGit(cwd, args, opts));
+    assert.equal(await check(failCheckRules), null, "git check-rules failure");
+    const badLsFiles = async (cwd, args, opts) => (args.includes("ls-files") ? "S \0" : defaultGit(cwd, args, opts));
+    assert.equal(await check(badLsFiles), null, "malformed empty S path");
+    const traversalLsFiles = async (cwd, args, opts) => (args.includes("ls-files") ? "S ../escape\0" : defaultGit(cwd, args, opts));
+    assert.equal(await check(traversalLsFiles), null, "malformed traversal S path");
+
+    // 9. Cone mode with sparse index (directory S entries like `S artifacts/`).
+    const coneWt = createManagedWorktree(repo, `${UNIT}-cone`, { env, baseRef: "master", full: true, warn: () => {} });
+    git(coneWt.path, ["sparse-checkout", "init", "--cone", "--sparse-index"]);
+    git(coneWt.path, ["sparse-checkout", "set", "docs"]);
+    const checkCone = async (gitFn = defaultGit) => {
+      ageWorktreeRefs(coneWt.path, commonGitDir, `${UNIT}-cone`, T0 - 20 * MIN);
+      return observeWorktree(coneWt.path, gitFn, { branch: `${UNIT}-cone` });
+    };
+    assert.equal(git(coneWt.path, ["ls-files", "-v", "--sparse"]).includes("S artifacts/"), true);
+    assert.equal((await checkCone())?.clean, true, "clean cone sparse-index worktree");
+    mkdirSync(join(coneWt.path, "artifacts"), { recursive: true });
+    writeFileSync(join(coneWt.path, "artifacts", "b.png"), "cone hidden edit\n");
+    const coneFileObs = await checkCone();
+    assert.ok(coneFileObs === null || coneFileObs.clean === false, "present file under cone sparse-index dir");
+    rmSync(join(coneWt.path, "artifacts"), { recursive: true, force: true });
+    // Dir created after status while ls-files returned `S artifacts/` -> strictly null via lstat.
+    const dirAfterStatus = async (cwd, args, opts) => {
+      const out = await defaultGit(cwd, args, opts);
+      if (args.includes("status")) mkdirSync(join(coneWt.path, "artifacts"), { recursive: true });
+      return out;
+    };
+    assert.equal(await checkCone(dirAfterStatus), null, "present dir for sparse-index directory entry");
+    rmSync(join(coneWt.path, "artifacts"), { recursive: true, force: true });
+    symlinkSync(join(dir, "does-not-exist"), join(coneWt.path, "artifacts"));
+    assert.equal(await checkCone(), null, "dangling symlink for sparse-index directory entry");
+    rmSync(join(coneWt.path, "artifacts"));
+    writeFileSync(join(coneWt.path, "artifacts"), "file instead of dir\n");
+    assert.equal(await checkCone(), null, "regular file for sparse-index directory entry");
+    rmSync(join(coneWt.path, "artifacts"));
+    assert.equal((await checkCone())?.clean, true);
+  }),
+);
