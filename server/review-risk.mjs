@@ -91,8 +91,9 @@ async function reviewPaths(git, tip, base, range) {
   let names;
   if (!base) {
     // No mainline to compare against. Include deletions too, never let an
-    // unavailable fork point turn an elevated change into ordinary work.
-    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+    // unavailable fork point turn an elevated change into ordinary work. idea-3177: list merge commits against each
+    // parent too; plain `git log --name-only` shows no paths for merges, so a merge-resolution-only change went unseen.
+    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=separate", tip, "--");
   } else if (range.length > 1) {
     // (A no-fork label range is passed as [^base, tip] so it takes this per-commit path too.)
     // Inspect unit changes relative to clean merges. Combined diffs miss

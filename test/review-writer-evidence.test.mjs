@@ -2573,6 +2573,34 @@ test("rn-6bb883c49166 H1 (a): an earlier auth commit + a later docs-only delta s
   assert.notEqual(withFork.stakes, "normal");
 }));
 
+// idea-3177 (Sol rn-66b1eab8a0dd on 512b6659): with no fork the fallback scans the tip's history with `git log --name-only`,
+// which lists no paths for merge commits. A Tier A path changed only in a merge resolution must still elevate.
+test("idea-3177: no fork: a Tier A path changed only in a merge resolution elevates (full and delta scope)", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  commitFile(repo, "a.txt", T0);
+  git(repo, ["checkout", "-q", "-b", "side"]);
+  commitFile(repo, "b.txt", T0 + 1 * MIN);
+  git(repo, ["checkout", "-q", UNIT]);
+  const before = commitFile(repo, "c.txt", T0 + 2 * MIN);
+  git(repo, ["merge", "-q", "--no-ff", "--no-commit", "side"], T0 + 3 * MIN);
+  writeFileSync(join(repo, "auth.ts"), "resolution only\n");
+  git(repo, ["add", "auth.ts"]);
+  git(repo, ["commit", "-q", "--no-edit"], T0 + 3 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  commitFile(repo, "NOTES.md", T0 + 4 * MIN);
+  git(repo, ["branch", "-q", "-D", "master"]);
+  assert.equal((await reviewScope(repo, git(repo, ["rev-parse", "HEAD"]))).base, "");
+  // Neither parent touches auth.ts: only the merge resolution does.
+  assert.equal(git(repo, ["log", "--format=", "--name-only", "HEAD", "--"]).includes("auth.ts"), false);
+  await assert.rejects(inspectReview(repo, { branch: UNIT, stakes: "normal" }), /verifiable full branch base/);
+  const delta = await inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${merge}..HEAD` });
+  assert.deepEqual([delta.narrowed, delta.elevated], [true, true]);
+  assert.notEqual(delta.stakes, "normal");
+  // The delta that holds the merge itself (base before it) elevates through its own diff too.
+  const own = await inspectReview(repo, { branch: UNIT, stakes: "normal", reviewRange: `${before}..HEAD` });
+  assert.deepEqual([own.narrowed, own.elevated], [true, true]);
+}));
+
 // Merge u3: on a landed tip master's idea-3148 rules apply (a24c10305): a label range is judged on its own only when no
 // fork can be proved (tip == origin/master) and is admission-only; a provable fork is never narrowed for Tier A.
 test("rn-6bb883c49166 H1 (b): a landed branch whose delta base hides the fork never narrows a Tier A fork", withRepo(async ({ repo }) => {
