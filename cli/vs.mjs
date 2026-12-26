@@ -91,7 +91,7 @@ import { liveQuotaUsage } from "../server/limits-read.mjs";
 import { createAgyUsagePoller, LimitStore, usageTableProviders } from "../runner/limits.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
-import { fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, requestLocalLoginUrl } from "../server/local-token.mjs";
+import { fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, requestLocalLoginUrl } from "../server/local-token.mjs";
 import {
   readLaneSpec,
   writeLaneSpec,
@@ -3380,15 +3380,19 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
 }
 
 /** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet/relay address. */
-export async function requestPairStart({ port, file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
+export async function requestPairStart({ port, file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams, onPort } = {}) {
   // X1 E4a L3: whatever listens on the port must prove it holds this install's token before the token leaves this process.
   const scoped = role === "bug-tester" || role === "owner";
   const headers = { "x-vs-pair-source": "cli", ...(scoped ? { "content-type": "application/json" } : {}) };
   const resolvePort = makeServerPortResolver({ port, home: BASE_DIR });
+  const trackPort = () => {
+    const targetPort = resolvePort();
+    onPort?.(targetPort);
+    return targetPort;
+  };
   const res = await fetchWithLocalToken("/__vibesquad/pair/start", {
     method: "POST",
-    port: resolvePort(),
-    resolvePort,
+    resolvePort: trackPort,
     retry: true,
     file,
     fetchImpl,
@@ -3419,8 +3423,8 @@ export function parsePairScope(flags) {
 async function commandPair(flags) {
   if (flags._.length) throw new Error(PAIR_USAGE);
   const scope = parsePairScope(flags);
-  const p = await requestPairStart({ ...scope });
-  const port = Number(process.env.VIBESQUAD_PORT || 0) || readServerPort(BASE_DIR) || 4180;
+  let usedPort = 4180;
+  const p = await requestPairStart({ ...scope, onPort: (port) => { usedPort = port; } });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
   const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
   const plain = {
@@ -3434,7 +3438,7 @@ async function commandPair(flags) {
   const { qrTerminal } = await import("../server/qr.mjs");
   const qrTarget = plain.pairUrl || plain.relay?.link || "";
   const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
-  process.stdout.write(formatPairOutput(plain, qr, { port }));
+  process.stdout.write(formatPairOutput(plain, qr, { port: usedPort }));
   return 0;
 }
 

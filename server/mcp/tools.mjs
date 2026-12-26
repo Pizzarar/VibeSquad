@@ -14,7 +14,7 @@ import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from ".
 import { underTestRunner } from "../test-guard.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
-import { SERVER_DISCOVERY_FILE, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
+import { SERVER_DISCOVERY_FILE, SERVER_RECONNECT_DELAYS_MS, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
@@ -186,7 +186,7 @@ function requestAsAgent(ctx, route, { method, body, headers, port, timeoutMs }) 
  * Request as this caller. Agents send their own credentials. Owners use the local-token proof before
  * sending that token. A failed proof or incomplete agent credentials must never trigger a disk fallback.
  */
-async function requestAsCaller(ctx, route, { method, body, timeoutMs, resolvePort }) {
+async function requestAsCaller(ctx, route, { method, body, timeoutMs, resolvePort, retryDelaysMs }) {
   const caller = agentCallerOf(ctx);
   const agentAuth = caller ? agentHeaders(caller) : null;
   const portFn = typeof resolvePort === "function"
@@ -207,7 +207,7 @@ async function requestAsCaller(ctx, route, { method, body, timeoutMs, resolvePor
         : await fetchWithLocalToken(route, {
           method, body, headers, port, ...localTokenFile(ctx), fetchImpl: ctx.fetch, timeoutMs, tokenOptional: true,
         });
-    });
+    }, retryDelaysMs ? { delaysMs: retryDelaysMs } : undefined);
   } catch (e) {
     if (e?.proofFailed) throw e;
     throw Object.assign(new Error(`VS server unreachable: ${e?.message ?? e}`), {
@@ -218,8 +218,8 @@ async function requestAsCaller(ctx, route, { method, body, timeoutMs, resolvePor
   }
 }
 
-function postAsCaller(ctx, route, body, timeoutMs, resolvePort) {
-  return requestAsCaller(ctx, route, { method: "POST", body, timeoutMs, resolvePort });
+function postAsCaller(ctx, route, body, timeoutMs, resolvePort, retryDelaysMs) {
+  return requestAsCaller(ctx, route, { method: "POST", body, timeoutMs, resolvePort, retryDelaysMs });
 }
 
 async function readVsServerJson(r) {
@@ -236,16 +236,16 @@ async function readVsServerJson(r) {
  * Call the local VS server as this caller. Connection failures carry `unreachable: true` and non-2xx
  * responses carry `status`. Returns the JSON body.
  */
-export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort } = {}) {
-  return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs, resolvePort));
+export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort, retryDelaysMs } = {}) {
+  return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs, resolvePort, retryDelaysMs));
 }
 
-export async function patchToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort } = {}) {
-  return readVsServerJson(await requestAsCaller(ctx, route, { method: "PATCH", body: JSON.stringify(body ?? {}), timeoutMs, resolvePort }));
+export async function patchToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort, retryDelaysMs } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "PATCH", body: JSON.stringify(body ?? {}), timeoutMs, resolvePort, retryDelaysMs }));
 }
 
-export async function getFromVsServer(ctx, route, { timeoutMs = 20_000, resolvePort } = {}) {
-  return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs, resolvePort }));
+export async function getFromVsServer(ctx, route, { timeoutMs = 20_000, resolvePort, retryDelaysMs } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs, resolvePort, retryDelaysMs }));
 }
 
 /**
@@ -342,14 +342,20 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         const defaultHome = path.resolve(path.join(homedir(), ".vibesquad"));
         const isCustomHome = Boolean(homeVar) && path.resolve(homeVar) !== defaultHome;
         const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
+        const delays = SERVER_RECONNECT_DELAYS_MS;
+        let usedDelays = 0;
         let resolvedPort = portVar ? (portOk ? Number(portVar) : NaN) : null;
         if (!portVar && !testRun && isCustomHome) {
           resolvedPort = readServerPort(homeVar);
+          while (!resolvedPort && usedDelays < delays.length) {
+            await new Promise((r) => setTimeout(r, delays[usedDelays++]));
+            resolvedPort = readServerPort(homeVar);
+          }
         }
         const displayPort = portVar
           ? (portOk ? resolvedPort : "(invalid port)")
           : (resolvedPort ?? (isCustomHome ? "(unknown port)" : 4180));
-        const url = `http://127.0.0.1:${displayPort}${VS_SERVER_SPAWN_ROUTE}`;
+        let url = `http://127.0.0.1:${displayPort}${VS_SERVER_SPAWN_ROUTE}`;
         const down = (why) => Object.assign(
           new Error(`VS server unreachable at ${url} (${why}): owner-shell spawns run through the VibeSquad server so they see its in-memory review waivers; nothing was spawned. Start or restart VibeSquad, then retry.`),
           { code: "VS_SERVER_DOWN", status: 503, unreachable: true },
@@ -360,17 +366,26 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
           throw down(`VIBESQUAD_HOME is set (${homeVar}) without VIBESQUAD_PORT and no live ${SERVER_DISCOVERY_FILE} port was found for that home; refusing to fall back to 127.0.0.1:4180`);
         }
         const port = resolvedPort ?? 4180;
-        const resolvePort = makeServerPortResolver({
+        const innerResolvePort = makeServerPortResolver({
           port: portVar ? port : undefined,
           home: isCustomHome ? homeVar : null,
           fallbackPort: port,
           allowEnvPort: false,
           readDiscovery: !portVar && !testRun && isCustomHome,
         });
+        const resolvePort = () => {
+          const next = innerResolvePort();
+          url = `http://127.0.0.1:${next}${VS_SERVER_SPAWN_ROUTE}`;
+          return next;
+        };
         const callCtx = portVar ? { ...ctx, env: { ...ctx.env, VIBESQUAD_PORT: String(port) } } : ctx;
         let json;
         try {
-          json = await postToVsServer(callCtx, VS_SERVER_SPAWN_ROUTE, body, { timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS, resolvePort });
+          json = await postToVsServer(callCtx, VS_SERVER_SPAWN_ROUTE, body, {
+            timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS,
+            resolvePort,
+            retryDelaysMs: delays.slice(usedDelays),
+          });
         } catch (e) {
           if (e?.timedOut) {
             throw Object.assign(
