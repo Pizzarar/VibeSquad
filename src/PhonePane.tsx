@@ -112,7 +112,11 @@ function statusPillInfo(phase: PanePhase): { text: string; tone: "live" | "warn"
   }
 }
 
-function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; steps?: string[] } | null {
+function guidanceForPhase(
+  phase: PanePhase,
+  practiceState?: PracticePhoneStatus["state"] | null,
+  hasPracticeStopError = false,
+): { title: string; lead?: string; steps?: string[] } | null {
   switch (phase) {
     case "tools_missing":
       return {
@@ -138,6 +142,13 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
         lead: "VibeSquad retries automatically a few times. Press Disconnect above to stop retrying.",
       };
     case "ended":
+      if (practiceState === "stop_failed") {
+        if (hasPracticeStopError) return null;
+        return {
+          title: "Next steps",
+          lead: "Press Stop practice phone to try again.",
+        };
+      }
       return {
         title: "Next steps",
         lead: "Pick another device from the menu above, or reconnect to continue.",
@@ -222,6 +233,10 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const practiceBaselineRef = useRef<{ at: number; elapsedMs: number } | null>(null);
   const practiceStoppingBaselineRef = useRef<number | null>(null);
   const stopFocusGuardUntilRef = useRef<number>(0);
+  const stopGuardTimerRef = useRef<number | null>(null);
+  const stopGuardNoticeTimerRef = useRef<number | null>(null);
+  const [stopGuardActive, setStopGuardActive] = useState<boolean>(false);
+  const [stopGuardNotice, setStopGuardNotice] = useState<boolean>(false);
   const prevPracticeStateRef = useRef<PracticePhoneStatus["state"] | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -858,9 +873,49 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     }
   }, [applyPracticeStatus, beginFocusIntent, practiceBusyAction]);
 
+  const armStopFocusGuard = useCallback((ms = 400) => {
+    stopFocusGuardUntilRef.current = Date.now() + ms;
+    setStopGuardActive(true);
+    if (stopGuardTimerRef.current !== null) window.clearTimeout(stopGuardTimerRef.current);
+    stopGuardTimerRef.current = window.setTimeout(() => {
+      stopGuardTimerRef.current = null;
+      if (!unmountedRef.current) setStopGuardActive(false);
+    }, ms);
+  }, []);
+
+  const clearStopGuardTimers = useCallback(() => {
+    if (stopGuardTimerRef.current !== null) {
+      window.clearTimeout(stopGuardTimerRef.current);
+      stopGuardTimerRef.current = null;
+    }
+    if (stopGuardNoticeTimerRef.current !== null) {
+      window.clearTimeout(stopGuardNoticeTimerRef.current);
+      stopGuardNoticeTimerRef.current = null;
+    }
+  }, []);
+
+  const onStopKeyDown = useCallback((ev: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (ev.repeat && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+    }
+  }, []);
+
   const handleStopPractice = useCallback(async () => {
     if (practiceBusyAction) return;
-    if (Date.now() < stopFocusGuardUntilRef.current) return;
+    if (Date.now() < stopFocusGuardUntilRef.current) {
+      setStopGuardNotice(true);
+      if (stopGuardNoticeTimerRef.current !== null) window.clearTimeout(stopGuardNoticeTimerRef.current);
+      stopGuardNoticeTimerRef.current = window.setTimeout(() => {
+        stopGuardNoticeTimerRef.current = null;
+        if (!unmountedRef.current) setStopGuardNotice(false);
+      }, 1500);
+      return;
+    }
+    setStopGuardNotice(false);
+    if (stopGuardNoticeTimerRef.current !== null) {
+      window.clearTimeout(stopGuardNoticeTimerRef.current);
+      stopGuardNoticeTimerRef.current = null;
+    }
     beginFocusIntent("stop", practiceStopBtnRef.current);
     setPracticeBusyAction("stop");
     if (practiceStoppingBaselineRef.current === null) {
@@ -960,6 +1015,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       unmountedRef.current = true;
       connectSeqRef.current++;
       clearFocusIntent();
+      clearStopGuardTimers();
       closeActiveConnection(true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1453,7 +1509,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       if (isStreaming && showPracticeStopInHeader && !practiceStarting && !practiceStopping) {
         startAutoConnectPendingRef.current = false;
         if (focusEl(practiceStopBtnRef.current)) {
-          stopFocusGuardUntilRef.current = Date.now() + 400;
+          armStopFocusGuard(400);
         }
         clearFocusIntent();
         return;
@@ -1734,10 +1790,13 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
             <button
               ref={practiceStopBtnRef}
               type="button"
-              className="pp-btn pp-btn-danger pp-practice-header-stop"
+              className={`pp-btn pp-btn-danger pp-practice-header-stop${stopGuardActive && !practiceStopping ? " is-guard" : ""}`}
               data-testid="phone-practice-stop-btn"
               aria-label={overlayNeedsStop ? undefined : (practiceStopping ? "Stopping phone" : "Stop phone")}
+              aria-disabled={stopGuardActive && !practiceStopping ? true : undefined}
+              title={stopGuardActive && !practiceStopping ? "Just connected — Stop is ready in a moment" : undefined}
               disabled={practiceStopping}
+              onKeyDown={onStopKeyDown}
               onClick={() => void handleStopPractice()}
             >
               {headerStopLabel}
@@ -1762,6 +1821,12 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           <button type="button" className="pp-btn pp-btn-sm" onClick={() => setErrorNotice(null)}>
             Dismiss
           </button>
+        </div>
+      )}
+
+      {stopGuardNotice && (
+        <div className="pp-banner pp-banner-warn" role="status" data-testid="phone-stop-guard-note">
+          <span>Just connected — Stop is ready in a moment. Press Stop again to stop the phone.</span>
         </div>
       )}
 
@@ -1896,9 +1961,12 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                     <button
                       ref={practiceStopBtnRef}
                       type="button"
-                      className="pp-btn pp-btn-danger pp-practice-btn"
+                      className={`pp-btn pp-btn-danger pp-practice-btn${stopGuardActive && !practiceStopping ? " is-guard" : ""}`}
                       data-testid="phone-practice-stop-btn"
+                      aria-disabled={stopGuardActive && !practiceStopping ? true : undefined}
+                      title={stopGuardActive && !practiceStopping ? "Just connected — Stop is ready in a moment" : undefined}
                       disabled={practiceStopping}
+                      onKeyDown={onStopKeyDown}
                       onClick={() => void handleStopPractice()}
                     >
                       {practiceStopping ? "Stopping…" : "Stop practice phone"}
@@ -2110,7 +2178,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                 </>
               ) : (
                 (() => {
-                  const guide = guidanceForPhase(phase);
+                  const guide = guidanceForPhase(phase, practice?.state, Boolean(practiceOverlayError));
                   if (!guide) return null;
                   return (
                     <section className="pp-guide-card" data-testid="phone-guidance" aria-label="Phone setup guidance">
@@ -2138,7 +2206,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           </div>
         ) : (
           (() => {
-            const guide = guidanceForPhase(phase);
+            const guide = guidanceForPhase(phase, practice?.state, Boolean(practiceOverlayError));
             if (!guide) return null;
             return (
               <aside className="pp-guide" data-testid="phone-guidance" aria-label="Phone setup guidance">

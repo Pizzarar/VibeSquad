@@ -110,10 +110,11 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   const phoneTitle = waitTitle ? `“${waitTitle}”` : "this proposal";
   const shaLen = phoneApproval ? 8 : 12;
   const undoStatus = <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
-    {plain ? <>Going ahead in {remainingSec}s.</>
-      : phoneApproval ? <>Approving {phoneTitle} in {remainingSec}s.</>
+    {phoneApproval ? <>Approving {phoneTitle} in {remainingSec}s.</>
+      : plain ? <>Going ahead in {remainingSec}s.</>
         : <>Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s.</>} Undo, or closing this tab, sends nothing.
   </p>;
+  const plainWords = plain || Boolean(phoneApproval);
   const toastHost = owner && waiting ? phoneApproval?.undoHost : null;
   const stateLabel = state === "authorized" ? `Authorized r${proposal.buildAuthorization?.revision ?? proposal.revision} ✓`
     : state === "stale" ? `Authorized r${proposal.buildAuthorization?.revision ?? "?"}, now r${proposal.revision}`
@@ -172,16 +173,20 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       {cancelledByReadOnly
         ? <p role="status" className="proposal-apply-reason" data-testid="proposal-apply-reason">{
             state === "authorized"
-              ? plain
+              ? plainWords
                 ? "Read-only turned on. This change was already approved."
                 : "Read-only turned on. This revision was already authorized."
               : state === "stale"
-                ? plain
-                  ? "Read-only turned on. This change was not approved; your earlier approval still stands."
+                ? plainWords
+                  ? "Read-only turned on. This change was not approved; the earlier approval covers only the previous version."
                   : proposal.buildAuthorization?.revision !== undefined && proposal.buildAuthorization.revision !== proposal.revision
                     ? `Read-only turned on. This revision was not approved; r${proposal.buildAuthorization.revision} is still authorized.`
                     : "Read-only turned on. This revision was not approved; an earlier version is still authorized."
-                : "Read-only turned on. Nothing was approved."
+                : state === "revoked"
+                  ? plainWords
+                    ? "Read-only turned on. The earlier approval was taken back; this change was not approved."
+                    : "Read-only turned on. Authorization was revoked; nothing is authorized."
+                  : "Read-only turned on. Nothing was approved."
           }</p>
         : controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
       {owner && waiting && !toastHost && undoStatus}
@@ -228,7 +233,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   const owner = role === "owner" && !readOnly;
   const canAuthorizeNow = () => getDeviceRole() === "owner" && !getLocalReadOnly();
   const phoneApproval = useContext(PhoneProposalApprovalContext);
-  const plain = useSkin() && !phoneApproval;
+  const plain = useSkin();
   const [item, setItem] = useState<ApplyItem>();
   const [reviewed, setReviewed] = useState<ApplyProposal>();
   const [phase, setPhase] = useState<ApplyPhase>("idle");

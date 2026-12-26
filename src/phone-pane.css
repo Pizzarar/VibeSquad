@@ -322,6 +322,12 @@
   border-bottom: 1px solid var(--pp-coral);
 }
 
+.pp-banner-warn {
+  background: var(--pp-amber-bg);
+  color: var(--pp-amber);
+  border-bottom: 1px solid var(--pp-amber);
+}
+
 .pp-body {
   flex: 1 1 0;
   min-height: 0;
@@ -725,6 +731,11 @@
 
 .pp-btn:active:not(:disabled) {
   transform: translateY(1px);
+}
+
+.pp-btn.is-guard {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .pp-btn-sm {
