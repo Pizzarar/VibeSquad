@@ -284,5 +284,45 @@ export function filterRooms<T extends { title: string; slate?: string }>(rooms: 
   });
 }
 
+export type CreatedInboxState<T extends { id: string }> = {
+  cards: T[];
+  replayed: boolean;
+  fallback: boolean;
+  omitted?: number;
+  remaining: number;
+};
+
+/** Combine the result of a "first" or "rest" to-inbox call into the displayed card list, deduping by id. */
+export function mergeCreatedInboxCards<T extends { id: string }>(
+  prev: CreatedInboxState<T> | null,
+  result: Omit<CreatedInboxState<T>, "remaining"> & { remaining?: number },
+  batch: "first" | "rest",
+): CreatedInboxState<T> {
+  if (batch === "rest" && prev) {
+    const seen = new Set(prev.cards.map(c => c.id));
+    const cards = [...prev.cards];
+    for (const card of result.cards) {
+      if (!seen.has(card.id)) {
+        seen.add(card.id);
+        cards.push(card);
+      }
+    }
+    return {
+      cards,
+      replayed: prev.replayed && result.replayed,
+      fallback: prev.fallback || result.fallback,
+      omitted: 0,
+      remaining: 0,
+    };
+  }
+  return {
+    cards: result.cards,
+    replayed: result.replayed,
+    fallback: result.fallback,
+    omitted: result.omitted,
+    remaining: result.remaining ?? 0,
+  };
+}
+
 export const transcriptFileName = (title: string) =>
   `${title.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "conference"}.md`;
