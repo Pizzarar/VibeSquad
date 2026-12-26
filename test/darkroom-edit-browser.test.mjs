@@ -535,7 +535,9 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
       const dims = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
-        smallControls: [...document.querySelectorAll('.dr-edit-bar button, .dr-edit-bar input[type="number"], .dr-edit-bar input[type="text"]')]
+        smallControls: [
+          ...document.querySelectorAll('.dr-edit-bar button, .dr-edit-bar input[type="number"], .dr-edit-bar input[type="text"], .dr-stage-header button, .dr-stage-header input, .dr-preview .dr-toolbar button'),
+        ]
           .map((el) => {
             const r = el.getBoundingClientRect();
             return { tag: el.tagName, text: (el.textContent || el.getAttribute("aria-label") || "").trim(), h: r.height, w: r.width };
@@ -621,6 +623,39 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
     await setTheme("light");
     await assertPhoneFitAndTouch("cutout-light");
     await page.screenshot({ path: join(shotsDir, "phone-light-cutout-390x844.png") });
+    await setTheme("dark");
+
+    // Slice mode directly on the near-white light picture (demo_badge.png)
+    await toolbar.getByRole("tab", { name: "Slice sheet" }).click();
+    const lightGridStyles = await page.evaluate(() => {
+      const outlines = [...document.querySelectorAll(".dr-edit-grid .dr-edit-grid-outline")];
+      const strokes = [...document.querySelectorAll(".dr-edit-grid rect:not(.dr-edit-grid-outline), .dr-edit-grid line:not(.dr-edit-grid-outline)")];
+      return {
+        outlines: outlines.map((el) => {
+          const cs = getComputedStyle(el);
+          return { stroke: cs.stroke, strokeWidth: parseFloat(cs.strokeWidth) };
+        }),
+        strokes: strokes.map((el) => {
+          const cs = getComputedStyle(el);
+          return { stroke: cs.stroke, strokeWidth: parseFloat(cs.strokeWidth) };
+        }),
+      };
+    });
+    assert.ok(lightGridStyles.outlines.length >= 3, "Slice grid outline strokes missing on light picture");
+    assert.ok(lightGridStyles.strokes.length >= 3, "Slice grid foreground strokes missing on light picture");
+    for (const o of lightGridStyles.outlines) {
+      assert.equal(o.stroke, "rgba(10, 6, 20, 0.9)", `Expected dark contrast outline on slice grid, got ${o.stroke}`);
+      assert.ok(o.strokeWidth >= 3.5, `Expected slice grid outline >= 3.5px, got ${o.strokeWidth}`);
+    }
+    for (const s of lightGridStyles.strokes) {
+      assert.equal(s.stroke, "rgb(79, 244, 228)", `Expected cyan foreground stroke on slice grid, got ${s.stroke}`);
+      assert.ok(s.strokeWidth >= 1.5, `Expected slice grid stroke >= 1.5px, got ${s.strokeWidth}`);
+    }
+    await assertPhoneFitAndTouch("slice-light-pic-dark-theme");
+    await page.screenshot({ path: join(shotsDir, "phone-dark-lightpic-slice-390x844.png") });
+    await setTheme("light");
+    await assertPhoneFitAndTouch("slice-light-pic-light-theme");
+    await page.screenshot({ path: join(shotsDir, "phone-light-lightpic-slice-390x844.png") });
     await setTheme("dark");
 
     // Slice mode on sheet (dark + light), dark outline present
@@ -796,6 +831,41 @@ test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N 
     await page.screenshot({ path: join(shotsDir, "desktop-redo-arrived-strip-1440x900.png") });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".dr-take-strip button[data-new-take='true']").scrollIntoViewIfNeeded();
+    const phoneStripCheck = await page.evaluate(() => {
+      const h1 = document.querySelector(".dr-stage-navigation h1")?.getBoundingClientRect();
+      const strip = document.querySelector(".dr-take-strip")?.getBoundingClientRect();
+      const status = document.querySelector(".dr-stage-triage [role='status']");
+      const statusRect = status?.getBoundingClientRect();
+      const smallControls = [
+        ...document.querySelectorAll(".dr-stage-header button, .dr-stage-header input, .dr-preview .dr-toolbar button"),
+      ]
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          return { text: (el.textContent || el.getAttribute("aria-label") || "").trim(), h: r.height, w: r.width };
+        })
+        .filter((item) => item.w > 0 && item.h > 0 && item.h < 43.5);
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        h1: h1 ? { top: h1.top, bottom: h1.bottom, left: h1.left, right: h1.right } : null,
+        strip: strip ? { top: strip.top, bottom: strip.bottom, left: strip.left, right: strip.right } : null,
+        statusText: status?.textContent ?? "",
+        statusRect: statusRect ? { top: statusRect.top, bottom: statusRect.bottom, left: statusRect.left, right: statusRect.right } : null,
+        smallControls,
+      };
+    });
+    assert.ok(phoneStripCheck.scrollWidth <= phoneStripCheck.innerWidth, `Phone strip overflow: ${phoneStripCheck.scrollWidth} > ${phoneStripCheck.innerWidth}`);
+    assert.ok(phoneStripCheck.h1 && phoneStripCheck.strip, "Expected stage title and take strip on phone");
+    assert.equal(boxesOverlap(phoneStripCheck.h1, phoneStripCheck.strip), false, `Take strip overlaps title on phone: ${JSON.stringify(phoneStripCheck.h1)} vs ${JSON.stringify(phoneStripCheck.strip)}`);
+    assert.ok(phoneStripCheck.strip.top >= phoneStripCheck.h1.bottom - 0.5, `Take strip should sit below title on phone: strip.top=${phoneStripCheck.strip.top}, h1.bottom=${phoneStripCheck.h1.bottom}`);
+    assert.match(phoneStripCheck.statusText, /New take arrived\./);
+    assert.ok(phoneStripCheck.statusRect, "Expected visible New take arrived status rect");
+    assert.ok(
+      phoneStripCheck.statusRect.left >= 0 && phoneStripCheck.statusRect.right <= phoneStripCheck.innerWidth && phoneStripCheck.statusRect.top >= 0 && phoneStripCheck.statusRect.bottom <= phoneStripCheck.innerHeight,
+      `New take arrived status clipped off-screen on phone: ${JSON.stringify(phoneStripCheck.statusRect)} in ${phoneStripCheck.innerWidth}x${phoneStripCheck.innerHeight}`,
+    );
+    assert.deepEqual(phoneStripCheck.smallControls, [], `Phone stage controls shorter than 44px: ${JSON.stringify(phoneStripCheck.smallControls)}`);
     await page.screenshot({ path: join(shotsDir, "phone-redo-arrived-strip-390x844.png") });
 
     // Returning to board clears the New pill after viewing the arrived take on stage.
@@ -938,21 +1008,27 @@ test("Darkroom redo arrival keeps open edit intact, marks New pill, and resets p
       "Arrived take must not auto-select over an open edit",
     );
 
-    // On phone, opening edit mode scrolls .dr-stage-triage back to start so "Keep this take" isn't clipped.
+    // On phone, opening edit mode scrolls .dr-stage-triage-actions back to start so "Keep this take" isn't clipped.
     await page.getByTestId("dr-fix-picture-btn").click();
     await toolbar.waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 390, height: 844 });
     const scrolledBefore = await page.evaluate(() => {
-      const row = document.querySelector(".dr-stage-triage");
+      const row = document.querySelector(".dr-stage-triage-actions");
       if (!row) return 0;
       row.scrollLeft = 200;
       return row.scrollLeft;
     });
-    assert.ok(scrolledBefore > 0, `Expected .dr-stage-triage to be scrollable on phone, got scrollLeft=${scrolledBefore}`);
+    assert.ok(scrolledBefore > 0, `Expected .dr-stage-triage-actions to be scrollable on phone, got scrollLeft=${scrolledBefore}`);
+    const openEditStatusRect = await page.evaluate(() => {
+      const r = document.querySelector(".dr-stage-triage [role='status']")?.getBoundingClientRect();
+      return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, innerWidth: window.innerWidth } : null;
+    });
+    assert.ok(openEditStatusRect && openEditStatusRect.left >= 0 && openEditStatusRect.right <= openEditStatusRect.innerWidth,
+      `Status must stay inside 390px even when action strip is scrolled: ${JSON.stringify(openEditStatusRect)}`);
     await page.getByTestId("dr-fix-picture-btn").click();
     await toolbar.waitFor();
-    const scrollAfter = await page.evaluate(() => document.querySelector(".dr-stage-triage")?.scrollLeft ?? -1);
-    assert.equal(scrollAfter, 0, "Opening edit mode on phone must reset .dr-stage-triage scrollLeft to 0");
+    const scrollAfter = await page.evaluate(() => document.querySelector(".dr-stage-triage-actions")?.scrollLeft ?? -1);
+    assert.equal(scrollAfter, 0, "Opening edit mode on phone must reset .dr-stage-triage-actions scrollLeft to 0");
 
     // Clicking the new take opens it and clears the New pill.
     await page.locator(".dr-take-strip button[data-new-take='true']").click();
