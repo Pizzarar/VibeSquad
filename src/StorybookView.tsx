@@ -22,7 +22,7 @@ import type { TextChanges, TextPreset } from "./StorybookText";
 import { StorybookText, type TextFocus } from "./StorybookText";
 import { buildReviewRows } from "./storybookReview";
 import { StorybookArc } from "./StorybookArc";
-import { MarkBatch, MarkButtons, MarksBar, useMarks, type AuthorBeforeResult, type MarksApi } from "./StorybookMarks";
+import { AuthorResultBanner, MarkBatch, MarkButtons, MarksBar, useMarks, type AuthorBeforeResult, type MarksApi } from "./StorybookMarks";
 import { StorybookItems } from "./StorybookItems";
 import { StorybookGlossary } from "./StorybookGlossary";
 import { CharacterSheet, EnemySheet, MapSheet, type ChipRenderer } from "./StorybookSheet";
@@ -542,7 +542,8 @@ function Characters({ idx, findings, sel, setSel, renderChip, onReview, progress
               </details>
             )}
             <div ref={sheetRef} className="sb-cast-sheet" data-testid="sb-cast-sheet">
-              {ch && <CharacterSheet ch={ch} idx={idx} findings={findings} renderChip={renderChip} onReview={onReview} marks={marks}
+              <AuthorResultBanner m={marks} match={(slot) => Boolean(slot && slot.startsWith("char:") && slot !== (ch ? `char:${ch.id}` : ""))} />
+              {ch && <CharacterSheet key={`${ch.kind}:${ch.id}`} ch={ch} idx={idx} findings={findings} renderChip={renderChip} onReview={onReview} marks={marks}
                 progress={progress?.entities[ch.id] ?? null}
                 onProgress={onProgressEntity ? (st) => onProgressEntity(ch.id, ch.speaker, st) : undefined} />}
             </div>

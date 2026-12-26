@@ -1215,3 +1215,448 @@ test("sb-author-lows: author recovers from crashed tx between add and commit wit
     fake.cleanup();
   }
 }));
+
+test("sb-author-cast-more: validateAuthorPayload accepts new character/line actions and rejects invalid payloads", () => {
+  // Valid shapes
+  assert.deepEqual(
+    validateAuthorPayload({ action: "character-remove", kind: "trader", id: "scout" }),
+    { action: "character-remove", kind: "trader", id: "scout" },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "character-rename", kind: "squad", id: "rook", newId: "sniper", displayName: "  Sniper  ", description: "Long range." }),
+    { action: "character-rename", kind: "squad", id: "rook", newId: "sniper", displayName: "Sniper", description: "Long range." },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "character-rename", kind: "trader", id: "scout", displayName: "Gatekeeper" }),
+    { action: "character-rename", kind: "trader", id: "scout", displayName: "Gatekeeper" },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "character-move", kind: "trader", id: "popper", direction: "down" }),
+    { action: "character-move", kind: "trader", id: "popper", direction: "down" },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "line-rename", speaker: "popper", key: "wary", newKey: "guarded" }),
+    { action: "line-rename", speaker: "popper", key: "wary", newKey: "guarded" },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "line-move", speaker: "popper", key: "wary", direction: "down" }),
+    { action: "line-move", speaker: "popper", key: "wary", direction: "down" },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "doc", toKey: "wary_from_popper" }),
+    { action: "line-move", speaker: "popper", key: "wary", toSpeaker: "doc", toKey: "wary_from_popper" },
+  );
+
+  // Invalid shapes -> 400
+  const bad = [
+    { action: "character-remove", kind: "boss", id: "x" },
+    { action: "character-remove", kind: "trader", id: "../bad" },
+    { action: "character-remove", kind: "trader", id: "scout", extra: 1 },
+    { action: "character-rename", kind: "trader", id: "scout" },
+    { action: "character-rename", kind: "trader", id: "scout", newId: "BAD ID" },
+    { action: "character-rename", kind: "trader", id: "scout", displayName: "   " },
+    { action: "character-rename", kind: "trader", id: "scout", description: "x".repeat(1001) },
+    { action: "character-rename", kind: "npc", id: "scout", displayName: "X" },
+    { action: "character-move", kind: "trader", id: "popper", direction: "left" },
+    { action: "character-move", kind: "enemy", id: "scav", direction: "up" },
+    { action: "line-rename", speaker: "popper", key: "wary", newKey: "BAD" },
+    { action: "line-rename", speaker: "popper", key: "wary" },
+    { action: "line-rename", speaker: "popper", key: "wary", newKey: "ok", extra: true },
+    { action: "line-move", speaker: "popper", key: "wary" },
+    { action: "line-move", speaker: "popper", key: "wary", direction: "sideways" },
+    { action: "line-move", speaker: "popper", key: "wary", direction: "up", toSpeaker: "doc" },
+    { action: "line-move", speaker: "popper", key: "wary", direction: "up", toKey: "alt" },
+    { action: "line-move", speaker: "popper", key: "wary", toKey: "alt" },
+    { action: "line-move", speaker: "popper", key: "wary", toSpeaker: "../bad" },
+  ];
+  for (const b of bad) {
+    assert.throws(() => validateAuthorPayload(b), (e) => e.status === 400, `expected 400 for ${JSON.stringify(b)}`);
+  }
+  const proto = JSON.parse('{"action":"line-rename","speaker":"popper","key":"wary","newKey":"ok","__proto__":{"x":1}}');
+  assert.throws(() => validateAuthorPayload(proto), (e) => e.status === 400 && /forbidden key/.test(e.message));
+});
+
+test("sb-author-cast-more: character remove, rename (name/desc/id), and move for traders and squad with ref checks and undo", async () => withGitEnv(async () => {
+  const files = {
+    ...FILES,
+    "scripts/mention.gd": 'const REF = "scout"\nconst SQ_REF = "rook"\n',
+  };
+  const fake = makeFakeRepo(files);
+  const wtRoot = path.join(fake.root, "wt");
+  const mainTradersBefore = fs.readFileSync(path.join(fake.clone, "data/traders.json"), "utf8");
+  const mainSquadBefore = fs.readFileSync(path.join(fake.clone, "data/squad.json"), "utf8");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    const readWt = (rel) => JSON.parse(fs.readFileSync(path.join(wt, rel), "utf8"));
+    const readRaw = (rel) => fs.readFileSync(path.join(wt, rel), "utf8");
+
+    // 1. Add unreferenced trader & squad member
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout", description: "Gate watch." });
+    await api.mutate({ action: "character-add", kind: "squad", id: "rook", displayName: "Rook", description: "Quiet rifle." });
+
+    // 2. Move trader up/down + out-of-bounds 400 + undo
+    assert.deepEqual(Object.keys(readWt("data/traders.json").traders), ["popper", "doc", "scout"]);
+    const movedTr = await api.mutate({ action: "character-move", kind: "trader", id: "scout", direction: "up" });
+    assert.deepEqual(Object.keys(readWt("data/traders.json").traders), ["popper", "scout", "doc"]);
+    assert.equal(movedTr.result.from, 3);
+    assert.equal(movedTr.result.to, 2);
+    await assert.rejects(
+      api.mutate({ action: "character-move", kind: "trader", id: "popper", direction: "up" }),
+      (e) => e.status === 400,
+    );
+    await assert.rejects(
+      api.mutate({ action: "character-move", kind: "trader", id: "doc", direction: "down" }),
+      (e) => e.status === 400,
+    );
+    await assert.rejects(
+      api.mutate({ action: "character-move", kind: "trader", id: "ghost", direction: "up" }),
+      (e) => e.status === 404,
+    );
+    await api.mutate({ action: "undo", commit: movedTr.committed });
+    assert.deepEqual(Object.keys(readWt("data/traders.json").traders), ["popper", "doc", "scout"]);
+
+    // 3. Move squad member up/down + out-of-bounds 400 + undo
+    assert.deepEqual(readWt("data/squad.json").members.map((m) => m.id), ["doc", "rook"]);
+    const movedSq = await api.mutate({ action: "character-move", kind: "squad", id: "rook", direction: "up" });
+    assert.deepEqual(readWt("data/squad.json").members.map((m) => m.id), ["rook", "doc"]);
+    assert.equal(movedSq.result.from, 2);
+    assert.equal(movedSq.result.to, 1);
+    await assert.rejects(
+      api.mutate({ action: "character-move", kind: "squad", id: "rook", direction: "up" }),
+      (e) => e.status === 400,
+    );
+    await api.mutate({ action: "undo", commit: movedSq.committed });
+    assert.deepEqual(readWt("data/squad.json").members.map((m) => m.id), ["doc", "rook"]);
+
+    // 4. Rename trader display name on referenced trader succeeds; changing ID on referenced trader fails 409!
+    const renPopper = await api.mutate({ action: "character-rename", kind: "trader", id: "popper", displayName: "Old Popper" });
+    assert.equal(readWt("data/traders.json").traders.popper.display_name, "Old Popper");
+    assert.equal(renPopper.result.displayName, "Old Popper");
+    await assert.rejects(
+      api.mutate({ action: "character-rename", kind: "trader", id: "popper", displayName: "Old Popper" }),
+      (e) => e.status === 409 && /already saved/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "character-rename", kind: "trader", id: "popper", newId: "popper_new" }),
+      (e) => e.status === 409 && /quest step|dialogue line|rival|contract/i.test(e.message),
+    );
+    // Undo restores Popper
+    await api.mutate({ action: "undo", commit: renPopper.committed });
+    assert.equal(readWt("data/traders.json").traders.popper.display_name, "Popper");
+
+    // 5. Rename unreferenced trader ID + display name + description + duplicate 409 + codeRefWarning + undo
+    await assert.rejects(
+      api.mutate({ action: "character-rename", kind: "trader", id: "scout", newId: "doc" }),
+      (e) => e.status === 409 && /already exists/i.test(e.message),
+    );
+    const scoutBeforeRename = readRaw("data/traders.json");
+    const renScout = await api.mutate({
+      action: "character-rename",
+      kind: "trader",
+      id: "scout",
+      newId: "lookout",
+      displayName: "Lookout",
+      description: "Watches the harbor gate.",
+    });
+    assert.equal(Object.hasOwn(readWt("data/traders.json").traders, "scout"), false);
+    assert.equal(readWt("data/traders.json").traders.lookout.display_name, "Lookout");
+    assert.equal(readWt("data/traders.json").traders.lookout.description, "Watches the harbor gate.");
+    assert.match(renScout.result.codeRefWarning, /mention\.gd/);
+    await api.mutate({ action: "undo", commit: renScout.committed });
+    assert.equal(readRaw("data/traders.json"), scoutBeforeRename);
+
+    // 6. Squad rename preserves distinct full name (STORY-TODO: Reyes) when callsign changes
+    const renSaint = await api.mutate({ action: "character-rename", kind: "squad", id: "doc", displayName: "Saint II" });
+    const docMember = readWt("data/squad.json").members.find((m) => m.id === "doc");
+    assert.equal(docMember.callsign, "Saint II");
+    assert.equal(docMember.name, "STORY-TODO: Reyes");
+    await api.mutate({ action: "undo", commit: renSaint.committed });
+
+    // Squad rename ID + display name updates both callsign & matching name
+    const renRook = await api.mutate({ action: "character-rename", kind: "squad", id: "rook", newId: "bishop", displayName: "Bishop" });
+    const bishopMember = readWt("data/squad.json").members.find((m) => m.id === "bishop");
+    assert.equal(bishopMember.callsign, "Bishop");
+    assert.equal(bishopMember.name, "Bishop");
+    assert.match(renRook.result.codeRefWarning, /mention\.gd/);
+    await api.mutate({ action: "undo", commit: renRook.committed });
+
+    // 7. Remove referenced trader -> 409; remove unreferenced trader -> ok + codeRefWarning + undo
+    await assert.rejects(
+      api.mutate({ action: "character-remove", kind: "trader", id: "popper" }),
+      (e) => e.status === 409 && /still point to them/i.test(e.message),
+    );
+    const scoutBeforeRemove = readRaw("data/traders.json");
+    const remScout = await api.mutate({ action: "character-remove", kind: "trader", id: "scout" });
+    assert.equal(Object.hasOwn(readWt("data/traders.json").traders, "scout"), false);
+    assert.match(remScout.result.codeRefWarning, /mention\.gd/);
+    await assert.rejects(
+      api.mutate({ action: "character-remove", kind: "trader", id: "scout" }),
+      (e) => e.status === 404,
+    );
+    await api.mutate({ action: "undo", commit: remScout.committed });
+    assert.equal(readRaw("data/traders.json"), scoutBeforeRemove);
+
+    // 8. Remove squad member with structured ref -> 409; unreferenced -> ok + undo
+    const qlPath = path.join(wt, "data/questlines.json");
+    const qlOrig = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+    qlOrig.questlines.doc.steps[0].squad_id = "rook";
+    fs.writeFileSync(qlPath, JSON.stringify(qlOrig, null, 2) + "\n");
+    git(wt, "add", "data/questlines.json");
+    git(wt, "commit", "-q", "-m", "add squad ref");
+    await assert.rejects(
+      api.mutate({ action: "character-remove", kind: "squad", id: "rook" }),
+      (e) => e.status === 409 && /doc_1/.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "character-rename", kind: "squad", id: "rook", newId: "bishop" }),
+      (e) => e.status === 409 && /doc_1/.test(e.message),
+    );
+    // Drop the ref and confirm remove + undo works cleanly
+    delete qlOrig.questlines.doc.steps[0].squad_id;
+    fs.writeFileSync(qlPath, JSON.stringify(qlOrig, null, 2) + "\n");
+    git(wt, "add", "data/questlines.json");
+    git(wt, "commit", "-q", "-m", "drop squad ref");
+    const rookBeforeRemove = readRaw("data/squad.json");
+    const remRook = await api.mutate({ action: "character-remove", kind: "squad", id: "rook" });
+    assert.equal(readWt("data/squad.json").members.some((m) => m.id === "rook"), false);
+    assert.match(remRook.result.codeRefWarning, /mention\.gd/);
+    await api.mutate({ action: "undo", commit: remRook.committed });
+    assert.equal(readRaw("data/squad.json"), rookBeforeRemove);
+
+    // Main checkout untouched
+    assert.equal(fs.readFileSync(path.join(fake.clone, "data/traders.json"), "utf8"), mainTradersBefore);
+    assert.equal(fs.readFileSync(path.join(fake.clone, "data/squad.json"), "utf8"), mainSquadBefore);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-cast-more: line rename and line move (reorder + transfer between speakers) with ref checks and undo", async () => withGitEnv(async () => {
+  const files = {
+    ...FILES,
+    "scripts/dlg.gd": 'const L = "popper.wary"\n',
+  };
+  const fake = makeFakeRepo(files);
+  const wtRoot = path.join(fake.root, "wt");
+  const mainRelBefore = fs.readFileSync(path.join(fake.clone, "data/trader_relations.json"), "utf8");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    const readWt = (rel) => JSON.parse(fs.readFileSync(path.join(wt, rel), "utf8"));
+    const readRaw = (rel) => fs.readFileSync(path.join(wt, rel), "utf8");
+
+    // 1. Reorder line up/down + bounds 400 + missing 404 + undo
+    assert.deepEqual(Object.keys(JSON.parse(mainRelBefore).traders.popper.lines), ["wary", "word"]);
+    const movedDown = await api.mutate({ action: "line-move", speaker: "popper", key: "wary", direction: "down" });
+    assert.deepEqual(Object.keys(readWt("data/trader_relations.json").traders.popper.lines), ["word", "wary"]);
+    assert.equal(movedDown.result.from, 1);
+    assert.equal(movedDown.result.to, 2);
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", direction: "down" }),
+      (e) => e.status === 400,
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "word", direction: "up" }),
+      (e) => e.status === 400,
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "nope", direction: "up" }),
+      (e) => e.status === 404,
+    );
+    await api.mutate({ action: "undo", commit: movedDown.committed });
+    assert.deepEqual(Object.keys(readWt("data/trader_relations.json").traders.popper.lines), ["wary", "word"]);
+
+    // 2. Rename line key + duplicate 409 + no-op 409 + codeRefWarning + undo
+    await assert.rejects(
+      api.mutate({ action: "line-rename", speaker: "popper", key: "wary", newKey: "word" }),
+      (e) => e.status === 409 && /already exists/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-rename", speaker: "popper", key: "wary", newKey: "wary" }),
+      (e) => e.status === 409 && /already saved/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-rename", speaker: "ghost", key: "wary", newKey: "new_wary" }),
+      (e) => e.status === 404,
+    );
+    const beforeRename = readRaw("data/trader_relations.json");
+    const renamed = await api.mutate({ action: "line-rename", speaker: "popper", key: "wary", newKey: "guarded" });
+    assert.deepEqual(Object.keys(readWt("data/trader_relations.json").traders.popper.lines), ["guarded", "word"]);
+    assert.equal(readWt("data/trader_relations.json").traders.popper.lines.guarded, "Popper doesn't look up from his press.");
+    assert.match(renamed.result.codeRefWarning, /dlg\.gd/);
+    await api.mutate({ action: "undo", commit: renamed.committed });
+    assert.equal(readRaw("data/trader_relations.json"), beforeRename);
+
+    // 3. Move line to another speaker (including initializing a known trader with no relations entry) + duplicate 409 + undo
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "doc" }),
+      (e) => e.status === 409 && /already exists/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "popper", toKey: "alt" }),
+      (e) => e.status === 400,
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "popper" }),
+      (e) => e.status === 409,
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "nobody" }),
+      (e) => e.status === 404,
+    );
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout" });
+    const beforeMove = readRaw("data/trader_relations.json");
+    const transferred = await api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout", toKey: "gate_wary" });
+    const relAfter = readWt("data/trader_relations.json").traders;
+    assert.equal(Object.hasOwn(relAfter.popper.lines, "wary"), false);
+    assert.equal(relAfter.scout.lines.gate_wary, "Popper doesn't look up from his press.");
+    assert.match(transferred.result.codeRefWarning, /dlg\.gd/);
+    await api.mutate({ action: "undo", commit: transferred.committed });
+    assert.equal(readRaw("data/trader_relations.json"), beforeMove);
+
+    // 4. Structured reference blocks line-rename and line-move to another speaker
+    const qlPath = path.join(wt, "data/questlines.json");
+    const qlDoc = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+    qlDoc.questlines.popper.steps[0].requires_line = "popper.wary";
+    fs.writeFileSync(qlPath, JSON.stringify(qlDoc, null, 2) + "\n");
+    git(wt, "add", "data/questlines.json");
+    git(wt, "commit", "-q", "-m", "add line ref");
+    await assert.rejects(
+      api.mutate({ action: "line-rename", speaker: "popper", key: "wary", newKey: "guarded" }),
+      (e) => e.status === 409 && /still point to it/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout" }),
+      (e) => e.status === 409 && /still point to it/i.test(e.message),
+    );
+
+    // Main checkout untouched
+    assert.equal(fs.readFileSync(path.join(fake.clone, "data/trader_relations.json"), "utf8"), mainRelBefore);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-cast-more: findTraderReferences blocks remove and ID rename on empty/rivals-only relations, empty questline, and quest_req stock rows", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo(FILES);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout" });
+
+    const commitFile = (rel, obj, msg) => {
+      fs.writeFileSync(path.join(wt, rel), JSON.stringify(obj, null, 2) + "\n");
+      git(wt, "add", rel);
+      git(wt, "commit", "-q", "-m", msg);
+    };
+    const readWt = (rel) => JSON.parse(fs.readFileSync(path.join(wt, rel), "utf8"));
+    const assertBlocked = async (label, pattern) => {
+      await assert.rejects(
+        api.mutate({ action: "character-remove", kind: "trader", id: "scout" }),
+        (e) => e.status === 409 && pattern.test(e.message),
+        `${label}: remove should be blocked`,
+      );
+      await assert.rejects(
+        api.mutate({ action: "character-rename", kind: "trader", id: "scout", newId: "lookout" }),
+        (e) => e.status === 409 && pattern.test(e.message),
+        `${label}: ID rename should be blocked`,
+      );
+    };
+
+    // 1. Rivals-only relation entry
+    const relBase = readWt("data/trader_relations.json");
+    commitFile("data/trader_relations.json", { ...relBase, traders: { ...relBase.traders, scout: { rivals: ["doc"], lines: {} } } }, "rivals-only rel");
+    await assertBlocked("rivals-only relation", /relation entry with 1 rival/i);
+
+    // 2. Empty relation entry { rivals: [], lines: {} }
+    commitFile("data/trader_relations.json", { ...relBase, traders: { ...relBase.traders, scout: { rivals: [], lines: {} } } }, "empty rel");
+    await assertBlocked("empty relation", /relation entry "scout"/i);
+    commitFile("data/trader_relations.json", relBase, "restore rel");
+
+    // 3. Empty questline key { steps: [] }
+    const qlBase = readWt("data/questlines.json");
+    commitFile("data/questlines.json", { ...qlBase, questlines: { ...qlBase.questlines, scout: { steps: [] } } }, "empty questline");
+    await assertBlocked("empty questline", /questline entry "scout"/i);
+    commitFile("data/questlines.json", qlBase, "restore questline");
+
+    // 4. quest_req in static_stock
+    const trBase = readWt("data/traders.json");
+    commitFile(
+      "data/traders.json",
+      {
+        ...trBase,
+        traders: {
+          ...trBase.traders,
+          popper: {
+            ...trBase.traders.popper,
+            static_stock: [...trBase.traders.popper.static_stock, { item_id: "compass", cost: 40, quest_req: "scout" }],
+          },
+        },
+      },
+      "static_stock quest_req",
+    );
+    await assertBlocked("static_stock quest_req", /stock row "compass" on "popper" \(quest_req\)/i);
+
+    // 5. quest_req in rotating_pool
+    commitFile(
+      "data/traders.json",
+      {
+        ...trBase,
+        traders: {
+          ...trBase.traders,
+          popper: {
+            ...trBase.traders.popper,
+            rotating_pool: [{ item_id: "flare", cost: 25, quest_req: "scout" }],
+          },
+        },
+      },
+      "rotating_pool quest_req",
+    );
+    await assertBlocked("rotating_pool quest_req", /stock row "flare" on "popper" \(quest_req\)/i);
+
+    // Restoring traders.json unblocks removal.
+    commitFile("data/traders.json", trBase, "restore traders");
+    await api.mutate({ action: "character-remove", kind: "trader", id: "scout" });
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-cast-more: line-move fails closed (409) when destination lines is a non-object, initializes missing lines", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo(FILES);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    await api.mutate({ action: "character-add", kind: "trader", id: "scout", displayName: "Scout" });
+
+    const relPath = path.join(wt, "data/trader_relations.json");
+    const relBase = JSON.parse(fs.readFileSync(relPath, "utf8"));
+    for (const badLines of [null, [], "invalid"]) {
+      const next = { ...relBase, traders: { ...relBase.traders, scout: { rivals: [], lines: badLines } } };
+      const raw = JSON.stringify(next, null, 2) + "\n";
+      fs.writeFileSync(relPath, raw);
+      git(wt, "add", "data/trader_relations.json");
+      git(wt, "commit", "-q", "-m", `bad lines ${JSON.stringify(badLines)}`);
+      await assert.rejects(
+        api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout" }),
+        (e) => e.status === 409 && /lines for "scout" are invalid/i.test(e.message),
+      );
+      assert.equal(fs.readFileSync(relPath, "utf8"), raw, "file must remain unchanged on 409");
+    }
+
+    // Omitted lines property is still valid and initialized to {}.
+    const noLines = { ...relBase, traders: { ...relBase.traders, scout: { rivals: [] } } };
+    fs.writeFileSync(relPath, JSON.stringify(noLines, null, 2) + "\n");
+    git(wt, "add", "data/trader_relations.json");
+    git(wt, "commit", "-q", "-m", "omitted lines");
+    await api.mutate({ action: "line-move", speaker: "popper", key: "wary", toSpeaker: "scout" });
+    const after = JSON.parse(fs.readFileSync(relPath, "utf8")).traders;
+    assert.equal(Object.hasOwn(after.popper.lines, "wary"), false);
+    assert.equal(after.scout.lines.wary, "Popper doesn't look up from his press.");
+  } finally {
+    fake.cleanup();
+  }
+}));

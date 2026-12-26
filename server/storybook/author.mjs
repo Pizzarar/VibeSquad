@@ -103,8 +103,13 @@ export const AUTHOR_ACTIONS = new Set([
   "quest-step-update",
   "location-roster-fix",
   "character-add",
+  "character-remove",
+  "character-rename",
+  "character-move",
   "line-add",
   "line-remove",
+  "line-rename",
+  "line-move",
   "undo",
 ]);
 
@@ -220,8 +225,13 @@ const ACTION_KEYS = {
   "quest-step-update": new Set(["action", "trader", "id", "field", "value", "expectedSha", "expectedValue"]),
   "location-roster-fix": new Set(["action", "location", "field", "value", "expectedSha", "expectedValue"]),
   "character-add": new Set(["action", "kind", "id", "displayName", "description"]),
+  "character-remove": new Set(["action", "kind", "id"]),
+  "character-rename": new Set(["action", "kind", "id", "newId", "displayName", "description"]),
+  "character-move": new Set(["action", "kind", "id", "direction"]),
   "line-add": new Set(["action", "speaker", "key", "text"]),
   "line-remove": new Set(["action", "target", "speaker", "key", "trader", "id"]),
+  "line-rename": new Set(["action", "speaker", "key", "newKey"]),
+  "line-move": new Set(["action", "speaker", "key", "direction", "toSpeaker", "toKey"]),
   undo: new Set(["action", "commit"]),
 };
 
@@ -324,6 +334,42 @@ export function validateAuthorPayload(raw) {
       const description = optStr(p, "description", MAX_DESC);
       return { action, kind, id, displayName, description };
     }
+    case "character-remove": {
+      const kind = p.kind;
+      if (kind !== "trader" && kind !== "squad") {
+        throw new MarkError('kind must be "trader" or "squad"', 400);
+      }
+      return { action, kind, id: reqId(p, "id") };
+    }
+    case "character-rename": {
+      const kind = p.kind;
+      if (kind !== "trader" && kind !== "squad") {
+        throw new MarkError('kind must be "trader" or "squad"', 400);
+      }
+      const id = reqId(p, "id");
+      const hasNewId = Object.hasOwn(p, "newId") && p.newId !== undefined;
+      const hasDisplayName = Object.hasOwn(p, "displayName") && p.displayName !== undefined;
+      const hasDescription = Object.hasOwn(p, "description") && p.description !== undefined;
+      if (!hasNewId && !hasDisplayName && !hasDescription) {
+        throw new MarkError("Provide a new ID, display name, or description to update", 400);
+      }
+      const out = { action, kind, id };
+      if (hasNewId) out.newId = reqId(p, "newId");
+      if (hasDisplayName) out.displayName = reqStr(p, "displayName", MAX_DISPLAY);
+      if (hasDescription) out.description = reqStr(p, "description", MAX_DESC, { allowEmpty: true });
+      return out;
+    }
+    case "character-move": {
+      const kind = p.kind;
+      if (kind !== "trader" && kind !== "squad") {
+        throw new MarkError('kind must be "trader" or "squad"', 400);
+      }
+      const direction = p.direction;
+      if (direction !== "up" && direction !== "down") {
+        throw new MarkError('direction must be "up" or "down"', 400);
+      }
+      return { action, kind, id: reqId(p, "id"), direction };
+    }
     case "line-add":
       return {
         action,
@@ -331,6 +377,36 @@ export function validateAuthorPayload(raw) {
         key: reqId(p, "key"),
         text: reqStr(p, "text", MAX_TEXT),
       };
+    case "line-rename":
+      return {
+        action,
+        speaker: reqId(p, "speaker"),
+        key: reqId(p, "key"),
+        newKey: reqId(p, "newKey"),
+      };
+    case "line-move": {
+      const speaker = reqId(p, "speaker");
+      const key = reqId(p, "key");
+      const hasDir = Object.hasOwn(p, "direction") && p.direction !== undefined;
+      const hasToSpeaker = Object.hasOwn(p, "toSpeaker") && p.toSpeaker !== undefined;
+      const hasToKey = Object.hasOwn(p, "toKey") && p.toKey !== undefined;
+      if (hasDir && (hasToSpeaker || hasToKey)) {
+        throw new MarkError("line-move accepts either direction or toSpeaker/toKey, not both", 400);
+      }
+      if (!hasDir && !hasToSpeaker) {
+        throw new MarkError("line-move requires either direction or toSpeaker", 400);
+      }
+      if (hasDir) {
+        if (p.direction !== "up" && p.direction !== "down") {
+          throw new MarkError('direction must be "up" or "down"', 400);
+        }
+        return { action, speaker, key, direction: p.direction };
+      }
+      const toSpeaker = reqId(p, "toSpeaker");
+      const out = { action, speaker, key, toSpeaker };
+      if (hasToKey) out.toKey = reqId(p, "toKey");
+      return out;
+    }
     case "line-remove": {
       const target = p.target ?? "relation";
       if (target === "relation") {
@@ -856,6 +932,147 @@ const STRUCTURED_LINE_REF_KEYS = new Set([
   "prereqs",
 ]);
 
+const STRUCTURED_SQUAD_REF_KEYS = new Set([
+  "squad_id",
+  "member_id",
+  "squad",
+  "requires_squad",
+  "requires_member",
+]);
+
+function renameObjectKey(obj, fromKey, toKey) {
+  const next = {};
+  for (const k of Object.keys(obj)) {
+    const newK = k === fromKey ? toKey : k;
+    Object.defineProperty(next, newK, { value: obj[k], enumerable: true, configurable: true, writable: true });
+  }
+  return next;
+}
+
+function swapObjectKeys(obj, keyA, keyB) {
+  const keys = Object.keys(obj);
+  const ia = keys.indexOf(keyA);
+  const ib = keys.indexOf(keyB);
+  const tmp = keys[ia];
+  keys[ia] = keys[ib];
+  keys[ib] = tmp;
+  const next = {};
+  for (const k of keys) {
+    Object.defineProperty(next, k, { value: obj[k], enumerable: true, configurable: true, writable: true });
+  }
+  return next;
+}
+
+function readContractEntries(contractsDoc) {
+  const out = [];
+  if (Array.isArray(contractsDoc?.contracts)) out.push(...contractsDoc.contracts);
+  if (Array.isArray(contractsDoc?.templates)) out.push(...contractsDoc.templates);
+  return out;
+}
+
+function findTraderReferences(wt, traderId) {
+  const hits = [];
+  const questDoc = readOptionalJsonSafe(wt, DATA_FILES.questlines);
+  if (
+    questDoc?.questlines
+    && typeof questDoc.questlines === "object"
+    && !Array.isArray(questDoc.questlines)
+    && Object.hasOwn(questDoc.questlines, traderId)
+  ) {
+    const chain = questDoc.questlines[traderId];
+    const stepCount = Array.isArray(chain?.steps) ? chain.steps.length : 0;
+    if (stepCount > 0) {
+      hits.push(`${stepCount} quest step${stepCount === 1 ? "" : "s"}`);
+    } else {
+      hits.push(`questline entry "${traderId}"`);
+    }
+  }
+  const relDoc = readOptionalJsonSafe(wt, DATA_FILES.relations);
+  const relTraders = relDoc?.traders && typeof relDoc.traders === "object" && !Array.isArray(relDoc.traders) ? relDoc.traders : {};
+  if (Object.hasOwn(relTraders, traderId)) {
+    const entry = relTraders[traderId];
+    const lineCount = entry?.lines && typeof entry.lines === "object" && !Array.isArray(entry.lines) ? Object.keys(entry.lines).length : 0;
+    const encCount = Array.isArray(entry?.encouragement) ? entry.encouragement.length : 0;
+    const rivalCount = Array.isArray(entry?.rivals) ? entry.rivals.length : 0;
+    if (lineCount > 0) {
+      hits.push(`${lineCount} dialogue line${lineCount === 1 ? "" : "s"}`);
+    }
+    if (encCount > 0) {
+      hits.push(`${encCount} encouragement line${encCount === 1 ? "" : "s"}`);
+    }
+    if (lineCount === 0 && encCount === 0) {
+      if (rivalCount > 0) {
+        hits.push(`relation entry with ${rivalCount} rival${rivalCount === 1 ? "" : "s"}`);
+      } else {
+        hits.push(`relation entry "${traderId}"`);
+      }
+    }
+  }
+  for (const [otherId, entry] of Object.entries(relTraders)) {
+    if (otherId === traderId || !entry || typeof entry !== "object") continue;
+    if (Array.isArray(entry.rivals) && entry.rivals.includes(traderId)) {
+      hits.push(`listed as a rival of "${otherId}"`);
+    }
+  }
+  const tradersDoc = readOptionalJsonSafe(wt, DATA_FILES.traders);
+  const traders = tradersDoc?.traders && typeof tradersDoc.traders === "object" && !Array.isArray(tradersDoc.traders) ? tradersDoc.traders : {};
+  for (const [otherId, entry] of Object.entries(traders)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    for (const stockKey of ["static_stock", "rotating_pool"]) {
+      const rows = Array.isArray(entry[stockKey]) ? entry[stockKey] : [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        if (row.quest_req === traderId) {
+          const itemLabel = typeof row.item_id === "string" && row.item_id.trim() ? ` "${row.item_id.trim()}"` : "";
+          hits.push(`stock row${itemLabel} on "${otherId}" (quest_req)`);
+        }
+      }
+    }
+  }
+  const contractsDoc = readOptionalJsonSafe(wt, "data/contracts.json");
+  const contracts = readContractEntries(contractsDoc);
+  for (const c of contracts) {
+    if (!c || typeof c !== "object") continue;
+    if (c.trader === traderId) {
+      const label = typeof c.title === "string" && c.title.trim() ? `"${c.title.trim()}" (${c.id ?? "contract"})` : `"${c.id ?? "contract"}"`;
+      hits.push(`contract ${label}`);
+    }
+  }
+  return hits;
+}
+
+function findSquadReferences(wt, squadId) {
+  const hits = [];
+  const questDoc = readOptionalJsonSafe(wt, DATA_FILES.questlines);
+  const questlines = questDoc?.questlines && typeof questDoc.questlines === "object" ? questDoc.questlines : {};
+  for (const [tid, chain] of Object.entries(questlines)) {
+    const steps = Array.isArray(chain?.steps) ? chain.steps : [];
+    for (const s of steps) {
+      if (!s || typeof s !== "object") continue;
+      if (collectRefsInObject(s, squadId, STRUCTURED_SQUAD_REF_KEYS)) {
+        hits.push(`quest step ${stepLabel(s, s.id)} (${tid})`);
+      }
+    }
+  }
+  const contractsDoc = readOptionalJsonSafe(wt, "data/contracts.json");
+  for (const c of readContractEntries(contractsDoc)) {
+    if (!c || typeof c !== "object") continue;
+    if (collectRefsInObject(c, squadId, STRUCTURED_SQUAD_REF_KEYS)) {
+      const label = typeof c.title === "string" && c.title.trim() ? `"${c.title.trim()}" (${c.id ?? "contract"})` : `"${c.id ?? "contract"}"`;
+      hits.push(`contract ${label}`);
+    }
+  }
+  const relDoc = readOptionalJsonSafe(wt, DATA_FILES.relations);
+  const relTraders = relDoc?.traders && typeof relDoc.traders === "object" && !Array.isArray(relDoc.traders) ? relDoc.traders : {};
+  for (const [tid, entry] of Object.entries(relTraders)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (collectRefsInObject(entry, squadId, STRUCTURED_SQUAD_REF_KEYS)) {
+      hits.push(`relation entry for "${tid}"`);
+    }
+  }
+  return hits;
+}
+
 function refsIncludeId(value, targetId) {
   if (typeof value === "string") return value === targetId;
   if (Array.isArray(value)) return value.some((v) => typeof v === "string" && v === targetId);
@@ -1158,8 +1375,13 @@ function targetFileFor(cmd) {
     case "location-roster-fix":
       return DATA_FILES.locations;
     case "character-add":
+    case "character-remove":
+    case "character-rename":
+    case "character-move":
       return cmd.kind === "trader" ? DATA_FILES.traders : DATA_FILES.squad;
     case "line-add":
+    case "line-rename":
+    case "line-move":
       return DATA_FILES.relations;
     case "line-remove":
       return cmd.target === "quest-story" ? DATA_FILES.questlines : DATA_FILES.relations;
@@ -1457,6 +1679,239 @@ async function applyMutation(wt, cmd, scanOpts = {}) {
     };
   }
 
+  if (cmd.action === "character-remove") {
+    if (cmd.kind === "trader") {
+      if (!doc.traders || typeof doc.traders !== "object" || Array.isArray(doc.traders)) {
+        throw new MarkError(`${rel} has no traders map`, 409);
+      }
+      if (!Object.hasOwn(doc.traders, cmd.id)) {
+        throw new MarkError(`Trader "${cmd.id}" not found`, 404);
+      }
+      const entry = doc.traders[cmd.id];
+      const displayName = typeof entry?.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : cmd.id;
+      const refs = findTraderReferences(wt, cmd.id);
+      if (refs.length > 0) {
+        throw new MarkError(
+          `Can't remove trader "${displayName}" because other parts of the story still point to them: ${refs.join(", ")}.`,
+          409,
+        );
+      }
+      const codeScan = await scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
+      delete doc.traders[cmd.id];
+      ops.push({ op: "delete", path: ["traders", cmd.id] });
+      commitJsonEdit(full, rawText, mode, ops, doc);
+      return {
+        file: rel,
+        summary: `remove trader ${cmd.id}`,
+        result: { kind: "trader", id: cmd.id, displayName, count: Object.keys(doc.traders).length, ...codeRefFields(codeScan) },
+      };
+    }
+    if (!Array.isArray(doc.members)) {
+      throw new MarkError(`${rel} has no members array`, 409);
+    }
+    const idx = doc.members.findIndex((m) => m?.id === cmd.id);
+    if (idx < 0) {
+      throw new MarkError(`Squad member "${cmd.id}" not found`, 404);
+    }
+    const entry = doc.members[idx];
+    const displayName = (typeof entry?.callsign === "string" && entry.callsign.trim())
+      || (typeof entry?.name === "string" && entry.name.trim())
+      || cmd.id;
+    const refs = findSquadReferences(wt, cmd.id);
+    if (refs.length > 0) {
+      throw new MarkError(
+        `Can't remove squad member "${displayName}" because other parts of the story still point to them: ${refs.join(", ")}.`,
+        409,
+      );
+    }
+    const codeScan = await scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
+    doc.members.splice(idx, 1);
+    ops.push({ op: "delete", path: ["members", idx] });
+    commitJsonEdit(full, rawText, mode, ops, doc);
+    return {
+      file: rel,
+      summary: `remove squad member ${cmd.id}`,
+      result: { kind: "squad", id: cmd.id, displayName, count: doc.members.length, ...codeRefFields(codeScan) },
+    };
+  }
+
+  if (cmd.action === "character-rename") {
+    if (cmd.kind === "trader") {
+      if (!doc.traders || typeof doc.traders !== "object" || Array.isArray(doc.traders)) {
+        throw new MarkError(`${rel} has no traders map`, 409);
+      }
+      if (!Object.hasOwn(doc.traders, cmd.id)) {
+        throw new MarkError(`Trader "${cmd.id}" not found`, 404);
+      }
+      const entry = doc.traders[cmd.id];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new MarkError(`Trader "${cmd.id}" entry is invalid`, 409);
+      }
+      const oldDisplay = typeof entry.display_name === "string" ? entry.display_name : cmd.id;
+      const oldDesc = typeof entry.description === "string" ? entry.description : "";
+      const idChanged = cmd.newId !== undefined && cmd.newId !== cmd.id;
+      const nameChanged = cmd.displayName !== undefined && cmd.displayName !== oldDisplay;
+      const descChanged = cmd.description !== undefined && cmd.description !== oldDesc;
+      if (!idChanged && !nameChanged && !descChanged) {
+        throw new MarkError("That value is already saved.", 409);
+      }
+      let codeScan = null;
+      if (idChanged) {
+        if (Object.hasOwn(doc.traders, cmd.newId)) {
+          throw new MarkError(`Trader "${cmd.newId}" already exists`, 409);
+        }
+        const refs = findTraderReferences(wt, cmd.id);
+        if (refs.length > 0) {
+          throw new MarkError(
+            `Can't change trader ID "${cmd.id}" to "${cmd.newId}" because other parts of the story still point to "${cmd.id}": ${refs.join(", ")}. You can still rename the display name.`,
+            409,
+          );
+        }
+        codeScan = await scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
+      }
+      if (nameChanged) {
+        entry.display_name = cmd.displayName;
+        ops.push({ op: "set", path: ["traders", cmd.id, "display_name"], value: cmd.displayName });
+      }
+      if (descChanged) {
+        entry.description = cmd.description;
+        ops.push({ op: "set", path: ["traders", cmd.id, "description"], value: cmd.description });
+      }
+      if (idChanged) {
+        doc.traders = renameObjectKey(doc.traders, cmd.id, cmd.newId);
+        ops.push({ op: "rename-key", path: ["traders"], fromKey: cmd.id, toKey: cmd.newId });
+      }
+      commitJsonEdit(full, rawText, mode, ops, doc);
+      const nextDisplay = nameChanged ? cmd.displayName : oldDisplay;
+      return {
+        file: rel,
+        summary: idChanged ? `rename trader ${cmd.id} to ${cmd.newId}` : `rename trader ${cmd.id}`,
+        result: {
+          kind: "trader",
+          id: cmd.id,
+          ...(idChanged ? { newId: cmd.newId } : {}),
+          displayName: nextDisplay,
+          ...(descChanged ? { description: cmd.description } : {}),
+          ...codeRefFields(codeScan),
+        },
+      };
+    }
+    if (!Array.isArray(doc.members)) {
+      throw new MarkError(`${rel} has no members array`, 409);
+    }
+    const idx = doc.members.findIndex((m) => m?.id === cmd.id);
+    if (idx < 0) {
+      throw new MarkError(`Squad member "${cmd.id}" not found`, 404);
+    }
+    const entry = doc.members[idx];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new MarkError(`Squad member "${cmd.id}" entry is invalid`, 409);
+    }
+    const oldDisplay = typeof entry.callsign === "string" ? entry.callsign : (typeof entry.name === "string" ? entry.name : cmd.id);
+    const oldDesc = typeof entry.bio === "string" ? entry.bio : "";
+    const idChanged = cmd.newId !== undefined && cmd.newId !== cmd.id;
+    const nameChanged = cmd.displayName !== undefined && cmd.displayName !== oldDisplay;
+    const descChanged = cmd.description !== undefined && cmd.description !== oldDesc;
+    if (!idChanged && !nameChanged && !descChanged) {
+      throw new MarkError("That value is already saved.", 409);
+    }
+    let codeScan = null;
+    if (idChanged) {
+      if (doc.members.some((m) => m?.id === cmd.newId)) {
+        throw new MarkError(`Squad member "${cmd.newId}" already exists`, 409);
+      }
+      const refs = findSquadReferences(wt, cmd.id);
+      if (refs.length > 0) {
+        throw new MarkError(
+          `Can't change squad member ID "${cmd.id}" to "${cmd.newId}" because other parts of the story still point to "${cmd.id}": ${refs.join(", ")}. You can still rename the display name.`,
+          409,
+        );
+      }
+      codeScan = await scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
+    }
+    if (nameChanged) {
+      const prevCallsign = entry.callsign;
+      entry.callsign = cmd.displayName;
+      ops.push({ op: "set", path: ["members", idx, "callsign"], value: cmd.displayName });
+      if (!entry.name || entry.name === prevCallsign) {
+        entry.name = cmd.displayName;
+        ops.push({ op: "set", path: ["members", idx, "name"], value: cmd.displayName });
+      }
+    }
+    if (descChanged) {
+      entry.bio = cmd.description;
+      ops.push({ op: "set", path: ["members", idx, "bio"], value: cmd.description });
+    }
+    if (idChanged) {
+      entry.id = cmd.newId;
+      ops.push({ op: "set", path: ["members", idx, "id"], value: cmd.newId });
+    }
+    commitJsonEdit(full, rawText, mode, ops, doc);
+    const nextDisplay = nameChanged ? cmd.displayName : oldDisplay;
+    return {
+      file: rel,
+      summary: idChanged ? `rename squad member ${cmd.id} to ${cmd.newId}` : `rename squad member ${cmd.id}`,
+      result: {
+        kind: "squad",
+        id: cmd.id,
+        ...(idChanged ? { newId: cmd.newId } : {}),
+        displayName: nextDisplay,
+        ...(descChanged ? { description: cmd.description } : {}),
+        ...codeRefFields(codeScan),
+      },
+    };
+  }
+
+  if (cmd.action === "character-move") {
+    if (cmd.kind === "trader") {
+      if (!doc.traders || typeof doc.traders !== "object" || Array.isArray(doc.traders)) {
+        throw new MarkError(`${rel} has no traders map`, 409);
+      }
+      const keys = Object.keys(doc.traders);
+      const idx = keys.indexOf(cmd.id);
+      if (idx < 0) throw new MarkError(`Trader "${cmd.id}" not found`, 404);
+      const nextIdx = cmd.direction === "up" ? idx - 1 : idx + 1;
+      if (nextIdx < 0 || nextIdx >= keys.length) {
+        throw new MarkError(`Cannot move trader "${cmd.id}" further ${cmd.direction}`, 400);
+      }
+      const otherKey = keys[nextIdx];
+      const displayName = typeof doc.traders[cmd.id]?.display_name === "string" && doc.traders[cmd.id].display_name.trim()
+        ? doc.traders[cmd.id].display_name.trim()
+        : cmd.id;
+      doc.traders = swapObjectKeys(doc.traders, cmd.id, otherKey);
+      ops.push({ op: "swap-keys", path: ["traders"], keyA: cmd.id, keyB: otherKey });
+      commitJsonEdit(full, rawText, mode, ops, doc);
+      return {
+        file: rel,
+        summary: `move trader ${cmd.id} ${cmd.direction}`,
+        result: { kind: "trader", id: cmd.id, displayName, from: idx + 1, to: nextIdx + 1, count: keys.length },
+      };
+    }
+    if (!Array.isArray(doc.members)) {
+      throw new MarkError(`${rel} has no members array`, 409);
+    }
+    const idx = doc.members.findIndex((m) => m?.id === cmd.id);
+    if (idx < 0) throw new MarkError(`Squad member "${cmd.id}" not found`, 404);
+    const nextIdx = cmd.direction === "up" ? idx - 1 : idx + 1;
+    if (nextIdx < 0 || nextIdx >= doc.members.length) {
+      throw new MarkError(`Cannot move squad member "${cmd.id}" further ${cmd.direction}`, 400);
+    }
+    const entry = doc.members[idx];
+    const displayName = (typeof entry?.callsign === "string" && entry.callsign.trim())
+      || (typeof entry?.name === "string" && entry.name.trim())
+      || cmd.id;
+    const tmp = doc.members[idx];
+    doc.members[idx] = doc.members[nextIdx];
+    doc.members[nextIdx] = tmp;
+    ops.push({ op: "swap", path: ["members"], indexA: idx, indexB: nextIdx });
+    commitJsonEdit(full, rawText, mode, ops, doc);
+    return {
+      file: rel,
+      summary: `move squad member ${cmd.id} ${cmd.direction}`,
+      result: { kind: "squad", id: cmd.id, displayName, from: idx + 1, to: nextIdx + 1, count: doc.members.length },
+    };
+  }
+
   if (cmd.action === "line-add") {
     if (!doc.traders || typeof doc.traders !== "object" || Array.isArray(doc.traders)) {
       throw new MarkError(`${rel} has no traders map`, 409);
@@ -1540,6 +1995,133 @@ async function applyMutation(wt, cmd, scanOpts = {}) {
         target: "relation",
         speaker: cmd.speaker,
         key: cmd.key,
+        ...codeRefFields(codeScan),
+      },
+    };
+  }
+
+  if (cmd.action === "line-rename") {
+    if (!doc.traders || typeof doc.traders !== "object" || !Object.hasOwn(doc.traders, cmd.speaker)) {
+      throw new MarkError(`Unknown speaker "${cmd.speaker}"`, 404);
+    }
+    const lines = doc.traders[cmd.speaker]?.lines;
+    if (!lines || typeof lines !== "object" || Array.isArray(lines) || !Object.hasOwn(lines, cmd.key)) {
+      throw new MarkError(`Line "${cmd.key}" not found for "${cmd.speaker}"`, 404);
+    }
+    if (cmd.newKey === cmd.key) {
+      throw new MarkError("That value is already saved.", 409);
+    }
+    if (Object.hasOwn(lines, cmd.newKey)) {
+      throw new MarkError(`Line "${cmd.newKey}" already exists for "${cmd.speaker}"`, 409);
+    }
+    const refs = findRelationLineReferences(wt, doc, cmd.speaker, cmd.key);
+    if (refs.length > 0) {
+      throw new MarkError(
+        `Can't rename line "${cmd.key}" for "${cmd.speaker}" because other parts of the story still point to it: ${refs.join(", ")}.`,
+        409,
+      );
+    }
+    const codeScan = await scanCodeReferences(wt, `${cmd.speaker}.${cmd.key}`, { ...scanOpts, maybeToken: cmd.key, excludeRel: rel });
+    doc.traders[cmd.speaker].lines = renameObjectKey(lines, cmd.key, cmd.newKey);
+    ops.push({ op: "rename-key", path: ["traders", cmd.speaker, "lines"], fromKey: cmd.key, toKey: cmd.newKey });
+    commitJsonEdit(full, rawText, mode, ops, doc);
+    return {
+      file: rel,
+      summary: `rename line ${cmd.speaker}.${cmd.key} to ${cmd.newKey}`,
+      result: {
+        target: "relation",
+        speaker: cmd.speaker,
+        key: cmd.key,
+        newKey: cmd.newKey,
+        ...codeRefFields(codeScan),
+      },
+    };
+  }
+
+  if (cmd.action === "line-move") {
+    if (!doc.traders || typeof doc.traders !== "object" || !Object.hasOwn(doc.traders, cmd.speaker)) {
+      throw new MarkError(`Unknown speaker "${cmd.speaker}"`, 404);
+    }
+    const lines = doc.traders[cmd.speaker]?.lines;
+    if (!lines || typeof lines !== "object" || Array.isArray(lines) || !Object.hasOwn(lines, cmd.key)) {
+      throw new MarkError(`Line "${cmd.key}" not found for "${cmd.speaker}"`, 404);
+    }
+    if (cmd.direction) {
+      const keys = Object.keys(lines);
+      const idx = keys.indexOf(cmd.key);
+      const nextIdx = cmd.direction === "up" ? idx - 1 : idx + 1;
+      if (nextIdx < 0 || nextIdx >= keys.length) {
+        throw new MarkError(`Cannot move line "${cmd.key}" further ${cmd.direction}`, 400);
+      }
+      const otherKey = keys[nextIdx];
+      doc.traders[cmd.speaker].lines = swapObjectKeys(lines, cmd.key, otherKey);
+      ops.push({ op: "swap-keys", path: ["traders", cmd.speaker, "lines"], keyA: cmd.key, keyB: otherKey });
+      commitJsonEdit(full, rawText, mode, ops, doc);
+      return {
+        file: rel,
+        summary: `move line ${cmd.speaker}.${cmd.key} ${cmd.direction}`,
+        result: {
+          target: "relation",
+          speaker: cmd.speaker,
+          key: cmd.key,
+          from: idx + 1,
+          to: nextIdx + 1,
+          count: keys.length,
+        },
+      };
+    }
+    const destKey = cmd.toKey ?? cmd.key;
+    if (cmd.toSpeaker === cmd.speaker) {
+      if (destKey === cmd.key) throw new MarkError("That value is already saved.", 409);
+      throw new MarkError("Pick a different speaker, or use rename to change the line ID.", 400);
+    }
+    if (!Object.hasOwn(doc.traders, cmd.toSpeaker)) {
+      const tr = readJsonChecked(wt, DATA_FILES.traders);
+      if (!tr.doc.traders || typeof tr.doc.traders !== "object" || !Object.hasOwn(tr.doc.traders, cmd.toSpeaker)) {
+        throw new MarkError(`Unknown speaker "${cmd.toSpeaker}"`, 404);
+      }
+      doc.traders[cmd.toSpeaker] = { rivals: [], lines: {} };
+      ops.push({ op: "set", path: ["traders", cmd.toSpeaker], value: { rivals: [], lines: {} } });
+    }
+    const destEntry = doc.traders[cmd.toSpeaker];
+    if (!destEntry || typeof destEntry !== "object" || Array.isArray(destEntry)) {
+      throw new MarkError(`Relations entry for "${cmd.toSpeaker}" is invalid`, 409);
+    }
+    if (!Object.hasOwn(destEntry, "lines")) {
+      destEntry.lines = {};
+      ops.push({ op: "set", path: ["traders", cmd.toSpeaker, "lines"], value: {} });
+    } else if (!destEntry.lines || typeof destEntry.lines !== "object" || Array.isArray(destEntry.lines)) {
+      throw new MarkError(`Relations lines for "${cmd.toSpeaker}" are invalid`, 409);
+    }
+    if (Object.hasOwn(destEntry.lines, destKey)) {
+      throw new MarkError(`Line "${destKey}" already exists for "${cmd.toSpeaker}"`, 409);
+    }
+    if (Object.keys(destEntry.lines).length >= MAX_LINES) {
+      throw new MarkError(`Speaker "${cmd.toSpeaker}" already has the maximum of ${MAX_LINES} lines`, 400);
+    }
+    const refs = findRelationLineReferences(wt, doc, cmd.speaker, cmd.key);
+    if (refs.length > 0) {
+      throw new MarkError(
+        `Can't move line "${cmd.key}" from "${cmd.speaker}" because other parts of the story still point to it: ${refs.join(", ")}.`,
+        409,
+      );
+    }
+    const codeScan = await scanCodeReferences(wt, `${cmd.speaker}.${cmd.key}`, { ...scanOpts, maybeToken: cmd.key, excludeRel: rel });
+    const text = lines[cmd.key];
+    delete lines[cmd.key];
+    destEntry.lines[destKey] = text;
+    ops.push({ op: "delete", path: ["traders", cmd.speaker, "lines", cmd.key] });
+    ops.push({ op: "set", path: ["traders", cmd.toSpeaker, "lines", destKey], value: text });
+    commitJsonEdit(full, rawText, mode, ops, doc);
+    return {
+      file: rel,
+      summary: `move line ${cmd.speaker}.${cmd.key} to ${cmd.toSpeaker}.${destKey}`,
+      result: {
+        target: "relation",
+        speaker: cmd.speaker,
+        key: cmd.key,
+        toSpeaker: cmd.toSpeaker,
+        toKey: destKey,
         ...codeRefFields(codeScan),
       },
     };

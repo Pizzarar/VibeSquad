@@ -988,3 +988,126 @@ test("regressions A & F: add in one arc then move in another shows one banner; P
     await ctx.close();
   }
 });
+
+test("sb-author-cast-more: Cast controls for character move/rename/remove and line move/rename/transfer + undo + phone touch targets", { skip: unavailable || undefined, ...T }, async () => {
+  const { ctx, page } = await openContext({ width: 1280, height: 900, theme: "dark", mobile: false });
+  const wtTradersPath = () => path.join(wtPath(), "data/traders.json");
+  const wtRelPath = () => path.join(wtPath(), "data/trader_relations.json");
+  try {
+    await openStorybookQuests(page, false);
+    await page.getByTestId("sb-ref-select").selectOption(REVIEW_BRANCH);
+    await page.getByRole("tab", { name: /^Cast/ }).click();
+    await page.getByTestId("sb-cast-sheet").waitFor();
+
+    // Select Medic (2nd trader) and move up -> verify JSON key order -> undo.
+    await page.getByTestId("sb-cast-traders").getByRole("tab", { name: /Medic/ }).click();
+    await page.getByTestId("sb-sheet-character-trader:medic").waitFor();
+    const orderBefore = Object.keys(JSON.parse(fs.readFileSync(wtTradersPath(), "utf8")).traders);
+    const medicMoveUp = page.getByTestId("sb-author-char-move-up");
+    await medicMoveUp.click();
+    await page.getByTestId("sb-author-result").waitFor();
+    assert.match(await page.getByTestId("sb-author-result").innerText(), /Moved character "Medic" up/);
+    const orderAfter = Object.keys(JSON.parse(fs.readFileSync(wtTradersPath(), "utf8")).traders);
+    assert.deepEqual(orderAfter, [...orderBefore].reverse());
+    await page.getByTestId("sb-author-undo").click();
+    await page.waitForFunction(() => /Undone: moved character "Medic" up/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+
+    // Rename Medic display name -> verify saved -> undo.
+    await page.getByTestId("sb-author-rename-char-toggle").click();
+    const renameCharForm = page.getByTestId("sb-author-rename-char-form");
+    await renameCharForm.getByLabel("New display name").fill("Harbor Medic");
+    await renameCharForm.getByRole("button", { name: "Save changes" }).click();
+    await page.waitForFunction(() => /Updated character "Harbor Medic"/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+    assert.equal(JSON.parse(fs.readFileSync(wtTradersPath(), "utf8")).traders.medic.display_name, "Harbor Medic");
+    await page.getByTestId("sb-author-undo").click();
+    await page.waitForFunction(() => /Undone: updated character/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+
+    // Switching characters while Rename is open resets the form cleanly (no stale draft leak).
+    await page.getByTestId("sb-author-rename-char-toggle").click();
+    const draftForm = page.getByTestId("sb-author-rename-char-form");
+    await draftForm.getByLabel("New display name").fill("Stale Medic Draft");
+    await draftForm.getByLabel("New description").fill("Wrong description.");
+    await page.getByTestId("sb-cast-traders").getByRole("tab", { name: /Broker/ }).click();
+    await page.getByTestId("sb-sheet-character-trader:broker").waitFor();
+    await page.getByTestId("sb-author-rename-char-form").waitFor({ state: "hidden" });
+    await page.getByTestId("sb-author-rename-char-toggle").click();
+    const brokerRenameForm = page.getByTestId("sb-author-rename-char-form");
+    assert.equal(await brokerRenameForm.getByLabel("New display name").inputValue(), "Broker");
+    assert.equal(await brokerRenameForm.getByLabel("New description").inputValue(), "Pier-side quartermaster.");
+    await brokerRenameForm.getByRole("button", { name: "Cancel" }).click();
+    await brokerRenameForm.waitFor({ state: "hidden" });
+
+    // Switch to Broker (already selected; relation lines start with greeting, wary) -> reorder line -> undo.
+    const brokerKeysBefore = Object.keys(JSON.parse(fs.readFileSync(wtRelPath(), "utf8")).traders.broker.lines);
+    assert.deepEqual(brokerKeysBefore.slice(0, 2), ["greeting", "wary"]);
+    await page.getByTestId("sb-author-move-line-down-rel:broker:greeting").click();
+    await page.waitForFunction(() => /Moved line "greeting" down/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+    assert.deepEqual(
+      Object.keys(JSON.parse(fs.readFileSync(wtRelPath(), "utf8")).traders.broker.lines),
+      ["wary", "greeting", ...brokerKeysBefore.slice(2)],
+    );
+    await page.getByTestId("sb-author-undo").click();
+    await page.waitForFunction(() => /Undone: moved line "greeting" down/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+
+    // Rename line key wary -> guarded -> undo.
+    await page.getByTestId("sb-author-rename-line-rel:broker:wary").click();
+    const renLineForm = page.getByTestId("sb-author-rename-line-form-rel:broker:wary");
+    await renLineForm.getByLabel("New line id").fill("guarded");
+    await renLineForm.getByRole("button", { name: "Save ID" }).click();
+    await page.waitForFunction(() => /Renamed line "wary" to "guarded"/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+    assert.equal(Boolean(JSON.parse(fs.readFileSync(wtRelPath(), "utf8")).traders.broker.lines.guarded), true);
+    await page.getByTestId("sb-author-undo").click();
+    await page.waitForFunction(() => /Undone: renamed line "wary"/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+
+    // Move line wary -> Medic (as broker_wary) -> undo.
+    await page.getByTestId("sb-author-transfer-line-rel:broker:wary").click();
+    const moveLineForm = page.getByTestId("sb-author-move-line-form-rel:broker:wary");
+    await moveLineForm.getByLabel("Target speaker").selectOption("medic");
+    await moveLineForm.getByLabel("Destination line id").fill("broker_wary");
+    await moveLineForm.getByRole("button", { name: "Move line" }).click();
+    await page.waitForFunction(() => /Moved line "wary" to Medic/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+    assert.equal(Boolean(JSON.parse(fs.readFileSync(wtRelPath(), "utf8")).traders.medic.lines.broker_wary), true);
+    await page.getByTestId("sb-author-undo").click();
+    await page.waitForFunction(() => /Undone: moved line "wary" to Medic/.test(document.querySelector('[data-testid="sb-author-result"]')?.textContent ?? ""));
+
+    // Confirm remove shows plain-English confirmation and can be cancelled cleanly.
+    await page.getByTestId("sb-author-remove-char").click();
+    const confirmBox = page.getByTestId("sb-author-remove-char-confirm");
+    await confirmBox.waitFor();
+    assert.match(await confirmBox.innerText(), /Remove "Broker"\?/);
+    await confirmBox.getByRole("button", { name: "Cancel" }).click();
+    await confirmBox.waitFor({ state: "hidden" });
+
+    // Phone viewport touch-target check (>= 44px on new controls) in a real phone context.
+  } finally {
+    await ctx.close();
+  }
+  const phone = await openContext({ width: 390, height: 844, theme: "dark", mobile: true });
+  try {
+    await openStorybookQuests(phone.page, true);
+    await phone.page.getByRole("tab", { name: /^Cast/ }).click();
+    await phone.page.getByTestId("sb-cast-sheet").waitFor();
+    await phone.page.getByTestId("sb-cast-traders").getByRole("tab", { name: /Broker/ }).click();
+    await phone.page.getByTestId("sb-sheet-character-trader:broker").waitFor();
+    const heights = await phone.page.evaluate(() => {
+      const ids = [
+        "sb-author-char-move-up",
+        "sb-author-char-move-down",
+        "sb-author-rename-char-toggle",
+        "sb-author-remove-char",
+        "sb-author-move-line-down-rel:broker:greeting",
+        "sb-author-rename-line-rel:broker:wary",
+        "sb-author-transfer-line-rel:broker:wary",
+      ];
+      return ids.map((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`);
+        return { id, h: el ? el.getBoundingClientRect().height : 0 };
+      });
+    });
+    for (const { id, h } of heights) {
+      assert.ok(h >= 44, `phone touch target ${id} height ${h}px < 44px`);
+    }
+  } finally {
+    await phone.ctx.close();
+  }
+});
