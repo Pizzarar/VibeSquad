@@ -4699,7 +4699,13 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
-    if (isTryFrameAssetPath(path)) return tryFrame.handleAssetRequest(req, res, path);
+    // Over the relay, require an authenticated owner device before any file read.
+    if (isTryFrameAssetPath(path)) {
+      if (isRelayRequest(req) && resolveNonAgentCaller(req).kind !== "owner") {
+        return sendJson(res, 403, { ok: false, error: "owner-only" });
+      }
+      return tryFrame.handleAssetRequest(req, res, path);
+    }
     const isApi = path.startsWith("/__vibesquad/") || path.startsWith("/api/");
     // Sandboxed builds (iframe or direct tab) have opaque origin "null" and must never call VibeSquad's API.
     if (isApi && String(req.headers?.origin ?? "").trim().toLowerCase() === "null") {

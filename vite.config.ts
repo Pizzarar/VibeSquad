@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
@@ -57,18 +57,6 @@ export function remoteSriPlugin() {
       base = c.base || "./";
     },
     writeBundle(_opts: unknown, bundle: Record<string, { type: string }>) {
-      const htmlPath = join(outDir, "index.html");
-      let html = readFileSync(htmlPath, "utf8");
-      // 1. inline classic scripts -> files (a module or JSON-typed inline script would be a build error under the CSP).
-      html = html.replace(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi, (tag, attrs = "", body: string) => {
-        if (/\ssrc\s*=/i.test(attrs) || !body.trim()) return tag;
-        if (/\stype\s*=\s*["']?(?!text\/javascript)/i.test(attrs)) throw new Error(`remote build: inline <script${attrs}> cannot run under the relay CSP`);
-        const code = `${body.trim()}\n`;
-        const name = `assets/inline-${createHash("sha256").update(code).digest("hex").slice(0, 10)}.js`;
-        writeFileSync(join(outDir, name), code);
-        return `<script src="${base}${name}"></script>`;
-      });
-      // 2. SRI on every build-local script / stylesheet / modulepreload tag.
       const fileFor = (url: string): string | null => {
         if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(url)) return null; // absolute URL: not ours
         let rel = url.split(/[?#]/)[0];
@@ -77,32 +65,50 @@ export function remoteSriPlugin() {
         const abs = resolve(outDir, rel);
         return abs.startsWith(outDir + sep) ? abs : null;
       };
-      const hashed = (tag: string, url: string): string => {
+      const hashed = (tag: string, url: string, htmlName: string): string => {
         const f = fileFor(url);
-        if (!f) throw new Error(`remote build: ${url} in index.html is not a build asset (SRI needs one)`);
+        if (!f) throw new Error(`remote build: ${url} in ${htmlName} is not a build asset (SRI needs one)`);
         const integrity = sriIntegrity(readFileSync(f));
         const t = tag.replace(/\s(integrity|crossorigin)(\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?(?=[\s>/])/gi, "");
         return t.replace(/\s*\/?>$/, (end) => ` integrity="${integrity}" crossorigin="anonymous"${end.includes("/") ? " />" : ">"}`);
       };
-      let tagged = 0;
-      html = html.replace(/<script\b[^>]*\ssrc\s*=\s*["']([^"']+)["'][^>]*>/gi, (tag, url: string) => (tagged++, hashed(tag, url)));
-      html = html.replace(/<link\b[^>]*>/gi, (tag) => {
-        const rel = /\srel\s*=\s*["']?([^"'\s>]+)/i.exec(tag)?.[1]?.toLowerCase() ?? "";
-        if (rel !== "stylesheet" && rel !== "modulepreload") return tag;
-        const href = /\shref\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
-        if (!href) return tag;
-        tagged++;
-        return hashed(tag, href);
-      });
-      if (!tagged) throw new Error("remote build: no script/stylesheet tags found in index.html");
-      writeFileSync(htmlPath, html);
-      // 3. Manifest of every emitted JS/CSS file (the inline-* files are written above, not part of `bundle`).
+      const htmlPages = ["index.html"];
+      if (existsSync(join(outDir, "try-sandbox.html"))) htmlPages.push("try-sandbox.html");
       const files = new Set(Object.keys(bundle).filter((f) => /\.(m?js|css)$/i.test(f)));
-      for (const m of html.matchAll(/\ssrc="[^"]*?(assets\/inline-[0-9a-f]+\.js)"/g)) files.add(m[1]);
       const manifest: Record<string, string> = {};
-      for (const f of [...files].sort()) manifest[f] = sriIntegrity(readFileSync(join(outDir, f)));
-      manifest["index.html"] = sriIntegrity(html);
-      writeFileSync(join(outDir, "sri-manifest.json"), `${JSON.stringify({ algorithm: "sha384", files: manifest }, null, 2)}\n`);
+      for (const htmlName of htmlPages) {
+        const htmlPath = join(outDir, htmlName);
+        let html = readFileSync(htmlPath, "utf8");
+        // 1. inline classic scripts -> files (a module or JSON-typed inline script would be a build error under the CSP).
+        html = html.replace(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi, (tag, attrs = "", body: string) => {
+          if (/\ssrc\s*=/i.test(attrs) || !body.trim()) return tag;
+          if (/\stype\s*=\s*["']?(?!text\/javascript)/i.test(attrs)) throw new Error(`remote build: inline <script${attrs}> in ${htmlName} cannot run under the relay CSP`);
+          const code = `${body.trim()}\n`;
+          const name = `assets/inline-${createHash("sha256").update(code).digest("hex").slice(0, 10)}.js`;
+          writeFileSync(join(outDir, name), code);
+          return `<script src="${base}${name}"></script>`;
+        });
+        // 2. SRI on every build-local script / stylesheet / modulepreload tag.
+        let tagged = 0;
+        html = html.replace(/<script\b[^>]*\ssrc\s*=\s*["']([^"']+)["'][^>]*>/gi, (tag, url: string) => (tagged++, hashed(tag, url, htmlName)));
+        html = html.replace(/<link\b[^>]*>/gi, (tag) => {
+          const rel = /\srel\s*=\s*["']?([^"'\s>]+)/i.exec(tag)?.[1]?.toLowerCase() ?? "";
+          if (rel !== "stylesheet" && rel !== "modulepreload") return tag;
+          const href = /\shref\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
+          if (!href) return tag;
+          tagged++;
+          return hashed(tag, href, htmlName);
+        });
+        if (!tagged) throw new Error(`remote build: no script/stylesheet tags found in ${htmlName}`);
+        writeFileSync(htmlPath, html);
+        for (const m of html.matchAll(/\ssrc="[^"]*?(assets\/inline-[0-9a-f]+\.js)"/g)) files.add(m[1]);
+        manifest[htmlName] = sriIntegrity(html);
+      }
+      // 3. Manifest of every emitted JS/CSS file (the inline-* files are written above, not part of `bundle`).
+      const sorted: Record<string, string> = {};
+      for (const f of [...files].sort()) sorted[f] = sriIntegrity(readFileSync(join(outDir, f)));
+      for (const htmlName of htmlPages) sorted[htmlName] = manifest[htmlName];
+      writeFileSync(join(outDir, "sri-manifest.json"), `${JSON.stringify({ algorithm: "sha384", files: sorted }, null, 2)}\n`);
     },
   };
 }
@@ -110,6 +116,8 @@ export function remoteSriPlugin() {
 export default defineConfig(({ mode }) => {
   const isRemoteBuild = mode === "remote" || process.env.VITE_VS_REMOTE === "1";
   if (isRemoteBuild) process.env.VITE_VS_REMOTE = "1";
+  const trySandboxEntry = join(rootDir, "try-sandbox.html");
+  const hasTrySandbox = isRemoteBuild && existsSync(trySandboxEntry);
 
   return {
     base: isRemoteBuild ? process.env.VITE_BASE_PATH || "./" : "/",
@@ -125,6 +133,16 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: isRemoteBuild ? "dist-remote" : "dist",
       emptyOutDir: true,
+      ...(hasTrySandbox
+        ? {
+            rollupOptions: {
+              input: {
+                index: join(rootDir, "index.html"),
+                "try-sandbox": trySandboxEntry,
+              },
+            },
+          }
+        : {}),
     },
     server: {
       port: 5180,
