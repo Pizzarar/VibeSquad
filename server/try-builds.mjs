@@ -49,9 +49,10 @@ const spoken = ref => {
   return words ? words[0].toUpperCase() + words.slice(1) : ref;
 };
 
-/** Only a web project can be opened here, so a game made in an engine is not offered a build that must fail. */
+/** Web apps and Godot games can be built and opened in the browser here. */
 async function opensInBrowser(project, repoRoot, ref) {
-  return Boolean(getPreviewBuildHook(project)) || (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name));
+  return Boolean(getPreviewBuildHook(project))
+    || (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name) || name === "project.godot");
 }
 
 /** Everything finished so far comes first, then work already started here, then unfinished work, newest first. */
@@ -95,7 +96,12 @@ export async function listTryOptions({ project, repoRoot, home }) {
   });
 }
 
+const PLAIN_ERROR_CODES = new Set(["GODOT_ENGINE_MISSING", "GODOT_TEMPLATE_MISSING", "GODOT_BUILD_FAILED", "BAD_PRESET"]);
+
 function plainFailure(error) {
+  if (PLAIN_ERROR_CODES.has(error?.code) && typeof error?.message === "string" && error.message.trim()) {
+    return error.message;
+  }
   if (error?.code === "BUILD_FAILED") {
     return /timed out/.test(error.message) ? "The build took longer than 10 minutes and was stopped." : "It did not build as a web page.";
   }

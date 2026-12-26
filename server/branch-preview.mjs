@@ -13,6 +13,7 @@ import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteSt
 import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
+import { buildGodotWeb, isGodotProject } from "./try-godot.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import {
   getJudgingSession,
@@ -415,8 +416,9 @@ function waitReady(child, timeoutMs = 10_000) {
   });
 }
 
-/** `vite build` of the branch with a scrubbed env (no inherited secrets; HOME/TMPDIR inside the scratch unit), own process group. */
+/** `vite build` (or Godot web export when `project.godot` is present) with scrubbed env and own process group. */
 async function defaultBuild(cwd, ctx) {
+  if (isGodotProject(cwd)) return buildGodotWeb(cwd, ctx);
   const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);

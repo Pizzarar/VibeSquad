@@ -28,13 +28,47 @@ export function scrubbedEnv(tmpDir) {
 }
 
 /** Run argv (no shell) in its own process group; on timeout (and after exit) the WHOLE group is killed, grandchildren included. */
-export function runGrouped(argv, { cwd, env, timeoutMs }) {
+export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, maxOutputBytes = 64 * 1024 }) {
   return new Promise((ok) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: "ignore", shell: false, detached: process.platform !== "win32" });
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env,
+      stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "ignore",
+      shell: false,
+      detached: process.platform !== "win32",
+    });
     let timedOut = false, done = false;
+    const outChunks = [], errChunks = [];
+    let outBytes = 0, errBytes = 0;
+    if (captureOutput) {
+      child.stdout?.on("data", (chunk) => {
+        if (outBytes >= maxOutputBytes) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const take = buf.subarray(0, maxOutputBytes - outBytes);
+        outChunks.push(take);
+        outBytes += take.length;
+      });
+      child.stderr?.on("data", (chunk) => {
+        if (errBytes >= maxOutputBytes) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const take = buf.subarray(0, maxOutputBytes - errBytes);
+        errChunks.push(take);
+        errBytes += take.length;
+      });
+    }
     const killGroup = () => { try { process.kill(process.platform === "win32" ? child.pid : -child.pid, "SIGKILL"); } catch { /* already gone */ } };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
-    const finish = (code, signal) => { if (done) return; done = true; clearTimeout(timer); killGroup(); ok({ code, signal, timedOut }); };
+    const finish = (code, signal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      killGroup();
+      if (captureOutput) {
+        ok({ code, signal, timedOut, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
+      } else {
+        ok({ code, signal, timedOut });
+      }
+    };
     child.once("error", () => finish(null, null));
     child.once("exit", (code, signal) => finish(code, signal));
   });
