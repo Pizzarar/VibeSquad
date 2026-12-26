@@ -89,3 +89,115 @@ test("A (idea-2980, idea-2981): explicit pin on disabled/off provider or model f
   assert.equal(direct.model, "claude-opus-5-5");
   assert.equal(direct.reason, "explicit");
 });
+
+// ---------------------------------------------------------------------------
+// Group B: Same-family review fallback (idea-3216, 3624, 3625, 3435) + negative tests
+// ---------------------------------------------------------------------------
+test("B (idea-3216): lease-reserved independent family allows same-family fallback below tierA-security, but preserves all hard gates", () => {
+  const claudeCross = { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true };
+  const leasedCodex = { state: (pool) => (pool === "codex" ? { count: 99 } : { count: 0 }) };
+  const freeSlots = { state: () => ({ count: 0 }) };
+  const usage = [open("codex"), ...REVIEW_PEERS.filter((p) => p !== "codex").map(exhausted), exhausted("agy-claude")];
+
+  // Unpinned normal / UX Review / tierA-invariant fall back to binding same-family when codex is lease-reserved.
+  for (const [hint, stakes] of [["Review", "normal"], ["UX Review", "normal"], ["Review", "tierA-invariant"]]) {
+    const role = hint === "Review" ? "review" : "ux-review";
+    const quota = quotaSnapshot(usage, [], { role, stakes, now, ignoreDiskCaps: true });
+    const r = roleSpawnProfile(hint, {
+      ...quota, usageList: usage, now, slots: leasedCodex, stakes, writerFamilies: ["claude"], claudeCross,
+    });
+    assert.equal(r.reviewWaits ?? null, null, `${hint} ${stakes}: ${JSON.stringify(r.reviewWaits)}`);
+    assert.equal(r.route?.provider, "claude", `${hint} ${stakes}`);
+    assert.equal(r.route?.crossLine?.family, "claude", `${hint} ${stakes}`);
+    if (stakes === "tierA-invariant") {
+      assert.notEqual(r.route?.model, "claude-haiku-5-5", "Tier A never lands on weakest line");
+    }
+  }
+
+  // Negative 1: when codex has a free slot, codex reviews (no same-family fallback).
+  const qFree = quotaSnapshot(usage, [], { role: "review", stakes: "normal", now, ignoreDiskCaps: true });
+  const rFree = roleSpawnProfile("Review", {
+    ...qFree, usageList: usage, now, slots: freeSlots, stakes: "normal", writerFamilies: ["claude"], claudeCross,
+  });
+  assert.equal(rFree.route?.provider, "codex");
+  assert.equal(rFree.route?.crossLine, undefined);
+
+  // Negative 2: tierA-security STILL waits (never falls back to same-family).
+  const qSec = quotaSnapshot(usage, [], { role: "review", stakes: "tierA-security", now, ignoreDiskCaps: true });
+  const rSec = roleSpawnProfile("Review", {
+    ...qSec, usageList: usage, now, slots: leasedCodex, stakes: "tierA-security", action: "spawn", writerFamilies: ["claude"], claudeCross,
+  });
+  assert.equal(rSec.profile, null);
+  assert.ok(rSec.reviewWaits);
+  assert.ok(rSec.reviewWaits.reservedOn?.includes("codex"));
+
+  // Negative 3: explicit pin into writer's family is STILL refused while codex is only lease-reserved (eligible family up).
+  const rPin = roleSpawnProfile("Review", {
+    ...qFree, usageList: usage, now, slots: leasedCodex, stakes: "normal",
+    override: { provider: "claude", model: "claude-haiku-5-5" },
+    writerFamilies: ["claude"], claudeCross,
+  });
+  assert.equal(rPin.profile, null);
+  assert.equal(rPin.reviewWaits?.kind, "pinned");
+
+  // Negative 4: unknown writer family STILL waits.
+  const rUnknown = roleSpawnProfile("Review", {
+    ...qFree, usageList: usage, now, slots: leasedCodex, stakes: "normal",
+    writerFamilies: ["claude"], writersUnresolved: true, claudeCross,
+  });
+  assert.equal(rUnknown.profile, null);
+  assert.ok(rUnknown.reviewWaits);
+
+  // Negative 5: mixed writers at tierA-invariant STILL wait.
+  const qInv = quotaSnapshot(usage, [], { role: "review", stakes: "tierA-invariant", now, ignoreDiskCaps: true });
+  const rMixed = roleSpawnProfile("Review", {
+    ...qInv, usageList: usage, now, slots: leasedCodex, stakes: "tierA-invariant",
+    writerFamilies: ["claude", "codex"],
+    crossLines: { claude: claudeCross, codex: { models: [], records: [], modelsKnown: false } },
+  });
+  assert.equal(rMixed.profile, null);
+  assert.ok(rMixed.reviewWaits);
+
+  // Negative 6: Tier A weakest-line pin (Haiku) is STILL refused.
+  const rWeak = roleSpawnProfile("Review", {
+    ...qInv, usageList: usage, now, stakes: "tierA-invariant",
+    override: { provider: "claude", model: "claude-haiku-5-5" },
+    writerFamilies: ["claude"], claudeCross,
+  });
+  assert.equal(rWeak.profile, null);
+  assert.ok(rWeak.reviewWaits);
+});
+
+test("B (idea-3624, idea-3625, idea-3435): manual-only, off, and UX Review with known Claude Sonnet writer fall back to same-family", (t) => {
+  const claudeCross = { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true };
+  const uRestCapped = [open("antigravity-cli"), ...REVIEW_PEERS.filter((p) => p !== "antigravity-cli").map(exhausted), exhausted("agy-claude")];
+
+  // idea-3624: antigravity-cli manual-only, others capped -> same-family at normal, waits at tierA-security.
+  const pManual = makeTmpProfiles(t, { providers: { modes: { "antigravity-cli": "manual-only" } } });
+  const qManual = quotaSnapshot(uRestCapped, [], { role: "review", stakes: "normal", now, ignoreDiskCaps: true, profilesPath: pManual });
+  const rManual = roleSpawnProfile("Review", { ...qManual, usageList: uRestCapped, now, stakes: "normal", writerFamilies: ["claude"], claudeCross, profilesPath: pManual });
+  assert.equal(rManual.reviewWaits ?? null, null);
+  assert.equal(rManual.route?.provider, "claude");
+  assert.equal(rManual.route?.crossLine?.family, "claude");
+
+  const rManualSec = roleSpawnProfile("Review", { ...qManual, usageList: uRestCapped, now, stakes: "tierA-security", action: "spawn", writerFamilies: ["claude"], claudeCross, profilesPath: pManual });
+  assert.equal(rManualSec.profile, null);
+  assert.ok(rManualSec.reviewWaits);
+
+  // idea-3625: all independent peers off -> same-family at normal, waits at tierA-security.
+  const pAllOff = makeTmpProfiles(t, { providers: { modes: Object.fromEntries(REVIEW_PEERS.map((p) => [p, "off"])) } });
+  const uAllOpen = REVIEW_PEERS.map(open);
+  const qAllOff = quotaSnapshot(uAllOpen, [], { role: "review", stakes: "normal", now, ignoreDiskCaps: true, profilesPath: pAllOff });
+  const rAllOff = roleSpawnProfile("Review", { ...qAllOff, usageList: uAllOpen, now, stakes: "normal", writerFamilies: ["claude"], claudeCross, profilesPath: pAllOff });
+  assert.equal(rAllOff.reviewWaits ?? null, null);
+  assert.equal(rAllOff.route?.provider, "claude");
+  assert.equal(rAllOff.route?.crossLine?.family, "claude");
+
+  // idea-3435: UX Review with known Claude Sonnet writer, antigravity-cli + codex capped -> same-family.
+  const uUx = [...UX_PEERS.map(exhausted), exhausted("agy-claude")];
+  const qUx = quotaSnapshot(uUx, [], { role: "ux-review", stakes: "normal", now, ignoreDiskCaps: true });
+  const rUx = roleSpawnProfile("UX Review", { ...qUx, usageList: uUx, now, stakes: "normal", writerFamilies: ["claude"], claudeCross });
+  assert.equal(rUx.reviewWaits ?? null, null);
+  assert.equal(rUx.route?.provider, "claude");
+  assert.equal(rUx.route?.crossLine?.family, "claude");
+});

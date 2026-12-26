@@ -521,9 +521,10 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       let refused = "";
       let refusedFamily = "";
       // U4: the writer families the rule lets review themselves (review lines + an own provider), writer order.
+      const reserved = !explicit && Array.isArray(reviewWaits.reservedOn) ? reviewWaits.reservedOn : [];
       for (const { family } of rule.self) {
         if (!lineData[family]) continue;
-        const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });
+        const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });
         if (cross?.refused) {
           if (!refused) [refused, refusedFamily] = [cross.refused, family];
         } else if (cross) {
@@ -668,7 +669,7 @@ function pairRoute({ pair, writers, writersUnresolved = false, stakes, roleTier,
  * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
  * @returns {any} the route, or null; a refused pin returns { refused: <crossLineVerdict reason> }
  */
-function crossLineRoute({ family, data, chain, writers, writersUnresolved = false, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered = () => false }) {
+function crossLineRoute({ family, data, chain, writers, writersUnresolved = false, caps, reserved = [], stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered = () => false }) {
   const pre = {
     family,
     writers,
@@ -679,6 +680,7 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     writerModelsKnown: data.modelsKnown === true,
     caps: caps.filter(c => !isModelCap(c)),
     disabled: base.reviewDisabled,
+    reserved,
     stakes,
     // idea-3379/3369: judge "every independent family is capped" for this role on the live ladder and routing modes.
     role: found.key,

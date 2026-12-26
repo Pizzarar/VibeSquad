@@ -1156,7 +1156,7 @@ function capRouteFamilies(caps) {
  * family is unknown (it may be any family, any line): never a grant.
  * @param {{waived?: boolean, family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function crossLineBlocker({ waived = false, family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), stakes = "", role, chain, ladder, routingModes } = {}) {
+export function crossLineBlocker({ waived = false, family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), reserved = [], stakes = "", role, chain, ladder, routingModes } = {}) {
   const fam = canonicalFamily(family);
   if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
   if (writersUnresolved) return "writer-family-unknown";
@@ -1166,9 +1166,12 @@ export function crossLineBlocker({ waived = false, family = "", writers = [], wr
   // single-family scope takes the binding same-family review (normal stakes keep the B3 cross-line rule for mixed writers).
   if (normalizeStakes(stakes) === "tierA-invariant" && new Set(writers.map((w) => canonicalFamily(w) || w)).size > 1) return "mixed-writers";
   const capped = capRouteFamilies(caps);
+  const reservedSet = new Set(Array.isArray(reserved) ? reserved : []);
   // idea-3379/3369: only routes with an active rung for this role and tier count as an independent reviewer that is up.
+  // idea-3216: for unpinned non-tierA-security reviews, a lease-reserved peer (at headroom limit) is not currently up.
   const scope = { ...(role ? { role } : {}), ...(chain ? { chain } : {}), ...(ladder ? { ladder } : {}), ...(routingModes ? { routingModes } : {}) };
-  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid", scope).filter((f) => !disabled.has(f) && !capped.has(f));
+  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid", scope)
+    .filter((f) => !disabled.has(f) && !capped.has(f) && !reservedSet.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
   return "";
 }
