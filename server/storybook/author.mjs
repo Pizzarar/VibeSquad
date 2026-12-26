@@ -503,9 +503,59 @@ export const CODE_SCAN_LIMITS = Object.freeze({
 });
 
 function isInsideRealRoot(realRoot, candidateReal) {
-  if (candidateReal === realRoot) return true;
-  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
-  return candidateReal.startsWith(prefix);
+  const normRoot = process.platform === "win32" ? String(realRoot).toLowerCase() : String(realRoot);
+  const normCand = process.platform === "win32" ? String(candidateReal).toLowerCase() : String(candidateReal);
+  if (normCand === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normCand.startsWith(prefix);
+}
+
+function sameStatId(a, b) {
+  return Boolean(a && b && a.dev === b.dev && a.ino === b.ino);
+}
+
+function verifyRootIntact(realRoot, rootStat) {
+  let curReal;
+  let curStat;
+  try {
+    curReal = fs.realpathSync.native(realRoot);
+    curStat = fs.lstatSync(curReal, { bigint: true });
+  } catch {
+    return false;
+  }
+  return sameReal(curReal, realRoot) && curStat.isDirectory() && sameStatId(rootStat, curStat);
+}
+
+/**
+ * Confirm an already-opened fd still resolves strictly inside the review copy root
+ * (defending against parent-dir symlink swaps, root swaps, and swap-and-swap-back races).
+ * Returns "ok", "changed" (single file replaced/vanished), or "escape" (root/path escape).
+ */
+function verifyOpenedFileConfined(realRoot, rootStat, abs, preLst, fdStat, fd) {
+  if (!verifyRootIntact(realRoot, rootStat)) return "escape";
+  let postReal;
+  let postLst;
+  try {
+    postReal = fs.realpathSync.native(abs);
+    postLst = fs.lstatSync(postReal, { bigint: true });
+  } catch {
+    return "changed";
+  }
+  if (!isInsideRealRoot(realRoot, postReal) || !sameReal(postReal, abs)) return "escape";
+  if (process.platform === "linux") {
+    let fdPath;
+    try {
+      fdPath = fs.readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+      // Only treat /proc/self/fd read failure as non-fatal when /proc/self/fd itself is absent.
+      return fs.existsSync("/proc/self/fd") ? "changed" : "ok";
+    }
+    if (!isInsideRealRoot(realRoot, fdPath)) return "escape";
+    if (!sameReal(fdPath, abs)) return "changed";
+  }
+  if (!sameStatId(preLst, fdStat)) return "changed";
+  if (postLst.isSymbolicLink() || !postLst.isFile() || !sameStatId(fdStat, postLst)) return "changed";
+  return "ok";
 }
 
 function readBoundedRegularFd(fd, maxBytes) {
@@ -571,9 +621,15 @@ export async function scanCodeReferences(wt, token, {
   if (typeof token !== "string" || !token) return res;
   const checkMaybe = typeof maybeToken === "string" && maybeToken.length > 0 && maybeToken !== token;
   let realRoot;
+  let rootStat;
   try {
     realRoot = fs.realpathSync.native(path.resolve(wt));
+    rootStat = fs.lstatSync(realRoot, { bigint: true });
   } catch {
+    res.incomplete = true;
+    return res;
+  }
+  if (!rootStat.isDirectory()) {
     res.incomplete = true;
     return res;
   }
@@ -592,15 +648,21 @@ export async function scanCodeReferences(wt, token, {
     const relDir = stack.pop();
     const absDir = relDir ? path.join(realRoot, relDir) : realRoot;
     let dirReal;
+    let dirStat;
     try {
       dirReal = fs.realpathSync.native(absDir);
+      dirStat = fs.lstatSync(dirReal, { bigint: true });
     } catch {
       res.incomplete = true;
       continue;
     }
-    if (!isInsideRealRoot(realRoot, dirReal) || dirReal !== absDir) {
+    if (!isInsideRealRoot(realRoot, dirReal) || !sameReal(dirReal, absDir) || !dirStat.isDirectory()) {
       res.incomplete = true;
       continue;
+    }
+    if (relDir === "" && !sameStatId(rootStat, dirStat)) {
+      res.incomplete = true;
+      return res;
     }
     let entries;
     try {
@@ -622,12 +684,16 @@ export async function scanCodeReferences(wt, token, {
           res.incomplete = true;
           return res;
         }
+        if (!verifyRootIntact(realRoot, rootStat)) {
+          res.incomplete = true;
+          return res;
+        }
       }
       const rel = relDir ? `${relDir}/${name}` : name;
       const abs = path.join(dirReal, name);
       let lst;
       try {
-        lst = fs.lstatSync(abs);
+        lst = fs.lstatSync(abs, { bigint: true });
       } catch {
         res.incomplete = true;
         continue;
@@ -645,33 +711,43 @@ export async function scanCodeReferences(wt, token, {
         res.incomplete = true;
         return res;
       }
-      if (lst.size > maxFileBytes || bytesScanned + lst.size > maxTotalBytes) {
+      if (lst.size > BigInt(maxFileBytes) || BigInt(bytesScanned) + lst.size > BigInt(maxTotalBytes)) {
         res.incomplete = true;
         continue;
       }
       const remainingBudget = Math.min(maxFileBytes, maxTotalBytes - bytesScanned);
       let fd = null;
       let readOut = null;
+      let escapeDetected = false;
       try {
         fd = fs.openSync(abs, OPEN_NOFOLLOW_NONBLOCK);
-        const st = fs.fstatSync(fd);
+        const st = fs.fstatSync(fd, { bigint: true });
         if (!st.isFile()) {
           // Swapped to non-regular file (FIFO, dir, device, etc.) between lstat and open.
           res.incomplete = true;
-          continue;
+        } else {
+          const confined = verifyOpenedFileConfined(realRoot, rootStat, abs, lst, st, fd);
+          if (confined !== "ok") {
+            res.incomplete = true;
+            escapeDetected = confined === "escape";
+          } else if (st.size > BigInt(maxFileBytes) || st.size > BigInt(remainingBudget)) {
+            res.incomplete = true;
+          } else {
+            readOut = readBoundedRegularFd(fd, remainingBudget);
+          }
         }
-        if (st.size > maxFileBytes || st.size > remainingBudget) {
-          res.incomplete = true;
-          continue;
-        }
-        readOut = readBoundedRegularFd(fd, remainingBudget);
       } catch {
         res.incomplete = true;
-        continue;
       } finally {
         if (fd !== null) {
           try { fs.closeSync(fd); } catch { /* ignore */ }
         }
+      }
+      if (escapeDetected) {
+        return res;
+      }
+      if (!readOut) {
+        continue;
       }
       if (readOut.exceeded) {
         res.incomplete = true;
@@ -695,6 +771,9 @@ export async function scanCodeReferences(wt, token, {
         }
       }
     }
+  }
+  if (!verifyRootIntact(realRoot, rootStat)) {
+    res.incomplete = true;
   }
   return res;
 }
