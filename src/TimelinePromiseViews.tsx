@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
 import { ImageLightbox } from "./ImageLightbox";
@@ -18,6 +19,7 @@ import {
   countWorkingParts,
   defaultSelectedPartId,
   donutUsesListLabels,
+  filterPromises,
   formatEasternClockWithSeconds,
   formatEasternTime,
   formatPartsCount,
@@ -544,6 +546,69 @@ function DonutPromiseNav({
   onPickPromise: (id: string) => void;
   workingUnavailable?: boolean;
 }) {
+  const [query, setQuery] = useState("");
+  const [focusedId, setFocusedId] = useState<string | null>(activePromiseId);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const filtered = useMemo(() => filterPromises(promises, query), [promises, query]);
+  const isFiltered = query.trim().length > 0;
+
+  useEffect(() => {
+    setFocusedId(activePromiseId);
+  }, [activePromiseId]);
+
+  const tabStopId = useMemo(() => {
+    if (!filtered.length) return null;
+    if (focusedId && filtered.some((p) => p.id === focusedId)) return focusedId;
+    if (filtered.some((p) => p.id === activePromiseId)) return activePromiseId;
+    return filtered[0].id;
+  }, [filtered, focusedId, activePromiseId]);
+
+  const focusRowAt = useCallback((idx: number) => {
+    const target = filtered[idx];
+    const el = rowRefs.current[idx];
+    if (!target || !el) return;
+    setFocusedId(target.id);
+    el.focus();
+    el.scrollIntoView?.({ block: "nearest" });
+  }, [filtered]);
+
+  const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape" && query) {
+      e.preventDefault();
+      e.stopPropagation();
+      setQuery("");
+    } else if (e.key === "ArrowDown" && filtered.length > 0) {
+      e.preventDefault();
+      focusRowAt(0);
+    }
+  };
+
+  const handleListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const count = filtered.length;
+    if (!count) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const activeEl = document.activeElement;
+    let currentIdx = rowRefs.current.findIndex((el) => el === activeEl);
+    if (currentIdx < 0) {
+      currentIdx = tabStopId ? filtered.findIndex((p) => p.id === tabStopId) : 0;
+    }
+    if (e.key === "ArrowDown") {
+      focusRowAt((currentIdx + 1) % count);
+    } else if (e.key === "ArrowUp") {
+      focusRowAt(currentIdx <= 0 ? count - 1 : currentIdx - 1);
+    } else if (e.key === "Home") {
+      focusRowAt(0);
+    } else if (e.key === "End") {
+      focusRowAt(count - 1);
+    }
+  };
+
+  const showWorkingSortFallbackNote = workingUnavailable && sortMode === "working";
+  const countHeading = isFiltered ? `Promises (${filtered.length} of ${promises.length})` : `Promises (${promises.length})`;
+
   return (
     <nav
       className="pv-donut-promises"
@@ -551,7 +616,7 @@ function DonutPromiseNav({
       data-testid="pv-donut-promises"
     >
       <div className="pv-donut-promises-head">
-        <h2 className="mock-px pv-donut-promises-title">Promises ({promises.length})</h2>
+        <h2 className="mock-px pv-donut-promises-title">{countHeading}</h2>
         <label className="pv-donut-sort-wrap">
           <span className="pv-donut-sort-label">Sort</span>
           <select
@@ -569,48 +634,116 @@ function DonutPromiseNav({
           </select>
         </label>
       </div>
-      <div className="pv-donut-promises-scroll" data-testid="pv-donut-promises-scroll">
-        {promises.map((p) => {
-          const isCurrent = p.id === activePromiseId;
-          const { ready, total } = countReadyParts(p.parts);
-          const working = !workingUnavailable && countWorkingParts(p.parts) > 0;
-          const summary = promiseSummaryLine(p, workingUnavailable);
-          return (
+      <div className="pv-donut-search-bar">
+        <div className="pv-donut-search-wrap">
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="pv-donut-search-input"
+            data-testid="pv-donut-search"
+            aria-label="Filter promises"
+            placeholder="Search promises…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleSearchKeyDown}
+          />
+          {query && (
             <button
-              key={p.id}
               type="button"
-              className="pv-promise-nav-row"
-              data-testid={`pv-donut-promise-${p.id}`}
-              data-active={isCurrent || undefined}
-              data-working={working || undefined}
-              data-all-ready={(total > 0 && ready === total) || undefined}
-              aria-current={isCurrent ? "true" : undefined}
-              onClick={() => onPickPromise(p.id)}
+              className="pv-donut-search-clear"
+              data-testid="pv-donut-search-clear"
+              aria-label="Clear search"
+              title="Clear search"
+              onClick={() => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              }}
             >
-              <span className="pv-promise-nav-top">
-                <span className="pv-promise-nav-title">{p.title}</span>
-                <span className="pv-promise-nav-count">{formatPartsCount(p.parts)}</span>
-              </span>
-              <span className="pv-promise-nav-bar" aria-hidden="true">
-                {p.parts.length > 0 ? (
-                  p.parts.map((part) => (
-                    <i
-                      key={part.id}
-                      className="pv-promise-nav-seg"
-                      data-ready={part.ready || undefined}
-                      data-working={(!workingUnavailable && part.working.length > 0) || undefined}
-                    />
-                  ))
-                ) : (
-                  <i className="pv-promise-nav-seg pv-promise-nav-seg-empty" />
-                )}
-              </span>
-              <span className="pv-promise-nav-sub" title={summary}>
-                {summary}
-              </span>
+              ×
             </button>
-          );
-        })}
+          )}
+        </div>
+        {showWorkingSortFallbackNote && (
+          <p
+            className="pv-donut-sort-note"
+            data-testid="pv-donut-sort-note"
+            role="status"
+          >
+            Workers unavailable — showing our order
+          </p>
+        )}
+      </div>
+      <div
+        className="pv-donut-promises-scroll"
+        data-testid="pv-donut-promises-scroll"
+        onKeyDown={handleListKeyDown}
+      >
+        {filtered.length === 0 ? (
+          <div className="pv-donut-search-empty" data-testid="pv-donut-search-empty" role="status">
+            <span>No promises match &ldquo;{query.trim()}&rdquo;</span>
+            <button
+              type="button"
+              className="pv-donut-search-empty-btn"
+              onClick={() => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              }}
+            >
+              Clear search
+            </button>
+          </div>
+        ) : (
+          filtered.map((p, idx) => {
+            const isCurrent = p.id === activePromiseId;
+            const { ready, total } = countReadyParts(p.parts);
+            const working = !workingUnavailable && countWorkingParts(p.parts) > 0;
+            const summary = promiseSummaryLine(p, workingUnavailable);
+            const countText = formatPartsCount(p.parts);
+            const rowTitle = `${p.title} (${countText}) — ${summary}`;
+            return (
+              <button
+                key={p.id}
+                ref={(el) => { rowRefs.current[idx] = el; }}
+                type="button"
+                className="pv-promise-nav-row"
+                data-testid={`pv-donut-promise-${p.id}`}
+                data-active={isCurrent || undefined}
+                data-working={working || undefined}
+                data-all-ready={(total > 0 && ready === total) || undefined}
+                aria-current={isCurrent ? "true" : undefined}
+                tabIndex={p.id === tabStopId ? 0 : -1}
+                title={rowTitle}
+                onFocus={() => setFocusedId(p.id)}
+                onClick={() => {
+                  setFocusedId(p.id);
+                  onPickPromise(p.id);
+                }}
+              >
+                <span className="pv-promise-nav-top">
+                  <span className="pv-promise-nav-title" title={p.title}>{p.title}</span>
+                  <span className="pv-promise-nav-count">{countText}</span>
+                </span>
+                <span className="pv-promise-nav-bar" aria-hidden="true">
+                  {p.parts.length > 0 ? (
+                    p.parts.map((part) => (
+                      <i
+                        key={part.id}
+                        className="pv-promise-nav-seg"
+                        data-ready={part.ready || undefined}
+                        data-working={(!workingUnavailable && Array.isArray(part.working) && part.working.length > 0) || undefined}
+                      />
+                    ))
+                  ) : (
+                    <i className="pv-promise-nav-seg pv-promise-nav-seg-empty" />
+                  )}
+                </span>
+                <span className="pv-promise-nav-sub" title={summary}>
+                  {summary}
+                </span>
+              </button>
+            );
+          })
+        )}
       </div>
     </nav>
   );
@@ -2232,7 +2365,10 @@ export function TimelinePromiseView({
     setSortMode(next);
     writePromiseSortMode(typeof localStorage !== "undefined" ? localStorage : null, next);
   }, []);
-  const sortedPromises = useMemo(() => sortPromises(promises, sortMode), [promises, sortMode]);
+  const sortedPromises = useMemo(
+    () => sortPromises(promises, sortMode, { workingUnavailable }),
+    [promises, sortMode, workingUnavailable],
+  );
   const [activePromiseId, setActivePromiseId] = useState<string | null>(() => promises[0]?.id ?? null);
   const activePromise = useMemo(
     () => promises.find((p) => p.id === activePromiseId) ?? promises[0] ?? null,

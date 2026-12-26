@@ -3499,3 +3499,218 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
     assert.deepEqual(failures, [], `Donut promise nav checks failed:\n${failures.join("\n")}`);
   });
 });
+
+test("Donut list search, one-line short-window rows, hover titles, arrow keys, working-unavailable sort fallback, and tall Map drawer preview cap", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const threePayload = makeThreePromisesPayload();
+    const longTitlePayload = {
+      promises: threePayload.promises.map((p, idx) =>
+        idx === 0
+          ? { ...p, title: "A very long promise title that truncates cleanly in narrow sidebars and reveals fully on hover" }
+          : p,
+      ),
+    };
+
+    // 1. Search, full hover titles, arrow-key roving focus (Enter & Space), and one-line rows at 1366x768
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1366, height: 768 }, colorScheme: "dark" },
+        initScript: makeInitScript(`
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
+        `),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: longTitlePayload })),
+        url,
+      });
+      await page.getByTestId("pv-donut-promises").waitFor({ state: "visible", timeout: 20_000 });
+      await page.evaluate(() => document.fonts?.ready);
+      await page.waitForTimeout(100);
+
+      // One-line rows & full hover titles on short window (1366x768)
+      const rowMetrics = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".pv-promise-nav-row")];
+        return rows.map((row) => {
+          const titleEl = row.querySelector(".pv-promise-nav-title");
+          const subEl = row.querySelector(".pv-promise-nav-sub");
+          return {
+            height: Math.round(row.getBoundingClientRect().height),
+            titleAttr: titleEl?.getAttribute("title") ?? "",
+            rowTitleAttr: row.getAttribute("title") ?? "",
+            subDisplay: subEl ? getComputedStyle(subEl).display : "",
+            tabIndex: row.getAttribute("tabindex"),
+          };
+        });
+      });
+      assert.equal(rowMetrics.length, 3);
+      for (const rm of rowMetrics) {
+        assert.ok(rm.height <= 32, `expected one-line row <= 32px at 1366x768, got ${rm.height}px`);
+        assert.equal(rm.subDisplay, "none", "subtitle line must be hidden on short windows");
+        assert.ok(rm.titleAttr.length > 0, "title span must have hover title attribute");
+        assert.ok(rm.rowTitleAttr.includes(rm.titleAttr), "row button title must include full promise title");
+      }
+      assert.equal(rowMetrics[0].titleAttr, longTitlePayload.promises[0].title);
+      assert.equal(rowMetrics.filter((r) => r.tabIndex === "0").length, 1, "roving tabIndex should expose exactly one tab stop");
+
+      // Search filters rows, shows empty state, Escape clears, ArrowDown jumps into list
+      const search = page.getByTestId("pv-donut-search");
+      await search.fill("release");
+      assert.equal(await page.locator(".pv-promise-nav-row").count(), 1);
+      assert.match(await page.locator(".pv-donut-promises-title").innerText(), /1 of 3/);
+      await search.fill("zzzz-no-match");
+      await page.getByTestId("pv-donut-search-empty").waitFor({ state: "visible" });
+      await search.press("Escape");
+      assert.equal(await search.inputValue(), "");
+      assert.equal(await page.locator(".pv-promise-nav-row").count(), 3);
+
+      // Clear button also resets
+      await search.fill("chat");
+      assert.equal(await page.locator(".pv-promise-nav-row").count(), 1);
+      await page.getByTestId("pv-donut-search-clear").click();
+      assert.equal(await search.inputValue(), "");
+      assert.equal(await page.locator(".pv-promise-nav-row").count(), 3);
+
+      // Arrow keys move focus with wrapping and Home/End without auto-selecting; Enter/Space activate
+      await search.press("ArrowDown");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-ui-complete");
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-chat-solid");
+      // Active promise did not change on arrow move
+      assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
+      await page.keyboard.press("End");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-release-ready");
+      await page.keyboard.press("ArrowDown"); // wraps to first
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-ui-complete");
+      await page.keyboard.press("ArrowUp"); // wraps to last
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-release-ready");
+      await page.keyboard.press("Home");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-donut-promise-ui-complete");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Space");
+      assert.equal(await page.getByTestId("pv-donut-promise-chat-solid").getAttribute("aria-current"), "true");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      assert.equal(await page.getByTestId("pv-donut-promise-release-ready").getAttribute("aria-current"), "true");
+
+      await context.close();
+    }
+
+    // 2. "Being worked on" sort when workingUnavailable=true falls back deterministically to Our order and shows status note
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(`
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.setItem(${JSON.stringify(PROMISE_SORT_KEY)}, "working");
+        `),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: { ...threePayload, workingUnavailable: true } })),
+        url,
+      });
+      await page.getByTestId("pv-donut-promises").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-donut-sort").inputValue(), "working");
+      await page.getByTestId("pv-donut-sort-note").waitFor({ state: "visible" });
+      assert.match(await page.getByTestId("pv-donut-sort-note").innerText(), /Workers unavailable/i);
+      const orderIds = await page.evaluate(() =>
+        [...document.querySelectorAll(".pv-promise-nav-row")].map((el) => el.getAttribute("data-testid")),
+      );
+      // Should stay in Our order (not promote chat-solid's stale 2 workers above ui-complete)
+      assert.deepEqual(orderIds, [
+        "pv-donut-promise-ui-complete",
+        "pv-donut-promise-chat-solid",
+        "pv-donut-promise-release-ready",
+      ]);
+      await context.close();
+    }
+
+    // 3. Very tall portrait image (400x1600, 1:4) is capped inside Map drawer (desktop 1440x900 and phone 390x844)
+    {
+      const tallSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="1600"><rect width="400" height="1600" fill="#4f46e5"/><text x="200" y="800" fill="#fff" font-size="36" text-anchor="middle">TALL</text></svg>`;
+      const tallPayload = {
+        promises: [
+          {
+            ...threePayload.promises[0],
+            parts: [
+              {
+                ...threePayload.promises[0].parts[0],
+                id: "tall-shot",
+                title: "Tall shot",
+                image: "/ui/promise/tall-400x1600.svg",
+                ready: false,
+                working: [],
+              },
+              ...threePayload.promises[0].parts.slice(1),
+            ],
+          },
+        ],
+      };
+
+      // Desktop 1440x900
+      {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+          routeHandlers: [
+            ["**/ui/promise/tall-400x1600.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: tallSvg })],
+            ...makeRoutes((r) => r.fulfill({ json: tallPayload })),
+          ],
+          url,
+        });
+        await page.getByTestId("pv-map-part-tall-shot").click();
+        await page.getByTestId("pv-map-drawer").waitFor({ state: "visible", timeout: 20_000 });
+        await page.waitForFunction(() => {
+          const img = document.querySelector(".pv-map-drawer .pv-thumb-lg img:not(.pv-worker-sprite)");
+          return img && img.complete && img.naturalHeight === 1600;
+        });
+        await page.waitForTimeout(100);
+        const m = await page.evaluate(() => {
+          const thumb = document.querySelector(".pv-map-drawer .pv-thumb-lg");
+          const drawer = document.querySelector(".pv-map-drawer");
+          const tr = thumb?.getBoundingClientRect();
+          const dr = drawer?.getBoundingClientRect();
+          return {
+            thumbW: tr ? Math.round(tr.width) : 0,
+            thumbH: tr ? Math.round(tr.height) : 0,
+            drawerH: dr ? Math.round(dr.height) : 0,
+          };
+        });
+        assert.ok(m.thumbH > 0 && m.thumbH <= 324, `desktop Map drawer tall picture must be capped <= 324px, got ${m.thumbH}px`);
+        assert.ok(m.thumbW > 0 && m.thumbW <= 90, `desktop Map drawer tall picture should preserve ~1:4 ratio (got ${m.thumbW}x${m.thumbH})`);
+        await context.close();
+      }
+
+      // Phone 390x844
+      {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "dark" },
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+          routeHandlers: [
+            ["**/ui/promise/tall-400x1600.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: tallSvg })],
+            ...makeRoutes((r) => r.fulfill({ json: tallPayload })),
+          ],
+          url: `${baseUrl}/?team=vibesquad`,
+        });
+        const tlTab = page.locator("#shell-v2-phone-tab-timeline");
+        await tlTab.waitFor({ state: "visible", timeout: 20_000 });
+        await tlTab.tap();
+        await page.getByTestId("pv-switch-map").tap();
+        await page.getByTestId("pv-map-part-tall-shot").tap();
+        await page.getByTestId("pv-map-drawer").waitFor({ state: "visible", timeout: 20_000 });
+        await page.waitForFunction(() => {
+          const img = document.querySelector(".pv-map-drawer .pv-thumb-lg img:not(.pv-worker-sprite)");
+          return img && img.complete && img.naturalHeight === 1600;
+        });
+        await page.waitForTimeout(100);
+        const m = await page.evaluate(() => {
+          const tr = document.querySelector(".pv-map-drawer .pv-thumb-lg")?.getBoundingClientRect();
+          return {
+            thumbW: tr ? Math.round(tr.width) : 0,
+            thumbH: tr ? Math.round(tr.height) : 0,
+          };
+        });
+        assert.ok(m.thumbH > 0 && m.thumbH <= 304, `phone Map drawer tall picture must be capped <= 304px, got ${m.thumbH}px`);
+        assert.ok(m.thumbW > 0 && m.thumbW <= 85, `phone Map drawer tall picture should preserve ~1:4 ratio (got ${m.thumbW}x${m.thumbH})`);
+        await context.close();
+      }
+    }
+  });
+});
