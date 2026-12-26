@@ -516,12 +516,20 @@ test("index long poll delivers graph and lint after a burst of edits", async () 
   assert.equal((await call("index?since=" + seq)).seq, update.seq);
 });
 
-test("a gitdir pointer resolves reads and dismissals to the main checkout", async () => {
+test("a linked worktree gitdir pointer resolves reads and dismissals to the main checkout", async () => {
   const { call, repo, studio } = fixture("pointer");
   const pointer = path.join(root, "pointer-checkout");
+  const meta = path.join(repo, ".git", "worktrees", "pointer-checkout");
   fs.mkdirSync(pointer);
+  // A bare gitdir pointer straight to another repo's .git is refused by inspectGitDir.
   fs.writeFileSync(path.join(pointer, ".git"), "gitdir: " + path.join(repo, ".git") + "\n");
   teams.find(team => team.id === "pointer").paths = [pointer];
+  await call("index", 404);
+  // A genuine linked worktree (worktrees/<name>, commondir, and back-pointer gitdir) resolves to the main checkout.
+  fs.mkdirSync(meta, { recursive: true });
+  fs.writeFileSync(path.join(meta, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(meta, "gitdir"), path.join(pointer, ".git") + "\n");
+  fs.writeFileSync(path.join(pointer, ".git"), "gitdir: " + meta + "\n");
   const { findings } = await call("index");
   const { id } = findings.find(f => f.rule === "NAR002");
   await call("dismiss", 200, owner, { id, reason: "intended" });
@@ -682,13 +690,14 @@ test("concurrent dismissals keep every record and publish no partial or temporar
 
 test("Studio requests spawn no git and still surface working-tree edits", async () => {
   const { call, repo, studio } = fixture("nogit");
-  // A linked worktree: `.git` file -> <main>/.git/worktrees/wt with a commondir pointer.
+  // A linked worktree: `.git` file -> <main>/.git/worktrees/wt with commondir and gitdir back-pointer.
   const linked = path.join(root, "nogit-linked");
   const meta = path.join(repo, ".git", "worktrees", "wt");
   fs.mkdirSync(meta, { recursive: true });
   fs.writeFileSync(path.join(meta, "commondir"), "../..\n");
   fs.mkdirSync(linked);
   fs.writeFileSync(path.join(linked, ".git"), "gitdir: " + meta + "\n");
+  fs.writeFileSync(path.join(meta, "gitdir"), path.join(linked, ".git") + "\n");
   teams.find(team => team.id === "nogit").paths = [linked];
   const path_ = process.env.PATH;
   process.env.PATH = path.join(root, "no-such-bin");
