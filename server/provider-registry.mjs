@@ -961,6 +961,13 @@ export const ROUTE_POOLS = deepFreeze({
 
 export const HOSTED_POOLS = deepFreeze(Object.entries(ROUTE_POOLS).filter(([, pool]) => pool.direct));
 
+/**
+ * Flat-rate subscription pools whose last few percent (up to, not including, 100%) may be used by explicit opt-in
+ * (conferences and Council Ask only). Shared/metered/API-key routes (opencode-go, opencode-xai, deepseek, opencode-qwen,
+ * opencode-llama, custom providers) are intentionally excluded so they can never overflow into paid usage.
+ */
+export const CONFERENCE_LAST_QUOTA_FAMILIES = Object.freeze(new Set(["claude", "codex", "antigravity-cli", AGY_CLAUDE_FAMILY, GROK_SUB_POOL]));
+
 // Pool keys precede provider IDs and lineage aliases in a quota fault's scope.
 export function quotaMatcherFamilies(matcher) {
   return Object.freeze([...new Set(

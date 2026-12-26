@@ -90,6 +90,44 @@ export function unavailableGroups(seats: readonly TraySeat[]): { reason: string;
   return [...groups].map(([reason, names]) => ({ reason, names })).sort((a, b) => b.names.length - a.names.length);
 }
 
+const UNPROBED_MODEL_RE = /not covered by the tools-off probe/i;
+const isUnprobedReason = (reason?: string) => UNPROBED_MODEL_RE.test(reason ?? "");
+const familyLabelOf = (family: string): string | undefined =>
+  Object.hasOwn(MODEL_FAMILIES, family) ? MODEL_FAMILIES[family].label : undefined;
+
+/**
+ * Filter unavailable seats for the conference pickers:
+ * - Leave out models never set up for conferences ("not covered by the tools-off probe") when another model of the
+ *   same family can join (is available or pending).
+ * - Keep showing models blocked for a reason that can change (usage, sign-in, switched off, app check, etc.).
+ * - If no model of a family can join and it only has unprobed models, show one line for that family with its reason.
+ * - Never drop a seat that is already in the lineup.
+ */
+export function visibleUnavailableSeats(
+  allSeats: readonly TraySeat[],
+  lineup: readonly Pick<Seat, "provider" | "model">[] = [],
+): TraySeat[] {
+  const seatKey = (s: Pick<Seat, "provider" | "model">) => `${s.provider}/${s.model}`;
+  const inLineup = new Set(lineup.map(seatKey));
+  const joinableFamilies = new Set(allSeats.filter(s => s.available || s.pending).map(s => s.family));
+  const unavailable = allSeats.filter(s => !s.available && !s.pending);
+  const changeableFamilies = new Set(unavailable.filter(s => !isUnprobedReason(s.reason)).map(s => s.family));
+  const shownUnprobedFamilies = new Set<string>();
+  const out: TraySeat[] = [];
+  for (const seat of unavailable) {
+    if (inLineup.has(seatKey(seat)) || !isUnprobedReason(seat.reason)) {
+      out.push(seat);
+      continue;
+    }
+    if (joinableFamilies.has(seat.family) || changeableFamilies.has(seat.family)) continue;
+    if (shownUnprobedFamilies.has(seat.family)) continue;
+    shownUnprobedFamilies.add(seat.family);
+    const label = familyLabelOf(seat.family);
+    out.push(label ? { ...seat, label } : seat);
+  }
+  return out;
+}
+
 /** The one line that stands in for every model that cannot answer. */
 export function unavailableLine(seats: readonly TraySeat[]): string {
   const groups = unavailableGroups(seats);

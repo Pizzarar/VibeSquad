@@ -315,7 +315,8 @@ function defaultRunGuest(args) {
 /** Null only when the registry proves this seat is available and has an image transport right now
  * (findSeat derives both from guestSeats / getGuestImageSpec on every call); otherwise the skip reason. */
 function liveImageSkip(seat, opts) {
-  const capOpts = opts.baseHome && !opts.capOpts?.baseHome ? { ...opts.capOpts, baseHome: opts.baseHome } : opts.capOpts;
+  const base = council.withLastQuota(opts.capOpts);
+  const capOpts = opts.baseHome && !base.baseHome ? { ...base, baseHome: opts.baseHome } : base;
   const live = council.findSeat(seat, capOpts);
   return live?.available !== true ? "seat-unavailable" : live.images === true ? null : "unsupported";
 }
@@ -345,10 +346,11 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
       signal.addEventListener("abort", onAbort, { once: true });
     });
     const run = opts.runGuest ?? defaultRunGuest;
+    const capOpts = council.withLastQuota(opts.capOpts);
     // L2: images go only to a seat the registry still proves image-capable (getGuestImageSpec, re-read now).
     // Anything else (Grok/acp, http, a cli seat without an image canary) is refused here, before any spawn.
     if (images && !liveImageSeat(seat, opts)) result = { ok: false, dispatched: false, imagesRefused: true, error: council.NO_IMAGES_REASON, ms: 0 };
-    else result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts: opts.capOpts, teamId: squad, laneId: squad, ...(images && { images }) })]);
+    else result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts, teamId: squad, laneId: squad, ...(images && { images }) })]);
   } catch (e) {
     result = { ok: false, error: String(e?.message ?? e) };
   } finally {
@@ -365,7 +367,12 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
     seatIndex, seat, toolsAllowed: seat.toolsAllowed, status, text: council.enforceGuestOutputCeiling(block.text),
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
-  if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
+  if (status === "error") {
+    reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
+    if (council.recordGuestQuotaRefusal(seat, reply.error, { capOpts: council.withLastQuota(opts.capOpts), baseHome: opts.baseHome })) {
+      reply.quotaExhausted = true;
+    }
+  }
   if (images) reply.images = replyImages(result, images.length);
   return { reply, slate: block.slate, usageRecorded: result?.usageRecorded };
 }
@@ -439,12 +446,13 @@ export function createConferenceRoom(opts = {}) {
   }
   async function create(input) {
     // The lineup check reads the cached guest CLI version verdict: wait for a cold probe instead of refusing as "checking".
-    await council.warmGuestSeats(opts.capOpts);
+    const capOpts = council.withLastQuota(opts.capOpts);
+    await council.warmGuestSeats(capOpts);
     const room = {
       id: randomUUID(), squad: required(input.squad, "squad", 128), title: "Conference",
       archived: false, slate: "", slateFlagged: false, rounds: [], docs: [], pendingImages: [], createdAt: timestamp(),
     };
-    edit(room, input, opts.capOpts);
+    edit(room, input, capOpts);
     room.docs = launchDocs(input, room.squad, opts.resolveSquadRoot);
     let evicted;
     const created = await write(rooms => {
@@ -464,13 +472,14 @@ export function createConferenceRoom(opts = {}) {
     return created;
   }
   async function patch(id, input) {
-    if (input.lineup !== undefined) await council.warmGuestSeats(opts.capOpts);
+    const capOpts = council.withLastQuota(opts.capOpts);
+    if (input.lineup !== undefined) await council.warmGuestSeats(capOpts);
     return write(rooms => {
       const room = roomById(rooms, id);
       if (running(room) && ["lineup", "finalizer", "slate", "docs", "draftPitch"].some(k => input[k] !== undefined)) {
         throw new RoomError(409, "round in progress");
       }
-      edit(room, input, opts.capOpts);
+      edit(room, input, capOpts);
       return room;
     });
   }
@@ -559,11 +568,12 @@ export function createConferenceRoom(opts = {}) {
     let room;
     let dropped = [];
     try {
-      await council.warmGuestSeats(opts.capOpts);
+      const capOpts = council.withLastQuota(opts.capOpts);
+      await council.warmGuestSeats(capOpts);
       room = await write(rooms => {
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
-        current.lineup = validateLineup(current.lineup, opts.capOpts);
+        current.lineup = validateLineup(current.lineup, capOpts);
         const ts = timestamp();
         // Staged images belong to this pitch only: move them onto the round.
         const images = current.pendingImages;
@@ -605,7 +615,8 @@ export function createConferenceRoom(opts = {}) {
   }
 
   async function startRetryFinalizer(id) {
-    await council.warmGuestSeats(opts.capOpts);
+    const capOpts = council.withLastQuota(opts.capOpts);
+    await council.warmGuestSeats(capOpts);
     const controller = new AbortController();
     let seatIndex = -1;
     let roundId = "";
@@ -626,7 +637,7 @@ export function createConferenceRoom(opts = {}) {
         const prevReply = latest.replies.find(r => r.seatIndex === seatIndex);
         const needsRetry = Boolean(current.slateFlagged) || !current.slate.trim() || !prevReply || prevReply.status !== "ok" || !latest.slateParseOk;
         if (!needsRetry) throw new RoomError(400, "last seat already wrote the outcome");
-        const [validatedSeat] = validateLineup([current.lineup[seatIndex]], opts.capOpts, 1);
+        const [validatedSeat] = validateLineup([current.lineup[seatIndex]], capOpts, 1);
         current.lineup[seatIndex] = validatedSeat;
         latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
         latest.status = "running";

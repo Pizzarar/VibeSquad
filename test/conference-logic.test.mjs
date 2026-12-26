@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainReplyError, plainRoomError, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -83,4 +83,48 @@ test("raw model labels in the outcome read as names, whole labels only", () => {
   assert.equal(withModelNames("gpt-6.3-astra and grok-sub/grok-4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with gpt-6.3-astra.", lineup),
     "GPT 6.3 Astra and Grok 4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with GPT 6.3 Astra.");
   assert.equal(withModelNames("same", []), "same");
+});
+
+test("visibleUnavailableSeats hides unprobed models when same family can join, keeps changeable reasons and lineup seats", () => {
+  const unprobed = "unavailable: this model was not covered by the tools-off probe (re-probe to add it)";
+  const mk = (model, extra = {}) => ({ provider: "codex", model, family: "codex", label: model, available: false, ...extra });
+
+  // 1) Another model of the same family is available -> unprobed models omitted.
+  const withAvail = [
+    mk("gpt-6.2-sol", { available: true }),
+    mk("gpt-5.4", { reason: unprobed }),
+    mk("gpt-6.1-sol", { reason: unprobed }),
+    mk("gpt-6.3-astra", { reason: "capped" }),
+    mk("gpt-6-astra", { reason: "disabled" }),
+    mk("gpt-6-sol", { reason: "unavailable: could not read `codex --version` (the tools-off proof covers codex-cli 0.177.3)" }),
+  ];
+  assert.deepEqual(
+    visibleUnavailableSeats(withAvail).map(s => s.model),
+    ["gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol"],
+  );
+
+  // 2) Pending sibling also counts as able to join.
+  const withPending = [
+    mk("gpt-6.2-sol", { pending: true, reason: "unavailable: checking" }),
+    mk("gpt-5.4", { reason: unprobed }),
+  ];
+  assert.deepEqual(visibleUnavailableSeats(withPending), []);
+
+  // 3) No model of the family can join and only unprobed exist -> one line for that family with its reason.
+  const onlyUnprobed = [mk("gpt-5.4", { reason: unprobed }), mk("gpt-6.1-sol", { reason: unprobed })];
+  const one = visibleUnavailableSeats(onlyUnprobed);
+  assert.equal(one.length, 1);
+  assert.equal(one[0].label, "GPT");
+  assert.equal(plainSeatReason(one[0].reason), "not set up for conferences");
+
+  // 4) No model of the family can join, changeable reason + unprobed -> keep changeable, omit unprobed.
+  const mixedDown = [
+    mk("gpt-6.2-sol", { reason: "unavailable: could not read `codex --version`" }),
+    mk("gpt-5.4", { reason: unprobed }),
+  ];
+  assert.deepEqual(visibleUnavailableSeats(mixedDown).map(s => s.model), ["gpt-6.2-sol"]);
+
+  // 5) Seat already in lineup never disappears, even when unprobed and sibling is available.
+  const kept = visibleUnavailableSeats(withAvail, [{ provider: "codex", model: "gpt-5.4" }]);
+  assert.ok(kept.some(s => s.model === "gpt-5.4"), "lineup seat must remain visible");
 });

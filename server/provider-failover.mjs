@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, modelCapKey, isModelCap, capBlocksModel } from "./provider-registry.mjs";
+import { CONFERENCE_LAST_QUOTA_FAMILIES, familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, modelCapKey, isModelCap, capBlocksModel } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -80,6 +80,7 @@ export { INTERRUPTIBLE_KINDS };
  * threshold still wins (min).
  */
 export const AGY_CLAUDE_FAILOVER_THRESHOLD = 85;
+export { CONFERENCE_LAST_QUOTA_FAMILIES };
 
 function parseSoftPct(raw) {
   if (raw === undefined || raw === null) return null;
@@ -873,9 +874,11 @@ export function setProviderCapped(providerId, capped = true, { reason = "manual 
 }
 
 /** Hard quota line for a family (agy-claude trips earlier). The one place routing and the review-waits hint read it. */
-export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD, { role, now = Date.now(), explicitPick = false } = {}) {
+export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD, { role, now = Date.now(), explicitPick = false, useLastQuota = false } = {}) {
+  const defaultThreshold = typeof threshold !== "number" || !Number.isFinite(threshold) || threshold === QUOTA_FAILOVER_THRESHOLD;
   let line = typeof threshold === "number" && Number.isFinite(threshold) ? threshold : QUOTA_FAILOVER_THRESHOLD;
   if (targetFamily === AGY_CLAUDE_FAMILY) line = Math.min(line, AGY_CLAUDE_FAILOVER_THRESHOLD);
+  if (useLastQuota && CONFERENCE_LAST_QUOTA_FAMILIES.has(targetFamily) && defaultThreshold) return 100;
   // Manual picks can use the direct provider's remaining headroom. Shared
   // pools and custom thresholds retain their own limits.
   if (explicitPick && !ROUTE_POOLS[targetFamily] && line === QUOTA_FAILOVER_THRESHOLD) return PIN_AND_REVIEW_QUOTA_THRESHOLD;
@@ -1013,6 +1016,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   }
   const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
   const limitThreshold = quotaHardLine(targetFamily, threshold, opts);
+  const normalLine = opts.useLastQuota === true ? quotaHardLine(targetFamily, threshold, { ...opts, useLastQuota: false, explicitPick: false }) : limitThreshold;
 
   // B2: a disabled provider is permanently over quota, whatever the caps / usage rows say.
   if (isProviderDisabled(targetFamily, opts)) {
@@ -1021,7 +1025,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 
   const list = extractUsageList(usageProviders);
   const matching = list.filter(item => matchesProvider(item, targetFamily));
-  const recoveryLine = Math.max(0, limitThreshold - AUTO_CAP_RECOVERY_MARGIN);
+  const recoveryLine = Math.max(0, normalLine - AUTO_CAP_RECOVERY_MARGIN);
   // An auto-fault cap clears early only on a reading that proves recovery for the same pool and same window,
   // with a real number safely below the hard line (hysteresis against flapping) and checkedAt in (capUpdatedMs, now].
   // Caps with unknown windows run until resetsAt; manual caps never clear early.
@@ -1202,6 +1206,11 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
       }
     : {};
 
+  const almostUsedUpMeta = opts.useLastQuota === true && limitThreshold > normalLine
+    && ((entryFresh && usageOverLine(entry, normalLine)) || windows.some((w) => usageOverLine(w, normalLine)))
+    ? { almostUsedUp: true, normalThreshold: normalLine }
+    : {};
+
   // Soft quota line (@per PLAN_PER_QUOTA_FIT_1126 C): under hard line, >= soft line -> interruptible work only.
   if (!isInterruptibleWork(opts)) {
     const softRemainingTrigger = 100 - softLimit;
@@ -1220,6 +1229,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
         softReason: `${targetFamily} pool ${reportedPct}% >= soft ${softLimit}: interruptible only`,
         hasRow: true,
         ...fallbackWeeklyMeta,
+        ...almostUsedUpMeta,
       };
     }
   }
@@ -1233,6 +1243,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     softReason: null,
     hasRow: true,
     ...fallbackWeeklyMeta,
+    ...almostUsedUpMeta,
   };
 }
 

@@ -2,14 +2,25 @@
 // GET /__vibesquad/council/seats (server/council-ask.mjs). That is not a verdict: the launch card, the room's Seat Tray and
 // Council Ask re-fetch the list with backoff while any seat is pending, and stop as soon as none is.
 
-export type MaybePendingSeat = { available?: boolean; pending?: boolean };
+export type MaybePendingSeat = { available?: boolean; pending?: boolean; reason?: string };
 
 /** Backoff between re-fetches while a seat is pending (the last delay repeats). */
 export const SEAT_POLL_DELAYS_MS = [400, 800, 1600, 3200, 5000] as const;
 /** Re-fetches before giving up (~2 min); the caller then offers a manual retry. */
 export const SEAT_POLL_MAX = 30;
+/**
+ * Bounded automatic re-checks when a seat hit a transient CLI version-check failure (cached for 30s server-side by
+ * GUEST_CLI_VERSION_RETRY_MS in server/council-ask.mjs, e.g. a startup timeout under load). The delays cross that 30s
+ * window so the seat recovers on its own without polling forever if the CLI is genuinely missing.
+ */
+export const SEAT_TRANSIENT_RETRY_DELAYS_MS = [16_000, 35_000] as const;
 
 export const anySeatPending = (seats: readonly MaybePendingSeat[] | undefined) => !!seats?.some(s => s.pending === true);
+const TRANSIENT_CHECK_FAILURE_RE = /could not read|changed while/i;
+export const isTransientSeatCheckFailure = (seat: MaybePendingSeat) =>
+  !seat.available && !seat.pending && typeof seat.reason === "string" && TRANSIENT_CHECK_FAILURE_RE.test(seat.reason);
+export const anySeatTransientFailure = (seats: readonly MaybePendingSeat[] | undefined) =>
+  !!seats?.some(isTransientSeatCheckFailure);
 
 /** How long one seat-list GET may take before the watcher gives up on it (the server itself waits at most ~1.5s). */
 export const SEAT_FETCH_TIMEOUT_MS = 8000;
@@ -23,11 +34,17 @@ export const SEAT_FETCH_TIMEOUT_TEXT = "Seat check timed out";
 export function watchSeats<R extends { seats: readonly MaybePendingSeat[] }>(
   load: (signal: AbortSignal) => Promise<R>,
   handlers: { onReply: (reply: R) => void; onError: (error: unknown) => void; onGiveUp?: () => void },
-  { delays = SEAT_POLL_DELAYS_MS as readonly number[], max = SEAT_POLL_MAX, timeoutMs = SEAT_FETCH_TIMEOUT_MS } = {},
+  {
+    delays = SEAT_POLL_DELAYS_MS as readonly number[],
+    max = SEAT_POLL_MAX,
+    timeoutMs = SEAT_FETCH_TIMEOUT_MS,
+    transientDelays = SEAT_TRANSIENT_RETRY_DELAYS_MS as readonly number[],
+  } = {},
 ): () => void {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let polls = 0;
+  let transientPolls = 0;
   const run = () => {
     const attempt = new AbortController();
     const onCancel = () => attempt.abort(abort.signal.reason);
@@ -46,9 +63,14 @@ export function watchSeats<R extends { seats: readonly MaybePendingSeat[] }>(
     }).then(reply => {
       if (abort.signal.aborted) return;
       handlers.onReply(reply);
-      if (!anySeatPending(reply.seats)) return;
-      if (polls >= max) return handlers.onGiveUp?.();
-      timer = setTimeout(run, delays[Math.min(polls++, delays.length - 1)]);
+      if (anySeatPending(reply.seats)) {
+        if (polls >= max) return handlers.onGiveUp?.();
+        timer = setTimeout(run, delays[Math.min(polls++, delays.length - 1)]);
+        return;
+      }
+      if (anySeatTransientFailure(reply.seats) && transientPolls < transientDelays.length) {
+        timer = setTimeout(run, transientDelays[transientPolls++]);
+      }
     }, error => {
       if (abort.signal.aborted) return;
       handlers.onError(timedOut ? new Error(SEAT_FETCH_TIMEOUT_TEXT) : error);
