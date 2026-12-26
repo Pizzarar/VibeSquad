@@ -14,6 +14,7 @@
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
+import fs from "node:fs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, isModelCap, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
@@ -255,6 +256,8 @@ export function reviewBranchesOf(labels, cwd) {
   return out;
 }
 
+const NON_CODE_PROFILE_RE = /^(?:pre-check|check|audit|scout|ux[\s_-]*review)/i;
+
 /** True when an agent record is an implementer-side run for writer-family purposes (a worker that is not a reviewer). */
 export function isWriterRun(a) {
   if (!a || typeof a !== "object") return false;
@@ -265,8 +268,24 @@ export function isWriterRun(a) {
   if (isReviewerAgent(a)) return false;
   const profile = clean(labels.profile || a.profile);
   // Pre-checks / scouts / audits verify, they don't write the unit.
-  if (/^(?:pre-check|check|audit|scout|ux[\s_-]*review)/i.test(profile)) return false;
+  if (NON_CODE_PROFILE_RE.test(profile)) return false;
   return true;
+}
+
+/**
+ * idea-3269: worker runs excluded from isWriterRun solely by a non-code profile name (UX Review, audit, check, scout).
+ * They never enter normal writer candidates, and can explain a commit ONLY when their own worktree's HEAD reflog
+ * (`st.made`) explicitly contains that commit SHA (lifetime alone never explains a commit: Solid223 H3).
+ */
+export function isCommitCapableNonWriter(a) {
+  if (!a || typeof a !== "object") return false;
+  const labels = a.labels ?? {};
+  const role = clean(labels.role || a.role).toLowerCase();
+  if (role && role !== "worker") return false;
+  if (labels.digestFor) return false;
+  const profile = clean(labels.profile || a.profile);
+  if (!NON_CODE_PROFILE_RE.test(profile)) return false;
+  return !isReviewerAgent(a);
 }
 
 /**
@@ -647,20 +666,260 @@ function vsMayWrite(args) {
   return false;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+const SPECIAL_FS_ROOT_RE = /^\/(?:proc|sys|dev)(?:\/|$)/;
+
+function isSpecialFsPath(p) {
+  if (!p || typeof p !== "string") return true;
+  return SPECIAL_FS_ROOT_RE.test(p) || SPECIAL_FS_ROOT_RE.test(path.resolve(p));
+}
+
+/**
+ * idea-3677 / Solid223 H2 / Solid277 H2: resolve symlinks on the nearest existing parent of `target`.
+ * Walks hop-by-hop when `readlinkSync` is available so a symlink into `/proc`, `/sys`, or `/dev` is caught before
+ * kernel expansion turns `/proc/self/cwd` into the judge process's own cwd. Fails closed (null) on dangling symlinks,
+ * excessive symlink depth, or any non-ENOENT/ENOTDIR stat error.
+ *
+ * Residual (Solid277 L3): judge-time resolution cannot see a symlink that existed at write time and was removed before review.
+ */
+function resolveRealTargetPath(target, fsOps = fs, { rejectSpecialFs = false, _hops = 0, _requireExist = false } = {}) {
+  let cur = path.resolve(target);
+  if (rejectSpecialFs && isSpecialFsPath(cur)) return null;
+  if (typeof fsOps.readlinkSync !== "function") {
+    const tail = [];
+    while (true) {
+      try {
+        const real = fsOps.realpathSync(cur);
+        if (rejectSpecialFs && isSpecialFsPath(real)) return null;
+        return tail.length ? path.join(real, ...tail.reverse()) : real;
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+        if (_requireExist) return null;
+        try {
+          if (fsOps.lstatSync(cur)?.isSymbolicLink?.()) return null;
+        } catch (lstatErr) {
+          if (lstatErr?.code !== "ENOENT" && lstatErr?.code !== "ENOTDIR") return null;
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        tail.push(path.basename(cur));
+        cur = parent;
+      }
+    }
+  }
+  const root = path.parse(cur).root;
+  let rest = cur.slice(root.length).split(path.sep).filter(Boolean);
+  let resolved = root;
+  let hops = _hops;
+  while (rest.length > 0) {
+    const seg = rest.shift();
+    if (seg === "." || !seg) continue;
+    if (seg === "..") {
+      resolved = path.dirname(resolved);
+      if (rejectSpecialFs && isSpecialFsPath(resolved)) return null;
+      continue;
+    }
+    const next = path.join(resolved, seg);
+    if (rejectSpecialFs && isSpecialFsPath(next)) return null;
+    let st;
+    try {
+      st = fsOps.lstatSync(next);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        if (_requireExist) return null;
+        const full = path.join(next, ...rest);
+        return rejectSpecialFs && isSpecialFsPath(full) ? null : full;
+      }
+      return null;
+    }
+    if (st?.isSymbolicLink?.()) {
+      if (++hops > MAX_SYMLINK_HOPS) return null;
+      let link;
+      try {
+        link = fsOps.readlinkSync(next);
+      } catch {
+        return null;
+      }
+      if (!link || typeof link !== "string") return null;
+      if (rejectSpecialFs && path.isAbsolute(link) && SPECIAL_FS_ROOT_RE.test(link)) return null;
+      const linkTarget = path.isAbsolute(link) ? path.resolve(link) : path.resolve(resolved, link);
+      if (rejectSpecialFs && isSpecialFsPath(linkTarget)) return null;
+      const nextResolved = resolveRealTargetPath(linkTarget, fsOps, { rejectSpecialFs, _hops: hops, _requireExist: true });
+      if (!nextResolved) return null;
+      resolved = nextResolved;
+      continue;
+    }
+    resolved = next;
+  }
+  return rejectSpecialFs && isSpecialFsPath(resolved) ? null : resolved;
+}
+
+function resolveRepoRoots(forbiddenRoots, fsOps = fs) {
+  const roots = Array.isArray(forbiddenRoots) ? forbiddenRoots.filter(Boolean) : [];
+  if (!roots.length) return null;
+  const out = new Set();
+  for (const r of roots) {
+    if (typeof r !== "string" || !path.isAbsolute(r)) return null;
+    const realRoot = resolveRealTargetPath(r, fsOps);
+    if (!realRoot) return null;
+    out.add(realRoot);
+  }
+  return [...out];
+}
+
+/**
+ * Solid277 L2: resolve `cwd` and every forbidden root to real paths once per log (not once per redirect).
+ * Returns null on any invalid/unresolvable root (fail closed).
+ */
+function resolveForbiddenRoots(cwd, forbiddenRoots, fsOps = fs) {
+  const c = clean(cwd);
+  if (!c || !path.isAbsolute(c)) return null;
+  const realCwd = resolveRealTargetPath(c, fsOps);
+  const repoRoots = resolveRepoRoots(forbiddenRoots, fsOps);
+  if (!realCwd || !repoRoots) return null;
+  return [...new Set([realCwd, ...repoRoots])];
+}
+
+function pathMatchesRootBoundary(str, root) {
+  const norm = root.replace(/\/+$/, "");
+  if (!norm) return false;
+  let idx = str.indexOf(norm);
+  while (idx >= 0) {
+    const before = idx === 0 ? "" : str[idx - 1];
+    const after = str[idx + norm.length] ?? "";
+    const leftOk = !before || /[\s'"=:;,|&<>()]/.test(before);
+    const rightOk = !after || /[/\s'";|&<>()]/.test(after);
+    if (leftOk && rightOk) return true;
+    idx = str.indexOf(norm, idx + 1);
+  }
+  return false;
+}
+
+function isUnderRoot(targetReal, rootReal) {
+  if (!targetReal || !rootReal) return true;
+  const rel = path.relative(rootReal, targetReal);
+  return !(rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
+}
+
+/** True when any segment in `toks` runs `cd`, `pushd`, or `env -C` / `env --chdir`. */
+function commandChangesDir(toks) {
+  const checkSeg = (words) => {
+    let i = 0;
+    while (i < words.length && SHELL_LEAD_KEYWORDS.has(words[i])) i++;
+    while (words[i] === "timeout") {
+      if (!DURATION_RE.test(words[i + 1] ?? "")) return true;
+      i += 2;
+    }
+    while (words[i] === "builtin" || words[i] === "command") {
+      i++;
+      while (i < words.length && words[i].startsWith("-") && words[i] !== "--") i++;
+      if (words[i] === "--") i++;
+    }
+    if (i >= words.length) return false;
+    const base = path.posix.basename(words[i]);
+    if (base === "cd" || base === "pushd") return true;
+    if (base === "env") {
+      for (const a of words.slice(i + 1)) {
+        if (a === "--") break;
+        if (a === "-C" || a.startsWith("-C") || a === "--chdir" || a.startsWith("--chdir=") || /^-[^-]*C/.test(a)) return true;
+      }
+    }
+    return false;
+  };
+  let words = [];
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.redir || t.op === "<") { k++; continue; }
+    if (t.op) {
+      if (checkSeg(words)) return true;
+      words = [];
+      continue;
+    }
+    words.push(t.w);
+  }
+  return checkSeg(words);
+}
+
+/**
+ * idea-3677 / Solid223 H2 / Solid277 H2+L2+L3: a shell redirect target counts as outside ONLY when it is absolute with
+ * no `..`, not under scratch (/tmp, .cache), not under /proc, /sys or /dev (written path, any symlink hop, or real path),
+ * not an existing file with more than one hard link (`nlink > 1`), and its real path (symlinks resolved on nearest
+ * existing parent) is not under `cwd`, the managed worktree folder, any `git worktree list` path, or the repo's common dir.
+ * Anything else counts as a write.
+ */
+function isSafeExternalRedirect(target, redirectOpts) {
+  if (!redirectOpts || typeof redirectOpts !== "object") return false;
+  const t = clean(target);
+  const c = clean(redirectOpts.cwd);
+  if (!t || !c || !path.isAbsolute(c) || !path.isAbsolute(t)) return false;
+  if (t.split(/[\\/]/).includes("..")) return false;
+  const isWin = path.sep === "\\";
+  if (isWin) {
+    if (win32Unclassifiable(t) || win32Unclassifiable(c)) return false;
+    if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(t))) return false;
+  } else {
+    if (SCRATCH_PATH_RE.test(t) || isSpecialFsPath(t)) return false;
+  }
+  const fsOps = redirectOpts.fsOps ?? fs;
+  const realTarget = resolveRealTargetPath(t, fsOps, { rejectSpecialFs: !isWin });
+  if (!realTarget) return false;
+  if (redirectOpts.repoRootTracker && Array.isArray(redirectOpts.repoRoots)) {
+    for (const r of redirectOpts.repoRoots) {
+      if (r && isUnderRoot(realTarget, r)) {
+        redirectOpts.repoRootTracker.touched = true;
+        break;
+      }
+    }
+  }
+  if (isWin ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : (SCRATCH_PATH_RE.test(realTarget) || isSpecialFsPath(realTarget))) {
+    return false;
+  }
+  // Solid277 L3: refuse an existing target with more than one hard link (it may share an inode with a worktree file).
+  try {
+    const st = fsOps.lstatSync(realTarget);
+    if (st?.isSymbolicLink?.()) return false;
+    if (st && typeof st.nlink === "number" && st.nlink > 1 && !st.isDirectory?.()) return false;
+  } catch (err) {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return false;
+  }
+  const resolvedRoots = Array.isArray(redirectOpts.resolvedRoots)
+    ? redirectOpts.resolvedRoots
+    : resolveForbiddenRoots(c, redirectOpts.forbiddenRoots, fsOps);
+  if (!resolvedRoots || !resolvedRoots.length) return false;
+  for (const realRoot of resolvedRoots) {
+    if (!realRoot || isUnderRoot(realTarget, realRoot)) return false;
+  }
+  return true;
+}
+
 /** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
-export function shellMayWrite(command) {
+export function shellMayWrite(command, redirectOpts = null) {
   // rn-80f82116e662 M3: a missing or blank command is a shell call whose text was lost: cannot tell.
   if (typeof command !== "string" || !command.trim()) return true;
   if (SHELL_UNSAFE_INPUT_RE.test(command)) return true;
   const toks = shellWords(command);
   if (!toks) return true;
+  const allowExternalRedirect = Boolean(redirectOpts) && !commandChangesDir(toks);
+  let effectiveRedirectOpts = redirectOpts;
+  let rootsResolved = Array.isArray(redirectOpts?.resolvedRoots);
   let words = [];
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.redir) {
-      // rn-8226a3cc77fe M1: no scratch path (/tmp, ~/.cache): one may be a symlink into the worktree, and resolving it at
-      // judge time races its deletion.
-      if (!SAFE_REDIRECT_RE.test(toks[k + 1]?.w ?? "")) return true;
+      // rn-8226a3cc77fe M1 + idea-3677: allow /dev/{null,stdout,stderr}, or a provably external absolute redirect
+      // verified against symlinks, /proc|/sys|/dev, hard links, and every repo/worktree/common-dir root when the
+      // command has no cd/pushd/env -C.
+      const target = toks[k + 1]?.w ?? "";
+      if (!SAFE_REDIRECT_RE.test(target)) {
+        if (!allowExternalRedirect) return true;
+        if (!rootsResolved) {
+          rootsResolved = true;
+          const resolvedRoots = resolveForbiddenRoots(redirectOpts.cwd, redirectOpts.forbiddenRoots, redirectOpts.fsOps ?? fs);
+          if (!resolvedRoots) return true;
+          effectiveRedirectOpts = { ...redirectOpts, resolvedRoots };
+        }
+        if (!isSafeExternalRedirect(target, effectiveRedirectOpts)) return true;
+      }
       k++;
       continue;
     }
@@ -793,27 +1052,64 @@ function win32PathOutsideCwd(t, c, p) {
  * path some writer would place inside) is not "outside".
  * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
-export function pathOutsideCwd(target, cwd, pathApi = path) {
+function hasUnsafeDotDot(t, isAbs) {
+  const parts = t.split(/[\\/]/);
+  if (isAbs) return parts.includes("..");
+  let seenNonLeading = false;
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (seenNonLeading) return true;
+    } else {
+      seenNonLeading = true;
+    }
+  }
+  return false;
+}
+
+export function pathOutsideCwd(target, cwd, pathApi = path, redirectOpts = null) {
   const p = pathApi;
   const t = clean(target);
   const c = clean(cwd);
   if (!t || !c || !p.isAbsolute(c)) return false;
-  if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
+  const isAbs = p.isAbsolute(t);
+  if (!isAbs && !t.startsWith("../") && !t.startsWith("..\\")) return false;
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
-  if (p.sep === "\\") return win32PathOutsideCwd(t, c, p);
+  if (p.sep === "\\") {
+    if (!win32PathOutsideCwd(t, c, p)) return false;
+    if (!redirectOpts) return true;
+    if (hasUnsafeDotDot(t, isAbs)) return false;
+    return isSafeExternalRedirect(p.resolve(c, t), redirectOpts);
+  }
+  if (redirectOpts) {
+    // Solid277 M1 + Solid287 M1: when repo roots are supplied (or explicitly requested and failed to load), resolve
+    // relative tool-edit paths (e.g. agy's `File ../../../scratch/...`) against the real run cwd so only leading `..`
+    // is permitted and the resolved target goes through the same roots, real-path, symlink, /proc|/sys|/dev, and nlink>1
+    // checks as shell redirects. Unknown/nonexistent cwd or interior `..` fails closed (counts as a write).
+    if (hasUnsafeDotDot(t, isAbs)) return false;
+    const fsOps = redirectOpts.fsOps ?? fs;
+    const baseCwd = isAbs ? c : resolveRealTargetPath(c, fsOps, { rejectSpecialFs: true, _requireExist: true });
+    if (!baseCwd) return false;
+    const abs = p.resolve(baseCwd, t);
+    if (SCRATCH_PATH_RE.test(abs)) return false;
+    const rel = p.relative(p.resolve(baseCwd), abs);
+    if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
+    return isSafeExternalRedirect(abs, redirectOpts);
+  }
   const abs = p.resolve(c, t);
   if (SCRATCH_PATH_RE.test(abs)) return false;
   const rel = p.relative(p.resolve(c), abs);
-  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
+  if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
+  return true;
 }
 
 /**
  * True when one runner-log tool call (phase "call") may have changed files in `cwd` (the run's worktree, from its
  * `created` event). Unknown tools may write; a file-edit tool aimed outside the cwd does not.
  */
-export function toolCallMayWrite(e, cwd = "") {
-  return toolCallWriteEffect(e, cwd) !== "none";
+export function toolCallMayWrite(e, cwd = "", opts = null) {
+  return toolCallWriteEffect(e, cwd, opts) !== "none";
 }
 
 /** ACP kinds that are a structured file change (the agent's own edit tool), not a command that might write. */
@@ -829,25 +1125,34 @@ const PATCH_TOOL_RE = /^(?:apply_patch|applypatch|patch)$/i;
  *           tool or ACP kind, a subagent, a non-object entry): a write unless the host observed no change after it;
  *   "none"  provably read-only, or a file edit aimed outside the cwd.
  */
-export function toolCallWriteEffect(e, cwd = "") {
+export function toolCallWriteEffect(e, cwd = "", opts = null) {
   if (!e || typeof e !== "object") return "maybe";
   const name = clean(e.name);
   const kind = clean(e.kind);
   const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
+  const hasRedirectRoots = Boolean(opts && typeof opts === "object" && Object.hasOwn(opts, "redirectRoots"));
+  const repoMeta = opts?.repoRootTracker
+    ? { repoRoots: opts.repoRoots, repoRootTracker: opts.repoRootTracker }
+    : {};
+  const redirectOpts = Array.isArray(opts?.resolvedRoots)
+    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
+    : hasRedirectRoots
+      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
+      : null;
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
     if (ACP_READ_ONLY_KINDS.has(kind)) return "none";
     // rn-80f82116e662 M3: the title is not the command; no command, or one at the adapter's cap (its tail cut), may write.
-    if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command));
+    if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command, redirectOpts));
     if (kind === "other") return maybe(!ACP_READ_ONLY_OTHER_RE.test(name));
     // agy titles a file edit "File <path>" (relative to the run's cwd).
-    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return "none";
+    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd, path, redirectOpts)) return "none";
     return ACP_FILE_EDIT_KINDS.has(kind) ? "write" : "maybe"; // edit, delete, move; an unknown kind
   }
   if (CLAUDE_READ_ONLY_TOOLS.has(name)) return "none";
-  if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd) ? "none" : "write";
+  if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd, path, redirectOpts) ? "none" : "write";
   if (PATCH_TOOL_RE.test(name)) return "write";
-  if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command)); // missing/blank: maybe
+  if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command, redirectOpts)); // missing/blank: maybe
   if (name.startsWith("mcp__vibesquad__")) return "none";
   if (name.startsWith("mcp__playwright__")) return maybe(PLAYWRIGHT_WRITE_RE.test(name));
   return "maybe"; // Agent/Task (subagents), anything unknown
@@ -863,12 +1168,29 @@ const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session
  * null when the text has no `created` event (not a runner log, or truncated), a non-empty line is not a JSON object, or a
  * may-write tool call has no valid time: cannot tell.
  */
-export function runActivityFromLog(text) {
+export function runActivityFromLog(text, opts = null) {
   let startMs = null;
   let endMs = null;
   let cwd = "";
   const writeMs = [];
   const effectMs = [];
+  // Solid277 L2: resolve forbidden redirect roots at most once per log (lazily after `created` sets `cwd`).
+  const repoRootTracker = { touched: false };
+  let cachedCallOpts = opts;
+  let cachedForCwd = null;
+  const callOptsFor = (curCwd) => {
+    if (!opts || !Array.isArray(opts.redirectRoots) || !opts.redirectRoots.length) return opts;
+    if (cachedForCwd === curCwd) return cachedCallOpts;
+    cachedForCwd = curCwd;
+    const fsOps = opts.fsOps ?? fs;
+    const repoRoots = resolveRepoRoots(opts.redirectRoots, fsOps);
+    const c = clean(curCwd);
+    const realCwd = c && path.isAbsolute(c) ? resolveRealTargetPath(c, fsOps) : null;
+    const resolvedRoots = repoRoots && realCwd ? [...new Set([realCwd, ...repoRoots])] : [];
+    const repoRootStrings = [...new Set([...opts.redirectRoots, ...(repoRoots ?? [])].filter((r) => typeof r === "string" && path.isAbsolute(r)))];
+    cachedCallOpts = { ...opts, resolvedRoots, repoRoots: repoRoots ?? [], repoRootStrings, repoRootTracker };
+    return cachedCallOpts;
+  };
   for (const line of String(text ?? "").split("\n")) {
     if (!line.trim()) continue;
     // rn-80f82116e662 L2: a corrupt or truncated line may be the tool call that wrote: cannot tell (null: the run counts).
@@ -877,7 +1199,7 @@ export function runActivityFromLog(text) {
     if (!e || typeof e !== "object") return null;
     const ts = Number(e.ts);
     if (!Number.isFinite(ts)) {
-      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) return null; // a write with no time
+      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd, callOptsFor(cwd))) return null; // a write with no time
       continue;
     }
     if (e.type === "created") {
@@ -887,15 +1209,32 @@ export function runActivityFromLog(text) {
     const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
     if (progress && (endMs === null || ts > endMs)) endMs = ts;
     if (e.type === "tool" && e.phase === "call") {
-      const effect = toolCallWriteEffect(e, cwd);
-      if (effect !== "none") writeMs.push(ts);
+      const callOpts = callOptsFor(cwd);
+      const effect = toolCallWriteEffect(e, cwd, callOpts);
+      if (effect !== "none") {
+        writeMs.push(ts);
+        if (callOpts?.repoRootTracker && !callOpts.repoRootTracker.touched && callOpts.repoRootStrings?.length) {
+          const kind = clean(e.kind);
+          const name = clean(e.name);
+          const cmd = kind === "execute"
+            ? e.command
+            : (name === "Bash" || name === "bash" || name === "PowerShell") ? e.input?.command : null;
+          const target = kind === "edit" && /^File /.test(name)
+            ? name.slice(5)
+            : CLAUDE_FILE_TOOLS.has(name) ? (e.input?.file_path ?? e.input?.notebook_path) : null;
+          if ((typeof cmd === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(cmd, r))) ||
+              (typeof target === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(target, r)))) {
+            callOpts.repoRootTracker.touched = true;
+          }
+        }
+      }
       if (effect === "write") effectMs.push(ts);
     }
   }
   if (startMs === null) return null;
   writeMs.sort((a, b) => a - b);
   effectMs.sort((a, b) => a - b);
-  return { startMs, endMs: endMs ?? startMs, writeMs, effectMs, cwd };
+  return { startMs, endMs: endMs ?? startMs, writeMs, effectMs, cwd, ...(repoRootTracker.touched ? { touchedRepoRoots: true } : {}) };
 }
 
 const isoMs = (v) => {
@@ -1939,17 +2278,128 @@ function runBranchLabel(run, worktrees) {
   return worktreeNameOfCwd(run?.cwd) || "unknown";
 }
 
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
+/**
+ * idea-2983 / Solid223 H1: true unless we can prove NO in-scope commit's author or committer time falls inside the
+ * other-repo run's window. Fails closed (keeps the run as an extra writer, never explaining a commit) when the run's
+ * window or a commit timestamp is unknown, or when a live run started before an in-scope commit.
+ */
+/**
+ * idea-2983: true when an other-repo run's lifetime window overlaps any in-scope commit's author or committer time
+ * (or when commit/window times are unknown: fail closed).
+ *
+ * Residual (Solid277 L3): a commit carrying forged GIT_AUTHOR_DATE / GIT_COMMITTER_DATE outside the run's window is
+ * not matched here (unlike the base, which refused all other-repo runs).
+ */
+function otherRepoRunOverlapsCommits(run, act, commits) {
+  const scope = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
+  if (!scope.length) return true;
+  const recStart = isoMs(run?.createdAt);
+  const recEnd = Math.max(isoMs(run?.updatedAt) || -Infinity, isoMs(run?.lastActivityAt) || -Infinity, recStart);
+  const starts = [act?.startMs, recStart].filter(Number.isFinite);
+  const ends = [act?.endMs, recEnd].filter(Number.isFinite);
+  if (!starts.length || !ends.length) return true;
+  const winStart = Math.min(...starts) - COMMIT_SLACK_BEFORE_MS;
+  const status = clean(run?.status).toLowerCase();
+  const winEnd = ["idle", "closed", "error"].includes(status)
+    ? Math.max(...ends) + COMMIT_SLACK_AFTER_MS
+    : Infinity;
+  for (const c of scope) {
+    if (!Number.isFinite(c.authorMs) || !Number.isFinite(c.commitMs)) return true;
+    if ((c.authorMs >= winStart && c.authorMs <= winEnd) || (c.commitMs >= winStart && c.commitMs <= winEnd)) return true;
+  }
+  return false;
+}
+
+const realPathOrNull = (p) => {
+  const s = clean(p);
+  if (!s || !path.isAbsolute(s)) return null;
+  try {
+    return fs.realpathSync(s);
+  } catch {
+    return null;
+  }
+};
+
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null, logCommitted = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
   if (worktrees) ({ runs, extras } = await widenBranchRuns({ runs, names: [...names], agents, worktrees, commits, namesBranch }));
-  const activity = await activityFor(runs);
+  let otherRepo = [];
+  if (typeof partitionRuns === "function") {
+    const part = await partitionRuns(runs);
+    runs = part.sameRepo;
+    otherRepo = part.otherRepo;
+  }
+  const activity = await activityFor([...runs, ...otherRepo]);
+  for (const run of otherRepo) {
+    // idea-2983 + Solid287 L1: keep other-repo runs whose window overlaps an in-scope commit OR whose logged writes
+    // touch this repo's folders.
+    if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits) || activity[run.id]?.touchedRepoRoots === true) extras.push(run);
+  }
   const unexplained = [];
   const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
   if (judged.fallback || !judged.runs.length) {
     const detail = await describeUnexplained(unexplained, runs);
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
+  }
+  // Also include as extra any non-code-profile run in its own distinct worktree whose st.made contains an in-scope commit
+  // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time),
+  // and (Solid277 L4 / Solid287 M2) any non-code-profile run in a shared builder worktree whose own log shows a git
+  // commit/merge/rebase/pull call or cannot be safely read.
+  // Check worktree and st.made overlap entirely in memory before resolving real paths or opening any runner log.
+  if (worktrees?.get && Array.isArray(agents)) {
+    const scopeCommits = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
+    const scopeBySha = new Map();
+    for (const c of scopeCommits) {
+      const sha = clean(c.sha).toLowerCase();
+      if (!sha) continue;
+      let list = scopeBySha.get(sha);
+      if (!list) { list = []; scopeBySha.set(sha, list); }
+      list.push(c);
+    }
+    if (scopeBySha.size) {
+      const judgedSet = new Set(judged.runs);
+      const extraSet = new Set(extras);
+      let reviewReal;
+      let writerRealCwds;
+      for (const raw of agents) {
+        const a = raw?.agent ?? raw;
+        if (judgedSet.has(a) || extraSet.has(a) || !isCommitCapableNonWriter(a)) continue;
+        const runCwd = clean(a.cwd);
+        if (!runCwd) continue;
+        const st = worktrees.get(runCwd);
+        if (!st || st.unreadable || !st.made?.size) continue;
+        const madeCommits = [];
+        if (st.made.size < scopeBySha.size) {
+          for (const sha of st.made) {
+            const matched = scopeBySha.get(sha);
+            if (matched) madeCommits.push(...matched);
+          }
+        } else {
+          for (const [sha, matched] of scopeBySha) {
+            if (st.made.has(sha)) madeCommits.push(...matched);
+          }
+        }
+        if (!madeCommits.length) continue;
+        if (!otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) continue;
+        if (reviewReal === undefined) {
+          reviewReal = realPathOrNull(cwd);
+          writerRealCwds = new Set(runs.map(r => realPathOrNull(r?.cwd)).filter(Boolean));
+        }
+        const runReal = realPathOrNull(runCwd);
+        const sharedWithWriter = !runReal || !reviewReal || runReal === reviewReal || writerRealCwds.has(runReal);
+        if (!sharedWithWriter) {
+          extras.push(a);
+          extraSet.add(a);
+          continue;
+        }
+        if (typeof logCommitted === "function" && await logCommitted(a, madeCommits)) {
+          extras.push(a);
+          extraSet.add(a);
+        }
+      }
+    }
   }
   const families = new Set(explicitWriterFamilies(labels));
   const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];

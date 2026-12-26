@@ -8,9 +8,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
-import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
+import { resolveManagedWorktreePath, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
-import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
+import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isCommitCapableNonWriter, isWriterRun, reviewFamilyOf, runActivityFromLog, shellMayWrite, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -85,8 +85,12 @@ export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit
 }
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
-export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+export async function readRunActivity(id, opts = {}) {
+  const { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = opts;
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
+  const actOpts = Object.hasOwn(opts, "redirectRoots") && opts.redirectRoots !== undefined
+    ? { redirectRoots: opts.redirectRoots }
+    : null;
   for (const dir of LOG_DIRS) {
     const file = path.join(home, dir, `${id}.jsonl`);
     let text;
@@ -98,9 +102,31 @@ export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_
     } catch {
       continue;
     }
-    return runActivityFromLog(text);
+    return runActivityFromLog(text, actOpts);
   }
   return null;
+}
+
+/**
+ * idea-3677 / Solid223 H2: the roots a shell output redirect must NEVER land under (repo common dir, managed worktree
+ * sanctuary root, and every path from `git worktree list --porcelain`). Returns null on any failure (fail closed: no
+ * external redirect is allowed).
+ */
+export async function loadRepoRedirectRoots(cwd, git = defaultGit, env = process.env) {
+  const raw = typeof cwd === "string" ? cwd.trim() : "";
+  if (!raw || !path.isAbsolute(raw)) return null;
+  const commonDir = await gitCommonDir(raw, git);
+  if (!commonDir) return null;
+  const wtList = await git(raw, ["worktree", "list", "--porcelain"]);
+  if (wtList === null) return null;
+  const roots = [commonDir, path.resolve(resolveManagedWorktreeRoot(env))];
+  for (const line of wtList.split("\n")) {
+    if (!line.startsWith("worktree ")) continue;
+    const p = line.slice("worktree ".length).trim();
+    if (!p || !path.isAbsolute(p)) return null;
+    roots.push(path.resolve(p));
+  }
+  return [...new Set(roots)];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -185,7 +211,7 @@ export async function loadRunWorktrees(repoCwd, agents) {
   const cwds = new Set();
   for (const raw of Array.isArray(agents) ? agents : []) {
     const a = raw?.agent ?? raw;
-    if (!isWriterRun(a)) continue;
+    if (!isWriterRun(a) && !isCommitCapableNonWriter(a)) continue;
     const cwd = typeof a.cwd === "string" ? a.cwd.trim() : "";
     if (cwd && path.isAbsolute(cwd) && worktreeNameOfCwd(cwd)) cwds.add(cwd);
   }
@@ -220,6 +246,60 @@ function logMayHaveCommitted(text, times) {
     return false;
   });
   return times.some((c) => calls.some((t) => t >= c - COMMIT_CALL_LEAD_MS && t <= c + COMMIT_SLACK_AFTER_MS));
+}
+
+const GIT_COMMIT_CMD_RE = /\bgit\b[^;\n|&]*\b(?:commit|commit-tree|cherry-pick|revert|am|merge(?!-base)|rebase|pull)\b/;
+
+/**
+ * Solid277 L4 / Solid287 M2: true when a run's own runner log shows a non-read-only shell tool call executing a git
+ * history-writing subcommand (commit, commit-tree, cherry-pick, revert, am, merge, rebase, pull) near any commit in
+ * `commits`. Fails closed (returns true) when the log is missing, unreadable, too large, non-file, or corrupt, or when
+ * a matching git call lacks a valid timestamp.
+ *
+ * Known gap: git aliases (e.g. `git ci`), wrapper scripts (`./scripts/commit.sh`, `npm run ...`, `make`), subagents,
+ * and obfuscated shell commands (`git co$(echo mmit)`) are intentionally not detected here because ordinary UX Reviews
+ * routinely run npm and build scripts and counting those would wrongly lock their family out of reviewing.
+ */
+export async function runLogShowsGitCommit(id, commits, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+  const times = (Array.isArray(commits) ? commits : [])
+    .flatMap((c) => [c?.authorMs, c?.commitMs])
+    .filter(Number.isFinite);
+  if (!times.length) return false;
+  if (!RUNNER_ID_RE.test(String(id ?? ""))) return true;
+  for (const dir of LOG_DIRS) {
+    const file = path.join(home, dir, `${id}.jsonl`);
+    let text;
+    try {
+      const st = await fs.promises.stat(file);
+      if (!st.isFile() || st.size > maxBytes) return true;
+      text = await fs.promises.readFile(file, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+      return true;
+    }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { return true; }
+      if (!e || typeof e !== "object") return true;
+      if (e.type !== "tool" || e.phase !== "call") continue;
+      const kind = String(e.kind ?? "").trim();
+      const name = String(e.name ?? "").trim();
+      const cmd = kind === "execute"
+        ? e.command
+        : (name === "Bash" || name === "bash" || name === "PowerShell") ? e.input?.command : null;
+      if (typeof cmd !== "string" || !cmd.trim() || !GIT_COMMIT_CMD_RE.test(cmd)) continue;
+      const ts = Number(e.ts);
+      if (!Number.isFinite(ts)) {
+        if (shellMayWrite(cmd)) return true;
+        continue;
+      }
+      if (!times.some((c) => ts >= c - COMMIT_CALL_LEAD_MS && ts <= c + COMMIT_SLACK_AFTER_MS)) continue;
+      if (shellMayWrite(cmd)) return true;
+    }
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -285,28 +365,46 @@ async function gitCommonDir(dir, git) {
 }
 
 /**
- * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
- * directory is a missing worktree in the configured sanctuary namespace for that repo.
+ * idea-2983: partition candidate runs into those sharing the review repo's git common dir (`sameRepo`) and those on disk
+ * in a different valid git repo (`otherRepo`). Any missing, relative, unreadable, or non-git cwd (except a swept worktree
+ * in *this* repo's managed sanctuary when `allowSwept` is true) fails closed (`ok: false`).
  */
-export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
+export async function partitionRunsByRepo(cwd, runs, git = defaultGit, { allowSwept = false } = {}) {
   const want = await gitCommonDir(cwd, git);
-  if (!want) return false;
+  if (!want) return { ok: false, sameRepo: [], otherRepo: [] };
   const seen = new Map();
+  const sameRepo = [];
+  const otherRepo = [];
   for (const a of runs) {
     const raw = typeof a?.cwd === "string" ? a.cwd.trim() : "";
-    if (!raw || !path.isAbsolute(raw)) return false;
+    if (!raw || !path.isAbsolute(raw)) return { ok: false, sameRepo: [], otherRepo: [] };
     const dir = path.resolve(raw);
     try {
       fs.lstatSync(dir);
     } catch (error) {
       if (allowSwept && error.code === "ENOENT" &&
-          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) continue;
-      return false;
+          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) {
+        sameRepo.push(a);
+        continue;
+      }
+      return { ok: false, sameRepo: [], otherRepo: [] };
     }
     if (!seen.has(dir)) seen.set(dir, await gitCommonDir(dir, git));
-    if (seen.get(dir) !== want) return false;
+    const common = seen.get(dir);
+    if (!common) return { ok: false, sameRepo: [], otherRepo: [] };
+    if (common === want) sameRepo.push(a);
+    else otherRepo.push(a);
   }
-  return true;
+  return { ok: true, sameRepo, otherRepo };
+}
+
+/**
+ * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
+ * directory is a missing worktree in the configured sanctuary namespace for that repo.
+ */
+export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
+  const res = await partitionRunsByRepo(cwd, runs, git, { allowSwept });
+  return res.ok && res.otherRepo.length === 0;
 }
 
 /**
@@ -548,10 +646,11 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   // counted. Give those commits back from the reflogs, ONLY as own-commit times (inScope:false + cwds): never in scope, never
   // unexplained, never a change to `range`. A missing / unreadable reflog adds nothing (the pre-fix result).
   if (commits.length) commits.push(...(await reflogOwnCommits({ cwd, branch: b, tip, runs, loaded: new Set(commits.map((c) => c.sha)), git })));
+  const redirectRoots = await loadRepoRedirectRoots(cwd, git);
   const activity = {};
   for (const a of runs) {
     const id = String(a?.id ?? "");
-    if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
+    if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome(), redirectRoots });
   }
   const observed = observe === true ? await observeRunWorktrees(runs, activity, { git, branch: b }) : {};
   return { commits, activity, observed, range, tip, ...(rangeError ? { rangeError } : {}) };
