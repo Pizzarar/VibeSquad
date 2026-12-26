@@ -27,6 +27,7 @@ export type GeneratedAssetItem = {
   takeLabel?: string;
   layer?: string;
   anchorRef?: string;
+  parentTake?: string;
   palette?: string;
   promotedTo?: string;
   ts?: string;

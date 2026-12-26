@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ART_DUET, ART_PAINTERS } from "../server/art-duet.mjs";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+import {
+  assembleDarkroomSendPayload,
+  assembleMissingBatchBrief,
+  assembleMissingSlotBrief,
+  assembleNewTakeBrief,
+  batchTarget,
+  findArrivedRedoTake,
+  formatDarkroomRedoPrompt,
+  isRedoWaitingForCard,
+  mergeArrivedTakeKeys,
+  nextRedoReturnTarget,
+  resolveActiveRedos,
+  resolveDarkroomTargets,
+} from "../src/darkroomDispatch.ts";
 
 const context = { projectId: "studio", selectedAgentId: "buddy" };
 const agent = (id, profile, role = "worker") => ({
@@ -97,4 +110,144 @@ test("the number of takes picked reaches every kind of request, and one take rea
   assert.match(assembleMissingSlotBrief(slot), /Generate a take /);
   assert.doesNotMatch(assembleMissingSlotBrief(slot), /_v1/);
   assert.match(assembleNewTakeBrief("Boss", { path: "art/boss.png" }, ""), /Generate a new take /);
+});
+
+test("nextRedoReturnTarget computes deterministic lane/unit/subject_vN.png and parentTake", () => {
+  const genAsset = {
+    path: "art/hero/knight.png",
+    name: "knight.png",
+    manifest: { source: "generated", lane: "art", unit: "hero", file: "knight.png" },
+  };
+  assert.deepEqual(nextRedoReturnTarget(genAsset), {
+    returnPath: "art/hero/knight_v2.png",
+    parentTake: "generated:art/hero/knight.png",
+  });
+
+  // Computes next unused vN past existing versions (including gaps and source: prefixes).
+  assert.deepEqual(
+    nextRedoReturnTarget(genAsset, [
+      "generated:art/hero/knight_v2.png",
+      "art/hero/r1/knight_v4.png",
+      "art/other/knight_v9.png",
+      "art/hero/dark_knight_v12.png",
+    ]),
+    {
+      returnPath: "art/hero/knight_v5.png",
+      parentTake: "generated:art/hero/knight.png",
+    },
+  );
+
+  // Uses the asset's own _vN when it is higher than other versions.
+  const v3Asset = {
+    path: "art/hero/knight_v3.png",
+    name: "knight_v3.png",
+    manifest: { source: "generated", lane: "art", unit: "hero", file: "knight_v3.png" },
+  };
+  assert.deepEqual(nextRedoReturnTarget(v3Asset, ["art/hero/knight_v2.png"]), {
+    returnPath: "art/hero/knight_v4.png",
+    parentTake: "generated:art/hero/knight_v3.png",
+  });
+
+  // Project assets default to darkroom/edits/<subject>_vN.png matching server/darkroom-edit.mjs.
+  const projectAsset = { path: "assets/props/lantern.png", name: "lantern.png" };
+  assert.deepEqual(nextRedoReturnTarget(projectAsset, ["generated:darkroom/edits/lantern_v2.png"]), {
+    returnPath: "darkroom/edits/lantern_v3.png",
+    parentTake: "project:assets/props/lantern.png",
+  });
+
+  // Unsafe lane/unit segments fall back safely to darkroom/edits.
+  const unsafeAsset = {
+    path: "assets/icon.png",
+    name: "icon.png",
+    manifest: { source: "scratch", lane: "../escape", unit: "bad:unit" },
+  };
+  assert.deepEqual(nextRedoReturnTarget(unsafeAsset), {
+    returnPath: "darkroom/edits/icon_v2.png",
+    parentTake: "scratch:assets/icon.png",
+  });
+});
+
+test("redo prompt, send payload, and new-take brief carry returnPath and parentTake", () => {
+  const prompt = formatDarkroomRedoPrompt({
+    returnPath: "art/hero/knight_v3.png",
+    parentTake: "generated:art/hero/knight_v2.png",
+    overallNote: "Sharper silhouette",
+    markdown: payload.markdown,
+  });
+  assert.match(prompt, /Sharper silhouette/);
+  assert.match(prompt, /Return target: art\/hero\/knight_v3\.png/);
+  assert.match(prompt, /Parent take: generated:art\/hero\/knight_v2\.png/);
+  assert.match(prompt, /manifest\.json/);
+  assert.ok(prompt.endsWith(payload.markdown));
+
+  const sent = assembleDarkroomSendPayload(payload, {
+    returnPath: "art/hero/knight_v3.png",
+    parentTake: "generated:art/hero/knight_v2.png",
+  });
+  assert.equal(sent.returnPath, "art/hero/knight_v3.png");
+  assert.equal(sent.parentTake, "generated:art/hero/knight_v2.png");
+  assert.match(sent.text, /Return target: art\/hero\/knight_v3\.png/);
+  assert.match(sent.text, /Parent take: generated:art\/hero\/knight_v2\.png/);
+  assert.equal(sent.images.length, payload.crops.length + 1);
+
+  const brief = assembleNewTakeBrief(
+    "Knight",
+    { path: "art/hero/knight_v2.png", manifest: { source: "generated" } },
+    "brighter visor",
+    1,
+    { returnPath: "art/hero/knight_v3.png", parentTake: "generated:art/hero/knight_v2.png" },
+  );
+  assert.match(brief, /Return target: art\/hero\/knight_v3\.png/);
+  assert.match(brief, /Parent take: generated:art\/hero\/knight_v2\.png/);
+  assert.match(brief, /Tweak: brighter visor/);
+});
+
+test("active redo arrival matching and auto-select merge keep earlier takes intact", () => {
+  const baseTake = { path: "art/hero/knight.png", manifest: { source: "generated" } };
+  const redo = {
+    subjectId: "hero-knight",
+    subjectTitle: "Knight",
+    parentTake: "generated:art/hero/knight.png",
+    returnPath: "art/hero/knight_v2.png",
+    knownKeys: ["generated:art/hero/knight.png"],
+    sentAt: 1000,
+  };
+
+  assert.equal(isRedoWaitingForCard([redo], { id: "hero-knight", takes: [baseTake] }), true);
+  assert.equal(isRedoWaitingForCard([redo], { id: "other", takes: [baseTake] }), true);
+  assert.equal(isRedoWaitingForCard([redo], { id: "other", takes: [{ path: "art/other.png" }] }), false);
+
+  // Pruned or already-known takes do not trigger arrival.
+  const prunedTarget = { path: "art/hero/knight_v2.png", manifest: { source: "generated", pruned: true } };
+  assert.equal(findArrivedRedoTake(redo, [baseTake, prunedTarget]), undefined);
+
+  // Exact returnPath wins over another take with matching parentTake.
+  const fallbackTake = {
+    path: "art/hero/knight_alt.png",
+    manifest: { source: "generated", parentTake: "generated:art/hero/knight.png" },
+  };
+  const exactTake = {
+    path: "art/hero/knight_v2.png",
+    manifest: { source: "generated" },
+  };
+  assert.equal(findArrivedRedoTake(redo, [baseTake, fallbackTake, exactTake]), exactTake);
+  assert.equal(findArrivedRedoTake(redo, [baseTake, fallbackTake]), fallbackTake);
+
+  // resolveActiveRedos clears arrived redos while keeping unrelated pending redos.
+  const pendingRedo = {
+    subjectId: "prop-lamp",
+    subjectTitle: "Lamp",
+    parentTake: "generated:art/props/lamp.png",
+    returnPath: "art/props/lamp_v2.png",
+    knownKeys: ["generated:art/props/lamp.png"],
+    sentAt: 1001,
+  };
+  const resolved = resolveActiveRedos([redo, pendingRedo], [baseTake, exactTake]);
+  assert.deepEqual(resolved.waiting, [pendingRedo]);
+  assert.deepEqual(resolved.arrived, [{ redo, take: exactTake }]);
+
+  // Merging the arrived take appends it without dropping earlier takes or duplicating.
+  const merged = mergeArrivedTakeKeys(["generated:art/hero/knight.png"], "generated:art/hero/knight_v2.png");
+  assert.deepEqual(merged, ["generated:art/hero/knight.png", "generated:art/hero/knight_v2.png"]);
+  assert.deepEqual(mergeArrivedTakeKeys(merged, "generated:art/hero/knight_v2.png"), merged);
 });

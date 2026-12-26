@@ -123,6 +123,7 @@ function metadata(path, manifest, verdicts) {
     pinned: typeof entry.pinned === "boolean" ? entry.pinned : undefined,
     pruned: typeof entry.pruned === "boolean" ? entry.pruned : undefined,
     takeLabel: string(entry.takeLabel), layer: string(entry.layer), anchorRef: string(entry.anchorRef),
+    parentTake: entry.parentTake ? string(entry.parentTake) : undefined,
     round: Number.isInteger(entry.round) ? entry.round : undefined,
     kind: string(entry.kind) ?? manifest.kind, mediaKind: string(entry.mediaKind),
     tags: Array.isArray(entry.tags) ? entry.tags.filter((tag) => typeof tag === "string") : undefined,

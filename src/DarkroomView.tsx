@@ -6,7 +6,12 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, MAX_TAKES, batchTarget, deleteRequestTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
+import {
+  assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief,
+  isRedoWaitingForCard, MAX_TAKES, mergeArrivedTakeKeys, nextRedoReturnTarget, resolveActiveRedos,
+  batchTarget, deleteRequestTarget, onlyPainters, resolveDarkroomTargets,
+  type ActiveRedo, type DarkroomLook, type RedoReturnTarget,
+} from "./darkroomDispatch";
 import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { selectAgent, useSelectedId } from "./ui";
@@ -454,11 +459,13 @@ function CropThumbnail({ image, annotation }: { image?: HTMLImageElement; annota
 type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selectedId?: string };
 const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type DispatchControls = { sendFixes: () => boolean };
+type RedoDispatch = { returnTarget: RedoReturnTarget; onSent: (target: RedoReturnTarget) => void };
 
 const SHELF_LIMIT = 24;
 const LINEUP_LIMIT = 8;
 const TOGETHER_LIMIT = 48;
 const CHECK_EVERY_MS = 20_000;
+const REDO_POLL_MS = 10_000;
 const pieces = (n: number) => `${n} ${n === 1 ? "piece" : "pieces"}`;
 
 const SEND_BLOCKED = "Only your own device can send this";
@@ -536,7 +543,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   painters = [], loading, truncated, skippedFolders, filesTruncated, error, retry, onChange, onRefresh, mockSkin,
   browseFilter, onBrowseFilter, browseSearch, onBrowseSearch, browseFolder, onBrowseFolder,
   sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
-  activeBrowseKey, browseScrollRef, initialModePicked }: {
+  activeBrowseKey, browseScrollRef, initialModePicked,
+  activeRedos = [], highlightedTakeKey = "", allAssetPaths = [], onRedoSent }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -581,6 +589,10 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   activeBrowseKey?: string;
   browseScrollRef: React.RefObject<HTMLDivElement | null>;
   initialModePicked: React.MutableRefObject<boolean>;
+  activeRedos?: readonly ActiveRedo[];
+  highlightedTakeKey?: string;
+  allAssetPaths?: readonly string[];
+  onRedoSent?: (redo: Omit<ActiveRedo, "sentAt">) => void;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -981,8 +993,16 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     setActionError("");
     setSendingNewTake(true);
     try {
-      await sendMessage(askAgent.id, assembleNewTakeBrief(card.title, reference, mockTweak, takeCount));
+      const target = nextRedoReturnTarget(reference, allAssetPaths);
+      await sendMessage(askAgent.id, assembleNewTakeBrief(card.title, reference, mockTweak, takeCount, target));
       rememberAsked([takeAskId(card, takeCount)]);
+      onRedoSent?.({
+        subjectId: card.id,
+        subjectTitle: card.title,
+        parentTake: target.parentTake,
+        returnPath: target.returnPath,
+        knownKeys: [...new Set([...card.takes.map(assetKey), assetKey(reference)])],
+      });
       setMockTweak("");
       setMockTweakOpen(false);
       setNotice((takeCount > 1 ? `${takeCount} new takes` : "New take") + " requested from " + (askAgent.title || askAgent.id) + ".");
@@ -1095,9 +1115,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       const canPin = live && manifest?.source === "generated";
       const canPrune = isPrunable(asset);
       const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
+      const waitingRedo = isRedoWaitingForCard(activeRedos, card);
+      const hasNewTake = Boolean(highlightedTakeKey) && card.takes.some((take) => assetKey(take) === highlightedTakeKey);
       const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
         manifest?.pinned && "Pinned", (verdicts[assetKey(asset)] ?? manifest?.verdict) && verdictWords(takeVerdict(asset, verdicts))].filter(Boolean).join(" · ");
-      return <article key={card.id} className="dr-board-card">
+      return <article key={card.id} className="dr-board-card" data-new-take={hasNewTake ? "true" : undefined}>
         <div className="dr-board-art">
           <button type="button" className="dr-board-open" aria-label={card.title} aria-description={details}
             title={card.takes.map((take) => take.path).join("\n")} onClick={(e) => {
@@ -1116,6 +1138,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
             <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
           </button>
+          {waitingRedo && <span className="dr-waiting-badge" role="status">Waiting for new take…</span>}
           {(canApprove || canPin || canPrune) && <div className="dr-board-triage">
             {canApprove && <button type="button" disabled={!canSend || DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
             {canPin && <button type="button" aria-pressed={!!manifest?.pinned} disabled={!canSend || DEMO} aria-disabled={pending || undefined}
@@ -1155,6 +1178,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     const slotState = (slot: MissingSlot) => isBeingPainted(slot, painters) ? "Painting" : asked[slot.id] ? "Asked for" : "Missing";
     const chosen = toMake.filter((slot) => !confirming?.has(slot.id));
     const takeAsked = selectedCard && waitingTakeId(selectedCard, asked);
+    const selectedWaitingRedo = selectedCard ? isRedoWaitingForCard(activeRedos, selectedCard) : false;
     const askedAt = (id: string) => new Date(asked[id]).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     const blockedNote = DEMO ? "" : !canSend ? "You can look here, but only your own device can ask for art or pick takes."
       : !batchAgent && !artAgent && toMake.length > 0 ? "No one is working in this project right now, so there is no one to ask for the missing art."
@@ -1370,7 +1394,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                       const canApprove = !asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" && !entry.isGood;
                       const canPin = !asset.manifest?.pruned && asset.manifest?.source === "generated";
                       const canPrune = isPrunable(asset);
-                      return <div key={card.id} className="dr-mock-tile-wrap" data-selected={isSelected || undefined}>
+                      const waitingRedo = isRedoWaitingForCard(activeRedos, card);
+                      const hasNewTake = Boolean(highlightedTakeKey) && card.takes.some((take) => assetKey(take) === highlightedTakeKey);
+                      return <div key={card.id} className="dr-mock-tile-wrap" data-selected={isSelected || undefined} data-new-take={hasNewTake ? "true" : undefined}>
                         <button type="button" className="mock-row dr-mock-tile" aria-pressed={isSelected}
                           aria-label={card.title}
                           title={card.takes.map((take) => take.path).join("\n")}
@@ -1388,7 +1414,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                             {cwd && <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />}
                           </span>
                           <b className="dr-mock-tile-label">{pieceName(card.title)}</b>
-                          {!entry.isGood && <span className="dr-mock-tile-review">To review</span>}
+                          {waitingRedo
+                            ? <span className="dr-waiting-badge" role="status">Waiting for new take…</span>
+                            : !entry.isGood && <span className="dr-mock-tile-review">To review</span>}
                         </button>
                         {(canApprove || canPin || canPrune) && <div className="dr-board-triage dr-mock-tile-triage">
                           {canApprove && <button type="button" disabled={!canSend || DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
@@ -1544,7 +1572,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                     </span>
                   </button>;
                 })}
-                {takeAsked && <span className="dr-mock-take-waiting">New take asked for</span>}
+                {(takeAsked || selectedWaitingRedo) && <span className="dr-mock-take-waiting" role="status">Waiting for new take…</span>}
               </div>
               <p className="dr-mock-aside-note">
                 {takeStatusCopy}
@@ -1816,7 +1844,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   needsYou?: number;
   onNeedsYou?: () => void;
   stageOverlay?: (asset: MediaAsset, image: Size, transform: StageTransform) => ReactNode;
-  inspector?: (asset: MediaAsset | undefined, annotationCount: number, controls: Ref<DispatchControls>, buildExport?: BuildExport) => ReactNode;
+  inspector?: (
+    asset: MediaAsset | undefined,
+    annotationCount: number,
+    controls: Ref<DispatchControls>,
+    buildExport?: BuildExport,
+    redo?: RedoDispatch,
+  ) => ReactNode;
 }) {
   const canSend = useCanSend();
   const storybookPresent = useStorybookPresent(projectId);
@@ -1869,6 +1903,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [image, setImage] = useState<HTMLImageElement>();
   const [editOpen, setEditOpen] = useState(false);
   const [editState, setEditState] = useState<DarkroomEditState>();
+  const [activeRedos, setActiveRedos] = useState<ActiveRedo[]>([]);
+  const [highlightedTakeKey, setHighlightedTakeKey] = useState("");
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
@@ -1960,6 +1996,55 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     })];
   }, [projectAssets, generatedIndex, noise, changes]);
   const { visual, audio } = useMemo(() => partitionDarkroomAudio(assets), [assets]);
+  const allAssetPaths = useMemo(() => assets.map(assetKey), [assets]);
+  const registerRedo = useCallback((redo: Omit<ActiveRedo, "sentAt">) => {
+    setActiveRedos((current) => {
+      const exists = current.some((item) => item.parentTake === redo.parentTake && item.returnPath === redo.returnPath);
+      if (exists) return current;
+      return [...current, { ...redo, sentAt: Date.now() }];
+    });
+  }, []);
+  useEffect(() => {
+    if (!activeRedos.length) return;
+    const { waiting, arrived } = resolveActiveRedos(activeRedos, assets);
+    if (!arrived.length) return;
+    setActiveRedos(waiting);
+    const latest = arrived[arrived.length - 1];
+    const arrivedKey = assetKey(latest.take);
+    setHighlightedTakeKey(arrivedKey);
+    const openMatch = arrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
+    if (openMatch && subject) {
+      const newKey = assetKey(openMatch.take);
+      setHighlightedTakeKey(newKey);
+      setSubject((current) => {
+        if (!current || !current.keys.includes(openMatch.redo.parentTake)) return current;
+        return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
+      });
+      clearTakeControls();
+      setSelection({ key: newKey, viewport: undefined });
+      setFeedback({ message: "New take arrived." });
+    } else {
+      setFeedback({ message: `New take arrived for ${latest.redo.subjectTitle}.` });
+    }
+  }, [activeRedos, assets, subject]);
+  const refreshRedoRef = useRef(refreshArt);
+  useEffect(() => { refreshRedoRef.current = refreshArt; });
+  const pollingRedos = activeRedos.length > 0 && Boolean(index && generatedIndex) && !error;
+  useEffect(() => {
+    if (!pollingRedos) return;
+    const look = () => {
+      if (document.visibilityState === "hidden") return;
+      void refreshRedoRef.current().catch(() => { /* Retry on the next interval or focus event. */ });
+    };
+    const timer = window.setInterval(look, REDO_POLL_MS);
+    window.addEventListener("focus", look);
+    document.addEventListener("visibilitychange", look);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", look);
+      document.removeEventListener("visibilitychange", look);
+    };
+  }, [pollingRedos]);
   useEffect(() => {
     if (chosenTab || !index || !generatedIndex) return;
     const statuses = new Set(visual.map((asset) => assetStatus(asset, verdicts)));
@@ -2286,7 +2371,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setSendingTake(true);
     setFeedback(undefined);
     try {
-      await sendMessage(stageAgent.id, assembleNewTakeBrief(subject.title, asset, tweak));
+      const target = nextRedoReturnTarget(asset, allAssetPaths);
+      await sendMessage(stageAgent.id, assembleNewTakeBrief(subject.title, asset, tweak, 1, target));
+      registerRedo({
+        subjectId: "",
+        subjectTitle: subject.title,
+        parentTake: target.parentTake,
+        returnPath: target.returnPath,
+        knownKeys: [...new Set([...takes.map(assetKey), assetKey(asset)])],
+      });
       setTweak("");
       setFeedback({ message: "New take requested from " + (stageAgent.title || stageAgent.id) + "." });
       const pendingRedo = returnToSortAfterRedo.current;
@@ -2318,7 +2411,21 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const buildExport = image && asset?.kind === "image"
     ? () => buildDarkroomExportPayload(image, asset.path, annotations, asset.manifest)
     : undefined;
-  const footer = inspector?.(asset, annotations.length, dispatchControls, buildExport);
+  const stageRedoTarget = asset && asset.kind === "image" ? nextRedoReturnTarget(asset, allAssetPaths) : undefined;
+  const stageRedo: RedoDispatch | undefined = stageRedoTarget
+    ? {
+        returnTarget: stageRedoTarget,
+        onSent: (target) => registerRedo({
+          subjectId: "",
+          subjectTitle: subject?.title ?? asset?.name ?? "",
+          parentTake: target.parentTake,
+          returnPath: target.returnPath,
+          knownKeys: [...new Set([...takes.map(assetKey), ...(asset ? [assetKey(asset)] : [])])],
+        }),
+      }
+    : undefined;
+  const footer = inspector?.(asset, annotations.length, dispatchControls, buildExport, stageRedo);
+  const stageWaitingRedo = Boolean(subject && activeRedos.some((redo) => redo.parentTake === selected || subject.keys.includes(redo.parentTake)));
   const sendFixes = () => {
     if (!annotations.length) {
       setTool("Box");
@@ -2445,7 +2552,11 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         onStartSort={startSort}
         activeBrowseKey={sortKeyAnchor}
         browseScrollRef={browseScrollRef}
-        initialModePicked={initialModePicked} />
+        initialModePicked={initialModePicked}
+        activeRedos={activeRedos}
+        highlightedTakeKey={highlightedTakeKey}
+        allAssetPaths={allAssetPaths}
+        onRedoSent={registerRedo} />
       {sortOpen && !stageOpen && cwd && (
         <DarkroomSortMode
           cwd={cwd}
@@ -2478,6 +2589,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 const key = assetKey(take);
                 const verdict = pending?.action === "status" && pending.key === key ? "PASS" : takeVerdict(take, verdicts);
                 return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdictWords(verdict)}
+                  data-new-take={key === highlightedTakeKey ? "true" : undefined}
                   disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
                   title={take.path + " · " + verdictWords(verdict)} onClick={() => selectTake(i)}>
                   {i < 9 && <kbd>{i + 1}</kbd>}
@@ -2485,6 +2597,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
                 </button>;
               })}
+              {stageWaitingRedo && <span className="dr-waiting-badge" role="status">Waiting for new take…</span>}
             </div>
             {needsButton}
           </div>
@@ -2587,10 +2700,12 @@ type Targets = ReturnType<typeof resolveDarkroomTargets>;
 type Agent = Targets["artAgents"][number];
 const targetLabel = ({ title, labels, id }: Agent) => [labels.profile || labels.role, title || id, labels.lane].filter(Boolean).join(" · ");
 
-function DispatchFooter({ targets, annotationCount, buildExport, onJump, controls }: {
+function DispatchFooter({ targets, annotationCount, buildExport, returnTarget, onRedoSent, onJump, controls }: {
   targets: Targets;
   annotationCount: number;
   buildExport: BuildExport;
+  returnTarget?: RedoReturnTarget;
+  onRedoSent?: (target: RedoReturnTarget) => void;
   controls: Ref<DispatchControls>;
   onJump: (id: string) => void;
 }) {
@@ -2612,7 +2727,10 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
     setSent(undefined);
     try {
       const payload = buildExport();
-      const { text, images } = assembleDarkroomSendPayload(payload);
+      const { text, images } = assembleDarkroomSendPayload(
+        payload,
+        returnTarget ? { returnPath: returnTarget.returnPath, parentTake: returnTarget.parentTake } : undefined,
+      );
       const previous = failedSend.current;
       const sameSend = previous?.agentId === target.id && previous.text === text
         && previous.images.length === images.length
@@ -2621,6 +2739,7 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
       failedSend.current = { agentId: target.id, text, images, send: sendPrepared };
       await sendPrepared();
       failedSend.current = null;
+      if (returnTarget) onRedoSent?.(returnTarget);
       setSent({ agent: target, omitted: payload.crops.length + 1 - images.length });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -2680,8 +2799,9 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
     onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} deleteAgent={deleteRequestTarget(targets)} painters={onlyPainters(targets.artAgents)}
-    inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
-      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
+    inspector={(asset, annotationCount, controls, buildExport, redo) => buildExport &&
+      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount}
+        buildExport={buildExport} returnTarget={redo?.returnTarget} onRedoSent={redo?.onSent} onJump={onJump} />} />;
 }
 
 /** The Darkroom as a station: in the mock frame it can also send to the project's live agents. */
@@ -2695,6 +2815,7 @@ export function DarkroomStationView({ projectId, view }: { projectId: string; vi
     { projectId: view?.team.id ?? projectId, selectedAgentId },
   );
   return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} deleteAgent={deleteRequestTarget(targets)} painters={onlyPainters(targets.artAgents)}
-    inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
-      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={selectAgent} />} />;
+    inspector={(asset, annotationCount, controls, buildExport, redo) => buildExport &&
+      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount}
+        buildExport={buildExport} returnTarget={redo?.returnTarget} onRedoSent={redo?.onSent} onJump={selectAgent} />} />;
 }

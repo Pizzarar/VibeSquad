@@ -98,6 +98,7 @@ test("manifest entries match the full unit-relative path, last duplicate wins, g
   assert.equal(first.prompt, undefined);
   const r2 = find("cast/r2/a.png");
   assert.match(r2.contentHash, /^[0-9a-f]{64}$/);
+  assert.equal(r2.parentTake, undefined);
   assert.deepEqual(r2, {
     source: "generated", lane: "art", unit: "cast", path: "art/cast/r2/a.png", file: "r2/a.png",
     name: "a.png", ext: "png", size: bytes.length, modifiedAt: r2.modifiedAt, contentHash: r2.contentHash, ...second,
@@ -109,6 +110,28 @@ test("manifest entries match the full unit-relative path, last duplicate wins, g
     assert.equal(item.prompt, undefined);
     assert.equal(item.round, undefined);
   }
+});
+
+test("manifest parentTake is surfaced in generated asset metadata and empty values are omitted", async (t) => {
+  const { generated, index } = await fixture(t);
+  const dir = join(generated, "art", "hero");
+  for (const file of ["knight.png", "knight_v2.png", "knight_v3.png", "knight_v4.png"]) put(join(dir, file));
+  put(join(dir, "manifest.json"), JSON.stringify({
+    unit: "hero",
+    lane: "art",
+    entries: [
+      { file: "knight.png" },
+      { file: "knight_v2.png", parentTake: "generated:art/hero/knight.png" },
+      { file: "knight_v3.png", parentTake: "" },
+      { file: "knight_v4.png", parentTake: 42 },
+    ],
+  }));
+  const { items } = await index();
+  const byPath = new Map(items.map((item) => [item.path, item]));
+  assert.equal(byPath.get("art/hero/knight.png").parentTake, undefined);
+  assert.equal(byPath.get("art/hero/knight_v2.png").parentTake, "generated:art/hero/knight.png");
+  assert.equal(Object.hasOwn(byPath.get("art/hero/knight_v3.png"), "parentTake"), false);
+  assert.equal(Object.hasOwn(byPath.get("art/hero/knight_v4.png"), "parentTake"), false);
 });
 
 test("scratch sources backfill by unit, sorted across roots, with scoped cache and reset", async (t) => {

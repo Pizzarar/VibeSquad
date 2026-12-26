@@ -42,10 +42,169 @@ const attachment = ({ data, mimeType }: Attachment) => ({ data, mimeType });
 const runnerInputBytes = 24 * 1024 * 1024;
 const jsonBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
+const SOURCE_PREFIX_RE = /^(?:generated|scratch|repo-scratch|project):/;
+const SAFE_SEGMENT_RE = /^[^/\\:\p{Cc}]+$/u;
+const BLOCKED_SEGMENTS = new Set([".", ".."]);
+
+function safeTargetSegment(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value || trimmed.startsWith(".") || trimmed.includes("..")
+    || BLOCKED_SEGMENTS.has(trimmed) || !SAFE_SEGMENT_RE.test(trimmed) || /[. ]$/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function splitSubjectVersion(fileName: string): { stem: string; version?: number } {
+  const base = fileName.replace(/\.[a-z0-9]+$/i, "");
+  const match = /_v(\d+)$/i.exec(base);
+  if (match) {
+    const stem = base.slice(0, match.index).replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "take";
+    const version = Number(match[1]);
+    return { stem, version: Number.isSafeInteger(version) && version >= 1 ? version : undefined };
+  }
+  const stem = base.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "take";
+  return { stem };
+}
+
+export type RedoReturnTarget = { returnPath: string; parentTake: string };
+
+/** Computes a deterministic `<lane>/<unit>/<subject>_vN.png` return target and `parentTake` ref for a redo request. */
+export function nextRedoReturnTarget(
+  asset: Pick<MediaAsset, "path" | "name" | "manifest">,
+  existingPaths: readonly string[] = [],
+  { lane: laneOverride, unit: unitOverride }: { lane?: string; unit?: string } = {},
+): RedoReturnTarget {
+  const source = asset.manifest?.source ?? "project";
+  const cleanAssetPath = asset.path.replaceAll("\\", "/");
+  const parentTake = `${source}:${cleanAssetPath}`;
+  const pathParts = cleanAssetPath.split("/");
+  const lane = safeTargetSegment(laneOverride)
+    ?? safeTargetSegment(asset.manifest?.lane)
+    ?? (source === "generated" && pathParts.length >= 3 ? safeTargetSegment(pathParts[0]) : undefined)
+    ?? "darkroom";
+  const unit = safeTargetSegment(unitOverride)
+    ?? safeTargetSegment(asset.manifest?.unit)
+    ?? (source === "generated" && pathParts.length >= 3 ? safeTargetSegment(pathParts[1]) : undefined)
+    ?? "edits";
+  const fileName = (asset.manifest?.file ?? asset.name ?? pathParts[pathParts.length - 1] ?? "").split(/[\\/]/).pop() ?? "";
+  const { stem, version: ownVersion } = splitSubjectVersion(fileName);
+  const unitPrefix = `${lane}/${unit}/`.toLowerCase();
+  const escapedStem = stem.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const versionFileRe = new RegExp(`(?:^|/)${escapedStem}_v(\\d+)\\.[a-z0-9]+$`, "i");
+  let maxUsed = ownVersion ?? 1;
+  for (const raw of [cleanAssetPath, ...existingPaths]) {
+    const normalized = raw.replace(SOURCE_PREFIX_RE, "").replaceAll("\\", "/");
+    if (!normalized.toLowerCase().startsWith(unitPrefix)) continue;
+    const rel = normalized.slice(unitPrefix.length);
+    const match = versionFileRe.exec(rel);
+    if (!match) continue;
+    const num = Number(match[1]);
+    if (Number.isSafeInteger(num) && num > maxUsed) maxUsed = num;
+  }
+  return {
+    returnPath: `${lane}/${unit}/${stem}_v${maxUsed + 1}.png`,
+    parentTake,
+  };
+}
+
+/** Formats redo instructions with a deterministic return target path and parentTake reference. */
+export function formatDarkroomRedoPrompt({
+  returnPath = "",
+  parentTake = "",
+  markdown = "",
+  overallNote = "",
+}: {
+  returnPath?: string;
+  parentTake?: string;
+  markdown?: string;
+  overallNote?: string;
+}): string {
+  const targetLines = [
+    returnPath && `Return target: ${returnPath}`,
+    parentTake && `Parent take: ${parentTake}`,
+  ].filter(Boolean);
+  const targetBlock = targetLines.length
+    ? [
+        "Save the new take to this exact path (keep the parent take intact):",
+        ...targetLines,
+        "Record the same unit and parentTake in manifest.json so it shows up and highlights in the Darkroom.",
+      ].join("\n")
+    : "";
+  return [overallNote.trim(), targetBlock, markdown.trim()].filter(Boolean).join("\n\n");
+}
+
+export type ActiveRedo = {
+  subjectId: string;
+  subjectTitle: string;
+  parentTake: string;
+  returnPath: string;
+  knownKeys: readonly string[];
+  sentAt: number;
+};
+
+const assetKeyOf = (asset: Pick<MediaAsset, "path" | "manifest">) => `${asset.manifest?.source ?? "project"}:${asset.path}`;
+
+/** Returns the first newly landed generated take matching an active redo's returnPath or parentTake. */
+export function findArrivedRedoTake<T extends Pick<MediaAsset, "path" | "manifest">>(
+  redo: ActiveRedo,
+  assets: readonly T[],
+): T | undefined {
+  const known = new Set(redo.knownKeys);
+  const exactTarget = assets.find((asset) =>
+    asset.manifest?.source === "generated"
+    && !asset.manifest.pruned
+    && asset.path === redo.returnPath
+    && !known.has(assetKeyOf(asset)),
+  );
+  if (exactTarget) return exactTarget;
+  return assets.find((asset) =>
+    asset.manifest?.source === "generated"
+    && !asset.manifest.pruned
+    && Boolean(redo.parentTake)
+    && asset.manifest.parentTake === redo.parentTake
+    && !known.has(assetKeyOf(asset)),
+  );
+}
+
+/** Splits active redos into still-waiting redos and arrived `{ redo, take }` pairs. */
+export function resolveActiveRedos<T extends Pick<MediaAsset, "path" | "manifest">>(
+  redos: readonly ActiveRedo[],
+  assets: readonly T[],
+): { waiting: ActiveRedo[]; arrived: Array<{ redo: ActiveRedo; take: T }> } {
+  const waiting: ActiveRedo[] = [];
+  const arrived: Array<{ redo: ActiveRedo; take: T }> = [];
+  for (const redo of redos) {
+    const take = findArrivedRedoTake(redo, assets);
+    if (take) arrived.push({ redo, take });
+    else waiting.push(redo);
+  }
+  return { waiting, arrived };
+}
+
+/** Merges a newly arrived take key into an open subject's key list while keeping all earlier takes intact. */
+export function mergeArrivedTakeKeys(existingKeys: readonly string[], arrivedKey: string): string[] {
+  return existingKeys.includes(arrivedKey) ? [...existingKeys] : [...existingKeys, arrivedKey];
+}
+
+/** Returns true when any active redo targets the given subject card. */
+export function isRedoWaitingForCard(
+  redos: readonly ActiveRedo[],
+  card: { id: string; takes: readonly Pick<MediaAsset, "path" | "manifest">[] },
+): boolean {
+  return redos.some((redo) =>
+    (Boolean(redo.subjectId) && redo.subjectId === card.id)
+    || (Boolean(redo.parentTake) && card.takes.some((take) => assetKeyOf(take) === redo.parentTake)),
+  );
+}
+
 export function assembleDarkroomSendPayload({ markdown, overview, crops }: ExportPayload, {
-  overallNote = "", maxImages = Infinity, maxBytes = runnerInputBytes,
-}: { overallNote?: string; maxImages?: number; maxBytes?: number } = {}) {
-  const notes = [overallNote.trim(), markdown].filter(Boolean).join("\n\n");
+  overallNote = "", maxImages = Infinity, maxBytes = runnerInputBytes, returnPath = "", parentTake = "",
+}: { overallNote?: string; maxImages?: number; maxBytes?: number; returnPath?: string; parentTake?: string } = {}) {
+  const notes = (returnPath || parentTake)
+    ? formatDarkroomRedoPrompt({ returnPath, parentTake, markdown, overallNote })
+    : [overallNote.trim(), markdown].filter(Boolean).join("\n\n");
   const images = [attachment(overview)];
   // Base64 is ASCII and never needs JSON escaping. Count each attachment once, including its comma.
   const emptyImageBytes = jsonBytes({ data: "", mimeType: overview.mimeType });
@@ -57,6 +216,10 @@ export function assembleDarkroomSendPayload({ markdown, overview, crops }: Expor
     images.push(attachment(crop));
     bytes += extra;
   }
+  const extraFields = {
+    ...(returnPath ? { returnPath } : {}),
+    ...(parentTake ? { parentTake } : {}),
+  };
   // Keep a prefix in annotation order and make room for the omission notice itself.
   while (images.length && maxImages >= 1) {
     const omitted = crops.length + 1 - images.length;
@@ -64,7 +227,7 @@ export function assembleDarkroomSendPayload({ markdown, overview, crops }: Expor
       ? `\n\nAttachment limit reached. Last ${omitted} ${omitted === 1 ? "crop" : "crops"} omitted. All fix notes are included.`
       : "";
     // JSON escapes the line breaks. Only the surrounding string quotes are already counted.
-    if (bytes + jsonBytes(notice) - 2 <= limit) return { text: notes + notice, images };
+    if (bytes + jsonBytes(notice) - 2 <= limit) return { text: notes + notice, images, ...extraFields };
     bytes -= 1 + emptyImageBytes + images.pop()!.data.length;
   }
   throw new Error("The overview and notes exceed the send limit. Try a smaller image or shorter notes.");
@@ -148,12 +311,14 @@ export function assembleBulkRedoBrief(paths: readonly string[], note: string): s
   ].filter(Boolean).join("\n\n");
 }
 
-export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string, takes = 1) {
+export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string, takes = 1, returnTarget?: RedoReturnTarget) {
   return [
     `Generate ${takes > 1 ? `${takes} new takes` : "a new take"} for this Darkroom subject. Keep the reference take intact.` + HAND_IN
       + (takes > 1 ? " Make the new takes clearly different, and end each file name with its own next free number, like _v2." : ""),
     "Subject: " + title,
     "Reference take: " + asset.path,
+    returnTarget?.returnPath && "Return target: " + returnTarget.returnPath,
+    returnTarget?.parentTake && "Parent take: " + returnTarget.parentTake,
     "Source: " + (asset.manifest?.source ?? "project"),
     asset.manifest && "Take metadata: " + JSON.stringify(asset.manifest),
     tweak.trim() && "Tweak: " + tweak.trim(),

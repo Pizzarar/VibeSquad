@@ -246,6 +246,32 @@ html:root .dr-root .dr-manifest button.dr-promotion {
   background: var(--dr-panel);
 }
 .dr-board-card:focus-within, .dr-board-card:hover { border-color: var(--dr-active); }
+.dr-board-card[data-new-take="true"], .dr-mock-tile-wrap[data-new-take="true"] {
+  border-color: var(--dr-active);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-active) 35%, transparent);
+}
+.dr-waiting-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px dashed var(--dr-active);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dr-panel) 90%, var(--dr-active) 10%);
+  color: var(--dr-active);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dr-board-art .dr-waiting-badge {
+  position: absolute;
+  inset-block-end: 44px;
+  inset-inline-start: 6px;
+  pointer-events: none;
+}
+.dr-take-strip button[data-new-take="true"] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-active) 55%, transparent);
+}
 .dr-board-art { position: relative; }
 html:root .dr-root button.dr-board-open {
   display: block;
