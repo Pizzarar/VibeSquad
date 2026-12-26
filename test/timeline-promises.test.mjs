@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
 import { once } from "node:events";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -31,6 +31,7 @@ import {
 } from "../server/timeline-promises.mjs";
 import { HOOK_ONLY_SPAWN_LABELS } from "../runner/runner.mjs";
 import { KNOWN_VERBS, assertPromiseCaller, commandPromise, parseArgs } from "../cli/vs.mjs";
+import { serveDistWithPromiseWebp } from "../scripts/capture-promise-pictures.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_TMP_ROOT = path.join(os.homedir(), ".cache", "vs-test-tmp", "hub-promise-data");
@@ -906,7 +907,7 @@ function readWebpSize(buf, label) {
   assert.fail(`${label}: unsupported WebP chunk ${chunk}`);
 }
 
-test("all 15 promise part pictures exist, are 16:9, and are at least 1600px wide", () => {
+test("all 15 promise part pictures exist and are 1600x900 (16:9)", () => {
   const uiFile = path.join(REPO_ROOT, "docs", "promises", "vibesquad-ui.json");
   const raw = JSON.parse(readFileSync(uiFile, "utf8"));
   assert.equal(raw.parts.length, 15);
@@ -915,7 +916,93 @@ test("all 15 promise part pictures exist, are 16:9, and are at least 1600px wide
     const file = path.join(REPO_ROOT, "public", part.image);
     const buf = readFileSync(file);
     const { w, h } = readWebpSize(buf, part.image);
-    assert.ok(w >= 1600, `${part.image}: expected width >= 1600, got ${w}`);
+    assert.equal(w, 1600, `${part.image}: expected width 1600, got ${w}`);
+    assert.equal(h, 900, `${part.image}: expected height 900, got ${h}`);
     assert.equal(w * 9, h * 16, `${part.image}: expected exact 16:9 ratio, got ${w}x${h}`);
   }
+});
+
+function rawGet(baseUrl, requestPath) {
+  const { hostname, port } = new URL(baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname, port, path: requestPath, method: "GET" }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("capture-promise-pictures static server refuses traversal, null bytes, backslashes, and escaping symlinks", async (t) => {
+  const root = mkdtempSync(path.join(TEST_TMP_ROOT, "cap-srv-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const publicDir = path.join(root, "public");
+  const promiseDir = path.join(publicDir, "ui", "promise");
+  const distDir = path.join(root, "dist");
+  const outsideDir = path.join(root, "outside");
+  mkdirSync(promiseDir, { recursive: true });
+  mkdirSync(path.join(distDir, "assets"), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  writeFileSync(path.join(outsideDir, "secret.txt"), "TOP-SECRET");
+  writeFileSync(path.join(outsideDir, "secret.webp"), "SECRET-WEBP");
+  writeFileSync(path.join(promiseDir, "ok.webp"), "OK-WEBP");
+  writeFileSync(path.join(distDir, "index.html"), "<html>OK-INDEX</html>");
+  writeFileSync(path.join(distDir, "assets", "app.js"), "console.log('ok');");
+
+  // Symlinks escaping public/ and dist/
+  symlinkSync(path.join(outsideDir, "secret.webp"), path.join(promiseDir, "escape.webp"));
+  symlinkSync(outsideDir, path.join(promiseDir, "escape-dir"));
+  symlinkSync(path.join(outsideDir, "secret.txt"), path.join(distDir, "escape.txt"));
+  symlinkSync(outsideDir, path.join(distDir, "escape-dir"));
+  symlinkSync(path.join(outsideDir, "missing.txt"), path.join(distDir, "dangling.txt"));
+
+  const srv = await serveDistWithPromiseWebp({ publicDir, distDir });
+  t.after(() => srv.close());
+
+  // Valid requests work
+  const okIndex = await rawGet(srv.baseUrl, "/");
+  assert.equal(okIndex.status, 200);
+  assert.equal(okIndex.body, "<html>OK-INDEX</html>");
+
+  const okAsset = await rawGet(srv.baseUrl, "/assets/app.js");
+  assert.equal(okAsset.status, 200);
+  assert.equal(okAsset.body, "console.log('ok');");
+
+  const okWebp = await rawGet(srv.baseUrl, "/ui/promise/ok.webp");
+  assert.equal(okWebp.status, 200);
+  assert.equal(okWebp.body, "OK-WEBP");
+
+  // Traversal, encoding, null-byte, backslash, and escaping-symlink requests must fail closed
+  const badPaths = [
+    "/../outside/secret.txt",
+    "/assets/../../outside/secret.txt",
+    "/ui/promise/../../../outside/secret.webp",
+    "/%2e%2e/outside/secret.txt",
+    "/ui/promise/%2e%2e/%2e%2e/%2e%2e/outside/secret.webp",
+    "/assets/app.js%00.html",
+    "/ui/promise/ok.webp%00.webp",
+    "/..\\outside\\secret.txt",
+    "/%5coutside%5csecret.txt",
+    "/ui/promise/escape.webp",
+    "/ui/promise/escape-dir/secret.webp",
+    "/ui/promise/escape-dir/nonexistent.webp",
+    "/escape.txt",
+    "/escape-dir/secret.txt",
+    "/escape-dir/nonexistent.txt",
+    "/dangling.txt",
+  ];
+  for (const p of badPaths) {
+    const res = await rawGet(srv.baseUrl, p);
+    assert.ok(res.status === 403 || res.status === 404, `${p}: expected 403 or 404, got ${res.status}`);
+    assert.ok(!res.body.includes("TOP-SECRET"), `${p}: leaked outside secret`);
+    assert.ok(!res.body.includes("SECRET-WEBP"), `${p}: leaked outside webp`);
+  }
+
+  // Malformed percent-encoding returns 400 (never crashes server)
+  const badEnc = await rawGet(srv.baseUrl, "/%E0%A4%A");
+  assert.equal(badEnc.status, 400);
 });
