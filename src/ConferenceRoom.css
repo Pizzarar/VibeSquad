@@ -1147,11 +1147,28 @@ html[data-skin="final-mock"] .conf-mock-composer-btns {
   align-items: center;
   gap: 8px;
 }
-html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:not(:disabled),
+html[data-skin="final-mock"] .conf-mock-chat-row button.conf-mock-continue-chat {
   /* Solid teal under the label, so it stays readable if the bevel image is missing. */
   background: var(--cyan) content-box;
   color: var(--mock-ink-btn);
   border-width: 0; /* not "border: 0": that would drop the bevel image */
+}
+html[data-skin="final-mock"] .conf-mock-chat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+html[data-skin="final-mock"] .conf-mock-chat-row button.conf-mock-continue-chat {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+html[data-skin="final-mock"] .conf-mock-chat-row button.conf-mock-write-here {
+  font-size: 12px;
+  cursor: pointer;
 }
 html[data-skin="final-mock"] .conf-mock-composer-btns button.conf-primary:disabled {
   border-image-source: none;
@@ -1207,7 +1224,8 @@ html[data-skin="final-mock"][data-theme="light"] .conf-mock-lineup {
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-sun {
   background-image: url("/ui/shell-v2/mock/conf-sun-light.png");
 }
-html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:not(:disabled),
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-chat-row button.conf-mock-continue-chat {
   color: var(--on-cyan-fill);
 }
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-composer-btns button.conf-primary:disabled,
@@ -1234,7 +1252,8 @@ html[data-skin="final-mock"][data-plain="1"] .conf-mock-seat.is-selected .conf-m
 html[data-skin="final-mock"][data-plain="1"] .conf-mock-slate {
   border-bottom: 1px solid var(--line);
 }
-html[data-skin="final-mock"][data-plain="1"] .conf-mock-composer-btns button.conf-primary:not(:disabled) {
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-composer-btns button.conf-primary:not(:disabled),
+html[data-skin="final-mock"][data-plain="1"] .conf-mock-chat-row button.conf-mock-continue-chat {
   background: var(--cyan);
   color: var(--on-cyan-fill);
 }

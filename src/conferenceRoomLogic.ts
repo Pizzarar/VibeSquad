@@ -324,5 +324,22 @@ export function mergeCreatedInboxCards<T extends { id: string }>(
   };
 }
 
+/** Whether the mock-skin room shows its full bottom composer instead of the slim chat-first row. */
+export function shouldShowConferenceComposer({
+  roundCount,
+  hasUnsentText,
+  hasStagedImages,
+  hasProjectChat,
+  expanded,
+}: {
+  roundCount: number;
+  hasUnsentText: boolean;
+  hasStagedImages: boolean;
+  hasProjectChat: boolean;
+  expanded: boolean;
+}): boolean {
+  return expanded || roundCount === 0 || hasUnsentText || hasStagedImages || !hasProjectChat;
+}
+
 export const transcriptFileName = (title: string) =>
   `${title.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "conference"}.md`;

@@ -7,14 +7,17 @@ import { watchSeats } from "./seatWatch";
 import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
 import { openDecideAt } from "./decideLink";
-import { prefillOverlordChat } from "./prefillOverlordChat";
+import { openOneChat } from "./openOneChat";
+import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
+import { useStationProject } from "./stations/project";
+import { skyZonesFor } from "./skyZonesLogic";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -830,6 +833,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [openReply, setOpenReply] = useState<{ latestId?: string; roundId: string; seatIndex: number }>();
   const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [draftText] = useDraft(conferenceDraftKey(id));
+  const projectView = useStationProject(squad);
   const lock = useRef(false);
   const savedDraft = useRef<string | null>(null);
   const latest = room?.rounds.at(-1);
@@ -1492,6 +1498,30 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const slateSummary = slateSummaryLines(slateText);
     const finalizerSeat = latest?.replies.find(r => r.seatIndex === finalizer)?.seat;
     const finalizerName = finalizerSeat ? modelName(finalizerSeat) : "the last model";
+    const overlordId = projectView ? skyZonesFor(projectView).overlord.member?.agent.id : undefined;
+    const dockedChatTarget = typeof document !== "undefined"
+      ? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId
+      : undefined;
+    const chatTargetId = dockedChatTarget ?? overlordId;
+    const hasProjectChat = Boolean(chatTargetId);
+    const showComposer = shouldShowConferenceComposer({
+      roundCount: room.rounds.length,
+      hasUnsentText: draftText.trim().length > 0,
+      hasStagedImages: pending.length > 0,
+      hasProjectChat,
+      expanded: composerOpen,
+    });
+    const continueInChat = () => {
+      if (mockNav.standalone) {
+        mockNav.standalone.onExit();
+        focusOneChat(chatTargetId);
+        return;
+      }
+      void openOneChat().then(target => {
+        const resolved = target ?? chatTargetId;
+        if (resolved) focusOneChat(resolved);
+      });
+    };
     const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; setMenuOpen(false); };
     const menuSearchTrimmed = roomSearch.trim();
     const menuSearchPool: RoomRow[] = menuSearchTrimmed ? (allMenuRooms ?? mockNav.rooms ?? []) : (mockNav.rooms ?? []);
@@ -1822,21 +1852,34 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   <button type="button" className="mock-t" onClick={() => setSeatsCheck(n => n + 1)}>Check again</button>
                 </div>
               )}
-              <div className="mock-well conf-mock-composer-well">
-                <ConferencePitchComposer roomId={id} lineup={lineup} seats={seats} pending={pending} locked={locked} imgBusy={imgBusy}
-                  imageError={imageError} pitchError={pitchError} imageBlock={imageBlock} mock
-                  cannotStart={problems.length ? `${problemNames} can’t answer right now` : ""}
-                  onImageError={setImageError} onSaveDraft={saveDraft} onPitch={message => void pitch(message)}
-                  onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
-              </div>
-              <p className="conf-mock-token-note" data-testid="conf-mock-token-note">
-                <span>Next round: {lineup.length} {lineup.length === 1 ? "model" : "models"}{nextChars > 0 && lineup.length > 0 ? `, context docs add about ${nextTokEstimate} tokens` : ""}</span>
-                {latestTotals && latestTotals.replies > 0 && (
-                  <span className="conf-mock-total-note">
-                    {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}
-                  </span>
-                )}
-              </p>
+              {showComposer ? (
+                <>
+                  <div className="mock-well conf-mock-composer-well">
+                    <ConferencePitchComposer roomId={id} lineup={lineup} seats={seats} pending={pending} locked={locked} imgBusy={imgBusy}
+                      imageError={imageError} pitchError={pitchError} imageBlock={imageBlock} mock
+                      cannotStart={problems.length ? `${problemNames} can’t answer right now` : ""}
+                      onImageError={setImageError} onSaveDraft={saveDraft} onPitch={message => void pitch(message)}
+                      onAddImages={files => void addImages(files)} onRemoveImage={image => void removeImage(image)} />
+                  </div>
+                  <p className="conf-mock-token-note" data-testid="conf-mock-token-note">
+                    <span>Next round: {lineup.length} {lineup.length === 1 ? "model" : "models"}{nextChars > 0 && lineup.length > 0 ? `, context docs add about ${nextTokEstimate} tokens` : ""}</span>
+                    {latestTotals && latestTotals.replies > 0 && (
+                      <span className="conf-mock-total-note">
+                        {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}
+                      </span>
+                    )}
+                  </p>
+                </>
+              ) : (
+                <div className="conf-mock-chat-row" data-testid="conf-mock-chat-row">
+                  <button type="button" className="mock-b1 conf-mock-continue-chat" data-testid="conf-continue-chat" onClick={continueInChat}>
+                    Continue in chat
+                  </button>
+                  <button type="button" className="mock-t conf-mock-write-here" data-testid="conf-write-here" onClick={() => setComposerOpen(true)}>
+                    Write here
+                  </button>
+                </div>
+              )}
             </footer>
           </div>
         </div>

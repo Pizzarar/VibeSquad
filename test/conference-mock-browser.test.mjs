@@ -193,6 +193,8 @@ const CONTRAST_SELECTORS = [
   ".conf-mock-owner-text",
   ".conf-mock-reply-name",
   ".conf-mock-reply-excerpt",
+  ".conf-mock-chat-row button.conf-mock-continue-chat",
+  ".conf-mock-chat-row button.conf-mock-write-here",
   ".conf-mock-composer-btns button.conf-primary",
   ".conf-mock-token-note",
 ];
@@ -320,6 +322,14 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-context-toggle").click();
     assert.equal(await page.getByTestId("conf-context-drawer").count(), 0);
 
+    // Slim chat-first row shows when room has rounds, nothing unsent, and project chat exists; token note stays hidden.
+    const chatRow = page.getByTestId("conf-mock-chat-row");
+    await chatRow.waitFor();
+    assert.equal(await page.getByTestId("conf-pitch-form").count(), 0);
+    assert.equal(await page.getByTestId("conf-mock-token-note").count(), 0);
+    assert.equal(await chatRow.getByRole("button", { name: "Continue in chat", exact: true }).isVisible(), true);
+    assert.equal(await chatRow.getByRole("button", { name: "Write here", exact: true }).isVisible(), true);
+
     // Back to dark for plain-mode check
     await page.evaluate(() => {
       document.documentElement.dataset.theme = "dark";
@@ -330,6 +340,11 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.screenshot({ path: plainShot });
     const plainLineupBg = await page.locator(".conf-mock-lineup").evaluate(el => getComputedStyle(el).backgroundImage);
     assert.equal(plainLineupBg, "none", "plain mode must remove lineup gradient/dither");
+    await page.getByTestId("conf-continue-chat").click();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator("#shell-v2-overlord-chat .composer textarea").evaluate(el => el === document.activeElement), true, "Continue in chat must focus project chat");
+    await page.getByTestId("conf-write-here").click();
+    await page.getByTestId("conf-pitch-form").waitFor();
     const plainWellBorder = await page.locator(".conf-mock-composer-well").evaluate(el => getComputedStyle(el).borderTopWidth);
     assert.equal(plainWellBorder, "1px", "plain mode must fall back to 1px border on composer well");
     await page.evaluate(() => { delete document.documentElement.dataset.plain; });
@@ -494,7 +509,10 @@ test("Conference page: start on a topic, an unavailable seat never sticks the ro
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     const problem = page.getByTestId("conf-seat-problem");
     await problem.waitFor();
+    assert.equal(await page.getByTestId("conf-mock-chat-row").isVisible(), true, "slim chat row stays beside the seat-problem notice");
+    assert.equal(await page.getByTestId("conf-mock-token-note").count(), 0, "token note stays hidden while composer is collapsed");
     assert.match(await problem.innerText(), /Model Gamma \(usage limit reached\) can’t answer right now/);
+    await page.getByTestId("conf-write-here").click();
     await page.getByLabel("Pitch").fill("Next");
     assert.equal(await page.getByRole("button", { name: "Pitch to Conference", exact: true }).isDisabled(), true);
     await page.screenshot({ path: join(shotsDir, "finish-unavailable-1440.png") });
