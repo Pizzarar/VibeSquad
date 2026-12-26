@@ -35,11 +35,13 @@ import {
   discoverSanctuaryRepos,
   holdAgentCwds,
   liveAgentCwds,
+  liveAgentIds,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
   sweepBases,
   sweepMergedWorktrees,
   throttledHoldCwds,
+  throttledLiveAgentIds,
   throttledLiveCwds,
   throttledSweepLiveCwds,
   sweepLiveAgentCwds,
@@ -56,8 +58,8 @@ const MAX_MERGES_PER_TICK = 200;
 // Retain the newest merge candidates if a lane leaves a large backlog for manual sweep.
 const MAX_PENDING_SCRATCH = 256;
 const RETRYABLE_SCRATCH_REASONS = new Set([
-  "worktree-present", "live-cwd", "fresh", "open-handle",
-  "live-cwd-unknown", "worktrees-unknown", "open-handle-unknown",
+  "worktree-present", "live-cwd", "live-creator", "fresh", "open-handle",
+  "live-cwd-unknown", "live-creator-unknown", "worktrees-unknown", "open-handle-unknown",
   "sweep-lock-lost", "sweep-busy", "remote-busy", "remote-unreachable", "rejudge-failed",
 ]);
 const scratchKey = ({ host, project, unit, branch }) => JSON.stringify([host, project, unit, branch]);
@@ -115,8 +117,8 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
 export const AUTOSWEEP_HEAVY = {
   ownerSweep: sweepOwnerProject,
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
-  scratchJudge({ root, scratchRoot, keys, liveCwds, now, git = defaultGit }) {
-    return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git, worktreeRoot: root });
+  scratchJudge({ root, scratchRoot, keys, liveCwds, liveAgentIds: liveIds, now, git = defaultGit }) {
+    return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, liveAgentIds: liveIds, now, git, worktreeRoot: root });
   },
   /**
    * idea-3470 block B: node-compile-cache size cap (capCompileCache) over the tmp roots. Plain-data result only (no log
@@ -139,7 +141,7 @@ export const AUTOSWEEP_HEAVY = {
    * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
    * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false, gitActivityMs = GIT_ACTIVITY_HOLD_MS, worktreeLiveCwds = liveCwds, idleMs = sweepIdleWorkerMs() }) {
+  sweep({ root, groups, liveCwds, liveAgentIds: liveIds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null, forceScratch = false, gitActivityMs = GIT_ACTIVITY_HOLD_MS, worktreeLiveCwds = liveCwds, idleMs = sweepIdleWorkerMs() }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -195,16 +197,19 @@ export const AUTOSWEEP_HEAVY = {
       }
       if (!scratchRoot || (!scratchFilters.length && !pendingScratch.length && !forceScratch)) return { results };
       const retry = new Set(pendingScratch);
+      const completeRoster = typeof readRoster === "function" ? () => readRoster({ requireComplete: true }) : null;
       let scratch;
       try {
         const s = sweepScratch({
           root: scratchRoot,
           apply,
           liveCwds,
+          liveAgentIds: liveIds,
           git,
           now,
           heartbeat: apply ? release.beat : null,
-          refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
+          refreshLiveCwds: apply && refreshRoster ? (completeRoster ? throttledLiveCwds(completeRoster) : () => null) : null,
+          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledLiveAgentIds(completeRoster) : () => null) : null,
           // forceScratch (disk alarm): inspect every local record; the per-unit judge keeps all .vs-keep / live-cwd / dirty / unmerged guards.
           only: (rec) => forceScratch || (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.
@@ -350,7 +355,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), worktreeLiveCwds: sweepLiveAgentCwds(agents, { now: now(), idleMs }), idleMs, holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), liveAgentIds: liveAgentIds(agents, { now: now() }), worktreeLiveCwds: sweepLiveAgentCwds(agents, { now: now(), idleMs }), idleMs, holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply, forceScratch, gitActivityMs });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
@@ -400,7 +405,8 @@ export function createWorktreeAutoSweep({
         try {
           fresh = await listAgents();
         } catch {}
-        const remoteLiveCwds = Array.isArray(fresh) && fresh.length ? liveAgentCwds(fresh) : null;
+        const remoteLiveCwds = Array.isArray(fresh) && fresh.length ? liveAgentCwds(fresh, { now: now() }) : null;
+        const remoteLiveIds = Array.isArray(fresh) && fresh.length ? liveAgentIds(fresh, { now: now() }) : null;
         const remote = await sweepRemoteScratchPhase({
           candidates: res.scratch.remote,
           apply,
@@ -409,7 +415,8 @@ export function createWorktreeAutoSweep({
           runPs,
           now: now(),
           liveCwds: remoteLiveCwds,
-          judge: (keys, cwds) => heavy("scratchJudge", { root, scratchRoot, keys, liveCwds: cwds, now: now() }),
+          liveAgentIds: remoteLiveIds,
+          judge: (keys, cwds, ids) => heavy("scratchJudge", { root, scratchRoot, keys, liveCwds: cwds, liveAgentIds: ids, now: now() }),
         });
         scratch = scratch.concat(remote.results);
       } catch (e) {

@@ -1182,6 +1182,14 @@ function withinArchiveHold(agent, now, holdMs) {
   return !Number.isFinite(at) || now - at < holdMs;
 }
 
+function isLiveAgent(a, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  if (!a) return false;
+  if (a.archivedAt || a.archived) {
+    return isAutoArchivedAgent(a) && withinArchiveHold(a, now, holdMs);
+  }
+  return !(a.status === "closed" && a.resumable !== true && a.lost !== true);
+}
+
 /**
  * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
  * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
@@ -1191,12 +1199,23 @@ function withinArchiveHold(agent, now, holdMs) {
 export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = [];
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a) continue;
-    if (a.archivedAt || a.archived) {
-      if (!isAutoArchivedAgent(a) || !withinArchiveHold(a, now, holdMs)) continue;
-    } else if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
+    if (!isLiveAgent(a, { now, holdMs })) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
+  }
+  return out;
+}
+
+/**
+ * Agent IDs of live or resumable runs (same liveness predicate as liveAgentCwds). Used by managed scratch cleanup
+ * (idea-2463) so a scratch dir created or reused by a live run whose cwd is elsewhere is never swept out from under it.
+ */
+export function liveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  const out = [];
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!isLiveAgent(a, { now, holdMs })) continue;
+    const id = String(a.id ?? "").trim();
+    if (id) out.push(id);
   }
   return out;
 }
@@ -1461,7 +1480,7 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
  * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
  * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
  */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], pick = liveAgentCwds } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1478,8 +1497,15 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], p
       const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && pick([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
-    if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
-    reason = "live-cwd";
+    if ([wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) {
+      reason = "live-cwd";
+    } else if (alsoHoldAgentIds.length) {
+      const liveIds = new Set(liveAgentIds(agents, { now }));
+      if (alsoHoldAgentIds.some((id) => liveIds.has(id))) reason = "live-creator";
+      else return { release };
+    } else {
+      return { release };
+    }
   } catch (err) {
     // A partial roster can hide a run. Keep the diagnostic on one line, without echoing host paths from fs errors.
     const detail = err?.code
@@ -1905,6 +1931,11 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
     }
     return cwds;
   };
+}
+
+/** idea-2463: throttledLiveCwds for live/revivable agent IDs (scratch creator guard). */
+export function throttledLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => liveAgentIds(agents, { now: clock(), holdMs }) });
 }
 
 /** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */
