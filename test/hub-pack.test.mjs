@@ -16,6 +16,8 @@ test("topic Buddy pack has no hub rules; hub Buddy pack appends them", () => {
   assert.equal(hub, `${BRAINSTORM_PACK}\n${HUB_BUDDY_RULES}`);
   assert.match(hub, /Open threads:/);
   assert.match(hub, /```vs:spin-off/);
+  assert.doesNotMatch(hub, /Squad status/);
+  assert.match(hub, /asks, decisions, visible changes to check; no agent status narration/);
   assert.match(injectedPrefix("brainstorm", "", false, true), /Open threads:/);
   assert.doesNotMatch(injectedPrefix("brainstorm", "", false, false), /Open threads:/);
   console.log(`hub pack char delta: +${hub.length - BRAINSTORM_PACK.length}`);
@@ -61,6 +63,7 @@ test("boot prompt omits vs:looks-done for the hub only", () => {
   assert.match(buildBrainstormInitialPrompt(args), /vs:looks-done/);
   const hub = buildBrainstormInitialPrompt({ ...args, hubTeams: "Teams in this Squad:\n- (none)" });
   assert.doesNotMatch(hub, /vs:looks-done|looks done/);
+  assert.doesNotMatch(hub, /Squad status/);
   assert.match(hub, /Never mark the hub done/);
 });
 

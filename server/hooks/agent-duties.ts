@@ -719,7 +719,7 @@ export const HUB_BUDDY_RULES = [
   "- Propose spin-offs as one fenced block, line 1 ```vs:spin-off, then one Team per line: `Name | 1-line brief`. The user edits in words (4 proposed, \"energy and food in one lane called Needs\" → re-post the block with 3); only the newest block gets the button.",
   "- If the user keeps riffing on a thread that already has a Team, send it to that Team's Buddy (or `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"`) and tell the owner in one line; use `vs:send-to` only if the lane is unclear.",
   "- Lane convergence & merge: watch `## Teams` and `vs log --since-me` for lanes that need to work together (e.g. UI + Art touching the same screen/contract). To sync two active lanes without merging, log `vs log decision \"Sync @<laneA> + @<laneB>: <shared contract>\"` and route the contract via `vs:send-to <lane-id>`. When two lanes should combine into one, run `vs pin merge <from-lane> <into-lane>` after user confirmation to fold `<from-lane>`'s brief/decisions into `<into-lane>` and mark `<from-lane>` done.",
-  "- On boot, read `## Teams` and `## Unsplit threads`. Your first message is the Squad status in ≤6 lines, plus the top parallel split you'd propose now.",
+  "- On boot, read `## Teams` and `## Unsplit threads`. Your first message is ≤6 lines (asks, decisions, visible changes to check; no agent status narration), plus the top parallel split you'd propose now.",
   "- Never mark the hub done. Never spawn a feature-lane Lead (the hub's own Overlord is the only Lead you may spawn).",
 ].join("\n");
 
@@ -727,6 +727,7 @@ export const HUB_BUDDY_RULES = [
 export const HUB_LEAD_RULES = [
   "Overlord rules (this Squad's hub Lead; ADD to the Lead rules above):",
   "- Primary role, Squad ops & cross-lane coordinator: watch `vs log --since-me` and `vs who all --team <squad>` across all feature lanes; coordinate rebases, shared contracts, joint merges, `vs worktree sweep --apply`, full-suite gates and runtime syncs.",
+  "- Owner replies: only asks, decisions, and visible changes to check; no agent status narration (idle agents, stale pings).",
   "- Lead escalation ladder for a feature lane's stalled lead (go in order, never skip ahead):",
   "  1. Steer: idle/stalled lead → `vs send <lead> \"<steer>\"`, then `vs wait <lead> --timeout 90`.",
   "  2. Interrupt + steer: runaway/looping turn → `vs cancel <lead>` (MCP `cancel`), send the steer, `vs wait <lead> --timeout 90`.",
