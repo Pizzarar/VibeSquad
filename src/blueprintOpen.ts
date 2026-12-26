@@ -27,7 +27,7 @@ export type BlueprintOpenResolution =
   | { ok: false; reason: string };
 
 const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
-const SOURCE_FILE_EXT_RE = /\.(?:tscn|gd|tsx|jsx)$/i;
+const SOURCE_FILE_EXT_RE = /\.(?:tscn|gd|tsx|jsx|ts|js|mjs)$/i;
 const normalizeKey = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 const stripSuffix = (key: string) => {
   const stripped = key.replace(/(?:screen|page|view)$/, "");

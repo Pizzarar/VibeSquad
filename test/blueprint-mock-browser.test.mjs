@@ -1120,3 +1120,244 @@ test("Blueprint large folders, picker start, chip bar overflow, folder-only noti
     assert.deepEqual(pageErrors, []);
   });
 });
+
+test("Blueprint residuals: loadedScopeRef folder-open guard, hidden empty phone inspector on big-start, and capped scrollable phone dead-end inspector", { skip }, async (t) => {
+  const cwd = mkdtempSync(join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "bp-residuals-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const sampleProject = {
+    id: "residuals-app",
+    name: "Residuals App",
+    color: "#69b0f0",
+    paths: ["residuals-app"],
+    lanes: [{ id: "residuals-app", name: "Residuals App", hub: true, paths: ["residuals-app"] }],
+  };
+  const limits = { maxFiles: 2000, maxVisits: 20000, maxDepth: 24, maxFileBytes: 1048576, maxTotalBytes: 33554432 };
+
+  // Large multi-folder scoped graph (>=40 nodes -> folders start collapsed).
+  const bigFolderNodes = Array.from({ length: 42 }, (_, i) => ({
+    id: `big-${i}`,
+    kind: "screen",
+    label: `Big${i}Screen`,
+    adapter: "react",
+    status: "ok",
+    file: `areas/big/sub_${i % 3}/Big${i}Screen.tsx`,
+    line: 1,
+  }));
+  const bigFolderGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits,
+    truncated: false,
+    scopedFolder: "areas/big",
+    scopedLinks: "project",
+    folders: ["areas/big", "areas/small"],
+    results: [{ adapter: "react", nodes: bigFolderNodes, edges: [], issues: [] }],
+  });
+
+  // Small multi-folder scoped graph (<40 nodes -> folders start open).
+  const smallFolderNodes = [
+    { id: "sm-a", kind: "screen", label: "SmallAlphaScreen", adapter: "react", status: "ok", file: "areas/small/alpha/SmallAlphaScreen.tsx", line: 1 },
+    { id: "sm-b", kind: "screen", label: "SmallBetaScreen", adapter: "react", status: "ok", file: "areas/small/beta/SmallBetaScreen.tsx", line: 1 },
+  ];
+  const smallFolderGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits,
+    truncated: false,
+    scopedFolder: "areas/small",
+    scopedLinks: "project",
+    folders: ["areas/big", "areas/small"],
+    results: [{ adapter: "react", nodes: smallFolderNodes, edges: [], issues: [] }],
+  });
+
+  // Truncated big-start graph with folders for the folder picker.
+  const truncatedGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits,
+    truncated: true,
+    truncationReasons: ["File cap hit (limit: 2000)."],
+    folders: ["areas/big", "areas/small"],
+    results: [{ adapter: "react", nodes: bigFolderNodes.slice(0, 2), edges: [], issues: [] }],
+  });
+
+  // Phone dead-end graph with a dead screen holding 8 unwired buttons (tall inspector content).
+  const deadProject = {
+    id: "dead-phone-app",
+    name: "Dead Phone App",
+    color: "#f0699b",
+    paths: ["dead-phone-app"],
+    lanes: [{ id: "dead-phone-app", name: "Dead Phone App", hub: true, paths: ["dead-phone-app"] }],
+  };
+  const deadControls = Array.from({ length: 8 }, (_, i) => ({
+    id: `ctrl-${i}`,
+    kind: "control",
+    label: `BrokenButton${i + 1}`,
+    adapter: "react",
+    status: "unwired",
+    parentId: "dead-hub",
+    file: "src/DeadHub.tsx",
+    line: 10 + i,
+  }));
+  const deadPhoneGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits,
+    truncated: false,
+    results: [{
+      adapter: "react",
+      nodes: [
+        { id: "home", kind: "screen", label: "HomeScreen", adapter: "react", status: "ok", file: "src/Home.tsx", line: 1 },
+        { id: "dead-hub", kind: "screen", label: "DeadHubScreen", adapter: "react", status: "dead", file: "src/DeadHub.tsx", line: 1 },
+        ...deadControls,
+      ],
+      edges: [],
+      issues: [
+        {
+          id: "issue-dead-hub", nodeId: "dead-hub", kind: "dead-screen", label: "DeadHubScreen",
+          message: "No incoming screen references found in scan.", severity: "warn", suggestedAction: "remove-dead",
+          file: "src/DeadHub.tsx", line: 1,
+        },
+        ...deadControls.map((ctrl) => ({
+          id: `issue-${ctrl.id}`, nodeId: ctrl.id, kind: "unwired-control", label: ctrl.label,
+          message: "No action wired", severity: "warn", suggestedAction: "wire",
+          file: ctrl.file, line: ctrl.line,
+        })),
+      ],
+    }],
+  });
+
+  // Large non-truncated multi-folder graph (starts collapsed on phone with nothing selected).
+  const collapsedProject = {
+    id: "collapsed-phone-app",
+    name: "Collapsed Phone App",
+    color: "#7cf0b0",
+    paths: ["collapsed-phone-app"],
+    lanes: [{ id: "collapsed-phone-app", name: "Collapsed Phone App", hub: true, paths: ["collapsed-phone-app"] }],
+  };
+  const collapsedGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits,
+    truncated: false,
+    results: [{ adapter: "react", nodes: bigFolderNodes, edges: [], issues: [] }],
+  });
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const pageErrors = [];
+    const { page } = await openPage({
+      label: "bp-residuals",
+      contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+      initScript: () => {
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+      },
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: [] })}\n\n` });
+        }
+        if (url.pathname === "/api/teams") {
+          return route.fulfill({ json: { teams: [sampleProject, deadProject, collapsedProject], revision: "bp-res-1" } });
+        }
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+        }
+        if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [] } });
+        if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
+        if (url.pathname === "/__vibesquad/mock-artifacts/screens") return route.fulfill({ json: { ok: true, screens: [] } });
+        if (url.pathname === "/__vibesquad/blueprint/graph") {
+          const proj = url.searchParams.get("project");
+          const folder = url.searchParams.get("folder");
+          if (proj === deadProject.id) return route.fulfill({ json: deadPhoneGraph });
+          if (proj === collapsedProject.id) return route.fulfill({ json: collapsedGraph });
+          if (folder === "areas/big") return route.fulfill({ json: bigFolderGraph });
+          if (folder === "areas/small") {
+            await new Promise((r) => setTimeout(r, 150));
+            return route.fulfill({ json: smallFolderGraph });
+          }
+          return route.fulfill({ json: truncatedGraph });
+        }
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+      url: null,
+      defaultTimeout: 10_000,
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    const root = page.getByTestId("blueprint-view");
+
+    // 1. loadedScopeRef guard: switching from collapsed areas/big to delayed small areas/small
+    // must NOT initialize areas/small's openFolders from areas/big's stale graph.
+    await page.goto(`${baseUrl}/?team=${sampleProject.id}&bp=${sampleProject.id}`);
+    await root.getByRole("region", { name: "Pick a folder" }).waitFor();
+    await root.getByRole("button", { name: "areas/big Scan folder" }).click();
+    await root.locator(".bp-folder-card").first().waitFor();
+    assert.equal(await root.locator(".bp-folder-group").count(), 0);
+
+    await root.locator(".bp-folder-chip", { hasText: "areas/small" }).click();
+    await root.locator(".bp-node", { hasText: "Small Alpha" }).waitFor();
+    assert.equal(await root.locator(".bp-folder-group").count(), 2, "areas/small folders should open by default");
+    assert.equal(await root.locator(".bp-folder-card").count(), 0, "areas/small folders must not stay collapsed from stale areas/big");
+
+    // 2. Hide empty phone inspector on big-start (truncated folder picker AND collapsed multi-folder start).
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${baseUrl}/?team=${sampleProject.id}&bp=${sampleProject.id}`);
+    const picker = root.getByRole("region", { name: "Pick a folder" });
+    await picker.waitFor();
+    assert.equal(await root.locator(".bp-mock-inspector").count(), 0, "empty phone inspector hidden on folder picker start");
+    const pickerVsLayout = await root.evaluate(() => {
+      const layout = document.querySelector(".bp-layout").getBoundingClientRect();
+      const pickerEl = document.querySelector(".bp-folder-picker").getBoundingClientRect();
+      return { layoutH: layout.height, pickerH: pickerEl.height };
+    });
+    assert.ok(pickerVsLayout.pickerH >= pickerVsLayout.layoutH - 2, `picker fills phone layout (${pickerVsLayout.pickerH} vs ${pickerVsLayout.layoutH})`);
+
+    await page.goto(`${baseUrl}/?team=${collapsedProject.id}&bp=${collapsedProject.id}`);
+    await root.getByRole("region", { name: "Blueprint list view" }).waitFor();
+    assert.equal(await root.locator(".bp-mock-inspector").count(), 0, "empty phone inspector hidden on collapsed big-start with nothing selected");
+    await root.locator(".bp-list-item").first().click();
+    await root.locator(".bp-mock-inspector").waitFor();
+
+    // 3. Cap phone dead-end panel height with internal scroll.
+    await page.goto(`${baseUrl}/?team=${deadProject.id}&bp=${deadProject.id}`);
+    const listView = root.getByRole("region", { name: "Blueprint list view" });
+    await listView.waitFor();
+    await listView.locator(".bp-list-item", { hasText: "Dead Hub" }).click();
+    const inspector = root.locator(".bp-mock-inspector");
+    await inspector.getByRole("heading", { name: "Dead Hub" }).waitFor();
+    const metrics = await root.evaluate(() => {
+      const layout = document.querySelector(".bp-layout").getBoundingClientRect();
+      const stage = document.querySelector(".bp-stage").getBoundingClientRect();
+      const insp = document.querySelector(".bp-mock-inspector");
+      const rect = insp.getBoundingClientRect();
+      const cs = getComputedStyle(insp);
+      return {
+        layoutH: layout.height,
+        stageH: stage.height,
+        inspH: rect.height,
+        overflowY: cs.overflowY,
+        scrollHeight: insp.scrollHeight,
+        clientHeight: insp.clientHeight,
+      };
+    });
+    assert.ok(metrics.inspH <= metrics.layoutH * 0.42 + 1, `phone inspector capped at 42% (${metrics.inspH} vs ${metrics.layoutH * 0.42})`);
+    assert.ok(metrics.stageH > 200, `phone stage stays visible (${metrics.stageH}px)`);
+    assert.equal(metrics.overflowY, "auto", "phone inspector scrolls vertically");
+    assert.ok(metrics.scrollHeight > metrics.clientHeight, `long dead-end inspector scrolls internally (${metrics.scrollHeight} > ${metrics.clientHeight})`);
+
+    assert.deepEqual(pageErrors, []);
+  });
+});
