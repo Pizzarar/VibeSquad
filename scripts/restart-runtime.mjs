@@ -35,7 +35,7 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -341,15 +341,54 @@ export function killHard(pid, { win = IS_WIN, run = spawnSync, posix = {} } = {}
 }
 
 /** Starts a fully detached process whose stdio goes to a log file. Returns the pid. */
-export function spawnDetached(cmd, args, { cwd, env, logFile }) {
+export function spawnDetached(cmd, args, { cwd, env, logFile, onExit }) {
   mkdirSync(path.dirname(logFile), { recursive: true });
   const fd = openSync(logFile, 'a');
   try {
     const child = spawn(cmd, args, { cwd, env, detached: true, stdio: ['ignore', fd, fd], windowsHide: true, shell: false });
     child.on('error', () => {});
+    if (typeof onExit === 'function') child.once('exit', (code, signal) => onExit({ code, signal }));
     child.unref();
     return child.pid;
   } finally { closeSync(fd); }
+}
+
+const PRE_LISTEN_LOCK_RE = /\b(SERVER_LOCK_REAP_TIMEOUT|SERVER_LOCK_HELD)\b/;
+
+/**
+ * idea-3651: read new log output written since `offset` by a replacement server that exited pre-listen.
+ * Returns a concise reason string (exit code/signal + stderr reason) when the process exited non-zero or
+ * logged SERVER_LOCK_REAP_TIMEOUT / SERVER_LOCK_HELD, or null otherwise (so normal handoff launchers stay unaffected).
+ */
+function readPreListenDeathReason(logFile, offset, exitInfo) {
+  let chunk = '';
+  if (logFile) {
+    try {
+      const size = statSync(logFile).size;
+      const start = Math.max(0, Math.min(Number(offset) || 0, size));
+      const len = Math.min(4096, Math.max(0, size - start));
+      if (len > 0) {
+        const fd = openSync(logFile, 'r');
+        try {
+          const buf = Buffer.alloc(len);
+          const n = readSync(fd, buf, 0, len, size - len);
+          chunk = buf.subarray(0, n).toString('utf8');
+        } finally { closeSync(fd); }
+      }
+    } catch { /* log file unreadable or missing */ }
+  }
+  const lines = chunk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lockLine = [...lines].reverse().find((l) => PRE_LISTEN_LOCK_RE.test(l)) ?? null;
+  const tailLine = lockLine || lines.at(-1) || '';
+  const cleanLine = tailLine.replace(/\s+/g, ' ').slice(0, 240);
+  const hasBadExit = Boolean(exitInfo && ((exitInfo.code != null && exitInfo.code !== 0) || exitInfo.signal != null));
+  if (!hasBadExit && !lockLine) return null;
+  const status = exitInfo?.signal
+    ? `signal ${exitInfo.signal}`
+    : exitInfo?.code != null
+      ? `exit code ${exitInfo.code}`
+      : 'exited pre-listen';
+  return cleanLine ? `${status}: ${cleanLine}` : status;
 }
 
 // ---- systemd user unit (forge-host follow-up R, idea-649) ------------------------------------------------------------
@@ -1420,10 +1459,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // 5. start the server (same launch as the desktop app); it boots the runner
     const healthy = async () => { for (const s of ['http', 'https']) { try { if ((await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 })).status === 200) return true; } catch { /* next */ } } return false; };
     let spawnedServerPid = null;
+    let serverLogFile = null;
+    let serverLogOffset = 0;
+    let serverExit = null;
+    let serverDeathReason = null;
     readLiveServerPid(path.join(det.configDir, 'server.pid'), { info: (p) => d.procInfo?.(p) ?? null }); // drop a stale pid file left by an earlier launch (idea-373)
     const startDetached = () => {
       const sl = det.serverLaunch;
-      const pid = d.spawnDetached(sl.node, sl.args, { cwd: sl.cwd, env: { ...repairShellEnv(stripAgentEnv(env), { regQuery: d.regQuery, exists: d.exists, which: d.which, log }), ...sl.env }, logFile: sl.logFile }); // never as an agent (X1b)
+      serverLogFile = sl.logFile;
+      serverLogOffset = (() => { try { return statSync(sl.logFile).size; } catch { return 0; } })();
+      serverExit = null;
+      serverDeathReason = null;
+      const pid = d.spawnDetached(sl.node, sl.args, { cwd: sl.cwd, env: { ...repairShellEnv(stripAgentEnv(env), { regQuery: d.regQuery, exists: d.exists, which: d.which, log }), ...sl.env }, logFile: sl.logFile, onExit: (ev) => { serverExit = ev; } }); // never as an agent (X1b)
       try { mkdirSync(det.configDir, { recursive: true }); writeFileSync(path.join(det.configDir, 'server.pid'), String(pid)); } catch { /* desktop pid file is best effort */ }
       spawnedServerPid = pid;
       step('server started', { pid, cwd: sl.cwd, log: sl.logFile });
@@ -1532,28 +1579,45 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // until the deadline; once one was adopted, its death with no live listener left is real death (fail fast).
     let adoptedListener = false;
     const serverDead = () => {
-      if (spawnedServerPid == null || d.now() - serverT0 <= 3000 || d.pidAlive(spawnedServerPid)) return false;
-      const lp = d.listenerPid(det.port);
-      if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
-        step('server launcher exited, tracking listener', { launcher: spawnedServerPid, pid: lp });
-        spawnedServerPid = lp; adoptedListener = true;
-        try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
-        return false;
+      if (spawnedServerPid == null) return false;
+      const alive = d.pidAlive(spawnedServerPid);
+      if (!alive || serverExit) {
+        const lp = d.listenerPid(det.port);
+        if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
+          step('server launcher exited, tracking listener', { launcher: spawnedServerPid, pid: lp });
+          spawnedServerPid = lp; adoptedListener = true; serverExit = null; serverDeathReason = null;
+          try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
+          return false;
+        }
+        // idea-3651: fail fast when the replacement serve exits pre-listen (non-zero exit or SERVER_LOCK_* on stderr).
+        const preListenReason = readPreListenDeathReason(serverLogFile, serverLogOffset, serverExit);
+        if (preListenReason) {
+          serverDeathReason = preListenReason;
+          return true;
+        }
       }
+      if (d.now() - serverT0 <= 3000 || alive) return false;
       return adoptedListener;
     };
     let sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
     if (sres !== true && result.relaunch?.mode === 'systemd') {
       // The unit started but its server never answered (bad ExecStart, crash loop under Restart=): stop the unit and free the
       // port (freePortForFallback), then the detached launch, as on a start failure.
-      const what = sres === 'died' ? `systemd-started server ${spawnedServerPid} died during start` : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
+      const what = sres === 'died'
+        ? `systemd-started server ${spawnedServerPid} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
+        : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
       const unitMain = spawnedServerPid;
       spawnedServerPid = null; adoptedListener = false;
       await fallBackFreed(what, {}, unitMain);
       serverT0 = d.now();
       sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
     }
-    if (sres !== true) { fail('server start', sres === 'died' ? `server process ${spawnedServerPid} died during start` : `not healthy after ${Math.round(serverBootMs / 1000)}s`); throw new Error('server not healthy'); }
+    if (sres !== true) {
+      fail('server start', sres === 'died'
+        ? `server process ${spawnedServerPid} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
+        : `not healthy after ${Math.round(serverBootMs / 1000)}s`);
+      throw new Error('server not healthy');
+    }
     // A launcher that handed off and went healthy inside serverDead's 3s guard never got adopted: do it on success too (idea-217).
     if (spawnedServerPid != null && !adoptedListener) {
       const lp = d.listenerPid(det.port);

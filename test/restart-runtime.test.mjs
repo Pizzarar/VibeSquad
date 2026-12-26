@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer as createRunnerServer } from "../runner/server.mjs";
 import { Runner } from "../runner/runner.mjs";
-import { parseArgs, bootDefault, restartRuntime, httpCall, drainTtlMs, procInfo, readLiveServerPid, detectSystemd, inUnitCgroup, systemdUnitName, systemctlUser, systemctlUserAsync, realSystemd, healthHeldTruth } from "../scripts/restart-runtime.mjs";
+import { parseArgs, bootDefault, restartRuntime, httpCall, drainTtlMs, procInfo, readLiveServerPid, detectSystemd, inUnitCgroup, systemdUnitName, systemctlUser, systemctlUserAsync, realSystemd, healthHeldTruth, spawnDetached } from "../scripts/restart-runtime.mjs";
 
 // idea-471: the vs-rs- runner scratch dirs are created inline and never removed by the Runner. Collect and remove them
 // after the file runs, even when a test fails (rmSync recursive+force with maxRetries covers Windows EBUSY).
@@ -2938,4 +2938,59 @@ test("idea-2961: restart wait only waits for turns running when the wait started
     assert.equal(r.ok, true, JSON.stringify(r.errors));
     assert.equal(polls, 1, "wait should end on the poll rn-initial finishes, not wait out 60s for rn-new");
   } finally { await w.cleanup(); }
+});
+
+test("idea-3651: replacement server exiting pre-listen (SERVER_LOCK_HELD / SERVER_LOCK_REAP_TIMEOUT) fails fast with exit code and stderr reason", async () => {
+  // 1) Real detached child exits 1 pre-listen with SERVER_LOCK_HELD on stderr -> fails immediately, surfaces exit code + reason.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const t0 = clock.now();
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: async (ms) => {
+          await new Promise((res) => setTimeout(res, 15));
+          await clock.sleep(ms);
+        },
+        pidAlive: (pid) => (w.alive.has(pid) ? true : (() => { try { process.kill(pid, 0); return true; } catch { return false; } })()),
+        spawnDetached: (_cmd, _args, o) => {
+          return spawnDetached(
+            process.execPath,
+            ["-e", "console.error('SERVER_LOCK_HELD: server lock /tmp/server.lock is held by live process pid=4242'); process.exit(1);"],
+            { cwd: o.cwd, env: o.env, logFile: o.logFile, onExit: o.onExit },
+          );
+        },
+      });
+      assert.equal(r.ok, false);
+      const elapsed = clock.now() - t0;
+      assert.ok(elapsed < 10_000, `expected fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
+      assert.match(r.errors.join(" "), /exit code 1/i, JSON.stringify(r.errors));
+      assert.match(r.errors.join(" "), /SERVER_LOCK_HELD/, JSON.stringify(r.errors));
+      assert.doesNotMatch(r.errors.join(" "), /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 2) Fake spawnDetached (no onExit) writes SERVER_LOCK_REAP_TIMEOUT to logFile and pid is dead -> still fails fast with reason.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const t0 = clock.now();
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: clock.sleep,
+        spawnDetached: (_cmd, _args, o) => {
+          mkdirSync(path.dirname(o.logFile), { recursive: true });
+          writeFileSync(o.logFile, "Failed to acquire server.lock: SERVER_LOCK_REAP_TIMEOUT: timed out reaping stale lock\n");
+          return 777651; // not in w.alive -> dead
+        },
+      });
+      assert.equal(r.ok, false);
+      const elapsed = clock.now() - t0;
+      assert.ok(elapsed < 10_000, `expected fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
+      assert.match(r.errors.join(" "), /SERVER_LOCK_REAP_TIMEOUT/, JSON.stringify(r.errors));
+      assert.doesNotMatch(r.errors.join(" "), /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
 });
