@@ -30,7 +30,12 @@ import { storePath } from "./playable-store.mjs";
 import { upsertProposal } from "./proposals.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
-import { guardScratchWorktreeRemoval, pruneWorktreeEntry } from "./team-worktrees.mjs";
+import {
+  cancelDeferredScratchCleanup,
+  guardScratchWorktreeRemoval,
+  pruneWorktreeEntry,
+  scheduleDeferredScratchCleanup,
+} from "./team-worktrees.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
@@ -318,6 +323,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
   assertManagedScratchPath(sc.path, root);
+  cancelDeferredScratchCleanup(sc.path);
   const cfg = serveCfgFile(project, ref, home);
   const pinPath = pinFile(project, ref, home);
   const priorPinRaw = existsSync(pinPath) ? readFileSync(pinPath, "utf8") : null;
@@ -541,10 +547,21 @@ async function defaultBuild(cwd, ctx) {
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }
 
-function cleanupScratch(repoRoot, scratchPath, { home } = {}) {
+function cleanupScratch(repoRoot, scratchPath, { home, defer = true } = {}) {
   const env = home ? { ...process.env, VIBESQUAD_HOME: home } : process.env;
   const guard = guardScratchWorktreeRemoval(scratchPath, { env });
-  if (!guard.ok) return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  if (!guard.ok) {
+    // Preview is stopped or failed: unpin so sweepScratch will not treat it as an active preview, and re-queue cleanup.
+    try { rmSync(join(scratchPath, SCRATCH_KEEP_MARKER), { force: true }); } catch {}
+    if (defer) {
+      scheduleDeferredScratchCleanup(scratchPath, () => {
+        if (existsSync(join(scratchPath, SCRATCH_KEEP_MARKER))) return { removed: true };
+        return cleanupScratch(repoRoot, scratchPath, { home, defer: false });
+      });
+    }
+    return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  }
+  cancelDeferredScratchCleanup(scratchPath);
   try {
     try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
     rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules

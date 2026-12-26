@@ -2183,6 +2183,108 @@ export function guardScratchWorktreeRemoval(scratchPath, { env = process.env, wa
   return { ok: true, release: guard.release };
 }
 
+export const DEFERRED_SCRATCH_CLEANUP_DELAY_MS = 30_000;
+export const DEFERRED_SCRATCH_CLEANUP_MAX_DELAY_MS = 5 * 60_000;
+export const DEFERRED_SCRATCH_CLEANUP_MAX_ATTEMPTS = 120;
+const deferredScratchCleanups = new Map();
+
+function deferredCleanupKey(scratchPath) {
+  const abs = resolve(String(scratchPath));
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+/** Cancel any pending deferred retry for `scratchPath` (e.g. when a new preview/verify reuses the path or removal succeeded). */
+export function cancelDeferredScratchCleanup(scratchPath) {
+  if (!scratchPath) return false;
+  const key = deferredCleanupKey(scratchPath);
+  const entry = deferredScratchCleanups.get(key);
+  if (!entry) return false;
+  if (entry.timer) clearTimeout(entry.timer);
+  deferredScratchCleanups.delete(key);
+  return true;
+}
+
+/**
+ * Re-queue a skipped scratch worktree cleanup (when `guardScratchWorktreeRemoval` refused removal because a live
+ * agent held the checkout) so it is retried with bounded exponential backoff instead of silently dropped forever.
+ * Uses unref'd timers so pending retries never keep the server or test process alive.
+ */
+export function scheduleDeferredScratchCleanup(
+  scratchPath,
+  attemptFn,
+  {
+    delayMs = DEFERRED_SCRATCH_CLEANUP_DELAY_MS,
+    maxDelayMs = DEFERRED_SCRATCH_CLEANUP_MAX_DELAY_MS,
+    maxAttempts = DEFERRED_SCRATCH_CLEANUP_MAX_ATTEMPTS,
+  } = {},
+) {
+  if (!scratchPath || typeof attemptFn !== "function") return false;
+  const key = deferredCleanupKey(scratchPath);
+  cancelDeferredScratchCleanup(scratchPath);
+  const entry = {
+    scratchPath: resolve(String(scratchPath)),
+    attemptFn,
+    attempts: 0,
+    delayMs: Math.max(1, delayMs),
+    maxDelayMs: Math.max(1, maxDelayMs),
+    maxAttempts: Math.max(1, maxAttempts),
+    timer: null,
+  };
+  const runOnce = () => {
+    if (deferredScratchCleanups.get(key) !== entry) return { removed: true };
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (!existsSync(entry.scratchPath)) {
+      deferredScratchCleanups.delete(key);
+      return { removed: true };
+    }
+    entry.attempts += 1;
+    let res = null;
+    try {
+      res = entry.attemptFn();
+    } catch {
+      res = { removed: false };
+    }
+    if (res?.removed || !existsSync(entry.scratchPath)) {
+      if (deferredScratchCleanups.get(key) === entry) deferredScratchCleanups.delete(key);
+      return { removed: true };
+    }
+    if (deferredScratchCleanups.get(key) !== entry) return { removed: false };
+    if (entry.attempts >= entry.maxAttempts) {
+      deferredScratchCleanups.delete(key);
+      return { removed: false };
+    }
+    entry.delayMs = Math.min(entry.delayMs * 2, entry.maxDelayMs);
+    arm();
+    return { removed: false };
+  };
+  const arm = () => {
+    entry.timer = setTimeout(runOnce, entry.delayMs);
+    entry.timer.unref?.();
+  };
+  entry.runOnce = runOnce;
+  deferredScratchCleanups.set(key, entry);
+  arm();
+  return true;
+}
+
+/** Run one immediate retry pass across all queued deferred scratch cleanups (test seam / manual flush). */
+export function flushDeferredScratchCleanups() {
+  const entries = [...deferredScratchCleanups.values()];
+  let removed = 0;
+  for (const entry of entries) {
+    if (entry.runOnce()?.removed) removed += 1;
+  }
+  return { attempted: entries.length, removed, remaining: deferredScratchCleanups.size };
+}
+
+/** List scratch paths currently queued for deferred cleanup retry. */
+export function pendingDeferredScratchCleanups() {
+  return [...deferredScratchCleanups.values()].map((e) => e.scratchPath);
+}
+
 /**
  * `refs` minus any ref at the same commit as an earlier one (local master == origin/master: test it once) and any ref
  * that is an ancestor of another listed ref. A ref that
@@ -2442,7 +2544,10 @@ export function removeSweptWorktree(
   let moved = false;
   const restoreIfMoved = () => {
     if (!moved) return;
-    // Retake the worktree-run lock around the restore so a waking runner never races the transition from trashPath back to wtPath.
+    // Best-effort retake of the worktree-run lock (up to 2s) around the restore so a waking runner normally sees an atomic
+    // transition from trashPath back to wtPath. If contention exceeds 2s, acquireRestoreLock returns null and we still restore
+    // without the lock rather than stranding the checkout in trash; runner `_wakeLocked` handles that fallback race via its
+    // post-trash-scan `statSync(cwd)` re-check.
     const releaseRestore = released ? acquireRestoreLock(agentsDir) : null;
     try {
       if (!existsSync(toLongPath(wtPath))) {

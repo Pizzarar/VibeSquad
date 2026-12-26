@@ -163,10 +163,21 @@ const heldWorktreeRunLocks = new Map();
 const inspectCache = new Map();
 
 /**
- * True when a sibling `.vs-trash-<unit>-<pid>-<ts>` directory exists for `cwd`, meaning `removeSweptWorktree`
+ * True when an active sibling `.vs-trash-<unit>-<pid>-<ts>` directory exists for `cwd`, meaning `removeSweptWorktree`
  * moved the checkout out of its live path while deleting it and may still restore it on failure (idea-2785 M1 / idea-3484b).
+ * Orphan trash directories left behind by a dead or recycled-PID cleanup process return false so they cannot wedge agent
+ * wakes with 409 WORKTREE_CLEANUP_BUSY forever.
  */
-export function hasWorktreeTrash(cwd) {
+export function hasWorktreeTrash(
+  cwd,
+  {
+    alive = pidAlive,
+    inspect = inspectProcess,
+    now = Date.now(),
+    unverifiableStaleMs = WORKTREE_RUN_LOCK_UNVERIFIABLE_MS,
+    processStartMs = PROCESS_START_MS,
+  } = {},
+) {
   if (typeof cwd !== 'string' || !cwd) return false;
   const resolved = path.resolve(cwd);
   const unit = path.basename(resolved);
@@ -179,14 +190,28 @@ export function hasWorktreeTrash(cwd) {
     return false;
   }
   const escaped = unit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^\\.vs-trash-${escaped}-\\d+-\\d+$`, process.platform === 'win32' ? 'i' : '');
+  const re = new RegExp(`^\\.vs-trash-${escaped}-(\\d+)-(\\d+)$`, process.platform === 'win32' ? 'i' : '');
   return names.some((n) => {
-    if (!re.test(n)) return false;
+    const m = re.exec(n);
+    if (!m) return false;
     try {
-      return lstatSync(path.join(parent, n)).isDirectory();
+      if (!lstatSync(path.join(parent, n)).isDirectory()) return false;
     } catch {
       return false;
     }
+    const pid = Number(m[1]);
+    const startedAt = Number(m[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(startedAt)) return false;
+    if (!alive(pid)) return false;
+    if (pid === process.pid) {
+      return startedAt >= processStartMs - START_TOLERANCE_MS;
+    }
+    if (now - startedAt < START_TOLERANCE_MS) return true;
+    const createdMs = cachedInspectProcess(pid, startedAt, inspect, now)?.createdMs;
+    if (!Number.isFinite(createdMs)) {
+      return now - startedAt < unverifiableStaleMs;
+    }
+    return createdMs <= startedAt + START_TOLERANCE_MS;
   });
 }
 

@@ -32,7 +32,12 @@ import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
 import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
 import { killTree } from "./proc-tree.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
-import { guardScratchWorktreeRemoval, pruneWorktreeEntry } from "./team-worktrees.mjs";
+import {
+  cancelDeferredScratchCleanup,
+  guardScratchWorktreeRemoval,
+  pruneWorktreeEntry,
+  scheduleDeferredScratchCleanup,
+} from "./team-worktrees.mjs";
 
 export const DEPLOY_PHASES = Object.freeze(["queued", "preparing", "building", "installing", "launching", "done", "failed", "cancelled"]);
 export const TERMINAL_PHASES = Object.freeze(new Set(["done", "failed", "cancelled"]));
@@ -313,8 +318,8 @@ export function runBuildProcess(argv, {
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
-function cleanupScratch(repoRoot, scratchPath, scratchRoot) {
-  if (!scratchPath) return;
+function cleanupScratch(repoRoot, scratchPath, scratchRoot, { home, env = process.env, defer = true } = {}) {
+  if (!scratchPath) return { removed: true };
   let info = null;
   if (scratchRoot) {
     try {
@@ -332,12 +337,21 @@ function cleanupScratch(repoRoot, scratchPath, scratchRoot) {
         } catch {}
       } else {
         // Refused (escape/link): do not delete anything outside managed scratch.
-        return;
+        return { removed: false, reason: "outside-managed-scratch" };
       }
     }
   }
-  const guard = guardScratchWorktreeRemoval(scratchPath);
-  if (!guard.ok) return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  const guardEnv = home ? { ...env, VIBESQUAD_HOME: home } : env;
+  const guard = guardScratchWorktreeRemoval(scratchPath, { env: guardEnv });
+  if (!guard.ok) {
+    if (defer) {
+      scheduleDeferredScratchCleanup(scratchPath, () =>
+        cleanupScratch(repoRoot, scratchPath, scratchRoot, { home, env, defer: false }),
+      );
+    }
+    return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  }
+  cancelDeferredScratchCleanup(scratchPath);
   try {
     if (repoRoot) {
       try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not registered or already gone */ }
@@ -637,9 +651,12 @@ export function createDeviceDeployManager({
         if (isExactProcessMatch(rec.buildPid, rec.buildProcessStart, procCheckOpts)) {
           killTree(rec.buildPid, { sync: true });
         }
+        let scratchCleaned = true;
         if (rec.scratch) {
+          scratchCleaned = false;
           try {
-            cleanupScratch(rec.repoRoot ?? repoRoot, rec.scratch, getScratchRoot());
+            const res = cleanupScratch(rec.repoRoot ?? repoRoot, rec.scratch, getScratchRoot(), { home, env });
+            scratchCleaned = Boolean(res?.removed);
           } catch { /* outside managed scratch or already gone */ }
         }
         rec.phase = "failed";
@@ -649,7 +666,7 @@ export function createDeviceDeployManager({
         rec.updatedAt = rec.finishedAt;
         rec.buildPid = null;
         rec.buildProcessStart = null;
-        rec.scratch = null;
+        if (scratchCleaned) rec.scratch = null;
         writeJsonAtomic(full, rec);
         recovered++;
       }
@@ -1504,8 +1521,8 @@ export function createDeviceDeployManager({
           if (scratchPath) {
             let cleaned = false;
             try {
-              cleanupScratch(repoRoot, scratchPath, getScratchRoot());
-              cleaned = true;
+              const res = cleanupScratch(repoRoot, scratchPath, getScratchRoot(), { home, env });
+              cleaned = Boolean(res?.removed);
             } catch (e) {
               console.error(`[device-deploy] failed to clean scratch for job ${rec.jobId} (${safeErrorCode(e)})`);
             }
@@ -1888,8 +1905,8 @@ export function createDeviceDeployManager({
         if (live.scratchPath) {
           let cleaned = false;
           try {
-            cleanupScratch(repoRoot, live.scratchPath, getScratchRoot());
-            cleaned = true;
+            const res = cleanupScratch(repoRoot, live.scratchPath, getScratchRoot(), { home, env });
+            cleaned = Boolean(res?.removed);
           } catch (e) {
             console.error(`[device-deploy] failed to clean scratch for job ${live.rec.jobId} (${safeErrorCode(e)})`);
           }
