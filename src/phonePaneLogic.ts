@@ -711,6 +711,7 @@ export type PracticePhoneStatus = {
   startedAt: number | null;
   elapsedMs: number | null;
   canStart: boolean;
+  canCancel?: boolean;
   canStop: boolean;
   stopUnavailableReason: string | null;
   error: string | null;
@@ -744,6 +745,7 @@ export function parsePracticeStatusResponse(raw: unknown): PracticePhoneStatus |
     startedAt,
     elapsedMs,
     canStart: o.canStart === true,
+    canCancel: typeof o.canCancel === "boolean" ? o.canCancel : state === "starting",
     canStop: o.canStop === true,
     stopUnavailableReason,
     error,
@@ -772,6 +774,16 @@ export function shouldShowPracticeStart(
   panePhase: PanePhase,
 ): boolean {
   if (!status || !status.configured || !status.canStart) return false;
+  if (onlineCount > 0) return false;
+  return panePhase === "no_device" || panePhase === "ended";
+}
+
+export function shouldShowPracticeCancel(
+  status: PracticePhoneStatus | null,
+  onlineCount: number,
+  panePhase: PanePhase,
+): boolean {
+  if (!status || !status.configured || status.state !== "starting" || status.canCancel === false) return false;
   if (onlineCount > 0) return false;
   return panePhase === "no_device" || panePhase === "ended";
 }

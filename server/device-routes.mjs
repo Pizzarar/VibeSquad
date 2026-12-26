@@ -4,6 +4,7 @@
 //   GET  /__vibesquad/device/list              -> {devices:[{id, kind, state}], fake}
 //   GET  /__vibesquad/device/practice          -> practice phone status (never starts or boots a device host)
 //   POST /__vibesquad/device/practice/start    -> 202 promptly; boots the configured AVD (VS_DEVICE_PRACTICE_AVD; local defaults to vs_pixel_x86_64; ssh unset = not configured)
+//   POST /__vibesquad/device/practice/cancel   -> 202 promptly; aborts an in-flight practice phone start and cleans up
 //   POST /__vibesquad/device/practice/stop     -> stops only the practice phone this server process started (ends stream first, refuses while a deploy is busy)
 //   POST /__vibesquad/device/<id>/session      -> {token, protocol, expiresInMs}: single use, 30 s, bound to <id> and to the caller
 //   WS   /__vibesquad/device/<id>/stream       Sec-WebSocket-Protocol: "vs-device.v1, vs-token.<token>" (never in the URL;
@@ -278,6 +279,7 @@ export function createDeviceRoutes({
     startedAt: null,
     bootPromise: null,
     bootAbort: null,
+    bootCancelRequested: false,
     stopPromise: null,
     shutdownFailure: null,
     shutdownDeadline: null,
@@ -343,6 +345,7 @@ export function createDeviceRoutes({
   const practiceStatus = (hostKindOverride = null) => {
     const cfg = resolvePracticeConfig(hostKindOverride);
     const canStart = cfg.configured && !practice.closing && !practice.ownedId && (practice.state === "idle" || practice.state === "failed");
+    const canCancel = !practice.closing && practice.state === "starting";
     const canStop = Boolean(practice.ownedId && practice.ownedHost && (practice.state === "running" || practice.state === "stop_failed"));
     const stopUnavailableReason = practice.state === "starting"
       ? "Stop isn't available while the practice phone is starting."
@@ -359,6 +362,7 @@ export function createDeviceRoutes({
       startedAt: practice.state === "starting" ? practice.startedAt : null,
       elapsedMs,
       canStart,
+      canCancel,
       canStop,
       stopUnavailableReason,
       error: practice.error ?? (!cfg.configured ? cfg.message : null),
@@ -411,7 +415,9 @@ export function createDeviceRoutes({
       practice.errorCode = code;
       practice.error = msg;
       practice.lastEvent = null;
-      practice.shutdownFailure = { id: id ?? "practice", error: Object.assign(new Error(msg), { code }) };
+      if (practice.closing) {
+        practice.shutdownFailure = { id: id ?? "practice", error: Object.assign(new Error(msg), { code }) };
+      }
     };
     const p = (async () => {
       try {
@@ -517,10 +523,10 @@ export function createDeviceRoutes({
           practice.errorCode = code;
           practice.error = msg;
           practice.lastEvent = null;
-          if (isShutdown) {
+          if (practice.closing) {
             practice.shutdownFailure = { id: "practice", error: Object.assign(new Error(msg), { code }) };
           }
-        } else if (isShutdown && e?.code === "ABORTED") {
+        } else if (isShutdown && (e?.code === "ABORTED" || practice.bootCancelRequested)) {
           practice.ownedId = null;
           practice.ownedHost = null;
           practice.ownedUnregistered = false;
@@ -543,6 +549,7 @@ export function createDeviceRoutes({
       } finally {
         if (practice.bootPromise === p) practice.bootPromise = null;
         if (practice.bootAbort === abort) practice.bootAbort = null;
+        practice.bootCancelRequested = false;
       }
     })();
     practice.bootPromise = p;
@@ -592,6 +599,7 @@ export function createDeviceRoutes({
       return sendJson(res, 503, { error: "This server cannot start a practice phone.", code: "UNSUPPORTED", ...practiceStatus(h.kind) });
     }
     practice.state = "starting";
+    practice.bootCancelRequested = false;
     practice.ownedId = null;
     practice.ownedHost = h;
     practice.ownedUnregistered = false;
@@ -617,6 +625,9 @@ export function createDeviceRoutes({
 
   async function executePracticeStop({ onShutdown = false, deadlineMs = null } = {}) {
     if (practice.state === "stopping" && practice.stopPromise) return practice.stopPromise;
+    if (practice.state === "stopping" && practice.bootCancelRequested) {
+      return { status: 409, ok: false, code: "BOOT_IN_PROGRESS", error: "The practice phone start is being cancelled. Wait a moment for it to finish." };
+    }
     if (practice.state === "starting") {
       return { status: 409, ok: false, code: "BOOT_IN_PROGRESS", error: "Stop isn't available while the practice phone is starting. Wait for it to finish starting first." };
     }
@@ -772,6 +783,37 @@ export function createDeviceRoutes({
     return p;
   }
 
+  async function cancelPractice(req, res) {
+    let body;
+    try {
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendJson(res, e?.status ?? 400, { error: String(e?.message ?? "invalid request body"), code: e?.code ?? "BAD_BODY" }, { closeSocket, req });
+    }
+    if (Object.keys(body).length > 0) {
+      return sendJson(res, 400, { error: "Cancel does not accept device or emulator options.", code: "BAD_ARGS" });
+    }
+    if (practice.closing) {
+      return sendJson(res, 503, { error: plainPracticeError("HOST_SHUTTING_DOWN", "stop"), code: "HOST_SHUTTING_DOWN", ...practiceStatus() });
+    }
+    if (practice.state === "stopping" && practice.bootCancelRequested) {
+      return sendJson(res, 202, { ...practiceStatus(), joined: true });
+    }
+    if (practice.state !== "starting") {
+      return sendJson(res, 409, { error: "The practice phone isn't starting right now.", code: "NOT_STARTING", ...practiceStatus() });
+    }
+    practice.bootCancelRequested = true;
+    practice.state = "stopping";
+    practice.startedAt = null;
+    practice.error = null;
+    practice.errorCode = null;
+    practice.unconfirmed = false;
+    practice.lastEvent = null;
+    practice.bootAbort?.abort();
+    return sendJson(res, 202, { ...practiceStatus(), joined: false });
+  }
+
   async function stopPractice(req, res) {
     let body;
     try {
@@ -905,6 +947,10 @@ export function createDeviceRoutes({
       if (rest.length === 2 && rest[0] === "practice" && rest[1] === "start") {
         if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
         return startPractice(req, res);
+      }
+      if (rest.length === 2 && rest[0] === "practice" && rest[1] === "cancel") {
+        if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
+        return cancelPractice(req, res);
       }
       if (rest.length === 2 && rest[0] === "practice" && rest[1] === "stop") {
         if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
