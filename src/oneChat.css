@@ -550,3 +550,185 @@ html[data-vibe="boring"] .tl-handoff-pickup::after {
   height: 1px;
   background: var(--border-subtle, var(--line, rgba(255, 255, 255, 0.14)));
 }
+
+/* ── Inline review-waiver card in chat (idea-3606) ─────────────────────────
+   Unscoped so default, classic, and Psycho looks all get 44px targets and >= 4.5:1 contrast in dark & light. */
+
+.tl-waiver-card {
+  display: grid;
+  gap: 10px;
+  margin: 6px 0 8px;
+  padding: 12px 14px;
+  max-width: min(100%, 42rem);
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--line));
+  border-inline-start: 3px solid var(--st-attn, var(--amber));
+  border-radius: 10px;
+  background: var(--surface-2, var(--panel));
+  color: var(--text-1, var(--text));
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.tl-waiver-card-linked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+.tl-waiver-card-head {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tl-waiver-card-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card-meta {
+  font-size: 12px;
+  color: var(--text-2, var(--muted));
+}
+
+.tl-waiver-card .boring-owner-action {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .boring-decision-decides {
+  font-size: 13px;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .boring-waiver-facts {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 10px;
+  border-inline-start: 3px solid var(--st-attn, var(--amber));
+  background: var(--st-attn-bg, var(--amber-dim, color-mix(in srgb, var(--amber) 14%, transparent)));
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .boring-waiver-facts dt {
+  font-weight: 600;
+  color: var(--text-2, var(--muted));
+}
+
+.tl-waiver-card .boring-waiver-facts dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .boring-owner-alert {
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--st-err, var(--coral));
+  background: var(--st-err-bg, color-mix(in srgb, var(--coral, #ff8e78) 14%, transparent));
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .boring-owner-confirm {
+  display: grid;
+  gap: 8px;
+}
+
+.tl-waiver-card .boring-decision-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.tl-waiver-card button {
+  box-sizing: border-box;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong, var(--line));
+  border-radius: 8px;
+  background: var(--panel-hi, var(--surface-3, var(--bg)));
+  color: var(--text-1, var(--text));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.tl-waiver-card button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.tl-waiver-card .boring-waiver-approve,
+.tl-waiver-card .boring-waiver-approve:hover:not(:disabled) {
+  background: var(--st-attn, var(--amber));
+  border-color: var(--st-attn, var(--amber));
+  color: var(--on-accent, var(--on-amber, var(--bg)));
+  font-weight: 700;
+}
+
+.tl-waiver-card .boring-decision-dismiss {
+  background: transparent;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .phone-action-diff {
+  display: grid;
+  gap: 8px;
+  color: var(--text-1, var(--text));
+}
+
+.tl-waiver-card .phone-action-slide {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  border: 1px solid var(--border-strong, var(--line));
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text-1, var(--text));
+  overflow: hidden;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.tl-waiver-card .phone-action-slide-handle {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--st-attn, var(--amber));
+  color: var(--on-accent, var(--on-amber, var(--bg)));
+  font-weight: 700;
+  cursor: grab;
+  touch-action: none;
+}
+
+@media (max-width: 600px) {
+  .tl-waiver-card {
+    max-width: 100%;
+    padding: 12px;
+  }
+
+  .tl-waiver-card .boring-waiver-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px 0;
+  }
+}

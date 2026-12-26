@@ -1351,6 +1351,7 @@ function skipCovers(target: WaiverTarget): string {
 function skipLimits({ expiresAfterMs, maxUses = 1 }: Pick<WaiverPreview, "expiresAfterMs" | "maxUses">) {
   const hours = Math.round(expiresAfterMs / 3_600_000);
   const time = expiresAfterMs < 3_600_000 ? `${Math.max(1, Math.round(expiresAfterMs / 60_000))} min`
+    : hours === 24 ? "24 hours"
     : hours % 24 === 0 ? `${hours / 24} ${hours === 24 ? "day" : "days"}` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
   return `Works ${maxUses === 1 ? "once" : `${maxUses} times`}, and ends ${time} after you allow it`;
 }
@@ -1502,10 +1503,86 @@ export function WaiverResultCard({ views, result, headingRef, onClose, plain = f
   );
 }
 
-export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false, plain: plainLook = false }: {
+// Tracks review-waiver cards currently VISIBLE on Decide/Right Stack so inline chat yields only to a visible card
+// and never hides behind a display:none tab (e.g., PhoneCockpit's hidden Decide panel).
+const decideActionSlots = new Map<string, Map<symbol, () => HTMLElement | null>>();
+const decideActionListeners = new Set<() => void>();
+let decideActionIds: ReadonlySet<string> = new Set();
+let decideObserver: MutationObserver | null = null;
+
+function isOwnerCardVisible(el: HTMLElement | null): boolean {
+  if (!el || !el.isConnected) return false;
+  if (el.closest("[hidden]")) return false;
+  if (typeof getComputedStyle === "function") {
+    let cur: HTMLElement | null = el;
+    while (cur) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      cur = cur.parentElement;
+    }
+  }
+  return typeof el.getClientRects === "function" ? el.getClientRects().length > 0 : true;
+}
+
+function recomputeDecideActionIds() {
+  const next = new Set<string>();
+  for (const [id, group] of decideActionSlots) {
+    for (const getEl of group.values()) {
+      if (isOwnerCardVisible(getEl())) {
+        next.add(id);
+        break;
+      }
+    }
+  }
+  if (next.size === decideActionIds.size && [...next].every((id) => decideActionIds.has(id))) return;
+  decideActionIds = next;
+  for (const listener of decideActionListeners) listener();
+}
+
+function syncDecideObserver() {
+  if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+  if (decideActionSlots.size > 0 && !decideObserver) {
+    decideObserver = new MutationObserver(() => recomputeDecideActionIds());
+    decideObserver.observe(document.body, { attributes: true, attributeFilter: ["style", "hidden", "class"], subtree: true });
+  } else if (decideActionSlots.size === 0 && decideObserver) {
+    decideObserver.disconnect();
+    decideObserver = null;
+  }
+}
+
+function subscribeDecideActions(listener: () => void) {
+  decideActionListeners.add(listener);
+  return () => { decideActionListeners.delete(listener); };
+}
+
+function registerDecideOwnerAction(id: string, slot: symbol, getEl: () => HTMLElement | null): () => void {
+  const group = decideActionSlots.get(id) ?? new Map<symbol, () => HTMLElement | null>();
+  group.set(slot, getEl);
+  decideActionSlots.set(id, group);
+  syncDecideObserver();
+  recomputeDecideActionIds();
+  return () => {
+    group.delete(slot);
+    if (group.size === 0) decideActionSlots.delete(id);
+    syncDecideObserver();
+    recomputeDecideActionIds();
+  };
+}
+
+export function useDecideOwnsAction(id: string): boolean {
+  return useSyncExternalStore(
+    subscribeDecideActions,
+    () => decideActionIds.has(id),
+    () => false,
+  );
+}
+
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false, plain: plainLook = false, slotSurface = "decide" }: {
   /** New-look words for sweeps and review skips. Changes no request. */
   plain?: boolean;
   slideConfirm?: boolean;
+  /** Where this card sits so inline chat yields to an open Decide/Right Stack card instead of duplicating it. */
+  slotSurface?: "decide" | "chat";
   views: TeamView[];
   item: DecisionItem;
   onSweep: (result: SweepResult) => void;
@@ -1516,7 +1593,9 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<"preview" | "run" | "dismiss" | null>(null);
   const [message, setMessage] = useState("");
-  const [state, setState] = useState<"failed" | "unknown" | "audit" | "done" | null>(null);
+  const [state, setState] = useState<"failed" | "unknown" | "audit" | "done" | "gone" | null>(null);
+  const slotToken = useRef(Symbol());
+  const cardRootRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
   const focusNext = useRef(false);
   const confirmRef = useRef<HTMLDivElement>(null);
@@ -1527,13 +1606,20 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
   const isCatchUp = item.action?.verb === "catch-up-shared-main";
   const supported = isCatchUp || isWaiver || item.action?.verb === "sweep-apply";
   const plain = plainLook && !isCatchUp;
+  useLayoutEffect(() => {
+    if (!isWaiver || slotSurface !== "decide") return;
+    return registerDecideOwnerAction(item.id, slotToken.current, () => cardRootRef.current);
+  }, [isWaiver, item.id, slotSurface]);
   const actionName = isCatchUp ? "Catch-up" : isWaiver ? (plain ? "Review skip" : "Waiver") : "Sweep";
   const sweep = preview?.verb === "sweep-apply" ? preview : null;
   const waiver = preview?.verb === "review-waiver" ? preview : null;
   const catchUpPreview = preview?.verb === "catch-up-shared-main" ? preview : null;
   const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
   const failed = state === "failed" || item.actionFailed;
-  const notice = plain ? (state === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
+  const notice = state === "gone"
+    ? (plain ? "This request is no longer open. It may already be answered, expired, or withdrawn."
+      : "This action is no longer open. It may have been answered, expired, or withdrawn.")
+    : plain ? (state === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
     : failed ? "This did not work. Ask the Overlord to look into it and ask you again if it is still needed."
     : state === "unknown" || (item.actionStarted && state !== "done") ? "This started, but we do not know how it ended. Ask the Overlord to check it before you dismiss this."
     : null)
@@ -1578,6 +1664,12 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
       if (plain && mode === "preview" && res.ok && !data.preview) throw new Error(`${actionName} preview missing`);
       setPreview(data.preview ?? null);
       if (!res.ok) {
+        if (res.status === 404) {
+          setPreview(null);
+          setState("gone");
+          void refreshDecisions();
+          return;
+        }
         if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
           setMessage(plain ? (isWaiver ? "The details changed, so nothing was allowed. Look again before you allow it."
             : `The folders changed, so nothing was deleted. It was ${preview.targets.length}, now it is ${data.preview.targets.length}. Look at the new list first.`)
@@ -1673,16 +1765,18 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
     </>
   );
   const phoneConfirm = slideConfirm && confirm && ready;
-  const confirmLabel = isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion";
+  const confirmLabel = plain && isWaiver ? "Yes, allow it" : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion";
 
   return (
-    <div className="boring-owner-action">
+    <div ref={cardRootRef} className="boring-owner-action" data-owner-action-card={item.id} data-surface={slotSurface}>
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
       {state === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
       {canReview && !preview && (
         <div className="boring-decision-decides">
-          <div>{item.decides || (plain ? (isWaiver ? "Lets this work go in without a check by a different AI."
+          <div>{slotSurface === "chat" && plain && isWaiver
+            ? "Lets this piece of work go in without a check by a different AI. One time only, for up to 24 hours."
+            : item.decides || (plain ? (isWaiver ? "Lets this work go in without a check by a different AI."
             : `Deletes leftover folders from ${waiverTeam({ team: String(item.action?.args.project ?? item.squad), lane: "", reason: "" }, views)} for good.`)
             : isWaiver ? "Review the scope and limits before you skip cross-family review for Tier A."
             : isCatchUp ? "Move master to origin/master and save the current tip on a recovery branch."
@@ -1718,14 +1812,22 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
       {busy === "run" && <span className="boring-decision-decides" role="status">{plain ? (isWaiver ? "Allowing the skip…" : "Deleting. Keep this page open to see the result.") : isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
       {phoneConfirm ? (
         <div ref={confirmRef}>
-          <PhoneActionConfirmation title={isWaiver ? "Review waiver grant" : isCatchUp ? "Review master change" : "Review permanent deletion"} label={confirmLabel} disabled={Boolean(busy)}
+          <PhoneActionConfirmation title={plain && isWaiver ? "Allow review skip?" : isWaiver ? "Review waiver grant" : isCatchUp ? "Review master change" : "Review permanent deletion"} label={confirmLabel} disabled={Boolean(busy)}
             onConfirm={() => submit("run")} onCancel={() => changeConfirmation(false)} cancelRef={cancelRef}>
             {waiver ? (
-              <>
-                <p><strong>Before</strong> · Cross-family review required</p>
-                <p><strong>After</strong> · Waiver applies within the scope and limits below</p>
-                <WaiverPreviewDetails views={views} preview={waiver} />
-              </>
+              plain ? (
+                <>
+                  <p><strong>Before</strong> · A check by a different AI is required</p>
+                  <p><strong>After</strong> · This check is skipped once (up to 24 hours)</p>
+                  <SkipPreviewDetails views={views} preview={waiver} />
+                </>
+              ) : (
+                <>
+                  <p><strong>Before</strong> · Cross-family review required</p>
+                  <p><strong>After</strong> · Waiver applies within the scope and limits below</p>
+                  <WaiverPreviewDetails views={views} preview={waiver} />
+                </>
+              )
             ) : catchUpDetails ?? (
               <>
                 <p><strong>Before</strong> · {targets.length} {targets.length === 1 ? "directory" : "directories"} on disk</p>
@@ -1737,7 +1839,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
         </div>
       ) : confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
-          <strong id={confirmationId}>{plain ? (waiver ? "Let this work go in without a check by a different AI?" : `Delete ${targets.length === 1 ? "this folder" : `these ${targets.length} folders`} for good?`)
+          <strong id={confirmationId}>{plain ? (waiver ? "Let this work go in without a check by a different AI? One time only, up to 24 hours." : `Delete ${targets.length === 1 ? "this folder" : `these ${targets.length} folders`} for good?`)
             : waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
@@ -1746,7 +1848,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
-      ) : state !== "done" && (
+      ) : state !== "done" && state !== "gone" && (
         <div className="boring-decision-choices">
           {canReview && (ready
             ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{plain ? (busy === "run" ? (isWaiver ? "Allowing…" : "Deleting…") : isWaiver ? "Allow this skip" : `Delete ${folderCount(targets.length)}`) : busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>

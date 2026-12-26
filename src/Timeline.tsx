@@ -54,6 +54,8 @@ import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } fro
 import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
+import { refreshDecisions, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
+import { ChatReviewWaiverCard, extractWaiverCardIds, indexOpenWaiverDecisions } from "./ChatReviewWaiverCard";
 import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
@@ -3338,6 +3340,7 @@ export function Timeline({
     else backstageRows.set(run, { first: index, last: index });
   });
   const dismissed = useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  const openDecisions = useOpenDecisions();
   const proposalTeam = findPinForAgent(agentId)?.squad.id;
   const slots = useMemo(() => indexProposalSlots(proposalTeam ? shown.flatMap(row => {
     if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return [];
@@ -3347,6 +3350,38 @@ export function Timeline({
     if (!text.includes("prop-")) return [];
     return proposalSlots(tokenizeMarkdown(text), agentId, row.entry, proposalTeam);
   }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
+  const hasCandidateWaiverId = useMemo(() => shown.some((row) => {
+    if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return false;
+    return row.entry.item.text.includes("ny-") && extractWaiverCardIds(row.entry.item.text).length > 0;
+  }), [shown]);
+  useEffect(() => {
+    if (hasCandidateWaiverId) void refreshDecisions();
+  }, [hasCandidateWaiverId, scopeKey]);
+  const waiverByEntry = useMemo(() => {
+    const out = new Map<Entry, DecisionItem[]>();
+    const live = indexOpenWaiverDecisions(openDecisions, proposalTeam);
+    if (live.size === 0) return out;
+    const claimed = new Set<string>();
+    for (const row of shown) {
+      if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
+      // Match proposalSlots: skip messages inside folded backstage runs so hidden messages never claim ownership.
+      const run = backstage?.get(row.entry);
+      if (run && !expandedBackstage.has(run.key)) continue;
+      const text = row.entry.item.text;
+      if (!text.includes("ny-")) continue;
+      const ids = extractWaiverCardIds(text);
+      for (const id of ids) {
+        if (claimed.has(id)) continue;
+        const item = live.get(id);
+        if (!item) continue;
+        claimed.add(id);
+        const list = out.get(row.entry) ?? [];
+        list.push(item);
+        out.set(row.entry, list);
+      }
+    }
+    return out;
+  }, [openDecisions, proposalTeam, shown, backstage, expandedBackstage]);
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
     const next = new Map(previous);
@@ -3736,6 +3771,7 @@ export function Timeline({
     const rowKey = e.kind === "run"
       ? `${e.entries[0]?.sourceAgentId ?? "live"}:run-${e.entries[0]?.seqStart ?? e.startIndex}`
       : `${e.entry.sourceAgentId ?? "live"}:${e.entry.seqStart ?? e.index}:${e.entry.item?.type ?? ""}`;
+    const waiverItems = e.kind === "entry" ? waiverByEntry.get(e.entry) : undefined;
     const content = expanded && (e.kind === "run" ? (
       <ToolRunRow
         key={rowKey}
@@ -3790,6 +3826,9 @@ export function Timeline({
             onSelect={phoneChat ? undefined : () => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
           />
         </TimelineErrorBoundary>
+        {waiverItems?.map((item) => (
+          <ChatReviewWaiverCard key={item.id} item={item} phoneChat={phoneChat} />
+        ))}
       </Fragment>
     ));
     let promptInfo: (BackstagePromptInfo & { showSender: boolean }) | null = null;
