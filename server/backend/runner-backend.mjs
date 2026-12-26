@@ -1277,10 +1277,39 @@ export function scanLogProgress(file) {
 export const ROSTER_LAST_MESSAGE_CAP = 240;
 const ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES = 256 * 1024;
 const ROSTER_MSG_BREAK_EVENTS = new Set(["input", "tool", "error", "turn_done", "exit"]);
+const ROSTER_MSG_CHANGING_EVENTS = new Set(["created", "input", "output", "tool", "error", "turn_done", "exit", "archive", "unarchive"]);
+
+// Prose secret redactor for agent.lastMessage (kept separate from maskCommandSecrets so shell-command masking stays unchanged).
+// Prefers masking too much over too little: catches tokens in backticks/brackets, JSON/prose key-value pairs, and AWS/GitLab/Slack/Google/JWT shapes.
+const PROSE_TOKEN_RE = /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_-]{8,}|glpat-[A-Za-z0-9_.-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|(?:sk|pk|rk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Za-z]{16,}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)/g;
+const PROSE_AUTH_RE = /\b(Bearer|Basic)(\s+)(?!\*\*\*)([^\s"'`\],;)}]+)/gi;
+const PROSE_KV_RE = /(["'`]?)\b([A-Za-z0-9_-]{0,40}(?:api[-_]?key|apikey|secret|password|passwd|passphrase|token|credential)[A-Za-z0-9_-]{0,40})(["'`]?\s*[:=]\s*)("[^"]*"|'[^']*'|`[^`]*`|["'`]?[^\s"'`\],;)}]+)/gi;
+const PROSE_NUMERIC_TOKEN_RE = /(?:^|[_-])(?:max|min|num|count|limit|size|length|total|input|output|context|cache|prompt|completion)[_-]tokens$|^tokens$/i;
+
+function maskProseValue(val) {
+  if (val.length >= 2 && (val[0] === '"' || val[0] === "'" || val[0] === "`") && val[val.length - 1] === val[0]) {
+    return `${val[0]}***${val[0]}`;
+  }
+  if (val[0] === '"' || val[0] === "'" || val[0] === "`") return `${val[0]}***`;
+  return "***";
+}
+
+function redactProseSecrets(text) {
+  return maskCommandSecrets(String(text ?? ""))
+    .replace(PROSE_AUTH_RE, "$1$2***")
+    .replace(PROSE_TOKEN_RE, "***")
+    .replace(PROSE_KV_RE, (all, open, key, sep, val) => {
+      const inner = (val[0] === '"' || val[0] === "'" || val[0] === "`") && val.endsWith(val[0]) && val.length >= 2
+        ? val.slice(1, -1)
+        : val;
+      if (PROSE_NUMERIC_TOKEN_RE.test(key) && /^\d+$/.test(inner)) return all;
+      return `${open}${key}${sep}${maskProseValue(val)}`;
+    });
+}
 
 /** Redact secrets and host paths before clipping so a truncated token cannot evade a matcher. */
 export function redactRosterText(text) {
-  return redactHostPathTokens(maskCommandSecrets(String(text ?? ""))).replace(/\s+/g, " ").trim();
+  return redactHostPathTokens(redactProseSecrets(text)).replace(/\s+/g, " ").trim();
 }
 
 export function clipRosterMessage(text, cap = ROSTER_LAST_MESSAGE_CAP) {
@@ -1309,8 +1338,9 @@ export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP } = {}) {
     let collectingOutput = false;
     let failure = "";
     let done = false;
+    let len = 0;
     for (let want = 64 * 1024; ; want *= 4) {
-      const len = Math.min(size, want);
+      len = Math.min(size, want);
       const buf = Buffer.alloc(len);
       fs.readSync(fd, buf, 0, len, size - len);
       let lines = buf.toString("utf8").split("\n");
@@ -1340,6 +1370,8 @@ export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP } = {}) {
       }
       if (done || len >= size || want >= ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES) break;
     }
+    // If the tail window ended mid-message, drop the partial leading output so a secret split across the window start cannot leak unmasked.
+    if (!done && len < size) outputChunks = [];
     const raw = outputChunks.length ? outputChunks.reverse().join("") : failure;
     const redacted = redactRosterText(raw);
     return redacted ? clipRosterMessage(redacted, cap) : "";
@@ -2211,6 +2243,7 @@ export class RunnerBackend {
         this.live.gen++; // work already queued on the chain belongs to the closed stream: drop its results
         this.live.turn.clear();
         this.live.tools.clear();
+        this.lastMessageCache.clear();
       }
     };
   }
@@ -2240,7 +2273,9 @@ export class RunnerBackend {
   _withLastMessage(agent, fallbackError) {
     if (!agent || isSeatTranscript(agent) || isSeatTranscript(this.live.known.get(agent.id)) || !seatLabelsKnown(agent) || !needsLastMessage(agent)) return agent;
     if (typeof agent.lastMessage === "string" && agent.lastMessage) return agent;
-    const key = `${agent.updatedAt ?? ""}|${agent.status ?? ""}|${agent.errorTurnId ?? ""}|${agent.pendingPermissions?.length ?? 0}|${agent.labels?.["needs-you"] ?? ""}|${fallbackError ?? ""}`;
+    // While the live stream is open, handleLogEvent invalidates lastMessageCache on message-changing events,
+    // so usage/meta/status events do not trigger a synchronous 64-320 KB log read. Without a stream, include updatedAt.
+    const key = `${agent.status ?? ""}|${agent.errorTurnId ?? ""}|${agent.turns ?? ""}|${agent.lastPromptAt ?? ""}|${fallbackError ?? ""}${this.live.stream ? "" : `|${agent.updatedAt ?? ""}`}`;
     let text;
     const hit = this.lastMessageCache.get(agent.id);
     if (hit && hit.key === key) {
@@ -2464,6 +2499,7 @@ export class RunnerBackend {
     this.live.archived = archived;
     this.live.known = new Map();
     this.live.tools = new Map(); // history is never replayed: every agent's open-tool tracker starts unknown
+    this.lastMessageCache.clear();
     const seen = typeof this.rc?.home === "string" ? readSeen(this.rc.home) : null;
     const cutoff = seen && seen.aliveAt <= now && now - seen.aliveAt <= maxGapMs ? seen.ts : null;
     this.live.seenTs = cutoff ?? 0;
@@ -2572,6 +2608,7 @@ export class RunnerBackend {
       this.noteSeen(e.ts, { sync: TURN_EDGE_EVENTS.has(e.type) });
     }
     this.emitTimeline({ id, event: e });
+    if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) this.lastMessageCache.delete(id);
     if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);

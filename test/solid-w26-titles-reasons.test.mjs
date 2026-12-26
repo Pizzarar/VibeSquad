@@ -6,10 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { leadFallbackPack } from "../server/hooks/agent-duties.ts";
 import { VS_TOOLS } from "../server/mcp/tools.mjs";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, redactRosterText, scanLastMessage } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { createWork, readSchedulerState, retireWork, schedulerStatus } from "../server/studio-scheduler.mjs";
-import { isOpenUnit, openUnitsOf } from "../server/lane-open-units.mjs";
+import { runAgentVerb } from "../cli/vs.mjs";
 
 function mkTempDir(prefix) {
   const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || os.tmpdir();
@@ -19,11 +19,6 @@ function mkTempDir(prefix) {
 
 function makeFakeGit(dir) {
   fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
-}
-
-function writeJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
 }
 
 function writeJsonl(file, events) {
@@ -250,64 +245,168 @@ test("idea-3420: retireWork preserves reasonCode for CODE: <hint> and bare CODE 
 
   // Confirm disk state has it too.
   assert.equal(readSchedulerState(opts).work[w1.workId].retired.reasonCode, "PROMISE_UNAUTHORIZED");
+  // Solid158 H1: laneBlocked / laneBlockedTotal are deferred to idea-3156 with the client hold change.
+  assert.equal(status.laneBlocked, undefined);
+  assert.equal(status.laneBlockedTotal, undefined);
 });
 
 // ---------------------------------------------------------------------------
-// idea-3156: schedulerStatus.laneBlocked (cap 10) + laneBlockedTotal
+// Solid158 review fixes: prose secret redaction, split-window drop, cache key, vs spawn --feature
 // ---------------------------------------------------------------------------
 
-test("idea-3156: schedulerStatus emits laneBlocked capped at 10 + uncapped laneBlockedTotal for status=blocked only", (t) => {
-  const home = mkTempDir("vs-3156-");
-  const repo = mkTempDir("vs-3156-repo-");
-  t.after(() => {
-    fs.rmSync(home, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-  });
-  makeFakeGit(repo);
-  const teamsConfig = {
-    teams: [{ id: "proj", name: "Proj", paths: [repo], lanes: [{ id: "desk", name: "Desk" }, { id: "clean", name: "Clean" }] }],
-  };
-  const units = [
-    ...Array.from({ length: 12 }, (_, i) => ({
-      id: `b${i + 1}`,
-      goal: `Blocked unit ${i + 1}`,
-      status: "blocked",
-      ...(i === 0 ? { reason: "waits on owner budget", needsOwner: true } : {}),
-      ...(i === 1 ? { blockedReason: "depends on @bug fix" } : {}),
-    })),
-    { id: "p1", goal: "Parked", status: "parked", reason: "later" },
-    { id: "s1", goal: "Superseded", status: "superseded", reason: "replaced" },
-    { id: "d1", goal: "Dropped", status: "dropped", reason: "nope" },
-    { id: "c1", goal: "Cancelled", status: "cancelled", reason: "stopped" },
-    { id: "t1", goal: "Todo", status: "todo" },
-    { id: "dn1", goal: "Done", status: "done" },
+test("Solid158 M1: redactRosterText masks prose secrets without changing maskCommandSecrets", () => {
+  // All values below are fabricated test fixtures.
+  const samples = [
+    ["token in backticks", "saw `ghp_FakeToken1234567890` in output", "ghp_FakeToken1234567890"],
+    ["token in square brackets", "key [glpat-FakeLab_1234567890] failed", "glpat-FakeLab_1234567890"],
+    ["token in parens", "bad (sk-proj-FakeKey1234567890) here", "sk-proj-FakeKey1234567890"],
+    ["AWS key in braces", "aws {AKIA0000FAKE12345678} denied", "AKIA0000FAKE12345678"],
+    ["AWS STS key", "temp ASIA0000FAKE12345678 expired", "ASIA0000FAKE12345678"],
+    ["JSON api_key pair", '{"api_key": "fake-json-key-98765", "ok": false}', "fake-json-key-98765"],
+    ["prose password colon", "login failed: password: fakePassValue99", "fakePassValue99"],
+    ["backticked password colon", "try `password: fakeTickedPass` next", "fakeTickedPass"],
+    ["Slack token in brackets", "bot (xoxb-fake-1234567890) revoked", "xoxb-fake-1234567890"],
+    ["Google API key", "key [AIzaFakeKey12345678901234567890] rejected", "AIzaFakeKey12345678901234567890"],
+    ["JWT in backticks", "jwt `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.fakesig` invalid", "eyJhbGciOiJIUzI1NiJ9"],
+    ["Bearer in prose", "sent Bearer fakeBearerVal99 to host", "fakeBearerVal99"],
+    ["Basic in prose", "sent Basic ZmFrZTpzZWNyZXQ= to host", "ZmFrZTpzZWNyZXQ="],
   ];
-  writeJson(path.join(repo, "docs", "lanes", "desk", "TASKS.json"), { units });
-  writeJson(path.join(repo, "docs", "lanes", "clean", "TASKS.json"), { units: [{ id: "ok1", goal: "Open", status: "todo" }] });
+  for (const [label, input, leaked] of samples) {
+    const out = redactRosterText(input);
+    assert.ok(!out.includes(leaked), `${label} leaked in: ${out}`);
+    assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
+  }
+  // Benign token-count prose remains readable.
+  assert.equal(redactRosterText("budget max_tokens: 4096 reached"), "budget max_tokens: 4096 reached");
+  assert.equal(redactRosterText("password: 123456"), "password: ***");
+  assert.equal(redactRosterText('{"api_key": "fake-abc", "status": "ok"}'), '{"api_key": "***", "status": "ok"}');
+});
 
-  // Open-unit rule remains completely separate from blocked units.
-  assert.equal(isOpenUnit({ status: "blocked" }), false);
-  assert.deepEqual(openUnitsOf({ units }).map((u) => u.id), ["t1"]);
+test("Solid158 L1: scanLastMessage drops partial leading output when tail window does not reach a boundary", (t) => {
+  const dir = mkTempDir("vs-scan-win-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "rn-split.jsonl");
+  const bigPad = "x".repeat(2000);
+  const lines = [
+    JSON.stringify({ type: "created", seq: 1, ts: 1 }),
+    JSON.stringify({ type: "input", seq: 2, ts: 2, text: "start" }),
+  ];
+  let seq = 3;
+  // Exceed the 256 KB scan cap with pure contiguous output events (no break event).
+  for (let i = 0; i < 40; i++) {
+    lines.push(JSON.stringify({ type: "output", seq: seq++, ts: seq, text: `${bigPad} ` }));
+  }
+  lines.push(JSON.stringify({ type: "output", seq: seq++, ts: seq, text: "sk-proj-" }));
+  for (let i = 0; i < 150; i++) {
+    lines.push(JSON.stringify({ type: "output", seq: seq++, ts: seq, text: i === 0 ? "FAKE_SPLIT_TAIL_1234567890 " : `${bigPad} ` }));
+  }
+  fs.writeFileSync(log, lines.join("\n") + "\n", "utf8");
+  assert.ok(fs.statSync(log).size > 256 * 1024, "log must exceed 256 KB scan cap");
+  assert.equal(scanLastMessage(log), "");
 
-  const status = schedulerStatus({ homeDir: home, rootDir: repo, teamsConfig, project: "proj" });
-  assert.equal(status.laneBlockedTotal?.["proj/desk"], 12);
-  assert.equal(status.laneBlocked?.["proj/desk"]?.length, 10);
-  assert.deepEqual(status.laneBlocked["proj/desk"][0], {
-    id: "b1",
-    goal: "Blocked unit 1",
-    reason: "waits on owner budget",
-    needsOwner: true,
+  // When an intact error event follows the cut output, the intact error is still returned.
+  const logWithErr = path.join(dir, "rn-split-err.jsonl");
+  const errLines = [...lines, JSON.stringify({ type: "error", seq: seq++, ts: seq, message: "turn failed cleanly" })];
+  fs.writeFileSync(logWithErr, errLines.join("\n") + "\n", "utf8");
+  assert.equal(scanLastMessage(logWithErr), "turn failed cleanly");
+});
+
+test("Solid158 L2: lastMessageCache ignores updatedAt for usage/meta/status while stream is live and invalidates on message events", async (t) => {
+  const runnerHome = mkTempDir("vs-lm-cache-");
+  t.after(() => fs.rmSync(runnerHome, { recursive: true, force: true }));
+  const logFile = path.join(runnerHome, "agents", "rn-cache1.jsonl");
+  writeJsonl(logFile, [
+    { type: "created", seq: 1, ts: 1000, provider: "claude", model: "m", cwd: "/w", meta: { title: "C1", labels: { role: "worker" } } },
+    { type: "input", seq: 2, ts: 2000, text: "go" },
+    { type: "output", seq: 3, ts: 3000, text: "first message" },
+  ]);
+
+  let seq = 3;
+  let currentAgent = {
+    id: "rn-cache1",
+    status: "running",
+    requiresAttention: true,
+    pendingPermissions: [{ id: "p1", toolName: "Bash" }],
+    turns: 0,
+    lastPromptAt: "2026-12-26T00:00:02.000Z",
+    updatedAt: "2026-12-26T00:00:03.000Z",
+    labels: { role: "worker" },
+  };
+  let openCalls = 0;
+  const origOpenSync = fs.openSync;
+  fs.openSync = (p, ...rest) => {
+    if (String(p) === logFile) openCalls++;
+    return origOpenSync(p, ...rest);
+  };
+  t.after(() => { fs.openSync = origOpenSync; });
+
+  const backend = new RunnerBackend({
+    client: {
+      home: runnerHome,
+      request: async () => ({ agent: { ...currentAgent } }),
+      stream: () => ({ close() {} }),
+    },
+    hooks: false,
   });
-  assert.deepEqual(status.laneBlocked["proj/desk"][1], {
-    id: "b2",
-    goal: "Blocked unit 2",
-    reason: "depends on @bug fix",
-  });
-  assert.deepEqual(status.laneBlocked["proj/desk"][2], {
-    id: "b3",
-    goal: "Blocked unit 3",
-    reason: null,
-  });
-  assert.equal(status.laneBlocked["proj/clean"], undefined);
-  assert.equal(status.laneBlockedTotal["proj/clean"], undefined);
+  backend.live.hwm = new Map([["rn-cache1", seq]]);
+  const unsub = backend.subscribeEvents(() => {});
+  t.after(unsub);
+
+  // First overlay reads the log once.
+  const first = backend.overlay({ ...currentAgent });
+  assert.equal(first.lastMessage, "first message");
+  assert.equal(openCalls, 1);
+
+  // usage, meta, and status events bump updatedAt but must hit the cache (0 extra reads).
+  for (const ev of [
+    { type: "usage", seq: ++seq, ts: 4000 },
+    { type: "meta", seq: ++seq, ts: 5000 },
+    { type: "status", seq: ++seq, ts: 6000, status: "running" },
+  ]) {
+    currentAgent = { ...currentAgent, updatedAt: new Date(ev.ts).toISOString() };
+    await backend.handleLogEvent({ id: "rn-cache1", event: ev });
+  }
+  assert.equal(openCalls, 1, "usage/meta/status must not re-read transcript");
+
+  // New output event invalidates cache; next overlay sees fresh text with 1 read.
+  fs.appendFileSync(logFile, JSON.stringify({ type: "output", seq: ++seq, ts: 7000, text: " updated" }) + "\n", "utf8");
+  currentAgent = { ...currentAgent, updatedAt: new Date(7000).toISOString() };
+  await backend.handleLogEvent({ id: "rn-cache1", event: { type: "output", seq, ts: 7000, text: " updated" } });
+  const after = backend.overlay({ ...currentAgent });
+  assert.equal(after.lastMessage, "first message updated");
+  assert.equal(openCalls, 2, "output event must invalidate cache and re-read once");
+});
+
+test("Solid158 L3: vs spawn --feature forwards labels.feature to spawn_worker", async (t) => {
+  const home = mkTempDir("vs-spawn-feat-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  let received = null;
+  const ctx = {
+    identity: { agentId: "rn-lead00000001", token: "tok", role: "lead", team: "sq", lane: "desk" },
+    env: { VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-lead00000001", VS_AGENT_TOKEN: "tok", VS_ROLE: "lead", VS_TEAM: "sq", VS_LANE: "desk" },
+    verifyAgent: async () => ({ id: "rn-lead00000001", role: "lead", team: "sq", lane: "desk" }),
+    loadProfiles: async () => [{ name: "Implement", roleKey: "implement", provider: "claude", model: "claude-sonnet-4-6" }],
+    resolveProfile: async () => ({ profile: { name: "Implement", roleKey: "implement" }, spawn: { provider: "claude", model: "claude-sonnet-4-6" } }),
+    implementerArms: [],
+    readCaps: () => ({}),
+    writeLog: async () => {},
+    withBackend: async (_opts, fn) => fn({
+      fetchAgents: async () => ({ entries: [{ agent: { id: "rn-lead00000001", status: "running", labels: { role: "lead", team: "sq", lane: "desk" } } }] }),
+      listAgents: async () => [{ id: "rn-lead00000001", status: "running", labels: { role: "lead", team: "sq", lane: "desk" } }],
+      createAgent: async (req) => {
+        received = req;
+        return { agent: { id: "rn-wrk1", title: req.title, labels: req.labels, provider: req.provider, model: req.model } };
+      },
+    }),
+  };
+  const res = await runAgentVerb("spawn", {
+    title: "Desk1 · titles",
+    profile: "Implement",
+    prompt: "do it",
+    cwd: home,
+    feature: "Timeline titles",
+    _: [],
+  }, ctx);
+  assert.equal(received?.labels?.feature, "Timeline titles");
+  assert.equal(res.warning, undefined);
 });
