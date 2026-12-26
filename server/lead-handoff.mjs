@@ -4353,24 +4353,47 @@ export function createLeadHandoffCoordinator(deps = {}) {
   };
 }
 
-/** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3870). */
+/** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3852, idea-3870). */
 export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
 
-/** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3870). */
+/** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3852, idea-3870). */
 export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
   const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
-  const hasCallerId = body.callerId !== undefined && body.callerId !== null && String(body.callerId).trim() !== "";
-  const isConfirm = body.action === "confirm" || Boolean(body.confirmSuccessorId);
-  const isRetire = body.action === "retire";
-  const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
-  // idea-3870: refuse any non-manual or missing trigger from an agent caller before reading or changing any lead state.
-  if (hasCallerId && !isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
-    throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+  if (body.trigger !== undefined && body.trigger !== null && typeof body.trigger !== "string") {
+    throw Object.assign(new Error("lead-handoff: trigger must be a string"), { status: 400 });
   }
-  if (hasCallerId && isConfirm) {
-    const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-    if (succ !== String(body.callerId)) {
-      throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${body.callerId}`);
+  if (body.action !== undefined && body.action !== null && typeof body.action !== "string") {
+    throw Object.assign(new Error("lead-handoff: action must be a string"), { status: 400 });
+  }
+  const rawAction = body.action ? body.action.trim() : "";
+  if (rawAction && rawAction !== "handoff" && rawAction !== "retire" && rawAction !== "confirm") {
+    throw Object.assign(new Error(`lead-handoff: unknown action "${rawAction.slice(0, 64)}"`), { status: 400 });
+  }
+  const hasCallerId = body.callerId !== undefined && body.callerId !== null && body.callerId !== "";
+  const isConfirm = rawAction === "confirm" || Boolean(body.confirmSuccessorId);
+  const isRetire = rawAction === "retire";
+  const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
+  // idea-3852 + idea-3870: refuse bad callerId, unauthorized confirm, non-manual/missing trigger, or usedTokens
+  // from an agent caller before reading or changing any lead state.
+  if (hasCallerId) {
+    const callerId = typeof body.callerId === "string" ? body.callerId : "";
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(callerId)) {
+      console.warn(`[vibesquad] lead-handoff: refused ${isConfirm ? "confirm" : "request"} (bad callerId)`);
+      throw forbid("bad callerId");
+    }
+    if (isConfirm) {
+      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
+      if (succ !== callerId) {
+        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${succ || "?"}`);
+        throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${callerId}`);
+      }
+    } else if (!isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} trigger="${rawTrigger.slice(0, 64)}"`);
+      throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+    }
+    if (body.usedTokens !== undefined) {
+      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} supplying usedTokens`);
+      throw forbid("agent callers may not supply usedTokens");
     }
   }
   const trigger = rawTrigger || "self";
@@ -4463,12 +4486,11 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     };
     const coordinator = createLeadHandoffCoordinator(deps);
 
-    if (body.action === "confirm" || body.confirmSuccessorId) {
+    if (isConfirm) {
       return await coordinator.confirmTakeover(body.confirmSuccessorId || body.successorId || body.agentId);
     }
 
-    if (body.action === "retire") {
-      const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+    if (isRetire) {
       const teams = loadTeamsRegistry(rootDir);
       let targetTeamId = String(body.teamId || body.team || "").trim();
       let targetLaneId = String(body.laneId || body.lane || "").trim();

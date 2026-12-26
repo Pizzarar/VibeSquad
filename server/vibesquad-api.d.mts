@@ -58,6 +58,7 @@ export {
   buildSuccessorPrompt,
   createLeadHandoffCoordinator,
   findOpenWorkersForLead,
+  AGENT_HANDOFF_TRIGGERS,
   getHandoffPacketPath,
   leadUsedTokens,
   loadLeadThresholds,

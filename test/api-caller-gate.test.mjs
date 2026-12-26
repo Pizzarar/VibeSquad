@@ -390,7 +390,7 @@ test("X1c: /lead-handoff and /brainstorm-restart: an agent's callerId must be th
   assert.equal((await call(ids.lead, "POST", "/__vibesquad/brainstorm-restart", { agentId: ids.buddy, callerId: ids.overlord })).status, 403);
 });
 
-test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and ignores usedTokens", async () => {
+test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and refuses usedTokens", async () => {
   const sameLanePeerLead = mk({ team: "sq", lane: "art", role: "lead", labels: { ord: "2" } });
   const beforeAgents = new Set(runner.list().map((a) => a.id));
   // Exact exploit: verified lead sends trigger:"auto" + usedTokens:310000 against itself, same-lane lead, and other-lane lead.
@@ -417,9 +417,51 @@ test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing tr
     assert.equal(meta?.labels?.role ?? meta?.role, "lead", `${targetId} must remain lead`);
     assert.equal(meta?.labels?.["handoff-hard-300"], undefined, `${targetId} must not be stamped`);
   }
-  // usedTokens sent alongside trigger:"self" by a healthy lead is ignored (still 409 refused, not handed off).
+  // usedTokens sent alongside trigger:"self" by a lead is refused with 403 (idea-3852 stricter rule).
   const selfWithTokens = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", agentId: ids.lead, usedTokens: 310_000 });
-  assert.equal(selfWithTokens.status, 409, JSON.stringify(selfWithTokens.body));
+  assert.equal(selfWithTokens.status, 403, JSON.stringify(selfWithTokens.body));
+  assert.match(String(selfWithTokens.body?.error ?? ""), /usedTokens/);
+});
+
+test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and usedTokens from authenticated agent callers, and sanitizeBody strips internal DI keys", async () => {
+  const { sanitizeBody } = await import("../server/vibesquad-api.mjs");
+  const cleaned = sanitizeBody({
+    trigger: "self",
+    baseHome: "/tmp/evil",
+    agentsForTest: [],
+    profilesPath: "/tmp/evil.json",
+    sharedSlots: false,
+    readCompactOutcome: "fake",
+    oldLead: { id: "x" },
+    agents: [],
+    agentClient: {},
+    skipBackend: true,
+  });
+  for (const key of ["baseHome", "agentsForTest", "profilesPath", "sharedSlots", "readCompactOutcome", "oldLead", "agents", "agentClient", "skipBackend"]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(cleaned, key), false, `sanitizeBody must strip ${key}`);
+  }
+
+  for (const trigger of ["auto", "auto-250", "hard-300", "capped", "turn-rotation", "failover", "owner", "bogus", ""]) {
+    const rWorker = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { trigger, agentId: ids.lead, usedTokens: 300_001 });
+    assert.equal(rWorker.status, 403, `worker trigger="${trigger}": ${JSON.stringify(rWorker.body)}`);
+    const rLead = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger, agentId: ids.lead });
+    assert.equal(rLead.status, 403, `lead trigger="${trigger}": ${JSON.stringify(rLead.body)}`);
+  }
+  const rTokSelf = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", reason: "wedged", agentId: ids.lead, usedTokens: 300_001 });
+  assert.equal(rTokSelf.status, 403, JSON.stringify(rTokSelf.body));
+  assert.match(String(rTokSelf.body.error), /usedTokens/);
+  const rTokBuddy = await call(ids.buddy, "POST", "/__vibesquad/lead-handoff", { trigger: "buddy", agentId: ids.lead, usedTokens: 250_000 });
+  assert.equal(rTokBuddy.status, 403, JSON.stringify(rTokBuddy.body));
+  assert.match(String(rTokBuddy.body.error), /usedTokens/);
+  const rTokOverlord = await call(ids.overlord, "POST", "/__vibesquad/lead-handoff", { trigger: "overlord", agentId: ids.lead, usedTokens: 250_000 });
+  assert.equal(rTokOverlord.status, 403, JSON.stringify(rTokOverlord.body));
+  assert.match(String(rTokOverlord.body.error), /usedTokens/);
+  const rBadAction = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { action: "bogus", agentId: ids.lead });
+  assert.equal(rBadAction.status, 400, JSON.stringify(rBadAction.body));
+  const rNonStringTrigger = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: ["self"], agentId: ids.lead });
+  assert.equal(rNonStringTrigger.status, 400, JSON.stringify(rNonStringTrigger.body));
+  const rNonStringAction = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { action: ["retire"], agentId: ids.lead });
+  assert.equal(rNonStringAction.status, 400, JSON.stringify(rNonStringAction.body));
 });
 
 test("X1c: authorizeBuddyRestartRequest / performLeadHandoffHttp: a roster in the body never identifies the caller (DI-only agentsForTest)", async () => {
