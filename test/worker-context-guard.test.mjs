@@ -17,6 +17,7 @@ import {
   WORKER_WIP_DEFAULT,
   WORKER_WIP_NUDGE,
   WORKER_WRAP_NUDGE,
+  WORKER_WRAP_NUDGE_NO_RESUME,
   createWorkerContextGuard,
   loadWorkerThresholds,
   workerGuardMarksPath,
@@ -516,8 +517,8 @@ test("digest workers and reviewers are workers: both get the guard", async () =>
   r.usage("rn-rev", WORKER_SOFT_DEFAULT + 1);
   await tick();
   w.stop();
-  assert.deepEqual(to(r, "rn-dig").map((s) => s.text), [WORKER_WRAP_NUDGE]);
-  assert.deepEqual(to(r, "rn-rev").map((s) => s.text), [WORKER_WRAP_NUDGE]);
+  assert.deepEqual(to(r, "rn-dig").map((s) => s.text), [WORKER_WRAP_NUDGE_NO_RESUME]);
+  assert.deepEqual(to(r, "rn-rev").map((s) => s.text), [WORKER_WRAP_NUDGE_NO_RESUME]);
   assert.equal(to(r, "rn-lead").length, 2);
 });
 

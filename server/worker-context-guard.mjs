@@ -30,9 +30,12 @@ export const WORKER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Commit WIP now (subject WIP, even if tests fail) and keep a short progress note; " +
   "at the hard limit write a handoff final message (root cause file:line, done, left, test status).";
 
-export const WORKER_WRAP_NUDGE =
+export const WORKER_WRAP_NUDGE_NO_RESUME =
   "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
-  "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step). " +
+  "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step).";
+
+export const WORKER_WRAP_NUDGE =
+  `${WORKER_WRAP_NUDGE_NO_RESUME} ` +
   "If work is left, end your final message with one line of its own: CONTINUE: <next step> (otherwise end with your normal PASS/FAIL result).";
 
 /** Exact line-start `CONTINUE: <next step>` on the last non-empty line of the final assistant message, or null. */
@@ -305,10 +308,11 @@ export function createWorkerContextGuard(deps = {}) {
         if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "soft", new Date().toISOString());
+      const canAutoResume = effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
       let sent;
       try {
         // steerOnly (idea-169): the runner joins the worker's open turn or drops the nudge; it can never start or resume one.
-        sent = await sendMessage(worker.id, WORKER_WRAP_NUDGE, { steerOnly: true });
+        sent = await sendMessage(worker.id, canAutoResume ? WORKER_WRAP_NUDGE : WORKER_WRAP_NUDGE_NO_RESUME, { steerOnly: true });
       } catch (e) {
         setMark(worker.id, "soft", null); // not delivered: the next fresh usage event retries
         throw e;
@@ -318,7 +322,7 @@ export function createWorkerContextGuard(deps = {}) {
       const dropped = sent?.delivered === false ? String(sent.reason ?? "dropped") : null;
       episode.softFired = true;
       lead = await findLead(worker);
-      const autoResume = !dropped && effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
+      const autoResume = !dropped && canAutoResume;
       const pinged = await notifyLead(
         lead,
         dropped

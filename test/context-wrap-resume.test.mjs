@@ -1599,3 +1599,42 @@ test("2067-26: L4 — unwrapOriginalPrompt handles notes quoting the header and 
   });
   assert.equal(unwrapOriginalPrompt(briefB2), promptWithHeader, "chained resume must still recover exact original prompt");
 });
+
+test("2067-27: L5 — soft-limit nudge only tells auto-resume-eligible workers to end with CONTINUE:", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const sent = [];
+  const guard = createWorkerContextGuard({
+    rootDir: VS_ROOT,
+    baseHome: VS_HOME,
+    sendMessage: async (id, text) => { sent.push({ id, text }); return { delivered: true }; },
+    listAgents: async () => [lead],
+    getAgent: async (id) => (id === lead.id ? lead : null),
+    currentWorker: async () => ({ status: "running" }),
+  });
+  setGuardMarks({});
+
+  const normalW = makeWorker("rn-l5-normal", { status: "running" });
+  const reviewerW = makeWorker("rn-l5-rev", { status: "running", title: "Review - Gemini", labels: { profile: "Review - Gemini" } });
+  const schedW = makeWorker("rn-l5-sched", { status: "running", labels: { "vs.scheduler-attempt": "att-9" } });
+  const digestW = makeWorker("rn-l5-dig", { status: "running", labels: { role: "digest", digestFor: "rn-other" } });
+
+  for (const w of [normalW, reviewerW, schedW, digestW]) {
+    await guard.evaluateWorker(w, { usedTokens: 155_000 });
+  }
+  const msgOf = (id) => sent.find((s) => s.id === id)?.text ?? "";
+  assert.match(msgOf("rn-l5-normal"), /CONTINUE: <next step>/, "eligible worker gets CONTINUE: wording");
+  assert.doesNotMatch(msgOf("rn-l5-rev"), /CONTINUE:/, "reviewer must get earlier wording without CONTINUE:");
+  assert.doesNotMatch(msgOf("rn-l5-sched"), /CONTINUE:/, "scheduler-owned worker must get earlier wording without CONTINUE:");
+  assert.doesNotMatch(msgOf("rn-l5-dig"), /CONTINUE:/, "digest worker must get earlier wording without CONTINUE:");
+
+  // When workerAutoResume is disabled in teams.json, even a normal worker gets the earlier wording.
+  writeTeams({ workerAutoResume: false });
+  try {
+    const disabledW = makeWorker("rn-l5-disabled", { status: "running" });
+    await guard.evaluateWorker(disabledW, { usedTokens: 155_000 });
+    assert.doesNotMatch(msgOf("rn-l5-disabled"), /CONTINUE:/, "disabled auto-resume must use earlier wording without CONTINUE:");
+  } finally {
+    writeTeams();
+  }
+});
