@@ -316,6 +316,15 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     if (active && window && (current.state !== "queued" || current.cooldownUntil)) {
       throw Object.assign(new Error(`vs restart request: cannot schedule --window while ${current.id} is ${current.state}. Retry after it closes.`), { status: 409 });
     }
+    // idea-2631: a second request for the same target commit already being restarted to (ready/firing)
+    // joins the in-flight request instead of chaining a second full drain, unless it needs more (build,
+    // runner-restart, wider scope) or targets a different commit.
+    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
+      recordExtraRequester(current, by);
+      event(current, at, `joined by ${by} (same tip ${t}, already ${current.state})`);
+      if (why) event(current, at, `reason from ${by} for ${t}: ${why}`);
+      return current;
+    }
     const cooldown = window || urgent ? null : cooldownEnd(doc.lastSuccessfulFinishedAt, now);
     let req = chain ? current.next : active ? current : null;
     if (req) {
@@ -403,11 +412,38 @@ function startDrain(req, now) {
   req.deadline = iso(now + req.deadlineMin * 60_000);
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
+
+function sameTargetCommit(a, b) {
+  const x = String(a ?? "").trim().toLowerCase();
+  const y = String(b ?? "").trim().toLowerCase();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  return HEX_SHA_RE.test(x) && HEX_SHA_RE.test(y) && (x.startsWith(y) || y.startsWith(x));
+}
+
+function needsCoveredBy(have, want) {
+  return mergeNeeds(have, want) === String(have ?? "");
+}
+
+function scopeCoveredBy(cur, { scope, team }) {
+  if (cur.scope === "all") return true;
+  if (scope === "all") return false;
+  return !team || team === cur.team;
+}
+
+function recordExtraRequester(req, by) {
+  if (!by || by === "owner" || by === req.requestedBy) return;
+  req.requesters = Array.isArray(req.requesters) ? req.requesters : [];
+  if (!req.requesters.includes(by)) req.requesters.push(by);
+}
+
 function foldInto(cur, { tip, by, team, needs, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
   if (!cur.tips.includes(tip)) cur.tips.push(tip);
   cur.tip = tip;
+  recordExtraRequester(cur, by);
   const merged = mergeNeeds(cur.needs, needs);
   const widen = cur.scope === "team" && (scope === "all" || (team && team !== cur.team));
   if (widen) cur.scope = "all";
@@ -1163,20 +1199,32 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   for (const w of woken) {
     actions.push({ kind: "send", leadId: w.leadId, text, ...(w.resolved ? { resolved: true } : {}) });
   }
-  // idea-1856: the requester is told the outcome once, in its own words (it held nothing, so nothing to lift).
+  // idea-1856 / idea-2631: the requester (and any joined/folded extra requesters) are told the outcome once,
+  // in their own words (they held nothing, so nothing to lift).
   const by = String(req.requestedBy ?? "");
   const why = String(req.abortReason ?? "");
-  const selfAbort = !done && Boolean(by) && [`aborted by ${by}`, `vs restart abort by ${by}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
-  if (requester && !selfAbort && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
+  const isSelfAbort = (who) => !done && Boolean(who) && [`aborted by ${who}`, `vs restart abort by ${who}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
+  const reqText = done
+    ? `${DONE_TEXT}: the VS restart finished (${at}) (restart-request ${req.id}, tip ${req.tip})${stale}. You requested it; there is no hold to lift.`
+    : isFailureDone || isFailedAbort
+      ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
+      : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
+  if (requester && !isSelfAbort(by) && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
+    wokenIds.add(by);
     req.wake.requester = by;
     // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
-    const reqText = done
-      ? `${DONE_TEXT}: the VS restart finished (${at}) (restart-request ${req.id}, tip ${req.tip})${stale}. You requested it; there is no hold to lift.`
-      : isFailureDone || isFailedAbort
-        ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
-        : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
     actions.push({ kind: "send", leadId: by, text: reqText, resolved: true });
   }
+  const extraNotified = [];
+  for (const extraRaw of Array.isArray(req.requesters) ? req.requesters : []) {
+    const extraBy = String(extraRaw ?? "");
+    if (!requester || !extraBy || extraBy === "owner" || isSelfAbort(extraBy) || wokenIds.has(extraBy)) continue;
+    if (watchedNow(requesterWatched, { ...req, requestedBy: extraBy })) continue;
+    wokenIds.add(extraBy);
+    extraNotified.push(extraBy);
+    actions.push({ kind: "send", leadId: extraBy, text: reqText, resolved: true });
+  }
+  if (extraNotified.length) req.wake.requesters = extraNotified;
   return actions;
 }
 

@@ -1559,3 +1559,91 @@ test("idea-1420 M1 & L2: runSyncAsync pins branch names before sync (survives mi
   assert.match(badAnc.reason, /no-such-ancestor-xyz/);
   assert.equal(existsSync(marker), false, "unresolvable ancestor must refuse before starting sync child");
 });
+
+test("idea-2631: duplicate restart request for same target commit joins in-flight request and reports result to both requesters; different commit or extra needs is not swallowed", async () => {
+  // 1) Same target commit while firing -> joins first request (no chained second drain), reports done to both requesters.
+  const home = tmp();
+  const w = world(home, { agents: [OVE] });
+  const r1 = request(home, { tip: "ccf82785abc123", requestedBy: "rn-ove", needs: "server-restart", now: T0 });
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "firing");
+  assert.equal(w.fires, 1);
+
+  const r2 = createRestartRequest(home, {
+    tip: "ccf82785", // short sha prefix of the same commit
+    requestedBy: "rn-ove2",
+    team: "vibesquad",
+    lane: "vibesquad",
+    needs: "server-restart",
+    urgent: true,
+    now: T0 + 10_000,
+  });
+  assert.equal(r2.id, r1.id, "duplicate request for same commit joins the firing request");
+  assert.equal(readRestartRequest(home).next, undefined, "no chained second drain created");
+
+  writeResult(home, T0 + 20_000, { ok: true });
+  w.now = T0 + 30_000;
+  assert.equal((await loop.tick()).state, "done");
+  assert.equal(w.fires, 1, "only one restart fired");
+  const sends = w.sends().map((c) => c[1]);
+  assert.ok(sends.includes("rn-ove"), "first requester notified");
+  assert.ok(sends.includes("rn-ove2"), "joined second requester also notified");
+
+  // 2) Same target commit during firing, but needing MORE (build or runner-restart) -> NOT swallowed, chains normally.
+  const home2 = tmp();
+  const w2 = world(home2, { agents: [OVE] });
+  const f1 = request(home2, { tip: "ccf82785", requestedBy: "rn-ove", needs: "server-restart", now: T0 });
+  assert.equal((await w2.loop().tick()).state, "firing");
+  const fMore = createRestartRequest(home2, {
+    tip: "ccf82785",
+    requestedBy: "rn-ove2",
+    team: "vibesquad",
+    lane: "vibesquad",
+    needs: "server-restart,runner-restart",
+    urgent: true,
+    now: T0 + 10_000,
+  });
+  assert.notEqual(fMore.id, f1.id, "request needing runner-restart must not be swallowed");
+  assert.equal(fMore.state, "chained");
+
+  // 3) Different commit during firing -> NOT swallowed, chains normally.
+  const home3 = tmp();
+  const w3 = world(home3, { agents: [OVE] });
+  const d1 = request(home3, { tip: "ccf82785", requestedBy: "rn-ove", needs: "server-restart", now: T0 });
+  assert.equal((await w3.loop().tick()).state, "firing");
+  const dDiff = createRestartRequest(home3, {
+    tip: "deadbeef1234",
+    requestedBy: "rn-ove2",
+    team: "vibesquad",
+    lane: "vibesquad",
+    needs: "server-restart",
+    urgent: true,
+    now: T0 + 10_000,
+  });
+  assert.notEqual(dDiff.id, d1.id, "request for different commit must not be swallowed");
+  assert.equal(dDiff.state, "chained");
+
+  // 4) Same commit folded while draining -> second requester also notified when done.
+  const home4 = tmp();
+  const w4 = world(home4, { agents: [OVE, BUG] });
+  const p1 = request(home4, { tip: "ccf82785", requestedBy: "rn-ove", needs: "server-restart", now: T0 });
+  const loop4 = w4.loop();
+  assert.equal((await loop4.tick()).state, "draining");
+  const p2 = createRestartRequest(home4, {
+    tip: "ccf82785",
+    requestedBy: "rn-ove2",
+    team: "vibesquad",
+    lane: "vibesquad",
+    needs: "server-restart",
+    urgent: true,
+    now: T0 + 10_000,
+  });
+  assert.equal(p2.id, p1.id);
+  logLine(home4, "rn-bug", "drained restart ccf82785", T0 + 20_000);
+  w4.now = T0 + 30_000;
+  assert.equal((await loop4.tick()).state, "firing");
+  writeResult(home4, T0 + 40_000, { ok: true });
+  w4.now = T0 + 50_000;
+  assert.equal((await loop4.tick()).state, "done");
+  assert.ok(w4.sends().some((c) => c[1] === "rn-ove2" && /restart-done/.test(c[2])), "folded second requester notified");
+});
