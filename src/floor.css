@@ -84,6 +84,16 @@ html[data-theme="light"] .floor-win {
   cursor: pointer;
 }
 
+.floor-win:focus:not(:focus-visible),
+.floor-win .floor-drawer:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.floor-win .floor-drawer:focus-visible {
+  outline: 2px solid var(--fl-focus);
+  outline-offset: -2px;
+}
+
 .floor-win button:focus-visible {
   outline: 2px solid var(--fl-focus);
   outline-offset: 1px;
@@ -132,8 +142,20 @@ html[data-theme="light"] .floor-win {
 
 .floor-head-right .pv-switch {
   flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
   background: var(--fl-well);
   border: 1px solid var(--fl-line);
+}
+
+.floor-head-right .pv-switch-btn {
+  border: 1px solid transparent;
+  color: var(--fl-muted);
+}
+
+.floor-head-right .pv-switch-btn:hover {
+  color: var(--fl-text);
+  background: color-mix(in srgb, var(--fl-panel-hi) 65%, transparent);
 }
 
 .floor-head-right .pv-switch-btn[aria-pressed="true"] {
@@ -201,8 +223,9 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 24px;
-  padding: 0 8px;
+  min-height: 24px;
+  height: auto;
+  padding: 1px 8px;
   background: var(--fl-well);
   border: 1px solid var(--fl-line);
   overflow: hidden;
@@ -238,16 +261,26 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
 }
 
 .floor-btn {
-  height: 22px;
-  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  height: auto;
+  padding: 2px 8px;
   background: var(--fl-panel-hi);
   border: 1px solid var(--fl-line);
   color: var(--fl-text);
   font-family: var(--fl-font-mono);
   font-size: var(--fl-fs-xs);
   font-weight: 600;
+  line-height: 1.2;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.floor-ticker-wrap .floor-btn {
+  min-height: 20px;
+  padding: 1px 8px;
 }
 
 .floor-btn:hover {
@@ -1192,6 +1225,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-station:not(.is-compact) .floor-st-foot .floor-btn {
   font-size: clamp(10px, min(5.5cqh, 1.4cqw), 24px);
   padding: clamp(3px, 1.5cqh, 10px) clamp(8px, 1.1cqw, 20px);
+  line-height: 1.2;
 }
 
 .floor-st-last strong {
@@ -1205,6 +1239,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 /* Quiet state: Approved awaiting lead band (fills full width, proportional height) */

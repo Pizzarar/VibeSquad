@@ -20,8 +20,20 @@ import { homeLimitsRows } from "./homePortfolio";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { TeamView } from "./teams";
 import type { TimelinePromise } from "./timelinePromiseLogic";
+import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
+import { isTypingTarget } from "./squadFloorLogic";
 import { providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
 import "./floor.css";
+
+function hasOtherOpenOverlay(ownDrawer: HTMLElement | null): boolean {
+  const candidates = document.querySelectorAll('dialog[open], [aria-modal="true"], .modal-back, [role="dialog"], [role="menu"]');
+  for (const el of candidates) {
+    if (el === ownDrawer || ownDrawer?.contains(el)) continue;
+    const visible = typeof el.checkVisibility === "function" ? el.checkVisibility() : el.getClientRects().length > 0;
+    if (visible) return true;
+  }
+  return false;
+}
 
 export type FloorViewProps = {
   timing: FeatureTimelineTiming;
@@ -248,6 +260,14 @@ export function FloorView({
   const [unblockExpanded, setUnblockExpanded] = useState(false);
 
   const [rootRef, rootSize] = useElementSize<HTMLElement>();
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const attachRootRef = useCallback((node: HTMLElement | null) => {
+    sectionRef.current = node;
+    rootRef(node);
+  }, [rootRef]);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const drawerOpenerRef = useRef<unknown>(null);
+  const prevDrawerKeyRef = useRef<string | null>(null);
   const [movingBoxRef, movingSize] = useElementSize<HTMLDivElement>();
   const [nextBoxRef, nextSize] = useElementSize<HTMLDivElement>();
   const [doneBoxRef, doneSize] = useElementSize<HTMLDivElement>();
@@ -327,20 +347,6 @@ export function FloorView({
     setUnblockExpanded(false);
   }, [projectId]);
 
-  // Escape closes Inspector, Feed, or List drawer.
-  useEffect(() => {
-    if (!selectedKey && !feedOpen && !listDrawer) return;
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setSelectedKey(null);
-        setFeedOpen(false);
-        setListDrawer(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [selectedKey, feedOpen, listDrawer]);
-
   const minuteBucket = Math.floor(now / 60_000);
   const activityNow = disconnected && lastSyncedMs !== null && Number.isFinite(lastSyncedMs)
     ? lastSyncedMs
@@ -348,10 +354,82 @@ export function FloorView({
   const lastSyncedLabel = formatSyncAge(lastSyncedMs, now, disconnected);
   const fuel = useAccountFuel(minuteBucket);
   const inspector: FloorInspectorTarget | null = selectedKey ? model.inspectors[selectedKey] ?? null : null;
+  const activeDrawerKey = inspector
+    ? `insp:${inspector.key}`
+    : listDrawer
+      ? `list:${listDrawer}`
+      : feedOpen
+        ? "feed"
+        : null;
+  const hasOpenDrawer = activeDrawerKey !== null;
+
+  const captureOpenerIfOutside = () => {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    if (drawerRef.current && active && drawerRef.current.contains(active)) return;
+    drawerOpenerRef.current = captureFocusReturn(active);
+  };
+
+  // Escape closes only the topmost Floor drawer, never over an open modal/menu or while typing.
+  useEffect(() => {
+    if (!hasOpenDrawer) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+      if (isTypingTarget(ev.target as HTMLElement | null) || isTypingTarget(document.activeElement as HTMLElement | null)) return;
+      if (hasOtherOpenOverlay(drawerRef.current)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (feedOpen) setFeedOpen(false);
+      else if (listDrawer) setListDrawer(null);
+      else setSelectedKey(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasOpenDrawer, feedOpen, listDrawer]);
+
+  // Move focus into the drawer on open/switch, restore on close (falling back safely if opener is gone).
+  useEffect(() => {
+    const prevKey = prevDrawerKeyRef.current;
+    prevDrawerKeyRef.current = activeDrawerKey;
+    if (activeDrawerKey === prevKey) return;
+
+    if (activeDrawerKey) {
+      const drawer = drawerRef.current;
+      if (drawer && !drawer.contains(document.activeElement)) {
+        drawer.focus();
+      }
+      return;
+    }
+
+    const opener = drawerOpenerRef.current;
+    drawerOpenerRef.current = null;
+    if (!sectionRef.current?.isConnected) return;
+    const cur = document.activeElement;
+    const stranded = !cur || cur === document.body || cur === document.documentElement;
+    if (!stranded) return;
+    if (!restoreFocusReturn(opener)) {
+      sectionRef.current.focus();
+    }
+  }, [activeDrawerKey]);
+
   const openInspector = (key: string) => {
+    if (selectedKey !== key) captureOpenerIfOutside();
     setFeedOpen(false);
     setListDrawer(null);
     setSelectedKey(curr => (curr === key ? null : key));
+  };
+
+  const openListDrawer = (kind: Exclude<ListDrawerKind, null>) => {
+    captureOpenerIfOutside();
+    setSelectedKey(null);
+    setFeedOpen(false);
+    setListDrawer(kind);
+  };
+
+  const toggleFeed = () => {
+    if (!feedOpen) captureOpenerIfOutside();
+    setSelectedKey(null);
+    setListDrawer(null);
+    setFeedOpen(o => !o);
   };
 
   const titleText = projectName ? `${projectName} · Floor` : "Floor";
@@ -444,7 +522,8 @@ export function FloorView({
 
   return (
     <section
-      ref={rootRef}
+      ref={attachRootRef}
+      tabIndex={-1}
       className="floor-win"
       data-testid="floor-view"
       data-disconnected={disconnected ? "true" : undefined}
@@ -493,11 +572,7 @@ export function FloorView({
             className="floor-btn"
             data-testid="floor-feed-toggle"
             aria-expanded={feedOpen}
-            onClick={() => {
-              setSelectedKey(null);
-              setListDrawer(null);
-              setFeedOpen(o => !o);
-            }}
+            onClick={toggleFeed}
           >
             Feed
           </button>
@@ -924,11 +999,7 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn"
                             data-testid="floor-moving-more"
-                            onClick={() => {
-                              setSelectedKey(null);
-                              setFeedOpen(false);
-                              setListDrawer("moving");
-                            }}
+                            onClick={() => openListDrawer("moving")}
                           >
                             {`+${hiddenMovingCount} more moving`}
                           </button>
@@ -986,11 +1057,7 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn is-span-all"
                             data-testid="floor-next-more"
-                            onClick={() => {
-                              setSelectedKey(null);
-                              setFeedOpen(false);
-                              setListDrawer("next");
-                            }}
+                            onClick={() => openListDrawer("next")}
                           >
                             {`+${hiddenNextCount} more queued`}
                           </button>
@@ -1054,11 +1121,7 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn is-span-all"
                             data-testid="floor-done-more"
-                            onClick={() => {
-                              setSelectedKey(null);
-                              setFeedOpen(false);
-                              setListDrawer("done");
-                            }}
+                            onClick={() => openListDrawer("done")}
                           >
                             {`+${hiddenDoneCount} more finished`}
                           </button>
@@ -1120,11 +1183,7 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn is-span-all"
                             data-testid="floor-next-more"
-                            onClick={() => {
-                              setSelectedKey(null);
-                              setFeedOpen(false);
-                              setListDrawer("next");
-                            }}
+                            onClick={() => openListDrawer("next")}
                           >
                             {`+${hiddenNextCount} more queued`}
                           </button>
@@ -1190,11 +1249,7 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn is-span-all"
                             data-testid="floor-done-more"
-                            onClick={() => {
-                              setSelectedKey(null);
-                              setFeedOpen(false);
-                              setListDrawer("done");
-                            }}
+                            onClick={() => openListDrawer("done")}
                           >
                             {`+${hiddenDoneCount} more finished`}
                           </button>
@@ -1261,7 +1316,7 @@ export function FloorView({
 
       {/* Overlay Inspector drawer — ~320px wide, never moves the Project Map */}
       {inspector && (
-        <aside className="floor-drawer" role="dialog" aria-label={inspector.title} data-testid="floor-inspector">
+        <aside ref={drawerRef} tabIndex={-1} className="floor-drawer" role="dialog" aria-label={inspector.title} data-testid="floor-inspector">
           <div className="floor-drawer-head">
             <span className="floor-drawer-title" title={inspector.title}>{inspector.title}</span>
             <button type="button" className="floor-btn" data-testid="floor-inspector-close" onClick={() => setSelectedKey(null)}>
@@ -1387,7 +1442,7 @@ export function FloorView({
 
       {/* Overflow list drawer (+N more for Moving, Next up, or What finished) */}
       {listDrawer && (
-        <aside className="floor-drawer" role="dialog" aria-label={listDrawer === "moving" ? "All moving work" : listDrawer === "next" ? "All queued items" : "All finished items"} data-testid="floor-list-drawer">
+        <aside ref={drawerRef} tabIndex={-1} className="floor-drawer" role="dialog" aria-label={listDrawer === "moving" ? "All moving work" : listDrawer === "next" ? "All queued items" : "All finished items"} data-testid="floor-list-drawer">
           <div className="floor-drawer-head">
             <span className="floor-drawer-title">
               {listDrawer === "moving"
@@ -1451,7 +1506,7 @@ export function FloorView({
 
       {/* On-demand Feed drawer */}
       {feedOpen && (
-        <aside className="floor-drawer" role="dialog" aria-label="Activity feed" data-testid="floor-feed-drawer">
+        <aside ref={drawerRef} tabIndex={-1} className="floor-drawer" role="dialog" aria-label="Activity feed" data-testid="floor-feed-drawer">
           <div className="floor-drawer-head">
             <span className="floor-drawer-title">Activity feed</span>
             <button type="button" className="floor-btn" data-testid="floor-feed-close" onClick={() => setFeedOpen(false)}>

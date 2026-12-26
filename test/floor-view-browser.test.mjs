@@ -701,15 +701,71 @@ async function checkFloorLayout(page, label) {
     const hasLanePrefix = /\bLane:/i.test(floorText);
     const hasRawPerm = /permission request\(s\)/i.test(floorText);
 
-    return { sh, ih, sw, iw, clipped, voids, hasLanePrefix, hasRawPerm };
+    // Check every visible .floor-btn label is not clipped and stays inside its enclosing card/row/bar.
+    const clippedBtns = [];
+    let footerBtnCount = 0;
+    const btnContainers = [".floor-station", ".floor-unblock-row", ".floor-ticker-wrap", ".floor-disconn-banner", ".floor-drawer-head"];
+    for (const btn of document.querySelectorAll(".floor-win .floor-btn")) {
+      const br = btn.getBoundingClientRect();
+      if (br.width === 0 || br.height === 0) continue;
+      if (btn.closest(".floor-st-foot")) footerBtnCount++;
+      if (btn.scrollHeight > btn.clientHeight + 1 || btn.scrollWidth > btn.clientWidth + 1) {
+        clippedBtns.push({
+          reason: "label-clipped",
+          text: (btn.textContent ?? "").trim(),
+          scrollH: btn.scrollHeight,
+          clientH: btn.clientHeight,
+          scrollW: btn.scrollWidth,
+          clientW: btn.clientWidth,
+        });
+      }
+      for (const cSel of btnContainers) {
+        const host = btn.closest(cSel);
+        if (!host) continue;
+        const hr = host.getBoundingClientRect();
+        if (br.top < hr.top - 1 || br.bottom > hr.bottom + 1 || br.left < hr.left - 1 || br.right > hr.right + 1) {
+          clippedBtns.push({
+            reason: "outside-host",
+            host: cSel,
+            text: (btn.textContent ?? "").trim(),
+            btnRect: { t: Math.round(br.top), b: Math.round(br.bottom), l: Math.round(br.left), r: Math.round(br.right) },
+            hostRect: { t: Math.round(hr.top), b: Math.round(hr.bottom), l: Math.round(hr.left), r: Math.round(hr.right) },
+          });
+        }
+        break;
+      }
+    }
+
+    return { sh, ih, sw, iw, clipped, clippedBtns, footerBtnCount, voids, hasLanePrefix, hasRawPerm };
   });
 
   assert.ok(report.sh <= report.ih + 2, `${label} vertical scroll: ${JSON.stringify(report)}`);
   assert.ok(report.sw <= report.iw + 2, `${label} horizontal scroll: ${JSON.stringify(report)}`);
   assert.deepEqual(report.clipped, [], `${label} clipped cards: ${JSON.stringify(report.clipped)}`);
+  assert.deepEqual(report.clippedBtns, [], `${label} clipped/overflowing buttons: ${JSON.stringify(report.clippedBtns)}`);
   assert.deepEqual(report.voids, [], `${label} empty region > 160px: ${JSON.stringify(report.voids)}`);
   assert.equal(report.hasLanePrefix, false, `${label} must not show "Lane:" text`);
   assert.equal(report.hasRawPerm, false, `${label} must not show raw "permission request(s)" text`);
+  return report;
+}
+
+async function readSwitchMetrics(page) {
+  return page.evaluate(() => {
+    const sw = document.querySelector('[data-testid="pv-switch"]');
+    if (!sw) return null;
+    const pressed = sw.querySelector('.pv-switch-btn[aria-pressed="true"]');
+    const inactive = sw.querySelector('.pv-switch-btn[aria-pressed="false"]');
+    const swCs = getComputedStyle(sw);
+    const prCs = pressed ? getComputedStyle(pressed) : null;
+    const inCs = inactive ? getComputedStyle(inactive) : null;
+    return {
+      gap: swCs.gap,
+      padding: swCs.padding,
+      pressedBorderTop: prCs?.borderTopWidth ?? null,
+      pressedFontWeight: prCs?.fontWeight ?? null,
+      inactiveBorderTop: inCs?.borderTopWidth ?? null,
+    };
+  });
 }
 
 function routeListOnly(routes) {
@@ -739,15 +795,44 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       page.on("pageerror", (err) => console.error("[floor-browser pageerror]", err.stack || err.message));
       page.on("console", (msg) => { if (msg.type() === "error") console.error("[floor-browser console.error]", msg.text()); });
 
-      // Default stays Map
+      // Default stays Map — verify switch metrics match base (ccb082f5e) outside Floor
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("floor-view").count(), 0);
+      const mapSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(mapSwitchMetrics, {
+        gap: "1px",
+        padding: "2px",
+        pressedBorderTop: "0px",
+        pressedFontWeight: "400",
+        inactiveBorderTop: "0px",
+      }, `Map switch metrics unchanged from base: ${JSON.stringify(mapSwitchMetrics)}`);
 
-      // Switch to Floor
+      // Donut switch metrics match base
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 10_000 });
+      const donutSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(donutSwitchMetrics, mapSwitchMetrics, `Donut switch metrics unchanged from base: ${JSON.stringify(donutSwitchMetrics)}`);
+
+      // Timeline switch metrics match base
+      await page.getByTestId("pv-switch-timeline").click();
+      await page.getByTestId("pv-switch-timeline").waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForTimeout(150);
+      const timelineSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(timelineSwitchMetrics, mapSwitchMetrics, `Timeline switch metrics unchanged from base: ${JSON.stringify(timelineSwitchMetrics)}`);
+
+      // Switch to Floor — Floor-scoped switch style applies
       await page.getByTestId("pv-switch-floor").click();
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "floor");
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
+      const floorSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(floorSwitchMetrics, {
+        gap: "2px",
+        padding: "2px",
+        pressedBorderTop: "1px",
+        pressedFontWeight: "700",
+        inactiveBorderTop: "1px",
+      }, `Floor-scoped switch metrics preserved: ${JSON.stringify(floorSwitchMetrics)}`);
 
       // Active view switch button is visually distinct from inactive buttons
       const switchStyle = await page.evaluate(() => {
@@ -771,7 +856,8 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       assert.equal(await page.getByTestId("floor-view").locator("button", { hasText: /^try$/i }).count(), 0);
 
       // Layout check & screenshot 1920x1080 normal
-      await checkFloorLayout(page, "1920x1080 normal");
+      const normal1080Report = await checkFloorLayout(page, "1920x1080 normal");
+      assert.ok(normal1080Report.footerBtnCount >= 1, "1920x1080 normal has footer Chat button(s)");
       const ticker1080Text = await page.locator(".floor-ticker-text").textContent();
       assert.match(ticker1080Text ?? "", /\b1 permission request$/, "Singular permission request wording");
       normal1080Metrics = await page.evaluate(() => ({
@@ -806,10 +892,38 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       await page.waitForTimeout(1_400);
       assert.equal(await page.locator('[data-changed="true"]').count(), 0, "Second highlight clears after ~900ms");
 
-      // Clicking a map tile opens Inspector (~320px wide) WITHOUT moving the map!
+      // Clicking a map tile opens Inspector (~320px wide) WITHOUT moving the map, and moves focus in!
       const mapBefore = await page.getByTestId("floor-map").boundingBox();
-      await page.locator('[data-testid^="floor-tile-"]').first().click();
+      const firstTile = page.locator('[data-testid^="floor-tile-"]').first();
+      const firstTileId = await firstTile.getAttribute("data-testid");
+      await firstTile.click();
       await page.getByTestId("floor-inspector").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("floor-inspector").getAttribute("aria-modal"), null, "Inspector drawer is non-modal");
+      assert.equal(
+        await page.evaluate(() => {
+          const d = document.querySelector('[data-testid="floor-inspector"]');
+          return Boolean(d && d.contains(document.activeElement));
+        }),
+        true,
+        "Inspector takes focus on open",
+      );
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-inspector-close",
+        "Tab inside inspector moves to Close button",
+      );
+      // Live refresh must NOT steal focus from inside the open inspector
+      const refreshAgents = fx.agents.map((a) =>
+        a.id === "hw-b1" ? { ...a, lastMessage: "Live refresh check while inspector focused" } : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), refreshAgents);
+      await page.waitForTimeout(150);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-inspector-close",
+        "Live refresh must not steal focus inside inspector",
+      );
       const inspBox = await page.getByTestId("floor-inspector").boundingBox();
       assert.ok(inspBox.width <= 330, `Inspector should be ~320px wide, got ${inspBox.width}`);
       const mapAfter = await page.getByTestId("floor-map").boundingBox();
@@ -818,13 +932,100 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       assert.equal(Math.round(mapBefore.height), Math.round(mapAfter.height), "Map height unchanged when inspector opens");
       await maybeShot(page, "1920x1080_inspector.png");
 
-      // Escape closes inspector; Feed opens and closes
+      // Escape in an open modal <dialog> (ApprovalDialog) must NOT also close the inspector
+      await page.evaluate(() => {
+        const d = document.createElement("dialog");
+        d.className = "shell-v2-approval";
+        d.setAttribute("data-testid", "test-approval-dialog");
+        const b = document.createElement("button");
+        b.textContent = "Close approval";
+        b.onclick = () => d.close();
+        d.appendChild(b);
+        d.addEventListener("close", () => d.remove());
+        document.body.appendChild(d);
+        d.showModal();
+        b.focus();
+      });
+      await page.getByTestId("test-approval-dialog").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await page.getByTestId("test-approval-dialog").waitFor({ state: "detached", timeout: 2_000 }).catch(() => {});
+      const diagDebug = await page.evaluate(() => {
+        const d = document.querySelector('[data-testid="test-approval-dialog"]');
+        return { count: d ? 1 : 0, open: d?.open ?? false };
+      });
+      assert.equal(diagDebug.count, 0, `Modal dialog closes on first Escape: ${JSON.stringify(diagDebug)}`);
+      assert.equal(await page.getByTestId("floor-inspector").count(), 1, "Inspector stays open when Escape closes ApprovalDialog");
+
+      // Escape while typing in the chat box must NOT close the inspector or lose typed text
+      const chatBoxState = await page.evaluate(() => {
+        let ta = document.querySelector('#shell-v2-overlord-chat .composer textarea, .shell-v2-center footer.composer textarea');
+        let injected = false;
+        if (!ta) {
+          ta = document.createElement("textarea");
+          ta.setAttribute("data-testid", "test-chat-input");
+          document.body.appendChild(ta);
+          injected = true;
+        }
+        ta.focus();
+        return { injected, selector: injected ? '[data-testid="test-chat-input"]' : "" };
+      });
+      const chatInput = chatBoxState.injected
+        ? page.getByTestId("test-chat-input")
+        : page.locator('#shell-v2-overlord-chat .composer textarea, .shell-v2-center footer.composer textarea').first();
+      await chatInput.fill("keep this draft text");
+      await chatInput.press("Escape");
+      assert.equal(await page.getByTestId("floor-inspector").count(), 1, "Inspector stays open on Escape in chat box");
+      assert.equal(await chatInput.inputValue(), "keep this draft text", "Typed text preserved on Escape in chat box");
+      if (chatBoxState.injected) {
+        await page.evaluate(() => document.querySelector('[data-testid="test-chat-input"]')?.remove());
+      } else {
+        await chatInput.fill("");
+      }
+
+      // Focus back in inspector, Escape closes inspector and returns focus to opener tile
+      await page.getByTestId("floor-inspector-close").focus();
       await page.keyboard.press("Escape");
       assert.equal(await page.getByTestId("floor-inspector").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        firstTileId,
+        "Inspector returns focus to opener tile on close",
+      );
+
+      // Opener removed while inspector is open: Escape falls back safely to floor-view (not body)
+      await firstTile.click();
+      await page.getByTestId("floor-inspector").waitFor({ state: "visible" });
+      await page.evaluate((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`);
+        if (el) el.remove();
+      }, firstTileId);
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("floor-inspector").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-view",
+        "Inspector falls back to floor-view when opener is gone",
+      );
+
+      // Feed opens with focus inside (non-modal) and returns focus to Feed toggle on Escape
       await page.getByTestId("floor-feed-toggle").click();
       await page.getByTestId("floor-feed-drawer").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("floor-feed-drawer").getAttribute("aria-modal"), null, "Feed drawer is non-modal");
+      assert.equal(
+        await page.evaluate(() => {
+          const d = document.querySelector('[data-testid="floor-feed-drawer"]');
+          return Boolean(d && d.contains(document.activeElement));
+        }),
+        true,
+        "Feed drawer takes focus on open",
+      );
       await page.keyboard.press("Escape");
       assert.equal(await page.getByTestId("floor-feed-drawer").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-feed-toggle",
+        "Feed drawer returns focus to Feed button on close",
+      );
 
       // Reload remembers Floor
       await page.reload({ waitUntil: "domcontentloaded" });
@@ -839,16 +1040,15 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       await context.close();
     }
 
-    // 2. Matrix: normal, quiet, one-moving, busy at BOTH 1920x1080 and 3200x1800
+    // 2. Matrix: normal at 1440/1920/2560/3200; quiet/one-moving/busy at 1920x1080 and 3200x1800
     const matrix = [
-      ["normal", "normal"],
-      ["quiet", "quiet"],
-      ["one-moving", "one_moving"],
-      ["busy", "busy"],
+      ["normal", "normal", [{ width: 1440, height: 900 }, { width: 2560, height: 1440 }, { width: 3200, height: 1800 }]],
+      ["quiet", "quiet", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
+      ["one-moving", "one_moving", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
+      ["busy", "busy", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
     ];
-    for (const [mode, fileSlug] of matrix) {
-      for (const vp of [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]) {
-        if (mode === "normal" && vp.width === 1920) continue; // already checked & captured above
+    for (const [mode, fileSlug, viewports] of matrix) {
+      for (const vp of viewports) {
         const fx = makeFixtures(mode);
         const { page, context } = await openPage({
           contextOptions: { viewport: vp, colorScheme: "dark" },
@@ -862,7 +1062,10 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
           assert.equal(await page.getByTestId("floor-unblock").count(), 0, "Unblock takes zero space when empty");
         }
         await page.waitForTimeout(550);
-        await checkFloorLayout(page, `${vp.width}x${vp.height} ${mode}`);
+        const layoutReport = await checkFloorLayout(page, `${vp.width}x${vp.height} ${mode}`);
+        if (mode === "normal") {
+          assert.ok(layoutReport.footerBtnCount >= 1, `${vp.width}x${vp.height} normal has footer Chat button(s)`);
+        }
 
         if (mode === "normal" && vp.width === 3200) {
           const metrics4k = await page.evaluate(() => ({
@@ -906,7 +1109,32 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
           }
         }
 
-        await maybeShot(page, `${vp.width}x${vp.height}_${fileSlug}.png`);
+        if (mode === "busy" && vp.width === 1920) {
+          const moreBtn = page.locator('[data-testid="floor-moving-more"], [data-testid="floor-done-more"], [data-testid="floor-next-more"]').first();
+          const moreId = await moreBtn.getAttribute("data-testid");
+          await moreBtn.click();
+          await page.getByTestId("floor-list-drawer").waitFor({ state: "visible" });
+          assert.equal(await page.getByTestId("floor-list-drawer").getAttribute("aria-modal"), null, "List drawer is non-modal");
+          assert.equal(
+            await page.evaluate(() => {
+              const d = document.querySelector('[data-testid="floor-list-drawer"]');
+              return Boolean(d && d.contains(document.activeElement));
+            }),
+            true,
+            "List drawer takes focus on open",
+          );
+          await page.keyboard.press("Escape");
+          assert.equal(await page.getByTestId("floor-list-drawer").count(), 0);
+          assert.equal(
+            await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+            moreId,
+            "List drawer returns focus to opener button on close",
+          );
+        }
+
+        if (vp.width === 1920 || vp.width === 3200) {
+          await maybeShot(page, `${vp.width}x${vp.height}_${fileSlug}.png`);
+        }
         await context.close();
       }
     }
@@ -959,6 +1187,127 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       const liveOpacity = await page.locator('.floor-tile.tone-live').first().evaluate((el) => parseFloat(getComputedStyle(el).opacity));
       assert.ok(liveOpacity >= 0.85, `Light theme live tile opacity should be raised for contrast, got ${liveOpacity}`);
       await maybeShot(page, "1920x1080_light.png");
+      await context.close();
+    }
+  });
+});
+
+test("Timeline toolbar pv-switch renders with opaque well/border, distinct active button, and >=4.5:1 contrast (dark and light)", { skip }, async (t) => {
+  if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+
+    for (const theme of ["dark", "light"]) {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        initScript: makeInitScript(
+          fx.agents,
+          `localStorage.setItem("vs.skin", "off"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");`,
+          theme,
+        ),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+
+      await page.locator(".tb-viewtoggle .pv-switch").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(400);
+
+      const report = await page.evaluate(() => {
+        const parseRgba = (s) => {
+          if (!s) return null;
+          const m = s.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+          if (!m) return null;
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+        };
+        const over = (fg, bg) => {
+          const a = fg.a + bg.a * (1 - fg.a);
+          if (a === 0) return { r: 0, g: 0, b: 0, a: 0 };
+          return {
+            r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a,
+            g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a,
+            b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a,
+            a,
+          };
+        };
+        const effectiveBg = (el) => {
+          const layers = [];
+          let cur = el;
+          while (cur) {
+            const c = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (c && c.a > 0) layers.push(c);
+            cur = cur.parentElement;
+          }
+          let base = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = layers.length - 1; i >= 0; i--) base = over(layers[i], base);
+          return base;
+        };
+        const lum = ({ r, g, b }) => {
+          const ch = (v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+        };
+        const contrast = (fg, bg) => {
+          const l1 = lum(fg);
+          const l2 = lum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const sw = document.querySelector(".tb-viewtoggle .pv-switch");
+        const active = sw.querySelector('.pv-switch-btn[aria-pressed="true"]');
+        const inactive = Array.from(sw.querySelectorAll('.pv-switch-btn[aria-pressed="false"]'));
+        const swCs = getComputedStyle(sw);
+        const aCs = getComputedStyle(active);
+        const wellRgba = parseRgba(swCs.backgroundColor);
+        const borderRgba = parseRgba(swCs.borderTopColor);
+        const aBg = effectiveBg(active);
+        const aFg = over(parseRgba(aCs.color), aBg);
+
+        const inactiveDetails = inactive.map((btn) => {
+          const cs = getComputedStyle(btn);
+          const bg = effectiveBg(btn);
+          const fg = over(parseRgba(cs.color), bg);
+          return {
+            text: (btn.textContent ?? "").trim(),
+            bg: cs.backgroundColor,
+            color: cs.color,
+            shadow: cs.boxShadow,
+            contrast: Number(contrast(fg, bg).toFixed(2)),
+          };
+        });
+
+        return {
+          inPvWin: Boolean(sw.closest(".pv-win")),
+          wellBg: swCs.backgroundColor,
+          wellAlpha: wellRgba?.a ?? 0,
+          borderColor: swCs.borderTopColor,
+          borderWidth: swCs.borderTopWidth,
+          borderAlpha: borderRgba?.a ?? 0,
+          gap: swCs.gap,
+          activeText: (active.textContent ?? "").trim(),
+          activeBg: aCs.backgroundColor,
+          activeColor: aCs.color,
+          activeShadow: aCs.boxShadow,
+          activeBorderTop: aCs.borderTopWidth,
+          activeContrast: Number(contrast(aFg, aBg).toFixed(2)),
+          inactive: inactiveDetails,
+        };
+      });
+
+      assert.equal(report.inPvWin, false, `${theme} Timeline toolbar switch is outside .pv-win`);
+      assert.ok(report.wellAlpha > 0, `${theme} switch well must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(parseFloat(report.borderWidth) >= 1 && report.borderAlpha > 0, `${theme} switch border must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(report.activeShadow !== "none" || report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button must be visually distinct: ${JSON.stringify(report)}`);
+      assert.ok(report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button bg must differ from inactive: ${JSON.stringify(report)}`);
+      assert.ok(report.activeContrast >= 4.5, `${theme} active button contrast must be >= 4.5:1 (got ${report.activeContrast}): ${JSON.stringify(report)}`);
+      for (const b of report.inactive) {
+        assert.ok(b.contrast >= 4.5, `${theme} inactive button "${b.text}" contrast must be >= 4.5:1 (got ${b.contrast}): ${JSON.stringify(report)}`);
+      }
+
+      await maybeShot(page, `timeline_toolbar_${theme}.png`);
       await context.close();
     }
   });
