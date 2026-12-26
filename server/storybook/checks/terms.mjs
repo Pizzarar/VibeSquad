@@ -116,9 +116,38 @@ export async function runTerms(ctx) {
 // ---------------------------------------------------------------------------------------------------------------------
 // #17 Id <-> display drift + naming-style outliers + cross-kind id collisions (Doc/Saint folded out of #7)
 // ---------------------------------------------------------------------------------------------------------------------
-const ID_COLLISION_KINDS = ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step"];
+const ID_COLLISION_KINDS = ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step", "currency"];
 const STRICT_DRIFT_KINDS = ["trader", "squad", "enemy", "location", "room"];
 const STYLE_KINDS = ["trader", "squad", "enemy", "location", "room", "item", "skill"];
+
+const NO_SINGULAR = new Set([
+  "brass", "glass", "grass", "class", "cross", "press", "dress", "boss", "pass", "mess", "loss", "moss", "toss",
+  "status", "bonus", "focus", "virus", "minus", "plus", "atlas", "alias", "chaos", "gas", "bus", "lens", "news",
+  "series", "species",
+]);
+
+function singularizeWord(raw) {
+  const w = String(raw ?? "").toLowerCase().trim();
+  if (w.length < 4 || NO_SINGULAR.has(w) || w.endsWith("ss")) return w;
+  if (w.length >= 5 && w.endsWith("ies")) return `${w.slice(0, -3)}y`;
+  if (w.length >= 5 && /(?:ch|sh|x|z|o)es$/.test(w)) return w.slice(0, -2);
+  if (w.length >= 4 && w.endsWith("s") && !w.endsWith("us") && !w.endsWith("is")) return w.slice(0, -1);
+  return w;
+}
+
+function normCollisionKey(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (/^[a-z0-9]+$/.test(s)) return singularizeWord(s);
+  const parts = s.split("_").filter(Boolean);
+  if (parts.length > 1) return [...parts.slice(0, -1), singularizeWord(parts.at(-1))].join("_");
+  return s;
+}
+
+function fmtSource(source) {
+  if (!source?.path) return "unknown source";
+  return source.line != null ? `${source.path}:${source.line}` : source.path;
+}
 
 const ITEM_PREFIX_RE = /^(?:item|tool|ammo|mag|med|food|key|quest|mat|part|armor|rig|bag|helm|wpn|gun|mod|misc|junk|val|elec|chem|cloth|metal|wood|craft|gear|supply|wp|eq|raw|cooked)_/;
 const BOSS_PREFIX_RE = /^boss_/;
@@ -153,17 +182,32 @@ const sameJoined = (a, b) => a.join("") === b.join("");
 export function runNaming({ registry }) {
   const out = [];
 
-  // 1. Cross-kind id collisions (folded out of #7 so Story issues no longer opens on squad:doc / trader:doc)
-  const byId = new Map();
+  // 1. Cross-kind id collisions (folded out of #7; includes currency and conservative singular/plural matching)
+  const byKey = new Map();
   for (const e of registry.all()) {
     if (!ID_COLLISION_KINDS.includes(e.kind)) continue;
-    (byId.get(e.id) ?? byId.set(e.id, []).get(e.id)).push(e);
+    const key = normCollisionKey(e.id);
+    if (!key) continue;
+    (byKey.get(key) ?? byKey.set(key, []).get(key)).push(e);
   }
-  for (const [id, es] of [...byId.entries()].sort(([a], [b]) => cmpStr(a, b))) {
+  for (const [key, es] of [...byKey.entries()].sort(([a], [b]) => cmpStr(a, b))) {
     const kinds = [...new Set(es.map((e) => e.kind))];
     if (kinds.length < 2 || kinds.every((k) => k === "recipe" || k === "item")) continue;
     es.sort(byRef);
-    out.push(F("#17", "warn", es[0], `cross-kind id "${id}" is used by ${es.map((e) => `${e.kind} (${e.display})`).join(" + ")}`));
+    const rawIds = new Set(es.map((e) => e.id));
+    const stableId = `check:#17:collision:${key}:${es.map((e) => `${e.kind}:${e.id}`).join("+")}`;
+    if (rawIds.size === 1) {
+      const id = es[0].id;
+      out.push({
+        ...F("#17", "warn", es[0], `cross-kind id "${id}" is used by ${es.map((e) => `${e.kind} (${e.display})`).join(" + ")}`),
+        id: stableId,
+      });
+    } else {
+      out.push({
+        ...F("#17", "warn", es[0], `cross-kind id "${key}" collides across ${es.map((e) => `${e.kind} ${e.id} "${e.display}" (${fmtSource(e.source)})`).join(" and ")}`),
+        id: stableId,
+      });
+    }
   }
 
   // 2. Id <-> display drift

@@ -16,22 +16,22 @@ An audit of a multi-month game repo showed four real failure modes — narrower 
 - **`vs inbox add` (`cli/vs.mjs`, `server/inbox.mjs`) & `docs/WORKFLOWS.md` (R11):** Already handle cross-lane escalation; we wire a one-click send-to-lane path and profile rules instead of a new tracker.
 
 ## 3. Noise Guard (Real-Game Count Today)
-On a real 16-location, 8-skill, 7-chain game snapshot today (436 existing findings: 0 errors, 26 warns, 410 info), the new checks add **7 warnings total** (all behind "Checks & browse", each one-click dismissible with a reason):
-- **2** duplicate item+qty sinks across givers (e.g., Herbalist & Apothecary both asking for `salve x420` / `linen x470`)
-- **1** currency-vs-character name clash (e.g., companion *Token* vs currency *tokens*; cross-kind ID clashes already caught by `#17`)
-- **1** chain-opener homogeneity warning (e.g., 6/7 chains opening with `deliver`)
-- **3** grouped coverage warnings: 1 single uncovered location, 1 grouped floor band (e.g., `cellar_1..10` as **one** row, not 10), and 1 summary row for uncovered skills (7/8 skills as **one** row, not 7).
+On a real 16-location, 8-skill (+1 engine skill), 7-chain game snapshot today (436 existing findings: 0 errors, 26 warns, 410 info), the new checks add **4 warnings and 3 info** (all behind "Checks & browse", each one-click dismissible with a reason):
+- **2 warnings** duplicate item+qty sinks across givers (e.g., Herbalist & Apothecary both asking for `salve x420` / `linen x470`)
+- **1 warning** currency-vs-character name clash (e.g., companion *Token* vs currency *tokens*; cross-kind ID clashes already caught by `#17`)
+- **1 warning** chain-opener homogeneity hint (e.g., 6/7 chains opening with `deliver`, naming every chain that shares the opener — a hint, not an error, even if the game only has a few step types)
+- **3 info** grouped coverage rows (deliberate gaps allowed): 1 single uncovered location, 1 grouped floor band (e.g., `cellar_1..10` as **one** row, not 10), and 1 summary row for uncovered skills (all uncovered skills in **one** row, not one per skill).
 
 ## 4. Blocks to Build
 
 ### B1 — Cross-file content checks (`#20`–`#22`) + currency clash in `#17`
 - **What:**
-  - `#20` (warn): same `(item_id, qty)` asked by two different givers across quest deliveries and relation/make-up asks.
-  - `#17` extension (warn): include currency entities and singular/plural normalization (`tokens` ↔ `token`) in cross-kind clash detection.
-  - `#21` (warn): quest-chain shape homogeneity — ≥75% of chains (when ≥4 chains) share one opener type, or two chains share an identical task-type sequence.
-  - `#22` (warn): uncovered locations (contiguous numbered bands like `zone_1..10` collapsed into one finding) and uncovered skills (collapsed into one summary finding).
-- **Files:** `server/storybook/checks/content.mjs` (new), `server/storybook/checks/index.mjs`, `server/storybook/checks/terms.mjs`, `server/storybook/adapters/efi.mjs` (emit currency entities), `test/storybook-content-checks.test.mjs` (new).
-- **Done check:** `node --test test/storybook-content-checks.test.mjs` passes; deterministic output; reference snapshot emits ≤7 new warnings.
+  - `#20` (warn): same `(item_id, qty)` asked by two different givers across quest deliveries and relation/make-up asks (plus duplicate `(item_id, qty)` rows within the same giver's encouragement list).
+  - `#17` extension (warn): include currency entities and conservative singular/plural normalization (`tokens` ↔ `token`) in cross-kind clash detection.
+  - `#21` (warn): quest-chain shape homogeneity — ≥75% of chains (when ≥4 chains) share one opener type (names the chains sharing that opener; still a hint, not an error, even when only a few step types exist), or two chains (length ≥2) share an identical task-type sequence.
+  - `#22` (info): uncovered locations (contiguous numbered bands like `zone_1..10` collapsed into one finding) and uncovered skills (collapsed into one summary finding). Severity is `info` because coverage gaps can be deliberate.
+- **Files:** `server/registry/kinds/currency.mjs` (new), `server/registry/schema.mjs`, `server/registry/audit.mjs`, `server/storybook/checks/content.mjs` (new), `server/storybook/checks/index.mjs`, `server/storybook/checks/terms.mjs`, `server/storybook/adapters/efi.mjs` (emit currency entities), `test/storybook-content-checks.test.mjs` (new), `test/registry-entity.test.mjs`, `test/registry-audit.test.mjs`.
+- **Done check:** `node --test test/storybook-content-checks.test.mjs` passes; deterministic output; reference snapshot emits ≤4 new warnings and ≤3 new info.
 - **Stakes:** `normal`.
 
 ### B2 — Recorded dismissals ("yes, intended") + send-to-lane for game-data checks
@@ -57,7 +57,7 @@ On a real 16-location, 8-skill, 7-chain game snapshot today (436 existing findin
 ## 5. Parallel Table
 | block | touches | clashes with |
 |---|---|---|
-| B1 | `server/storybook/checks/content.mjs`, `checks/index.mjs`, `checks/terms.mjs`, `adapters/efi.mjs`, `test/storybook-content-checks.test.mjs` | none |
+| B1 | `server/registry/kinds/currency.mjs`, `server/registry/schema.mjs`, `server/registry/audit.mjs`, `server/storybook/checks/content.mjs`, `checks/index.mjs`, `checks/terms.mjs`, `adapters/efi.mjs`, `test/storybook-content-checks.test.mjs`, `test/registry-entity.test.mjs`, `test/registry-audit.test.mjs` | none |
 | B2 | `server/storybook/check-dismissals.mjs`, `server/storybook/api.mjs`, `src/StorybookView.tsx`, `src/storybookLogic.ts`, `test/storybook-check-dismissals.test.mjs` | none |
 | B3 | `server/lane-spec.mjs`, `server/hooks/agent-duties.ts`, `test/project-rules-inject.test.mjs` | none |
 | B4 | `server/profiles.mjs`, `src/profiles.ts`, `docs/WORKFLOWS.md` | none |
@@ -69,5 +69,5 @@ On a real 16-location, 8-skill, 7-chain game snapshot today (436 existing findin
 - **Merging `#1`–`#22` into `vs story lint`:** Keep `vs story lint` for `studio/narrative/`; game-data checks stay in Storybook until a CLI runner is needed.
 
 ## 7. Open Owner Questions
-1. **Coverage severity:** Should uncovered late-game areas and skills show as warnings in "Checks & browse", or stay quiet (`info`) until you start writing quests for them?
+1. **Coverage severity (decided):** `#22` coverage (places and skills with no quest) is `info`, not `warn`, since a gap can be deliberate; same grouping as planned. `#21` names the chains that share an opener and stays a hint (`warn`, not `error`), even when the game only has a few step types.
 2. **Project rules file:** Is `docs/PROJECT_RULES.md` (short, auto-injected into every lane) a good home for world/style bans, or would you rather point at an existing doc?

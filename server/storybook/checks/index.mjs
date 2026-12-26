@@ -10,9 +10,10 @@ import * as lore from "./lore.mjs";
 import * as length from "./length.mjs";
 import * as items from "./items.mjs";
 import * as terms from "./terms.mjs";
+import * as content from "./content.mjs";
 import * as narrative from "./narrative.mjs";
 
-export const CHECK_MODULES = [structural, text, lore, length, items, terms];
+export const CHECK_MODULES = [structural, text, lore, length, items, terms, content];
 
 /** The lane that emits Storybook's audit findings (the 4-signal F2 contract). */
 export const STORYBOOK_LANE = "storybook";
