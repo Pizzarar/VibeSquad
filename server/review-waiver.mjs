@@ -215,7 +215,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
       }
       audit(waiver.team, used);
       if (!usesLeft) audit(waiver.team, decision(waiver, "exhausted"));
-      // Keep uncertain dispatches charged across restarts. Only a confirmed
+      // Keep uncertain dispatches charged while this process runs. Only a confirmed
       // abort can release its own reservation. Never revive a replaced grant.
       let settled = false;
       return (reviewerId = "") => {

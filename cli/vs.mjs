@@ -873,7 +873,7 @@ Usage:
   vs review-waiver list [--json]   owner only, pending and reserved grants
   vs review-waiver revoke <grant-id>   owner only, use the ID from list
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
-    If an interrupted dispatch leaves a reserved grant, check the runner, revoke the grant by ID, then grant again if needed.
+    If an interrupted dispatch leaves a reserved grant while the server is running, check the runner, revoke the grant by ID, then grant again if needed (restarting the server also clears pending and reserved grants).
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
     Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.

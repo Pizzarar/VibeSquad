@@ -128,7 +128,7 @@ export const SPAWN_TIMING = Symbol("spawn-timing");
 
 /** idea-1214: how long an agent waits on the VS server's spawn (hook + runner create + roster read). Hooks can be slow. */
 export const VS_SERVER_SPAWN_TIMEOUT_MS = 180_000;
-const VS_SERVER_SPAWN_ROUTE = "/__vibesquad/runner/spawn";
+export const VS_SERVER_SPAWN_ROUTE = "/__vibesquad/runner/spawn";
 
 /**
  * idea-1214: an agent process's spawn, sent to the VS server (POST /__vibesquad/runner/spawn) as that agent. The server
