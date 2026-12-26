@@ -986,7 +986,7 @@ test("sb-author-cast-more: Cast controls for character move/rename/remove and li
   const wtRelPath = () => path.join(wtPath(), "data/trader_relations.json");
   try {
     await openStorybookQuests(page, false);
-    await page.getByTestId("sb-ref-select").selectOption(REVIEW_BRANCH);
+    await page.locator('select[aria-label="Storybook branch"]:visible').selectOption(REVIEW_BRANCH);
     await page.getByRole("tab", { name: /^Cast/ }).click();
     await page.getByTestId("sb-cast-sheet").waitFor();
 
