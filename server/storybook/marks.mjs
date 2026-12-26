@@ -228,6 +228,215 @@ export function applyMarks(text, marks, { baseText = null } = {}) {
   return { text: out, results, changed: idx.length };
 }
 
+/** Canonical mark signature for comparing whether a row carries owner mark changes (ignores line moves and text churn). */
+export function markSignature(row) {
+  const status = String(row?.status ?? "").trim();
+  const parsed = parseNote(csvUnsafe(row?.owner_note));
+  const contracts = Object.fromEntries(
+    [...parsed.contracts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+  const rewrite = csvUnsafe(row?.owner_rewrite);
+  return JSON.stringify({ status, note: parsed.own, rewrite, contracts });
+}
+
+function indexSheetRows(text) {
+  const byKey = new Map();
+  const counts = new Map();
+  const byId = new Map();
+  if (text == null) return { byKey, counts, byId, header: [], records: [] };
+  const { header, records } = splitRecords(text);
+  for (const rec of records) {
+    const r = toObj(header, rec.cells);
+    const k = rowKey(r);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    if (!byKey.has(k)) byKey.set(k, r);
+    const id = String(r.id ?? "").trim();
+    if (id) {
+      const list = byId.get(id) ?? [];
+      list.push(r);
+      byId.set(id, list);
+    }
+  }
+  return { byKey, counts, byId, header, records };
+}
+
+function isMarkedRow(r) {
+  const st = String(r?.status ?? "").trim();
+  if (OWNER_MARKS.has(st)) return true;
+  return parseNote(csvUnsafe(r?.owner_note)).contracts.size > 0;
+}
+
+/**
+ * Pure comparison of marks on `revSheet` against `baseSheet` (merge-base) and `mainSheet` (origin/<default>).
+ * Classifies every mark added/changed on the review branch as:
+ *   - carryMarks: exact rowKey match in mainSheet with identical textHash(current_text)
+ *   - staleMarks: text changed, row missing, moved, or ambiguous in mainSheet (never dropped silently or overwritten)
+ *   - alreadyInMain: count of marks whose identical mark + textHash already exists in mainSheet
+ */
+export function analyzeReviewMarks(baseSheet, revSheet, mainSheet) {
+  if (revSheet == null) return { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+  if (baseSheet != null && revSheet === baseSheet) {
+    return { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+  }
+  const baseIdx = indexSheetRows(baseSheet);
+  const revIdx = indexSheetRows(revSheet);
+  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
+  const carryMarks = [];
+  const staleMarks = [];
+  let alreadyInMain = 0;
+
+  for (const rec of revIdx.records) {
+    const r = toObj(revIdx.header, rec.cells);
+    if (!isMarkedRow(r)) continue;
+    const k = rowKey(r);
+    const sig = markSignature(r);
+    const b = baseIdx.byKey.get(k);
+    if (b && markSignature(b) === sig) continue;
+
+    const revHash = textHash(r.current_text);
+    const parsed = parseNote(csvUnsafe(r.owner_note));
+    const baseStale = {
+      key: k,
+      id: String(r.id ?? "").trim(),
+      file: String(r.file ?? ""),
+      line: String(r.line ?? ""),
+      data_path: String(r.data_path ?? ""),
+      where_seen: String(r.where_seen ?? ""),
+      status: String(r.status ?? "").trim(),
+      note: parsed.own,
+      contracts: Object.fromEntries(parsed.contracts),
+      rewrite: csvUnsafe(r.owner_rewrite),
+      oldText: csvUnsafe(r.current_text),
+    };
+
+    if (!mainIdx) {
+      carryMarks.push({
+        key: k,
+        id: baseStale.id,
+        file: baseStale.file,
+        line: baseStale.line,
+        data_path: baseStale.data_path,
+        where_seen: baseStale.where_seen,
+        revHash,
+        mark: {
+          status: r.status ?? "",
+          owner_note: r.owner_note ?? "",
+          owner_rewrite: r.owner_rewrite ?? "",
+          reviewed_hash: r.reviewed_hash ?? "",
+        },
+      });
+      continue;
+    }
+
+    const matchCount = mainIdx.counts.get(k) ?? 0;
+    if (matchCount > 1) {
+      staleMarks.push({ ...baseStale, newText: null, reason: "ambiguous" });
+      continue;
+    }
+    const m = mainIdx.byKey.get(k);
+    if (m) {
+      if (textHash(m.current_text) === revHash) {
+        if (markSignature(m) === sig) {
+          alreadyInMain++;
+        } else {
+          carryMarks.push({
+            key: k,
+            id: baseStale.id,
+            file: baseStale.file,
+            line: baseStale.line,
+            data_path: baseStale.data_path,
+            where_seen: baseStale.where_seen,
+            revHash,
+            mark: {
+              status: r.status ?? "",
+              owner_note: r.owner_note ?? "",
+              owner_rewrite: r.owner_rewrite ?? "",
+              reviewed_hash: r.reviewed_hash ?? "",
+            },
+          });
+        }
+      } else {
+        staleMarks.push({ ...baseStale, newText: csvUnsafe(m.current_text), reason: "text-changed" });
+      }
+      continue;
+    }
+
+    const id = baseStale.id;
+    const alt = id ? mainIdx.byId.get(id) : null;
+    if (alt && alt.length === 1) {
+      staleMarks.push({ ...baseStale, newText: csvUnsafe(alt[0].current_text), reason: "text-changed" });
+    } else {
+      staleMarks.push({ ...baseStale, newText: null, reason: "row-missing" });
+    }
+  }
+
+  return { openCount: carryMarks.length + staleMarks.length, carryMarks, staleMarks, alreadyInMain };
+}
+
+/**
+ * Copy verified `carryMarks` onto `sheetText` in place (only rows whose current_text still hashes to `revHash`).
+ * Returns `{ text, appliedCount, skipped }` where `skipped` lists any marks whose row changed or vanished since inspection.
+ */
+export function applyCarriedMarks(sheetText, carryMarks) {
+  if (!Array.isArray(carryMarks) || !carryMarks.length) {
+    return { text: sheetText, appliedCount: 0, skipped: [] };
+  }
+  const { header, records } = splitRecords(sheetText);
+  for (const c of ["current_text", "file", "data_path", ...MARK_COLS]) {
+    if (!header.includes(c)) throw new MarkError(`${SHEET} has no ${c} column; update EFI review_pack first`, 409);
+  }
+  const byKey = new Map();
+  const counts = new Map();
+  for (let i = 0; i < records.length; i++) {
+    const k = rowKey(toObj(header, records[i].cells));
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    if (!byKey.has(k)) byKey.set(k, i);
+  }
+  const replace = new Map();
+  const skipped = [];
+  for (const cm of carryMarks) {
+    const k = cm.key;
+    const parsedNote = parseNote(csvUnsafe(cm.mark?.owner_note));
+    const asStale = (reason, newText = null) => ({
+      key: k,
+      id: cm.id ?? "",
+      file: cm.file ?? "",
+      line: cm.line ?? "",
+      data_path: cm.data_path ?? "",
+      where_seen: cm.where_seen ?? "",
+      status: String(cm.mark?.status ?? "").trim(),
+      note: parsedNote.own,
+      contracts: Object.fromEntries(parsedNote.contracts),
+      rewrite: csvUnsafe(cm.mark?.owner_rewrite),
+      oldText: null,
+      newText,
+      reason,
+    });
+    const cnt = counts.get(k) ?? 0;
+    if (cnt === 0) { skipped.push(asStale("row-missing")); continue; }
+    if (cnt > 1) { skipped.push(asStale("ambiguous")); continue; }
+    const idx = byKey.get(k);
+    const row = toObj(header, replace.get(idx) ?? records[idx].cells);
+    if (textHash(row.current_text) !== cm.revHash) {
+      skipped.push(asStale("text-changed", csvUnsafe(row.current_text)));
+      continue;
+    }
+    const next = { ...row };
+    for (const c of MARK_COLS) next[c] = cm.mark?.[c] ?? "";
+    replace.set(idx, header.map((h) => next[h] ?? ""));
+  }
+  if (!replace.size) return { text: sheetText, appliedCount: 0, skipped };
+  let out = "", at = 0;
+  const idxs = [...replace.keys()].sort((a, b) => a - b);
+  for (const idx of idxs) {
+    const rec = records[idx];
+    out += sheetText.slice(at, rec.start) + pyRow(replace.get(idx));
+    at = rec.end;
+  }
+  out += sheetText.slice(at);
+  return { text: out, appliedCount: idxs.length, skipped };
+}
+
 /** The owner's marks in a sheet: rows with OWNER-OK / NEEDS-REWRITE, or a contract:<id> note. */
 export function listMarks(text) {
   const { header, records } = splitRecords(text);
@@ -538,65 +747,447 @@ export async function worktreeFor(repo, b) {
   return null;
 }
 
+async function resolveMainRef(repo) {
+  const def = await defaultBranch(repo);
+  const remote = `origin/${def}`;
+  if ((await runGit(repo, ["rev-parse", "--verify", "--quiet", `${remote}^{commit}`])).ok) return remote;
+  if ((await runGit(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${def}^{commit}`])).ok) return def;
+  return remote;
+}
+
+const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+async function todayReviewBranches(repo, now) {
+  const base = reviewBranch(now);
+  const all = await reviewBranches(repo);
+  const re = new RegExp(`^${escapeRe(base)}(?:-r(\\d+))?$`);
+  const existing = all
+    .filter((b) => re.test(b))
+    .sort((a, b) => Number(re.exec(b)?.[1] ?? 1) - Number(re.exec(a)?.[1] ?? 1));
+  return { base, existing };
+}
+
+function nextTodayBranchName(base, existing) {
+  if (!existing.length) return base;
+  const re = new RegExp(`^${escapeRe(base)}(?:-r(\\d+))?$`);
+  let maxN = 1;
+  for (const b of existing) {
+    const n = Number(re.exec(b)?.[1] ?? 1);
+    if (n > maxN) maxN = n;
+  }
+  const next = maxN + 1;
+  return `${base}-r${String(next).padStart(2, "0")}`;
+}
+
+async function readSheetAtRef(repo, ref) {
+  if (!ref) return null;
+  const r = await runGit(repo, ["show", `${ref}:${SHEET}`]);
+  return r.ok ? r.out : null;
+}
+
+function tagStaleMarks(staleMarks, branch) {
+  return (staleMarks ?? []).map((m) => ({ ...m, sourceBranch: branch }));
+}
+
+async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSheet = undefined, expectedCommonDir = null } = {}) {
+  const live = livePath && fs.existsSync(livePath) ? livePath : null;
+  const isAncestor = (await runGit(repo, ["merge-base", "--is-ancestor", branch, main])).ok;
+  let behindCount = 0;
+  if (!isAncestor) {
+    const revCnt = await runGit(repo, ["rev-list", "--count", `${branch}..${main}`]);
+    behindCount = revCnt.ok ? Number(revCnt.out.trim()) || 0 : 0;
+  }
+  const pending = live ? await pendingRows(live) : 0;
+  if (isAncestor && pending === 0) {
+    return {
+      branch, path: live, isAncestor: true, behindCount: 0, pending: 0, mergeBase: branch,
+      appliedFiles: [], hasAppliedEdits: false, openMarks: 0, carryMarks: [], staleMarks: [],
+      alreadyInMain: 0, isOpen: false,
+    };
+  }
+  const mbRes = await runGit(repo, ["merge-base", branch, main]);
+  const mergeBase = mbRes.ok ? mbRes.out.trim() : null;
+
+  const appliedFiles = [];
+  if (!isAncestor && mergeBase) {
+    const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
+    if (diffRes.ok) {
+      const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
+      for (const f of candidates) {
+        const bObj = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${branch}:${f}`]);
+        const mObj = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${main}:${f}`]);
+        const bSha = bObj.ok ? bObj.out.trim() : "";
+        const mSha = mObj.ok ? mObj.out.trim() : "";
+        if (bSha !== mSha) appliedFiles.push(f);
+      }
+    }
+  }
+
+  let revSheet = null;
+  if (live) {
+    try {
+      if (expectedCommonDir) assertSafeRepo(live, { expectedCommonDir });
+      revSheet = readSheet(live);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+  }
+  if (revSheet == null) revSheet = await readSheetAtRef(repo, branch);
+
+  let analysis;
+  if (revSheet == null) {
+    analysis = { openCount: pending > 0 ? pending : (!isAncestor ? 1 : 0), carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+  } else {
+    const baseSheet = mergeBase ? await readSheetAtRef(repo, mergeBase) : null;
+    if (baseSheet != null && revSheet === baseSheet) {
+      analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+    } else {
+      const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+      analysis = analyzeReviewMarks(baseSheet, revSheet, resolvedMainSheet);
+    }
+  }
+
+  const staleMarks = tagStaleMarks(analysis.staleMarks, branch);
+  const openMarks = analysis.carryMarks.length + staleMarks.length;
+  const hasAppliedEdits = appliedFiles.length > 0;
+  const isOpen = pending > 0 || hasAppliedEdits || openMarks > 0;
+  return {
+    branch,
+    path: live,
+    isAncestor,
+    behindCount,
+    pending,
+    mergeBase,
+    appliedFiles,
+    hasAppliedEdits,
+    openMarks,
+    carryMarks: analysis.carryMarks,
+    staleMarks,
+    alreadyInMain: analysis.alreadyInMain,
+    isOpen,
+  };
+}
+
+async function carryMarksOntoWorktree(wt, branch, sourceInfo, { expectedCommonDir = null } = {}) {
+  if (!sourceInfo || !sourceInfo.carryMarks?.length) {
+    return { carriedMarks: 0, staleMarks: sourceInfo?.staleMarks ?? [] };
+  }
+  const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  let sheetText;
+  try {
+    sheetText = readSheet(wt);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return {
+        carriedMarks: 0,
+        staleMarks: [
+          ...(sourceInfo.staleMarks ?? []),
+          ...sourceInfo.carryMarks.map((cm) => ({
+            key: cm.key, id: cm.id, file: cm.file, line: cm.line, data_path: cm.data_path, where_seen: cm.where_seen,
+            status: String(cm.mark?.status ?? "").trim(), note: parseNote(csvUnsafe(cm.mark?.owner_note)).own,
+            contracts: Object.fromEntries(parseNote(csvUnsafe(cm.mark?.owner_note)).contracts),
+            rewrite: csvUnsafe(cm.mark?.owner_rewrite), oldText: null, newText: null,
+            reason: "row-missing", sourceBranch: sourceInfo.branch,
+          })),
+        ],
+      };
+    }
+    throw err;
+  }
+  const applied = applyCarriedMarks(sheetText, sourceInfo.carryMarks);
+  const extraStale = tagStaleMarks(applied.skipped, sourceInfo.branch);
+  const allStale = [...(sourceInfo.staleMarks ?? []), ...extraStale];
+  if (applied.appliedCount === 0) {
+    return { carriedMarks: 0, staleMarks: allStale };
+  }
+  const origMode = readSheetBufferWithStat(wt).mode;
+  writeSheet(wt, applied.text, origMode);
+  const w = await reviewPack(wt, "--write");
+  if (!w.ok && !w.missing) {
+    await runGit(wt, ["checkout", "HEAD", "--", REVIEW_DIR], { literalPathspecs: true });
+    throw new MarkError(`review_pack --write failed while carrying marks (exit ${w.code ?? "?"}): ${tail(w.out) || "no output"}`, 409);
+  }
+  const addTarget = w.missing ? SHEET : REVIEW_DIR;
+  const headBefore = await git(wt, ["rev-parse", "HEAD"]);
+  writeStagedTx(wtInfo.gitDirReal, { version: 1, kind: "marks", headBefore, files: [addTarget] });
+  try {
+    await git(wt, ["add", "--", addTarget]);
+    if (!(await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+      const subject = `storybook review ${branch.replace(/^storybook\/review-/, "")}: carried ${applied.appliedCount} open mark${applied.appliedCount === 1 ? "" : "s"} from ${sourceInfo.branch}`;
+      const body = [
+        `Carried ${applied.appliedCount} still-matching mark(s) from ${sourceInfo.branch} onto a fresh branch from main.`,
+        allStale.length ? `${allStale.length} mark(s) were NOT carried over because their line changed or moved; shown as needing a look.` : "",
+        w.missing ? "review_pack --write NOT run (python or tools/review_pack.py not found)." : "review_pack --write ran (pack regenerated).",
+      ].filter(Boolean).join("\n");
+      await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
+    }
+    clearStagedTx(wtInfo.gitDirReal);
+  } catch (err) {
+    await runGit(wt, ["reset", "-q", "HEAD", "--", addTarget], { literalPathspecs: true });
+    await runGit(wt, ["checkout", "HEAD", "--", addTarget], { literalPathspecs: true });
+    clearStagedTx(wtInfo.gitDirReal);
+    throw err;
+  }
+  return { carriedMarks: applied.appliedCount, staleMarks: allStale };
+}
+
 /**
  * The review worktree for today's branch, created when absent. Never touches the main checkout's working tree and never
- * resets an existing branch. Base for a new branch: the newest storybook/review-* branch not yet merged into origin/main
- * (so yesterday's unmerged marks carry over; its pending marks are committed first), else origin/<default>.
- * On creation, a stale review pack gets one `review_pack --write` baseline commit, so later session commits only hold marks.
+ * deletes, resets, or rewrites an existing review branch or worktree.
+ *
+ * Fresh-base policy:
+ *   - New branches start from origin/<default> when no older branch has unmerged applied edits.
+ *   - Still-open marks from an older review branch are carried over by row key when their line text still matches
+ *     origin/<default>; marks whose line changed or vanished are surfaced in `staleMarks` (never dropped silently or
+ *     applied over newer text).
+ *   - A review branch whose marks are all cleared or already in origin/<default> (and with no applied edits) counts as
+ *     finished and is ignored.
+ *   - An older (or today's) review branch that has unmerged applied edits is preserved intact so applied text never
+ *     vanishes or gets overwritten.
+ *   - An existing review branch from today that is behind origin/<default> with no applied edits is left untouched;
+ *     reads compare with origin/<default>, and writes allocate a fresh sibling branch (storybook/review-<date>-r02, ...).
  */
 export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
   const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
   if (create) await assertSupportedRefFormat(repo);
-  const branch = reviewBranch(now);
-  const wt = await worktreeFor(repo, branch);
-  if (wt && fs.existsSync(wt)) {
-    const wtInfo = assertSafeRepo(wt, { expectedCommonDir: repoInfo.commonDirReal });
-    if (create) assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
-    return { branch, path: wt, created: false };
-  }
-  const main = `origin/${await defaultBranch(repo)}`;
-  const open = await newestOpenReview(repo, main);
-  if (!create) {
-    // Read side: no session today yet, so show the newest open review branch's marks (they carry into today's).
-    if (!open?.path) return { branch, path: null, created: false };
-    assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
-    return { branch: open.branch, path: open.path, created: false };
-  }
-  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, branch);
-  const { resolveManagedWorktreePath } = await import("../team-worktrees.mjs");
-  const dest = wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, branch);
-  if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${branch}; remove it or finish that session`, 409);
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  if (await branchExists(repo, branch)) {
-    await addWorktree(repo, ["worktree", "add", dest, branch], branch);
+  const main = await resolveMainRef(repo);
+  const { base, existing } = await todayReviewBranches(repo, now);
+  const { resolveManagedWorktreePath } = create ? await import("../team-worktrees.mjs") : { resolveManagedWorktreePath: null };
+  const makeDest = (b) => wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, b);
+
+  // 1. Existing branch(es) from today
+  if (existing.length > 0) {
+    const todayB = existing[0];
+    const wt = await worktreeFor(repo, todayB);
+    const live = wt && fs.existsSync(wt) ? wt : null;
+    const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, expectedCommonDir: repoInfo.commonDirReal });
+
+    // Up to date with main, OR holds unmerged applied edits that must not vanish or be overwritten.
+    if (info.behindCount === 0 || info.hasAppliedEdits) {
+      if (live) {
+        const wtInfo = assertSafeRepo(live, { expectedCommonDir: repoInfo.commonDirReal });
+        if (create) assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, todayB);
+        return {
+          branch: todayB,
+          path: live,
+          created: false,
+          base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+          baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+          compareRef: todayB,
+          behindMain: info.behindCount,
+          hasAppliedEdits: info.hasAppliedEdits,
+          appliedFiles: info.appliedFiles,
+          staleMarks: [],
+          carryMarkCount: 0,
+          carriedMarks: 0,
+          sourceReviewBranch: todayB,
+        };
+      }
+      if (!create) {
+        return {
+          branch: todayB,
+          path: null,
+          created: false,
+          base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+          baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+          compareRef: info.hasAppliedEdits ? todayB : main,
+          behindMain: info.behindCount,
+          hasAppliedEdits: info.hasAppliedEdits,
+          appliedFiles: info.appliedFiles,
+          staleMarks: [],
+          carryMarkCount: 0,
+          carriedMarks: 0,
+          sourceReviewBranch: info.hasAppliedEdits ? todayB : null,
+        };
+      }
+      assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, todayB);
+      const dest = makeDest(todayB);
+      if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${todayB}; remove it or finish that session`, 409);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      await addWorktree(repo, ["worktree", "add", dest, todayB], todayB);
+      const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
+      assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, todayB);
+      return {
+        branch: todayB,
+        path: dest,
+        created: false,
+        base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+        baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+        compareRef: todayB,
+        behindMain: info.behindCount,
+        hasAppliedEdits: info.hasAppliedEdits,
+        appliedFiles: info.appliedFiles,
+        staleMarks: [],
+        carryMarkCount: 0,
+        carriedMarks: 0,
+        sourceReviewBranch: todayB,
+      };
+    }
+
+    // Today's branch is behind origin/<default> with NO applied edits: leave it untouched,
+    // compare reads with origin/<default>, and allocate a fresh sibling branch on writes.
+    const carrySource = info.openMarks > 0 ? info : null;
+    const freshBranch = nextTodayBranchName(base, existing);
+    if (!create) {
+      return {
+        branch: carrySource && live ? todayB : freshBranch,
+        path: carrySource ? live : null,
+        created: false,
+        base: main,
+        baseKind: carrySource ? "main-plus-carry" : "main",
+        compareRef: main,
+        behindMain: info.behindCount,
+        hasAppliedEdits: false,
+        appliedFiles: [],
+        staleMarks: carrySource ? info.staleMarks : [],
+        carryMarkCount: carrySource ? info.carryMarks.length : 0,
+        carriedMarks: 0,
+        sourceReviewBranch: carrySource ? todayB : null,
+      };
+    }
+    assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
+    const dest = makeDest(freshBranch);
+    if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
     const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
-    assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
-    return { branch, path: dest, created: false };
+    assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
+    const baseline = await baselinePack(dest, freshBranch, repoInfo.commonDirReal);
+    const carried = carrySource
+      ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
+      : { carriedMarks: 0, staleMarks: [] };
+    return {
+      branch: freshBranch,
+      path: dest,
+      created: true,
+      base: main,
+      baseKind: carrySource ? "main-plus-carry" : "main",
+      compareRef: freshBranch,
+      behindMain: 0,
+      hasAppliedEdits: false,
+      appliedFiles: [],
+      baseline,
+      carriedMarks: carried.carriedMarks,
+      carryMarkCount: carried.carriedMarks,
+      staleMarks: carried.staleMarks,
+      sourceReviewBranch: carrySource ? todayB : null,
+    };
   }
-  let base = main;
-  if (open) {
-    if (open.path) await commitIn(open.path, open.branch, { reason: "carried into the next day's review branch", expectedCommonDir: repoInfo.commonDirReal });
-    base = open.branch;
+
+  // 2. No branch from today yet: look for the newest review branch with real open work.
+  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal });
+  if (!create) {
+    if (!open) {
+      return {
+        branch: base, path: null, created: false, base: main, baseKind: "main", compareRef: main,
+        behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarkCount: 0,
+        carriedMarks: 0, sourceReviewBranch: null,
+      };
+    }
+    if (open.behindCount > 0 && !open.hasAppliedEdits) {
+      // Review page still sees open.path's marks; vault sees baseKind === "main-plus-carry" and compares with main.
+      return {
+        branch: open.path ? open.branch : base,
+        path: open.path,
+        created: false,
+        base: main,
+        baseKind: "main-plus-carry",
+        compareRef: main,
+        behindMain: open.behindCount,
+        hasAppliedEdits: false,
+        appliedFiles: [],
+        staleMarks: open.staleMarks,
+        carryMarkCount: open.carryMarks.length,
+        carriedMarks: 0,
+        sourceReviewBranch: open.branch,
+      };
+    }
+    // Open branch is either up to date with main OR has unmerged applied edits that must stay visible.
+    if (open.path) assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
+    return {
+      branch: open.path || open.hasAppliedEdits ? open.branch : base,
+      path: open.path,
+      created: false,
+      base: open.branch,
+      baseKind: open.behindCount > 0 && open.hasAppliedEdits ? "open-review-behind" : "open-review",
+      compareRef: open.branch,
+      behindMain: open.behindCount,
+      hasAppliedEdits: open.hasAppliedEdits,
+      appliedFiles: open.appliedFiles,
+      staleMarks: open.behindCount > 0 ? open.staleMarks : [],
+      carryMarkCount: open.behindCount > 0 ? open.carryMarks.length : 0,
+      carriedMarks: 0,
+      sourceReviewBranch: open.branch,
+    };
   }
-  await addWorktree(repo, ["worktree", "add", "-b", branch, dest, base], branch);
+
+  // Create today's new branch.
+  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, base);
+  const dest = makeDest(base);
+  if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${base}; remove it or finish that session`, 409);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+
+  const startFromMain = !open || (open.behindCount > 0 && !open.hasAppliedEdits);
+  const startRef = startFromMain ? main : open.branch;
+  await addWorktree(repo, ["worktree", "add", "-b", base, dest, startRef], base);
   const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
-  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
-  const baseline = await baselinePack(dest, branch, repoInfo.commonDirReal);
-  return { branch, path: dest, created: true, base, baseline };
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, base);
+  const baseline = await baselinePack(dest, base, repoInfo.commonDirReal);
+
+  let carried = { carriedMarks: 0, staleMarks: [] };
+  if (open) {
+    if (startFromMain) {
+      carried = await carryMarksOntoWorktree(dest, base, open, { expectedCommonDir: repoInfo.commonDirReal });
+    } else if (open.path && open.pending > 0) {
+      // Carry uncommitted marks from open.path onto the new branch without touching open.path.
+      const headSheet = await readSheetAtRef(repo, open.branch);
+      const liveSheet = (() => { try { return readSheet(open.path); } catch { return null; } })();
+      if (liveSheet != null) {
+        const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
+        const pendingAnalysis = analyzeReviewMarks(headSheet, liveSheet, destSheet);
+        if (pendingAnalysis.carryMarks.length || pendingAnalysis.staleMarks.length) {
+          carried = await carryMarksOntoWorktree(dest, base, {
+            branch: open.branch,
+            carryMarks: pendingAnalysis.carryMarks,
+            staleMarks: tagStaleMarks(pendingAnalysis.staleMarks, open.branch),
+          }, { expectedCommonDir: repoInfo.commonDirReal });
+        }
+      }
+    }
+  }
+
+  return {
+    branch: base,
+    path: dest,
+    created: true,
+    base: startRef,
+    baseKind: !open ? "main" : (startFromMain ? "main-plus-carry" : (open.behindCount > 0 ? "open-review-behind" : "open-review")),
+    compareRef: base,
+    behindMain: startFromMain ? 0 : (open?.behindCount ?? 0),
+    hasAppliedEdits: startFromMain ? false : Boolean(open?.hasAppliedEdits),
+    appliedFiles: startFromMain ? [] : (open?.appliedFiles ?? []),
+    baseline,
+    carriedMarks: carried.carriedMarks,
+    carryMarkCount: carried.carriedMarks,
+    staleMarks: carried.staleMarks,
+    sourceReviewBranch: open ? open.branch : null,
+  };
 }
 
 /**
- * The newest review branch still open: not yet merged into main, OR holding uncommitted marks in its worktree (a session
- * whose marks were never committed sits exactly at main's tip, so "is an ancestor of main" alone would strand them at
- * midnight). {branch, path|null} or null.
+ * The newest review branch that really still has open work: uncommitted marks, unmerged applied edits outside
+ * docs/review/, or net open marks vs its merge-base that are not already in origin/<default>.
+ * Branches whose marks are all cleared or already in main (and with no applied edits) count as finished.
  */
-async function newestOpenReview(repo, main) {
+async function newestOpenReview(repo, main, { expectedCommonDir = null } = {}) {
+  const mainSheet = await readSheetAtRef(repo, main);
   for (const b of await reviewBranches(repo)) {
     const p = await worktreeFor(repo, b);
     const live = p && fs.existsSync(p) ? p : null;
-    if (live && (await pendingRows(live)) > 0) return { branch: b, path: live };
-    if ((await runGit(repo, ["merge-base", "--is-ancestor", b, main])).ok) continue;
-    return { branch: b, path: live };
+    const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSheet, expectedCommonDir });
+    if (info.isOpen) return info;
   }
   return null;
 }
@@ -1362,8 +1953,20 @@ export async function recoverStagedTx(wt, gitDirReal) {
   return { recovered: true, action: "rolled-back", kind: tx.kind, files: scope };
 }
 
+/** Capture the current index tree SHA when any staged changes exist (L2: keep staged files staged on rollback). */
+export async function snapshotIndexTree(wt, preStatus = []) {
+  const hasStaged = preStatus.some(({ xy }) => xy && xy[0] !== " " && xy[0] !== "?" && xy[0] !== "!");
+  if (!hasStaged) return null;
+  const hasUnmerged = preStatus.some(({ xy }) => xy && (xy[0] === "U" || xy[1] === "U" || xy === "AA" || xy === "DD"));
+  if (hasUnmerged) return null;
+  const r = await runGit(wt, ["write-tree"]);
+  if (!r.ok) return null;
+  const sha = r.out.trim();
+  return SHA40_RE.test(sha) ? sha : null;
+}
+
 export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, opts = {}) {
-  const { preDeleted = new Set(), savedModes = new Map(), stagedOnly = null, cleanAtHead = new Set(), createdFiles = new Set() } = opts ?? {};
+  const { preDeleted = new Set(), savedModes = new Map(), stagedOnly = null, cleanAtHead = new Set(), createdFiles = new Set(), preIndexTree = null } = opts ?? {};
   if (Array.isArray(stagedOnly)) {
     const scope = [...new Set(stagedOnly)].filter(isSafeTxRelPath);
     if (scope.length) {
@@ -1384,18 +1987,25 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
     }
     return;
   }
+  const hasPreIndex = Boolean(preIndexTree && SHA40_RE.test(preIndexTree));
   const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
   if (curHead && headBefore && curHead !== headBefore) {
     await runGit(wt, ["reset", "--hard", "-q", headBefore]);
-  } else {
+  } else if (!hasPreIndex) {
     await runGit(wt, ["reset", "-q", "HEAD"]);
+  }
+  let indexRestored = false;
+  if (hasPreIndex) {
+    const rt = await runGit(wt, ["read-tree", preIndexTree]);
+    if (rt.ok) indexRestored = true;
+    else await runGit(wt, ["reset", "-q", "HEAD"]);
   }
   const dirty = await statusEntries(wt);
   const trackedToRestore = [];
   for (const { xy, file } of dirty) {
     if (xy === "??") {
       if (!preUntracked.has(file)) removeWorktreeEntryNoFollow(wt, file);
-    } else if (!preDeleted.has(file)) {
+    } else if (!preDeleted.has(file) && !savedBuffers.has(file) && !(indexRestored && xy[0] !== " " && xy[0] !== "?")) {
       trackedToRestore.push(file);
     }
   }
@@ -1433,9 +2043,10 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
     throw new MarkError("There are no ready edits to put into the game files.", 409);
   }
 
-  // Snapshot the worktree before any tool runs so rollback puts it back byte-for-byte, keeping uncommitted marks, deletes, and modes.
+  // Snapshot the worktree before any tool runs so rollback puts it back byte-for-byte, keeping uncommitted marks, staged files, deletes, and modes.
   const headBefore = await git(wt, ["rev-parse", "HEAD"]);
   const preStatus = await statusEntries(wt);
+  const preIndexTree = await snapshotIndexTree(wt, preStatus);
   const { preUntracked, preDeleted, preDirty, savedBuffers, savedModes } = snapshotWorktreeFiles(wt, preStatus, { extraFiles: [SHEET] });
   let txGitDir = null;
 
@@ -1499,7 +2110,7 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
       pending: await pendingRows(wt),
     };
   } catch (err) {
-    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, { preDeleted, savedModes });
+    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, { preDeleted, savedModes, preIndexTree });
     if (txGitDir) clearStagedTx(txGitDir);
     throw err;
   }
@@ -1555,6 +2166,8 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
         hasApplyTool: hasReviewTool(ses.path),
         applyableCount: countApplyable(sheetText),
         ...(ae ? { autoCommitError: ae } : {}),
+        ...(ses.staleMarks?.length ? { staleMarks: ses.staleMarks } : {}),
+        ...(ses.behindMain > 0 ? { behindMain: ses.behindMain } : {}),
       };
     }),
     set: (marks) => {
@@ -1582,6 +2195,8 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
           hasApplyTool: hasReviewTool(ses.path),
           applyableCount: countApplyable(res.text),
           created: ses.created, baseline: ses.baseline ?? null,
+          ...(ses.staleMarks?.length ? { staleMarks: ses.staleMarks } : {}),
+          ...(ses.carriedMarks ? { carriedMarks: ses.carriedMarks } : {}),
         };
       });
     },
@@ -1632,6 +2247,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
 
         const headBefore = await git(wt, ["rev-parse", "HEAD"]);
         const preStatus = await statusEntries(wt);
+        const preIndexTree = await snapshotIndexTree(wt, preStatus);
         const outerSnap = snapshotWorktreeFiles(wt, preStatus, { extraFiles: [SHEET] });
 
         try {
@@ -1693,6 +2309,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
           await rollbackWorktree(wt, headBefore, outerSnap.preUntracked, outerSnap.savedBuffers, {
             preDeleted: outerSnap.preDeleted,
             savedModes: outerSnap.savedModes,
+            preIndexTree,
           });
           throw err;
         }

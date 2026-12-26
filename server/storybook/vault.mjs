@@ -390,39 +390,114 @@ export function seedVaultBaseline(projectKey, sourceDir, { home, formatId = "exp
   };
 }
 
+function buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount }) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  if (compareKind === "open-review-behind") {
+    return `Unmerged review copy with applied edits (${plural(behindMain, "commit")} behind latest game)`;
+  }
+  if (compareKind === "open-review") {
+    return hasAppliedEdits ? "Latest game plus your review edits" : "Your current review copy";
+  }
+  if (compareKind === "main-plus-carry") {
+    const parts = [];
+    if (carryMarkCount > 0) parts.push(`carrying ${plural(carryMarkCount, "open mark")}`);
+    if (staleCount > 0) parts.push(`${staleCount} needing a look`);
+    return parts.length ? `Latest game (${parts.join(", ")} from an older review)` : "Latest game";
+  }
+  return "Latest game";
+}
+
 /**
- * Load the game's `docs/review/text_review.csv` from the active `storybook/review-*` branch
- * if one exists, otherwise from `origin/<default>`. Read-only.
+ * Load the game's `docs/review/text_review.csv` from `origin/<default>` (plus open carry-over info),
+ * or from the active `storybook/review-*` branch when it is up to date or holds unmerged applied edits. Read-only.
  */
 async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date() } = {}) {
-  if (!repoPath) return { branch: null, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false };
+  const empty = {
+    branch: null, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false,
+    fromWorktree: false, worktreePath: null, compareKind: "main", compareSummary: "Latest game",
+    behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarkCount: 0,
+    sourceReviewBranch: null,
+  };
+  if (!repoPath) return empty;
   const ses = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
-  if (ses.path) {
+  const staleMarks = Array.isArray(ses.staleMarks) ? ses.staleMarks : [];
+  const carryMarkCount = Number(ses.carryMarkCount ?? 0);
+  const behindMain = Number(ses.behindMain ?? 0);
+  const hasAppliedEdits = Boolean(ses.hasAppliedEdits);
+  const appliedFiles = Array.isArray(ses.appliedFiles) ? ses.appliedFiles : [];
+  const sourceReviewBranch = ses.sourceReviewBranch ?? null;
+  const useReviewBranch = ses.baseKind === "open-review" || ses.baseKind === "open-review-behind";
+
+  if (useReviewBranch && ses.path) {
     const sheetPath = path.join(ses.path, SHEET);
     if (fs.existsSync(sheetPath)) {
       const sheetText = fs.readFileSync(sheetPath, "utf8");
       const head = await git(ses.path, ["rev-parse", "HEAD"]);
-      return { branch: ses.branch, ref: ses.branch, sha: head, rowsById: indexSheetById(sheetText), sheetText, reviewExists: true };
+      const compareKind = ses.baseKind === "open-review-behind" ? "open-review-behind" : "open-review";
+      return {
+        branch: ses.branch, ref: ses.branch, sha: head, rowsById: indexSheetById(sheetText), sheetText,
+        reviewExists: true, fromWorktree: true, worktreePath: ses.path, compareKind,
+        compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
+        behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+      };
     }
   }
+  if (useReviewBranch && hasAppliedEdits && sourceReviewBranch) {
+    let sha = null;
+    try { sha = await resolveRef(repoPath, sourceReviewBranch); } catch { sha = null; }
+    if (sha) {
+      const sheetText = await gitReadFile(repoPath, sha, SHEET);
+      if (sheetText != null) {
+        const compareKind = ses.baseKind === "open-review-behind" ? "open-review-behind" : "open-review";
+        return {
+          branch: sourceReviewBranch, ref: sourceReviewBranch, sha, rowsById: indexSheetById(sheetText), sheetText,
+          reviewExists: true, fromWorktree: false, worktreePath: null, compareKind,
+          compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
+          behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+        };
+      }
+    }
+  }
+
   const def = await defaultBranch(repoPath);
   const ref = `origin/${def}`;
   let sha = null;
+  let actualRef = ref;
   try {
     sha = await resolveRef(repoPath, ref);
   } catch {
     // Fallback to local branch if there is no origin remote (e.g. standalone temp repo)
-    try { sha = await resolveRef(repoPath, def); } catch { sha = null; }
+    try { sha = await resolveRef(repoPath, def); actualRef = def; } catch { sha = null; }
   }
-  if (!sha) return { branch: ses.branch, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false };
+  const compareKind = ses.baseKind === "main-plus-carry" && (carryMarkCount > 0 || staleMarks.length > 0)
+    ? "main-plus-carry"
+    : "main";
+  if (!sha) {
+    return {
+      ...empty,
+      branch: ses.branch, compareKind,
+      compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits: false, carryMarkCount, staleCount: staleMarks.length }),
+      behindMain, staleMarks, carryMarkCount, sourceReviewBranch,
+    };
+  }
   const sheetText = await gitReadFile(repoPath, sha, SHEET);
   return {
     branch: ses.branch,
-    ref: sheetText != null ? ref : null,
+    ref: sheetText != null ? actualRef : null,
     sha,
     rowsById: sheetText != null ? indexSheetById(sheetText) : new Map(),
     sheetText,
     reviewExists: false,
+    fromWorktree: false,
+    worktreePath: null,
+    compareKind,
+    compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits: false, carryMarkCount, staleCount: staleMarks.length }),
+    behindMain,
+    hasAppliedEdits: false,
+    appliedFiles: [],
+    staleMarks,
+    carryMarkCount,
+    sourceReviewBranch,
   };
 }
 
@@ -942,6 +1017,13 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
       seen: [],
       branch: sheetInfo.branch,
       gameRef: sheetInfo.ref,
+      compareKind: sheetInfo.compareKind,
+      compareSummary: sheetInfo.compareSummary,
+      behindMain: sheetInfo.behindMain,
+      hasAppliedEdits: sheetInfo.hasAppliedEdits,
+      staleMarks: sheetInfo.staleMarks,
+      carryMarkCount: sheetInfo.carryMarkCount,
+      sourceReviewBranch: sheetInfo.sourceReviewBranch,
       inMainGame: false,
       lastApply: null,
     };
@@ -1011,6 +1093,13 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     branch: sheetInfo.branch,
     gameRef: sheetInfo.ref,
     gameSha: sheetInfo.sha,
+    compareKind: sheetInfo.compareKind,
+    compareSummary: sheetInfo.compareSummary,
+    behindMain: sheetInfo.behindMain,
+    hasAppliedEdits: sheetInfo.hasAppliedEdits,
+    staleMarks: sheetInfo.staleMarks,
+    carryMarkCount: sheetInfo.carryMarkCount,
+    sourceReviewBranch: sheetInfo.sourceReviewBranch,
     inMainGame: false,
     lastApply,
   };
@@ -1121,10 +1210,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
 
   // Preflight every selected row BEFORE creating a review worktree or writing text_review.csv,
   // so deterministic refusals leave the review branch untouched and say plainly what stopped Apply.
-  const preSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
-  const toolCheckDir = preSes.path || repoPath;
-  if (!hasReviewTool(toolCheckDir)) {
+  const toolAtSha = !sheetInfo.fromWorktree && sheetInfo.sha
+    ? (await runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${sheetInfo.sha}:tools/review_pack.py`])).ok
+    : false;
+  const hasTool = sheetInfo.fromWorktree && sheetInfo.worktreePath
+    ? hasReviewTool(sheetInfo.worktreePath)
+    : (toolAtSha || hasReviewTool(repoPath));
+  if (!hasTool) {
     throw new MarkError("This project does not have tools/review_pack.py. Nothing was recorded.", 409);
   }
 
@@ -1148,10 +1241,10 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     }
     let parsedJson = jsonCache.get(row.file);
     if (!parsedJson) {
-      if (preSes.path) {
+      if (sheetInfo.fromWorktree && sheetInfo.worktreePath) {
         let safe;
         try {
-          safe = assertSafeWorktreeFile(preSes.path, row.file);
+          safe = assertSafeWorktreeFile(sheetInfo.worktreePath, row.file);
         } catch (err) {
           if (err instanceof MarkError) parsedJson = { ok: false, reason: "target file is a symlink or escapes the review worktree" };
           else throw err;

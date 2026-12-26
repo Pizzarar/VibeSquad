@@ -90,6 +90,23 @@ export type VaultLastApply = {
   undoUnavailableReason?: string | null;
 };
 
+export type VaultStaleMark = {
+  key: string;
+  id: string;
+  file: string;
+  line: string;
+  data_path: string;
+  where_seen: string;
+  status: string;
+  note: string;
+  contracts: Record<string, string>;
+  rewrite: string;
+  oldText: string | null;
+  newText: string | null;
+  reason: "text-changed" | "row-missing" | "ambiguous";
+  sourceBranch?: string;
+};
+
 export type VaultStatus = {
   configured: boolean;
   project: string;
@@ -109,6 +126,14 @@ export type VaultStatus = {
   seen?: VaultSeenItem[];
   branch?: string | null;
   gameRef?: string | null;
+  gameSha?: string | null;
+  compareKind?: "main" | "main-plus-carry" | "open-review" | "open-review-behind";
+  compareSummary?: string | null;
+  behindMain?: number;
+  hasAppliedEdits?: boolean;
+  staleMarks?: VaultStaleMark[];
+  carryMarkCount?: number;
+  sourceReviewBranch?: string | null;
   inMainGame?: boolean;
   lastApply?: VaultLastApply | null;
 };
@@ -571,6 +596,7 @@ export function StorybookVault({
   const ready = useMemo(() => status?.ready ?? [], [status]);
   const conflicts = useMemo(() => status?.conflicts ?? [], [status]);
   const seen = useMemo(() => status?.seen ?? [], [status]);
+  const staleMarks = useMemo(() => status?.staleMarks ?? [], [status]);
 
   const selectedReadyIds = useMemo(
     () => ready.filter((item) => !unchecked.has(item.id)).map((item) => item.id),
@@ -595,7 +621,7 @@ export function StorybookVault({
 
   const totalToApply = selectedReadyIds.length + pickedApplyCount;
   const totalAvailable = ready.length + pickedApplyCount;
-  const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0;
+  const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0 || staleMarks.length > 0;
 
   const toggleReady = (id: string) => {
     updateUi((prev) => {
@@ -746,9 +772,10 @@ export function StorybookVault({
     }
     if (!status.reachable) return "Could not reach your vault right now.";
     const t = formatTime(status.lastReadAt);
-    if (t) return `Last read ${t}`;
-    return "Vault up to date";
+    const readPart = t ? `Last read ${t}` : "Vault up to date";
+    return status.compareSummary ? `${readPart} · Comparing with: ${status.compareSummary}` : readPart;
   })();
+  const subtitleTitle = status?.gameRef ? `Comparing with ${status.gameRef}` : undefined;
 
   const reviewBranch = status?.lastApply?.branch ?? status?.branch ?? null;
   const showUndo = Boolean(status?.lastApply?.canUndo);
@@ -773,7 +800,7 @@ export function StorybookVault({
         <header className="sb-vault-head">
           <div className="sb-vault-title-wrap">
             <h1 className="sb-vault-title">{name}</h1>
-            <p className="sb-vault-sub" data-testid="sb-vault-subtitle">{subtitle}</p>
+            <p className="sb-vault-sub" data-testid="sb-vault-subtitle" title={subtitleTitle}>{subtitle}</p>
           </div>
           <div className="sb-vault-head-actions">
             <button
@@ -1144,6 +1171,52 @@ export function StorybookVault({
                 })}
               </ul>
             )}
+          </section>
+        )}
+
+        {staleMarks.length > 0 && (
+          <section className="sb-vault-card" data-testid="sb-vault-group-stale-marks">
+            <div className="sb-vault-group-head-row">
+              <div className="sb-vault-group-head">
+                <span>Older marks needing a look</span>
+                <span className="sb-vault-group-meta">{staleMarks.length}</span>
+              </div>
+            </div>
+            <ul className="sb-vault-list">
+              {staleMarks.map((m) => {
+                const reasonLabel = m.reason === "text-changed"
+                  ? "line changed in the latest game"
+                  : m.reason === "ambiguous"
+                    ? "matches more than one line now"
+                    : "line no longer in the latest game";
+                const statusLabel = m.status === "OWNER-OK" ? "OK" : m.status === "NEEDS-REWRITE" ? "Redo" : m.status;
+                const contractNotes = Object.entries(m.contracts ?? {}).map(([k, v]) => `${k}: ${v}`).join("; ");
+                return (
+                  <li key={`${m.sourceBranch ?? "old"}:${m.key}`} className="sb-vault-row" data-testid="sb-vault-stale-mark-row">
+                    <div className="sb-vault-row-label">
+                      <span>{m.id || m.file}</span>
+                      <span className="sb-vault-row-tag">{statusLabel}</span>
+                      <span className="sb-vault-row-tag sb-vault-row-tag-warn">{reasonLabel}</span>
+                    </div>
+                    {m.oldText && m.newText ? (
+                      <VaultTextDiff oldText={m.oldText} newText={m.newText} />
+                    ) : (
+                      <>
+                        {m.oldText && <div className="sb-vault-old">{m.oldText}</div>}
+                        {m.newText && <div className="sb-vault-new">{m.newText}</div>}
+                      </>
+                    )}
+                    {m.rewrite && <div className="sb-vault-file">Saved rewrite: {m.rewrite}</div>}
+                    {(m.note || contractNotes) && (
+                      <div className="sb-vault-file">Note: {[m.note, contractNotes].filter(Boolean).join(" · ")}</div>
+                    )}
+                    <div className="sb-vault-file" title={m.sourceBranch ? `From ${m.sourceBranch}` : undefined}>
+                      {m.file}{m.line ? `:${m.line}` : ""}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
 

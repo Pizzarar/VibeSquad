@@ -1389,3 +1389,211 @@ test("two pages at once with CRLF and curly quotes commit cleanly in one apply c
   const relAfter = JSON.parse(git(work, "show", `${applied.branch}:data/trader_relations.json`));
   assert.match(relAfter.traders.bram.lines.wary, /hauling lamp oil/);
 });
+
+test("M1/L2: staged, untracked, and uncommitted-mark files survive failed Apply and commit failure (staged stays staged)", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const payloadFor = (st, ids) => ({
+    ids,
+    expected: Object.fromEntries(ids.map((id) => {
+      const r = st.ready.find((x) => x.id === id);
+      return [id, { beforeHash: r.beforeHash, afterHash: r.afterHash }];
+    })),
+  });
+
+  // 1. Failing git commit rolls back Apply while preserving staged (still staged!), untracked, and uncommitted marks.
+  // Note: runGit forces core.hooksPath=/dev/null for security, so repo pre-commit hooks never run;
+  // simulate a failing commit directly via a test-local git shim on PATH that rejects `commit`.
+  const baseDir = path.join(tmp, "m1-hook-base");
+  const liveDir = path.join(tmp, "m1-hook-live");
+  const home = path.join(tmp, "m1-hook-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "m1-hook-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit blocked by commit failure."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+
+  // Create today's review worktree with pre-existing staged file, untracked file, and uncommitted mark on bram.wary.
+  const marks = (await import("../server/storybook/marks.mjs")).marksFor(work, { autoCommitMs: 0, allowedGitRoots: [tmp] });
+  const waryTarget = {
+    file: "data/trader_relations.json",
+    data_path: JSON.stringify(["traders", "bram", "lines", "wary"]),
+    where_seen: "",
+    line: "4",
+    seen: "'Saw you hauling lamp oil for the clerk.'",
+  };
+  await marks.set([{ target: waryTarget, action: "redo", note: "uncommitted mark" }]);
+  const wtList = git(work, "worktree", "list", "--porcelain");
+  const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+  assert.ok(wt);
+  const headBefore = git(wt, "rev-parse", "HEAD").trim();
+  const origQl = fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8");
+  fs.writeFileSync(path.join(wt, "staged-note.txt"), "keep staged\n");
+  git(wt, "add", "staged-note.txt");
+  fs.writeFileSync(path.join(wt, "untracked-note.txt"), "keep untracked\n");
+  const origCsv = fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8");
+
+  // Trigger a genuine `git commit` failure inside applyIn (without touching PATH or hooks):
+  // runGit intentionally sets core.hooksPath=/dev/null so repo pre-commit hooks never run;
+  // clearing user.name/user.email + env author identity makes `git commit` fail right after `git add`.
+  const origEnv = {
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME,
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL,
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME,
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL,
+    USER: process.env.USER,
+    LOGNAME: process.env.LOGNAME,
+  };
+  const tryGit = (cwd, ...args) => {
+    try { return git(cwd, ...args).trim(); } catch { return null; }
+  };
+  const savedName = tryGit(wt, "config", "--local", "user.name");
+  const savedEmail = tryGit(wt, "config", "--local", "user.email");
+  tryGit(wt, "config", "--local", "--unset-all", "user.name");
+  tryGit(wt, "config", "--local", "--unset-all", "user.email");
+  // Set GIT_AUTHOR_NAME="" / GIT_COMMITTER_NAME="" via empty string and HOME to empty dir so global config cannot supply identity.
+  const emptyHome = path.join(tmp, "m1-empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const savedHome = process.env.HOME;
+
+  try {
+    process.env.HOME = emptyHome;
+    process.env.GIT_AUTHOR_NAME = "";
+    process.env.GIT_AUTHOR_EMAIL = "";
+    process.env.GIT_COMMITTER_NAME = "";
+    process.env.GIT_COMMITTER_EMAIL = "";
+    process.env.USER = "";
+    process.env.LOGNAME = "";
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status >= 400 && /git commit failed|empty ident/i.test(err.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), headBefore, "HEAD unchanged after commit failure");
+    assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), origQl, "game data rolled back");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv, "uncommitted mark kept");
+    assert.equal(fs.readFileSync(path.join(wt, "untracked-note.txt"), "utf8"), "keep untracked\n", "untracked file kept");
+    assert.equal(git(wt, "show", ":staged-note.txt").trim(), "keep staged", "staged file stays staged after rollback (L2)");
+    assert.equal(fs.readFileSync(path.join(wt, "staged-note.txt"), "utf8"), "keep staged\n", "staged file content intact");
+  } finally {
+    process.env.HOME = savedHome;
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (savedName !== null) git(wt, "config", "--local", "user.name", savedName);
+    if (savedEmail !== null) git(wt, "config", "--local", "user.email", savedEmail);
+  }
+});
+
+test("M1: Undo works for an Apply saved by the older two-commit version", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m1-old-undo-base");
+  const home = path.join(tmp, "m1-old-undo-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "m1-old-undo-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const now = new Date("2026-12-26T12:00:00Z");
+  const branch = "storybook/review-2026-12-26";
+  const wtRoot = path.join(tmp, "m1-old-undo-wt");
+  const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  git(work, "worktree", "add", "-b", branch, wt, "origin/main");
+
+  // Simulate older two-commit Apply: commit 1 = mark sheet, commit 2 = applied JSON edit.
+  const beforeHead = git(wt, "rev-parse", "HEAD").trim();
+  const csvPath = path.join(wt, "docs/review/text_review.csv");
+  const origCsv = fs.readFileSync(csvPath, "utf8");
+  fs.writeFileSync(csvPath, origCsv.replace(",DRAFT,Bram,,", ",OWNER-OK,Bram,,"));
+  git(wt, "add", "docs/review/text_review.csv");
+  git(wt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old commit 1: mark");
+
+  const qlPath = path.join(wt, "data/questlines.json");
+  const origQl = fs.readFileSync(qlPath, "utf8");
+  fs.writeFileSync(qlPath, origQl.replace("Bring thirty coils of dry salt rope to the slipway.", "Old two-commit apply."));
+  git(wt, "add", "data/questlines.json");
+  git(wt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old commit 2: apply");
+  const afterHead = git(wt, "rev-parse", "HEAD").trim();
+
+  // Save legacy vault-state.json lastApply pointing across both commits.
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  state.lastApply = {
+    branch, beforeHead, afterHead, committed: afterHead, appliedCount: 1,
+    files: ["data/questlines.json"], appliedIds: ["bram_1"], at: now.toISOString(), undoneAt: null,
+  };
+  fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+
+  const undone = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now });
+  assert.equal(undone.ok, true);
+  assert.equal(fs.readFileSync(qlPath, "utf8"), origQl, "two-commit apply game file restored");
+  assert.equal(fs.readFileSync(csvPath, "utf8"), origCsv, "two-commit apply sheet restored");
+});
+
+test("vault-fresh-base: finished old review branch produces no false three_way warnings; Apply, Undo, and Apply again land on fresh main", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "vfb-base");
+  const liveDir = path.join(tmp, "vfb-live");
+  const home = path.join(tmp, "vfb-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "vfb-repo"));
+
+  // Create old finished review branch with stale text (mark added then cleared).
+  const oldBranch = "storybook/review-2026-11-27";
+  const oldWt = path.join(tmp, "vfb-old-wt");
+  git(work, "worktree", "add", "-b", oldBranch, oldWt, "origin/main");
+  const oldCsvPath = path.join(oldWt, "docs/review/text_review.csv");
+  const oldOrigCsv = fs.readFileSync(oldCsvPath, "utf8");
+  fs.writeFileSync(oldCsvPath, oldOrigCsv.replace("Bring thirty coils of dry salt rope to the slipway.", "Month-old line."));
+  git(oldWt, "add", "docs/review/text_review.csv");
+  git(oldWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old stale baseline");
+  const oldHead = git(oldWt, "rev-parse", "HEAD").trim();
+
+  // Move origin/main ahead on an unrelated file.
+  fs.writeFileSync(path.join(work, "README.md"), "fresh main\n");
+  git(work, "add", "README.md");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fresh main");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh vault edit."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" }, now: new Date("2026-12-26T12:00:00Z") };
+
+  // No false three_way conflict! Compares with origin/main.
+  const st0 = await getVaultStatus("harbor", o);
+  assert.equal(st0.conflicts.length, 0, "no false both-sides-changed warning from stale finished branch");
+  assert.equal(st0.ready.length, 1);
+  assert.equal(st0.gameRef, "origin/main");
+  assert.match(st0.compareSummary, /Latest game/);
+
+  const payload = (st) => ({
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  });
+
+  // Apply -> Undo -> Apply again.
+  const app1 = await applyVaultChanges("harbor", payload(st0), o);
+  assert.equal(app1.ok, true);
+  assert.equal(app1.branch, "storybook/review-2026-12-26");
+  assert.equal(git(work, "rev-parse", oldBranch).trim(), oldHead, "old review branch untouched");
+
+  const undo1 = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: o.now });
+  assert.equal(undo1.ok, true);
+
+  const st1 = await getVaultStatus("harbor", o);
+  assert.equal(st1.conflicts.length, 0);
+  assert.equal(st1.ready.length, 1);
+  const app2 = await applyVaultChanges("harbor", payload(st1), o);
+  assert.equal(app2.ok, true);
+  const finalQl = JSON.parse(git(work, "show", `${app2.branch}:data/questlines.json`));
+  assert.equal(finalQl.questlines.bram.steps[0].story, "Fresh vault edit.");
+});

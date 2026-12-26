@@ -8,8 +8,9 @@ import {
   pyRow, csvSafe, csvUnsafe, textHash, splitRecords, toObj, findRecord, parseNote, joinNote, markRow, applyMarks,
   listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, reviewPack, buildSafePythonEnv,
   rollbackWorktree, assertNoGitRedirections, assertSupportedRefFormat, readSheet,
-  parseNulPaths, pendingRows, snapshotWorktreeFiles, statusEntries,
+  parseNulPaths, pendingRows, snapshotWorktreeFiles, statusEntries, snapshotIndexTree,
   writeStagedTx, recoverStagedTx, STAGED_TX_FILE,
+  analyzeReviewMarks, applyCarriedMarks, ensureSession,
 } from "../server/storybook/marks.mjs";
 import { runGit, fetchRepo } from "../server/storybook/git-read.mjs";
 import { scrubPaths } from "../server/storybook/api.mjs";
@@ -1723,5 +1724,230 @@ test("idea-3802: commitIn rollback refuses to write or chmod through a live or d
   } finally {
     fake.cleanup();
     fs.rmSync(outsideBase, { recursive: true, force: true });
+  }
+}));
+
+test("vault-fresh-base: finished old review branch (marks cleared, behind main) is skipped; new branch starts from origin/main", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    // Day 1: create review branch, add a mark, commit, then clear it and commit.
+    const api1 = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api1.set([{ target: WARY, action: "redo", note: "temp" }]);
+    await api1.commit();
+    await api1.set([{ target: WARY, action: "clear" }]);
+    await api1.commit();
+    const oldHead = git(fake.clone, "rev-parse", "storybook/review-2026-11-27");
+
+    // Advance origin/main so the old review branch is behind.
+    const updatedSheet = FILES[SHEET].replace("Doc frowns.", "Doc leans back.");
+    const updatedRel = FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc leans back.");
+    fs.writeFileSync(path.join(fake.origin, SHEET), updatedSheet, "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), updatedRel, "utf8");
+    git(fake.origin, "add", SHEET, "data/trader_relations.json");
+    git(fake.origin, "commit", "-q", "-m", "main moved ahead");
+    git(fake.clone, "fetch", "-q", "origin");
+    const mainHead = git(fake.clone, "rev-parse", "origin/main");
+
+    // Day 2 read: finished old branch ignored, compares with origin/main.
+    const readSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.equal(readSes.baseKind, "main");
+    assert.equal(readSes.path, null);
+    assert.equal(readSes.staleMarks.length, 0);
+
+    // Day 2 create: branches from origin/main; old branch untouched.
+    const createSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: true, managedPath: mp });
+    assert.equal(createSes.branch, "storybook/review-2026-12-26");
+    assert.equal(createSes.base, "origin/main");
+    assert.equal(git(createSes.path, "rev-parse", "HEAD"), mainHead);
+    assert.equal(git(fake.clone, "rev-parse", "storybook/review-2026-11-27"), oldHead, "old review branch never rewritten");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("vault-fresh-base: open marks carry over by row key; changed/missing lines surface as staleMarks without overwriting", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    // Day 1: mark BIO (will stay unchanged in main) and WARY (text will change in main).
+    const api1 = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api1.set([
+      { target: BIO, action: "ok" },
+      { target: WARY, action: "redo", note: "make warmer" },
+    ]);
+    await api1.commit();
+    const oldHead = git(fake.clone, "rev-parse", "storybook/review-2026-11-27");
+
+    // Advance origin/main: change WARY text only; BIO stays identical.
+    const updatedSheet = FILES[SHEET].replace("Doc frowns.", "Doc checks the ledger.");
+    fs.writeFileSync(path.join(fake.origin, SHEET), updatedSheet, "utf8");
+    fs.writeFileSync(
+      path.join(fake.origin, "data/trader_relations.json"),
+      FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc checks the ledger."),
+      "utf8",
+    );
+    git(fake.origin, "add", SHEET, "data/trader_relations.json");
+    git(fake.origin, "commit", "-q", "-m", "main edits doc wary line");
+    git(fake.clone, "fetch", "-q", "origin");
+    const mainHead = git(fake.clone, "rev-parse", "origin/main");
+
+    // Read side: Review page still sees old branch path; vault sees baseKind === "main-plus-carry".
+    const readSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.equal(readSes.baseKind, "main-plus-carry");
+    assert.equal(readSes.carryMarkCount, 1);
+    assert.equal(readSes.staleMarks.length, 1);
+    assert.equal(readSes.staleMarks[0].reason, "text-changed");
+    assert.equal(readSes.staleMarks[0].note, "make warmer");
+    assert.equal(readSes.staleMarks[0].newText, "Doc checks the ledger.");
+
+    // Create side: starts from origin/main, carries BIO, leaves WARY untouched with newer text, old branch untouched.
+    const createSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: true, managedPath: mp });
+    assert.equal(createSes.branch, "storybook/review-2026-12-26");
+    assert.equal(createSes.base, "origin/main");
+    assert.equal(createSes.carriedMarks, 1);
+    assert.equal(createSes.staleMarks.length, 1);
+    assert.equal(git(createSes.path, "merge-base", "HEAD", "origin/main"), mainHead);
+    const newMarks = listMarks(readSheet(createSes.path));
+    assert.ok(newMarks.some((m) => m.file === "data/squad.json" && m.status === "OWNER-OK"), "matching mark carried over");
+    assert.ok(!newMarks.some((m) => m.file === "data/trader_relations.json" && m.note === "make warmer"), "changed row not overwritten by stale mark");
+    assert.equal(git(fake.clone, "rev-parse", "storybook/review-2026-11-27"), oldHead, "old branch never modified");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("vault-fresh-base: unmerged review branch with applied edits is preserved (never vanishes or overwritten)", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    // Day 1: commit an applied edit outside docs/review/ on the review branch.
+    const wt1 = path.join(wtRoot, "storybook-review-2026-11-27");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-11-27", wt1, "origin/main");
+    const editedSquad = FILES["data/squad.json"].replace("A former paramedic.", "A retired field medic.");
+    fs.writeFileSync(path.join(wt1, "data/squad.json"), editedSquad, "utf8");
+    git(wt1, "add", "data/squad.json");
+    git(wt1, "commit", "-q", "-m", "applied squad bio edit");
+
+    // Advance origin/main on a different file.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "updated\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "main moved");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // Read side preserves the branch with applied edits.
+    const readSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.equal(readSes.baseKind, "open-review-behind");
+    assert.equal(readSes.hasAppliedEdits, true);
+    assert.equal(readSes.branch, "storybook/review-2026-11-27");
+    assert.deepEqual(readSes.appliedFiles, ["data/squad.json"]);
+
+    // Create side bases Day 2 on the branch holding the applied edit so it never vanishes.
+    const createSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: true, managedPath: mp });
+    assert.equal(createSes.branch, "storybook/review-2026-12-26");
+    assert.equal(createSes.base, "storybook/review-2026-11-27");
+    assert.ok(fs.readFileSync(path.join(createSes.path, "data/squad.json"), "utf8").includes("A retired field medic."));
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("vault-fresh-base: same-day review branch behind main (no applied edits) allocates fresh -r02 sibling and keeps old branch intact", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T10:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api.set([{ target: BIO, action: "ok" }]);
+    await api.commit();
+    const oldHead = git(fake.clone, "rev-parse", "storybook/review-2026-12-26");
+
+    // Main advances later the same day.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "afternoon main\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "main afternoon commit");
+    git(fake.clone, "fetch", "-q", "origin");
+    const mainHead = git(fake.clone, "rev-parse", "origin/main");
+
+    // Next session today allocates -r02 from fresh origin/main, carries BIO, leaves original branch untouched.
+    const readSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T15:00:00Z"), create: false, managedPath: mp });
+    assert.equal(readSes.baseKind, "main-plus-carry");
+    assert.equal(readSes.carryMarkCount, 1);
+
+    const createSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T15:00:00Z"), create: true, managedPath: mp });
+    assert.equal(createSes.branch, "storybook/review-2026-12-26-r02");
+    assert.equal(createSes.carriedMarks, 1);
+    assert.equal(git(createSes.path, "merge-base", "HEAD", "origin/main"), mainHead);
+    assert.equal(git(fake.clone, "rev-parse", "storybook/review-2026-12-26"), oldHead, "same-day old branch never deleted/reset/rewritten");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("vault-fresh-base: analyzeReviewMarks / applyCarriedMarks handle missing and ambiguous rows", () => {
+  const rev = applyMarks(SHEET_TEXT, [
+    { target: T.armory, action: "ok" },
+    { target: T.wary, action: "redo", note: "check tone" },
+  ]).text;
+  const main = SHEET_TEXT.replace("Doc frowns.", "Doc stares.").replace(/Screen: Armory[^\n]*\n/, "");
+  const a = analyzeReviewMarks(SHEET_TEXT, rev, main);
+  assert.equal(a.carryMarks.length, 0);
+  assert.equal(a.staleMarks.length, 2);
+  assert.deepEqual(a.staleMarks.map((m) => m.reason).sort(), ["row-missing", "text-changed"]);
+  const res = applyCarriedMarks(SHEET_TEXT, [
+    { key: "d\u0000missing.json\u0000[\"x\"]", id: "x", file: "missing.json", revHash: "0".repeat(64), mark: { status: "OWNER-OK", owner_note: "", owner_rewrite: "", reviewed_hash: "" } },
+  ]);
+  assert.equal(res.appliedCount, 0);
+  assert.equal(res.skipped[0].reason, "row-missing");
+});
+
+test("L2: rollbackWorktree keeps staged files staged while restoring working-tree bytes and modes", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  try {
+    const wt = fake.clone;
+    fs.writeFileSync(path.join(wt, "tracked.txt"), "base\n");
+    fs.writeFileSync(path.join(wt, "partial.txt"), "base\n");
+    git(wt, "add", "tracked.txt", "partial.txt");
+    git(wt, "commit", "-q", "-m", "seed staged test");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+
+    // Pre-existing: staged new file, staged modified file (with extra unstaged edit), untracked file.
+    fs.writeFileSync(path.join(wt, "staged-new.txt"), "new staged\n");
+    git(wt, "add", "staged-new.txt");
+    fs.writeFileSync(path.join(wt, "partial.txt"), "staged v1\n");
+    git(wt, "add", "partial.txt");
+    fs.writeFileSync(path.join(wt, "partial.txt"), "working v2\n");
+    fs.writeFileSync(path.join(wt, "untracked.txt"), "keep me\n");
+
+    const preStatus = await statusEntries(wt);
+    const preIndexTree = await snapshotIndexTree(wt, preStatus);
+    assert.ok(preIndexTree, "preIndexTree captured");
+    const snap = snapshotWorktreeFiles(wt, preStatus);
+
+    // Simulate failed mutation that modifies tracked.txt, stages it, adds a junk file, and commits.
+    fs.writeFileSync(path.join(wt, "tracked.txt"), "clobbered\n");
+    fs.writeFileSync(path.join(wt, "junk.txt"), "remove me\n");
+    git(wt, "add", "tracked.txt", "junk.txt");
+    git(wt, "commit", "-q", "-m", "failed commit");
+
+    await rollbackWorktree(wt, headBefore, snap.preUntracked, snap.savedBuffers, {
+      preDeleted: snap.preDeleted,
+      savedModes: snap.savedModes,
+      preIndexTree,
+    });
+
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore, "HEAD rolled back");
+    assert.equal(fs.readFileSync(path.join(wt, "tracked.txt"), "utf8"), "base\n", "clobbered file restored");
+    assert.equal(fs.existsSync(path.join(wt, "junk.txt")), false, "junk file removed");
+    assert.equal(fs.readFileSync(path.join(wt, "untracked.txt"), "utf8"), "keep me\n", "pre-existing untracked kept");
+    assert.equal(git(wt, "show", ":staged-new.txt"), "new staged", "staged-new stays staged");
+    assert.equal(git(wt, "show", ":partial.txt"), "staged v1", "partial stays staged at v1");
+    assert.equal(fs.readFileSync(path.join(wt, "partial.txt"), "utf8"), "working v2\n", "partial working tree restored to v2");
+  } finally {
+    fake.cleanup();
   }
 }));
