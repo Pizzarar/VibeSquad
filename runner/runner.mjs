@@ -3597,8 +3597,25 @@ export class Runner {
 
   // Archive keeps the agent revivable (unarchive + send): an idle parkable agent is parked first, a running one gets a
   // cancel and parks as soon as its turn ends. kill() (which logs an exit) is only for agents that can't park.
-  archive(id) {
+  // Conditional archive (`ifTurns` / `ifLastSeq`): verified synchronously against the fold, queue, pending inputs, and live
+  // inflight count before touching queues, live handles, labels, or log. Returns `{ applied: false }` if state moved or a
+  // prompt/turn is active/queued (or if already archived); otherwise marks `vs.auto-archived=1` (when `autoArchived: true`),
+  // archives, and returns `{ applied: true }`.
+  archive(id, { ifTurns, ifLastSeq, autoArchived } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
+    const guarded = ifTurns !== undefined || ifLastSeq !== undefined;
+    if (ifTurns !== undefined && !(Number.isSafeInteger(ifTurns) && ifTurns >= 0)) throw new Error('ifTurns must be a non-negative integer');
+    if (ifLastSeq !== undefined && !(Number.isSafeInteger(ifLastSeq) && ifLastSeq >= 0)) throw new Error('ifLastSeq must be a non-negative integer');
+    if (autoArchived !== undefined && typeof autoArchived !== 'boolean') throw new Error('autoArchived must be a boolean');
+    if (guarded) {
+      const fold = this._fold(id);
+      if (fold?.archivedAt) return { applied: false };
+      if (ifTurns !== undefined && (fold?.turns ?? 0) !== ifTurns) return { applied: false };
+      if (ifLastSeq !== undefined && (fold?.lastSeq ?? null) !== ifLastSeq) return { applied: false };
+      if (this.queue.some((j) => j.id === id) || (fold?.pending?.length ?? 0) > 0 || (this.live.get(id)?.inflight ?? 0) > 0) {
+        return { applied: false };
+      }
+    }
     for (const j of this.queue) if (j.id === id) this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
     this.queue = this.queue.filter((j) => j.id !== id); // an archived agent's waiting prompts are dropped
     // idea-869: so are the inputs no job of this runner carries (owed `own` inputs a restart left behind a cut turn, a queued
@@ -3622,12 +3639,16 @@ export class Runner {
     this._clearBgWake(id);
     this._bgWakeGen.set(id, (this._bgWakeGen.get(id) ?? 0) + 1); // invalidate pending forced-park wakes even after unarchive (without touching _startGen used by _reapAfterEnd)
     this._revivedRetired?.delete(id);
+    if (autoArchived === true) {
+      this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
+    }
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
     try { seat = isSeatTranscript(this._fold(id)?.meta); } catch { /* unreadable log: nothing to scrub */ }
     if (seat) this.scrubSeatTranscript(id);
     this._pump();
+    return { applied: true };
   }
 
   // @Dra M3b fix2 H1: retention for a mock seat (owner-only transcript, runner/seat-transcript.mjs). Its server dispatcher

@@ -143,6 +143,7 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
     // idea-2821: token-flag clears are a runner compare-and-clear (labels-if); a backend without it gets none (the plugin logs and skips).
     ...(typeof backend.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => backend.updateLabelsIf(id, op) } : {}),
     archiveAgent: (id) => backend.archiveAgent(id),
+    ...(typeof backend.archiveAgentIf === "function" ? { archiveAgentIf: (id, opts) => backend.archiveAgentIf(id, opts) } : {}),
     refuseAgent: async (id) => {
       await backend.cancelAgent(id).catch(() => {});
       await backend.archiveAgent(id);
