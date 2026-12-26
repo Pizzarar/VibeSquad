@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { automaticRung, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { automaticRung, capBlocksModel, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { availableSpawnModel, normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
@@ -98,7 +98,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
     if (scopedRole === "lead" && opts.leadDefault === true && rung?.model && rung === DEFAULT_STAKES_LADDER[family]?.[s]) {
       const head = roleRungs(family, "top", "lead", DEFAULT_TIER_LADDER[family]?.top, {
         stakes: s, ...(opts.routingModes ? { routingModes: opts.routingModes } : {}),
-        selectModel: (m, e) => (availableSpawnModel(family, m, e) === null ? null : m),
+        selectModel: (m, e) => (opts.caps?.some(c => capBlocksModel(c, m, family)) || availableSpawnModel(family, m, e) === null ? null : m),
       })[0];
       if (head?.model && head.model !== rung.model) rung = { ...rung, model: head.model };
     }

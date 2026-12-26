@@ -16,7 +16,7 @@
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, isModelCap, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { CROSS_LABEL, isReviewerAgent, parseCrossStamp } from "./verdict.mjs";
 import { isGitWriteLongOption } from "../runner/git-guard.mjs";
@@ -1141,7 +1141,7 @@ function capRouteFamilies(caps) {
   const out = new Set();
   for (const c of list) {
     const raw = clean(String(c ?? "")).toLowerCase();
-    if (!raw) continue;
+    if (!raw || isModelCap(raw)) continue;
     out.add(capAliasRoute(raw) || normalizeProviderFamily(raw) || raw);
   }
   return out;

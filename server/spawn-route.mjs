@@ -25,7 +25,7 @@ export async function assertStudioSpawnLocked(opts) {
   return gate.workId;
 }
 
-import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage } from "./provider-failover.mjs";
+import { availableSpawnModel, availableCheapModel, isModelCapUsage } from "./provider-failover.mjs";
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
@@ -44,7 +44,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isModelCap, capBlocksModel, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -159,11 +159,14 @@ export function lifecycleRoleOf(key) {
 // participate in hard caps even when they have no automatic rung.
 export function quotaSnapshot(usageList, extra = [], opts = {}) {
   const automatic = new Set(poolIds(extra, "automatic"));
-  const caps = Array.isArray(usageList) ? usageList.filter(isCheapModelCapUsage).map(entry => entry.id) : [];
+  const caps = [
+    ...(Array.isArray(usageList) ? usageList.filter(isModelCapUsage).map(entry => entry.id) : []),
+    ...extra.filter(isModelCap),
+  ];
   const unknown = [], softCaps = {}, quota = {};
   const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
-  for (const pool of poolIds(extra.filter(key => !isCheapModelCap(key)))) {
+  for (const pool of poolIds(extra.filter(key => !isModelCap(key)))) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
     // Unknown usage can block the automatic walk, but cannot establish a hard
@@ -178,7 +181,7 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   return { caps, softCaps, unknown, quota };
 }
 
-export const cappedFamilies = (...args) => quotaSnapshot(...args).caps.filter(key => !isCheapModelCap(key));
+export const cappedFamilies = (...args) => quotaSnapshot(...args).caps.filter(key => !isModelCap(key));
 export const softCappedFamilies = (...args) => quotaSnapshot(...args).softCaps;
 export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
 
@@ -292,7 +295,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const reviewDisabled = availability?.unavailable ?? disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
-  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => !isCheapModelCap(c) && routeProviderFamily(c) === fam)));
+  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => !isModelCap(c) && routeProviderFamily(c) === fam)));
   const preferSoftCapped = Boolean(
     fam && !isInterruptibleWork({ stakes, kind, role: found0.key }) && softList.some((c) => routeProviderFamily(c) === fam),
   );
@@ -403,7 +406,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       }
       route = earlyPairRoute;
     } else {
-      return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
+      return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route?.spill?.nextResetAt ?? null }) };
     }
   }
   let explicitCapped = false;
@@ -427,7 +430,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       } else {
         // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
         const walk = resolveRoute(base, routeOptions);
-        if (walk?.provider && !walk.capped && (walk.provider !== route.provider || isCheapModelCap(ovModel) && walk.model !== route.model)) {
+        if (walk?.provider && !walk.capped && (walk.provider !== route.provider || isModelCap(ovModel) && walk.model !== route.model)) {
           route = ovModel && ovModelFam === walk.provider && walk.provider !== route.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
           applied.hopped = true;
           explicitCapped = true;
@@ -511,7 +514,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     return { profile: null, route: route.provider ? route : null, explicitCapped, override: applied, reviewWaits };
   }
   if (route.capped && !applied?.refused) {
-    return { profile: null, route, explicitCapped, override: applied, refusal: spillRefusal(found.key, route.spill?.exclusions ?? {}) };
+    return { profile: null, route, explicitCapped, override: applied, refusal: spillRefusal(found.key, route.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route.spill?.nextResetAt ?? null }) };
   }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
@@ -522,6 +525,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   // route landed on claude without a caller override or model pin; the model is registry-active, advertised, and not auto-disabled.
   const spatialModel = SPATIAL_ROLE_MODELS[found.key];
   if (spatialModel && !applied && !explicit && !explicitModel && route.provider === routeProviderFamily(spatialModel) && !route.capped && route.model !== spatialModel
+    && !capList.some((c) => capBlocksModel(c, spatialModel, route.provider))
     && !(isReviewRole(found.key) && reviewModelRequiresTierA(spatialModel, stakes)) // r1 M1: a Review that 5.6 would refuse (Tier A-only line) keeps its eligible route
     && registryRow(spatialModel)?.status === "active" && !isModelAutoDisabled(route.provider, spatialModel, base) && availableSpawnModel(route.provider, spatialModel, "high", advertisedModels) !== null) {
     route = { ...route, model: spatialModel, effort: "high", spatialPin: true };
@@ -530,6 +534,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   // pin. Normal stakes only (tierA Implement is the fu3 trial arm), claude route, no caller model/override, not capped.
   const uiModel = UI_PHASE_ROLE_MODELS[found.key];
   if (uiModel && uiPhase === true && normalizeStakes(stakes) === "normal" && !applied && !explicit && !explicitModel && route.provider === routeProviderFamily(uiModel) && !route.capped && route.model !== uiModel
+    && !capList.some((c) => capBlocksModel(c, uiModel, route.provider))
     && registryRow(uiModel)?.status === "active" && !isModelAutoDisabled(route.provider, uiModel, base) && availableSpawnModel(route.provider, uiModel, "high", advertisedModels) !== null) {
     route = { ...route, model: uiModel, effort: "high", spatialPin: true };
   }
@@ -640,7 +645,7 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     writerModels: data.models ?? [],
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
-    caps: caps.filter(c => !isCheapModelCap(c)),
+    caps: caps.filter(c => !isModelCap(c)),
     disabled: base.reviewDisabled,
     stakes,
     // idea-3379/3369: judge "every independent family is capped" for this role on the live ladder and routing modes.

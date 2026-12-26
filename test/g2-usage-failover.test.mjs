@@ -31,11 +31,11 @@ const row = (provider, usedPct, { window = "5h", ageMs = 2 * MIN, resetInMs = 3 
   checkedAt: iso(NOW - (checkedAgeMs ?? ageMs)),
 });
 const usage = (rows) => usageFromLimits(rows, { now: NOW });
-const leadFo = (u) => resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, u);
+const leadFo = (u) => resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, u, { now: NOW });
 
 test("G2: fresh claude 5h >= 95% fails Lead - Claude over to Lead - Codex", () => {
   const u = usage([row("claude", 96), row("antigravity-cli", 12)]);
-  assert.equal(isProviderOverQuota("claude", u).overQuota, true);
+  assert.equal(isProviderOverQuota("claude", u, undefined, { now: NOW }).overQuota, true);
   const fo = leadFo(u);
   assert.equal(fo.failedOver, true);
   assert.equal(fo.profile.name, "Lead - Codex");
@@ -49,7 +49,7 @@ test("G2: claude under soft (69%) does not fail over; 94% is under hard (95%) an
 
   // 94% is under the 95% hard line, but >= 70% soft line -> Lead (non-interruptible) follows owner chain to Codex before Gemini.
   const u94 = usage([row("claude", 94), row("antigravity-cli", 12)]);
-  assert.equal(isProviderOverQuota("claude", u94).overQuota, false, "hard line unchanged at 95%");
+  assert.equal(isProviderOverQuota("claude", u94, undefined, { now: NOW }).overQuota, false, "hard line unchanged at 95%");
   const fo94 = leadFo(u94);
   assert.equal(fo94.failedOver, true);
   assert.equal(fo94.profile.name, "Lead - Codex");
@@ -80,8 +80,8 @@ test("G2: the Antigravity Claude/GPT pool row never marks Gemini over quota; mis
   const u = usage([row("antigravity-cli/claude-gpt", 100), row("claude", 99)]);
   // R10: the pool row feeds the agy-claude family (its own id), never antigravity-cli.
   assert.deepEqual(u.map((e) => e.id), ["agy-claude", "claude"]);
-  assert.equal(isProviderOverQuota("antigravity-cli", u).overQuota, false);
-  assert.equal(isProviderOverQuota("agy-claude", u).overQuota, true);
+  assert.equal(isProviderOverQuota("antigravity-cli", u, undefined, { now: NOW }).overQuota, false);
+  assert.equal(isProviderOverQuota("agy-claude", u, undefined, { now: NOW }).overQuota, true);
   assert.equal(leadFo(u).profile.name, "Lead - Codex");
   assert.deepEqual(usage([]), []);
   assert.deepEqual(usage(undefined), []);
@@ -490,7 +490,7 @@ test("idea-1330 / idea-1439: usageFromLimits treats epoch-0 resetsAt as unknown 
     );
     const before = liveQuotaUsage({ home, now: t0 + 30 * MIN });
     assert.equal(before.length, 1);
-    assert.equal(isProviderOverQuota("claude", before).overQuota, true);
+    assert.equal(isProviderOverQuota("claude", before, undefined, { now: t0 + 30 * MIN }).overQuota, true);
     const after = liveQuotaUsage({ home, now: resetAt + 1000 });
     assert.deepEqual(after, [], "expired when now advances past resetsAt even with warm rowsCache");
     // Re-querying an earlier `now` on the same warm cache still sees the row (cache wasn't frozen at a later now).
