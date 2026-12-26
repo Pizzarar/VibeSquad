@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
@@ -8,9 +8,11 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   applyDarkroomAsset, handleDarkroomApply, matchesPictureBytes, parseImageDimensions,
 } from "../server/darkroom-apply.mjs";
+import * as darkroomAssets from "../server/darkroom-assets.mjs";
 import { defaultGit } from "../server/team-worktrees.mjs";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
@@ -173,28 +175,58 @@ test("magic bytes and dimension parsing cover all supported picture formats", ()
   assert.deepEqual(parseImageDimensions(svg, ".svg"), { width: 100, height: 50 });
 });
 
-test("middleware enforces owner proof, origin check, and POST method on /darkroom/apply", async (t) => {
+test("middleware enforces owner proof, real owner cookie + foreign origin check, 413 body limit, and POST method on /darkroom/apply", async (t) => {
   const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
   const { ownerHeaders } = await import("./helpers/local-owner.mjs");
+  const auth = await import("../server/auth.mjs");
   const workDir = mkdtempSync(join(temp, "mw-"));
   const { repoDir } = createRepoWithOrigin(workDir);
   const get = await serve(t, createVibesquadMiddleware(repoDir));
   const headers = ownerHeaders({ "content-type": "application/json" });
   const body = JSON.stringify({ cwd: repoDir, project, source: "generated", path: "art/u1/r1/a.png", targetPath: "art/a.png" });
 
+  // Mint a real paired owner vs_device cookie via the auth pairing flow.
+  const code = auth.createPairCode();
+  const fakeRes = {
+    statusCode: 0,
+    headers: {},
+    body: "",
+    setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    writeHead(s, h = {}) { this.statusCode = s; for (const [k, v] of Object.entries(h)) this.headers[k.toLowerCase()] = v; },
+    end(b = "") { this.body = String(b); },
+  };
+  await auth.handlePairRedeem(
+    {
+      url: `/pair?code=${code}&name=TestPhone`,
+      method: "GET",
+      headers: { host: "100.64.0.7:4180" },
+      socket: { remoteAddress: "100.64.0.99" },
+      on() {},
+    },
+    fakeRes,
+  );
+  assert.equal(fakeRes.statusCode, 302);
+  const realCookieMatch = /vs_device=([^;]+)/.exec(String(fakeRes.headers["set-cookie"] ?? ""));
+  assert.ok(realCookieMatch, "real vs_device cookie minted");
+  const realOwnerCookie = realCookieMatch[1];
+
   // Anonymous request -> 403
   assert.equal((await get("apply", { method: "POST", body })).status, 403);
-  // Cross-site cookie write -> 403
+  // Real owner cookie + foreign Origin -> 403
   const crossSite = await get("apply", {
     method: "POST",
     headers: {
-      cookie: "vs_device=fake-cookie-token",
+      cookie: `vs_device=${realOwnerCookie}`,
       origin: "https://evil.example",
+      "sec-fetch-site": "cross-site",
       "content-type": "application/json",
     },
     body,
   });
   assert.equal(crossSite.status, 403);
+  // Oversized body (> 1 MiB) -> 413
+  const hugeBody = JSON.stringify({ cwd: repoDir, project, pad: "x".repeat(1024 * 1024 + 1024) });
+  assert.equal((await get("apply", { method: "POST", headers, body: hugeBody })).status, 413);
   // Wrong HTTP methods -> 405
   assert.equal((await get("apply", { method: "GET", headers })).status, 405);
   assert.equal((await get("apply", { method: "PUT", headers, body })).status, 405);
@@ -229,6 +261,7 @@ test("applies from last-fetched origin default without touching dirty main check
   put(join(repoDir, "untracked.txt"), "untracked\n");
 
   const statusBefore = gitRun(["status", "--porcelain=v1"], repoDir);
+  const cachedDiffBefore = gitRun(["diff", "--cached"], repoDir);
   const headBefore = gitRun(["rev-parse", "HEAD"], repoDir);
   const branchBefore = gitRun(["branch", "--show-current"], repoDir);
   const stashBefore = gitRun(["stash", "list"], repoDir);
@@ -279,7 +312,12 @@ test("applies from last-fetched origin default without touching dirty main check
     preservedImport: false,
   });
 
-  // Commit is based on origin/main and contains exact image bytes + upstream file.
+  // Commit is valid git object graph (git fsck), shows exactly 1 file in git show --stat,
+  // is based on origin/main, and contains exact image bytes + upstream file.
+  gitRun(["fsck", "--strict"], repoDir);
+  const showStat = gitRun(["show", "--stat", "--format=", body.commit], repoDir);
+  assert.match(showStat, /art\/sprites\/hero\.png/);
+  assert.match(showStat, /1 file changed/);
   assert.equal(gitRun(["rev-parse", `${body.commit}^1`], repoDir), originMainSha);
   const committedBytes = execFileSync("git", ["show", `${body.commit}:art/sprites/hero.png`], { cwd: repoDir });
   assert.deepEqual(committedBytes, png);
@@ -287,10 +325,11 @@ test("applies from last-fetched origin default without touching dirty main check
   // No .import invented for new picture.
   assert.throws(() => gitRun(["cat-file", "-e", `${body.commit}:art/sprites/hero.png.import`], repoDir));
 
-  // Main checkout is completely untouched.
+  // Main checkout, index, and HEAD are completely untouched.
   assert.equal(gitRun(["branch", "--show-current"], repoDir), branchBefore);
   assert.equal(gitRun(["rev-parse", "HEAD"], repoDir), headBefore);
   assert.equal(gitRun(["status", "--porcelain=v1"], repoDir), statusBefore);
+  assert.equal(gitRun(["diff", "--cached"], repoDir), cachedDiffBefore);
   assert.equal(gitRun(["stash", "list"], repoDir), stashBefore);
 
   // Never merged or pushed.
@@ -474,12 +513,12 @@ test("repo hooks cannot hang git, and failures clean up only worktrees and branc
   assert.equal(res.ok, true);
   assert.ok(Date.now() - started < 10_000, "apply should not be stalled by repo hooks");
 
-  // Failure during commit cleans up BOTH the worktree AND the branch it created.
+  // Failure during commit-tree leaves NO branch behind and an immediate retry succeeds (M2).
   const png2 = makePng(24, 24, 12);
   put(join(home, "generated", project, "art/u1/r1/h2.png"), png2);
   const branchesBefore = gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repoDir);
   const failingGit = (args, cwd, opts) => {
-    if (args.includes("commit")) {
+    if (args.includes("commit-tree")) {
       const err = new Error("simulated timeout");
       err.code = "ETIMEDOUT";
       throw err;
@@ -503,6 +542,19 @@ test("repo hooks cannot hang git, and failures clean up only worktrees and branc
   assert.equal(gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repoDir), branchesBefore);
   const wtAfter = gitRun(["worktree", "list", "--porcelain"], repoDir).split("\n").filter((l) => l.startsWith("worktree "));
   assert.equal(wtAfter.length, 1);
+
+  // Retrying after the simulated crash succeeds cleanly without 409.
+  const retryRes = await applyDarkroomAsset({
+    cwd: repoDir,
+    project,
+    source: "generated",
+    path: "art/u1/r1/h2.png",
+    targetPath: "art/h2.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.alreadyApplied, false);
 
   // Pre-existing branch with different content must NOT be deleted on conflict.
   const png3 = makePng(28, 28, 13);
@@ -556,4 +608,283 @@ test("manifest write failure after commit returns partial success with warning i
   // Commit actually exists with the exact image bytes.
   const committedBytes = execFileSync("git", ["show", `${result.commit}:art/pic.png`], { cwd: repoDir });
   assert.deepEqual(committedBytes, png);
+});
+
+test("H1: repo clean/smudge/process filters never execute, and filtered target paths are refused", async () => {
+  const workDir = mkdtempSync(join(temp, "filters-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+
+  const markerClean = join(workDir, "marker-clean.txt");
+  const markerSmudge = join(workDir, "marker-smudge.txt");
+  const markerProcess = join(workDir, "marker-process.txt");
+  const markerLfs = join(workDir, "marker-lfs.txt");
+
+  // Commit .gitattributes applying filter=evil to *.txt and filter=lfs to lfs/*.png first,
+  // then configure hostile clean/smudge/process commands in the repo config so setup does not trigger them.
+  put(join(repoDir, ".gitattributes"), "*.txt filter=evil\nlfs/*.png filter=lfs\n");
+  put(join(repoDir, "note.txt"), "hello\n");
+  gitRun(["add", ".gitattributes", "note.txt"], repoDir);
+  gitRun(["commit", "-m", "add gitattributes"], repoDir);
+  gitRun(["push", "origin", "main"], repoDir);
+
+  gitRun(["config", "filter.evil.clean", `sh -c 'echo clean > "${markerClean}"; cat'`], repoDir);
+  gitRun(["config", "filter.evil.smudge", `sh -c 'echo smudge > "${markerSmudge}"; cat'`], repoDir);
+  gitRun(["config", "filter.evil.process", `sh -c 'echo process > "${markerProcess}"'`], repoDir);
+  gitRun(["config", "filter.lfs.clean", `sh -c 'echo lfs > "${markerLfs}"; cat'`], repoDir);
+  gitRun(["config", "filter.lfs.smudge", `sh -c 'echo lfs > "${markerLfs}"; cat'`], repoDir);
+  gitRun(["config", "filter.lfs.process", `sh -c 'echo lfs > "${markerLfs}"'`], repoDir);
+  assert.equal(existsSync(markerClean), false);
+  assert.equal(existsSync(markerSmudge), false);
+  assert.equal(existsSync(markerProcess), false);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(32, 32, 41);
+  put(join(home, "generated", project, "art/u1/r1/ok.png"), png);
+
+  // 1) Applying to an unfiltered path succeeds and NEVER runs any clean/smudge/process filter.
+  const res = await applyDarkroomAsset({
+    cwd: repoDir,
+    project,
+    source: "generated",
+    path: "art/u1/r1/ok.png",
+    targetPath: "art/ok.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(existsSync(markerClean), false, "clean filter must not run");
+  assert.equal(existsSync(markerSmudge), false, "smudge filter must not run");
+  assert.equal(existsSync(markerProcess), false, "process filter must not run");
+  assert.equal(existsSync(markerLfs), false, "lfs filter must not run");
+
+  // 2) Applying to a path with a filter attribute (e.g. LFS) is refused with a plain message and never runs filters.
+  const branchesBefore = gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repoDir);
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/ok.png",
+        targetPath: "lfs/ok.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 409 && /filter/i.test(e.message) && /lfs/i.test(e.message),
+  );
+  assert.equal(gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repoDir), branchesBefore);
+  assert.equal(existsSync(markerClean), false);
+  assert.equal(existsSync(markerSmudge), false);
+  assert.equal(existsSync(markerProcess), false);
+  assert.equal(existsSync(markerLfs), false);
+});
+
+test("M1: inherited GIT_* environment variables cannot redirect git or inject config", async () => {
+  const workDir = mkdtempSync(join(temp, "git-env-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const decoyDir = join(workDir, "decoy");
+  mkdirSync(decoyDir, { recursive: true });
+  gitRun(["init", "--initial-branch=main"], decoyDir);
+  gitRun(["config", "user.name", "Decoy"], decoyDir);
+  gitRun(["config", "user.email", "decoy@example.com"], decoyDir);
+  put(join(decoyDir, "decoy.txt"), "decoy\n");
+  gitRun(["add", "decoy.txt"], decoyDir);
+  gitRun(["commit", "-m", "decoy init"], decoyDir);
+  const decoyBranchesBefore = gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], decoyDir);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(20, 20, 51);
+  put(join(home, "generated", project, "art/u1/r1/env.png"), png);
+
+  const poisonedVars = {
+    GIT_DIR: join(decoyDir, ".git"),
+    GIT_WORK_TREE: decoyDir,
+    GIT_INDEX_FILE: join(decoyDir, ".git", "index"),
+    GIT_OBJECT_DIRECTORY: join(decoyDir, ".git", "objects"),
+    GIT_COMMON_DIR: join(decoyDir, ".git"),
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "user.name",
+    GIT_CONFIG_VALUE_0: "Injected Attacker",
+    GIT_CONFIG_PARAMETERS: "'core.fsmonitor=false'",
+  };
+  const saved = {};
+  for (const [k, v] of Object.entries(poisonedVars)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  let res;
+  try {
+    res = await applyDarkroomAsset({
+      cwd: repoDir,
+      project,
+      source: "generated",
+      path: "art/u1/r1/env.png",
+      targetPath: "art/env.png",
+      home,
+      env: { ...process.env, VIBESQUAD_HOME: home },
+    });
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  assert.equal(res.ok, true);
+  // Commit landed in repoDir, not decoyDir, and did not use injected config.
+  const committedBytes = execFileSync("git", ["show", `${res.commit}:art/env.png`], { cwd: repoDir });
+  assert.deepEqual(committedBytes, png);
+  assert.notEqual(gitRun(["show", "-s", "--format=%an", res.commit], repoDir), "Injected Attacker");
+  assert.equal(gitRun(["for-each-ref", "--format=%(refname:short)", "refs/heads"], decoyDir), decoyBranchesBefore);
+});
+
+test("replacing an executable picture preserves file mode 100755", async () => {
+  const workDir = mkdtempSync(join(temp, "mode-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const oldPng = makePng(16, 16, 61);
+  const targetFile = put(join(repoDir, "art/exec.png"), oldPng);
+  chmodSync(targetFile, 0o755);
+  gitRun(["add", "art/exec.png"], repoDir);
+  gitRun(["update-index", "--chmod=+x", "art/exec.png"], repoDir);
+  gitRun(["commit", "-m", "add executable png"], repoDir);
+  gitRun(["push", "origin", "main"], repoDir);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  const newPng = makePng(32, 32, 62);
+  put(join(home, "generated", project, "art/u1/r1/exec.png"), newPng);
+
+  const res = await applyDarkroomAsset({
+    cwd: repoDir,
+    project,
+    source: "generated",
+    path: "art/u1/r1/exec.png",
+    targetPath: "art/exec.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  assert.equal(res.ok, true);
+  const lsOut = gitRun(["ls-tree", res.commit, "--", "art/exec.png"], repoDir);
+  assert.match(lsOut, /^100755 blob /);
+});
+
+test("L4: existing branch with extra files is rejected with 409 instead of returning alreadyApplied", async () => {
+  const workDir = mkdtempSync(join(temp, "extra-files-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(24, 24, 71);
+  put(join(home, "generated", project, "art/u1/r1/item.png"), png);
+
+  const baseCommit = gitRun(["rev-parse", "origin/main"], repoDir);
+  const sha = createHash("sha256").update(png).digest("hex");
+  const fp = createHash("sha256").update(`${baseCommit}\0art/item.png\0${sha}`).digest("hex").slice(0, 10);
+  const branch = `art/item-${fp}`;
+
+  // Create the deterministic branch with targetPath matching bytes PLUS an extra file.
+  gitRun(["checkout", "-b", branch, baseCommit], repoDir);
+  put(join(repoDir, "art/item.png"), png);
+  put(join(repoDir, "extra-sneaky.txt"), "extra\n");
+  gitRun(["add", "art/item.png", "extra-sneaky.txt"], repoDir);
+  gitRun(["commit", "-m", "target plus extra"], repoDir);
+  gitRun(["checkout", "main"], repoDir);
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/item.png",
+        targetPath: "art/item.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 409,
+  );
+});
+
+test("M3: concurrent applies from the same generated unit preserve both manifest promotion records", async () => {
+  const workDir = mkdtempSync(join(temp, "concurrent-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const home = mkdtempSync(join(temp, "home-"));
+  const pngA = makePng(16, 16, 81);
+  const pngB = makePng(20, 20, 82);
+  put(join(home, "generated", project, "art/shared-unit/r1/a.png"), pngA);
+  put(join(home, "generated", project, "art/shared-unit/r1/b.png"), pngB);
+  const manifestFile = put(
+    join(home, "generated", project, "art/shared-unit/manifest.json"),
+    JSON.stringify({ unit: "shared-unit", lane: "art", entries: [{ file: "r1/a.png" }, { file: "r1/b.png" }] }),
+  );
+
+  // Run two separate child processes concurrently against the same repo and generated unit.
+  const applyModUrl = new URL("../server/darkroom-apply.mjs", import.meta.url).href;
+  const runWorker = (path, targetPath) =>
+    new Promise((resolve, reject) => {
+      const script = `
+        import { applyDarkroomAsset } from ${JSON.stringify(applyModUrl)};
+        const res = await applyDarkroomAsset({
+          cwd: ${JSON.stringify(repoDir)},
+          project: ${JSON.stringify(project)},
+          source: "generated",
+          path: ${JSON.stringify(path)},
+          targetPath: ${JSON.stringify(targetPath)},
+          home: ${JSON.stringify(home)},
+          env: { ...process.env, VIBESQUAD_HOME: ${JSON.stringify(home)} },
+        });
+        process.stdout.write(JSON.stringify(res));
+      `;
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        cwd: dirname(fileURLToPath(import.meta.url)),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("close", (code) => {
+        if (code !== 0) return reject(new Error(`worker exit ${code}: ${err}`));
+        resolve(JSON.parse(out));
+      });
+    });
+
+  const [resA, resB] = await Promise.all([
+    runWorker("art/shared-unit/r1/a.png", "art/a.png"),
+    runWorker("art/shared-unit/r1/b.png", "art/b.png"),
+  ]);
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, true);
+  assert.equal(resA.manifestUpdated, true);
+  assert.equal(resB.manifestUpdated, true);
+
+  const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+  const entryA = manifest.entries.find((e) => e.file === "r1/a.png");
+  const entryB = manifest.entries.find((e) => e.file === "r1/b.png");
+  assert.equal(entryA?.promotedTo, "art/a.png");
+  assert.equal(entryA?.promotedBranch, resA.branch);
+  assert.equal(entryA?.promotedCommit, resA.commit);
+  assert.equal(entryB?.promotedTo, "art/b.png");
+  assert.equal(entryB?.promotedBranch, resB.branch);
+  assert.equal(entryB?.promotedCommit, resB.commit);
+
+  // Also test concurrent identical applies (same target) in-process.
+  const pngC = makePng(24, 24, 83);
+  put(join(home, "generated", project, "art/shared-unit/r1/c.png"), pngC);
+  const [c1, c2] = await Promise.all([
+    applyDarkroomAsset({
+      cwd: repoDir, project, source: "generated", path: "art/shared-unit/r1/c.png", targetPath: "art/c.png",
+      home, env: { ...process.env, VIBESQUAD_HOME: home },
+    }),
+    applyDarkroomAsset({
+      cwd: repoDir, project, source: "generated", path: "art/shared-unit/r1/c.png", targetPath: "art/c.png",
+      home, env: { ...process.env, VIBESQUAD_HOME: home },
+    }),
+  ]);
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+  assert.equal(c1.branch, c2.branch);
+  assert.equal(c1.commit, c2.commit);
+});
+
+test("L2: darkroom-assets does not export generic write or unlink helpers", () => {
+  assert.equal("discardTemp" in darkroomAssets, false);
+  assert.equal("stageJson" in darkroomAssets, false);
+  assert.equal("commitJson" in darkroomAssets, false);
 });

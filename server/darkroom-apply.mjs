@@ -1,20 +1,41 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
+import { closeSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join, posix } from "node:path";
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
-  renameSync, rmSync, writeFileSync,
-} from "node:fs";
-import { dirname, extname, join, posix, sep } from "node:path";
-import {
-  commitJson, confinedStat, darkroomHome, discardTemp, manifestFor, openFile, resetDarkroomCache,
-  safeMedia, safeProject, sourceRoot, stageJson,
+  darkroomHome, openFile, recordGeneratedPromotion, resetDarkroomCache, safeMedia, safeProject, sourceRoot,
 } from "./darkroom-assets.mjs";
 import { confineReq } from "./file-search.mjs";
-import { defaultGit, resolveManagedWorktreePath, resolveWorktreeBase } from "./team-worktrees.mjs";
+import { defaultGit, resolveWorktreeBase } from "./team-worktrees.mjs";
 
 const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 const PICTURE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg"]);
 const BLOCKED_TARGET_SEGMENTS = new Set([".git", ".gitmodules", ".trash", ".registry"]);
+
+const GIT_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TZ",
+  "XDG_CONFIG_HOME",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMDATA",
+]);
 
 const SAFE_GIT_ENV = Object.freeze({
   GIT_TERMINAL_PROMPT: "0",
@@ -23,6 +44,19 @@ const SAFE_GIT_ENV = Object.freeze({
   GCM_INTERACTIVE: "never",
   LC_ALL: "C",
 });
+
+function buildSafeGitEnv(sourceEnv = process.env, extraEnv = {}) {
+  const out = {};
+  if (sourceEnv && typeof sourceEnv === "object") {
+    for (const [key, value] of Object.entries(sourceEnv)) {
+      if (value === undefined) continue;
+      if (GIT_ENV_ALLOWLIST.has(key.toUpperCase())) {
+        out[key] = value;
+      }
+    }
+  }
+  return { ...out, ...SAFE_GIT_ENV, ...extraEnv };
+}
 
 const inflight = new Map();
 
@@ -246,7 +280,7 @@ function sha256Hex(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function makeSafeGit(git, defaultTimeoutMs) {
+function makeSafeGit(git, defaultTimeoutMs, sourceEnv) {
   const hooksNull = process.platform === "win32" ? "NUL" : "/dev/null";
   const prefixArgs = [
     "-c", `core.hooksPath=${hooksNull}`,
@@ -260,7 +294,8 @@ function makeSafeGit(git, defaultTimeoutMs) {
     git([...prefixArgs, ...args], cwd, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? defaultTimeoutMs,
-      env: { ...SAFE_GIT_ENV, ...(opts.env ?? {}) },
+      replaceEnv: true,
+      env: buildSafeGitEnv(sourceEnv, opts.env),
     });
 }
 
@@ -288,11 +323,13 @@ function parseLsTreeZ(out) {
 
 /**
  * Inspect the git tree at baseCommit along targetPath to reject submodules,
- * symlinks, file/dir type conflicts, and case-only collisions before creating a worktree.
+ * symlinks, file/dir type conflicts, and case-only collisions, and capture
+ * the existing blob SHA and file mode when replacing.
  */
 function preflightGitTree(safeGit, repoRoot, baseCommit, segments) {
   let existsAtBase = false;
   let baseBlobSha = null;
+  let baseMode = "100644";
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const dirPrefix = segments.slice(0, i).join("/");
@@ -325,11 +362,58 @@ function preflightGitTree(safeGit, repoRoot, baseCommit, segments) {
       if (exact.type !== "blob") {
         throw new ApplyError(400, `Target path '${exact.path}' is a directory`);
       }
+      if (exact.mode !== "100644" && exact.mode !== "100755") {
+        throw new ApplyError(403, `Target path '${exact.path}' has unsupported git mode '${exact.mode}'`);
+      }
       existsAtBase = true;
       baseBlobSha = exact.sha;
+      baseMode = exact.mode;
     }
   }
-  return { existsAtBase, baseBlobSha };
+  return { existsAtBase, baseBlobSha, baseMode };
+}
+
+/**
+ * Check .gitattributes on baseCommit for a filter attribute on targetPath.
+ * Because we commit raw bytes via plumbing without running repo filters,
+ * refuse filtered paths (e.g., Git LFS) instead of committing raw bytes where
+ * the repository expects filtered/pointer content.
+ */
+function assertNoGitFilter(safeGit, repoRoot, baseCommit, targetPath) {
+  const out = safeGit(["check-attr", "-z", `--source=${baseCommit}`, "filter", "--", targetPath], repoRoot);
+  const parts = out.split("\0");
+  const value = parts[2];
+  if (value && value !== "unspecified" && value !== "unset") {
+    throw new ApplyError(
+      409,
+      `Target path '${targetPath}' uses git filter '${value}' and cannot be applied automatically`,
+    );
+  }
+}
+
+/**
+ * Verify that an existing branch tip is an exact, single-parent commit on baseCommit
+ * whose tree diff against baseCommit touches ONLY targetPath with matching mode and bytes.
+ */
+function isExactAppliedCommit(safeGit, repoRoot, existingTip, baseCommit, targetPath, sourceSha, expectedMode) {
+  const parentsLine = tryGit(safeGit, ["rev-list", "--parents", "-n", "1", existingTip], repoRoot)?.trim();
+  if (parentsLine !== `${existingTip} ${baseCommit}`) return false;
+
+  const diffOut = tryGit(
+    safeGit,
+    ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", baseCommit, existingTip],
+    repoRoot,
+  );
+  if (diffOut === null) return false;
+  const changedPaths = diffOut.split("\0").filter(Boolean);
+  if (changedPaths.length !== 1 || changedPaths[0] !== targetPath) return false;
+
+  const treeEntryOut = tryGit(safeGit, ["ls-tree", "-z", existingTip, "--", targetPath], repoRoot);
+  const entries = parseLsTreeZ(treeEntryOut);
+  if (entries.length !== 1 || entries[0].type !== "blob" || entries[0].mode !== expectedMode) return false;
+
+  const existingBlob = tryGit(safeGit, ["cat-file", "blob", entries[0].sha], repoRoot, { buffer: true });
+  return Boolean(existingBlob && sha256Hex(existingBlob) === sourceSha);
 }
 
 function makeApplyBranch(targetPath, baseCommit, sourceSha) {
@@ -345,6 +429,14 @@ function makeApplyBranch(targetPath, baseCommit, sourceSha) {
   return `art/${stem}-${fp}`;
 }
 
+/**
+ * Read source image bytes from an allowed Darkroom source root.
+ * Note: `project` intentionally reads any picture under the confined `cwd` so owners can
+ * promote or copy art from arbitrary asset folders in their repo. Confinement is enforced by
+ * `confineReq` on `cwd`, `safeMedia` (blocking `.git`, `node_modules`, `.trash`, `.registry`,
+ * `manifest.json`, and traversal), `isPicturePath`, `openFile` (`O_NOFOLLOW` + dev/ino check),
+ * and `matchesPictureBytes` magic-byte verification.
+ */
 function readSourceImage(home, cwd, project, source, sourcePath, targetExt) {
   const sourceParts = {
     generated: [home, "generated", project],
@@ -382,110 +474,6 @@ function readSourceImage(home, cwd, project, source, sourcePath, targetExt) {
   return bytes;
 }
 
-function assertNoCaseCollisionInDir(dir, segment) {
-  for (const name of readdirSync(dir)) {
-    if (name !== segment && name.toLowerCase() === segment.toLowerCase()) {
-      throw new ApplyError(409, `Target path collides by case with existing '${name}'`);
-    }
-  }
-}
-
-function writeTargetInWorktree(wtReal, segments, bytes) {
-  let cur = wtReal;
-  for (const seg of segments.slice(0, -1)) {
-    assertNoCaseCollisionInDir(cur, seg);
-    const next = join(cur, seg);
-    const st = lstatSync(next, { throwIfNoEntry: false });
-    if (!st) {
-      mkdirSync(next);
-    } else {
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new ApplyError(403, "Target parent path is not a safe directory");
-      }
-    }
-    const real = realpathSync(next);
-    if (real !== next || !real.startsWith(wtReal + sep)) {
-      throw new ApplyError(403, "Target parent escapes worktree");
-    }
-    if (lstatSync(join(next, ".git"), { throwIfNoEntry: false })) {
-      throw new ApplyError(403, "Target path is inside a nested repository or submodule");
-    }
-    cur = next;
-  }
-
-  const fileName = segments.at(-1);
-  assertNoCaseCollisionInDir(cur, fileName);
-  const targetFile = join(cur, fileName);
-  const existing = lstatSync(targetFile, { throwIfNoEntry: false });
-  let oldBytes = null;
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new ApplyError(403, "Target file is not a regular file");
-    }
-    if (realpathSync(targetFile) !== targetFile) {
-      throw new ApplyError(403, "Target file escapes worktree");
-    }
-    oldBytes = readFileSync(targetFile);
-  }
-
-  const importSt = lstatSync(`${targetFile}.import`, { throwIfNoEntry: false });
-  const preservedImport = Boolean(importSt && !importSt.isSymbolicLink() && importSt.isFile());
-
-  // Atomic write in the same directory so partial writes never leave corrupt files.
-  const tmp = `${targetFile}.${randomUUID()}.tmp`;
-  const fd = openSync(tmp, "wx", 0o644);
-  try {
-    try {
-      writeFileSync(fd, bytes);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, targetFile);
-  } catch (error) {
-    discardTemp(tmp);
-    throw error;
-  }
-
-  return { oldBytes, preservedImport };
-}
-
-function updateGeneratedManifest(home, project, sourcePath, { targetPath, branch, commit }) {
-  const root = sourceRoot([home, "generated", project]);
-  if (!root) throw new Error("Generated root is inaccessible");
-  const [lane, unit, ...rest] = sourcePath.split("/");
-  if (!lane || !unit || !rest.length) {
-    return { manifestUpdated: false };
-  }
-  const dir = `${lane}/${unit}`;
-  const file = rest.join("/");
-  if (!confinedStat(root, dir)?.isDirectory()) {
-    throw new Error("Unit directory is inaccessible");
-  }
-  let manifest = manifestFor(root, dir);
-  const nowIso = new Date().toISOString();
-  if (!manifest) {
-    manifest = {
-      data: {
-        unit,
-        lane,
-        entries: [{ file, promotedTo: targetPath, promotedBranch: branch, promotedCommit: commit, promotedAt: nowIso }],
-      },
-    };
-  } else {
-    let entry = manifest.entries.get(file);
-    if (!entry) {
-      entry = { file };
-      manifest.data.entries.push(entry);
-    }
-    entry.promotedTo = targetPath;
-    entry.promotedBranch = branch;
-    entry.promotedCommit = commit;
-    entry.promotedAt = nowIso;
-  }
-  commitJson(stageJson(root, `${dir}/manifest.json`, manifest.data));
-  return { manifestUpdated: true };
-}
-
 function sanitizeCommitMessage(raw, targetPath) {
   if (typeof raw === "string") {
     const clean = raw.replace(/[\r\n\p{Cc}]+/gu, " ").trim().slice(0, 120);
@@ -513,7 +501,7 @@ export async function applyDarkroomAsset({
   const sourceSha = sha256Hex(bytes);
   const newDimensions = parseImageDimensions(bytes, targetExt);
 
-  const safeGit = makeSafeGit(git, gitTimeoutMs);
+  const safeGit = makeSafeGit(git, gitTimeoutMs, env);
 
   let toplevel;
   try {
@@ -532,12 +520,13 @@ export async function applyDarkroomAsset({
     throw new ApplyError(400, "Repository has no commits on its default branch");
   }
 
-  const { existsAtBase } = preflightGitTree(safeGit, repoRoot, baseCommit, segments);
+  const { existsAtBase, baseBlobSha, baseMode } = preflightGitTree(safeGit, repoRoot, baseCommit, segments);
+  assertNoGitFilter(safeGit, repoRoot, baseCommit, targetPath);
 
   // Read existing blob at baseCommit (if any) for idempotency & summary.
   let baseBlob = null;
-  if (existsAtBase) {
-    baseBlob = tryGit(safeGit, ["show", `${baseCommit}:${targetPath}`], repoRoot, { buffer: true });
+  if (existsAtBase && baseBlobSha) {
+    baseBlob = tryGit(safeGit, ["cat-file", "blob", baseBlobSha], repoRoot, { buffer: true });
     if (baseBlob && sha256Hex(baseBlob) === sourceSha) {
       throw new ApplyError(409, "Target already has identical bytes on the default branch");
     }
@@ -546,136 +535,34 @@ export async function applyDarkroomAsset({
   const baseHasImport = Boolean(
     tryGit(safeGit, ["cat-file", "-e", `${baseCommit}:${targetPath}.import`], repoRoot) !== null,
   );
+  const summary = {
+    action: existsAtBase ? "replaced" : "new",
+    oldDimensions,
+    newDimensions,
+    oldBytes: baseBlob ? baseBlob.length : null,
+    newBytes: bytes.length,
+    sha256: sourceSha,
+    preservedImport: baseHasImport,
+  };
 
   const branch = makeApplyBranch(targetPath, baseCommit, sourceSha);
   const lockKey = `${repoRoot}\0${branch}`;
 
-  const run = async () => {
-    // Idempotency: if our deterministic branch already exists with the exact commit & bytes, return it.
-    const existingTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
-    if (existingTip) {
-      const parent = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `${existingTip}^1`], repoRoot)?.trim();
-      const existingBlob = tryGit(safeGit, ["show", `${existingTip}:${targetPath}`], repoRoot, { buffer: true });
-      if (parent === baseCommit && existingBlob && sha256Hex(existingBlob) === sourceSha) {
-        const summary = {
-          action: existsAtBase ? "replaced" : "new",
-          oldDimensions,
-          newDimensions,
-          oldBytes: baseBlob ? baseBlob.length : null,
-          newBytes: bytes.length,
-          sha256: sourceSha,
-          preservedImport: baseHasImport,
-        };
-        let manifestUpdated = false;
-        let manifestWarning;
-        if (source === "generated") {
-          try {
-            ({ manifestUpdated } = updateGeneratedManifest(home, project, sourcePath, {
-              targetPath,
-              branch,
-              commit: existingTip,
-            }));
-          } catch (error) {
-            manifestWarning = `Branch already exists, but failed to update Darkroom manifest: ${error?.message ?? error}`;
-          }
-        }
-        return {
-          ok: true,
-          branch,
-          commit: existingTip,
-          baseBranch: base.defaultBranch,
-          baseRef: base.baseRef,
-          baseCommit,
-          targetPath,
-          alreadyApplied: true,
-          summary,
-          manifestUpdated,
-          ...(manifestWarning ? { manifestWarning } : {}),
-        };
-      }
-      throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
-    }
-
-    const wtPath = resolveManagedWorktreePath(repoRoot, `${branch}-${randomUUID().slice(0, 6)}`, env);
-    let createdWorktree = false;
-    let createdBranch = false;
-    let committed = false;
-    let commit = null;
-    let summary = null;
-
-    try {
-      mkdirSync(dirname(wtPath), { recursive: true });
-      safeGit(["worktree", "add", "--no-track", "-b", branch, wtPath, baseCommit], repoRoot);
-      createdWorktree = true;
-      createdBranch = true;
-
-      const wtReal = realpathSync(wtPath);
-      const { oldBytes, preservedImport } = writeTargetInWorktree(wtReal, segments, bytes);
-
-      safeGit(["add", "--", targetPath], wtReal);
-
-      const hasName = Boolean(tryGit(safeGit, ["config", "--get", "user.name"], wtReal)?.trim());
-      const hasEmail = Boolean(tryGit(safeGit, ["config", "--get", "user.email"], wtReal)?.trim());
-      const commitArgs = [
-        ...(hasName ? [] : ["-c", "user.name=VibeSquad Darkroom"]),
-        ...(hasEmail ? [] : ["-c", "user.email=darkroom@vibesquad.local"]),
-        "commit",
-        "--no-verify",
-        "-m",
-        sanitizeCommitMessage(commitMessage, targetPath),
-        "--",
-        targetPath,
-      ];
-      safeGit(commitArgs, wtReal);
-      commit = safeGit(["rev-parse", "HEAD"], wtReal).trim();
-      committed = true;
-
-      summary = {
-        action: oldBytes !== null ? "replaced" : "new",
-        oldDimensions: oldBytes ? parseImageDimensions(oldBytes, targetExt) : null,
-        newDimensions,
-        oldBytes: oldBytes !== null ? oldBytes.length : null,
-        newBytes: bytes.length,
-        sha256: sourceSha,
-        preservedImport,
-      };
-    } catch (error) {
-      // If `git worktree add` failed partway, detect whether it created the branch or dir before failing.
-      if (!createdBranch && tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim()) {
-        createdBranch = true;
-      }
-      if (!createdWorktree && existsSync(wtPath)) {
-        createdWorktree = true;
-      }
-      if (error instanceof ApplyError) throw error;
-      if (error?.code === "ETIMEDOUT") throw new ApplyError(504, "Git operation timed out");
-      throw new ApplyError(500, "Failed to apply picture to branch");
-    } finally {
-      if (createdWorktree) {
-        if (tryGit(safeGit, ["worktree", "remove", "--force", wtPath], repoRoot) === null) {
-          try { rmSync(wtPath, { recursive: true, force: true }); } catch { /* best effort */ }
-          tryGit(safeGit, ["worktree", "prune"], repoRoot);
-        }
-      }
-      if (!committed && createdBranch) {
-        tryGit(safeGit, ["branch", "-D", branch], repoRoot);
-      }
-    }
-
+  const finishResult = (commit, alreadyApplied) => {
     let manifestUpdated = false;
     let manifestWarning;
     if (source === "generated") {
       try {
-        ({ manifestUpdated } = updateGeneratedManifest(home, project, sourcePath, {
+        ({ manifestUpdated } = recordGeneratedPromotion(home, project, sourcePath, {
           targetPath,
           branch,
           commit,
         }));
       } catch (error) {
-        manifestWarning = `Committed to ${branch}, but failed to update Darkroom manifest: ${error?.message ?? error}`;
+        const prefix = alreadyApplied ? "Branch already exists" : `Committed to ${branch}`;
+        manifestWarning = `${prefix}, but failed to update Darkroom manifest: ${error?.message ?? error}`;
       }
     }
-
     return {
       ok: true,
       branch,
@@ -684,11 +571,73 @@ export async function applyDarkroomAsset({
       baseRef: base.baseRef,
       baseCommit,
       targetPath,
-      alreadyApplied: false,
+      alreadyApplied,
       summary,
       manifestUpdated,
       ...(manifestWarning ? { manifestWarning } : {}),
     };
+  };
+
+  const run = async () => {
+    // Idempotency: if our deterministic branch already exists with the exact single-file commit & bytes, return it.
+    const existingTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
+    if (existingTip) {
+      if (isExactAppliedCommit(safeGit, repoRoot, existingTip, baseCommit, targetPath, sourceSha, baseMode)) {
+        return finishResult(existingTip, true);
+      }
+      throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
+    }
+
+    // Build the commit purely with git plumbing + a private temporary index.
+    // No working tree is checked out, no filter.* clean/smudge/process commands run,
+    // and the branch ref is created atomically only after the commit object is complete.
+    const tmpDir = mkdtempSync(join(tmpdir(), "vs-darkroom-idx-"));
+    const tmpIndex = join(tmpDir, "index");
+    let commit = null;
+    try {
+      const blobSha = safeGit(["hash-object", "-w", "--no-filters", "--stdin"], repoRoot, { input: bytes }).trim();
+      const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+      safeGit(["read-tree", baseCommit], repoRoot, { env: indexEnv });
+      safeGit(["update-index", "--add", "--cacheinfo", baseMode, blobSha, targetPath], repoRoot, { env: indexEnv });
+      const treeSha = safeGit(["write-tree"], repoRoot, { env: indexEnv }).trim();
+
+      const hasName = Boolean(tryGit(safeGit, ["config", "--get", "user.name"], repoRoot)?.trim());
+      const hasEmail = Boolean(tryGit(safeGit, ["config", "--get", "user.email"], repoRoot)?.trim());
+      const commitArgs = [
+        ...(hasName ? [] : ["-c", "user.name=VibeSquad Darkroom"]),
+        ...(hasEmail ? [] : ["-c", "user.email=darkroom@vibesquad.local"]),
+        "commit-tree",
+        treeSha,
+        "-p",
+        baseCommit,
+        "-m",
+        sanitizeCommitMessage(commitMessage, targetPath),
+      ];
+      commit = safeGit(commitArgs, repoRoot).trim();
+
+      const zeroOid = "0".repeat(commit.length);
+      try {
+        safeGit(["update-ref", `refs/heads/${branch}`, commit, zeroOid], repoRoot);
+      } catch (refError) {
+        // Handle a concurrent creator racing on the same deterministic branch ref.
+        const racedTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
+        if (racedTip) {
+          if (isExactAppliedCommit(safeGit, repoRoot, racedTip, baseCommit, targetPath, sourceSha, baseMode)) {
+            return finishResult(racedTip, true);
+          }
+          throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
+        }
+        throw refError;
+      }
+    } catch (error) {
+      if (error instanceof ApplyError) throw error;
+      if (error?.code === "ETIMEDOUT") throw new ApplyError(504, "Git operation timed out");
+      throw new ApplyError(500, "Failed to apply picture to branch");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    return finishResult(commit, false);
   };
 
   const existing = inflight.get(lockKey);

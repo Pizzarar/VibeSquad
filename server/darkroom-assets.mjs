@@ -289,11 +289,11 @@ function mediaStat(root, path, prune = false) {
   return stat;
 }
 
-export function discardTemp(tmp) {
+function discardTemp(tmp) {
   try { unlinkSync(tmp); } catch { /* best effort */ }
 }
 
-export function stageJson(root, path, data) {
+function stageJson(root, path, data) {
   const dir = posix.dirname(path);
   if (dir !== ".") requireValid(confinedStat(root, dir)?.isDirectory());
   else requireValid(realpathSync(root) === root);
@@ -311,13 +311,95 @@ export function stageJson(root, path, data) {
   }
 }
 
-export function commitJson({ tmp, target }) {
+function commitJson({ tmp, target }) {
   try {
     renameSync(tmp, target);
   } catch (error) {
     discardTemp(tmp);
     throw error;
   }
+}
+
+const MANIFEST_LOCK_STALE_MS = 30_000;
+const MANIFEST_LOCK_WAIT_MS = 5_000;
+const manifestLockWaitBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function withUnitManifestLock(root, dir, fn) {
+  if (!confinedStat(root, dir)?.isDirectory()) {
+    throw new Error("Unit directory is inaccessible");
+  }
+  const lockPath = join(root, dir, ".manifest.lock");
+  const deadline = Date.now() + MANIFEST_LOCK_WAIT_MS;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        const st = lstatSync(lockPath);
+        if (!st.isSymbolicLink() && Date.now() - st.mtimeMs > MANIFEST_LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out waiting for unit manifest lock");
+      }
+      Atomics.wait(manifestLockWaitBuf, 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    discardTemp(lockPath);
+  }
+}
+
+/**
+ * Confined, lock-serialized write of a promotion record into a generated unit's manifest.json.
+ */
+export function recordGeneratedPromotion(home, project, sourcePath, { targetPath, branch, commit }) {
+  if (!safeProject(project) || !safeMedia(sourcePath)) {
+    throw new Error("Invalid generated promotion path");
+  }
+  const root = sourceRoot([home, "generated", project]);
+  if (!root) throw new Error("Generated root is inaccessible");
+  const [lane, unit, ...rest] = sourcePath.split("/");
+  if (!lane || !unit || !rest.length) {
+    return { manifestUpdated: false };
+  }
+  const dir = `${lane}/${unit}`;
+  const file = rest.join("/");
+  return withUnitManifestLock(root, dir, () => {
+    let manifest = manifestFor(root, dir);
+    const nowIso = new Date().toISOString();
+    if (!manifest) {
+      manifest = {
+        data: {
+          unit,
+          lane,
+          entries: [{ file, promotedTo: targetPath, promotedBranch: branch, promotedCommit: commit, promotedAt: nowIso }],
+        },
+      };
+    } else {
+      let entry = manifest.entries.get(file);
+      if (!entry) {
+        entry = { file };
+        manifest.data.entries.push(entry);
+      }
+      entry.promotedTo = targetPath;
+      entry.promotedBranch = branch;
+      entry.promotedCommit = commit;
+      entry.promotedAt = nowIso;
+    }
+    commitJson(stageJson(root, `${dir}/manifest.json`, manifest.data));
+    return { manifestUpdated: true };
+  });
 }
 
 const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED"]);
