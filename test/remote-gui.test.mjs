@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
-import { EXIT_BUSY, EXIT_TIMEOUT, MAX_WIN_CMD_LEN, encodePowerShell, parseRemoteArgs, runRemote } from "../cli/remote.mjs";
+import { EXIT_BUSY, EXIT_TIMEOUT, MAX_WIN_CMD_LEN, REMOTE_USAGE, encodePowerShell, parseRemoteArgs, runRemote } from "../cli/remote.mjs";
 import {
   EXIT_GUI_CLEANUP,
   EXIT_GUI_NO_SESSION,
@@ -1046,5 +1046,10 @@ describe("remote --gui flow", () => {
       finishHung?.();
       await runP;
     }
+  });
+
+  test("idea-3768: REMOTE_USAGE warns to keep secrets in an env var or file on the target", () => {
+    assert.match(REMOTE_USAGE, /--gui secrets:.*env var or file on the target/i);
+    assert.match(REMOTE_USAGE, /best effort/i);
   });
 });
