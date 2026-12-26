@@ -7463,32 +7463,64 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return !!lead?.id && isFinalForwarded(String(lead.id), worker, finalHashOf(last), now);
     }
 
+    type ArchiveBatchCtx = {
+      roster?: Promise<AgentSnap[]>;
+      openAskCache: Map<string, Promise<Set<string> | null>>;
+      dirtyCache: Map<string, Promise<boolean>>;
+    };
+
     const archivingWorkers = new Set<string>();
 
-    async function workerHasOpenAsk(paseo: Paseo, worker: AgentSnap, now = Date.now()): Promise<boolean> {
+    function batchRoster(paseo: Paseo, batch?: ArchiveBatchCtx): Promise<AgentSnap[]> {
+      if (batch) {
+        if (!batch.roster) batch.roster = workerRoster(paseo).then((m) => [...m.values()]);
+        return batch.roster;
+      }
+      return workerRoster(paseo).then((m) => [...m.values()]);
+    }
+
+    async function workerHasOpenAsk(paseo: Paseo, worker: AgentSnap, now = Date.now(), batch?: ArchiveBatchCtx): Promise<boolean> {
       if (ownerNeedsYouOf(worker, now)) return true;
       const where = teamOf(worker.labels, worker.cwd);
       if (!where?.team) return false;
       const teams = currentTeams();
       const teamKey = where.team.toLowerCase();
       const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === teamKey) ?? { id: where.team, name: where.team };
-      try {
-        const roster = [...(await workerRoster(paseo)).values()];
-        const items = await openAskIndex.collectOpenDecisions({
-          teams,
-          selectedTeams: [teamDef],
-          agents: roster,
-          now,
-          homeDir: baseDir(),
-          strict: true,
-        });
-        return items.some((it: any) => String(it?.askerId ?? "") === worker.id);
-      } catch {
-        return true; // fail closed: never archive when open asks cannot be verified
+      const loadAskers = async (): Promise<Set<string> | null> => {
+        try {
+          const roster = await batchRoster(paseo, batch);
+          const items = await openAskIndex.collectOpenDecisions({
+            teams,
+            selectedTeams: [teamDef],
+            agents: roster,
+            now,
+            homeDir: baseDir(),
+            strict: true,
+          });
+          return new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));
+        } catch {
+          return null; // fail closed: never archive when open asks cannot be verified
+        }
+      };
+      let pending = batch?.openAskCache.get(teamKey);
+      if (!pending) {
+        pending = loadAskers();
+        batch?.openAskCache.set(teamKey, pending);
       }
+      const askers = await pending;
+      return askers === null ? true : askers.has(worker.id);
     }
 
-    async function checkWorkerDirty(cwd: string | undefined): Promise<boolean> {
+    async function checkWorkerDirty(cwd: string | undefined, batch?: ArchiveBatchCtx): Promise<boolean> {
+      const key = cwd ?? "";
+      if (batch) {
+        let pending = batch.dirtyCache.get(key);
+        if (!pending) {
+          pending = Promise.resolve((deps.isWorktreeDirty ?? gitWorktreeDirty)(cwd)).then(Boolean, () => true);
+          batch.dirtyCache.set(key, pending);
+        }
+        return pending;
+      }
       try {
         return Boolean(await (deps.isWorktreeDirty ?? gitWorktreeDirty)(cwd));
       } catch {
@@ -7496,7 +7528,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean } = {}) {
+    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx } = {}) {
       if (opts.requireDoneMark && !doneReported.has(agentId)) return;
       if (archivingWorkers.has(agentId)) return;
       archivingWorkers.add(agentId);
@@ -7516,15 +7548,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (status === "error") return; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
         if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return;
         if (isDuetDirector(s.labels)) {
-          const painter = await liveDuetPainter(paseo, s);
+          const painter = await liveDuetPainter(paseo, s, opts.batch);
           if (painter !== null) {
             doneReported.delete(agentId);
             log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
             return;
           }
         }
-        if (await workerHasOpenAsk(paseo, s)) return;
-        if (await checkWorkerDirty(s.cwd)) return;
+        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return;
+        if (await checkWorkerDirty(s.cwd, opts.batch)) return;
         // Re-read right before archiving (awaits above can outlast a fast follow-up send).
         const fresh = await snap(paseo, agentId);
         if (!fresh || fresh.archivedAt) {
@@ -7589,9 +7621,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     /** idea-783: the live Painter id an Art Director serves, null when none, "" when the roster could not be read. */
-    async function liveDuetPainter(paseo: Paseo, director: AgentSnap): Promise<string | null> {
+    async function liveDuetPainter(paseo: Paseo, director: AgentSnap, batch?: ArchiveBatchCtx): Promise<string | null> {
       try {
-        return liveDuetPainterOf(director, [...(await workerRoster(paseo)).values()]);
+        return liveDuetPainterOf(director, await batchRoster(paseo, batch));
       } catch {
         return "";
       }
@@ -8689,7 +8721,8 @@ ${detail}` : text, refs: [d.setId] };
             }
           }
           if (deliveredWorkers.size) {
-            await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid)));
+            const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
+            await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
           }
         } catch (e) {
           log(`wakeup send failed: ${e}`);
@@ -8922,7 +8955,8 @@ ${detail}` : text, refs: [d.setId] };
         const isErrored = (a: AgentSnap) => String(a.status ?? "").toLowerCase() === "error" && a.bgHeld !== true;
         const isErrRelayed = (a: AgentSnap) => {
           const stamp = String(a.labels[ERR_RELAYED_LABEL] ?? "").trim();
-          return Boolean(stamp && (!a.errorTurnId || stamp === String(a.errorTurnId).trim()));
+          const turnId = String(a.errorTurnId ?? "").trim();
+          return Boolean(stamp && turnId && stamp === turnId);
         };
         const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase()) || a.bgHeld === true;
         const hasPendingPermission = (a: AgentSnap) => Boolean(a.pendingPermissions?.length);
@@ -9130,7 +9164,7 @@ ${detail}` : text, refs: [d.setId] };
           let unit = "";
           let errored = false;
           if (aged) {
-            if (!idle(a) && !isErrored(a)) {
+            if (!idle(a) && !(isErrored(a) && isErrRelayed(a))) {
               keep("not-idle");
               continue;
             }
@@ -9154,8 +9188,9 @@ ${detail}` : text, refs: [d.setId] };
               keep("needs-attention");
               continue;
             }
-            if (!isErrRelayed(a) && !done) {
-              keep("no-done-report");
+            const hasFreshDone = Boolean(done && Number.isFinite(at) && at >= cutoff && !(Date.parse(a.lastPromptAt ?? "") > at));
+            if (!isErrRelayed(a) && !hasFreshDone) {
+              keep(done ? "recent-turn" : "no-done-report");
               continue;
             }
             const errAt = Math.max(Number.isFinite(at) ? at : 0, workerActivityAt(a));
@@ -9298,9 +9333,10 @@ ${detail}` : text, refs: [d.setId] };
               } else if (c.kind === "retired") {
                 if (!(workerActivityAt(fresh) < retiredCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
               } else if (c.aged) {
-                if (!(workerActivityAt(fresh) < cutoff) || (!idle(fresh) && !isErrored(fresh)) || hasPendingPermission(fresh)) continue;
+                if (!(workerActivityAt(fresh) < cutoff) || (!idle(fresh) && !(isErrored(fresh) && isErrRelayed(fresh))) || hasPendingPermission(fresh)) continue;
               } else if (c.errored) {
-                if (!isErrored(fresh) || (!isErrRelayed(fresh) && !Number.isFinite(c.at)) || hasPendingPermission(fresh)) continue;
+                const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !(Date.parse(fresh.lastPromptAt ?? "") > c.at);
+                if (!isErrored(fresh) || (!isErrRelayed(fresh) && !freshDoneOk) || hasPendingPermission(fresh)) continue;
                 if (await checkDirty(fresh.cwd)) {
                   report.kept.dirty.push(c.item);
                   continue;

@@ -4325,3 +4325,107 @@ test(
     }
   }),
 );
+
+test(
+  "idea-3141 review H1/M1/M2: unrelayed error never archives (even aged, missing errorTurnId, or stale done); aged relayed error archives",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const old = new Date(now - 10 * 86400_000).toISOString();
+    const t1Done = new Date(now - 90 * 60_000).toISOString();
+    const t2Prompt = new Date(now - 60 * 60_000).toISOString();
+    const t2Err = new Date(now - 45 * 60_000).toISOString();
+    const mk = (id: string, extra: any = {}) => {
+      const { labels: extraLabels, ...rest } = extra;
+      return {
+        id,
+        title: id,
+        cwd: briefRoot,
+        status: "error",
+        updatedAt: t2Err,
+        ...rest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...(extraLabels ?? {}) },
+      };
+    };
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      // H1: aged (10d) errored worker with NO relay -> MUST stay
+      ["w-aged-unrelayed", mk("w-aged-unrelayed", { updatedAt: old })],
+      // H1: aged (10d) errored worker WITH matching relay -> archives
+      ["w-aged-relayed", mk("w-aged-relayed", { updatedAt: old, errorTurnId: "t9", labels: { "vs.err-relayed": "t9" } })],
+      // M1: errored worker with old vs.err-relayed stamp but MISSING errorTurnId -> MUST fail closed (both non-aged and aged)
+      ["w-missing-turnid", mk("w-missing-turnid", { labels: { "vs.err-relayed": "t1" } })],
+      ["w-aged-missing-turnid", mk("w-aged-missing-turnid", { updatedAt: old, labels: { "vs.err-relayed": "t1" } })],
+      // M2: Turn 1 finished with [done], lead sent fix round (lastPromptAt > done.ts), Turn 2 errored unrelayed -> MUST stay
+      ["w-stale-done-err", mk("w-stale-done-err", { lastPromptAt: t2Prompt, errorTurnId: "t2" })],
+    ]);
+    const logDir = join(vsHome, "teams", "vibesquad");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, "log.jsonl"),
+      JSON.stringify({ ts: t1Done, agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abcdef1", refs: ["w-stale-done-err"] }) + "\n",
+    );
+    const h = harness(agents, {
+      briefRoot,
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(h.archivedIds, ["w-aged-relayed"], "only aged worker whose latest error was relayed archives");
+      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-aged-unrelayed"), "H1: aged unrelayed error kept");
+      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-aged-missing-turnid"), "M1: aged missing errorTurnId kept");
+      assert.ok(rep.kept["no-done-report"].some((x: any) => x.id === "w-missing-turnid"), "M1: missing errorTurnId fails closed");
+      assert.ok(rep.kept["recent-turn"].some((x: any) => x.id === "w-stale-done-err"), "M2: stale done cannot close fresh errored round");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 review L3: coalesced digest delivery to one lead shares dirty check per cwd across workers",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const sharedCwd = join(briefRoot, "shared-wt");
+    const dirtyCalls: string[] = [];
+    const mk = (id: string) => ({
+      id,
+      title: id,
+      cwd: sharedCwd,
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-b1", mk("w-b1")],
+      ["w-b2", mk("w-b2")],
+      ["w-b3", mk("w-b3")],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      leadWakeCooldownMs: 10,
+      isWorktreeDirty: async (cwd?: string) => {
+        dirtyCalls.push(String(cwd ?? ""));
+        return false;
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const logDir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, "log.jsonl"),
+        [
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 111", refs: ["w-b1"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 222", refs: ["w-b2"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 333", refs: ["w-b3"] }),
+        ].join("\n") + "\n",
+      );
+      h.scanLogs(false);
+      await wait(150);
+      assert.deepEqual(h.archivedIds.sort(), ["w-b1", "w-b2", "w-b3"]);
+      assert.equal(dirtyCalls.length, 1, `expected 1 shared dirty check for shared cwd, got ${dirtyCalls.length}`);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
