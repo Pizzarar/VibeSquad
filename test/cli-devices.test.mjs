@@ -4,6 +4,7 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -243,6 +244,61 @@ describe("vs pair (headless)", () => {
     assert.match(text, /Host id:\s+h{22}/);
     assert.match(text, /QR\n$/);
     assert.ok(!text.includes("<svg"));
+  });
+
+  test("requestPairStart and formatPairOutput handle relay-only pair/start responses (idea-3785)", async () => {
+    const token = auth.getLocalToken();
+    const tokenFile = join(home, "local-token");
+    const makeFetch = (payload) => async (url) => {
+      const u = new URL(url);
+      if (u.pathname === "/__vibesquad/local-proof") {
+        const nonce = u.searchParams.get("c");
+        const proof = createHmac("sha256", token).update(`vs-local-proof\0${nonce}\0${u.port}`).digest("hex");
+        return new Response(JSON.stringify({ proof }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.pathname === "/__vibesquad/pair/start") {
+        return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const relay = {
+      endpoint: "wss://relay.example/ws",
+      hostId: "h".repeat(22),
+      connected: true,
+      link: "vibesquad://pair#hostId=" + "h".repeat(22) + "&pub=abc&relay=wss%3A%2F%2Frelay.example%2Fws&code=654321",
+      browserLink: "https://relay.example/pair#hostId=" + "h".repeat(22) + "&pub=abc&relay=wss%3A%2F%2Frelay.example%2Fws&code=654321",
+      qrSvg: "<svg>relay</svg>",
+    };
+    const res = await cli.requestPairStart({
+      port: 49123,
+      file: tokenFile,
+      fetchImpl: makeFetch({ code: "654321", pairUrl: null, pairIpUrl: null, lanCertCovered: false, lanCertReason: "no cert", relay, expiresAt: Date.now() + 1000 }),
+    });
+    assert.equal(res.code, "654321");
+    assert.equal(res.pairUrl, null);
+    assert.equal(res.relay.link, relay.link);
+
+    const text = cli.formatPairOutput({ code: res.code, pairUrl: null, lanCertCovered: false, lanCertReason: "no cert", relay: { ...relay, qrSvg: undefined }, expiresAt: Date.now() + 1000 }, "RELAY_QR\n");
+    assert.match(text, /Pairing code:\s+654 321/);
+    assert.doesNotMatch(text, /Pairing link:\s+null/);
+    assert.match(text, /Direct pairing:\s+unavailable \(using relay\)/);
+    assert.match(text, /Relay link:\s+vibesquad:\/\/pair#/);
+    assert.match(text, /Relay browser:\s+https:\/\/relay\.example\/pair#/);
+    assert.match(text, /Host id:\s+h{22}/);
+    assert.match(text, /relay link/i);
+    assert.doesNotMatch(text, /install the CA/i);
+    assert.match(text, /RELAY_QR\n$/);
+    assert.ok(!text.includes("<svg"));
+
+    const both = cli.formatPairOutput({ code: "654321", pairUrl: "https://pc:4180/pair?code=654321", relay: { ...relay, qrSvg: undefined }, expiresAt: Date.now() + 1000 }, "");
+    assert.match(both, /Pairing link:\s+https:\/\/pc:4180\/pair\?code=654321/);
+    assert.match(both, /Relay link:\s+vibesquad:\/\/pair#/);
+    assert.match(both, /install the CA/i);
+
+    await assert.rejects(
+      cli.requestPairStart({ port: 49123, file: tokenFile, fetchImpl: makeFetch({ code: "654321", pairUrl: null, relay: null }) }),
+      /unexpected pair\/start response/,
+    );
   });
 });
 

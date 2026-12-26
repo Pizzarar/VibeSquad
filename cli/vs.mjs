@@ -3192,19 +3192,31 @@ async function commandOpen(flags) {
 export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   const lines = [];
   const code = String(p.code ?? "");
+  const hasDirect = typeof p.pairUrl === "string" && p.pairUrl.length > 0;
+  const relayLink = typeof p.relay?.link === "string" && p.relay.link.length > 0 ? p.relay.link : "";
   lines.push(`Pairing code:   ${code.slice(0, 3)} ${code.slice(3)}   (expires ${p.expiresAt ? new Date(p.expiresAt).toLocaleTimeString() : "in 5 min"})`);
   if (p.role === "bug-tester") lines.push(`Role:           bug-tester [${(p.allowedTeams ?? []).join(", ")}]  (Log Bug + Bug Desk chat only)`);
-  lines.push(`Pairing link:   ${p.pairUrl}`);
+  if (hasDirect) lines.push(`Pairing link:   ${p.pairUrl}`);
+  else if (relayLink) lines.push(`Direct pairing: unavailable (using relay)`);
+  if (relayLink) lines.push(`Relay link:     ${relayLink}`);
+  if (p.relay?.browserLink) lines.push(`Relay browser:  ${p.relay.browserLink}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
   if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
-  lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
-  if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
+  if (hasDirect || p.caFingerprint?.full || p.caFingerprint?.short) {
+    lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
+  }
+  const hostId = p.hostId || p.relay?.hostId;
+  if (hostId) lines.push(`Host id:        ${hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
   if (p.androidApkAvailable && p.androidApkHttpUrl) lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
   if (p.androidApkAvailable && p.androidApkHttpUrl && p.androidApkSha256?.full) lines.push(`APK SHA-256:    ${p.androidApkSha256.full}`);
   lines.push("");
-  lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  if (hasDirect) {
+    lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  } else {
+    lines.push("Scan with the VibeSquad app (or open the relay link) to pair over the relay.");
+  }
   lines.push(`Paired devices: vs devices list   ·   lost phone: vs devices revoke <id|--all>   (port ${port})`);
   return lines.join("\n") + "\n" + (qr ? "\n" + qr : "");
 }
@@ -3223,7 +3235,9 @@ export async function requestPairStart({ port = Number(process.env.VIBESQUAD_POR
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`pairing refused (${res.status}): ${body?.error ?? "is the server running this version?"}`);
-  if (typeof body?.code !== "string" || typeof body?.pairUrl !== "string") throw new Error("unexpected pair/start response");
+  const hasDirect = typeof body?.pairUrl === "string" && body.pairUrl.length > 0;
+  const hasRelay = typeof body?.relay?.link === "string" && body.relay.link.length > 0;
+  if (typeof body?.code !== "string" || (!hasDirect && !hasRelay)) throw new Error("unexpected pair/start response");
   return body;
 }
 
@@ -3245,13 +3259,15 @@ async function commandPair(flags) {
   const port = Number(process.env.VIBESQUAD_PORT || 4180);
   const p = await requestPairStart({ port, ...scope });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
-  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, ...plain } = p;
+  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
+  const plain = relay ? { ...rest, relay: (({ qrSvg: _rSvg, ...r }) => r)(relay) } : rest;
   if (flags.json) {
     process.stdout.write(JSON.stringify(plain, null, 2) + "\n");
     return 0;
   }
   const { qrTerminal } = await import("../server/qr.mjs");
-  const qr = await qrTerminal(p.pairUrl).catch(() => "");
+  const qrTarget = plain.pairUrl || plain.relay?.link || "";
+  const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
   process.stdout.write(formatPairOutput(plain, qr, { port }));
   return 0;
 }
