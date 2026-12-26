@@ -1,5 +1,5 @@
 // "Try a branch" deploy card inside the Phone play station side panel (@and P5b, idea-2868).
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   buildDeployStatusAnnouncement,
   buildDeploySteps,
@@ -986,8 +986,9 @@ export function PhoneDeployCard(props: {
   const scrollTrackingActive = jobIsActive || isStarting;
 
   // Track user-initiated scrolls on the active scroller and outer cockpit centre while a job is starting or running
-  // so we never yank the person back on completion.
-  useEffect(() => {
+  // so we never yank the person back on completion. Use useLayoutEffect so listeners attach in the same commit as
+  // Start before the first auto-scroll or first-frame scroll key/drag can fire.
+  useLayoutEffect(() => {
     if (!scrollTrackingActive) return;
     const card = cardRef.current;
     if (!card) return;
@@ -2107,7 +2108,7 @@ export function PhoneDeployCard(props: {
             className={`pp-deploy-box ${failureView.tone === "warn" ? "pp-deploy-box-warn" : "pp-deploy-box-err"}`}
             data-testid="phone-deploy-error"
           >
-            <h4
+            <h2
               ref={errorTitleRef}
               tabIndex={-1}
               className="pp-deploy-status"
@@ -2116,7 +2117,7 @@ export function PhoneDeployCard(props: {
               aria-describedby={errorNextId}
             >
               {failureView.title}
-            </h4>
+            </h2>
             <p
               id={errorNextId}
               className="pp-deploy-msg"

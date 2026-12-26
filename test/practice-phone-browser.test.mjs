@@ -249,6 +249,7 @@ test("browser flow: start practice phone, elapsed starting status, ready without
 
         // Minor 7: Clicking Stop shows "Stopping… (Ns)" with non-live counter, and hides Connect.
         host.practice.stopFail = 1;
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await stopBtn.click();
         await page.waitForFunction(() => {
           const el = document.querySelector('[data-testid="phone-practice-elapsed"]');
@@ -495,6 +496,7 @@ test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/ex
         await page.setViewportSize({ width: 1085, height: 640 });
         await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
         await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await page.keyboard.press("Enter");
         await page.waitForFunction(() => /couldn't be confirmed stopped/i.test(document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || ""), null, { timeout: 8_000 });
         await waitFrames(page, 2);
@@ -559,6 +561,7 @@ test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/ex
           if (el) { el.style.width = ""; el.style.maxWidth = ""; }
         });
         await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await page.keyboard.press("Enter");
         await startBtn.waitFor({ state: "visible", timeout: 10_000 });
         await waitFrames(page, 2);
@@ -791,6 +794,7 @@ test("browser: short-window 900x420 header bar actions work without scrolling (i
 
         // 2. STOP_FAILED at 900x420: Stop practice phone is in header, uncovered, no scroll needed; pressing it retries & focuses visible Start practice phone.
         host.practice.stopFail = 1;
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await pane.getByTestId("phone-practice-stop-btn").click();
         await page.waitForFunction(() => /stop failed, retry/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
         await waitFrames(page, 3);
@@ -1103,6 +1107,7 @@ test("browser: crossing 520px mid-start moves Cancel cleanly and direct running 
         releaseBoot?.();
         await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
         await pane.getByTestId("phone-practice-stop-btn").waitFor({ state: "visible", timeout: 5_000 });
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await pane.getByTestId("phone-practice-stop-btn").click();
         await startBtn.waitFor({ state: "visible", timeout: 10_000 });
 
@@ -1158,6 +1163,43 @@ test("browser: crossing 520px mid-start moves Cancel cleanly and direct running 
         await waitFrames(page, 3);
         const directFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
         assert.equal(directFocus, "phone-practice-stop-btn", "direct running Start must hand focus to Stop phone");
+
+        // UX M4: accidental double-tap / Enter right after auto-focus on Stop (< 400 ms) is ignored.
+        let stopHits = 0;
+        await page.route("**/__vibesquad/device/practice/stop", async (route) => {
+          stopHits++;
+          await route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              ok: false,
+              configured: true,
+              state: "stop_failed",
+              deviceId: directDevId,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              error: "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.",
+              lastEvent: null,
+              elapsedMs: 0,
+            }),
+          });
+        });
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(120);
+        assert.equal(stopHits, 0, "immediate Enter right after Start auto-focuses Stop must be ignored (400 ms guard)");
+
+        // After the 400 ms window, Enter stops normally (here returning stop_failed while still live).
+        await page.waitForTimeout(350);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => /stop failed, retry/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 5_000 });
+        assert.equal(stopHits, 1, "Enter after 400 ms guard must send POST /practice/stop");
+
+        // UX M3: when live + stop_failed, status pill ("Live · In control") is hidden beside "Stop failed, retry",
+        // and the inline error matches the visible "Stop phone" button label.
+        assert.equal(await pane.getByTestId("phone-status-pill").count(), 0, "Live pill must not show beside Stop failed, retry");
+        const liveErrText = (await pane.getByTestId("phone-practice-error").innerText()).trim();
+        assert.match(liveErrText, /Press Stop phone to try again/i, `expected Stop phone label match while live, got: ${liveErrText}`);
       },
     );
   } finally {
