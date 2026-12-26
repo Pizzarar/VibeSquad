@@ -739,6 +739,7 @@ function listPromises(cfg, work, opts) {
 // read them: a missing one would make its Timeline bar wrong.
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
+const LANE_BLOCKED_CAP = 10;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
 function laneUnitRow(u, withDeps) {
@@ -747,6 +748,20 @@ function laneUnitRow(u, withDeps) {
   return {
     id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
     ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+  };
+}
+function blockedUnitReason(u) {
+  for (const field of [u?.reason, u?.blockedReason, u?.blocker]) {
+    if (typeof field === "string" && field.trim()) return field.trim().slice(0, LINK_MAX);
+  }
+  return null;
+}
+function blockedUnitRow(u) {
+  return {
+    id: String(u.id ?? ""),
+    goal: String(u.goal ?? "").slice(0, GOAL_MAX),
+    reason: blockedUnitReason(u),
+    ...(u.needsOwner === true ? { needsOwner: true } : {}),
   };
 }
 function isMainCheckoutDir(dir) {
@@ -783,7 +798,7 @@ function laneFromKey(key) {
   return (slash >= 0 ? s.slice(slash + 1) : s).trim().toLowerCase();
 }
 function listLaneUnits(cfg, opts) {
-  const laneNext = {}, laneFeatureUnits = {}, rawDoneUnits = [], repoByProject = {};
+  const laneNext = {}, laneFeatureUnits = {}, laneBlocked = {}, laneBlockedTotal = {}, rawDoneUnits = [], repoByProject = {};
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
       const pk = String(t.id ?? "").trim().toLowerCase();
@@ -802,9 +817,22 @@ function listLaneUnits(cfg, opts) {
       const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
+      // idea-3156: status=blocked units only (kept separate from lane-open-units.mjs open-unit rule).
+      const blocked = all.filter(u => u && typeof u === "object" && String(u.status ?? "").trim().toLowerCase() === "blocked");
+      if (blocked.length) {
+        laneBlockedTotal[key] = blocked.length;
+        laneBlocked[key] = blocked.slice(0, LANE_BLOCKED_CAP).map(blockedUnitRow);
+      }
     } catch { /* bad lane path: omitted */ }
   }
-  return { laneNext, ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}), _rawDoneUnits: rawDoneUnits, _repoByProject: repoByProject };
+  return {
+    laneNext,
+    ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
+    ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
+    ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    _rawDoneUnits: rawDoneUnits,
+    _repoByProject: repoByProject,
+  };
 }
 function applyCodeTruthToLaneUnits(laneUnitsMap, truth) {
   if (!laneUnitsMap || !truth?.units) return laneUnitsMap;
@@ -1019,6 +1047,8 @@ export function schedulerStatus(opts = {}) {
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext,
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
+    ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),
+    ...(laneData.laneBlockedTotal ? { laneBlockedTotal: laneData.laneBlockedTotal } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,
@@ -1541,6 +1571,7 @@ export function resetWaveUnitEpoch(project, unitId, input = {}, opts = {}) {
  * Deliver slot: `merged` -> state done, `parked` / `needs-owner` -> state parked (the owner's reset makes a fresh record).
  * Server-only (no route); the dispatch record and checkpoints stay for audit.
  */
+const RETIRE_REASON_CODE_RE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?::\s|$)/;
 export function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
   if (!["merged", "parked", "needs-owner"].includes(outcome)) fail("invalid retire outcome");
   return mutate("retire", { workId }, opts, (state, cfg, ts) => {
@@ -1550,7 +1581,8 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
       ...(outcome === "merged" && { verificationSha }) }, ts);
     w.state = outcome === "merged" ? "done" : "parked";
     if (w.state === "parked") w.parkedAt = ts;
-    w.retired = { outcome, reason, ts };
+    const reasonCode = typeof reason === "string" ? RETIRE_REASON_CODE_RE.exec(reason.trim())?.[1] ?? null : null;
+    w.retired = { outcome, reason, ...(reasonCode ? { reasonCode } : {}), ts };
     emit(state, "retire", ts, w.project, w);
     return w;
   });
