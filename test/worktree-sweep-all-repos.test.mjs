@@ -4,7 +4,7 @@
 import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1075,3 +1075,49 @@ test("idea-2792: CLI gates removal before discovery and server removal requires 
   assert.match(serve, /if \(process\.env\.VS_WORKTREE_AUTOSWEEP !== "0"\)/);
   assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply", afterBacklog: compileCacheAfterBacklog\(\) \}\)/);
 });
+
+test("idea-2661: CLI vs worktree sweep --apply distinguishes lock contention (busy) from a clean empty sweep", () =>
+  withTmp((root) => {
+    const cli = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    const scratch = join(root, "scratch");
+    const home = join(root, "home");
+    mkdirSync(join(home, "runner", "agents"), { recursive: true });
+    mkdirSync(sanct, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    initRepo(repo);
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: sanct, VIBESQUAD_SCRATCH_DIR: scratch, VIBESQUAD_HOME: home };
+    for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VIBESQUAD_AGENT_ID", "VIBESQUAD_AGENT_TOKEN"]) delete env[k];
+    const run = (extra) => spawnSync(process.execPath, [cli, "worktree", "sweep", "--apply", "--here", "--sizes", "--quiet", ...extra], { cwd: repo, env, encoding: "utf8", timeout: 60_000 });
+
+    const release = acquireSweepLock(sanct);
+    assert.equal(typeof release, "function");
+    try {
+      const lockBefore = readFileSync(join(sanct, SWEEP_LOCK_FILE), "utf8");
+      const busySummary = run(["--summary"]);
+      assert.equal(busySummary.status, 75, `expected exit 75 when lock held, got ${busySummary.status}: ${busySummary.stderr}`);
+      const busySummaryJson = JSON.parse(busySummary.stdout);
+      assert.equal(busySummaryJson.busy, true);
+      assert.equal(busySummaryJson.apply, true);
+      assert.equal(busySummaryJson.dangling, 0);
+      assert.match(busySummary.stderr, /holds the sanctuary lock; busy, nothing removed \(exit 75\)/);
+      assert.doesNotMatch(busySummary.stderr, /agent roster unreadable/);
+
+      const busyFull = run([]);
+      assert.equal(busyFull.status, 75, `expected exit 75 when lock held, got ${busyFull.status}: ${busyFull.stderr}`);
+      const busyFullJson = JSON.parse(busyFull.stdout);
+      assert.equal(busyFullJson.busy, true);
+      assert.deepEqual(busyFullJson.repos, []);
+      assert.match(busyFull.stderr, /holds the sanctuary lock; busy, nothing removed \(exit 75\)/);
+      assert.equal(readFileSync(join(sanct, SWEEP_LOCK_FILE), "utf8"), lockBefore, "original lock untouched");
+    } finally {
+      release();
+    }
+
+    const done = run(["--summary"]);
+    assert.equal(done.status, 0, done.stderr);
+    const doneJson = JSON.parse(done.stdout);
+    assert.equal(doneJson.busy, undefined);
+    assert.doesNotMatch(done.stderr, /holds the sanctuary lock/);
+  }));
