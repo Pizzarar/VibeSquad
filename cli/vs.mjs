@@ -1709,6 +1709,48 @@ async function commandWho(flags) {
     return { ...entry, line: formatWhoLine(entry) };
   });
 
+  // idea-3680: when no live lead/Buddy exists, find wakeable auto-archived lead/Buddy holders (never manually archived,
+  // (old), former-*, or respawnedAs) so `vs who` shows ASLEEP (still exit 1 so callers never mistake asleep for live).
+  const findAsleepEntries = (roleFilter) => {
+    const wakeable = [];
+    for (const a of agents) {
+      if (!a?.archivedAt || a.labels?.["vs.auto-archived"] !== "1") continue;
+      if (String(a.labels?.respawnedAs ?? "").trim()) continue;
+      if (/^\s*\(old\)/i.test(String(a.title ?? a.name ?? ""))) continue;
+      const proj = { ...a, archivedAt: null, archived: false, status: "idle", lost: false };
+      const hit = whoCandidate(proj, { teams: TEAM_DEFS, wantTeamId, wantLane, squadWide, removedLanes });
+      if (!hit) continue;
+      const { teamId, lane, role } = hit;
+      if (roleFilter === "all" ? role !== "lead" && role !== "brainstorm" : role !== roleFilter) continue;
+      wakeable.push({ agent: proj, raw: a, title: String(a.title ?? a.name ?? "").trim() || a.id, role, teamId, lane });
+    }
+    if (!wakeable.length) return [];
+    const topicOf = (m) => String(m.raw.labels?.topic ?? m.raw.labels?.["vs.inbox-card-id"] ?? "").trim().toLowerCase();
+    const groups = new Map();
+    for (const m of wakeable) {
+      const k = `${m.lane.toLowerCase()}\0${m.role}\0${m.role === "lead" ? "" : topicOf(m)}`;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(m);
+    }
+    const picked = [];
+    for (const group of groups.values()) {
+      const { winner } = resolveLeadWinner(group.map((m) => m.agent));
+      if (!winner) continue;
+      const m = group.find((x) => x.raw.id === winner.id);
+      if (m) picked.push(m);
+    }
+    if (squadWide) {
+      const order = new Map(identity.team.lanes.map((l, i) => [String(l.id).toLowerCase(), i]));
+      const rank = (m) => order.get(m.lane.toLowerCase()) ?? order.size;
+      picked.sort((x, y) => rank(x) - rank(y) || x.lane.localeCompare(y.lane));
+    }
+    return picked.map(({ raw: a, title, role, teamId, lane }) => {
+      const { tokens, tokensLabel } = extractAgentTokens(a);
+      const entry = { id: a.id, title, role, status: "asleep", queued: null, team: teamId, lane, tokens, tokensLabel };
+      return { ...entry, line: formatWhoLine(entry) };
+    });
+  };
+
   // Single-role seats resolve a winner (docs/PLAN_BUGS_BATCH2.md block 0 for Buddies): a closed-but-resumable holder
   // (a lost lead/Buddy) loses to a live one, and 2+ live holders of the same seat is a conflict. Buddies are one seat per topic.
   if (target === "lead" || target === "brainstorm") {
@@ -1765,6 +1807,18 @@ async function commandWho(flags) {
       }
       return next;
     });
+    if (!entries.length) {
+      const asleep = findAsleepEntries(target);
+      if (asleep.length) {
+        if (flags.json) {
+          process.stdout.write(JSON.stringify({ status: "asleep", entries: asleep }, null, 2) + "\n");
+          return 1;
+        }
+        process.stdout.write("ASLEEP\n");
+        for (const item of asleep) process.stdout.write(`${item.line}\n`);
+        return 1;
+      }
+    }
     const status = conflictIds.size ? "conflict" : entries.length ? "ok" : "none";
     const exitCode = conflictIds.size ? 2 : entries.length ? 0 : 1;
     if (flags.json) {
@@ -1784,6 +1838,25 @@ async function commandWho(flags) {
     return 0;
   }
 
+  if (matched.length === 0 && target === "all") {
+    const asleep = findAsleepEntries("all");
+    if (asleep.length) {
+      if (flags.json) {
+        process.stdout.write(JSON.stringify({ status: "asleep", entries: asleep }, null, 2) + "\n");
+        return 1;
+      }
+      process.stdout.write("ASLEEP\n");
+      let lastLane = null;
+      for (const item of asleep) {
+        if (squadWide && item.lane !== lastLane) {
+          process.stdout.write(`[${item.lane}]\n`);
+          lastLane = item.lane;
+        }
+        process.stdout.write(`${item.line}\n`);
+      }
+      return 1;
+    }
+  }
   const status = matched.length > 0 ? "ok" : "none";
   const exitCode = matched.length > 0 ? 0 : 1;
   if (flags.json) {
