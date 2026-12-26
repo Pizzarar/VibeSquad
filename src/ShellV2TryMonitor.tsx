@@ -355,7 +355,7 @@ function TryPicker({ options, currentId, starting, stopping, error, search, onSe
         const open = option.state === "running";
         const isStopping = stopping === option.ref;
         const age = agoText(option.updatedAt);
-        const isStaleLocal = (option.behindBase ?? 0) > 0;
+        const isStaleLocal = (option.behindBase ?? 0) > 0 || option.behindBaseUnknown === true;
         const label = option.landed ? "newest version" : isStaleLocal ? `local ${option.ref}` : option.title;
         return <li key={option.ref}>
           <div>
@@ -367,9 +367,10 @@ function TryPicker({ options, currentId, starting, stopping, error, search, onSe
             </b>
             <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></>
               : option.state === "failed" ? `${option.ref} · ${option.error}`
+              : option.behindBaseUnknown ? `${age ? `${age} · ` : ""}update count unknown · ${option.ref}`
               : isStaleLocal ? `${age ? `${age} · ` : ""}${option.behindBase} ${option.behindBase === 1 ? "commit" : "commits"} behind · ${option.ref}`
-              : option.landed ? `${option.title} · ${option.ref}`
-              : `${option.ref} · ${age}`}</span>
+              : option.landed ? `${option.title} · ${option.ref}${option.behindUnknown ? " · update check unknown" : ""}`
+              : `${option.ref} · ${age}${option.behindUnknown ? " · update check unknown" : ""}`}</span>
           </div>
           {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}
             onClick={() => onStop(option)}>{isStopping ? "Stopping…" : "Stop"}</button>}

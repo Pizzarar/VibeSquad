@@ -711,3 +711,34 @@ test("startTryBuild stopped right as build completes refuses to publish preview 
   const opts = await listTryOptions(scope);
   assert.equal(opts[0]?.state, "ready", "stopped build returns cleanly to ready");
 });
+
+test("bug790 item 14: failed rev-list reports unknown instead of 0 behind", async t => {
+  const { revListCount } = await import("../server/try-builds.mjs");
+  assert.equal(await revListCount("/unused", "a..b", async () => { throw new Error("git failed"); }), null);
+  assert.equal(await revListCount("/unused", "a..b", async () => "not-a-number"), null);
+  assert.equal(await revListCount("/unused", "a..b", async () => "3\n"), 3);
+
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-revfail-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "revfail";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "feat: base");
+  const scope = { project, repoRoot, home };
+  await (await startTryBuild({ ...scope, root, build, ref: "master" })).done;
+  // Point pinnedSha in the preview state file at a commit that does not exist so git rev-list fails.
+  const { stateFile } = await import("../server/preview-read.mjs");
+  const sf = stateFile(project, "master", home);
+  const rec = JSON.parse(readFileSync(sf, "utf8"));
+  rec.pinnedSha = "deadbeef".repeat(5);
+  writeFileSync(sf, JSON.stringify(rec));
+  const [running] = await listTryOptions(scope);
+  assert.equal(running.state, "running");
+  assert.equal(running.behind, undefined, "failed rev-list must not report a numeric behind count");
+  assert.equal(running.behindUnknown, true, "failed rev-list must report behindUnknown: true");
+});
