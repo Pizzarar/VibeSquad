@@ -277,3 +277,211 @@ export function wordDiff(a: string, b: string, maxTokens = 400): DiffSeg[] {
   return out;
 }
 
+// Fast triage helpers (sb-review-speed): flat ordering across groups, next unchecked jump,
+// hidden-by-filter match counting, auto-advance preference, and virtual window math.
+
+export type FlatReviewEntry = {
+  row: ReviewRow;
+  cls: RowClass;
+  groupId: string;
+  groupLabel: string;
+  indexInGroup: number;
+  groupSize: number;
+};
+
+/** Flatten grouped blocks into exact display order across all classes and groups. */
+export function flattenReviewBlocks(blocks: ReviewClassBlock[]): FlatReviewEntry[] {
+  const out: FlatReviewEntry[] = [];
+  for (const b of blocks) {
+    for (const g of b.groups) {
+      const len = g.rows.length;
+      for (let i = 0; i < len; i++) {
+        out.push({ row: g.rows[i], cls: b.cls, groupId: g.id, groupLabel: g.label, indexInGroup: i, groupSize: len });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Find the index of the next unchecked row after `fromIndex`, wrapping around once.
+ * Returns -1 when there are no unchecked rows.
+ */
+export function findNextUncheckedIndex(
+  entries: FlatReviewEntry[],
+  fromIndex: number,
+  isDone?: (r: ReviewRow) => boolean,
+): number {
+  const n = entries.length;
+  if (!n) return -1;
+  const unchecked = (r: ReviewRow) => (isDone ? !isDone(r) : r.unreviewed);
+  const start = fromIndex >= 0 && fromIndex < n ? fromIndex + 1 : 0;
+  for (let offset = 0; offset < n; offset++) {
+    const idx = (start + offset) % n;
+    if (unchecked(entries[idx].row)) return idx;
+  }
+  return -1;
+}
+
+/** Convenience wrapper: find next unchecked row starting after `currentId`. */
+export function findNextUncheckedEntry(
+  entries: FlatReviewEntry[],
+  currentId: string | null,
+  isDone?: (r: ReviewRow) => boolean,
+): FlatReviewEntry | null {
+  const at = currentId ? entries.findIndex((e) => e.row.id === currentId) : -1;
+  const next = findNextUncheckedIndex(entries, at, isDone);
+  return next >= 0 ? entries[next] : null;
+}
+
+/** Count rows matching the current search that are hidden by active type/contract filters. */
+export type HiddenMatchesSummary = {
+  hidden: number;
+  byClass: Record<RowClass, number>;
+  hiddenByContractsOnly: boolean;
+};
+
+export function countHiddenSearchMatches(
+  allCandidates: ReviewRow[],
+  opts: {
+    query: string;
+    speakerKey: string | null;
+    classes: ReadonlySet<RowClass>;
+    onlyContracts: boolean;
+    tooLong: boolean;
+    unreviewed: boolean;
+    mine: boolean;
+    mineTest?: (r: ReviewRow) => boolean;
+  },
+): HiddenMatchesSummary {
+  const byClass: Record<RowClass, number> = { story: 0, flavor: 0, contracts: 0, ui: 0 };
+  const hasTypeFilter = opts.classes.size > 0 || opts.onlyContracts;
+  if (!opts.query.trim() || !hasTypeFilter) return { hidden: 0, byClass, hiddenByContractsOnly: false };
+  const matching = filterRows(allCandidates, {
+    query: opts.query,
+    speakerKey: opts.speakerKey,
+    classes: new Set(),
+    tooLong: opts.tooLong,
+    unreviewed: opts.unreviewed,
+  });
+  const pool = opts.mine && opts.mineTest ? matching.filter(opts.mineTest) : matching;
+  let hidden = 0;
+  for (const r of pool) {
+    const inClass = opts.classes.size === 0 || opts.classes.has(r.cls);
+    const inOnly = !opts.onlyContracts || r.kind === "contract";
+    if (!inClass || !inOnly) {
+      hidden++;
+      byClass[r.cls]++;
+    }
+  }
+  return { hidden, byClass, hiddenByContractsOnly: opts.onlyContracts && opts.classes.size === 0 };
+}
+
+export const AUTO_ADVANCE_KEY = "vs.storybook.autoAdvanceOk";
+export const REVIEW_MODE_KEY = "vs.storybook.reviewMode";
+
+export type ReviewMode = "list" | "focus";
+
+type SimpleStorage = Pick<Storage, "getItem" | "setItem">;
+
+function getDefaultStorage(): SimpleStorage | null {
+  try { return typeof localStorage !== "undefined" ? localStorage : null; } catch { return null; }
+}
+
+export function readAutoAdvance(storage: SimpleStorage | null = getDefaultStorage()): boolean {
+  try {
+    const v = storage?.getItem(AUTO_ADVANCE_KEY);
+    if (v === "0") return false;
+    if (v === "1") return true;
+  } catch { /* ignore storage errors */ }
+  return true;
+}
+
+export function writeAutoAdvance(enabled: boolean, storage: SimpleStorage | null = getDefaultStorage()): void {
+  try { storage?.setItem(AUTO_ADVANCE_KEY, enabled ? "1" : "0"); } catch { /* ignore storage errors */ }
+}
+
+export function readReviewMode(storage: SimpleStorage | null = getDefaultStorage()): ReviewMode {
+  try {
+    const v = storage?.getItem(REVIEW_MODE_KEY);
+    if (v === "focus" || v === "list") return v;
+  } catch { /* ignore storage errors */ }
+  return "list";
+}
+
+export function writeReviewMode(mode: ReviewMode, storage: SimpleStorage | null = getDefaultStorage()): void {
+  try { storage?.setItem(REVIEW_MODE_KEY, mode); } catch { /* ignore storage errors */ }
+}
+
+export type VirtualWindow = {
+  start: number;
+  end: number;
+  topPad: number;
+  bottomPad: number;
+  totalHeight: number;
+};
+
+/**
+ * Pure prefix-sum virtual window calculation for one group's rows.
+ * Renders only rows intersecting `[localScrollTop - overscanPx, localScrollTop + viewportHeight + overscanPx]`,
+ * with top/bottom spacer heights so scrolling stays smooth even with 4,000+ rows.
+ */
+export function computeVirtualWindow(opts: {
+  count: number;
+  getHeight: (index: number) => number;
+  localScrollTop: number;
+  viewportHeight: number;
+  overscanPx?: number;
+  gapPx?: number;
+  forceIncludeIndex?: number;
+}): VirtualWindow {
+  const { count, getHeight, localScrollTop, viewportHeight, overscanPx = 480, gapPx = 4, forceIncludeIndex = -1 } = opts;
+  if (count <= 0) return { start: 0, end: 0, topPad: 0, bottomPad: 0, totalHeight: 0 };
+  const offsets = new Array<number>(count + 1);
+  offsets[0] = 0;
+  for (let i = 0; i < count; i++) {
+    const h = Math.max(24, getHeight(i));
+    offsets[i + 1] = offsets[i] + h + (i < count - 1 ? gapPx : 0);
+  }
+  const totalHeight = offsets[count];
+  const minY = Math.max(0, localScrollTop - overscanPx);
+  const maxY = localScrollTop + Math.max(100, viewportHeight) + overscanPx;
+
+  // Binary search first index whose bottom edge > minY
+  let lo = 0, hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid + 1] <= minY) lo = mid + 1;
+    else hi = mid;
+  }
+  let start = Math.min(count - 1, lo);
+
+  // Binary search first index whose top edge >= maxY
+  lo = start; hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid] < maxY) lo = mid + 1;
+    else hi = mid;
+  }
+  let end = Math.max(start + 1, lo);
+
+  if (forceIncludeIndex >= 0 && forceIncludeIndex < count) {
+    if (forceIncludeIndex < start) start = forceIncludeIndex;
+    if (forceIncludeIndex >= end) end = forceIncludeIndex + 1;
+  }
+
+  const topPad = offsets[start];
+  const bottomPad = Math.max(0, totalHeight - offsets[end]);
+  return { start, end, topPad, bottomPad, totalHeight };
+}
+
+/** Estimate the top Y offset of a row index inside a group list. */
+export function estimateRowOffset(count: number, targetIndex: number, getHeight: (index: number) => number, gapPx = 4): number {
+  const stop = Math.max(0, Math.min(count - 1, targetIndex));
+  let y = 0;
+  for (let i = 0; i < stop; i++) {
+    y += Math.max(24, getHeight(i)) + gapPx;
+  }
+  return y;
+}
+

@@ -149,13 +149,21 @@ export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);`,
   const logicUrl = pathToFileURL(join(process.cwd(), "src/storybookLogic.ts")).href;
   const progressUrl = pathToFileURL(join(process.cwd(), "src/storybookProgressLogic.ts")).href;
   const suggestionsUrl = pathToFileURL(join(process.cwd(), "src/storybookSuggestionsLogic.ts")).href;
+  writeFileSync(
+    join(dir, "StorybookFocusReview.mjs"),
+    `import React from "./react.mjs";
+export function StorybookFocusReview(props) {
+  return React.createElement("div", { "data-testid": "sb-focus-view", "data-index": props.index, "data-total": props.entries.length });
+}`,
+  );
   const code = transformSync("StorybookText.tsx", readFileSync(new URL("../src/StorybookText.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "\.\/storybookReview"/g, `from "${reviewUrl}"`)
     .replace(/from "\.\/storybookLogic"/g, `from "${logicUrl}"`)
     .replace(/from "\.\/storybookProgressLogic"/g, `from "${progressUrl}"`)
-    .replace(/from "\.\/storybookSuggestionsLogic"/g, `from "${suggestionsUrl}"`);
+    .replace(/from "\.\/storybookSuggestionsLogic"/g, `from "${suggestionsUrl}"`)
+    .replace(/from "\.\/StorybookFocusReview"/g, `from "./StorybookFocusReview.mjs"`);
   writeFileSync(join(dir, "StorybookText.mjs"), code);
 
   let mod;
@@ -492,6 +500,150 @@ export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);`,
     tree = m.render(props);
     assert.deepEqual(undone, ["k-s1"]);
     assert.equal(byId(tree, "sb-flag-undo"), undefined, "Undo strip clears after undo succeeds");
+  });
+
+  test("sb-review-speed: hidden search matches banner, mode switch, auto-advance toggle, and next-not-checked opens closed groups", async () => {
+    const { StorybookText } = await loadMod();
+    const mkLine = (id, cls, text, unreviewed = true, group = cls) => ({
+      id, kind: "line", display: id, aliases: [], source: { path: `data/${cls}.json`, line: 1 },
+      links: [], production: null,
+      data: { text, rowClass: cls, speakerKind: "system", speakerId: group, group, status: unreviewed ? "DRAFT" : "OWNER-OK" },
+    });
+    const ents = [
+      mkLine("s1", "story", "Harbor patrol log", false, "alpha"),
+      mkLine("u1", "ui", "Harbor dock button", true, "beta"),
+      mkLine("f1", "flavor", "Harbor mist note", true, "gamma"),
+    ];
+    const localIdx = L.indexEntities(ents);
+    const rows = R.buildReviewRows(ents, localIdx, []);
+    const m = mount(StorybookText);
+    const props = { rows, idx: localIdx, focus: null, renderChip: (e, label) => label ?? e.display };
+    const byId = (t, id) => findAll(t, (n) => n.props?.["data-testid"] === id)[0];
+    const textOf = (node) => (typeof node === "string" || typeof node === "number" ? String(node) : (node?.children ?? []).map(textOf).join(""));
+
+    // Filter to Story only, search "harbor" -> Flavor and UI matches are hidden!
+    let tree = m.render(props);
+    assert.ok(byId(tree, "sb-keyhint"), "visible key hint rendered in list mode");
+    assert.ok(byId(tree, "sb-next-unreviewed"), "Next not checked button rendered");
+    assert.ok(byId(tree, "sb-auto-advance"), "Move on after OK checkbox rendered");
+
+    byId(tree, "sb-text-class-story").props.onClick();
+    tree = m.render(props);
+    byId(tree, "sb-text-search").props.onChange({ target: { value: "harbor" } });
+    tree = m.render(props);
+
+    const banner = byId(tree, "sb-hidden-matches");
+    assert.ok(banner, "hidden matches banner appears when class filter hides search hits");
+    assert.match(textOf(banner), /2 more matches hidden/);
+    const showBtn = byId(tree, "sb-show-hidden-matches");
+    assert.match(textOf(showBtn), /Show all 3/);
+
+    // Clicking "Show all 3" clears class filter and reveals all 3 matches
+    showBtn.props.onClick();
+    tree = m.render(props);
+    assert.equal(byId(tree, "sb-hidden-matches"), undefined, "banner clears after showing hidden matches");
+    assert.match(textOf(byId(tree, "sb-text-n")), /3 rows/);
+
+    // Clear search so ui/flavor groups default closed; clicking Next not checked opens the group with u1/f1
+    byId(tree, "sb-text-search").props.onChange({ target: { value: "" } });
+    tree = m.render(props);
+    const groupsBefore = findAll(tree, (n) => n.type === "button" && n.props?.className === "sb-tgroup-head");
+    const closedCountBefore = groupsBefore.filter((g) => g.props["aria-expanded"] === false).length;
+    assert.equal(closedCountBefore, 2, "flavor and ui groups start collapsed");
+    byId(tree, "sb-next-unreviewed").props.onClick();
+    tree = m.render(props);
+    const groupsAfter = findAll(tree, (n) => n.type === "button" && n.props?.className === "sb-tgroup-head");
+    const closedCountAfter = groupsAfter.filter((g) => g.props["aria-expanded"] === false).length;
+    assert.equal(closedCountAfter, 1, "Next not checked auto-opens the closed group containing the unchecked row");
+
+    // Switch to One at a time mode
+    byId(tree, "sb-mode-focus").props.onClick();
+    tree = m.render(props);
+    const focusNode = findAll(tree, (n) => typeof n.type === "function" && n.type.name === "StorybookFocusReview")[0];
+    assert.ok(focusNode, "One at a time view renders");
+    assert.equal(focusNode.props.entries.length, 3);
+  });
+});
+
+describe("sb-review-speed pure helpers", () => {
+  test("flattenReviewBlocks & findNextUncheckedEntry cross groups and wrap around", () => {
+    const mk = (id, cls, group, unreviewed) => ({
+      id, kind: "line", entityId: id, cls, group, groupId: `${cls}\u0000${group}`,
+      speaker: "", speakerRef: null, text: id, title: null, file: "a.json", keyPath: id, line: 1,
+      status: unreviewed ? "DRAFT" : "OWNER-OK", unreviewed, placeholder: false, tooLong: null, haystack: id,
+    });
+    const blocks = R.groupRows([mk("a", "story", "g1", false), mk("b", "story", "g1", false), mk("c", "ui", "g2", true), mk("d", "ui", "g2", true)]);
+    const flat = R.flattenReviewBlocks(blocks);
+    assert.deepEqual(flat.map((e) => e.row.id), ["a", "b", "c", "d"]);
+    assert.equal(R.findNextUncheckedEntry(flat, "a")?.row.id, "c");
+    assert.equal(R.findNextUncheckedEntry(flat, "c")?.row.id, "d");
+    assert.equal(R.findNextUncheckedEntry(flat, "d")?.row.id, "c", "wraps around to first unchecked row");
+    assert.equal(R.findNextUncheckedEntry(flat.slice(0, 2), "a"), null, "returns -1/null when all checked");
+  });
+
+  test("countHiddenSearchMatches reports exact hidden count and class breakdown", () => {
+    const mk = (id, cls, text, kind = "line") => ({
+      id, kind, entityId: id, cls, group: cls, groupId: cls,
+      speaker: "", speakerRef: null, text, title: null, file: "a.json", keyPath: id, line: 1,
+      status: "DRAFT", unreviewed: true, placeholder: false, tooLong: null, haystack: text.toLowerCase(),
+    });
+    const rows = [
+      mk("s1", "story", "signal flare"),
+      mk("f1", "flavor", "signal smoke"),
+      mk("u1", "ui", "signal lost"),
+      mk("u2", "ui", "signal back"),
+      mk("c1", "contracts", "signal run", "contract"),
+    ];
+    const hidden = R.countHiddenSearchMatches(rows, {
+      query: "signal", speakerKey: null, classes: new Set(["story"]), onlyContracts: false, tooLong: false, unreviewed: false, mine: false,
+    });
+    assert.equal(hidden.hidden, 4);
+    assert.deepEqual(hidden.byClass, { story: 0, flavor: 1, contracts: 1, ui: 2 });
+    assert.equal(hidden.hiddenByContractsOnly, false);
+
+    // No query -> never shows hidden banner
+    const empty = R.countHiddenSearchMatches(rows, {
+      query: "", speakerKey: null, classes: new Set(["story"]), onlyContracts: false, tooLong: false, unreviewed: false, mine: false,
+    });
+    assert.equal(empty.hidden, 0);
+
+    // Contracts-only filter hiding non-contract search matches
+    const con = R.countHiddenSearchMatches(rows, {
+      query: "signal", speakerKey: null, classes: new Set(), onlyContracts: true, tooLong: false, unreviewed: false, mine: false,
+    });
+    assert.equal(con.hidden, 4);
+    assert.equal(con.hiddenByContractsOnly, true);
+  });
+
+  test("computeVirtualWindow keeps DOM small for 4,000 rows with accurate spacer heights", () => {
+    const count = 4000;
+    const h = () => 96;
+    const top = R.computeVirtualWindow({ count, getHeight: h, localScrollTop: 0, viewportHeight: 900, overscanPx: 480, gapPx: 4 });
+    assert.equal(top.start, 0);
+    assert.ok(top.end < 25, `expected < 25 mounted rows at top, got ${top.end}`);
+    assert.equal(top.topPad, 0);
+    assert.ok(top.bottomPad > 380_000, "bottom spacer preserves total scroll height");
+    assert.equal(top.totalHeight, count * 96 + (count - 1) * 4);
+
+    // Middle of 4,000 rows: row 2000 starts at 2000 * 100 = 200,000
+    const mid = R.computeVirtualWindow({ count, getHeight: h, localScrollTop: 200_000, viewportHeight: 900, overscanPx: 480, gapPx: 4 });
+    assert.ok(mid.start >= 1990 && mid.start <= 1998, `mid start=${mid.start}`);
+    assert.ok(mid.end - mid.start < 30, `only viewport+overscan mounted (${mid.end - mid.start})`);
+    assert.ok(mid.topPad > 195_000 && mid.bottomPad > 195_000);
+    assert.equal(R.estimateRowOffset(count, 2000, h, 4), 200_000);
+  });
+
+  test("autoAdvance and reviewMode preferences round-trip safely", () => {
+    const map = new Map();
+    const store = { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, v) };
+    assert.equal(R.readAutoAdvance(store), true, "default auto-advance is ON");
+    R.writeAutoAdvance(false, store);
+    assert.equal(R.readAutoAdvance(store), false);
+    R.writeAutoAdvance(true, store);
+    assert.equal(R.readAutoAdvance(store), true);
+    assert.equal(R.readReviewMode(store), "list");
+    R.writeReviewMode("focus", store);
+    assert.equal(R.readReviewMode(store), "focus");
   });
 });
 
