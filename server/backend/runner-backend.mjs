@@ -31,7 +31,9 @@ import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, reso
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
-import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline } from "../../runner/seat-transcript.mjs";
+import { maskCommandSecrets } from "../../runner/mask-cmd.mjs";
+import { redactHostPathTokens } from "../redact-host-paths.mjs";
+import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1271,6 +1273,81 @@ export function scanLogProgress(file) {
   }
 }
 
+/** Hard cap for agent.lastMessage sent on the roster feed so blocked cards have a reason without bloating the roster. */
+export const ROSTER_LAST_MESSAGE_CAP = 240;
+const ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES = 256 * 1024;
+const ROSTER_MSG_BREAK_EVENTS = new Set(["input", "tool", "error", "turn_done", "exit"]);
+
+/** Redact secrets and host paths before clipping so a truncated token cannot evade a matcher. */
+export function redactRosterText(text) {
+  return redactHostPathTokens(maskCommandSecrets(String(text ?? ""))).replace(/\s+/g, " ").trim();
+}
+
+export function clipRosterMessage(text, cap = ROSTER_LAST_MESSAGE_CAP) {
+  const s = String(text ?? "");
+  if (!s || s.length <= cap) return s;
+  return `${s.slice(0, cap - 1).trimEnd()}…`;
+}
+
+/** True only when a roster card can show lastMessage (never closed/archived, never running/idle without attention). */
+export function needsLastMessage(agent) {
+  if (!agent || agent.archivedAt || agent.status === "closed") return false;
+  if (agent.status === "error") return true;
+  if (agent.requiresAttention === true || (agent.pendingPermissions?.length ?? 0) > 0) return true;
+  return Boolean(String(agent.labels?.["needs-you"] ?? "").trim());
+}
+
+/**
+ * Tail-scan a runner JSONL log for the latest assistant message (joining contiguous `output` chunks like toTimeline),
+ * falling back to the latest `error`/`exit` message in the current turn. Bounded to 256 KB.
+ */
+export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP } = {}) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    let outputChunks = [];
+    let collectingOutput = false;
+    let failure = "";
+    let done = false;
+    for (let want = 64 * 1024; ; want *= 4) {
+      const len = Math.min(size, want);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      let lines = buf.toString("utf8").split("\n");
+      if (len < size) lines = lines.slice(1); // first line is cut
+      outputChunks = [];
+      collectingOutput = false;
+      failure = "";
+      done = false;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line) continue;
+        let e;
+        try { e = JSON.parse(line); } catch { continue; }
+        if (e.type === "output" && typeof e.text === "string" && e.text) {
+          outputChunks.push(e.text);
+          collectingOutput = true;
+          continue;
+        }
+        if (collectingOutput) {
+          if (e.type === "thought" || e.type === "stderr" || e.type === "raw" || e.type === "meta") continue;
+          if (ROSTER_MSG_BREAK_EVENTS.has(e.type)) { done = true; break; }
+          continue;
+        }
+        if (e.type === "input" || e.type === "created") { done = true; break; }
+        if (!failure && e.type === "error" && e.message) failure = String(e.message);
+        else if (!failure && e.type === "exit" && e.error) failure = String(e.error);
+      }
+      if (done || len >= size || want >= ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES) break;
+    }
+    const raw = outputChunks.length ? outputChunks.reverse().join("") : failure;
+    const redacted = redactRosterText(raw);
+    return redacted ? clipRosterMessage(redacted, cap) : "";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */
 const viewStatus = (t) => (t.errored && t.status !== "running" ? "error" : t.status);
 /**
@@ -1304,6 +1381,7 @@ export class RunnerBackend {
     Object.defineProperty(this, "rosterCache", { value: new Map() }); // route -> { clientSeq, runnerSeq, recs, at }: short-lived cache while live stream invalidates
     Object.defineProperty(this, "rosterCacheState", { value: { gen: 0 } }); // bumped on every invalidation so an in-flight read cannot repopulate stale data
     Object.defineProperty(this, "agentCache", { value: new Map() }); // rec.id -> { key, entry }: memoized toAgent() entry keyed on lastSeq + volatile fields
+    Object.defineProperty(this, "lastMessageCache", { value: new Map() }); // id -> { key, text }: clipped, redacted lastMessage for blocked/error agents only
     Object.defineProperty(this, "rosterSeqOf", { value: new WeakMap() }); // roster recs / listAgents() result -> the runner { boot, seq } its read saw
     Object.defineProperty(this, "live", { value: { stream: null, chain: Promise.resolve(), turn: new Map(), gen: 0, retry: { timer: null, n: 0 }, seedTimers: new Map(), seeded: new Set(), hwm: null, known: new Map(), archived: new Set(), emitted: new WeakSet(), tools: new Map() } });
   }
@@ -2158,10 +2236,33 @@ export class RunnerBackend {
   /** Sink for per-listener seed retry lines (server log + team-log metric under the backend home); tests may replace it. */
   seedLog(msg) { logRunnerMetric(msg, path.dirname(this.rc.home)); } // rc.home is <vibesquad home>/runner
 
+  /** Attach clipped, redacted lastMessage only for agents whose card can show it (never seat transcripts; fail closed if labels unknown). */
+  _withLastMessage(agent, fallbackError) {
+    if (!agent || isSeatTranscript(agent) || isSeatTranscript(this.live.known.get(agent.id)) || !seatLabelsKnown(agent) || !needsLastMessage(agent)) return agent;
+    if (typeof agent.lastMessage === "string" && agent.lastMessage) return agent;
+    const key = `${agent.updatedAt ?? ""}|${agent.status ?? ""}|${agent.errorTurnId ?? ""}|${agent.pendingPermissions?.length ?? 0}|${agent.labels?.["needs-you"] ?? ""}|${fallbackError ?? ""}`;
+    let text;
+    const hit = this.lastMessageCache.get(agent.id);
+    if (hit && hit.key === key) {
+      text = hit.text;
+    } else {
+      text = "";
+      try {
+        const file = path.join(this.rc.home, "agents", `${agent.id}.jsonl`);
+        text = scanLastMessage(file);
+      } catch { /* missing/unreadable log: fall through to in-memory error */ }
+      if (!text && fallbackError) text = clipRosterMessage(redactRosterText(fallbackError));
+      if (this.lastMessageCache.size >= AGENT_CACHE_MAX) this.lastMessageCache.clear();
+      this.lastMessageCache.set(agent.id, { key, text });
+    }
+    return text ? { ...agent, lastMessage: text } : agent;
+  }
+
   /** A listed agent with the in-memory "error" overlay (the runner log itself only knows running/idle). */
   overlay(agent) {
     const t = this.live.turn.get(agent.id);
-    return t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
+    const overlaid = t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
+    return this._withLastMessage(overlaid, t?.error);
   }
 
   /** Initial roster for one new listener (the stream's shared status map is seeded by seedRoster on open).
@@ -2550,7 +2651,10 @@ export class RunnerBackend {
     const tracked = this.live.tools.get(id);
     const toolFields = to !== "running" ? openToolFields(null) : tracked ? openToolFields(oldestOpenTool(tracked)) : null;
     const { errorTurnId: _fetchedErrTurn, ...agentNoErrTurn } = agentNoQueue; // the turn fold, never a fetch, names the failed turn
-    const shown = { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) };
+    const shown = this._withLastMessage(
+      { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) },
+      t.error,
+    );
     this.emitEvent({ kind: "agent", agent: shown });
     if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;

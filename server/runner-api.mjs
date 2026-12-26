@@ -230,7 +230,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         return sendJson(res, 200, { enabled: true, agents: all.filter((a) => a.archivedAt) });
       }
       const agents = await backend.listAgents().catch(() => []); // runner not started yet = no agents
-      return sendJson(res, 200, { enabled: true, agents });
+      return sendJson(res, 200, { enabled: true, agents: backend.overlay ? agents.map((a) => backend.overlay(a)) : agents });
     }
     if (parts[0] === "review-waiver" && parts.length === 1 && ["GET", "POST", "DELETE"].includes(req.method)) {
       const result = await ownerReviewWaiver(req.method, { caller, backend, readInput: () => readBody(req) });
