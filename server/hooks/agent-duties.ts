@@ -2972,6 +2972,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const wakeBackoffUntil = new Map<string, number>(); // lead id -> earliest ms for the next retry flush
     const wakeRetryTimers = new Map<string, ReturnType<typeof setTimeout>>(); // lead id -> pending unref'd retry timer
     const watchRetrying = new Set<string>(); // watch ping keys attempted once, refused before acceptance, queued for retry
+    const wakeNoticeEntries = new WeakSet<LogEntry>(); // plain server notices (e.g. uncertain watch ping) rendered as own paragraph
     const lastAmbiguousWake = new Map<
       string,
       { entries: LogEntry[]; text: string; clientMsgId: string; wakeFinals: Array<{ worker: string; hash: string }> }
@@ -9207,11 +9208,12 @@ ${detail}` : text, refs: [d.setId] };
           clearWakeRetryState(leadId);
           return;
         }
-        // Watch pings go out whole; the plain log events keep the one-line "(+N more)" summary.
+        // Watch pings and server notices go out whole; the plain log events keep the one-line "(+N more)" summary.
         const watchEntries = queue.filter((e) => watchKeyOf.has(e));
         const watchKeys = watchEntries.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
-        const plain = queue.filter((e) => !watchKeyOf.has(e));
-        const parts = watchEntries.map((e) => e.text);
+        const noticeEntries = queue.filter((e) => !watchKeyOf.has(e) && wakeNoticeEntries.has(e));
+        const plain = queue.filter((e) => !watchKeyOf.has(e) && !wakeNoticeEntries.has(e));
+        const parts = [...watchEntries.map((e) => e.text), ...noticeEntries.map((e) => e.text)];
         // idea-450: the (worker, hash) finals this wake forwards, marked forward only after the send succeeds.
         const wakeFinals: Array<{ worker: string; hash: string }> = [];
         for (const e of queue) {
@@ -9309,8 +9311,9 @@ ${detail}` : text, refs: [d.setId] };
                   text: `Watch ping (${label}) may have been missed because the send result was uncertain (${reason}). Run 'vs watch list' or 'vs log --since-me' to check.`,
                   refs: setIds,
                 };
+                wakeNoticeEntries.add(missedNotice);
               }
-              const retryEntries = [...plain, ...(missedNotice ? [missedNotice] : [])];
+              const retryEntries = [...noticeEntries, ...plain, ...(missedNotice ? [missedNotice] : [])];
               if (arrived === "unknown" && plain.length) {
                 lastAmbiguousWake.set(leadId, { entries: plain, text, clientMsgId, wakeFinals });
               }
