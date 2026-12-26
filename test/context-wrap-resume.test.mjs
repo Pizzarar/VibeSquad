@@ -683,7 +683,7 @@ function readTeamLog() {
 
 test("2067-14: revived worker with respawnedAs but no guard mark still gets its [done] digest and close", async () => {
   writeTeams();
-  const w = makeWorker("rn-revived", { labels: { job: "unit-2067-demo", [RESPAWNED_AS_LABEL]: "rn-old-succ" } });
+  const w = makeWorker("rn-revived", { cwd: MAIN_REPO, labels: { job: "unit-2067-demo", [RESPAWNED_AS_LABEL]: "rn-old-succ" } });
   const lead = makeLead();
   setGuardMarks({});
   const backend = makeFakeBackend({
