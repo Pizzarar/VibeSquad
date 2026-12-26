@@ -975,7 +975,8 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
       try { ({ path } = await wb.createWorktree({ repoRoot: repo, branch: u.branch, base: intTip })); }
       catch (e) { return toOwner("needs-owner", e?.code ?? "WORKTREE_CREATE_FAILED"); }
     } else if (!existsSync(join(path, "node_modules"))) {
-      try { await linkNodeModulesAsync(repo, path); } catch {}
+      try { await linkNodeModulesAsync(repo, path); }
+      catch (err) { console.warn(`wave-loop: linkNodeModulesAsync for unit ${u.id} failed: ${err?.message ?? err}`); }
     }
     const fault = checkoutFault(path, u.branch, intTip);
     if (fault) return toOwner("needs-owner", fault);

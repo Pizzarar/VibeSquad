@@ -2052,3 +2052,42 @@ test("idea-3412: HTTP routes and HTTP-only CLI expose wave add-unit and edit-uni
   assert.ok(hits.includes(`POST /__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/add`), `missing add hit: ${JSON.stringify(hits)}`);
   assert.ok(hits.includes(`POST /__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/u2/edit`), `missing edit hit: ${JSON.stringify(hits)}`);
 });
+
+test("w27-rework M3: wave-loop worktree retry never creates root node_modules in a pnpm repo", async t => {
+  const f = await fixture(t, { units: 1 });
+  writeFileSync(join(f.repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+  f.git("add", "pnpm-lock.yaml");
+  f.git("-c", "user.name=U", "-c", "user.email=u@example.org", "commit", "-qm", "pnpm");
+  f.master = f.git("rev-parse", "master");
+  f.git("branch", "-f", f.integration, f.master);
+  mkdirSync(join(f.repo, "node_modules", "dep"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "dep", "index.js"), "x");
+  await ready(f);
+  const wt = join(f.dir, "wt-pnpm-reuse");
+  f.git("worktree", "add", "-q", "-b", f.unitDefs[0].branch, wt, f.master);
+  assert.equal(existsSync(join(wt, "node_modules")), false);
+  await f.tick();
+  assert.equal(f.unit("u1").status, "merged", `expected u1 to run via retry path and merge, got: ${JSON.stringify(f.unit("u1"))}`);
+  assert.equal(existsSync(join(wt, "node_modules")), false, "pnpm repo must never get a cloned root node_modules");
+});
+
+test("w27-rework L2: wave-loop logs a warning with unit and error when node_modules retry throws", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async t => {
+  const { chmodSync } = await import("node:fs");
+  const f = await fixture(t, { units: 1 });
+  mkdirSync(join(f.repo, "node_modules", "dep"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "dep", "index.js"), "x");
+  await ready(f);
+  const wt = join(f.dir, "wt-retry-err");
+  f.git("worktree", "add", "-q", "-b", f.unitDefs[0].branch, wt, f.master);
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warns.push(args.join(" "));
+  chmodSync(wt, 0o555);
+  try {
+    await f.tick();
+  } finally {
+    chmodSync(wt, 0o755);
+    console.warn = origWarn;
+  }
+  assert.ok(warns.some((w) => w.includes("u1") && /EACCES|permission denied/i.test(w)), `expected warning with unit and error, got: ${JSON.stringify(warns)}`);
+});

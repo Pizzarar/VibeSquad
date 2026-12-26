@@ -537,11 +537,18 @@ function needsNodeModulesRetry(repoRoot, dest) {
   }
 }
 
-function isSameManagedWorktree(git, dest, cleanBranch) {
+function isSameManagedWorktree(git, repoRoot, dest, cleanBranch) {
   if (!existsSync(dest)) return false;
   try {
     const top = tryGit(git, ["rev-parse", "--show-toplevel"], dest)?.trim();
-    if (!top || realpathSync(top) !== realpathSync(dest)) return false;
+    const normTop = top && normPath(resolve(dest, top));
+    const normDest = normPath(dest);
+    if (!normTop || !normDest || normTop !== normDest) return false;
+    const wtCommon = tryGit(git, ["rev-parse", "--git-common-dir"], dest)?.trim();
+    const repoCommon = tryGit(git, ["rev-parse", "--git-common-dir"], repoRoot)?.trim();
+    const normWtCommon = wtCommon && normPath(resolve(dest, wtCommon));
+    const normRepoCommon = repoCommon && normPath(resolve(repoRoot, repoCommon));
+    if (!normWtCommon || !normRepoCommon || normWtCommon !== normRepoCommon) return false;
     return tryGit(git, ["branch", "--show-current"], dest)?.trim() === cleanBranch;
   } catch {
     return false;
@@ -592,7 +599,7 @@ function prepareManagedWorktreeCheckout(
     }
     // Solid245 L5: if this exact managed worktree is already checked out on cleanBranch AND is missing
     // node_modules while main has one (e.g. after an incomplete or lock-timeout clone), reuse it to retry the clone.
-    if (isSameManagedWorktree(git, dest, cleanBranch) && needsNodeModulesRetry(repoRoot, dest)) {
+    if (isSameManagedWorktree(git, repoRoot, dest, cleanBranch) && needsNodeModulesRetry(repoRoot, dest)) {
       reused = true;
       sparse = tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true";
     } else {
@@ -965,11 +972,12 @@ function addGitExclude(repoRoot, pattern, git) {
  * Runs under the shared dependency lock (`withMainDepsLock`) and refuses when `.vs-deps-incomplete` is present.
  * Falls back to a real copy on cross-device `EXDEV` (never a writable symlink into main).
  * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` and `.vs-nm-clone-*` to info/exclude.
- * Returns `"hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
+ * Returns `"pnpm-manual" | "hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
  */
 function cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }) {
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
   cleanStaleNodeModulesClones(dest);
+  if (lstatSync(dst, { throwIfNoEntry: false })) return "exists";
   if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
     warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (rerun \`vs worktree create ${basename(dest)}\` after dependency sync finishes or run \`npm ci\`)`);
     return "incomplete";
@@ -997,6 +1005,7 @@ export function linkNodeModules(
   git = defaultGit,
   { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
 ) {
+  if (isPnpmRepo(dest)) return "pnpm-manual";
   const src = resolve(repoRoot, "node_modules");
   const dst = resolve(dest, "node_modules");
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
@@ -1037,6 +1046,7 @@ export async function linkNodeModulesAsync(
   git = defaultGit,
   { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
 ) {
+  if (isPnpmRepo(dest)) return "pnpm-manual";
   const src = resolve(repoRoot, "node_modules");
   const dst = resolve(dest, "node_modules");
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
