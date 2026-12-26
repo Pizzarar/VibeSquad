@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -1307,13 +1307,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       const result = await conference.toInbox(id, batch);
       setInboxPreview(false);
       setShowPreviewList(false);
-      setCreatedCards({
-        cards: result.cards,
-        replayed: result.replayed,
-        fallback: result.fallback,
-        omitted: result.omitted,
-        remaining: result.remaining ?? 0,
-      });
+      setCreatedCards(prev => mergeCreatedInboxCards(prev, result, batch));
     } catch (err) {
       setCardsError(errorText(err));
     } finally {

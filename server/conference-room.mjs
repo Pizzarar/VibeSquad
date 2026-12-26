@@ -446,8 +446,12 @@ export function formatGraduateMessage(room) {
   ].join("\n");
 }
 
+function hashSlate(slate) {
+  return createHash("sha256").update(String(slate ?? "").trim()).digest("hex");
+}
+
 export function slateToInboxRequestId(roomId, slate, part = "") {
-  const hash = createHash("sha256").update(String(slate ?? "").trim()).digest("hex").slice(0, 16);
+  const hash = hashSlate(slate).slice(0, 16);
   const safeId = String(roomId ?? "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 48) || "room";
   const suffix = part === "rest" ? ":rest" : "";
   return `conf:${safeId}:${hash}${suffix}`;
@@ -673,6 +677,11 @@ export function createConferenceRoom(opts = {}) {
         if (!needsRetry) throw new RoomError(400, "last seat already wrote the outcome");
         const [validatedSeat] = validateLineup([current.lineup[seatIndex]], capOpts, 1);
         current.lineup[seatIndex] = validatedSeat;
+        if (!Array.isArray(latest.docIds)) {
+          latest.docIds = current.docs
+            .filter(d => d.enabled && d.sentInRound === latest.roundId)
+            .map(d => d.id);
+        }
         latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
         latest.status = "running";
         latest.seatStartedAt = timestamp();
@@ -706,7 +715,7 @@ export function createConferenceRoom(opts = {}) {
       const roundDocSet = Array.isArray(latestRound.docIds) ? new Set(latestRound.docIds) : null;
       const activeDocs = roundDocSet
         ? room.docs.filter(d => roundDocSet.has(d.id))
-        : room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound === roundId));
+        : room.docs.filter(d => d.enabled && d.sentInRound === roundId);
       let payload = null;
       if (images.length) {
         try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }
@@ -917,7 +926,7 @@ export function createConferenceRoom(opts = {}) {
 
   function resolveSquadHubLane(squad, rootDir) {
     const teams = opts.teams ?? loadTeamsRegistry(rootDir);
-    if (!Array.isArray(teams) || !teams.length) return squad;
+    if (!Array.isArray(teams) || !teams.length) return "_unassigned";
     const team = findTeamInRegistry(squad, teams);
     if (!team) return "_unassigned";
     const hub = (team.lanes ?? []).find(lane => !isRemovedLane(lane) && isHubLane(team, lane));
@@ -930,14 +939,20 @@ export function createConferenceRoom(opts = {}) {
       throw new RoomError(400, "invalid batch");
     }
     const isRest = batch === "rest";
-    const all = parseSlateItems(room.slate, { maxItems: Number.POSITIVE_INFINITY });
+    const slateSnapshot = room.slate;
+    const slateHash = hashSlate(slateSnapshot);
+    // Always derive the idempotency key from the room and Slate (never honor a caller-supplied requestId).
+    const firstRequestId = slateToInboxRequestId(room.id, slateSnapshot);
+    if (isRest && room.slateInboxFirst && room.slateInboxFirst.hash !== slateHash) {
+      throw new RoomError(409, "outcome changed after the first batch was created");
+    }
+    const all = parseSlateItems(slateSnapshot, { maxItems: Number.POSITIVE_INFINITY });
     if (!all.items.length) throw new RoomError(400, "room slate is empty");
     const firstItems = all.items.slice(0, SLATE_BATCH_SIZE);
     const restItems = all.items.slice(SLATE_BATCH_SIZE);
     if (isRest && !restItems.length) throw new RoomError(400, "no more items to create");
     const selectedItems = isRest ? restItems : firstItems;
-    // Always derive the idempotency key from the room and Slate (never honor a caller-supplied requestId).
-    const requestId = slateToInboxRequestId(room.id, room.slate, isRest ? "rest" : "");
+    const requestId = isRest ? slateToInboxRequestId(room.id, slateSnapshot, "rest") : firstRequestId;
     const resolvedRoot = rootDir ?? opts.rootDir;
     const laneId = resolveSquadHubLane(room.squad, resolvedRoot);
     const ideas = selectedItems.map(item => formatSlateCardText(item, room.title, room.id));
@@ -955,7 +970,21 @@ export function createConferenceRoom(opts = {}) {
       laneId,
       source: "conference",
       titleFor: (_ideaText, index) => formatSlateCardTitle(selectedItems[index]?.text ?? ""),
+      ...(isRest ? {
+        findExisting: working => (working.some(c => c.requestId === firstRequestId) ? null : { missingFirstBatch: true }),
+      } : {}),
     });
+    if (isRest && result.existing?.missingFirstBatch) {
+      throw new RoomError(409, "create the first batch before creating the rest");
+    }
+    if (!isRest && result.added?.length && (room.slateInboxFirst?.hash !== slateHash || room.slateInboxFirst?.requestId !== firstRequestId)) {
+      await updateJsonFile(file, ({ rooms }) => {
+        const current = rooms.find(r => r.id === id);
+        if (!current) return;
+        current.slateInboxFirst = { hash: slateHash, requestId: firstRequestId };
+        current.updatedAt = timestamp();
+      }, { fallback: { rooms: [] } });
+    }
     return {
       roomId: room.id,
       batch: isRest ? "rest" : "first",

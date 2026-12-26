@@ -8,7 +8,7 @@ import test from "node:test";
 import { createConferenceRoom, handleConference, parseSlateItems, slateToInboxRequestId } from "../server/conference-room.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { readInboxCards } from "../server/inbox.mjs";
-import { canRetryFinalizer, filterRooms, slateCardTitle } from "../src/conferenceRoomLogic.ts";
+import { canRetryFinalizer, filterRooms, mergeCreatedInboxCards, slateCardTitle } from "../src/conferenceRoomLogic.ts";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 
@@ -114,7 +114,7 @@ test("to-inbox creates one Inbox card per Slate item without RiffBot and is idem
     assert.equal(stored.length, 3);
     assert.ok(stored.every(c => c.requestId === first.data.requestId));
     assert.ok(stored.every(c => c.source === "conference"));
-    assert.ok(stored.every(c => c.teamId === "vibesquad" && c.laneId === "vibesquad"));
+    assert.ok(stored.every(c => c.teamId === "vibesquad" && c.laneId === "_unassigned"));
     assert.ok(stored.every(c => !/from conference/i.test(c.title)), "title must be built from item text only");
     assert.equal(stored[0].title, slateCardTitle("Add a compact timer badge on the header"));
     assert.ok(stored[0].text.includes("Add a compact timer badge"));
@@ -642,6 +642,223 @@ test("M1 & M2: retry-finalizer uses only the round's original doc set and replie
     assert.doesNotMatch(retryPrompt, /LATER_PINNED_MARKER/);
     assert.match(retryPrompt, /BEFORE_FINALIZER_REPLY_MARKER/);
     assert.doesNotMatch(retryPrompt, /AFTER_FINALIZER_REPLY_MARKER/);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("rn-7470e01e5a14 M1: batch 'rest' refuses when Slate changed after 'first' and succeeds after re-running 'first'", async () => {
+  const baseHome = makeHome();
+  try {
+    const makeSlate = (prefix, count = 60) => [
+      "## Decisions",
+      ...Array.from({ length: count }, (_, i) => `- ${prefix} item ${i + 1}`),
+    ].join("\n");
+    const slateA = makeSlate("Alpha");
+    const slateB = makeSlate("Beta");
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const room = await service.create({ squad: "vibesquad", title: "Rest Hash Binding", lineup: seats, slate: slateA });
+
+    const first = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "first" });
+    assert.equal(first.status, 200);
+    assert.equal(first.data.cards.length, 50);
+    assert.equal(service.get(room.id).slateInboxFirst?.requestId, slateToInboxRequestId(room.id, slateA));
+
+    // Another tab edits the Slate before 'rest' runs (same item count, different text).
+    await service.patch(room.id, { slate: slateB });
+    const mismatched = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest" });
+    assert.equal(mismatched.status, 409);
+    assert.match(mismatched.data.error, /outcome changed/i);
+    assert.equal(readInboxCards(baseHome).length, 50);
+
+    // Shorter edited Slate also returns 409 (not 400).
+    await service.patch(room.id, { slate: "- Only one item now" });
+    const shorterMismatch = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest" });
+    assert.equal(shorterMismatch.status, 409);
+    assert.equal(readInboxCards(baseHome).length, 50);
+
+    // Re-running 'first' on slateB binds the room to slateB, so 'rest' now succeeds cleanly.
+    await service.patch(room.id, { slate: slateB });
+    const firstB = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "first" });
+    assert.equal(firstB.status, 200);
+    assert.equal(firstB.data.cards.length, 50);
+    const restB = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest" });
+    assert.equal(restB.status, 200);
+    assert.equal(restB.data.cards.length, 10);
+    assert.match(restB.data.cards[0].itemText, /^Beta item 51/);
+    assert.equal(readInboxCards(baseHome).length, 110);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("rn-7470e01e5a14 L1: batch 'rest' refuses before first batch cards exist in Inbox", async () => {
+  const baseHome = makeHome();
+  try {
+    const slate = ["## Decisions", ...Array.from({ length: 60 }, (_, i) => `- Item ${i + 1}`)].join("\n");
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const room = await service.create({ squad: "vibesquad", title: "Rest Requires First", lineup: seats, slate });
+
+    const beforeFirst = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest" });
+    assert.equal(beforeFirst.status, 409);
+    assert.match(beforeFirst.data.error, /first batch/i);
+    assert.equal(readInboxCards(baseHome).length, 0);
+
+    // After first batch succeeds, removing its cards from Inbox also causes 'rest' to refuse.
+    const first = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "first" });
+    assert.equal(first.status, 200);
+    assert.equal(readInboxCards(baseHome).length, 50);
+
+    writeFileSync(join(baseHome, "inbox.json"), JSON.stringify([]));
+    const afterDelete = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest" });
+    assert.equal(afterDelete.status, 409);
+    assert.match(afterDelete.data.error, /first batch/i);
+    assert.equal(readInboxCards(baseHome).length, 0);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("rn-7470e01e5a14 L2: to-inbox falls back to _unassigned when teams registry is empty or missing", async () => {
+  const baseHome = makeHome();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = baseHome;
+  try {
+    const slate = "## Decisions\n- Keep unassigned when registry is empty";
+    const emptyRoot = makeHome();
+    const missingRoot = makeHome();
+    try {
+      writeFileSync(join(emptyRoot, "teams.json"), JSON.stringify({ teams: [] }));
+      const service = createConferenceRoom({ baseHome, capOpts, rootDir: emptyRoot });
+
+      const roomEmpty = await service.create({ squad: "team-empty", title: "Empty Registry", lineup: seats, slate });
+      const resEmpty = await service.toInbox(roomEmpty.id, { rootDir: emptyRoot });
+      assert.equal(resEmpty.cards[0].teamId, "team-empty");
+      assert.equal(resEmpty.cards[0].laneId, "_unassigned");
+
+      const serviceMissing = createConferenceRoom({ baseHome, capOpts, teams: [] });
+      const roomMissing = await serviceMissing.create({ squad: "team-missing", title: "Missing Registry", lineup: seats, slate });
+      const resMissing = await callApi(serviceMissing, "POST", `rooms/${roomMissing.id}/to-inbox`);
+      assert.equal(resMissing.status, 200);
+      assert.equal(resMissing.data.cards[0].teamId, "team-missing");
+      assert.equal(resMissing.data.cards[0].laneId, "_unassigned");
+
+      // Also verify missing teams.json path (rootDir with no teams.json).
+      const serviceNoFile = createConferenceRoom({ baseHome, capOpts, rootDir: missingRoot });
+      const roomNoFile = await serviceNoFile.create({ squad: "team-nofile", title: "No File", lineup: seats, slate });
+      const resNoFile = await serviceNoFile.toInbox(roomNoFile.id, { rootDir: missingRoot });
+      assert.equal(resNoFile.cards[0].teamId, "team-nofile");
+      assert.equal(resNoFile.cards[0].laneId, "_unassigned");
+    } finally {
+      rmSync(emptyRoot, { recursive: true, force: true });
+      rmSync(missingRoot, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("rn-7470e01e5a14 L3: mergeCreatedInboxCards appends rest batch, dedupes by id, and keeps remaining at 0", () => {
+  const firstCards = Array.from({ length: 50 }, (_, i) => ({ id: `idea-${i + 1}`, title: `Item ${i + 1}` }));
+  const restCards = [
+    { id: "idea-50", title: "Duplicate boundary" },
+    ...Array.from({ length: 10 }, (_, i) => ({ id: `idea-${i + 51}`, title: `Item ${i + 51}` })),
+  ];
+  const afterFirst = mergeCreatedInboxCards(
+    null,
+    { cards: firstCards, replayed: false, fallback: false, omitted: 10, remaining: 10 },
+    "first",
+  );
+  assert.equal(afterFirst.cards.length, 50);
+  assert.equal(afterFirst.remaining, 10);
+
+  const afterRest = mergeCreatedInboxCards(
+    afterFirst,
+    { cards: restCards, replayed: false, fallback: false, omitted: 0, remaining: 0 },
+    "rest",
+  );
+  assert.equal(afterRest.cards.length, 60);
+  assert.equal(afterRest.cards[0].id, "idea-1");
+  assert.equal(afterRest.cards[49].id, "idea-50");
+  assert.equal(afterRest.cards[50].id, "idea-51");
+  assert.equal(afterRest.cards[59].id, "idea-60");
+  assert.equal(afterRest.remaining, 0);
+  assert.equal(afterRest.omitted, 0);
+  assert.equal(afterRest.replayed, false);
+
+  const replayedRest = mergeCreatedInboxCards(
+    { ...afterFirst, replayed: true },
+    { cards: restCards.slice(1), replayed: true, fallback: false, omitted: 0, remaining: 0 },
+    "rest",
+  );
+  assert.equal(replayedRest.cards.length, 60);
+  assert.equal(replayedRest.replayed, true);
+  assert.equal(replayedRest.remaining, 0);
+
+  const freshCreatedRest = mergeCreatedInboxCards(
+    { ...afterFirst, replayed: true },
+    { cards: restCards.slice(1), replayed: false, fallback: false, omitted: 0, remaining: 0 },
+    "rest",
+  );
+  assert.equal(freshCreatedRest.replayed, false);
+});
+
+test("rn-7470e01e5a14 L4: retry-finalizer for legacy round without docIds excludes later-pinned docs and persists docIds", async () => {
+  const baseHome = makeHome();
+  try {
+    const prompts = [];
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { ok: true, text: "Recovered.\n```slate\n- Legacy retry ok\n```" };
+      },
+    });
+    const room = await service.create({
+      squad: "vibesquad",
+      title: "Legacy DocIds",
+      lineup: seats,
+      docs: [
+        { name: "orig.md", text: "LEGACY_ORIG_DOC", enabled: true, pinned: false },
+        { name: "later-pinned.md", text: "LEGACY_LATER_PINNED", enabled: true, pinned: true },
+      ],
+    });
+
+    // Seed a legacy finished round with no docIds field: orig was sent in this round; later-pinned was pinned after it.
+    const storePath = join(baseHome, "conference-rooms.json");
+    const store = JSON.parse(readFileSync(storePath, "utf8"));
+    const target = store.rooms.find(r => r.id === room.id);
+    const roundId = "legacy-r1";
+    const origDoc = target.docs.find(d => d.name === "orig.md");
+    const laterPinned = target.docs.find(d => d.name === "later-pinned.md");
+    origDoc.sentInRound = roundId;
+    laterPinned.sentInRound = null;
+    target.slateFlagged = true;
+    target.rounds.push({
+      roundId,
+      ts: new Date().toISOString(),
+      owner: "Legacy pitch",
+      status: "done",
+      slateBefore: "",
+      slateAfter: "",
+      slateParseOk: false,
+      replies: [
+        { seatIndex: 0, seat: seats[0], status: "ok", text: "Seat 1 legacy reply", usage: { inputTokens: 1, outputTokens: 1, costUsd: null } },
+        { seatIndex: 1, seat: seats[1], status: "error", error: "timed out", timedOut: true, text: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: null } },
+      ],
+    });
+    writeFileSync(storePath, JSON.stringify(store));
+
+    await service.retryFinalizer(room.id);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /LEGACY_ORIG_DOC/);
+    assert.doesNotMatch(prompts[0], /LEGACY_LATER_PINNED/);
+
+    const after = service.get(room.id);
+    assert.deepEqual(after.rounds.at(-1).docIds, [origDoc.id]);
   } finally {
     rmSync(baseHome, { recursive: true, force: true });
   }
