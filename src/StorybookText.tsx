@@ -3,7 +3,7 @@
 // Row hook for V6: every row carries data-sb-row=<row.id> and an action slot (`renderActions`) for OK / Redo / Edit; nothing writes here.
 // Fast triage (sb-review-speed): global keyboard shortcuts on the Review tab, One-at-a-time mode, Next not checked across closed groups,
 // remembered Move-on-after-OK switch, viewport-only row virtualization for 4,000+ rows, and a banner when type filters hide search matches.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   applyLiveUnreviewed, wordDiff, groupRows, filterRows, type ReviewGroup, searchEntities, speakerEntityKey,
   rowSubtitle, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass,
@@ -14,7 +14,8 @@ import {
 import { lineSpeakerKey, type EntityIndex, type SbEntity, type TextChanges } from "./storybookLogic";
 import { PROGRESS_AREA_LABEL, PROGRESS_BUCKET_LABEL, statusBucket, type ProgressAreaId, type ProgressTextBucket, type SbProgress } from "./storybookProgressLogic";
 import { groupFlaggedRows, SEVERITY_LABEL, type FlaggedCardItem, type MatchedSuggestion, type SuggestionsSummary } from "./storybookSuggestionsLogic";
-import { StorybookFocusReview, type FocusKeyHandler, type MarksProps } from "./StorybookFocusReview";
+import { StorybookFocusReview, type FocusDraftsApi, type FocusKeyHandler, type MarksProps } from "./StorybookFocusReview";
+import { ReviewMarkQueue, type QueuedMarkItem } from "./storybookReviewQueue";
 
 const GROUP_PAGE = 60; // fallback slice size when no browser scroll viewport exists (SSR / Node unit tests)
 const DEFAULT_ROW_HEIGHT = 96;
@@ -119,6 +120,44 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   const groupTopsRef = useRef<Map<string, number>>(new Map());
   const groupListsRef = useRef<Map<string, HTMLUListElement>>(new Map());
   const focusKeyRef = useRef<FocusKeyHandler | null>(null);
+  const marksApiRef = useRef<MarksProps["m"] | null>(null);
+  const draftsMapRef = useRef<Map<string, string>>(new Map());
+  const [, setDraftRev] = useState(0);
+  const draftsApi = useMemo<FocusDraftsApi>(() => ({
+    get: (k) => draftsMapRef.current.get(k),
+    has: (k) => draftsMapRef.current.has(k),
+    set: (k, v) => { draftsMapRef.current.set(k, v); setDraftRev((n) => n + 1); },
+    clear: (k) => { if (draftsMapRef.current.delete(k)) setDraftRev((n) => n + 1); },
+  }), []);
+  const markQueueRef = useRef<ReviewMarkQueue | null>(null);
+  if (!markQueueRef.current) {
+    markQueueRef.current = new ReviewMarkQueue(async (item) => {
+      const api = marksApiRef.current;
+      if (!api) return { ok: false, error: "Marks unavailable." };
+      try {
+        const ok = await api.mark([item.mark]);
+        if (ok) return { ok: true };
+        return { ok: false, error: "Could not save. Check your connection or session bar, then retry." };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }, {
+      onDone: (item, res) => {
+        if (res.ok && item.formUsed) {
+          const dk = `${item.rowId}\u0000${item.formUsed}`;
+          // Only clear the draft if the owner hasn't typed newer text while the save was in flight.
+          if (item.draftText === undefined || draftsMapRef.current.get(dk) === item.draftText) {
+            if (draftsMapRef.current.delete(dk)) setDraftRev((n) => n + 1);
+          }
+        }
+      },
+    });
+  }
+  const queueSnap = useSyncExternalStore(
+    markQueueRef.current.subscribe,
+    markQueueRef.current.getSnapshot,
+    markQueueRef.current.getSnapshot,
+  );
   const pendingAdvanceRef = useRef<{ id: string; sawBusy: boolean; prevKind: string; at: number } | null>(null);
   const jumpAttemptsRef = useRef<{ n: number; count: number }>({ n: 0, count: 0 });
   const jumpRafRef = useRef<number>(0);
@@ -296,6 +335,47 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
     () => (mode === "focus" ? extractMarksProps(renderActions, focusEntry?.row ?? null) : null),
     [mode, renderActions, focusEntry],
   );
+  // Keep a live MarksApi ref even when in List mode so in-flight Focus saves finish draining across mode switches.
+  const sampledMarksInfo = focusMarksInfo ?? extractMarksProps(renderActions, flatEntries[0]?.row ?? null);
+  marksApiRef.current = sampledMarksInfo?.m ?? null;
+
+  // Warn before closing/reloading the page if saves are still pending or failed.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (queueSnap.pendingCount === 0 && queueSnap.failed.length === 0) return;
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      ev.preventDefault();
+      ev.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [queueSnap.pendingCount, queueSnap.failed.length]);
+
+  const enqueueMark = (item: Omit<QueuedMarkItem, "seq">) => markQueueRef.current!.enqueue(item);
+  const popUndo = () => markQueueRef.current!.popUndo((rowId) => {
+    const row = rows.find((x) => x.id === rowId);
+    const info = row ? extractMarksProps(renderActions, row) : null;
+    return info ? info.m.stateOf(info.e) : null;
+  });
+  const retryFailed = (rowId: string) => {
+    const api = marksApiRef.current;
+    if (api?.error?.session) api.dismissError();
+    markQueueRef.current!.retry(rowId);
+  };
+  const dismissFailed = (rowId: string) => markQueueRef.current!.dismissFailed(rowId);
+  const clearAllFilters = () => {
+    setQuery(""); setSpeakerFilter(null); setAreaFilter(null); setEntityFilter(null); setStatusFilter(null);
+    setClasses(new Set()); setTooLong(false); setUnreviewed(false); setMine(false); setFlagged(false); setOnly(null);
+  };
+  const revealRow = (rowId: string) => {
+    clearAllFilters();
+    const row = rows.find((x) => x.id === rowId);
+    if (row) setToggled((m) => ({ ...m, [row.groupId]: true }));
+    setActiveRowId(rowId);
+    if (mode === "list" && row) {
+      setJumpTarget({ id: row.id, groupId: row.groupId, focus: true, flash: true, block: "center", n: Date.now() });
+    }
+  };
   const isRowChecked = (r: ReviewRow): boolean => {
     if (r.kind !== "line") return !r.unreviewed;
     return !r.unreviewed;
@@ -521,7 +601,8 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
     const curKind = info.m.stateOf(info.e).kind;
     if ((pend.sawBusy && curKind === "ok") || (pend.prevKind !== "ok" && curKind === "ok")) {
       pendingAdvanceRef.current = null;
-      goNextUnchecked(pend.id);
+      // Only move the reader if they are still on the row this save started on.
+      if (activeRowId === pend.id) goNextUnchecked(pend.id);
     } else if (pend.sawBusy) {
       pendingAdvanceRef.current = null;
     }
@@ -540,6 +621,12 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
       const s = keyStateRef.current;
       if (!s) return;
       const k = ev.key;
+
+      // Ignore held-down keys (ev.repeat) for mark & undo keys in both One at a time and List.
+      if (ev.repeat && (k === "1" || k === "2" || k === "3" || k === "u" || k === "U")) {
+        ev.preventDefault();
+        return;
+      }
 
       if (s.mode === "focus") {
         if (focusKeyRef.current?.(k, ev)) return;
@@ -790,6 +877,31 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
         </div>
       )}
 
+      {queueSnap.failed.length > 0 && (
+        <div className="sb-failed-saves" role="alert" data-testid="sb-failed-saves">
+          <div className="sb-failed-head">
+            <strong data-testid="sb-failed-count">{queueSnap.failed.length} didn&apos;t save</strong>
+            <span className="sb-failed-sub">These lines are not marked saved. Retry or jump to review them.</span>
+          </div>
+          <ul className="sb-failed-list">
+            {queueSnap.failed.map((f) => (
+              <li key={f.rowId} className="sb-failed-item" data-testid="sb-failed-item" data-failed-row={f.rowId}>
+                <span className="sb-failed-txt">
+                  <span className="sb-failed-kind">{f.kind === "ok" ? "OK" : f.kind === "redo" ? "Redo" : f.kind === "edit" ? "Edit" : f.kind === "note" ? "Note" : f.kind === "undo" ? "Undo" : "Clear"}</span>
+                  {" "}&ldquo;{f.snippet}&rdquo;
+                  <span className="sb-failed-err"> — {f.error}</span>
+                </span>
+                <span className="sb-failed-btns">
+                  <button type="button" className="sb-mbtn sb-failed-btn" data-testid="sb-failed-retry" onClick={() => retryFailed(f.rowId)}>Retry</button>
+                  <button type="button" className="sb-mbtn sb-failed-btn" data-testid="sb-failed-jump" onClick={() => revealRow(f.rowId)}>Jump</button>
+                  <button type="button" className="sb-mbtn sb-failed-btn" aria-label="Dismiss failed save notice" onClick={() => dismissFailed(f.rowId)}>×</button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {mode === "focus" ? (
         <StorybookFocusReview
           entries={flatEntries}
@@ -799,11 +911,17 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
             if (target) setActiveRowId(target.row.id);
           }}
           onNextUnchecked={() => goNextUnchecked(focusEntry?.row.id ?? null)}
+          onRevealRow={revealRow}
           onExit={() => switchMode("list")}
           idx={idx}
           renderChip={renderChip}
           renderActions={renderActions}
           marksInfo={focusMarksInfo}
+          queueSnap={queueSnap}
+          enqueueMark={enqueueMark}
+          onPopUndo={popUndo}
+          onRetryFailed={retryFailed}
+          drafts={draftsApi}
           matchedSuggestion={focusEntry ? (suggestions?.byRowId.get(focusEntry.row.id) ?? null) : null}
           oldText={focusEntry && changes && Object.hasOwn(changes.changed, focusEntry.row.id) ? changes.changed[focusEntry.row.id] : null}
           isChangedRow={focusEntry ? (changes?.changedIds.has(focusEntry.row.id) ?? false) : false}

@@ -1,45 +1,30 @@
-// Storybook Review "One at a time" mode (sb-review-speed):
+// Storybook Review "One at a time" mode (sb-review-speed / sb-review-flow):
 // Focused triage card showing one line large, speaker + location, before/after context,
-// current mark state, in-place Redo/Edit/Note form, Back / Skip / Next not checked / Undo,
-// and "12 of 3,969". Uses the existing MarksApi and mark names (OK / Redo / Edit or Note).
-// Never marks a row saved before the server confirms; keeps draft text on any failed save.
+// current mark state (or pending/failed state for THIS row only), in-place Redo/Edit/Note form,
+// Back / Skip / Next not checked / Undo, and "12 of 3,941".
+// Marks enqueue into ReviewMarkQueue (FIFO, concurrency 1) so OK advances immediately and keys
+// pressed while a save runs are never lost. A failed save never shows as saved and never affects
+// another row.
 import { useEffect, useRef, useState } from "react";
 import { ROW_CLASS_LABEL, rowSubtitle, wordDiff, type FlatReviewEntry } from "./storybookReview";
 import type { EntityIndex, SbEntity } from "./storybookLogic";
-import { draftRewrite, entityTarget, formMark, hasSessionError, markLabel, type Mark, type MarkState, type MarkTarget } from "./storybookMarksLogic";
+import { draftRewrite, entityTarget, formMark, markLabel, type MarkState } from "./storybookMarksLogic";
 import type { MarksApi } from "./StorybookMarks";
 import { SEVERITY_LABEL, type MatchedSuggestion } from "./storybookSuggestionsLogic";
+import {
+  actionPastLabel, buildOptimisticMarkState, rowSnippet,
+  type FailedMarkItem, type MarkQueueSnapshot, type QueuedMarkItem, type UndoCheckResult,
+} from "./storybookReviewQueue";
 
 export type MarksProps = { e: SbEntity; m: MarksApi };
 export type FocusKeyHandler = (key: string, ev: KeyboardEvent) => boolean;
 
-type UndoEntry = {
-  rowId: string;
-  rowIndex: number;
-  target: MarkTarget;
-  contract?: string;
-  prevMark: MarkState;
-  didAction: "ok" | "redo" | "edit" | "note" | "clear";
+export type FocusDraftsApi = {
+  get: (key: string) => string | undefined;
+  has: (key: string) => boolean;
+  set: (key: string, val: string) => void;
+  clear: (key: string) => void;
 };
-
-function restoreMarkFor(entry: UndoEntry): Mark | null {
-  const { target, contract, prevMark } = entry;
-  if (prevMark.kind === "none") {
-    if (contract) return null; // clearing a shared template row would lose unrelated contract state
-    return { target, action: "clear" };
-  }
-  if (prevMark.kind === "ok") {
-    return { target, ...(contract ? { contract } : {}), action: "ok" };
-  }
-  if (prevMark.kind === "edit" && prevMark.rewrite && !contract) {
-    return { target, action: "edit", text: prevMark.rewrite };
-  }
-  if (prevMark.kind === "redo") {
-    const note = contract ? prevMark.contractNote : prevMark.note;
-    if (note) return { target, ...(contract ? { contract } : {}), action: "redo", note };
-  }
-  return contract ? null : { target, action: "clear" };
-}
 
 function previewSnippet(text: string | null | undefined, max = 140): string {
   const s = (text ?? "").replace(/\s+/g, " ").trim();
@@ -52,11 +37,17 @@ export function StorybookFocusReview({
   index,
   onIndexChange,
   onNextUnchecked,
+  onRevealRow,
   onExit,
   idx,
   renderChip,
   renderActions,
   marksInfo,
+  queueSnap,
+  enqueueMark,
+  onPopUndo,
+  onRetryFailed,
+  drafts,
   matchedSuggestion = null,
   oldText = null,
   isChangedRow = false,
@@ -68,11 +59,17 @@ export function StorybookFocusReview({
   index: number;
   onIndexChange: (nextIdx: number) => void;
   onNextUnchecked: () => void;
+  onRevealRow?: (rowId: string) => void;
   onExit: () => void;
   idx: EntityIndex;
   renderChip: (e: SbEntity, label?: string) => React.ReactNode;
   renderActions?: (row: FlatReviewEntry["row"]) => React.ReactNode;
   marksInfo: MarksProps | null;
+  queueSnap: MarkQueueSnapshot;
+  enqueueMark: (item: Omit<QueuedMarkItem, "seq">) => QueuedMarkItem;
+  onPopUndo: () => UndoCheckResult;
+  onRetryFailed: (rowId: string) => void;
+  drafts: FocusDraftsApi;
   matchedSuggestion?: MatchedSuggestion | null;
   oldText?: string | null;
   isChangedRow?: boolean;
@@ -81,23 +78,16 @@ export function StorybookFocusReview({
   keyHandlerRef?: React.MutableRefObject<FocusKeyHandler | null>;
 }) {
   const [openForm, setOpenForm] = useState<"redo" | "edit" | "note" | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [busyAction, setBusyAction] = useState<"ok" | "redo" | "edit" | "note" | "clear" | "undo" | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saveFailed, setSaveFailed] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const entry = entries[index] ?? null;
   const prevEntry = index > 0 ? entries[index - 1] : null;
   const nextEntry = index >= 0 && index < entries.length - 1 ? entries[index + 1] : null;
 
-  // Reset inline error / transient note when changing lines; preserve unsaved drafts per row+form!
+  // Close the form when moving to a different line (drafts live in parent keyed by rowId+form).
   const entryId = entry?.row.id ?? "";
   useEffect(() => {
-    setSaveError(null);
-    setSaveFailed(false);
     setOpenForm(null);
   }, [entryId]);
 
@@ -109,21 +99,27 @@ export function StorybookFocusReview({
 
   useEffect(() => {
     if (!statusNote) return;
-    const t = setTimeout(() => setStatusNote(null), 4000);
+    const t = setTimeout(() => setStatusNote(null), 5000);
     return () => clearTimeout(t);
   }, [statusNote]);
 
   const m: MarksApi | null = marksInfo?.m ?? null;
   const entity: SbEntity | null = marksInfo?.e ?? null;
   const hit = entity && m ? entityTarget(entity, m.lines) : null;
-  const st: MarkState | null = entity && m ? m.stateOf(entity) : null;
+  const serverSt: MarkState | null = entity && m ? m.stateOf(entity) : null;
+  const pendingForRow = entryId ? (queueSnap.pendingByRow.get(entryId) ?? null) : null;
+  const failedForRow: FailedMarkItem | null = entryId ? (queueSnap.failed.find((f) => f.rowId === entryId) ?? null) : null;
+  // Effective state for this row: pending optimistic state while in flight, else server state.
+  // A failed save NEVER shows as saved.
+  const st: MarkState | null = pendingForRow ? pendingForRow.nextMark : serverSt;
   const drafted = hit && entity ? draftRewrite(hit.template ?? entity) : "";
-  const errBlocked = m ? hasSessionError(m.error, m.state) : false;
-  const disabled = !m || !hit || m.busy || busyAction !== null || errBlocked;
+  const autoCommitBlocked = Boolean(m?.state?.autoCommitError);
+  // Queue accepts keys immediately while saves are in flight (never disabled on m.busy!).
+  const disabled = !m || !hit || autoCommitBlocked;
 
   const draftKey = (form: "redo" | "edit" | "note") => `${entryId}\u0000${form}`;
-  const currentDraft = openForm ? (drafts[draftKey(openForm)] ?? "") : "";
-  const hasUnsaved = (form: "redo" | "edit" | "note") => Object.hasOwn(drafts, draftKey(form));
+  const currentDraft = openForm ? (drafts.get(draftKey(openForm)) ?? "") : "";
+  const hasUnsaved = (form: "redo" | "edit" | "note") => drafts.has(draftKey(form));
 
   const startForm = (form: "redo" | "edit" | "note") => {
     if (!hit || !st) return;
@@ -132,113 +128,83 @@ export function StorybookFocusReview({
       return;
     }
     const k = draftKey(form);
-    if (!Object.hasOwn(drafts, k)) {
+    if (!drafts.has(k)) {
       const init =
         form === "redo"
           ? (st.contractNote || st.note)
           : form === "note"
             ? ""
             : (st.rewrite || drafted || hit.target.seen.replace(/^'(?=[+\-=@])/, ""));
-      setDrafts((prev) => ({ ...prev, [k]: init }));
+      drafts.set(k, init);
     }
-    setSaveError(null);
-    setSaveFailed(false);
     setOpenForm(form);
-  };
-
-  const updateDraft = (form: "redo" | "edit" | "note", value: string) => {
-    setDrafts((prev) => ({ ...prev, [draftKey(form)]: value }));
-  };
-
-  const clearDraft = (form: "redo" | "edit" | "note") => {
-    setDrafts((prev) => {
-      const k = draftKey(form);
-      if (!Object.hasOwn(prev, k)) return prev;
-      const next = { ...prev };
-      delete next[k];
-      return next;
-    });
   };
 
   const advanceAfterMark = () => {
     if (index < entries.length - 1) {
       onIndexChange(index + 1);
     } else {
-      setStatusNote("Saved. That was the last line in this list.");
+      setStatusNote("Queued. That was the last line in this list.");
     }
   };
 
-  const sendMark = async (
+  const submitQueuedMark = (
     kind: "ok" | "redo" | "edit" | "note" | "clear",
-    payload: Omit<Mark, "target">,
-    opts?: { advance?: boolean; formUsed?: "redo" | "edit" | "note" },
+    payload: { action: "ok" | "redo" | "edit" | "clear"; note?: string; text?: string },
+    opts?: { advance?: boolean; formUsed?: "redo" | "edit" | "note"; draftText?: string },
   ) => {
     if (!m || !hit || !st || !entry) return;
-    setBusyAction(kind);
-    setSaveError(null);
-    setSaveFailed(false);
-    setStatusNote(null);
-    const snapshotPrev: MarkState = { ...st };
-    let ok = false;
-    try {
-      ok = await m.mark([{ target: hit.target, ...(hit.contract ? { contract: hit.contract } : {}), ...payload }]);
-    } catch (err) {
-      setSaveError(`Could not save: ${err instanceof Error ? err.message : String(err)}. Your text is kept.`);
-      setBusyAction(null);
-      return;
-    }
-    setBusyAction(null);
-    if (!ok) {
-      // Keep the form open and preserve the exact typed draft! Never pretend it saved.
-      setSaveFailed(true);
-      return;
-    }
+    const prevSnapshot: MarkState = { ...st };
+    const nextSnapshot = buildOptimisticMarkState(kind, prevSnapshot, {
+      note: payload.note,
+      text: payload.text,
+      contract: hit.contract,
+      drafted,
+    });
+    const snippet = rowSnippet(entry.row.title ? `${entry.row.title}: ${entry.row.text}` : entry.row.text);
+    enqueueMark({
+      rowId: entry.row.id,
+      snippet,
+      kind,
+      mark: { target: hit.target, ...(hit.contract ? { contract: hit.contract } : {}), ...payload },
+      formUsed: opts?.formUsed,
+      draftText: opts?.draftText,
+      recordUndo: true,
+      prevMark: prevSnapshot,
+      nextMark: nextSnapshot,
+    });
     if (opts?.formUsed) {
-      clearDraft(opts.formUsed);
       setOpenForm(null);
     }
-    setUndoStack((prev) => [
-      ...prev.slice(-24),
-      { rowId: entry.row.id, rowIndex: index, target: hit.target, contract: hit.contract, prevMark: snapshotPrev, didAction: kind },
-    ]);
     if (opts?.advance !== false) advanceAfterMark();
   };
 
-  const handleUndo = async () => {
-    if (!m || busyAction !== null || errBlocked || m.busy) return;
-    // If we have a recent mark from this focus session, revert it and jump back to that line.
-    if (undoStack.length > 0) {
-      const last = undoStack[undoStack.length - 1];
-      const restore = restoreMarkFor(last);
-      if (!restore) {
-        setStatusNote("Cannot automatically undo that contract mark.");
+  const handleUndo = () => {
+    if (!m || autoCommitBlocked) return;
+    if (queueSnap.undoStack.length > 0) {
+      const res = onPopUndo();
+      if (!res.ok) {
+        if (res.message) setStatusNote(res.message);
         return;
       }
-      setBusyAction("undo");
-      setSaveError(null);
-      let ok = false;
-      try {
-        ok = await m.mark([restore]);
-      } catch (err) {
-        setSaveError(`Undo failed: ${err instanceof Error ? err.message : String(err)}`);
-        setBusyAction(null);
-        return;
+      const { record } = res;
+      const targetIdx = entries.findIndex((x) => x.row.id === record.rowId);
+      if (targetIdx >= 0) {
+        onIndexChange(targetIdx);
+        setStatusNote(`Undid ${actionPastLabel(record.didAction)} on "${record.snippet}".`);
+      } else if (onRevealRow) {
+        onRevealRow(record.rowId);
+        setStatusNote(`Undid ${actionPastLabel(record.didAction)} on "${record.snippet}" (cleared filters to show it).`);
+      } else {
+        setStatusNote(`Undid ${actionPastLabel(record.didAction)} on "${record.snippet}".`);
       }
-      setBusyAction(null);
-      if (!ok) {
-        setSaveError("Undo failed. Check the session bar error.");
-        return;
-      }
-      setUndoStack((prev) => prev.slice(0, -1));
-      const targetIdx = entries.findIndex((x) => x.row.id === last.rowId);
-      if (targetIdx >= 0) onIndexChange(targetIdx);
-      setStatusNote("Undid last mark.");
       return;
     }
-    // Otherwise, if the current line has a mark, clear it in place.
-    if (hit && st && st.kind !== "none" && !hit.contract) {
-      await sendMark("clear", { action: "clear" }, { advance: false });
-      setStatusNote("Cleared mark on this line.");
+    // Otherwise, if the current line has a mark, clear it in place and name it.
+    if (hit && st && st.kind !== "none" && !hit.contract && entry) {
+      const snippet = rowSnippet(entry.row.title ? `${entry.row.title}: ${entry.row.text}` : entry.row.text);
+      submitQueuedMark("clear", { action: "clear" }, { advance: false });
+      setStatusNote(`Cleared mark on "${snippet}".`);
     }
   };
 
@@ -253,6 +219,10 @@ export function StorybookFocusReview({
   useEffect(() => {
     if (!keyHandlerRef) return;
     keyHandlerRef.current = (key: string, ev: KeyboardEvent) => {
+      if (ev.repeat && (key === "1" || key === "2" || key === "3" || key === "u" || key === "U")) {
+        ev.preventDefault();
+        return true;
+      }
       if (key === "Escape") {
         if (openForm) {
           ev.preventDefault();
@@ -279,16 +249,16 @@ export function StorybookFocusReview({
         return true;
       }
       if (key === "u") {
-        if (undoStack.length > 0 || (hit && st && st.kind !== "none" && !hit.contract)) {
+        if (queueSnap.undoStack.length > 0 || (hit && st && st.kind !== "none" && !hit.contract)) {
           ev.preventDefault();
-          void handleUndo();
+          handleUndo();
           return true;
         }
         return false;
       }
       if (key === "1" && !disabled) {
         ev.preventDefault();
-        void sendMark("ok", { action: "ok" }, { advance: true });
+        submitQueuedMark("ok", { action: "ok" }, { advance: true });
         return true;
       }
       if (key === "2" && !disabled) {
@@ -321,8 +291,7 @@ export function StorybookFocusReview({
   const sp = r.speakerRef ? idx.get(r.speakerRef.kind, r.speakerRef.id) : null;
   const statusSlug = r.status ? r.status.toLowerCase().replace(/[^a-z]+/g, "-") : "";
   const sug = matchedSuggestion?.suggestion ?? null;
-  const canUndo = undoStack.length > 0 || Boolean(hit && st && st.kind !== "none" && !hit.contract);
-  const shownError = saveError || (saveFailed ? (m?.error?.msg ? `Not saved: ${m.error.msg}. Your text is kept.` : "Could not save this mark. Your text is kept.") : null);
+  const canUndo = queueSnap.undoStack.length > 0 || Boolean(hit && st && st.kind !== "none" && !hit.contract);
 
   return (
     <div className="sb-focus" data-testid="sb-focus-view" data-sb-row={r.id}>
@@ -334,6 +303,11 @@ export function StorybookFocusReview({
           <span className="sb-focus-left" data-testid="sb-focus-left">
             {uncheckedCount === 0 ? "All checked" : `${uncheckedCount.toLocaleString()} left`}
           </span>
+          {queueSnap.pendingCount > 0 && (
+            <span className="sb-saving-pill" data-testid="sb-focus-saving" role="status">
+              Saving {queueSnap.pendingCount}…
+            </span>
+          )}
         </div>
         <span className="sb-focus-where">
           <span className="sb-tag">{ROW_CLASS_LABEL[entry.cls]}</span>
@@ -363,7 +337,15 @@ export function StorybookFocusReview({
             {r.title && <span className="sb-focus-title">{r.title}</span>}
           </div>
           <div className="sb-focus-badges">
-            {st && st.kind !== "none" ? (
+            {pendingForRow ? (
+              <span className="sb-mark-state sb-mark-pending" data-testid="sb-focus-mark">
+                Saving {pendingForRow.kind === "ok" ? "OK" : pendingForRow.kind === "redo" ? "Redo" : pendingForRow.kind === "edit" ? "edit" : pendingForRow.kind === "note" ? "note" : pendingForRow.kind === "undo" ? "undo" : "clear"}…
+              </span>
+            ) : failedForRow ? (
+              <span className="sb-mark-state sb-mark-failed" data-testid="sb-focus-mark">
+                Didn&apos;t save
+              </span>
+            ) : st && st.kind !== "none" ? (
               <span className={`sb-mark-state sb-mark-${st.kind}`} data-testid="sb-focus-mark">
                 {markLabel(st)}
               </span>
@@ -413,24 +395,17 @@ export function StorybookFocusReview({
           </div>
         )}
 
-        {shownError && (
+        {failedForRow && (
           <div className="sb-focus-error" role="alert" data-testid="sb-focus-error">
-            <span>{shownError}</span>
-            {m?.error?.session && (
-              <button
-                type="button"
-                className="sb-mbtn sb-focus-retry"
-                data-testid="sb-focus-retry"
-                disabled={m.busy}
-                onClick={() => {
-                  m.dismissError();
-                  setSaveError(null);
-                  setSaveFailed(false);
-                }}
-              >
-                Retry
-              </button>
-            )}
+            <span>Didn&apos;t save this line: {failedForRow.error}</span>
+            <button
+              type="button"
+              className="sb-mbtn sb-focus-retry"
+              data-testid="sb-focus-retry"
+              onClick={() => onRetryFailed(failedForRow.rowId)}
+            >
+              Retry
+            </button>
           </div>
         )}
         {statusNote && (
@@ -443,22 +418,21 @@ export function StorybookFocusReview({
           <div className="sb-focus-actions" data-testid="sb-focus-actions">
             <button
               type="button"
-              className={`sb-mbtn sb-focus-act sb-mbtn-ok${busyAction === "ok" ? " sb-mbtn-busy" : ""}`}
+              className="sb-mbtn sb-focus-act sb-mbtn-ok"
               data-mark-key="1"
               data-testid="sb-focus-ok"
-              aria-pressed={st?.kind === "ok"}
-              aria-busy={busyAction === "ok" || undefined}
+              aria-pressed={Boolean(!failedForRow && st?.kind === "ok")}
               disabled={disabled}
-              onClick={() => void sendMark("ok", { action: "ok" }, { advance: true })}
+              onClick={() => submitQueuedMark("ok", { action: "ok" }, { advance: true })}
             >
-              {busyAction === "ok" ? "Saving OK…" : "OK"} <span className="sb-kbd">1</span>
+              OK <span className="sb-kbd">1</span>
             </button>
             <button
               type="button"
-              className={`sb-mbtn sb-focus-act sb-mbtn-redo${busyAction === "redo" ? " sb-mbtn-busy" : ""}`}
+              className="sb-mbtn sb-focus-act sb-mbtn-redo"
               data-mark-key="2"
               data-testid="sb-focus-redo"
-              aria-pressed={st?.kind === "redo"}
+              aria-pressed={Boolean(!failedForRow && st?.kind === "redo")}
               aria-expanded={openForm === "redo"}
               disabled={disabled}
               onClick={() => startForm("redo")}
@@ -468,7 +442,7 @@ export function StorybookFocusReview({
             {hit.contract ? (
               <button
                 type="button"
-                className={`sb-mbtn sb-focus-act sb-mbtn-edit${busyAction === "note" ? " sb-mbtn-busy" : ""}`}
+                className="sb-mbtn sb-focus-act sb-mbtn-edit"
                 data-mark-key="3"
                 data-testid="sb-focus-note"
                 aria-expanded={openForm === "note"}
@@ -480,10 +454,10 @@ export function StorybookFocusReview({
             ) : (
               <button
                 type="button"
-                className={`sb-mbtn sb-focus-act sb-mbtn-edit${busyAction === "edit" ? " sb-mbtn-busy" : ""}`}
+                className="sb-mbtn sb-focus-act sb-mbtn-edit"
                 data-mark-key="3"
                 data-testid="sb-focus-edit"
-                aria-pressed={st?.kind === "edit"}
+                aria-pressed={Boolean(!failedForRow && st?.kind === "edit")}
                 aria-expanded={openForm === "edit"}
                 disabled={disabled}
                 onClick={() => startForm("edit")}
@@ -512,7 +486,7 @@ export function StorybookFocusReview({
               ev.preventDefault();
               if (!currentDraft.trim()) return;
               const mk = formMark(openForm, currentDraft, hit.contract);
-              void sendMark(openForm, mk, { advance: true, formUsed: openForm });
+              submitQueuedMark(openForm, mk, { advance: true, formUsed: openForm, draftText: currentDraft });
             }}
           >
             <label className="sb-focus-form-lbl" htmlFor="sb-focus-textarea">
@@ -526,7 +500,7 @@ export function StorybookFocusReview({
               rows={openForm === "edit" ? 4 : 3}
               placeholder={openForm === "redo" ? "What should change?" : openForm === "note" ? "How should this contract read?" : "Write the new line"}
               value={currentDraft}
-              onChange={(ev) => updateDraft(openForm, ev.target.value)}
+              onChange={(ev) => drafts.set(draftKey(openForm), ev.target.value)}
               onKeyDown={(ev) => {
                 if (ev.key === "Escape") {
                   ev.preventDefault();
@@ -547,16 +521,14 @@ export function StorybookFocusReview({
                 data-testid="sb-focus-save"
                 disabled={disabled || !currentDraft.trim()}
               >
-                {busyAction ? "Saving…" : openForm === "edit" ? "Save edit" : "Save note"}
+                {openForm === "edit" ? "Save edit" : "Save note"}
               </button>
               <button
                 type="button"
                 className="sb-mbtn sb-focus-btn"
                 data-testid="sb-focus-cancel"
                 onClick={() => {
-                  clearDraft(openForm);
-                  setSaveError(null);
-                  setSaveFailed(false);
+                  drafts.clear(draftKey(openForm));
                   setOpenForm(null);
                 }}
               >
@@ -589,11 +561,11 @@ export function StorybookFocusReview({
           type="button"
           className="sb-btn sb-focus-btn"
           data-testid="sb-focus-undo"
-          disabled={!canUndo || !m || m.busy || busyAction !== null || errBlocked}
-          title={undoStack.length > 0 ? "Undo your last mark and go back to it (key u)" : "Clear the mark on this line (key u)"}
-          onClick={() => void handleUndo()}
+          disabled={!canUndo || !m || autoCommitBlocked}
+          title={queueSnap.undoStack.length > 0 ? "Undo your last mark and go back to it (key u)" : "Clear the mark on this line (key u)"}
+          onClick={handleUndo}
         >
-          {busyAction === "undo" ? "Undoing…" : "Undo"}
+          Undo
         </button>
         <button type="button" className="sb-btn sb-focus-btn" data-testid="sb-focus-next-unrev" onClick={onNextUnchecked}>
           Next not checked
