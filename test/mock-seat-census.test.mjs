@@ -275,7 +275,8 @@ test('M1: an unlabelled ev.agent falls through to the known record; neither labe
 
 // ---- L2: roster / agent events skip the stream redactor (no agentId), so toAgent itself must stay transcript-free
 // lastUsage / tokenUsage: usageFields() numbers only (runner-backend.mjs).
-const TO_AGENT_KEYS = new Set(['id', 'provider', 'model', 'cwd', 'title', 'status', 'resumable', 'lost', 'labels', 'parentAgentId', 'modeId', 'currentModeId', 'thinkingOptionId', 'availableModes', 'thinkingOptions', 'featureValues', 'queued', 'requiresAttention', 'pendingPermissions', 'contextTokens', 'contextMax', 'inputTokens', 'outputTokens', 'costUsd', 'usage', 'lastUsage', 'tokenUsage', 'compacted', 'createdAt', 'updatedAt', 'lastActivityAt', 'lastPromptAt', 'lastProgressAt', 'archivedAt', 'openToolSince', 'openToolName', 'openToolTimeoutMs', 'bgHeld', 'workspaceId', 'backend']);
+// lastSeq: non-negative safe integer sequence counter only (runner-backend.mjs).
+const TO_AGENT_KEYS = new Set(['id', 'provider', 'model', 'cwd', 'title', 'status', 'resumable', 'lost', 'labels', 'parentAgentId', 'modeId', 'currentModeId', 'thinkingOptionId', 'availableModes', 'thinkingOptions', 'featureValues', 'queued', 'requiresAttention', 'pendingPermissions', 'contextTokens', 'contextMax', 'inputTokens', 'outputTokens', 'costUsd', 'usage', 'lastUsage', 'tokenUsage', 'compacted', 'lastSeq', 'createdAt', 'updatedAt', 'lastActivityAt', 'lastPromptAt', 'lastProgressAt', 'archivedAt', 'openToolSince', 'openToolName', 'openToolTimeoutMs', 'bgHeld', 'workspaceId', 'backend']);
 test('L2: toAgent is a whitelist: a status record full of transcript-shaped fields yields none of them', () => {
   const rec = {
     id: 'rn-seat', provider: 'claude', model: 'm', cwd: '/c', status: 'idle', createdAt: 1, updatedAt: 2, lastSeq: 9,
