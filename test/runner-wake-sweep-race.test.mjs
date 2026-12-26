@@ -280,3 +280,24 @@ test("idea-2785 M2: wake in post-move/pre-finish window returns 409 (no 410 logg
   assert.equal(starts.length, 1);
   assert.equal(starts[0].existed, true);
 });
+
+test("Solid411 M1: dead-process orphan trash dir does not wedge runner wakes on 409 forever", (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-orphan-trash");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  // Remove the real worktree so cwd is gone, then leave a sibling trash dir from a dead PID (99999999).
+  assert.deepEqual(removeSweptWorktree(repo, wt, { git: realGit, livePick }), { removed: true });
+  const orphanTrash = join(wt, "..", `.vs-trash-u-race-orphan-trash-99999999-${Date.now() - 60_000}`);
+  mkdirSync(orphanTrash, { recursive: true });
+
+  // Dead-process orphan trash must NOT return 409 WORKTREE_CLEANUP_BUSY; runner returns 410 cleanly.
+  assert.throws(() => runner.unarchive(id), (err) => err.status === 410 && /worktree swept/.test(err.message));
+  assert.throws(() => runner.send(id, "wake orphan"), (err) => err.status === 410 && err.message === `worktree removed: ${wt}`);
+  assert.deepEqual(starts, []);
+
+  // Contrast: a live cleanup (this process's PID, recent timestamp) still returns retryable 409.
+  const liveTrash = join(wt, "..", `.vs-trash-u-race-orphan-trash-${process.pid}-${Date.now()}`);
+  mkdirSync(liveTrash, { recursive: true });
+  assert.throws(() => runner.unarchive(id), (err) => err.status === 409 && err.message === WORKTREE_CLEANUP_BUSY);
+  assert.throws(() => runner.send(id, "wake live"), (err) => err.status === 409 && err.message === WORKTREE_CLEANUP_BUSY);
+});

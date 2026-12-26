@@ -4,10 +4,10 @@
 import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, openSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { acquireStartLock, acquireWorktreeRunLock, readLock, tryCreateLock } from "../runner/lock.mjs";
+import { acquireStartLock, acquireWorktreeRunLock, hasWorktreeTrash, readLock, tryCreateLock } from "../runner/lock.mjs";
 
 function tmp(t) {
   const dir = mkdtempSync(path.join(tmpdir(), "vs-lock-retry-"));
@@ -132,4 +132,62 @@ test("idea-2785 L1: stale same-PID orphan and long-unverifiable worktree locks a
   assert.ok(Date.now() - statSync(file).mtimeMs < 10_000);
   release2();
   assert.equal(existsSync(file), false);
+});
+
+test("hasWorktreeTrash: blocks on live cleanup owner, ignores dead-process and recycled-PID orphan trash", (t) => {
+  const parent = tmp(t);
+  const wt = path.join(parent, "u-trash-test");
+  const now = Date.now();
+
+  // Dead-process orphan trash must NOT wedge wakes with 409 forever.
+  const deadTrash = path.join(parent, `.vs-trash-u-trash-test-999999-${now - 60_000}`);
+  mkdirSync(deadTrash);
+  assert.equal(hasWorktreeTrash(wt, { alive: () => false, now }), false);
+
+  // Recycled-PID orphan trash (PID alive, but OS process created after the trash timestamp).
+  assert.equal(
+    hasWorktreeTrash(wt, {
+      alive: () => true,
+      inspect: () => ({ createdMs: now - 10_000 }),
+      now,
+    }),
+    false,
+  );
+
+  // Live cleanup owner (PID alive and process started before the trash timestamp).
+  assert.equal(
+    hasWorktreeTrash(wt, {
+      alive: () => true,
+      inspect: () => ({ createdMs: now - 120_000 }),
+      now,
+    }),
+    true,
+  );
+
+  // Unverifiable owner (inspect returns null): fresh within unverifiableStaleMs -> true, stale -> false.
+  assert.equal(
+    hasWorktreeTrash(wt, {
+      alive: () => true,
+      inspect: () => null,
+      now,
+      unverifiableStaleMs: 5 * 60_000,
+    }),
+    true,
+  );
+  assert.equal(
+    hasWorktreeTrash(wt, {
+      alive: () => true,
+      inspect: () => null,
+      now: now + 10 * 60_000,
+      unverifiableStaleMs: 5 * 60_000,
+    }),
+    false,
+  );
+
+  // Same-PID trash: live current process -> true, crashed predecessor before processStartMs -> false.
+  rmSync(deadTrash, { recursive: true, force: true });
+  const samePidTrash = path.join(parent, `.vs-trash-u-trash-test-${process.pid}-${now - 60_000}`);
+  mkdirSync(samePidTrash);
+  assert.equal(hasWorktreeTrash(wt, { alive: () => true, now, processStartMs: now - 120_000 }), true);
+  assert.equal(hasWorktreeTrash(wt, { alive: () => true, now, processStartMs: now }), false);
 });

@@ -11,7 +11,21 @@ import { Runner } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
-import { ARCHIVE_LEDGER_FILE, archiveWorktree, cleanupProjectsFolder, defaultGit, guardScratchWorktreeRemoval, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
+import {
+  ARCHIVE_LEDGER_FILE,
+  archiveWorktree,
+  cancelDeferredScratchCleanup,
+  cleanupProjectsFolder,
+  defaultGit,
+  flushDeferredScratchCleanups,
+  guardScratchWorktreeRemoval,
+  pendingDeferredScratchCleanups,
+  removeSweptWorktree,
+  removeTeamWorktrees,
+  scheduleDeferredScratchCleanup,
+  sweepAllRepos,
+  ZERO_COMMIT_HOLD_MS,
+} from "../server/team-worktrees.mjs";
 import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
 import { runHeavyInWorker } from "../server/worktree-autosweep.mjs";
 
@@ -315,4 +329,52 @@ test("idea-3232: guardScratchWorktreeRemoval refuses removal while a live lead/a
   const open = guardScratchWorktreeRemoval(wt, { env: { ...process.env, VIBESQUAD_HOME: emptyHome } });
   assert.equal(open.ok, true);
   open.release();
+});
+
+test("Solid411 L3: skipped busy scratch cleanup is re-queued and completes once the holding agent exits", (t) => {
+  const { root, wt } = fixture(t);
+  recordAgent(wt, "idle");
+  t.after(() => cancelDeferredScratchCleanup(wt));
+
+  let attempts = 0;
+  const tryRemove = () => {
+    attempts += 1;
+    const guard = guardScratchWorktreeRemoval(wt, { warn: () => {} });
+    if (!guard.ok) return { removed: false, reason: guard.reason };
+    try {
+      rmSync(wt, { recursive: true, force: true });
+      return { removed: true };
+    } finally {
+      guard.release();
+    }
+  };
+
+  assert.equal(tryRemove().removed, false);
+  scheduleDeferredScratchCleanup(wt, tryRemove, { delayMs: 60_000 });
+  assert.ok(pendingDeferredScratchCleanups().includes(wt));
+
+  // Still held: flush retries once and keeps it queued.
+  const r1 = flushDeferredScratchCleanups();
+  assert.equal(r1.attempted, 1);
+  assert.equal(r1.removed, 0);
+  assert.equal(r1.remaining, 1);
+  assert.equal(attempts, 2);
+  assert.ok(existsSync(wt));
+
+  // Agent exits: next flush removes the scratch worktree and drains the queue.
+  recordAgent(wt, "exited");
+  const r2 = flushDeferredScratchCleanups();
+  assert.equal(r2.attempted, 1);
+  assert.equal(r2.removed, 1);
+  assert.equal(r2.remaining, 0);
+  assert.equal(existsSync(wt), false);
+  assert.deepEqual(pendingDeferredScratchCleanups(), []);
+
+  // Re-scheduling and cancelling drops the pending entry cleanly (e.g. when a path is reused).
+  const wt2 = join(root, "reused-scratch");
+  mkdirSync(wt2, { recursive: true });
+  scheduleDeferredScratchCleanup(wt2, () => ({ removed: false }), { delayMs: 60_000 });
+  assert.ok(pendingDeferredScratchCleanups().includes(wt2));
+  assert.equal(cancelDeferredScratchCleanup(wt2), true);
+  assert.equal(pendingDeferredScratchCleanups().includes(wt2), false);
 });

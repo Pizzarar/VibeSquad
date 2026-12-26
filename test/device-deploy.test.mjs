@@ -34,6 +34,7 @@ import { createFakeDeviceHost } from "../server/device-fake.mjs";
 import { statSync } from "node:fs";
 import { processStart } from "../server/file-lock.mjs";
 import { createLocalScratch, readScratchRecords } from "../server/managed-scratch.mjs";
+import { cancelDeferredScratchCleanup, flushDeferredScratchCleanups, pendingDeferredScratchCleanups } from "../server/team-worktrees.mjs";
 import { DEVICE_SHUTDOWN_TIMEOUT_MS, createDeviceRoutes, deviceGate } from "../server/device-routes.mjs";
 import { DeviceStream } from "../server/device-stream.mjs";
 import { normalizeRelayTarget } from "../server/relay-tunnel.mjs";
@@ -5244,4 +5245,56 @@ test("review L2/L3: lock write failure throws LOCK_FAILED (not peer busy), and p
     try { chmodSync(roStateDir, 0o755); } catch {}
     await mgr2.closeAll();
   }
+});
+
+test("Solid411 L2/L3: device-deploy passes home to guardScratchWorktreeRemoval and re-queues skipped busy scratch cleanup", async (t) => {
+  const repo = makeGitRepo("repo-l2-l3");
+  const { home, scratchRoot } = makeSandbox("sb-l2-l3");
+  const agentsDir = join(home, "runner", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const agentFile = join(agentsDir, "rn-devdeploy001.jsonl");
+  const writeAgent = (cwd, status) => {
+    const ts = Date.now();
+    const lines = [
+      { seq: 0, ts, type: "created", provider: "claude", model: null, cwd, meta: { labels: { role: "lead", team: "vibesquad", lane: "solid" } } },
+      { seq: 1, ts, type: "status", status },
+      ...(status === "exited" ? [{ seq: 2, ts, type: "exit", code: 0 }] : []),
+    ];
+    writeFileSync(agentFile, lines.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  };
+
+  let scratchUsed = null;
+  const { routes, port } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ cwd, outDir, target, sha }) => {
+        scratchUsed = cwd;
+        // A live agent registered under this manager's `home` holds the scratch dir.
+        writeAgent(cwd, "running");
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}:${target}`);
+        return p;
+      },
+    },
+  });
+  t.after(() => { if (scratchUsed) cancelDeferredScratchCleanup(scratchUsed); });
+
+  const r = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  assert.equal(r.status, 202);
+  const done = await routes.deploy.waitForDeploy(ID);
+  assert.equal(done.phase, "done");
+  assert.ok(scratchUsed && existsSync(scratchUsed), "scratch kept while live agent in manager home holds it (L2)");
+  assert.ok(pendingDeferredScratchCleanups().includes(scratchUsed), "skipped scratch cleanup must be re-queued (L3)");
+
+  // Persisted job record retains `scratch` path while cleanup was skipped.
+  const recOnDisk = JSON.parse(readFileSync(deployStateFile("repo-l2-l3", done.jobId, home), "utf8"));
+  assert.equal(recOnDisk.scratch, scratchUsed);
+
+  // Agent exits: flushing deferred cleanups removes the scratch worktree cleanly.
+  writeAgent(scratchUsed, "exited");
+  const flushed = flushDeferredScratchCleanups();
+  assert.ok(flushed.removed >= 1);
+  assert.equal(existsSync(scratchUsed), false, "re-queued scratch cleanup removes worktree once agent exits");
 });
