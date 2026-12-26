@@ -210,32 +210,6 @@ test("C (idea-3559): multi-item HTTP 409 without per-item results does not close
   }
 });
 
-test("C (idea-3559): requestOverrideGrant HTTP 409 already answered closes the ask", async () => {
-  const prevFetch = globalThis.fetch;
-  try {
-    M.resetDecisionStoreForTest();
-    const item = makeItem("ny-409-grant", "Allow review round 3?", { reviewOverrideAsk: true });
-    globalThis.fetch = async (url) => {
-      if (String(url) === "/__vibesquad/decisions") {
-        return { ok: true, status: 200, json: async () => ({ ok: true, items: [item] }) };
-      }
-      if (String(url) === "/__vibesquad/decisions/grant-override") {
-        return { ok: false, status: 409, json: async () => ({ ok: false, error: "this card is already answered; no grant was issued" }) };
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    };
-    await M.refreshDecisions();
-    M.updateDecisionDrafts(() => ({ [item.id]: { choice: "reply", text: "note" } }));
-
-    const r = await M.requestOverrideGrant(item);
-    assert.equal(r.ok, false);
-    assert.equal(M.__getStoreItemsForTest().length, 0, "409 already answered on grant-override must close the ask");
-    assert.equal(M.getDecisionDrafts().drafts[item.id], undefined, "409 already answered on grant-override must clear its draft");
-  } finally {
-    globalThis.fetch = prevFetch;
-  }
-});
-
 // ---- Minimal hook mount helpers for BoringDecisionDesk ----
 function walk(node, pred, out = []) {
   if (!node || typeof node !== "object") return out;
@@ -494,56 +468,6 @@ test("F (idea-3578): jumpToAnswerColumnCard opens Deferred in React state so nex
     assert.equal(foldEl.props.open, true, "Deferred fold must stay open on the next render");
   } finally {
     globalThis.document = prevDoc;
-    globalThis.fetch = prevFetch;
-  }
-});
-
-test("G (idea-3580): Grant review override asks never land in Deferred; ordinary asks have no grant button", async (t) => {
-  const { splitCreativeQuestions } = await import("../src/decisionLogic.ts");
-  const c1 = makeItem("c1", "Creative 1", { squad: "one", kind: "answer", ts: 100 });
-  const c2 = makeItem("c2", "Creative 2", { squad: "two", kind: "answer", ts: 200 });
-  const c3 = makeItem("c3", "Creative 3", { squad: "three", kind: "answer", ts: 300 });
-  const gSameProj = makeItem("g-same", "Override same project?", { squad: "one", kind: "answer", reviewOverrideAsk: true, ts: 400 });
-  const gFourthProj = makeItem("g-four", "Override 4th project?", { squad: "four", kind: "", lean: "", reviewOverrideAsk: true, ts: 500 });
-  const ordinary = makeItem("ord", "Ordinary deferred ask", { squad: "one", kind: "answer", ts: 600 });
-
-  const split = splitCreativeQuestions([c1, c2, c3, gSameProj, gFourthProj, ordinary]);
-  assert.ok(split.prominent.some((i) => i.id === gSameProj.id), "same-project grant ask must stay prominent");
-  assert.ok(split.prominent.some((i) => i.id === gFourthProj.id), "4th-project grant ask must stay prominent");
-  assert.ok(!split.deferred.some((i) => i.id === gSameProj.id || i.id === gFourthProj.id), "grant asks must never be deferred");
-  assert.ok(split.deferred.some((i) => i.id === ordinary.id), "ordinary second creative ask stays deferred");
-
-  const prevFetch = globalThis.fetch;
-  try {
-    M.resetDecisionStoreForTest();
-    globalThis.fetch = async (url) => {
-      if (String(url) === "/__vibesquad/decisions") {
-        return { ok: true, status: 200, json: async () => ({ ok: true, items: [c1, gSameProj] }) };
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    };
-    await M.refreshDecisions();
-    const views = [squad("one", "One")];
-    const d = mountDesk({
-      views,
-      now: Date.now(),
-      scope: { overrides: {}, updateOverrides: () => {}, pills: { all: [], active: [], onHold: [] }, visibleItems: [c1, gSameProj], waitingProposals: 0, totalProposals: 0, proposalCounts: {} },
-      cardsOnly: true,
-    });
-    t.after(() => { d.unmount(); M.resetDecisionStoreForTest(); });
-
-    const tree = d.render();
-    assert.equal(byId(tree, "boring-decision-deferred"), undefined, "grant ask alone behind c1 must not create a Deferred fold");
-    const ordinaryCard = byId(tree, `boring-decision-card-${c1.id}`);
-    assert.ok(ordinaryCard, "ordinary card rendered");
-    const ordinaryGrant = walk(ordinaryCard, (n) => n.type === M.GrantOverrideButton || n.props?.item?.id === c1.id && n.type?.name === "GrantOverrideButton")[0];
-    assert.equal(M.showsGrantOverride(c1), false, "ordinary ask must not show Grant review override");
-    const { renderToStaticMarkup } = await import("react-dom/server");
-    const React = (await import("react")).default;
-    assert.equal(renderToStaticMarkup(React.createElement(M.GrantOverrideButton, { item: c1 })), "", "GrantOverrideButton renders empty for ordinary ask");
-    assert.match(renderToStaticMarkup(React.createElement(M.GrantOverrideButton, { item: gSameProj })), />Grant review override</, "GrantOverrideButton renders button for tagged ask");
-    assert.ok(ordinaryGrant === undefined || renderToStaticMarkup(React.createElement(M.GrantOverrideButton, { item: ordinaryGrant.props.item })) === "");
-  } finally {
     globalThis.fetch = prevFetch;
   }
 });

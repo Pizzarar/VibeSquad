@@ -350,9 +350,9 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanCertOldIp, LAN_OLD);
     assert.equal(p.lanIp, LAN_NEW);
     assert.equal(p.lanCertAction, "turn-on-meshnet");
-    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
+    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
     assert.doesNotMatch(p.lanCertNextStep, /back on on/i);
-    assert.doesNotMatch(p.lanCertNextStep, /restart/i, "never advise restart when stored CA has Meshnet ca.ip");
+    assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "turn-on-meshnet requires a restart too (idea-3784)");
     assert.match(p.error, /Phone pairing isn't available right now/i);
     assert.match(p.error, /changed from 192\.0\.2\.10 to 192\.0\.2\.20/);
     assert.equal("code" in p, false);
@@ -377,7 +377,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(dev.lanHttpsUrl, null);
     assert.equal(dev.lanAndroidApkUrl, null);
     assert.equal(dev.lanCertAction, "turn-on-meshnet");
-    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
+    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
 
     // Non-owner scopes (bug-tester / owner-playtest) must NOT receive lanCertNextStep or lanCertAction from pair/start.
     for (const nonOwnerScope of [{ role: "owner-playtest", allowedTeams: null }, { role: "bug-tester", allowedTeams: ["alpha"] }]) {
@@ -418,8 +418,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const bannerText = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(bannerText, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.doesNotMatch(bannerText, /back on on/i);
-    assert.match(bannerText, /Turn NordVPN Meshnet back on, then reopen this window/);
-    assert.doesNotMatch(html, /restart/i, "stored Meshnet CA must never advise restart");
+    assert.match(bannerText, /Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window/);
+    assert.match(html, /restart VibeSquad on this PC/i, "turn-on-meshnet also requires a restart (idea-3784)");
     assert.doesNotMatch(html, /certificate phones trust/i);
     assert.doesNotMatch(html, /data-testid="pair-phone-card"/, "steps 1-3 replaced by single message");
     assert.doesNotMatch(html, /data-testid="pair-browser-details"/, "Use a browser instead replaced");
@@ -468,8 +468,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const meshDown = await callPairStart();
     assert.equal(meshDown.status, 503);
     assert.equal(meshDown.body.lanCertAction, "turn-on-meshnet");
-    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
-    assert.doesNotMatch(meshDown.body.lanCertNextStep, /restart/i);
+    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.match(meshDown.body.lanCertNextStep, /restart VibeSquad on this PC/i);
 
     // Case B: Metadata missing -> unverified, NEVER restart.
     rmSync(metaPath, { force: true });
@@ -517,7 +517,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(lanOnly.body.lanCertAction, "restart");
     assert.equal(
       lanOnly.body.lanCertNextStep,
-      "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.",
+      "Restart VibeSquad on this PC, then reopen this window. Phones already paired will need to pair again after the restart.",
     );
 
     const lanOnlyHtml = renderModal({
@@ -540,7 +540,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const lanOnlyBanner = lanOnlyHtml.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(lanOnlyBanner, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.match(lanOnlyBanner, /Restart VibeSquad on this PC, then reopen this window/);
-    assert.match(lanOnlyBanner, /Phones you paired over home Wi-Fi will need to pair again/);
+    assert.match(lanOnlyBanner, /Phones already paired will need to pair again after the restart\./);
 
     // Case C with relay running -> short relay line mentioning restart.
     auth.setRelayStatusProvider(() => ({
@@ -575,7 +575,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(status, 200);
     assert.equal(p.lanCertCovered, false);
     assert.match(p.lanCertNextStep, /Turn NordVPN Meshnet back on/i);
-    assert.doesNotMatch(p.lanCertNextStep, /restart/i, "stored Meshnet CA + relay must never advise restart");
+    assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "stored Meshnet CA + relay also needs a restart after turning Meshnet back on (idea-3784)");
     assert.ok(p.relay?.link?.startsWith("vibesquad://pair#"), "relay link present");
     assert.ok(p.relay?.browserLink?.startsWith("https://relay.example/pair#"), "relay browserLink present");
     assert.match(p.relay?.qrSvg ?? "", /<svg/);
@@ -604,7 +604,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(html, /Relay only/);
     assert.match(html, /Turn NordVPN Meshnet back on/i);
     assert.doesNotMatch(html, /back on on/i);
-    assert.doesNotMatch(html, /restart/i);
+    assert.match(html, /restart VibeSquad on this PC/i);
     assert.match(html, /data-testid="relay-pair-card"/);
     assert.match(html, /works anywhere/i);
     assert.doesNotMatch(html, /away from home Wi-Fi/i);
@@ -659,7 +659,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
             assert.doesNotMatch(msg, /192\.0\.2\.(10|20)/, `no raw IP for ${lanCertAction}/${hasMeshnet}/${hasRelay}/${surface}`);
             assert.doesNotMatch(msg, /back on on/i, "no double 'on'");
             assert.doesNotMatch(msg, /Home LAN/i, "say Home Wi-Fi everywhere");
-            if ((lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "ca-key-problem") && !hasMeshnet) {
+            if (lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "ca-key-problem" || lanCertAction === "turn-on-meshnet") {
               assert.match(msg, /restart/i, `${lanCertAction} mentions restart`);
             } else {
               assert.doesNotMatch(msg, /restart/i, `never advise restart for ${lanCertAction}/${hasMeshnet}/${hasRelay}/${surface}`);
@@ -667,11 +667,11 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
             if (lanCertAction === "restart-listener" && !hasMeshnet) {
               assert.doesNotMatch(msg, /pair .*again/i, "restart-listener must not claim phones must pair again");
             }
-            if (lanCertAction === "ca-key-problem" && !hasMeshnet) {
+            if (lanCertAction === "ca-key-problem") {
               assert.match(msg, /ca\.key/i, "ca-key-problem mentions ca.key");
               assert.match(msg, /vs tls renew/i, "ca-key-problem mentions vs tls renew");
               assert.match(msg, /pair .*again/i, "ca-key-problem warns phones must pair again");
-              assert.match(msg, /may stay paired/i, "ca-key-problem softens stay-paired claim");
+              assert.match(msg, /Only if you kept a backup of (?:this|your) PC's phone security key file \(ca\.key\), restore that instead\./, "ca-key-problem uses new backup note");
             }
             if (surface === "phone") {
               assert.doesNotMatch(msg, /\bthis PC\b/i, "phone wording must not say 'this PC'");
@@ -704,7 +704,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
         prevMeta: null,
         devices: { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "step" },
       }),
-      { lanIp: LAN_NEW, lanCertCovered: null, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null },
+      { lanIp: LAN_NEW, lanCertCovered: null, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
     // Once mint is no longer in flight (role switch / error / early 503) and pairSettled is still false, apply /devices false!
     assert.deepEqual(
@@ -715,7 +715,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
         prevMeta: null,
         devices: { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "step" },
       }),
-      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "step", lanCertDirectRefused: null },
+      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "step", lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
     // L4: once pair/start settles without lanCertNextStep/lanCertAction, clear previous meta values.
     assert.deepEqual(
@@ -726,7 +726,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
         prevMeta: { lanIp: LAN_OLD, lanCertCovered: false, lanCertReason: "old", lanCertOldIp: LAN_OLD, lanCertAction: "restart", lanCertNextStep: "old restart" },
         devices: { lanIp: LAN_OLD, lanCertCovered: false, lanCertReason: "stale", lanCertOldIp: null, lanCertAction: "restart", lanCertNextStep: "stale" },
       }),
-      { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null },
+      { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
     // Once pair/start settled with covered:false (503), a late /devices true does not clear it.
     assert.deepEqual(
@@ -737,7 +737,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
         prevMeta: null,
         devices: { lanIp: LAN_NEW, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
       }),
-      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "turn on", lanCertDirectRefused: null },
+      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "turn-on-meshnet", lanCertNextStep: "turn on", lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
   });
 
@@ -788,7 +788,7 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
         prevMeta: null,
         devices: { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "stale", lanCertOldIp: LAN_OLD },
       }),
-      { lanIp: LAN_NEW, lanCertCovered: null, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null },
+      { lanIp: LAN_NEW, lanCertCovered: null, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
     // Once pair/start settled with covered:true, a late /devices false must NOT override it.
     assert.deepEqual(
@@ -798,7 +798,7 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
         prevMeta: { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
         devices: { lanIp: LAN_OLD, lanCertCovered: false, lanCertReason: "stale", lanCertOldIp: null },
       }),
-      { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null },
+      { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
     // Once pair/start settled with covered:false (503), a late /devices does not clear it.
     assert.deepEqual(
@@ -808,7 +808,7 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
         prevMeta: null,
         devices: { lanIp: LAN_NEW, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
       }),
-      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null },
+      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null },
     );
   });
 
@@ -863,16 +863,16 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
         surface: "phone",
         retryLabel: "Pair another device",
       }),
-      /On your PC: turn NordVPN Meshnet back on, then tap Pair another device here/,
+      /On your PC: turn NordVPN Meshnet back on, restart VibeSquad, then tap Pair another device here/,
     );
-    assert.doesNotMatch(
+    assert.match(
       formatLanCertNotice({
         lanCertAction: "turn-on-meshnet",
         hasMeshnet: false,
         surface: "phone",
         retryLabel: "Pair another device",
       }),
-      /Restart/i,
+      /restart VibeSquad/i,
     );
     assert.match(
       formatLanCertNotice({
@@ -953,8 +953,8 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       assert.match(body.lanCertNextStep ?? "", /ca\.key/i, `mode=${mode} must mention ca.key`);
       assert.match(body.lanCertNextStep ?? "", /backup/i, `mode=${mode} must mention backup`);
       assert.match(body.lanCertNextStep ?? "", /vs tls renew/i, `mode=${mode} must mention vs tls renew`);
-      assert.match(body.lanCertNextStep ?? "", /pair your phones again/i, `mode=${mode} must warn phones must pair again`);
-      assert.match(body.lanCertNextStep ?? "", /may stay paired/i, `mode=${mode} must soften stay-paired claim`);
+      assert.match(body.lanCertNextStep ?? "", /Phones already paired will need to pair again after the restart\./, `mode=${mode} must warn phones must pair again`);
+      assert.match(body.lanCertNextStep ?? "", /Only if you kept a backup of this PC's phone security key file \(ca\.key\), restore that instead\./, `mode=${mode} must use new backup note`);
       assert.ok(!JSON.stringify(body).includes(home), `mode=${mode} must not leak home path`);
       assert.ok(readFileSync(crtPath).equals(caBefore), `mode=${mode} must keep ca.crt untouched`);
 
@@ -994,7 +994,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       assert.equal(status, 503);
       assert.equal(body.lanCertAction, "ca-key-problem");
       assert.match(body.lanCertNextStep ?? "", /restart VibeSquad/i);
-      assert.match(body.lanCertNextStep ?? "", /backup of ca\.key, restore it instead/i);
+      assert.match(body.lanCertNextStep ?? "", /backup of this PC's phone security key file \(ca\.key\), restore that instead/i);
       assert.match(body.lanCertNextStep ?? "", /vs tls renew/i);
       assert.ok(!JSON.stringify(body).includes(home), "must not leak home path");
     } finally {
@@ -1039,7 +1039,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     const hostOnly = await callPairStart();
     assert.equal(hostOnly.status, 503);
     assert.equal(hostOnly.body.lanCertAction, "turn-on-meshnet");
-    assert.doesNotMatch(hostOnly.body.lanCertNextStep ?? "", /restart/i);
+    assert.match(hostOnly.body.lanCertNextStep ?? "", /restart VibeSquad on this PC/i);
 
     // Ambiguous rebuilt meta -> unverified (never restart, never turn-on-meshnet).
     for (const ambig of [
@@ -1069,9 +1069,9 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     assert.equal(noRelay.status, 503);
     assert.equal(noRelay.body.lanCertCovered, false);
     assert.equal(noRelay.body.lanCertAction, "ca-key-problem");
-    assert.match(noRelay.body.error, /backup of ca\.key, restore it instead/i);
+    assert.match(noRelay.body.error, /backup of this PC's phone security key file \(ca\.key\), restore that instead/i);
     assert.match(noRelay.body.error, /vs tls renew/i);
-    assert.match(noRelay.body.error, /pair your phones again/i);
+    assert.match(noRelay.body.error, /Phones already paired will need to pair again after the restart\./);
     assert.match(noRelay.body.error, /restart VibeSquad/i);
     assert.match(noRelay.body.error, /can't pair directly/i);
     const noRelayStr = JSON.stringify(noRelay.body);
@@ -1273,9 +1273,11 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       hasRelay: false,
       surface: "modal",
     });
-    assert.match(modalLanNoRelay, /^This PC's phone security key is damaged, so new phones can't pair over home Wi-Fi\./);
-    assert.match(modalLanNoRelay, /Run `vs tls renew` on this PC, restart VibeSquad, then pair your phones again\./);
-    assert.match(modalLanNoRelay, /If you have a backup of ca\.key, restore it instead and restart VibeSquad \(your phones may stay paired\)\./);
+    assert.match(modalLanNoRelay, /^Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(modalLanNoRelay, /This PC's phone security key is damaged, so new phones can't pair over home Wi-Fi\./);
+    assert.match(modalLanNoRelay, /Phones already paired will need to pair again after the restart\./);
+    assert.match(modalLanNoRelay, /Only if you kept a backup of this PC's phone security key file \(ca\.key\), restore that instead\.$/);
+    assert.doesNotMatch(modalLanNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(modalLanNoRelay, /and your phones stay paired\./);
     assert.ok(!modalLanNoRelay.includes(home));
 
@@ -1286,8 +1288,9 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       surface: "modal",
       directRefused: true,
     });
-    assert.match(modalDirectRelay, /^This PC's phone security key is damaged, so new phones can't pair directly\./);
-    assert.match(modalDirectRelay, /Use the relay link below for now\.$/);
+    assert.match(modalDirectRelay, /^Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(modalDirectRelay, /This PC's phone security key is damaged, so new phones can't pair directly\./);
+    assert.match(modalDirectRelay, /Use the relay link below for now\. Only if you kept a backup of this PC's phone security key file \(ca\.key\), restore that instead\.$/);
 
     const phoneDirectNoRelay = formatLanCertNotice({
       lanCertAction: "ca-key-problem",
@@ -1296,8 +1299,9 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       surface: "phone",
       directRefused: true,
     });
-    assert.match(phoneDirectNoRelay, /^Your PC's phone security key is damaged, so new phones can't pair directly\./);
-    assert.match(phoneDirectNoRelay, /On your PC, run `vs tls renew`, restart VibeSquad, then pair your phones again\./);
+    assert.match(phoneDirectNoRelay, /^Run this command in a terminal on your PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(phoneDirectNoRelay, /Your PC's phone security key is damaged, so new phones can't pair directly\./);
+    assert.doesNotMatch(phoneDirectNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(phoneDirectNoRelay, /\bthis PC\b/i);
 
     // Server buildLanCertNextStep matches modal wording when direct pairing is refused.
@@ -1338,7 +1342,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     });
     assert.match(html, /can(?:'|&#x27;)t pair directly/);
     assert.match(html, /restart VibeSquad/);
-    assert.match(html, /may stay paired/);
+    assert.match(html, /Only if you kept a backup of this PC(?:&#x27;|')s phone security key file \(ca\.key\), restore that instead\./);
   });
 
   test("C: safeCaFingerprint warns once per distinct message across repeated getAuthStatus calls", { skip: skipChmod }, () => {

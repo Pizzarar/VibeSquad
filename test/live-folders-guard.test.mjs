@@ -19,6 +19,7 @@ import {
   sweepRemoteScratchPhase,
   sweepScratch,
 } from "../server/managed-scratch.mjs";
+import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { listRunnerAgentsSync } from "../server/backend/runner-backend.mjs";
 import { sweepOwnerProject } from "../server/owner-action-sweep.mjs";
 import {
@@ -735,5 +736,358 @@ test("Case (a) usedBy retains all live holders even when >20 live holders share 
   for (const id of liveIds) {
     assert.ok(rec.usedBy.includes(id), `live holder ${id} must not be dropped from usedBy`);
   }
+});
+
+// ── idea-3793 follow-ups (M1, L1, L2, L3) ────────────────────────────────────────────────────────────────────────────
+
+test("idea-3793 M1: idleFinishedWorker no longer holds scratch folders forever (sweepScratch, autosweep disk-alarm, owner sweep), while active/young/lead/unfinished workers still protect", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const prevWt = process.env.VIBESQUAD_WORKTREES_DIR;
+  const prevSc = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = sanct;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevWt === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = prevWt;
+    if (prevSc === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevSc;
+  });
+
+  // Unarchived idle finished worker (10h idle > 6h default SWEEP_IDLE_WORKER_MS)
+  const finishedId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 10 * HOUR_MS });
+  // Must-stay-protected holders:
+  const youngIdleId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 1 * HOUR_MS });
+  const idleLeadId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", role: "lead", profile: "Lead - Claude", ageMs: 10 * HOUR_MS });
+  const lostId = writeRunnerAgent(t, { cwd: elsewhere, status: "lost", ageMs: 10 * HOUR_MS });
+
+  const scDirect = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-direct", agentId: finishedId });
+  const scAuto = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-auto", agentId: finishedId });
+  const scOwner = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner", agentId: finishedId });
+  const scYoung = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-young", agentId: youngIdleId });
+  const scLead = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-lead", agentId: idleLeadId });
+  const scLost = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-lost", agentId: lostId });
+
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+
+  // 1. Direct sweepScratch removes finished worker's scratch but keeps young idle, idle lead, and lost worker.
+  const direct = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    only: (rec) => ["u-m1-direct", "u-m1-young", "u-m1-lead", "u-m1-lost"].includes(rec.unit),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.equal(direct.results.find((r) => r.unit === "u-m1-direct")?.action, "removed", `idleFinishedWorker scratch must be removed: ${JSON.stringify(direct.results)}`);
+  assert.equal(existsSync(scDirect.path), false);
+  for (const [unit, sc] of [
+    ["u-m1-young", scYoung],
+    ["u-m1-lead", scLead],
+    ["u-m1-lost", scLost],
+  ]) {
+    assert.deepEqual(
+      [direct.results.find((r) => r.unit === unit)?.action, direct.results.find((r) => r.unit === unit)?.reason],
+      ["kept", "live-creator"],
+      `${unit} must remain protected`,
+    );
+    assert.equal(existsSync(sc.path), true);
+  }
+
+  // 2. Autosweep disk-alarm pass (forceScratch: true) removes u-m1-auto.
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => listRunnerAgentsSync({ requireComplete: true }),
+    readRoster: (o) => listRunnerAgentsSync(o),
+    log: () => {},
+  });
+  const autoRes = await sweep.tick({ forceScratch: true });
+  assert.equal(autoRes.scratch?.find((r) => r.unit === "u-m1-auto")?.action, "removed", `autosweep disk-alarm must remove finished worker scratch: ${JSON.stringify(autoRes.scratch)}`);
+  assert.equal(existsSync(scAuto.path), false);
+  assert.equal(existsSync(scYoung.path), true);
+  assert.equal(existsSync(scLead.path), true);
+  assert.equal(existsSync(scLost.path), true);
+
+  // 3. Owner sweep plans and removes u-m1-owner (through lockUnusedWorktree too).
+  // Re-create u-m1-owner if autosweep removed it (since forceScratch inspects every local record).
+  const scOwner2 = existsSync(scOwner.path) ? scOwner : setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner2", agentId: finishedId });
+  const plan = sweepOwnerProject({ project: "repo", approved: null, readRoster: (o) => listRunnerAgentsSync(o) });
+  const target = plan.targets.find((x) => x.path === scOwner2.path);
+  assert.ok(target, `owner sweep must target idleFinishedWorker scratch: ${JSON.stringify(plan.targets)}`);
+  const applied = sweepOwnerProject({ project: "repo", approved: [target], readRoster: (o) => listRunnerAgentsSync(o) });
+  assert.deepEqual(applied.outcomes, [{ path: scOwner2.path, action: "removed", reason: null }]);
+  assert.equal(existsSync(scOwner2.path), false);
+});
+
+test("idea-3793 L1: sweepScratch re-reads the scratch record right before removal so a late holder still protects the folder", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const lateLiveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+
+  // Case 1: record starts with archived creator; lateLiveId reuses it after readScratchRecords ran.
+  const scReused = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l1-late-holder", agentId: deadId });
+  // Case 2: record starts with createdBy: null (empty holderIds at scan time); lateLiveId claims it mid-sweep.
+  const scNull = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l1-null-to-live", agentId: null });
+
+  let injected = false;
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    refreshLiveCwds: () => {
+      if (!injected) {
+        injected = true;
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-l1-late-holder", branch: "u-l1-late-holder", repoRoot: repo, agentId: lateLiveId, now: NOW });
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-l1-null-to-live", branch: "u-l1-null-to-live", repoRoot: repo, agentId: lateLiveId, now: NOW });
+      }
+      return liveAgentCwds(listRunnerAgentsSync({ requireComplete: true }));
+    },
+    now: NOW,
+  });
+
+  for (const [unit, sc] of [
+    ["u-l1-late-holder", scReused],
+    ["u-l1-null-to-live", scNull],
+  ]) {
+    const row = res.results.find((r) => r.unit === unit);
+    assert.deepEqual([row?.action, row?.reason], ["kept", "live-creator"], `${unit} must be kept when late holder appears before removal: ${JSON.stringify(row)}`);
+    assert.equal(existsSync(sc.path), true, `${unit} directory must survive`);
+  }
+});
+
+test("idea-3793 L2: scratch delete takes the runner lock and uses a fresh roster (no 30s stale cache)", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const dead1 = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const dead2 = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+
+  const sc1 = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l2-first", agentId: dead1 });
+  const sc2 = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l2-second", agentId: dead2 });
+
+  // 1. Autosweep must NOT reuse a 30s-cached roster between u-l2-first and u-l2-second:
+  //    report dead2 as running only from readRoster on reads >= 3 (leaving dead2 archived on disk so
+  //    lockUnusedWorktree cannot mask a stale 30s refresh cache); u-l2-second must survive and reads must be >= 4.
+  const initialAgents = listRunnerAgentsSync({ requireComplete: true });
+  let reads = 0;
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => initialAgents,
+    readRoster: (opts) => {
+      reads++;
+      const res = listRunnerAgentsSync(opts);
+      if (reads >= 3) {
+        return res.map((a) => (a.id === dead2 ? { ...a, status: "running", archived: false, archivedAt: null } : a));
+      }
+      return res;
+    },
+    log: () => {},
+  });
+  const autoRes = await sweep.tick({ forceScratch: true });
+  assert.ok(reads >= 4, `expected fresh readRoster calls for both units (>= 4), got ${reads}`);
+  assert.equal(existsSync(sc1.path), false, "first scratch unit with archived creator should be removed");
+  assert.equal(existsSync(sc2.path), true, `second scratch unit must be protected by freshly revived holder: ${JSON.stringify(autoRes.scratch)}`);
+  assert.deepEqual(
+    [autoRes.scratch?.find((r) => r.unit === "u-l2-second")?.action, autoRes.scratch?.find((r) => r.unit === "u-l2-second")?.reason],
+    ["kept", "live-creator"],
+  );
+
+  // 2. Holding the runner lock (simulating runner create/unarchive) must prevent sweepScratch from deleting.
+  const scLocked = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l2-locked", agentId: dead1 });
+  const agentsDir = join(process.env.VIBESQUAD_HOME, "runner", "agents");
+  const releaseLock = acquireWorktreeRunLock(agentsDir);
+  assert.ok(releaseLock, "test acquired runner worktree lock");
+  let lockRes;
+  try {
+    lockRes = sweepScratch({
+      root: scratch,
+      worktreeRoot: sanct,
+      apply: true,
+      liveCwds: liveAgentCwds(initialAgents),
+      only: (rec) => rec.unit === "u-l2-locked",
+      holdersOf: () => [],
+      now: NOW,
+    });
+  } finally {
+    releaseLock();
+  }
+  assert.deepEqual(
+    [lockRes.results.find((r) => r.unit === "u-l2-locked")?.action, lockRes.results.find((r) => r.unit === "u-l2-locked")?.reason],
+    ["kept", "live-cwd-busy"],
+    `sweepScratch must fail closed when runner lock is held: ${JSON.stringify(lockRes.results)}`,
+  );
+  assert.equal(existsSync(scLocked.path), true, "scratch dir must survive while runner lock is held");
+});
+
+test("idea-3793 L3: autosweep remote phase reads the complete roster (fails closed on corrupt log, does not rely on partial listAgents)", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const wt = addWorktree(repo, sanct, "u-l3-remote");
+  commitFile(wt, "r.txt", "r\n");
+  mergeBranch(repo, "u-l3-remote");
+  git(["worktree", "remove", "--force", wt], repo);
+  await createRemoteScratch({
+    root: scratch,
+    host: "mediapp",
+    project: "repo",
+    unit: "u-l3-remote",
+    branch: "u-l3-remote",
+    repoRoot: repo,
+    agentId: deadId,
+    now: OLD,
+    runPs: async () => ({ exitCode: 0, stdout: "VS-SCRATCH PATH C:\\Users\\a\\vs-scratch\\repo\\u-l3-remote\n", stderr: "" }),
+  });
+
+  // Partial roster returned by runner.listAgents (misses corrupt log).
+  const partialAgents = listRunnerAgentsSync({ requireComplete: true });
+  const corrupt = join(process.env.VIBESQUAD_HOME, "runner", "agents", "rn-solid1-l3-corrupt.jsonl");
+  writeFileSync(corrupt, "not-valid-json\n");
+  t.after(() => rmSync(corrupt, { force: true }));
+
+  const seenOpts = [];
+  let remoteRemoveCalled = false;
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => partialAgents,
+    readRoster: (opts) => {
+      seenOpts.push(opts);
+      return listRunnerAgentsSync(opts);
+    },
+    runPs: async () => {
+      remoteRemoveCalled = true;
+      return { exitCode: 0, stdout: `VS-SCRATCH ${JSON.stringify({ project: "repo", unit: "u-l3-remote", action: "removed", reason: null, bytes: 0, capped: false })}\n`, stderr: "" };
+    },
+    log: () => {},
+  });
+
+  const res = await sweep.tick({ forceScratch: true });
+  assert.equal(remoteRemoveCalled, false, `remote scratch must not be removed when complete roster is unreadable: ${JSON.stringify(res.scratch)}`);
+  assert.ok(seenOpts.length > 0 && seenOpts.every((o) => o?.requireComplete === true), `remote phase must call readRoster({ requireComplete: true }), saw: ${JSON.stringify(seenOpts)}`);
+  const row = res.scratch?.find((r) => r.unit === "u-l3-remote");
+  assert.deepEqual([row?.action, row?.reason], ["kept", "live-cwd-unknown"]);
+});
+
+test("idea-3793 H1: trimUsedBy keeps idle finished workers so waking them later still protects the scratch folder", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const creatorId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-h1-trim-idle", agentId: creatorId });
+
+  // One worker idle for 10h (> 6h sweep idle threshold) reuses the scratch dir.
+  const idleId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 10 * HOUR_MS });
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: idleId, now: NOW });
+
+  // 20 running holders reuse the scratch dir, then another reuse triggers trimUsedBy (> 20).
+  const runningIds = [];
+  for (let i = 0; i < 20; i++) {
+    const id = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+    runningIds.push(id);
+    createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: id, now: NOW });
+  }
+  const extraId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  runningIds.push(extraId);
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: extraId, now: NOW });
+
+  const recPath = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-h1-trim-idle.json");
+  const rec = JSON.parse(readFileSync(recPath, "utf8"));
+  assert.ok(rec.usedBy.includes(idleId), `idle finished worker ${idleId} must not be dropped by trimUsedBy`);
+
+  // Archive the other running holders; the idle worker wakes up and becomes running again.
+  for (const id of runningIds) {
+    writeRunnerAgent(t, { id, cwd: elsewhere, status: "parked", archived: true, ageMs: 2 * DAY_MS });
+  }
+  writeRunnerAgent(t, { id: idleId, cwd: elsewhere, status: "running" });
+
+  // A scratch sweep must keep the folder because idleId is running again and still in usedBy.
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  const row = res.results.find((r) => r.unit === "u-h1-trim-idle");
+  assert.deepEqual([row?.action, row?.reason], ["kept", "live-creator"], `woken worker must still protect scratch folder: ${JSON.stringify(row)}`);
+  assert.equal(existsSync(sc.path), true);
+});
+
+test("idea-3793 M1 (owner sweep): re-reads scratch record under runner lock and keeps folder on late claim, unreadable record, or changed branch", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const prevWt = process.env.VIBESQUAD_WORKTREES_DIR;
+  const prevSc = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = sanct;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevWt === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = prevWt;
+    if (prevSc === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevSc;
+  });
+
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const lateLiveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+
+  const scClaim = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-claim", agentId: deadId });
+  const scCorrupt = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-corrupt", agentId: deadId });
+  const scChanged = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-changed", agentId: deadId });
+
+  const plan = sweepOwnerProject({ project: "repo", approved: null, readRoster: (o) => listRunnerAgentsSync(o) });
+  const withLateMutation = (target, mutate) => {
+    const origIdentity = target.identity;
+    let reads = 0;
+    const wrapped = { ...target };
+    Object.defineProperty(wrapped, "identity", {
+      enumerable: true,
+      get() {
+        reads++;
+        // 1st read is in sweepScratch's only() before the first record re-read;
+        // 2nd read is inside guardRemoval after lockUnusedWorktree, right before removal.
+        if (reads === 2) mutate();
+        return origIdentity;
+      },
+    });
+    return wrapped;
+  };
+
+  const tClaim = plan.targets.find((x) => x.path === scClaim.path);
+  const tCorrupt = plan.targets.find((x) => x.path === scCorrupt.path);
+  const tChanged = plan.targets.find((x) => x.path === scChanged.path);
+  assert.ok(tClaim && tCorrupt && tChanged, `owner sweep must plan all three scratch units: ${JSON.stringify(plan.targets)}`);
+
+  const corruptFile = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-m1-owner-corrupt.json");
+  const changedFile = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-m1-owner-changed.json");
+
+  const applied = sweepOwnerProject({
+    project: "repo",
+    approved: [
+      withLateMutation(tClaim, () => {
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-m1-owner-claim", branch: "u-m1-owner-claim", repoRoot: repo, agentId: lateLiveId, now: NOW });
+      }),
+      withLateMutation(tCorrupt, () => {
+        writeFileSync(corruptFile, "{not-valid-json");
+      }),
+      withLateMutation(tChanged, () => {
+        const cur = JSON.parse(readFileSync(changedFile, "utf8"));
+        writeFileSync(changedFile, JSON.stringify({ ...cur, branch: "other-branch" }));
+      }),
+    ],
+    readRoster: (o) => listRunnerAgentsSync(o),
+  });
+
+  const byPath = new Map(applied.outcomes.map((o) => [o.path, o]));
+  assert.deepEqual(byPath.get(scClaim.path), { path: scClaim.path, action: "kept", reason: "live-creator" });
+  assert.deepEqual(byPath.get(scCorrupt.path), { path: scCorrupt.path, action: "kept", reason: "record-unreadable" });
+  assert.deepEqual(byPath.get(scChanged.path), { path: scChanged.path, action: "kept", reason: "record-changed" });
+  assert.equal(existsSync(scClaim.path), true, "late-claimed scratch dir must survive");
+  assert.equal(existsSync(scCorrupt.path), true, "unreadable-record scratch dir must survive");
+  assert.equal(existsSync(scChanged.path), true, "changed-record scratch dir must survive");
 });
 

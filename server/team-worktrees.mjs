@@ -1303,11 +1303,20 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
 
 /**
  * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
- * idleFinishedWorker records. Holds (holdAgentCwds) and the scratch sweep keep the full live set.
+ * idleFinishedWorker records. Holds (holdAgentCwds) keep the full live set.
  */
 export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
   return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+}
+
+/**
+ * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records,
+ * reusing the same idleFinishedWorker rule as sweepLiveAgentCwds (idea-3484).
+ */
+export function sweepLiveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  return liveAgentIds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
 }
 
 /** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
@@ -1525,7 +1534,7 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
  * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
  * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
  */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds, pickIds = sweepLiveAgentIds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1545,7 +1554,7 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], a
     if ([wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) {
       reason = "live-cwd";
     } else if (alsoHoldAgentIds.length) {
-      const liveIds = new Set(liveAgentIds(agents, { now }));
+      const liveIds = new Set(pickIds(agents, { now }));
       if (alsoHoldAgentIds.some((id) => liveIds.has(id))) reason = "live-creator";
       else return { release };
     } else {
@@ -1779,7 +1788,18 @@ export function removeSweptWorktree(
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
+  const probeInUse = () => {
+    if (typeof inUseProbe !== "function") return null;
+    try {
+      return inUseProbe(wtPath) || null;
+    } catch {
+      return "in-use-unknown";
+    }
+  };
   try {
+    // U9 L1: check in-use before unlinking node_modules / build output so an active worktree never loses its deps.
+    const busyBefore = probeInUse();
+    if (busyBefore) return { removed: false, reason: busyBefore };
     try {
       if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
       const wtRoot = normPath(wtPath);
@@ -1795,17 +1815,10 @@ export function removeSweptWorktree(
     } catch (e) {
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
     }
-    if (typeof inUseProbe === "function") {
-      // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
-      // deleting build output above. A throw fails closed ("in-use-unknown").
-      let busy = null;
-      try {
-        busy = inUseProbe(wtPath) || null;
-      } catch {
-        busy = "in-use-unknown";
-      }
-      if (busy) return { removed: false, reason: busy };
-    }
+    // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
+    // deleting build output above. A throw fails closed ("in-use-unknown").
+    const busyAfter = probeInUse();
+    if (busyAfter) return { removed: false, reason: busyAfter };
     try {
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
       // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
@@ -1992,6 +2005,11 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
 /** idea-2463: throttledLiveCwds for live/revivable agent IDs (scratch creator guard). */
 export function throttledLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => liveAgentIds(agents, { now: clock(), holdMs }) });
+}
+
+/** idea-3793: throttledLiveCwds for live agent IDs with the sweep's idleFinishedWorker rule (sweepLiveAgentIds). */
+export function throttledSweepLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => sweepLiveAgentIds(agents, { now: clock(), holdMs, idleMs }) });
 }
 
 /** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */

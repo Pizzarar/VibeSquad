@@ -6,10 +6,11 @@
 //    blocking the thread is harmless, and for timeoutMs: 0 single tries (no waiting at all).
 // Both take the same <target>.lock (O_EXCL create via runner/lock.mjs) holding { pid, startedAt, token }, apply the same
 // stale rules, and exclude each other across processes. Old holders that write { pid, startedAt } are still understood.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { pidAlive, readLock, releaseLock, tryCreateLock } from "../runner/lock.mjs";
 import { inspectProcess } from "../runner/children.mjs";
 import { parseProcStat } from "./proc-tree.mjs";
@@ -217,6 +218,14 @@ const lockOptions = ({ timeoutMs = FILE_LOCK_TIMEOUT_MS, staleMs = FILE_LOCK_STA
  * the stalled one resumes it must not commit its stale view. Callers invoke it right before their rename/atomic write;
  * it re-reads the lock file and throws when it no longer holds this acquisition's { pid, token }.
  */
+const heldLocks = new AsyncLocalStorage();
+
+/** Return the lock handle if the current async execution context already holds `targetPath`'s lock (and still owns it). */
+export function currentHeldLock(targetPath) {
+  const handle = heldLocks.getStore()?.get(resolve(targetPath)) ?? null;
+  return handle && handle.stillOwned() ? handle : null;
+}
+
 export function withFileLockSync(targetPath, fn, opts) {
   const o = lockOptions(opts);
   // timeoutMs: 0 is one try that never sleeps: also skip tryCreateLock's sync delete-pending retry.
@@ -228,18 +237,22 @@ export function withFileLockSync(targetPath, fn, opts) {
     spins = 0;
     sleepSync(POLL_MS);
   }
+  const nextMap = new Map(heldLocks.getStore() ?? []);
+  nextMap.set(resolve(targetPath), attempt.handle);
   try {
-    return fn(attempt.handle);
+    return heldLocks.run(nextMap, () => fn(attempt.handle));
   } finally {
     attempt.release();
   }
 }
 
 /** Run fn under an owned attempt. A sync fn releases before returning; an async one when its promise settles. */
-function runHeld(attempt, fn) {
+function runHeld(targetPath, attempt, fn) {
+  const nextMap = new Map(heldLocks.getStore() ?? []);
+  nextMap.set(resolve(targetPath), attempt.handle);
   let out;
   try {
-    out = fn(attempt.handle);
+    out = heldLocks.run(nextMap, () => fn(attempt.handle));
   } catch (e) {
     attempt.release();
     throw e;
@@ -262,7 +275,7 @@ export function withFileLock(targetPath, fn, opts) {
     const next = () => {
       for (;;) {
         const r = attempt.poll();
-        if (r === "owned") return runHeld(attempt, fn);
+        if (r === "owned") return runHeld(targetPath, attempt, fn);
         if (r === "retry" && ++spins <= MAX_IMMEDIATE_RETRIES) continue;
         spins = 0;
         return sleep(POLL_MS).then(next);

@@ -267,7 +267,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
     // Direct disk append only for the owner's shell (local token in hand) when the server is down. Returns the entry.
     // G2: `closes` (decision id or "last") goes to the server, which checks it against the verified caller; the returned entry
     // carries the answer's `decisionId` (needs-you) and `close` result next to the stored fields.
-    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, reviewOverrideAsk, closes }) {
+    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes }) {
       // `agent` names the owner's entry only (the CLI passes the configured user name); the server ignores it for an agent.
       const name = ctx.identity.agentId || clean(agent);
       // `team`/`lane` override the target only for the owner's shell (no lane identity); an agent always logs to its own.
@@ -279,7 +279,6 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(alt !== undefined ? { alt } : {}),
         ...(kind !== undefined ? { kind } : {}),
         ...(action !== undefined ? { action } : {}),
-        ...(reviewOverrideAsk === true ? { reviewOverrideAsk: true } : {}),
       };
       const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(name ? { agent: name } : {}) };
       const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}) } : r?.entry);

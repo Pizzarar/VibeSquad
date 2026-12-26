@@ -5,13 +5,14 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const SHOTS_DIR = process.env.DECIDE_SHOTS || path.join(process.env.HOME || "", ".cache/vs-test-tmp/hub-mock-decide/shots");
-const MOCK_REF = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/01-decide.png";
+const MOCK_REF = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "01-decide.png");
 
 // Real 16x10 PNG preview image generated purely for the mocked attachment fixture (test data only, never shipped in app).
 function makePreviewDataUrl() {
@@ -111,7 +112,6 @@ function makeFixture(now) {
       lean: "Approve override",
       alts: ["Approve override", "Wait for next round"],
       kind: "yesno",
-      reviewOverrideAsk: true,
       ts: m(12),
     },
     {
@@ -590,9 +590,9 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     const verticalGap = answeredBox.y - (cardBox.y + cardBox.height);
     assert.ok(verticalGap >= 0 && verticalGap < 64, `expected compact gap above Already answered, got ${verticalGap}px`);
 
-    // 4. "Go with all N picks" covers ONLY eligible lean questions (ny-att-1 and ny-plain-2; NOT bare-letter ny-bare-3, NOT override ny-override-4, NOT action ny-action-5, NOT offscreen ny-offscreen-6, NOT permissions)
+    // 4. "Go with all N picks" covers ONLY eligible lean questions (ny-att-1, ny-plain-2, ny-override-4; NOT bare-letter ny-bare-3, NOT action ny-action-5, NOT offscreen ny-offscreen-6, NOT permissions)
     const goAllBtn = page.getByTestId("decide-mock-go-all-picks");
-    assert.equal((await goAllBtn.innerText()).trim(), "Go with all 2 picks");
+    assert.equal((await goAllBtn.innerText()).trim(), "Go with all 3 picks");
 
     // 5. Capture dark screenshot + side-by-side vs mock
     const darkShot = path.join(SHOTS_DIR, "decide-dark-1920x1040.png");
@@ -641,14 +641,14 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
       assert.ok(c.ratio >= 4.5, `Dark contrast ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
     }
 
-    // 7. Click "Go with all 2 picks" -> reuses batch Undo bar and dispatches ONLY ny-att-1 and ny-plain-2
+    // 7. Click "Go with all 3 picks" -> reuses batch Undo bar and dispatches ONLY ny-att-1, ny-override-4, and ny-plain-2
     await goAllBtn.click();
     await page.getByTestId("boring-decision-undo-btn").waitFor();
     await page.getByTestId("boring-decision-send-now-btn").click();
     await page.waitForTimeout(300);
     assert.equal(postedAnswers.length, 1, "one batch request dispatched");
     const sentIds = postedAnswers[0].answers.map((a) => a.id).sort();
-    assert.deepEqual(sentIds, ["ny-att-1", "ny-plain-2"], "only eligible lean questions sent");
+    assert.deepEqual(sentIds, ["ny-att-1", "ny-override-4", "ny-plain-2"], "only eligible lean questions sent");
 
     // 8. Outside demo mode nothing can answer a permission prompt from here, so its card offers Open chat only.
     await page.getByTestId("decide-waiting-in-chat-ag-perm").locator(".bdd-mock-row-main").click();
@@ -939,12 +939,12 @@ test("Decide final-mock: Go with all N sends exactly those N when N is more than
   }, async ({ page, postedAnswers }) => {
     await page.getByTestId("decide-mock-q-ny-go-3").waitFor();
     const go = page.getByTestId("decide-mock-go-all-picks");
-    assert.equal((await go.innerText()).trim(), "Go with all 5 picks");
+    assert.equal((await go.innerText()).trim(), "Go with all 6 picks");
     await go.click();
     await page.getByTestId("boring-decision-send-now-btn").click();
     await page.waitForTimeout(400);
     assert.equal(postedAnswers.length, 1, "one request");
-    assert.deepEqual(postedAnswers[0].answers.map((a) => a.id).sort(), ["ny-att-1", "ny-go-1", "ny-go-2", "ny-go-3", "ny-plain-2"]);
+    assert.deepEqual(postedAnswers[0].answers.map((a) => a.id).sort(), ["ny-att-1", "ny-go-1", "ny-go-2", "ny-go-3", "ny-override-4", "ny-plain-2"]);
   });
 });
 
@@ -1106,7 +1106,7 @@ test("Decide final-mock: questions that are probably settled are folded, uncount
     assert.equal(await page.getByTestId("decide-mock-q-ny-old-gone").isVisible(), false);
     assert.equal(await page.getByTestId("decide-mock-q-ny-new-live").isVisible(), true);
     assert.match(await page.getByTestId("decide-mock-questions").locator("h2").innerText(), /Questions\s+7/);
-    assert.equal((await page.getByTestId("decide-mock-go-all-picks").innerText()).trim(), "Go with all 3 picks", "old picks are never swept along");
+    assert.equal((await page.getByTestId("decide-mock-go-all-picks").innerText()).trim(), "Go with all 4 picks", "old picks are never swept along");
     await fold.locator("summary").click();
     await page.getByTestId("decide-mock-dismiss-older").click();
     await page.getByTestId("boring-decision-send-now-btn").click();
@@ -1198,7 +1198,7 @@ for (const theme of ["dark", "light"]) {
   });
 
   test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
-    await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2"); } }, async ({ page }) => {
+    await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2" && d.id !== "ny-override-4"); } }, async ({ page }) => {
       const go = page.getByTestId("decide-mock-go-all-picks");
       await go.waitFor();
       assert.equal((await go.innerText()).trim(), "Go with the 1 pick");

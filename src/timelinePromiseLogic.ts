@@ -3,9 +3,18 @@
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";
 export const PROMISE_VIEW_KEY = "vs.timeline.promiseView.v1";
+export const PROMISE_SORT_KEY = "vs.timeline.promiseSort.v1";
 export const PROMISE_REFRESH_MS = 10_000;
 
 export type TimelinePromiseViewMode = "map" | "donut" | "timeline";
+export type TimelinePromiseSortMode = "order" | "closest" | "recent" | "working";
+
+export const PROMISE_SORT_OPTIONS: readonly { id: TimelinePromiseSortMode; label: string }[] = [
+  { id: "order", label: "Our order" },
+  { id: "closest", label: "Closest to done" },
+  { id: "recent", label: "Recently changed" },
+  { id: "working", label: "Being worked on" },
+];
 
 export type PromiseGroup = {
   id: string;
@@ -85,6 +94,24 @@ export function readPromiseViewMode(store: StorageLike): TimelinePromiseViewMode
 export function writePromiseViewMode(store: StorageLike, mode: TimelinePromiseViewMode): void {
   try {
     store?.setItem(PROMISE_VIEW_KEY, mode);
+  } catch {
+    // storage may be unavailable
+  }
+}
+
+export function readPromiseSortMode(store: StorageLike): TimelinePromiseSortMode {
+  try {
+    const raw = store?.getItem(PROMISE_SORT_KEY);
+    if (raw === "order" || raw === "closest" || raw === "recent" || raw === "working") return raw;
+  } catch {
+    // storage may be unavailable
+  }
+  return "order";
+}
+
+export function writePromiseSortMode(store: StorageLike, sort: TimelinePromiseSortMode): void {
+  try {
+    store?.setItem(PROMISE_SORT_KEY, sort);
   } catch {
     // storage may be unavailable
   }
@@ -601,4 +628,86 @@ export function buildDonutSlices(
 
 export function otherPromisesOf(promises: readonly TimelinePromise[], activeId: string | null): TimelinePromise[] {
   return promises.filter((p) => p.id !== activeId);
+}
+
+export function countWorkingParts(parts: readonly PromisePart[]): number {
+  let n = 0;
+  for (const p of parts) {
+    if (p.working.length > 0) n += 1;
+  }
+  return n;
+}
+
+export function countWorkingAgents(parts: readonly PromisePart[]): number {
+  let n = 0;
+  for (const p of parts) {
+    n += p.working.length;
+  }
+  return n;
+}
+
+export function promiseCompletionRatio(parts: readonly PromisePart[]): number {
+  const { ready, total } = countReadyParts(parts);
+  if (total === 0) return -1;
+  return ready / total;
+}
+
+export function promiseLastChangedMs(promise: Pick<TimelinePromise, "updatedAt" | "parts">): number | null {
+  let best: number | null = parseTimestampMs(promise.updatedAt);
+  for (const part of promise.parts) {
+    const lc = parseTimestampMs(part.lastChange?.at);
+    if (lc !== null && (best === null || lc > best)) best = lc;
+    for (const piece of part.pieces) {
+      const ev = parseTimestampMs(piece.evidence?.at);
+      if (ev !== null && (best === null || ev > best)) best = ev;
+    }
+  }
+  return best;
+}
+
+export function sortPromises(
+  promises: readonly TimelinePromise[],
+  sort: TimelinePromiseSortMode,
+): TimelinePromise[] {
+  const indexed = promises.map((p, i) => ({
+    p,
+    i,
+    ratio: sort === "closest" ? promiseCompletionRatio(p.parts) : 0,
+    recentMs: sort === "recent" ? promiseLastChangedMs(p) : null,
+    workingParts: sort === "working" ? countWorkingParts(p.parts) : 0,
+    workingAgents: sort === "working" ? countWorkingAgents(p.parts) : 0,
+  }));
+
+  indexed.sort((a, b) => {
+    if (sort === "closest") {
+      if (b.ratio !== a.ratio) return b.ratio - a.ratio;
+    } else if (sort === "recent") {
+      if (a.recentMs !== null && b.recentMs === null) return -1;
+      if (a.recentMs === null && b.recentMs !== null) return 1;
+      if (a.recentMs !== null && b.recentMs !== null && b.recentMs !== a.recentMs) {
+        return b.recentMs - a.recentMs;
+      }
+    } else if (sort === "working") {
+      if (b.workingParts !== a.workingParts) return b.workingParts - a.workingParts;
+      if (b.workingAgents !== a.workingAgents) return b.workingAgents - a.workingAgents;
+    }
+    return a.p.order - b.p.order || a.i - b.i;
+  });
+
+  return indexed.map((x) => x.p);
+}
+
+export function promiseSummaryLine(
+  promise: Pick<TimelinePromise, "parts">,
+  workingUnavailable = false,
+): string {
+  const { ready, total } = countReadyParts(promise.parts);
+  if (total === 0) return "No parts listed";
+  const workingParts = workingUnavailable ? 0 : countWorkingParts(promise.parts);
+  if (workingParts > 0) return `${workingParts} being worked on`;
+  if (ready === total) return "All ready to check";
+  const openParts = promise.parts.filter((p) => !p.ready);
+  if (openParts.length === 1) return `Still open: ${openParts[0].title}`;
+  const preview = openParts.slice(0, 2).map((p) => p.title).join(", ");
+  return openParts.length > 2 ? `${openParts.length} open: ${preview}…` : `${openParts.length} open: ${preview}`;
 }

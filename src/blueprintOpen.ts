@@ -1,5 +1,6 @@
 import type { BlueprintNode } from "./blueprintLogic.ts";
 import { nodeName } from "./blueprintScreens.ts";
+import { normalizeRepoPath } from "./fileLinks.ts";
 
 export type BlueprintStationRef = {
   id: string;
@@ -18,13 +19,15 @@ export type BlueprintOpenTarget =
   | { kind: "decide"; label: string }
   | { kind: "home"; label: string }
   | { kind: "return"; label: string }
-  | { kind: "wireframe"; screenId: string; label: string };
+  | { kind: "wireframe"; screenId: string; label: string }
+  | { kind: "file"; path: string; line: number; label: string };
 
 export type BlueprintOpenResolution =
   | { ok: true; target: BlueprintOpenTarget }
   | { ok: false; reason: string };
 
 const SCREEN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+const SOURCE_FILE_EXT_RE = /\.(?:tscn|gd|tsx|jsx)$/i;
 const normalizeKey = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 const stripSuffix = (key: string) => {
   const stripped = key.replace(/(?:screen|page|view)$/, "");
@@ -113,10 +116,20 @@ function findVibeSquadStation(
   );
 }
 
-/** Decide where "Open screen" goes for a Blueprint node: VibeSquad's own page first, else Wireframe if it has that screen. */
+function sourceFileTarget(
+  node: Pick<BlueprintNode, "label" | "meta"> & { file?: string; line?: number },
+): BlueprintOpenTarget | undefined {
+  if (!node.file) return undefined;
+  const clean = normalizeRepoPath(node.file);
+  if (!clean || clean.includes("\0") || clean.endsWith("/") || !SOURCE_FILE_EXT_RE.test(clean)) return undefined;
+  const line = typeof node.line === "number" && Number.isSafeInteger(node.line) && node.line > 0 ? node.line : 1;
+  return { kind: "file", path: clean, line, label: nodeName(node as BlueprintNode) || clean };
+}
+
+/** Decide where "Open screen" goes for a Blueprint node: VibeSquad's own page first, else Wireframe, else its source file. */
 export function resolveOpenScreen(opts: {
   projectId: string;
-  node: Pick<BlueprintNode, "id" | "kind" | "label" | "route" | "meta">;
+  node: Pick<BlueprintNode, "id" | "kind" | "label" | "route" | "meta"> & { file?: string; line?: number };
   stations: readonly BlueprintStationRef[];
   wireframeScreens: readonly WireframeScreenRef[];
   wireframeLoading?: boolean;
@@ -148,11 +161,15 @@ export function resolveOpenScreen(opts: {
 
   if (wireframeLoading) return { ok: false, reason: "Checking…" };
   if (unbuiltStation) return { ok: false, reason: "Not built yet" };
+  const fileTarget = sourceFileTarget(node);
+  if (fileTarget) return { ok: true, target: fileTarget };
   return { ok: false, reason: "No preview yet" };
 }
 
 export function openScreenTitle(target: BlueprintOpenTarget): string {
-  return target.kind === "wireframe" ? `Open ${target.label} in Wireframe` : `Open ${target.label}`;
+  if (target.kind === "wireframe") return `Open ${target.label} in Wireframe`;
+  if (target.kind === "file") return `Open ${target.path}:${target.line}`;
+  return `Open ${target.label}`;
 }
 
 export function mergeWireframeScreens(...lists: (readonly WireframeScreenRef[])[]): WireframeScreenRef[] {

@@ -471,25 +471,32 @@ export function importPrefs(text: string): ImportResult {
 
 export const visiblePrefDefs = (): PrefDef[] => PREF_DEFS.filter((d) => !d.hidden);
 
-/** Settings that live in rehoused components (Team, Runner, Profiles, About): searchable by label, open their section. */
-export type HomeSection = "app" | "chat" | "notifications" | "newAgent" | "keys" | "team" | "remote" | "runner" | "profiles" | "about";
+/** Settings that live in rehoused components (Projects, Remote Control, Models & Providers, Specialists, About): searchable by label, open their section. */
+export type HomeSection = "app" | "chat" | "notifications" | "newAgent" | "keys" | "projects" | "remote" | "runner" | "profiles" | "about";
+export type HomeSectionInput = HomeSection | "team";
+const HOME_SECTIONS = new Set<HomeSection>(["app", "chat", "notifications", "newAgent", "keys", "projects", "remote", "runner", "profiles", "about"]);
+export function normalizeHomeSection(section?: string | null): HomeSection {
+  if (section === "team") return "projects";
+  if (section && HOME_SECTIONS.has(section as HomeSection)) return section as HomeSection;
+  return "app";
+}
 // plainLabel is what the new look shows. The old label still finds the setting there.
 export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; plainLabel?: string; keywords?: string[] }[] = [
   { id: "legacy-psycho", section: "about", label: "Legacy: Psycho mode", keywords: ["psycho", "legacy", "layout", "vibe", "normal", "corpo"] },
   { id: "ui-scale", section: "app", label: "UI scale (4K)" },
   { id: "keybindings", section: "keys", label: "Keybindings (rebind shortcuts)" },
-  { id: "user-name", section: "team", label: "Your name" },
-  { id: "lan", section: "team", label: "Allow other devices (LAN / Meshnet)" },
+  { id: "user-name", section: "app", label: "Your name" },
+  { id: "lan", section: "remote", label: "Allow other devices (LAN / Meshnet)" },
   { id: "remote-control", section: "remote", label: "Remote control & link device" },
-  { id: "teams", section: "team", label: "Teams and lanes", plainLabel: "Projects and areas of work" },
-  { id: "path-matchers", section: "team", label: "Path matchers", plainLabel: "Project folders" },
-  { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", plainLabel: "Crunch mode (per project)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
-  { id: "storybook-studio", section: "team", label: "Storybook Studio (per-Squad, replaces the EFI view)", plainLabel: "Storybook Studio (per project)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
-  { id: "token-thresholds", section: "team", label: "Token thresholds", plainLabel: "Chat size limits (tokens)" },
+  { id: "teams", section: "projects", label: "Teams and lanes", plainLabel: "Projects", keywords: ["project", "projects", "areas", "team", "lanes"] },
+  { id: "path-matchers", section: "projects", label: "Path matchers", plainLabel: "Project folders", keywords: ["folders", "paths", "directory"] },
+  { id: "crunch-mode", section: "projects", label: "Crunch all lanes (per-Squad auto-pilot)", plainLabel: "Crunch mode (per project)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
+  { id: "storybook-studio", section: "projects", label: "Storybook Studio (per-Squad, replaces the EFI view)", plainLabel: "Storybook Studio (per project)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
+  { id: "token-thresholds", section: "projects", label: "Token thresholds", plainLabel: "Chat size limits (tokens)", keywords: ["advanced", "tokens", "limits"] },
   { id: "runner-providers", section: "runner", label: "Models & Providers", keywords: ["runner", "routing", "manual", "off"] },
-  { id: "profiles", section: "profiles", label: "Agent profiles" },
-  { id: "role-editor", section: "profiles", label: "Roles (prompt, tools, modes)", keywords: ["role", "prompt", "tools", "mcp", "mode"] },
-  { id: "ladder-editor", section: "profiles", label: "Tier ladder (model per provider and tier)", keywords: ["tier", "ladder", "model", "effort", "top", "mid", "cheap"] },
+  { id: "profiles", section: "profiles", label: "Agent profiles", keywords: ["specialists", "specialist", "roles"] },
+  { id: "role-editor", section: "profiles", label: "Roles (prompt, tools, modes)", keywords: ["role", "prompt", "tools", "mcp", "mode", "specialists"] },
+  { id: "ladder-editor", section: "profiles", label: "Tier ladder (model per provider and tier)", keywords: ["tier", "ladder", "model", "effort", "top", "mid", "cheap", "specialists"] },
   { id: "update-channel", section: "about", label: "Update channel" },
   { id: "start-at-login", section: "about", label: "Start at login (agents run without a window)" },
   { id: "check-updates", section: "about", label: "Check for updates" },

@@ -165,7 +165,7 @@ function baseRoutes(overrides = {}) {
   ];
 }
 
-async function openSettings(page, section = "team") {
+async function openSettings(page, section = "projects") {
   await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "palette" })));
   await page.getByTestId("command-palette").locator("input").fill("settings:");
   await page.getByTestId("command-palette").getByText("Settings:").first().click();
@@ -196,35 +196,38 @@ test("Must-fix 1 & Minor: stale Saved ignored, Remove Undo, scroll resets, Done/
       defaultTimeout: 10_000,
     });
 
-    await openSettings(page, "team");
+    await openSettings(page, "projects");
 
     // Stale "Saved" from localStorage must not show.
     assert.equal(await page.getByTestId("team-save-msg").innerText(), "");
 
-    // Scroll Team down, switch to Profiles -> opens at top + plain words + Buddy label.
+    // Scroll Projects down, switch to Specialists -> opens at top + plain words + Buddy label.
     await page.getByTestId("settings-pane").evaluate(el => { el.scrollTop = 900; });
     await page.getByTestId("settings-nav-profiles").click();
     await page.getByTestId("settings-section-profiles").waitFor();
-    assert.equal(await page.getByTestId("settings-pane").evaluate(el => el.scrollTop), 0, "Profiles opens at top");
+    assert.equal(await page.getByTestId("settings-pane").evaluate(el => el.scrollTop), 0, "Specialists opens at top");
     const profText = await page.getByTestId("settings-section-profiles").innerText();
+    assert.match(profText, /Who does what, and which model does it\./);
     assert.match(profText, /ROLES \(what each agent does\)/);
     assert.match(profText, /MODEL LEVELS/);
     assert.match(profText, /Save levels/);
     assert.match(profText, /Buddy/);
     assert.doesNotMatch(profText, /ROLES \(prompt|TIER LADDER|Save ladder/);
 
-    // Switch back to Team, remove AlphaApp -> Undo restores it.
-    await page.getByTestId("settings-nav-team").click();
+    // Switch back to Projects, open AlphaApp, remove it -> Undo restores it.
+    await page.getByTestId("settings-nav-projects").click();
+    await page.getByTestId("project-toggle-0").click();
     const firstCard = page.locator('[data-setting-id="teams"]');
     await firstCard.getByRole("button", { name: "Remove project" }).click();
     await page.getByTestId("team-removed-undo").waitFor();
     assert.match(await page.getByTestId("team-removed-undo").innerText(), /AlphaApp/);
     await page.getByTestId("team-removed-undo-btn").click();
     assert.equal(await page.getByTestId("team-removed-undo").count(), 0);
-    assert.equal(await page.locator('[data-setting-id="teams"] input').nth(1).inputValue(), "AlphaApp");
+    await page.getByTestId("project-toggle-0").click();
+    assert.equal(await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').inputValue(), "AlphaApp");
 
     // Edit project name -> "Unsaved changes".
-    const nameInput = page.locator('[data-setting-id="teams"] input').nth(1);
+    const nameInput = page.locator('[data-setting-id="teams"] input[aria-label="Project name"]');
     await nameInput.fill("AlphaRenamed");
     assert.match(await page.getByTestId("team-save-msg").innerText(), /Unsaved changes/);
 
@@ -232,15 +235,15 @@ test("Must-fix 1 & Minor: stale Saved ignored, Remove Undo, scroll resets, Done/
     await page.getByTestId("settings-nav-app").click();
     await page.locator(".settings-home").getByRole("button", { name: "Done" }).click();
     await page.getByTestId("settings-unsaved-confirm").waitFor();
-    assert.match(await page.getByTestId("settings-unsaved-confirm").innerText(), /unsaved Team changes/i);
+    assert.match(await page.getByTestId("settings-unsaved-confirm").innerText(), /unsaved project changes/i);
 
     // Cancel / Escape keeps editing.
     await page.keyboard.press("Escape");
     assert.equal(await page.getByTestId("settings-unsaved-confirm").count(), 0);
     assert.equal(await page.locator(".settings-home").count(), 1);
 
-    // Back to Team, press Escape -> asks again.
-    await page.getByTestId("settings-nav-team").click();
+    // Back to Projects, press Escape -> asks again.
+    await page.getByTestId("settings-nav-projects").click();
     await page.keyboard.press("Escape");
     await page.getByTestId("settings-unsaved-confirm").waitFor();
     await shot(page.locator(".settings-home"), "dark-team-unsaved-confirm");
@@ -252,16 +255,18 @@ test("Must-fix 1 & Minor: stale Saved ignored, Remove Undo, scroll resets, Done/
     assert.equal(putBodies[0].teams[0].name, "AlphaRenamed");
 
     // Re-open, edit, Done -> Discard changes closes without saving.
-    await openSettings(page, "team");
-    await page.locator('[data-setting-id="teams"] input').nth(1).fill("ShouldDiscard");
+    await openSettings(page, "projects");
+    await page.getByTestId("project-toggle-0").click();
+    await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').fill("ShouldDiscard");
     await page.locator(".settings-home").getByRole("button", { name: "Done" }).click();
     await page.getByTestId("settings-unsaved-confirm").waitFor();
     await page.getByTestId("settings-unsaved-discard").click();
     await page.locator(".settings-home").waitFor({ state: "detached" });
     assert.equal(putBodies.length, 1, "Discard did not PUT");
 
-    await openSettings(page, "team");
-    assert.equal(await page.locator('[data-setting-id="teams"] input').nth(1).inputValue(), "AlphaRenamed");
+    await openSettings(page, "projects");
+    await page.getByTestId("project-toggle-0").click();
+    assert.equal(await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').inputValue(), "AlphaRenamed");
   });
 });
 
@@ -302,9 +307,10 @@ test("Must-fix 2: failed Team save (409 & 500) never falls back to legacy route,
           defaultTimeout: 10_000,
         });
 
-        await openSettings(page, "team");
+        await openSettings(page, "projects");
 
-        const nameInput = page.locator('[data-setting-id="teams"] input').nth(1);
+        await page.getByTestId("project-toggle-0").click();
+        const nameInput = page.locator('[data-setting-id="teams"] input[aria-label="Project name"]');
         await nameInput.fill("EditedName");
         await page.getByTestId("team-save-btn").click();
         await page.getByTestId("team-save-error").waitFor();
@@ -399,11 +405,13 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
           defaultTimeout: 10_000,
         });
 
-        await openSettings(page, "team");
+        await openSettings(page, "projects");
 
-        // Dirty Team first so we also prove closing Pair modal leaves Settings & edits intact.
-        await page.locator('[data-setting-id="teams"] input').nth(1).fill("KeptAfterPairEsc");
-        await page.locator('[data-testid="lan-access-section"]').getByRole("button", { name: /Link \/ Pair a Device/i }).click();
+        // Dirty Projects first so we also prove closing Pair modal leaves Settings & edits intact.
+        await page.getByTestId("project-toggle-0").click();
+        await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').fill("KeptAfterPairEsc");
+        await page.getByTestId("settings-nav-remote").click();
+        await page.getByTestId("settings-open-pair-device-btn").click();
         await page.locator(".pair-modal-dialog").waitFor();
 
         // Plain wording across Owner view.
@@ -506,11 +514,12 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
         await page.getByTestId("pair-revoke-confirm-yes").click();
         await page.getByTestId("pair-device-row-dev-tester").waitFor({ state: "detached" });
 
-        // Must-fix 5: Escape closes ONLY the pairing window, leaving Settings open with dirty Team edits.
+        // Must-fix 5: Escape closes ONLY the pairing window, leaving Settings open with dirty project edits.
         await page.keyboard.press("Escape");
         await page.locator(".pair-modal-dialog").waitFor({ state: "detached" });
         assert.equal(await page.locator(".settings-home").count(), 1, "Settings stayed open after closing Pair modal with Escape");
-        assert.equal(await page.locator('[data-setting-id="teams"] input').nth(1).inputValue(), "KeptAfterPairEsc");
+        await page.getByTestId("settings-nav-projects").click();
+        assert.equal(await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').inputValue(), "KeptAfterPairEsc");
 
         // Next Escape triggers Settings unsaved confirmation!
         await page.keyboard.press("Escape");

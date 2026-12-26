@@ -199,6 +199,17 @@ const lowContrast = page => page.evaluate(() => {
 
 test("Try mock: marks go to all three buckets, a failed send retries as the same report, and every theme reads", { skip }, async t => {
   await withTry(t, async ({ page, state, monitor, painted, draw, at, shot, button, note }) => {
+    // Hub74: Tune/Coming soon slider is hidden, Marks folds to a thin strip with 0 marks, and Running badge sits outside the iframe.
+    assert.equal(await monitor.locator(".try-mock-tune").count(), 0, "Tune placeholder slider is hidden");
+    assert.equal(await monitor.locator(".try-mock-aside").getAttribute("data-collapsed"), "true", "Marks aside folds when empty");
+    const badgeOverlap = await monitor.evaluate(() => {
+      const iframe = document.querySelector(".try-mock-screen iframe")?.getBoundingClientRect();
+      const badge = document.querySelector(".try-mock-badge")?.getBoundingClientRect();
+      if (!iframe || !badge) return true;
+      return !(badge.top >= iframe.bottom - 1 || badge.bottom <= iframe.top + 1 || badge.left >= iframe.right - 1 || badge.right <= iframe.left + 1);
+    });
+    assert.equal(badgeOverlap, false, "Running badge must not cover the game iframe");
+    await monitor.locator(".try-mock-aside-toggle").click();
     await monitor.getByText("No marks yet.", { exact: false }).waitFor();
     await monitor.getByText("since it loaded", { exact: false }).waitFor();
     await painted();

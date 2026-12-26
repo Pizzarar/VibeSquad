@@ -22,7 +22,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::BufReader,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -457,7 +456,7 @@ fn run_background(cfg: &DesktopConfig) -> i32 {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return 1;
     };
-    let Ok((client, _)) = build_http_and_ws_clients() else {
+    let Ok((client, _, _)) = build_http_and_ws_clients() else {
         return 1;
     };
     if rt.block_on(check_local_server_healthy(&client, &cfg.server_host)).is_ok() {
@@ -503,6 +502,8 @@ pub struct SharedAppState {
     pub needs_count: AtomicUsize,
     pub local_port: AtomicUsize,
     pub http_client: RwLock<reqwest::Client>,
+    pub http_client_long: RwLock<reqwest::Client>,
+    pub pooled_read_timeout: Duration,
     pub ws_tls_connector: RwLock<Connector>,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub tray_needs_item: RwLock<Option<MenuItem<tauri::Wry>>>,
@@ -525,6 +526,8 @@ pub struct SharedAppState {
     pub require_desktop_key: AtomicBool,
     /// `~/.vibesquad/local-token`: sent as x-vibesquad-token to a local VibeSquad server (owner access).
     pub local_token_file: PathBuf,
+    #[cfg(test)]
+    pub test_drop_hyper_conn_once: AtomicBool,
 }
 
 impl SharedAppState {
@@ -541,13 +544,26 @@ impl SharedAppState {
         self.http_client.read().unwrap().clone()
     }
 
+    pub fn long_client(&self) -> reqwest::Client {
+        self.http_client_long.read().unwrap().clone()
+    }
+
+    pub fn client_for_deadline(&self, deadline: Option<Duration>) -> reqwest::Client {
+        if deadline.is_some_and(|d| d > self.pooled_read_timeout) {
+            self.long_client()
+        } else {
+            self.client()
+        }
+    }
+
     pub fn ws_connector(&self) -> Connector {
         self.ws_tls_connector.read().unwrap().clone()
     }
 
     pub fn reload_tls(&self) {
-        if let Ok((http, ws)) = build_http_and_ws_clients() {
+        if let Ok((http, http_long, ws)) = build_http_and_ws_clients() {
             *self.http_client.write().unwrap() = http;
+            *self.http_client_long.write().unwrap() = http_long;
             *self.ws_tls_connector.write().unwrap() = ws;
         }
     }
@@ -805,9 +821,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// zero certs, or a second cert is malformed: a bundle could smuggle an extra CA in behind a matching first one, and
 /// bytes that aren't a certificate would break build_http_and_ws_clients on the next reload.
 fn parse_single_cert_der(pem: &[u8]) -> Result<Vec<u8>, CaPinError> {
-    let mut reader = BufReader::new(pem);
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
     let mut out: Option<Vec<u8>> = None;
-    for cert in rustls_pemfile::certs(&mut reader) {
+    for cert in CertificateDer::pem_slice_iter(pem) {
         let der = cert.map_err(|_| CaPinError::Malformed)?;
         if out.is_some() {
             return Err(CaPinError::Malformed);
@@ -816,7 +832,7 @@ fn parse_single_cert_der(pem: &[u8]) -> Result<Vec<u8>, CaPinError> {
     }
     let der = out.ok_or(CaPinError::Malformed)?;
     rustls::RootCertStore::empty()
-        .add(rustls::pki_types::CertificateDer::from(der.clone()))
+        .add(CertificateDer::from(der.clone()))
         .map_err(|_| CaPinError::Malformed)?;
     Ok(der)
 }
@@ -972,6 +988,11 @@ async fn fetch_and_pin_remote_ca(
 /// long as it pings, and a call that used to finish inside the old 120 s total can't trip a 120 s idle gap either.
 /// Short-lived callers keep their own per-request `.timeout(...)` (health, shell-ready, ca.crt probes).
 const POOLED_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Read timeout for the long-deadline pooled client: in reqwest 0.12, `read_timeout` also covers waiting for
+/// response headers, so routes whose deadline exceeds `POOLED_READ_TIMEOUT` (git writes 350 s, council ask 330 s,
+/// conference rounds 2430 s) use a second pooled client with `read_timeout >=` the longest route deadline, while
+/// still bounded by the outer `tokio::time::timeout` and body idle/total limits.
+const POOLED_LONG_READ_TIMEOUT: Duration = CONFERENCE_ROUND_DEADLINE;
 
 fn pooled_client_options(builder: reqwest::ClientBuilder, read_timeout: Duration) -> reqwest::ClientBuilder {
     builder
@@ -980,29 +1001,38 @@ fn pooled_client_options(builder: reqwest::ClientBuilder, read_timeout: Duration
         .read_timeout(read_timeout)
 }
 
-fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let ca_pems = load_ca_pems();
+/// Builds a pooled `reqwest::Client` with the pinned CA bundle and `read_timeout`. Both the default and
+/// long-deadline pooled clients are built through this single function so certificate pinning, proxy,
+/// redirect, and pool settings cannot drift apart.
+fn build_pooled_client(ca_pems: &[Vec<u8>], read_timeout: Duration) -> Result<reqwest::Client, String> {
     let mut http_builder = reqwest::Client::builder().use_rustls_tls();
-    for pem in &ca_pems {
+    for pem in ca_pems {
         let cert = reqwest::Certificate::from_pem(pem).map_err(|e| format!("CA PEM err: {}", e))?;
         http_builder = http_builder.add_root_certificate(cert);
     }
-
-    let http_client = pooled_client_options(http_builder, POOLED_READ_TIMEOUT)
+    pooled_client_options(http_builder, read_timeout)
         .build()
-        .map_err(|e| format!("reqwest build err: {}", e))?;
+        .map_err(|e| format!("reqwest build err: {}", e))
+}
+
+fn build_http_and_ws_clients() -> Result<(reqwest::Client, reqwest::Client, Connector), String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let ca_pems = load_ca_pems();
+    let http_client = build_pooled_client(&ca_pems, POOLED_READ_TIMEOUT)?;
+    let http_client_long = build_pooled_client(&ca_pems, POOLED_LONG_READ_TIMEOUT)?;
 
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for pem in &ca_pems {
-        let mut reader = BufReader::new(pem.as_slice());
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert_der = cert.map_err(|e| format!("rustls cert parse err: {}", e))?;
-            root_store
-                .add(cert_der)
-                .map_err(|e| format!("rustls add root err: {}", e))?;
+    {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        for pem in &ca_pems {
+            for cert in CertificateDer::pem_slice_iter(pem.as_slice()) {
+                let cert_der = cert.map_err(|e| format!("rustls cert parse err: {}", e))?;
+                root_store
+                    .add(cert_der)
+                    .map_err(|e| format!("rustls add root err: {}", e))?;
+            }
         }
     }
 
@@ -1011,7 +1041,7 @@ fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
         .with_no_client_auth();
 
     let ws_connector = Connector::Rustls(Arc::new(tls_config));
-    Ok((http_client, ws_connector))
+    Ok((http_client, http_client_long, ws_connector))
 }
 
 #[derive(Deserialize, Default)]
@@ -2480,11 +2510,21 @@ impl Upstream {
             Upstream::Proven(r) => r.headers(),
         }
     }
-    /// The body as a stream (SSE, downloads): the proven connection stays open until the body is drained.
-    fn into_body(self) -> Body {
+    /// The body as a stream (SSE, downloads): the proven connection stays open until the body is drained;
+    /// pooled streams keep their per-read idle limit (`pooled_idle_timeout`, 120 s) even when served on the
+    /// long-deadline client.
+    fn into_body(self, pooled_idle_timeout: Duration) -> Body {
         match self {
-            Upstream::Pooled(r) => Body::from_stream(r.bytes_stream()),
+            Upstream::Pooled(r) => idle_bounded_pooled_body(r.bytes_stream(), pooled_idle_timeout),
             Upstream::Proven(r) => Body::new(r.into_body()),
+        }
+    }
+    /// Non-stream response body bounded by `deadline` (and `pooled_idle_timeout` per read on the pooled path)
+    /// on both the pooled reqwest and proven hyper paths.
+    fn into_bounded_body(self, deadline: tokio::time::Instant, pooled_idle_timeout: Duration) -> Body {
+        match self {
+            Upstream::Pooled(r) => bounded_pooled_body(r.bytes_stream(), deadline, pooled_idle_timeout),
+            Upstream::Proven(r) => bounded_proven_body(r.into_body(), deadline),
         }
     }
     async fn bytes(self) -> Result<axum::body::Bytes, String> {
@@ -2495,9 +2535,30 @@ impl Upstream {
     }
 }
 
+/// Default total deadline for ordinary non-stream proxy requests (idea-3010 / U7).
+/// Matches the server's slowest single-command ordinary endpoints (preview-hits REPRO_TIMEOUT_MS,
+/// restart-request fire, storybook git fetch — all 120 s) and POOLED_READ_TIMEOUT (120 s).
+const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Git write routes (`POST /__vibesquad/git/*`) can chain multiple commands in `server/git-api.mjs`
+/// (`READ_TIMEOUT` = 20 s, `WRITE_TIMEOUT` = 120 s). The longest chain is `discard`:
+/// `requireRepo` + `ls-files` + `refExists` + `ls-tree` (4 * 20 s = 80 s) + `restore` + `clean` (2 * 120 s = 240 s) = 320 s
+/// (`commit`, `merge-base`, and `pr-create` can each reach 260 s). Add the same 30 s grace as council/conference rounds.
+const GIT_WRITE_DEADLINE: Duration = Duration::from_secs(350);
+/// Synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout:
+/// POST /__vibesquad/council/ask (300 s + 30 s grace) and POST /__vibesquad/conference/.../round (8 * 300 s + 30 s).
+const COUNCIL_ASK_DEADLINE: Duration = Duration::from_secs(330);
+const CONFERENCE_ROUND_DEADLINE: Duration = Duration::from_secs(2430);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UpstreamError {
-    /// Dial / send failed: the ordinary "server down" path (retry after ensure_local_server_running, next candidate).
+    /// Failed before the request was sent on a connection (TCP connect refused/timed out, DNS/TLS handshake,
+    /// or local-proof dial/write failed before the user request was put on the wire). Safe to retry for any method.
+    ConnectFailed(String),
+    /// Failed after a connection was established (mid-send/read/reset): the server may already have received
+    /// and processed the request. Retry only for safe (read-only) methods.
     Transport(String),
+    /// Non-stream request exceeded its proxy deadline. The server may still be processing it: never retried.
+    TimedOut(String),
     /// The local listener answered but did not prove it holds the token: fail closed, nothing was sent.
     ProofFailed(String),
 }
@@ -2505,15 +2566,301 @@ enum UpstreamError {
 impl std::fmt::Display for UpstreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UpstreamError::Transport(m) | UpstreamError::ProofFailed(m) => f.write_str(m),
+            UpstreamError::ConnectFailed(m)
+            | UpstreamError::Transport(m)
+            | UpstreamError::TimedOut(m)
+            | UpstreamError::ProofFailed(m) => f.write_str(m),
         }
     }
 }
 
+/// Methods that are read-only (RFC 9110 §9.2.1 safe methods) and therefore safe for the proxy to replay
+/// automatically after a post-connect transport error. Mutating methods (POST, PUT, PATCH, DELETE) and any
+/// custom method are NOT retried once connected: several server routes treat PUT identically to POST, and
+/// replaying DELETE/PATCH can mask or duplicate side effects.
+fn is_safe_retry_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Decides whether the proxy may automatically retry `method` (after `ensure_local_server_running` or on
+/// another candidate host) given the upstream error `err`.
+fn should_retry_upstream(method: &Method, err: &UpstreamError) -> bool {
+    match err {
+        UpstreamError::ConnectFailed(_) => true,
+        UpstreamError::Transport(_) => is_safe_retry_method(method),
+        UpstreamError::TimedOut(_) | UpstreamError::ProofFailed(_) => false,
+    }
+}
+
+/// Classifies a `reqwest::Error` conservatively: `is_connect()` is checked before `is_timeout()` because
+/// `connect_timeout` sets both flags and means the request never left the proxy. Everything else that is not
+/// a timeout is treated as post-connect `Transport` so non-safe methods are never replayed blindly.
+fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamError {
+    if err.is_connect() {
+        UpstreamError::ConnectFailed(err.to_string())
+    } else if err.is_timeout() {
+        UpstreamError::TimedOut(err.to_string())
+    } else {
+        UpstreamError::Transport(err.to_string())
+    }
+}
+
+fn is_conference_round_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    let Some(rest) = p.strip_prefix("/__vibesquad/conference/") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("rooms/").unwrap_or(rest);
+    let Some(id) = rest.strip_suffix("/round") else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// True when the request is a live stream (SSE) or a long binary download that must not be cut off by a total
+/// per-request deadline.
+fn is_stream_or_download_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    if let Some(accept) = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        if accept
+            .split(',')
+            .any(|t| t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            return true;
+        }
+    }
+    let p_lower = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    if p_lower.ends_with("/events") || p_lower.ends_with("/stream") {
+        return true;
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        if p_lower == "/__vibesquad/desktop/installer"
+            || p_lower == "/__vibesquad/android/vibesquad.apk"
+            || p_lower == "/vibesquad.apk"
+            || p_lower.ends_with(".exe")
+            || p_lower.ends_with(".msi")
+            || p_lower.ends_with(".apk")
+            || p_lower.ends_with(".zip")
+            || p_lower.ends_with(".tar.gz")
+            || p_lower.ends_with(".tgz")
+            || p_lower.ends_with(".dmg")
+            || p_lower.ends_with(".deb")
+            || p_lower.ends_with(".appimage")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the upstream's response headers announce an SSE stream or binary/attachment download whose body
+/// must not be cut off by a total deadline.
+fn is_streaming_response(headers: &HeaderMap) -> bool {
+    if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if mime == "text/event-stream"
+            || mime == "application/octet-stream"
+            || mime == "application/vnd.microsoft.portable-executable"
+            || mime == "application/vnd.android.package-archive"
+        {
+            return true;
+        }
+    }
+    if let Some(cd) = headers.get(axum::http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) {
+        if cd.to_ascii_lowercase().contains("attachment") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extended-deadline route table: every route whose total deadline exceeds `DEFAULT_REQUEST_DEADLINE` (120 s).
+/// `request_deadline` walks this table in order, and `every_route_deadline_fits_its_pooled_client_read_timeout`
+/// verifies that every entry (plus the default route) fits within the `read_timeout` of the pooled client it uses.
+const EXTENDED_DEADLINE_ROUTES: &[(&str, Method, &str, Duration, fn(&Method, &str) -> bool)] = &[
+    (
+        "git-write",
+        Method::POST,
+        "/__vibesquad/git/push",
+        GIT_WRITE_DEADLINE,
+        |m, p| *m == Method::POST && p.starts_with("/__vibesquad/git/") && p.len() > "/__vibesquad/git/".len(),
+    ),
+    (
+        "council-ask",
+        Method::POST,
+        "/__vibesquad/council/ask",
+        COUNCIL_ASK_DEADLINE,
+        |m, p| *m == Method::POST && p == "/__vibesquad/council/ask",
+    ),
+    (
+        "conference-round",
+        Method::POST,
+        "/__vibesquad/conference/room-1/round",
+        CONFERENCE_ROUND_DEADLINE,
+        |m, p| *m == Method::POST && is_conference_round_path(p),
+    ),
+];
+
+/// Returns the `read_timeout` of the pooled client selected for `deadline`.
+fn pooled_client_read_timeout(
+    deadline: Option<Duration>,
+    default_read_timeout: Duration,
+    long_read_timeout: Duration,
+) -> Duration {
+    if deadline.is_some_and(|d| d > default_read_timeout) {
+        long_read_timeout
+    } else {
+        default_read_timeout
+    }
+}
+
+/// Per-request total deadline for proxied HTTP calls: `None` for SSE streams and long downloads, extended
+/// deadlines for chained git writes and synchronous council/conference guest rounds, and
+/// `DEFAULT_REQUEST_DEADLINE` (120 s) for all other ordinary requests.
+fn request_deadline(method: &Method, path: &str, headers: &HeaderMap) -> Option<Duration> {
+    if is_stream_or_download_request(method, path, headers) {
+        return None;
+    }
+    let p = path.split('?').next().unwrap_or(path);
+    for (_, _, _, deadline, matches) in EXTENDED_DEADLINE_ROUTES {
+        if matches(method, p) {
+            return Some(*deadline);
+        }
+    }
+    Some(DEFAULT_REQUEST_DEADLINE)
+}
+
+fn bounded_pooled_body<S>(stream: S, deadline: tokio::time::Instant, idle_timeout: Duration) -> Body
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let pinned = Box::pin(stream);
+    let bounded = futures_util::stream::unfold(Some(pinned), move |state| async move {
+        let mut s = state?;
+        let next_deadline = std::cmp::min(deadline, tokio::time::Instant::now() + idle_timeout);
+        match tokio::time::timeout_at(next_deadline, s.next()).await {
+            Ok(Some(Ok(data))) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(s))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(bounded)
+}
+
+fn idle_bounded_pooled_body<S>(stream: S, idle_timeout: Duration) -> Body
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let pinned = Box::pin(stream);
+    let bounded = futures_util::stream::unfold(Some(pinned), move |state| async move {
+        let mut s = state?;
+        match tokio::time::timeout(idle_timeout, s.next()).await {
+            Ok(Some(Ok(data))) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(s))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(bounded)
+}
+
+fn bounded_proven_body(body: hyper::body::Incoming, deadline: tokio::time::Instant) -> Body {
+    use http_body_util::BodyExt;
+    let stream = futures_util::stream::unfold(Some(body), move |state| async move {
+        let mut b = state?;
+        match tokio::time::timeout_at(deadline, b.frame()).await {
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(b))),
+                Err(_) => Some((Ok(axum::body::Bytes::new()), Some(b))),
+            },
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(stream)
+}
+
+fn format_deadline(d: Duration) -> String {
+    if d.as_secs() > 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// Owner-visible response when a non-stream proxy request hits its deadline: HTML navigations render a
+/// static Request Timed Out page (never auto-reloading the slow page); API/fetch calls return 504 Gateway
+/// Timeout with JSON. Reports the real elapsed time, and for non-safe methods (e.g. POST) warns that the
+/// server may still finish the request so the owner checks before sending it again.
+fn timeout_response(
+    cfg: &DesktopConfig,
+    host: &str,
+    method: &Method,
+    is_html_nav: bool,
+    elapsed: Duration,
+) -> Response {
+    let mut detail = format!(
+        "Request timed out after {} waiting for VibeSquad server ({}).",
+        format_deadline(elapsed),
+        host
+    );
+    if !is_safe_retry_method(method) {
+        detail.push_str(" The server may still finish this request; check before sending it again.");
+    }
+    if is_html_nav {
+        return html_no_store_response(
+            StatusCode::OK,
+            ui_pages::render_timeout_page(cfg, &detail),
+        );
+    }
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        [(
+            axum::http::header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate",
+        )],
+        Json(json!({
+            "error": "VibeSquad server timed out",
+            "detail": detail
+        })),
+    )
+        .into_response()
+}
+
+/// Classifies a `hyper::client::conn::TrySendError` on the proven local socket: only when hyper itself
+/// recovers the unsent request (`err.message().is_some()`, meaning it was canceled before serialization onto
+/// the wire) may the caller treat it as `ConnectFailed` and retry a non-safe method. Every other send error
+/// is post-write `Transport` and never retried for POST/PUT/PATCH/DELETE.
+fn classify_hyper_try_send_error<T>(
+    host: &str,
+    err: hyper::client::conn::TrySendError<T>,
+) -> UpstreamError {
+    if err.message().is_some() {
+        UpstreamError::ConnectFailed(format!("{}: {}", host, err.into_error()))
+    } else {
+        UpstreamError::Transport(format!("{}: {}", host, err.into_error()))
+    }
+}
+
+#[cfg(test)]
+fn take_test_drop_hyper_conn(state: &SharedAppState) -> bool {
+    state.test_drop_hyper_conn_once.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn take_test_drop_hyper_conn(_state: &SharedAppState) -> bool {
+    false
+}
+
 /// X1 prove-local: one hand-dialed loopback socket carries the HMAC proof (local_proof::dial_proven) and then the
 /// token-bearing request over a hyper http1 connection, so the proof means "this socket". hyper never follows a
-/// redirect, so a 3xx cannot forward the header. A socket that dies after the proof (the listener closed it) is a
-/// Transport error: the caller's one retry re-dials and re-proves, never re-sends blind.
+/// redirect, so a 3xx cannot forward the header. Failures before the request is written (dial/proof write,
+/// handshake, request build, or hyper's `TrySendError` with recovered unsent request) return `ConnectFailed`
+/// (safe to retry for any method); any other send failure returns `Transport` (retry only for safe methods) or
+/// `TimedOut` (never retried).
 #[allow(clippy::too_many_arguments)]
 async fn send_proven_local(
     host: &str,
@@ -2524,19 +2871,25 @@ async fn send_proven_local(
     origin: &str,
     cookie: Option<&str>,
     body: axum::body::Bytes,
+    deadline: Option<Duration>,
+    drop_conn_before_send: bool,
 ) -> Result<Upstream, UpstreamError> {
     let stream = match local_proof::dial_proven(host, token).await {
         Ok(s) => s,
         Err(local_proof::ProofError::ProofFailed(m)) => return Err(UpstreamError::ProofFailed(m)),
-        Err(local_proof::ProofError::Unreachable(m)) => return Err(UpstreamError::Transport(m)),
+        Err(local_proof::ProofError::Unreachable(m)) => return Err(UpstreamError::ConnectFailed(m)),
     };
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+        .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
+    if drop_conn_before_send {
+        drop(conn);
+    } else {
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
     let mut builder = hyper::Request::builder()
         .method(method.clone())
         .uri(path_and_query)
@@ -2551,12 +2904,24 @@ async fn send_proven_local(
     }
     let req = builder
         .body(http_body_util::Full::new(body))
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))?;
-    sender
-        .send_request(req)
-        .await
-        .map(Upstream::Proven)
-        .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))
+        .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
+    if let Some(d) = deadline {
+        match tokio::time::timeout(d, sender.try_send_request(req)).await {
+            Ok(Ok(resp)) => Ok(Upstream::Proven(resp)),
+            Ok(Err(e)) => Err(classify_hyper_try_send_error(host, e)),
+            Err(_) => Err(UpstreamError::TimedOut(format!(
+                "{}: request timed out after {}",
+                host,
+                format_deadline(d)
+            ))),
+        }
+    } else {
+        sender
+            .try_send_request(req)
+            .await
+            .map(Upstream::Proven)
+            .map_err(|e| classify_hyper_try_send_error(host, e))
+    }
 }
 
 /// The plain, uncached error the window sees when the local port is held by something that is not this install's
@@ -2576,6 +2941,14 @@ fn proof_failed_response(msg: &str) -> Response {
 async fn proxy_http_handler(
     State(state): State<Arc<SharedAppState>>,
     req: Request,
+) -> Response {
+    proxy_http_handler_with_deadline(state, req, None).await
+}
+
+async fn proxy_http_handler_with_deadline(
+    state: Arc<SharedAppState>,
+    req: Request,
+    deadline_override: Option<Duration>,
 ) -> Response {
     let method: Method = req.method().clone();
     let uri = req.uri().clone();
@@ -2634,6 +3007,10 @@ async fn proxy_http_handler(
     }
 
     let req_headers = req.headers().clone();
+    let deadline = match deadline_override {
+        Some(d) => request_deadline(&method, &path, &req_headers).map(|_| d),
+        None => request_deadline(&method, &path, &req_headers),
+    };
     let body_bytes = match axum::body::to_bytes(req.into_body(), 50 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
@@ -2681,30 +3058,43 @@ async fn proxy_http_handler(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        let try_frame_asset = is_try_frame_asset(&method, &path);
+
         // Cookie upstream: the client's cookies minus vs_desktop/vs_local (loopback-only, never forwarded),
-        // plus the paired vs_device for a remote server.
-        let existing_cookie = strip_local_cookies(
-            req_headers
-                .get(axum::http::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or(""),
-        );
-        let merged_cookie = if cfg.device_token.is_empty() || existing_cookie.contains("vs_device=") {
-            existing_cookie
-        } else if existing_cookie.is_empty() {
-            format!("vs_device={}", cfg.device_token)
+        // plus the paired vs_device for a remote server. Never sent on try-frame asset requests (unreviewed build code).
+        let merged_cookie = if try_frame_asset {
+            None
         } else {
-            format!("{}; vs_device={}", existing_cookie, cfg.device_token)
+            let existing_cookie = strip_local_cookies(
+                req_headers
+                    .get(axum::http::header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+            );
+            let merged = if cfg.device_token.is_empty() || existing_cookie.contains("vs_device=") {
+                existing_cookie
+            } else if existing_cookie.is_empty() {
+                format!("vs_device={}", cfg.device_token)
+            } else {
+                format!("{}; vs_device={}", existing_cookie, cfg.device_token)
+            };
+            (!merged.is_empty()).then_some(merged)
         };
-        let merged_cookie = (!merged_cookie.is_empty()).then_some(merged_cookie);
 
         // X1 origin-check I2: the server's same-origin proof for cookie-authenticated writes (auth.mjs
         // cookieWriteRefusal) wants Origin == its own scheme://Host, so the proxy states it for local (http)
         // and remote (https) upstreams alike instead of leaning on the webview's Sec-Fetch-Site for its page.
+        // For try-frame assets, never forge the server's origin: forward Origin: null only if the sandboxed frame sent it.
         let upstream_origin = format!("{}://{}", scheme, host);
+        let client_null_origin = try_frame_asset
+            && req_headers
+                .get(axum::http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(|o| o.eq_ignore_ascii_case("null"))
+                .unwrap_or(false);
 
         let send_upstream = || async {
-            if host_is_local {
+            if host_is_local && !try_frame_asset {
                 if let Some(token) = state.local_token() {
                     // X1 prove-local: the listener proves it holds the token on this very socket before the
                     // header goes out, and the request rides that socket (local_proof.rs). A pooled reqwest
@@ -2718,36 +3108,77 @@ async fn proxy_http_handler(
                         &upstream_origin,
                         merged_cookie.as_deref(),
                         body_bytes.clone(),
+                        deadline,
+                        take_test_drop_hyper_conn(&state),
                     )
                     .await;
                 }
             }
-            let mut builder = state.client().request(req_method.clone(), &target_url);
+            let mut builder = state.client_for_deadline(deadline).request(req_method.clone(), &target_url);
             for (k, v) in forwarded.iter() {
                 builder = builder.header(k.clone(), v.clone());
             }
             if host_is_local {
                 builder = builder.header("Host", &host);
             }
-            builder = builder.header("Origin", &upstream_origin);
+            if try_frame_asset {
+                if client_null_origin {
+                    builder = builder.header("Origin", "null");
+                }
+            } else {
+                builder = builder.header("Origin", &upstream_origin);
+            }
             if let Some(c) = merged_cookie.as_deref() {
                 builder = builder.header("Cookie", c);
             }
             if !body_bytes.is_empty() {
                 builder = builder.body(body_bytes.clone());
             }
-            builder.send().await.map(Upstream::Pooled).map_err(|e| UpstreamError::Transport(e.to_string()))
+            // Bound only waiting for the response headers here (not `.timeout(d)` on the builder, which also
+            // caps the response body and would cut `application/octet-stream` / attachment downloads). Non-stream
+            // response bodies are bounded separately via `into_bounded_body` once headers are inspected.
+            if let Some(d) = deadline {
+                match tokio::time::timeout(d, builder.send()).await {
+                    Ok(Ok(resp)) => Ok(Upstream::Pooled(resp)),
+                    Ok(Err(e)) => Err(classify_reqwest_error(&e)),
+                    Err(_) => Err(UpstreamError::TimedOut(format!(
+                        "{}: request timed out after {}",
+                        host,
+                        format_deadline(d)
+                    ))),
+                }
+            } else {
+                builder
+                    .send()
+                    .await
+                    .map(Upstream::Pooled)
+                    .map_err(|e| classify_reqwest_error(&e))
+            }
         };
 
+        let mut attempt_started = tokio::time::Instant::now();
         let mut send_res = send_upstream().await;
-        if matches!(send_res, Err(UpstreamError::Transport(_))) && host_is_local && is_local {
-            ensure_local_server_running(&state).await;
-            send_res = send_upstream().await;
+        if let Err(ref err) = send_res {
+            if host_is_local && is_local && should_retry_upstream(&method, err) {
+                ensure_local_server_running(&state).await;
+                attempt_started = tokio::time::Instant::now();
+                send_res = send_upstream().await;
+            }
         }
         // Fail closed: something answered on the local port but could not prove it holds the token. A plain
         // error, no retry, no other candidate; the token was not sent.
         if let Err(UpstreamError::ProofFailed(msg)) = send_res {
             return proof_failed_response(&msg);
+        }
+        // Non-stream deadline hit: never retry and never fall through to another candidate.
+        if let Err(UpstreamError::TimedOut(_)) = send_res {
+            return timeout_response(
+                &cfg,
+                &host,
+                &method,
+                is_html_nav,
+                attempt_started.elapsed(),
+            );
         }
 
         match send_res {
@@ -2816,20 +3247,43 @@ async fn proxy_http_handler(
                             "no-store, no-cache, must-revalidate",
                         );
                     }
+                    let resp_body = match deadline {
+                        Some(d) if !is_streaming_response(&up_headers) => {
+                            let rem = d.saturating_sub(attempt_started.elapsed());
+                            up_resp.into_bounded_body(tokio::time::Instant::now() + rem, state.pooled_read_timeout)
+                        }
+                        _ => up_resp.into_body(state.pooled_read_timeout),
+                    };
                     return res_builder
-                        .body(up_resp.into_body())
+                        .body(resp_body)
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
 
-                let resp_bytes = match up_resp.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(json!({ "error": e })),
-                        )
-                            .into_response();
+                let resp_bytes = match deadline {
+                    Some(d) => {
+                        let rem = d.saturating_sub(attempt_started.elapsed());
+                        match tokio::time::timeout(rem, up_resp.bytes()).await {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(e)) => {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(json!({ "error": e })),
+                                )
+                                    .into_response();
+                            }
+                            Err(_) => return timeout_response(&cfg, &host, &method, is_html_nav, attempt_started.elapsed()),
+                        }
                     }
+                    None => match up_resp.bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "error": e })),
+                            )
+                                .into_response();
+                        }
+                    },
                 };
 
                 // Guard root navigation: NEVER render a raw 500/404/error text or missing dist/index.html as a dead end!
@@ -2904,7 +3358,11 @@ async fn proxy_http_handler(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(e) => {
+                let can_retry = should_retry_upstream(&method, &e);
                 last_err = format!("{}: {}", host, e);
+                if !can_retry {
+                    break;
+                }
             }
         }
     }
@@ -3033,6 +3491,48 @@ fn check_local_request(headers: &HeaderMap, port: usize) -> Result<(), &'static 
     }
 }
 
+/// True for read-only (GET/HEAD) asset requests inside a sandboxed try-frame (`/ __vibesquad/try-frame/<token>/…`).
+/// Token-minting (`POST /__vibesquad/try-frame`) is NOT matched and stays behind full desktop cookie + origin checks.
+fn is_try_frame_asset(method: &Method, path: &str) -> bool {
+    if method != Method::GET && method != Method::HEAD {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/__vibesquad/try-frame/") else {
+        return false;
+    };
+    if rest.contains('\\') {
+        return false;
+    }
+    let token = rest.split('/').next().unwrap_or("");
+    let len = token.len();
+    (24..=64).contains(&len)
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Host/Origin check for sandboxed try-frame assets: requires loopback Host and rejects foreign origins,
+/// while allowing Origin: null and Sec-Fetch-Site: cross-site sent by the sandboxed iframe (which carries no cookies).
+fn check_local_try_frame_request(headers: &HeaderMap, port: usize) -> Result<(), &'static str> {
+    for name in ["host", "origin", "sec-fetch-site", "referer"] {
+        if headers.get_all(name).iter().nth(1).is_some() {
+            return Err("duplicate header");
+        }
+    }
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    let host_ok = header("host")
+        .map(|h| h.eq_ignore_ascii_case(&format!("127.0.0.1:{}", port)) || h.eq_ignore_ascii_case(&format!("localhost:{}", port)))
+        .unwrap_or(false);
+    if !host_ok {
+        return Err("forbidden host");
+    }
+    if let Some(origin) = header("origin") {
+        let allowed = allowed_local_origins(port);
+        if !origin.eq_ignore_ascii_case("null") && !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+            return Err("forbidden origin");
+        }
+    }
+    Ok(())
+}
+
 /// Rejects DNS-rebinding (foreign Host) and cross-site browser calls (foreign Origin, cross-site
 /// Sec-Fetch-Site) before any handler runs, so a random web page cannot hit /__desktop/*, /ws, or the
 /// token-bearing /api/* and /__vibesquad/* passthrough.
@@ -3044,6 +3544,12 @@ async fn guard_local_request(
     next: Next,
 ) -> Response {
     let port = state.local_port.load(Ordering::SeqCst);
+    if is_try_frame_asset(req.method(), req.uri().path()) {
+        if let Err(reason) = check_local_try_frame_request(req.headers(), port) {
+            return (StatusCode::FORBIDDEN, reason).into_response();
+        }
+        return next.run(req).await;
+    }
     if let Err(reason) = check_local_request(req.headers(), port) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
@@ -3120,7 +3626,7 @@ fn main() {
     // Keep the Run value in step with the config both ways: an explicit off removes a stale entry.
     let _ = set_start_at_login_registry(initial_cfg.start_at_login);
 
-    let (http_client, ws_tls_connector) =
+    let (http_client, http_client_long, ws_tls_connector) =
         build_http_and_ws_clients().expect("Failed to initialize TLS clients with pinned CA");
 
     let shared_state = Arc::new(SharedAppState {
@@ -3131,6 +3637,8 @@ fn main() {
         needs_count: AtomicUsize::new(0),
         local_port: AtomicUsize::new(4189),
         http_client: RwLock::new(http_client),
+        http_client_long: RwLock::new(http_client_long),
+        pooled_read_timeout: POOLED_READ_TIMEOUT,
         ws_tls_connector: RwLock::new(ws_tls_connector),
         app_handle: RwLock::new(None),
         tray_needs_item: RwLock::new(None),
@@ -3145,6 +3653,8 @@ fn main() {
         desktop_key: random_hex_key(),
         require_desktop_key: AtomicBool::new(true),
         local_token_file: default_local_token_file(),
+        #[cfg(test)]
+        test_drop_hyper_conn_once: AtomicBool::new(false),
     });
 
     // Start background Tokio runtime and bind loopback server BEFORE Tauri opens the window
@@ -3456,7 +3966,7 @@ mod tests {
     }
 
     pub(crate) fn make_test_state() -> Arc<SharedAppState> {
-        let (http_client, ws_tls_connector) = build_http_and_ws_clients().unwrap();
+        let (http_client, http_client_long, ws_tls_connector) = build_http_and_ws_clients().unwrap();
         Arc::new(SharedAppState {
             config: RwLock::new(DesktopConfig::default()),
             active_upstream: RwLock::new(None),
@@ -3465,6 +3975,8 @@ mod tests {
             needs_count: AtomicUsize::new(0),
             local_port: AtomicUsize::new(4189),
             http_client: RwLock::new(http_client),
+            http_client_long: RwLock::new(http_client_long),
+            pooled_read_timeout: POOLED_READ_TIMEOUT,
             ws_tls_connector: RwLock::new(ws_tls_connector),
             app_handle: RwLock::new(None),
             tray_needs_item: RwLock::new(None),
@@ -3479,6 +3991,7 @@ mod tests {
             desktop_key: "k".repeat(64),
             require_desktop_key: AtomicBool::new(false),
             local_token_file: std::env::temp_dir().join("vs-desktop-test-no-token"),
+            test_drop_hyper_conn_once: AtomicBool::new(false),
         })
     }
 
@@ -3858,6 +4371,1064 @@ mod tests {
     }
 
     #[test]
+    fn retry_policy_allows_safe_methods_and_connect_failures_only() {
+        let safe = [Method::GET, Method::HEAD, Method::OPTIONS];
+        let unsafe_methods = [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::TRACE,
+            Method::from_bytes(b"PURGE").unwrap(),
+        ];
+        let conn_err = UpstreamError::ConnectFailed("connection refused".into());
+        let transport_err = UpstreamError::Transport("connection reset".into());
+        let timeout_err = UpstreamError::TimedOut("timed out".into());
+        let proof_err = UpstreamError::ProofFailed("bad proof".into());
+
+        for m in &safe {
+            assert!(is_safe_retry_method(m), "{m} should be safe");
+            assert!(should_retry_upstream(m, &conn_err), "{m} ConnectFailed");
+            assert!(should_retry_upstream(m, &transport_err), "{m} Transport");
+            assert!(!should_retry_upstream(m, &timeout_err), "{m} TimedOut");
+            assert!(!should_retry_upstream(m, &proof_err), "{m} ProofFailed");
+        }
+        for m in &unsafe_methods {
+            assert!(!is_safe_retry_method(m), "{m} must not be safe");
+            assert!(should_retry_upstream(m, &conn_err), "{m} ConnectFailed (never reached server)");
+            assert!(!should_retry_upstream(m, &transport_err), "{m} Transport (may have reached server)");
+            assert!(!should_retry_upstream(m, &timeout_err), "{m} TimedOut");
+            assert!(!should_retry_upstream(m, &proof_err), "{m} ProofFailed");
+        }
+    }
+
+    #[test]
+    fn request_deadline_bounds_ordinary_requests_and_exempts_streams_and_downloads() {
+        let empty = HeaderMap::new();
+        assert_eq!(request_deadline(&Method::GET, "/api/teams", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/api/messages", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::GET, "/", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // Chained git write routes match server/git-api.mjs worst-case command chain + 30 s grace.
+        for git_write in [
+            "/__vibesquad/git/commit",
+            "/__vibesquad/git/push",
+            "/__vibesquad/git/pr-create",
+            "/__vibesquad/git/discard",
+            "/__vibesquad/git/gh-clone?x=1",
+        ] {
+            assert_eq!(request_deadline(&Method::POST, git_write, &empty), Some(GIT_WRITE_DEADLINE), "POST {git_write}");
+        }
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/git/status", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/git/", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // Slow synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout.
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/council/ask", &empty), Some(COUNCIL_ASK_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/conference/room-1/round", &empty), Some(CONFERENCE_ROUND_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/conference/rooms/abc_123/round?x=1", &empty), Some(CONFERENCE_ROUND_DEADLINE));
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/council/ask", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // SSE streams via Accept header or stream/events path get no total deadline.
+        let mut sse_hdrs = HeaderMap::new();
+        sse_hdrs.insert(axum::http::header::ACCEPT, HeaderValue::from_static("text/event-stream; charset=utf-8, */*"));
+        assert_eq!(request_deadline(&Method::GET, "/api/custom", &sse_hdrs), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/runner/events", &empty), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/terminals/tm-123/stream?since=0", &empty), None);
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/workspace-scripts/s1/stream", &empty), None);
+
+        // Long binary downloads get no total deadline on GET/HEAD.
+        for dl in [
+            "/__vibesquad/desktop/installer",
+            "/__vibesquad/android/VibeSquad.apk",
+            "/vibesquad.apk",
+            "/releases/VibeSquad-setup.exe",
+            "/artifacts/bundle.tar.gz",
+        ] {
+            assert_eq!(request_deadline(&Method::GET, dl, &empty), None, "GET {dl}");
+            assert_eq!(request_deadline(&Method::HEAD, dl, &empty), None, "HEAD {dl}");
+        }
+        assert_eq!(request_deadline(&Method::POST, "/releases/VibeSquad-setup.exe", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
+        // Response-header stream/attachment detection.
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
+        assert!(is_streaming_response(&h));
+        h.clear();
+        h.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"a.bin\""));
+        assert!(is_streaming_response(&h));
+        h.clear();
+        h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!is_streaming_response(&h));
+    }
+
+    #[tokio::test]
+    async fn post_is_never_replayed_after_post_connect_transport_error_while_get_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        // Raw TCP server: reads the incoming request, increments `hits`, drops the socket on the 1st hit
+        // (simulating a post-connect transport error after the server received the request), and replies 200 on the 2nd.
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(read_n) = s.read(&mut buf).await else { return };
+                    let head = String::from_utf8_lossy(&buf[..read_n]);
+                    // Ignore ensure_local_server_running's TCP port check and health probes (/api/auth/status, /).
+                    if !head.starts_with("POST /api/mutate ") && !head.starts_with("GET /api/read ") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        drop(s); // post-connect drop before response
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = make_test_state();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.server_mode = "local".into();
+            cfg.server_host = addr.to_string();
+        }
+
+        // POST: must NOT retry after a post-connect drop (hits stays 1, proxy returns 502).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "POST must not be replayed after a post-connect transport error");
+
+        // GET: safe read-only method DOES retry after a post-connect drop and succeeds on attempt 2.
+        hits.store(0, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/read")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "GET should retry once after a post-connect drop");
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn non_stream_deadline_returns_504_and_streams_and_downloads_are_not_cut_off() {
+        use axum::routing::{get, post};
+        let hang_hits = Arc::new(AtomicUsize::new(0));
+        let hang_hits_srv = hang_hits.clone();
+        let upstream = Router::new()
+            .route(
+                "/api/hang",
+                post(move || {
+                    let hang_hits_srv = hang_hits_srv.clone();
+                    async move {
+                        hang_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        "too late"
+                    }
+                }),
+            )
+            .route(
+                "/app-slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Response::builder()
+                        .header("content-type", "text/html")
+                        .body(Body::from("<html><body><div id=\"root\"></div></body></html>"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/runner/events",
+                get(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("data: ok\n\n")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/desktop/installer",
+                get(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "application/vnd.microsoft.portable-executable")
+                        .header("content-disposition", "attachment; filename=\"VibeSquad-setup.exe\"")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        let state = direct_state(&host);
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Hung non-stream POST hits the deadline -> 504 Gateway Timeout, JSON error with real elapsed time + write warning, never retried.
+        let req = Request::builder().method("POST").uri("/api/hang").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"].as_str(), Some("VibeSquad server timed out"));
+        let detail = v["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("Request timed out after "), "{v}");
+        assert!(
+            detail.contains("server may still finish") && detail.contains("check before sending it again"),
+            "POST timeout must warn that server may still finish: {v}"
+        );
+        // L3: reported elapsed time reflects real elapsed time (>= 200ms, < 1500ms).
+        let after = detail.strip_prefix("Request timed out after ").unwrap().split_whitespace().next().unwrap();
+        if let Some(ms_str) = after.strip_suffix("ms") {
+            let ms: u128 = ms_str.parse().unwrap();
+            assert!((200..1500).contains(&ms), "unexpected elapsed ms: {ms} ({detail})");
+        } else if let Some(s_str) = after.strip_suffix('s') {
+            let secs: u64 = s_str.parse().unwrap();
+            assert!(secs <= 2, "unexpected elapsed secs: {secs} ({detail})");
+        } else {
+            panic!("unexpected elapsed format: {after} ({detail})");
+        }
+        assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "timed-out POST must not be retried");
+
+        // 2. Hung HTML document navigation renders the static Request Timed Out page (no auto-reload loop, no POST write warning).
+        let req = Request::builder()
+            .method("GET")
+            .uri("/app-slow")
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).to_string();
+        assert!(html.contains("Request Timed Out") && html.contains("timed out"), "{html}");
+        assert!(!html.contains("check before sending it again"), "GET timeout should not show POST write warning");
+        assert!(!html.contains("/__desktop/ping") && !html.contains("setInterval"), "timeout page must not auto-poll or reload: {html}");
+
+        // 3. SSE stream running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/__vibesquad/runner/events")
+            .header("accept", "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "data: ok\n\n".repeat(5));
+
+        // 4. Long download running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/__vibesquad/desktop/installer")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+    }
+
+    #[tokio::test]
+    async fn pooled_octet_stream_download_past_deadline_arrives_whole_while_ordinary_body_is_cut() {
+        use axum::routing::get;
+        let slow_stream = || {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+            });
+            Body::from_stream(s)
+        };
+        let upstream = Router::new()
+            .route(
+                "/api/export",
+                get(move || async move {
+                    Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(slow_stream())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/slow-json",
+                get(move || async move {
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(slow_stream())
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        // Pooled path (no local token).
+        let state = direct_state(&host);
+        assert!(state.local_token().is_none());
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Slow application/octet-stream body on a non-extension path must arrive whole past the 250 ms deadline.
+        let req = Request::builder().method("GET").uri("/api/export").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("octet-stream download must not be cut at the header deadline");
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+
+        // 2. Slow ordinary application/json body is still cut at the deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "ordinary slow body on pooled path must be cut at the deadline");
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_post_is_not_replayed_on_post_connect_drop_while_get_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let saw_token = Arc::new(AtomicUsize::new(0));
+        let saw_token_srv = saw_token.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let hits_srv = hits_srv.clone();
+                let saw_token_srv = saw_token_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n]);
+                    let Some(after_prefix) = first.strip_prefix("GET /__vibesquad/local-proof?c=") else {
+                        // Health probes from ensure_local_server_running (/api/auth/status, /).
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    };
+                    let nonce = after_prefix.split([' ', '&', '\r', '\n']).next().unwrap_or("");
+                    let proof: String = local_proof::local_proof(TEST_TOKEN, nonce, port)
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
+                    let body = format!("{{\"proof\":\"{}\",\"port\":{}}}", proof, port);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Read the real proxied request on the same proven socket.
+                    let mut req_buf = Vec::new();
+                    loop {
+                        let Ok(m) = s.read(&mut buf).await else { return };
+                        if m == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&buf[..m]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                    if head.contains(&format!("{}: {}", LOCAL_TOKEN_HEADER, TEST_TOKEN)) {
+                        saw_token_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 1 {
+                        drop(s); // post-connect drop before response
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = local_token_state(&addr.to_string());
+        state.config.write().unwrap().server_mode = "local".into();
+        assert_eq!(state.local_token().as_deref(), Some(TEST_TOKEN));
+
+        // 1. Dropped POST on proven hyper path: sent once, 502, never replayed.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "proven POST must not be replayed");
+        assert_eq!(saw_token.load(Ordering::SeqCst), 1, "request must have used the proven token path");
+
+        // 2. Dropped GET on proven hyper path: retried once and succeeds with 200.
+        hits.store(0, Ordering::SeqCst);
+        saw_token.store(0, Ordering::SeqCst);
+        let req = Request::builder().method("GET").uri("/api/read").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "proven GET must retry once after a post-connect drop");
+        assert_eq!(saw_token.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_file(&state.local_token_file);
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_deadline_cuts_hung_post_and_slow_ordinary_body_but_keeps_octet_stream_whole() {
+        use axum::routing::{get, post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let hang_hits = Arc::new(AtomicUsize::new(0));
+        let hang_hits_srv = hang_hits.clone();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_hang = token_hits.clone();
+        let token_hits_json = token_hits.clone();
+        let token_hits_bin = token_hits.clone();
+
+        let slow_stream = || {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+            });
+            Body::from_stream(s)
+        };
+
+        let upstream = Router::new()
+            .route(
+                "/__vibesquad/local-proof",
+                get(move |q: axum::extract::Query<HashMap<String, String>>| async move {
+                    let nonce = q.get("c").cloned().unwrap_or_default();
+                    let proof: String = local_proof::local_proof(TEST_TOKEN, &nonce, port)
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
+                    Json(json!({ "proof": proof, "port": port }))
+                }),
+            )
+            .route(
+                "/api/hang",
+                post(move |headers: HeaderMap| {
+                    let hang_hits_srv = hang_hits_srv.clone();
+                    let token_hits_hang = token_hits_hang.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_hang.fetch_add(1, Ordering::SeqCst);
+                        }
+                        hang_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        "too late"
+                    }
+                }),
+            )
+            .route(
+                "/api/slow-json",
+                get(move |headers: HeaderMap| {
+                    let token_hits_json = token_hits_json.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_json.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .body(slow_stream())
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/api/slow-bin",
+                get(move |headers: HeaderMap| {
+                    let token_hits_bin = token_hits_bin.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_bin.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Response::builder()
+                            .header("content-type", "application/octet-stream")
+                            .body(slow_stream())
+                            .unwrap()
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = local_token_state(&addr.to_string());
+        assert_eq!(state.local_token().as_deref(), Some(TEST_TOKEN));
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Hung POST -> 504 after one hit.
+        let req = Request::builder().method("POST").uri("/api/hang").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "hung proven POST must not be retried");
+
+        // 2. Slow ordinary body -> cut at deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "slow ordinary body on proven path must be cut at deadline");
+
+        // 3. Slow octet-stream body -> arrives whole past deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-bin").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("slow octet-stream body on proven path must arrive whole");
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3, "all 3 requests must have used the proven token path");
+        let _ = fs::remove_file(&state.local_token_file);
+    }
+
+    #[tokio::test]
+    async fn hyper_try_send_error_retries_only_when_request_was_never_written() {
+        // 1. Connection task dropped before send: hyper recovers the unsent request -> ConnectFailed (POST retryable).
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+            .await
+            .unwrap();
+        drop(conn);
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(http_body_util::Full::new(axum::body::Bytes::from("{\"x\":1}")))
+            .unwrap();
+        let err = sender.try_send_request(req).await.unwrap_err();
+        assert!(err.message().is_some(), "canceled unsent request must be recovered by hyper");
+        let classified = classify_hyper_try_send_error("127.0.0.1:4180", err);
+        assert!(matches!(classified, UpstreamError::ConnectFailed(_)), "got {classified:?}");
+        assert!(should_retry_upstream(&Method::POST, &classified));
+
+        // 2. Request written onto the wire, then peer drops before responding: hyper does NOT recover -> Transport (POST not retryable).
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let n = tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await.unwrap();
+            assert!(n > 0, "server must have received request bytes");
+            drop(server_io);
+        });
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(http_body_util::Full::new(axum::body::Bytes::from("{\"x\":1}")))
+            .unwrap();
+        let err = sender.try_send_request(req).await.unwrap_err();
+        server_task.await.unwrap();
+        assert!(err.message().is_none(), "post-write error must not recover request");
+        let classified = classify_hyper_try_send_error("127.0.0.1:4180", err);
+        assert!(matches!(classified, UpstreamError::Transport(_)), "got {classified:?}");
+        assert!(!should_retry_upstream(&Method::POST, &classified));
+    }
+
+    #[test]
+    fn every_route_deadline_fits_its_pooled_client_read_timeout() {
+        let empty = HeaderMap::new();
+        // Walk every extended-deadline route in the table.
+        for &(name, ref method, sample_path, expected, _) in EXTENDED_DEADLINE_ROUTES {
+            let got = request_deadline(method, sample_path, &empty)
+                .unwrap_or_else(|| panic!("extended route {name} ({sample_path}) must have a deadline"));
+            assert_eq!(got, expected, "route {name} ({sample_path}) deadline mismatch");
+            let client_rt = pooled_client_read_timeout(Some(got), POOLED_READ_TIMEOUT, POOLED_LONG_READ_TIMEOUT);
+            assert!(
+                got <= client_rt,
+                "route {name} ({sample_path}) deadline ({got:?}) exceeds its pooled client read_timeout ({client_rt:?})"
+            );
+        }
+        // Default routes must also fit their pooled client's read_timeout.
+        for (method, path) in [
+            (Method::GET, "/api/teams"),
+            (Method::POST, "/api/messages"),
+            (Method::GET, "/"),
+            (Method::GET, "/__vibesquad/git/status"),
+        ] {
+            let got = request_deadline(&method, path, &empty).unwrap();
+            let client_rt = pooled_client_read_timeout(Some(got), POOLED_READ_TIMEOUT, POOLED_LONG_READ_TIMEOUT);
+            assert!(
+                got <= client_rt,
+                "default route {method} {path} deadline ({got:?}) exceeds its pooled client read_timeout ({client_rt:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_long_deadline_route_survives_past_read_timeout_while_short_route_and_silent_body_are_cut() {
+        use axum::routing::post;
+        let upstream = Router::new()
+            .route(
+                "/__vibesquad/git/push",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Json(json!({ "ok": true }))
+                }),
+            )
+            .route(
+                "/api/short-slow",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Json(json!({ "ok": true }))
+                }),
+            )
+            .route(
+                "/__vibesquad/git/silent-stream",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 0 {
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("first")), 1))
+                        } else if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("late")), 2))
+                        } else {
+                            None
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/git/silent-json",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 0 {
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("{\"a\":")), 1))
+                        } else if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("1}")), 2))
+                        } else {
+                            None
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/git/trickle-json",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 12 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("x")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        // Scaled down like the reviewer's repro: default pooled read_timeout = 200 ms, long client = 3 s.
+        let read_timeout = Duration::from_millis(200);
+        let long_read_timeout = Duration::from_secs(3);
+        let short_client = build_pooled_client(&[], read_timeout).unwrap();
+        let long_client = build_pooled_client(&[], long_read_timeout).unwrap();
+        let state = {
+            let base = direct_state(&host);
+            let cfg = base.config.read().unwrap().clone();
+            Arc::new(SharedAppState {
+                config: RwLock::new(cfg),
+                active_upstream: RwLock::new(None),
+                setup_mode: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
+                needs_count: AtomicUsize::new(0),
+                local_port: AtomicUsize::new(4189),
+                http_client: RwLock::new(short_client),
+                http_client_long: RwLock::new(long_client),
+                pooled_read_timeout: read_timeout,
+                ws_tls_connector: RwLock::new(base.ws_connector()),
+                app_handle: RwLock::new(None),
+                tray_needs_item: RwLock::new(None),
+                tray_login_item: RwLock::new(None),
+                tracker: Mutex::new(AgentAlertTracker::default()),
+                updater: Mutex::new(updater::UpdaterState::default()),
+                managed_server: Mutex::new(None),
+                managed_spawned_at: Mutex::new(None),
+                ensure_lock: tokio::sync::Mutex::new(()),
+                pid_path: base.pid_path.clone(),
+                last_notified_agent_id: RwLock::new(None),
+                desktop_key: base.desktop_key.clone(),
+                require_desktop_key: AtomicBool::new(false),
+                local_token_file: base.local_token_file.clone(),
+                test_drop_hyper_conn_once: AtomicBool::new(false),
+            })
+        };
+        assert!(state.local_token().is_none(), "must exercise the pooled path");
+
+        // 1. Long-deadline route (deadline 2 s > 200 ms read_timeout), headers after 600 ms -> 200 OK, answer arrives.
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/push").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "long-deadline pooled route must not be cut at 200 ms read_timeout");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"].as_bool(), Some(true));
+
+        // 2. Short-deadline route (deadline 180 ms <= 200 ms read_timeout), headers after 600 ms -> 504 with real elapsed time + POST warning.
+        let req = Request::builder().method("POST").uri("/api/short-slow").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_millis(180))).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT, "short-deadline route must still be cut");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let detail = v["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("server may still finish") && detail.contains("check before sending it again"), "{v}");
+
+        // 3. Silent streaming body on the long client (deadline 2 s, idle limit 200 ms, 800 ms gap) -> cut at ~200 ms.
+        let t0 = tokio::time::Instant::now();
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/silent-stream").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "silent stream on long pooled client must be cut after idle read_timeout");
+        assert!(t0.elapsed() < Duration::from_millis(700), "silent stream should be cut near 200 ms, took {:?}", t0.elapsed());
+
+        // 4. Silent ordinary body on the long client (deadline 2 s, idle limit 200 ms, 800 ms gap) -> cut at ~200 ms.
+        let t0 = tokio::time::Instant::now();
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/silent-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "silent ordinary body on long pooled client must be cut after idle read_timeout");
+        assert!(t0.elapsed() < Duration::from_millis(700), "silent json should be cut near 200 ms, took {:?}", t0.elapsed());
+
+        // 5. Trickling ordinary body on the long client (100 ms chunks < 200 ms idle, total 1.2 s > 600 ms deadline) -> cut at deadline.
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/trickle-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_millis(600))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "trickling ordinary body on long pooled client must still end at its total deadline");
+    }
+
+    #[tokio::test]
+    async fn pooled_short_and_long_clients_both_enforce_ca_pinning() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Throwaway P-256 test CA + leaf pairs for IP:127.0.0.1 (valid 2026-2126).
+        // rustls-webpki forbids using a CA:TRUE cert as an end-entity cert, matching VibeSquad's real CA+leaf setup.
+        const CA_A_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBgzCCASigAwIBAgIUH7zgJPpa0/oEdgq4EgJlvHfj+hgwCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQTAgFw0yNjEyMjYwMTI4MTla\n\
+GA8yMTI2MTIwMjAxMjgxOVowHjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0Eg\n\
+QTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFh6oLQiD9JdqW0YrpFjocWfFfw6\n\
+nbeVwE3McjzKu5oiwhQdRphNSyDbtporfx+eOm1QgjS3etJTsom+sbZ4b42jQjBA\n\
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSmJHMi\n\
+gTXhBgiclgzSveWIZU8EhTAKBggqhkjOPQQDAgNJADBGAiEAsAFERnf/TVMY9MWO\n\
+SuVmfXrWQwnKZpmaR/ofFJtRW48CIQCyFedflHLf3MjWPb//OCxkHLAfnrQKFSAp\n\
+Otm0HdQqNQ==\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_A_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvjCCAWSgAwIBAgIUf2GjUIT2FRGcWCclgKNXSZkGxzgwCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQTAgFw0yNjEyMjYwMTI4MTla\n\
+GA8yMTI2MTIwMjAxMjgxOVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEXwgUWDJ9RO2VjFpRuX6YbwaQSKrXyO3klBlqp6ns\n\
+j38axDvy2VUYfg6JndQJlEldvr2u2dXcAg11KBkmCe3jMaOBhzCBhDAMBgNVHRMB\n\
+Af8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM\n\
+MAoGCCsGAQUFBwMBMB0GA1UdDgQWBBS5jLQHTDlIPMBL8Mb3kOpVpnLX9TAfBgNV\n\
+HSMEGDAWgBSmJHMigTXhBgiclgzSveWIZU8EhTAKBggqhkjOPQQDAgNIADBFAiEA\n\
+5Ae+wwMM9s0yObv/Y9wPLue0GFH4l4N6t0kULcX3mVQCIBj9d27thg9/J/XSTG9S\n\
+ATtNSTIRFzohUIIKXEmCdPQs\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_A_KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+            0x01, 0x01, 0x04, 0x20, 0x1f, 0xec, 0x8e, 0xcb, 0xfe, 0x55, 0x4b, 0xf4, 0xb4, 0xb9, 0x30, 0x89,
+            0xec, 0xcf, 0x73, 0x42, 0x42, 0x2f, 0x35, 0x00, 0x53, 0x6d, 0xa7, 0x08, 0x0a, 0x65, 0x62, 0x48,
+            0xaf, 0xce, 0xd1, 0x48, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x5f, 0x08, 0x14, 0x58, 0x32, 0x7d,
+            0x44, 0xed, 0x95, 0x8c, 0x5a, 0x51, 0xb9, 0x7e, 0x98, 0x6f, 0x06, 0x90, 0x48, 0xaa, 0xd7, 0xc8,
+            0xed, 0xe4, 0x94, 0x19, 0x6a, 0xa7, 0xa9, 0xec, 0x8f, 0x7f, 0x1a, 0xc4, 0x3b, 0xf2, 0xd9, 0x55,
+            0x18, 0x7e, 0x0e, 0x89, 0x9d, 0xd4, 0x09, 0x94, 0x49, 0x5d, 0xbe, 0xbd, 0xae, 0xd9, 0xd5, 0xdc,
+            0x02, 0x0d, 0x75, 0x28, 0x19, 0x26, 0x09, 0xed, 0xe3, 0x31,
+        ];
+        const LEAF_B_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvjCCAWSgAwIBAgIUcYZYxMM/gxHbC6t+UK5N3S8ysjowCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQjAgFw0yNjEyMjYwMTI4MjBa\n\
+GA8yMTI2MTIwMjAxMjgyMFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEusyzjpGIAn02qaH+Vp/ZclMf4clfI3Xp+25YCFKC\n\
+3IdZLQjWAUOkaBelsKTt4VLU5eMw0BljtPe7sLscFe5j4qOBhzCBhDAMBgNVHRMB\n\
+Af8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM\n\
+MAoGCCsGAQUFBwMBMB0GA1UdDgQWBBQ+MKE9nhkz2ct5ZIg2vNveJQhDxTAfBgNV\n\
+HSMEGDAWgBSIKn9CVs1XxbjU2B007wpZGgnq2zAKBggqhkjOPQQDAgNIADBFAiEA\n\
+hWrKf0afpRv0O3WZeiAxIa2sFLBMhjxY5KB2Q2ogkCsCIB8SuofN+tCTD8A/k+Re\n\
+tc4CZDxS35CwvMkjMtRYZeNt\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_B_KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+            0x01, 0x01, 0x04, 0x20, 0x04, 0x59, 0x2f, 0xad, 0xea, 0x75, 0xd1, 0xc5, 0x61, 0x36, 0x86, 0xe7,
+            0x97, 0xf4, 0xef, 0x2a, 0x1c, 0xa2, 0xf6, 0xbe, 0x45, 0x4b, 0x4d, 0xcc, 0x81, 0x57, 0x5f, 0xf4,
+            0x37, 0x8e, 0x77, 0xce, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xba, 0xcc, 0xb3, 0x8e, 0x91, 0x88,
+            0x02, 0x7d, 0x36, 0xa9, 0xa1, 0xfe, 0x56, 0x9f, 0xd9, 0x72, 0x53, 0x1f, 0xe1, 0xc9, 0x5f, 0x23,
+            0x75, 0xe9, 0xfb, 0x6e, 0x58, 0x08, 0x52, 0x82, 0xdc, 0x87, 0x59, 0x2d, 0x08, 0xd6, 0x01, 0x43,
+            0xa4, 0x68, 0x17, 0xa5, 0xb0, 0xa4, 0xed, 0xe1, 0x52, 0xd4, 0xe5, 0xe3, 0x30, 0xd0, 0x19, 0x63,
+            0xb4, 0xf7, 0xbb, 0xb0, 0xbb, 0x1c, 0x15, 0xee, 0x63, 0xe2,
+        ];
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        async fn spawn_tls_ok_server(cert_pem: &str, key_der: &[u8]) -> (u16, Arc<AtomicUsize>) {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .map(|c| c.unwrap())
+                .collect();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
+            let server_cfg = Arc::new(
+                rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut tcp, _)) = listener.accept().await else { break };
+                    let cfg = server_cfg.clone();
+                    let hits_srv = hits_srv.clone();
+                    tokio::spawn(async move {
+                        let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+                        let mut raw = [0u8; 4096];
+                        let mut out = Vec::new();
+                        let mut app = [0u8; 4096];
+                        let mut replied = false;
+                        loop {
+                            while conn.wants_write() {
+                                out.clear();
+                                if conn.write_tls(&mut out).is_err() || out.is_empty() {
+                                    break;
+                                }
+                                if tcp.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if replied {
+                                return;
+                            }
+                            let Ok(n) = tcp.read(&mut raw).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            let mut slice = &raw[..n];
+                            while !slice.is_empty() {
+                                if conn.read_tls(&mut slice).is_err() || conn.process_new_packets().is_err() {
+                                    return;
+                                }
+                            }
+                            if let Ok(m) = std::io::Read::read(&mut conn.reader(), &mut app) {
+                                if m > 0 {
+                                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let _ = std::io::Write::write_all(
+                                        &mut conn.writer(),
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                    );
+                                    conn.send_close_notify();
+                                    replied = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, hits)
+        }
+
+        let (good_port, good_hits) = spawn_tls_ok_server(LEAF_A_PEM, LEAF_A_KEY_DER).await;
+        let (bad_port, bad_hits) = spawn_tls_ok_server(LEAF_B_PEM, LEAF_B_KEY_DER).await;
+
+        let ca_pems = vec![CA_A_PEM.as_bytes().to_vec()];
+        let short_client = build_pooled_client(&ca_pems, POOLED_READ_TIMEOUT).unwrap();
+        let long_client = build_pooled_client(&ca_pems, POOLED_LONG_READ_TIMEOUT).unwrap();
+
+        // Both clients trust the pinned CA.
+        for (label, client) in [("short", &short_client), ("long", &long_client)] {
+            let r = client.get(format!("https://127.0.0.1:{}/ok", good_port)).send().await
+                .unwrap_or_else(|e| panic!("{label} client should trust pinned CA: {e}"));
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "{label}");
+            assert_eq!(r.text().await.unwrap(), "ok", "{label}");
+        }
+        assert_eq!(good_hits.load(Ordering::SeqCst), 2);
+
+        // Both clients refuse a wrong certificate before any HTTP request is sent.
+        for (label, client) in [("short", &short_client), ("long", &long_client)] {
+            let err = client.get(format!("https://127.0.0.1:{}/ok", bad_port)).send().await.unwrap_err();
+            assert!(err.is_connect() || err.is_request(), "{label}: expected TLS/connect error, got {err}");
+        }
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 0, "wrong certificate must be refused before HTTP write");
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_unsent_post_retries_once_and_reproves_server_before_sending_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let proof_nonces: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let proof_nonces_srv = proof_nonces.clone();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = post_hits.clone();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+        let fail_second_proof = Arc::new(AtomicBool::new(false));
+        let fail_second_proof_srv = fail_second_proof.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let proof_nonces_srv = proof_nonces_srv.clone();
+                let post_hits_srv = post_hits_srv.clone();
+                let token_hits_srv = token_hits_srv.clone();
+                let fail_second_proof_srv = fail_second_proof_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n]);
+                    let Some(after_prefix) = first.strip_prefix("GET /__vibesquad/local-proof?c=") else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    };
+                    let nonce = after_prefix.split([' ', '&', '\r', '\n']).next().unwrap_or("").to_string();
+                    let proof_num = {
+                        let mut v = proof_nonces_srv.lock().unwrap();
+                        v.push(nonce.clone());
+                        v.len()
+                    };
+                    let proof: String = if fail_second_proof_srv.load(Ordering::SeqCst) && proof_num >= 2 {
+                        "00".repeat(32)
+                    } else {
+                        local_proof::local_proof(TEST_TOKEN, &nonce, port)
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect()
+                    };
+                    let body = format!("{{\"proof\":\"{}\",\"port\":{}}}", proof, port);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut req_buf = Vec::new();
+                    loop {
+                        let Ok(m) = s.read(&mut buf).await else { return };
+                        if m == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&buf[..m]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                    if head.contains(&format!("{}: {}", LOCAL_TOKEN_HEADER, TEST_TOKEN)) {
+                        token_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let state = local_token_state(&addr.to_string());
+        state.config.write().unwrap().server_mode = "local".into();
+        // 1. Force hyper's conn task to drop before try_send_request on attempt 1 -> unsent POST recovered -> retried once, re-proved with a fresh nonce.
+        state.test_drop_hyper_conn_once.store(true, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "unsent POST must retry once and succeed");
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1, "POST must arrive on the server exactly once");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1, "token must be sent on the proven retry socket");
+        {
+            let nonces = proof_nonces.lock().unwrap();
+            assert_eq!(nonces.len(), 2, "retry must re-prove the server before sending the token: {nonces:?}");
+            assert_ne!(nonces[0], nonces[1], "each proof challenge must use a fresh nonce");
+        }
+
+        // 2. If the retry hits a listener that fails the proof check, fail closed and never send the token.
+        proof_nonces.lock().unwrap().clear();
+        post_hits.store(0, Ordering::SeqCst);
+        token_hits.store(0, Ordering::SeqCst);
+        fail_second_proof.store(true, Ordering::SeqCst);
+        state.test_drop_hyper_conn_once.store(true, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":2}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "failed proof on retry must fail closed");
+        assert_eq!(proof_nonces.lock().unwrap().len(), 2, "both attempts must have challenged the listener");
+        assert_eq!(post_hits.load(Ordering::SeqCst), 0, "POST must not be sent after failed proof");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 0, "token must never be sent after failed proof");
+
+        let _ = fs::remove_file(&state.local_token_file);
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
+    }
+
+    #[test]
     fn pages_guard_against_reload_loops() {
         let cfg = DesktopConfig::default();
         for html in [ui_pages::render_reconnecting_page(&cfg, ""), ui_pages::render_unreachable_page(&cfg, "")] {
@@ -4194,6 +5765,8 @@ mod tests {
                 needs_count: AtomicUsize::new(0),
                 local_port: AtomicUsize::new(0),
                 http_client: RwLock::new(base.client()),
+                http_client_long: RwLock::new(base.long_client()),
+                pooled_read_timeout: base.pooled_read_timeout,
                 ws_tls_connector: RwLock::new(base.ws_connector()),
                 app_handle: RwLock::new(None),
                 tray_needs_item: RwLock::new(None),
@@ -4208,6 +5781,7 @@ mod tests {
                 desktop_key: random_hex_key(),
                 require_desktop_key: AtomicBool::new(true),
                 local_token_file: dir.join("local-token"),
+                test_drop_hyper_conn_once: AtomicBool::new(false),
             };
             Arc::new(st)
         };
@@ -4520,5 +6094,39 @@ nG0dzSgf1FU=
         let u = url::Url::parse(&link).unwrap();
         let fp = u.query_pairs().find(|(k, _)| k == "fp").map(|(_, v)| v.into_owned()).unwrap();
         assert_eq!(normalize_ca_fp(&fp).as_deref(), Some(CA_FP));
+    }
+}
+
+#[cfg(test)]
+mod try_frame_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn try_frame_asset_matcher_allows_only_get_head_with_valid_token() {
+        let tok = "abcdefghijklmnopqrstuvwxyz012345";
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/")));
+        assert!(is_try_frame_asset(&Method::HEAD, &format!("/__vibesquad/try-frame/{tok}/assets/app.js")));
+        assert!(!is_try_frame_asset(&Method::POST, &format!("/__vibesquad/try-frame/{tok}/")));
+        assert!(!is_try_frame_asset(&Method::POST, "/__vibesquad/try-frame"));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame"));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame/short/"));
+        assert!(!is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}\\evil")));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-builds"));
+    }
+
+    #[test]
+    fn try_frame_local_check_allows_null_origin_and_blocks_foreign_origin() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "127.0.0.1:41234".parse().unwrap());
+        h.insert("origin", "null".parse().unwrap());
+        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_ok());
+
+        h.insert("origin", "https://evil.example".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_err());
+
+        h.insert("origin", "null".parse().unwrap());
+        h.insert("host", "evil.example:41234".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_err());
     }
 }

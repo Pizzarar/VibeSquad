@@ -94,7 +94,7 @@ test("Try loop: pick work, build it, mark a scrolled spot, and come back to it i
     await monitor.getByRole("heading", { name: "Pick something to try" }).waitFor();
     await page.screenshot({ path: join(shotsDir, "loop-1-pick.png") });
     await monitor.getByRole("button", { name: "Try Slower roach" }).click();
-    await monitor.getByText("Building now.", { exact: false }).waitFor();
+    await monitor.getByText("Building… usually about 30 seconds", { exact: false }).waitFor();
     await app1.getByText("wind-up 400ms").waitFor();
     await page.waitForFunction(() => document.body.innerText.includes("Holds still while you mark"));
 

@@ -523,3 +523,31 @@ test('idea-3717: gitMerges reads origin/master ahead of stale local master and m
   const merges = gitMerges(repo);
   assert.deepEqual(merges.map((m) => m.branch), ['bug-slug-fix', 'unit-side-a']);
 });
+
+test('w18-followups L1: parseMergeBranch recognizes <name> + <sha> into master, @lane-first, leading tags, and Merge commit', () => {
+  // <name> + <sha> into master (and <name> <sha> into master / target)
+  assert.equal(parseMergeBranch('Merge desk-shellv2-rail-chat + 5b168b31 into master (@desk fix)'), 'desk-shellv2-rail-chat');
+  assert.equal(parseMergeBranch('Merge desk-shellv2-rail-chat 5b168b31 into master (@desk fix)'), 'desk-shellv2-rail-chat');
+  assert.equal(parseMergeBranch('Merge mod-3109-merge 8d0681cf into hub49-landing (@model-agnostic-ops)'), 'mod-3109-merge');
+  assert.equal(parseMergeBranch('Merge conf-mark-interrupted into hub49-landing (@conference)'), 'conf-mark-interrupted');
+
+  // @lane-first formats
+  assert.equal(parseMergeBranch('Merge @desk R4 (desk-r4-merge): Captured vs Authorized lane stage view'), 'desk-r4-merge');
+  assert.equal(parseMergeBranch('Merge @desk WF1 W3d (desk-w3d-return-held): return-held M1 fix'), 'desk-w3d-return-held');
+  assert.equal(parseMergeBranch('Merge @studio-scheduler studio-scheduler-wf1-accept: --keep-dir'), 'studio-scheduler-wf1-accept');
+
+  // Leading tag formats ([...] and (@...))
+  assert.equal(parseMergeBranch("[solid] Merge branch 'unit-x'"), 'unit-x');
+  assert.equal(parseMergeBranch('[batch-3] Merge unit-foo: bar'), 'unit-foo');
+  assert.equal(parseMergeBranch('(@usa usa-108) Merge usa-108-drift-deepseek-fast (idea-2599)'), 'usa-108-drift-deepseek-fast');
+  assert.equal(parseMergeBranch("[solid] Merge branch 'master' into unit-x"), null);
+
+  // Merge commit ...
+  assert.equal(parseMergeBranch("Merge commit 'd7bc9004' into hub48-landing"), 'd7bc9004');
+  assert.equal(parseMergeBranch("Merge commit '62687c630df00500f80a2f9a8ed9f866635c67c7' into hub-merge-rel-p2"), '62687c630df00500f80a2f9a8ed9f866635c67c7');
+  assert.equal(parseMergeBranch('Merge commit d7bc9004 into master'), 'd7bc9004');
+
+  // Back-merges still excluded
+  assert.equal(parseMergeBranch('Merge origin/master ff9152520 into hub58-land-d: batch 2 base'), null);
+  assert.equal(parseMergeBranch('Merge master into unit-a'), null);
+});

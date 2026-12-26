@@ -776,7 +776,7 @@ export function shellScript(ws) {
   return script;
 }
 
-export function findViolation(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, gitEnv = null, commitsOnly = false } = {}) {
+export function findViolation(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, gitEnv = null, commitsOnly = false, exemptScratch = false, scratchRoots } = {}) {
   const src = String(command ?? '');
   if (depth > 4 || !/git/i.test(src)) return null;
   // Pass 1 collects literal `NAME=value` assignment statements, so pass 2 can expand `D=/x; cd $D` (approximation: the
@@ -806,7 +806,7 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
   // GIT_DIR / GIT_WORK_TREE every git here sees: inherited from the agent's env (the hook's own env), or handed down by the
   // caller (bash -c / eval / xargs / $(...) bodies get the env their shell had), then `export`/`unset` along the line.
   const exported = gitEnv ? { ...gitEnv } : gitEnvOf(env);
-  const nested = (body, at, e) => findViolation(body, { cwd: at === UNKNOWN ? null : at, env, powershell, depth: depth + 1, gitEnv: gitEnvOf(e), commitsOnly });
+  const nested = (body, at, e) => findViolation(body, { cwd: at === UNKNOWN ? null : at, env, powershell, depth: depth + 1, gitEnv: gitEnvOf(e), commitsOnly, exemptScratch, scratchRoots });
   const stack = []; // open `( ... )` subshells ({ kind: 'sub', dir }) and `case ... esac` ({ kind: 'case' }): a case pattern's `)` closes nothing
   const dirStack = [];
   let prevOp = null;
@@ -883,6 +883,7 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
       };
       const { label, g } = classifyGit(ws.slice(1), segDir, gitEnv, { appended, lookup });
       const v = commitsOnly ? mainCommitViolation(label, g) : label && judgeGit(label, g);
+      if (exemptScratch && v?.root && isScratchRepo(v.root, env, scratchRoots)) { endSeg(); continue; }
       if (v) return v;
     }
     endSeg();
@@ -1235,12 +1236,12 @@ export function readOnlyGitRefusalText(label) {
 }
 
 /** Pure hook decision: refusal text for a worker's Bash/PowerShell call, else null. */
-export function gitGuardDecision(input, { env = process.env } = {}) {
+export function gitGuardDecision(input, { env = process.env, exemptScratch = true, scratchRoots } = {}) {
   const tool = input?.tool_name;
   if (tool !== 'Bash' && tool !== 'PowerShell') return null;
   const command = input?.tool_input?.command;
   if (typeof command !== 'string' || !/git/i.test(command)) return null;
-  const v = findViolation(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' });
+  const v = findViolation(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell', exemptScratch, scratchRoots });
   return v ? gitGuardRefusalText(v) : null;
 }
 

@@ -1,10 +1,10 @@
 // Only an active owner waiver can count a same-family Review route as
 // capacity for a new writer. Never count ordinary cross-line/self recovery.
-import { canonicalFamily, familyOfProviderModel, HOSTED_POOLS, REVIEW_FAMILY_IDS, reviewModelRequiresTierA } from "./provider-registry.mjs";
+import { canonicalFamily, capBlocksModel, familyOfProviderModel, HOSTED_POOLS, isModelCap, REVIEW_FAMILY_IDS, reviewModelRequiresTierA } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { loadRoles } from "./profiles-v2.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { poolQuota, readCappedProviders, readRoutingModes } from "./provider-failover.mjs";
+import { isModelCapUsage, poolQuota, readCappedProviders, readRoutingModes } from "./provider-failover.mjs";
 import { REVIEWABLE_ROLES, reviewRuleFor, selfReviewCapable } from "./review-rule.mjs";
 import { loadTierLadder, normalizeStakes, routeProviderFamily, stakesTier, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { ROLE_TABLE } from "./role-route.mjs";
@@ -42,8 +42,17 @@ function candidatesAt(role, def, tier, stakes, state, writers) {
   const chain = def.providers ?? [];
   const pools = new Set(review ? reviewRuleFor(writers, { chain, ladder, routeOf: routeProviderFamily }).order : chain);
   const results = [];
+  const modelCaps = [
+    ...Object.keys(caps).filter(isModelCap),
+    ...(Array.isArray(usage) ? usage.filter(isModelCapUsage).map((e) => e.id) : []),
+  ];
+  const modelCapped = (model, pool) => Boolean(model && modelCaps.some((cap) => capBlocksModel(cap, model, pool)));
   for (const pool of pools) {
-    const choices = roleRungs(pool, tier, role, ladder[pool]?.[tier], { routingModes, writers });
+    const choices = roleRungs(pool, tier, role, ladder[pool]?.[tier], {
+      routingModes,
+      writers,
+      selectModel: (model) => (modelCapped(model, pool) ? null : model),
+    });
     if (!choices.length) continue;
     // resolveRoute inserts hosted rungs only for a surviving direct route.
     for (const [id, host] of HOSTED_POOLS) if (host.direct === pool) pools.add(id);

@@ -117,8 +117,9 @@ test("fu2-4: explicit model/effort on a route that walked past capped agy-claude
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile, VIBESQUAD_PROFILES_PATH: join(vsHome, "profiles.json"), VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped.json") });
   const before = new Map();
+  const liveNow = Date.now();
   const stop = createPlugin({ startWatcher: false, cappedProviders: { "antigravity-cli": true }, setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
-    usageProviders: usageFromLimits([{ provider: "antigravity-cli/claude-gpt", window: "5h", usedPct: 90, resetsAt: new Date(NOW + 3 * 3600_000).toISOString(), source: "provider", at: new Date(NOW - MIN).toISOString(), checkedAt: new Date(NOW - MIN).toISOString() }], { now: NOW }) })({
+    usageProviders: usageFromLimits([{ provider: "antigravity-cli/claude-gpt", window: "5h", usedPct: 90, resetsAt: new Date(liveNow + 3 * 3600_000).toISOString(), source: "provider", at: new Date(liveNow - MIN).toISOString(), checkedAt: new Date(liveNow - MIN).toISOString() }], { now: liveNow }) })({
     before: (n, f) => (before.set(n, f), () => {}), on: () => () => {} });
   try {
     // Planner walks past agy-claude. Implement pins a caller's explicit Claude model directly.

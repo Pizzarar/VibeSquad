@@ -63,7 +63,7 @@ export const FAILOVER_FROM_LABEL: string;
 /** 12-22 owner Lead 5.6 default: currentShippedLeadModel, plus Opus 5.6 for the stock Lead - Claude row while 5.6 is active and advertised. */
 export function currentLeadModel(
   profile: { name?: string; role?: string; provider?: string; model?: string; modeId?: string; thinkingOptionId?: string } | undefined,
-  opts?: { profilesPath?: string },
+  opts?: { profilesPath?: string; caps?: string[]; ignoreDiskCaps?: boolean; cappedProviders?: any; cappedProvidersPath?: string; usageList?: any[]; usageProviders?: any[] },
 ): string;
 
 export function loadTeamsConfig(rootDir?: string): any;

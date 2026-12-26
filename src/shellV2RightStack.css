@@ -448,7 +448,7 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 }
 .shell-v2-right-chat-decision > h3, .shell-v2-right-decision[data-folded] > h3 { margin: 0; }
 .shell-v2-right-chat-decision > h3 { padding: 8px; }
-.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .boring-decision-grant, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-reply-chat, .shell-v2-right-error, .decision-card) { display: none; }
+.shell-v2-right-decision[data-folded] > :is(.shell-v2-right-reason, .shell-v2-right-actions, .shell-v2-right-reply, .shell-v2-right-reply-chat, .shell-v2-right-error, .decision-card) { display: none; }
 .shell-v2-right-chat-decision .dc-summary { display: none; }
 .shell-v2-right-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 

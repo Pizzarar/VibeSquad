@@ -1907,14 +1907,11 @@ test("idea-3116/3117: opencode-go Review routes kimi-k3.1-pro and minimax-m3 wit
   assert.equal(attestedModelMatches("claude-opus-5-5", "claude-opus-5-5", "claude", { attestedEffort: "high", actualEffort: "medium", session: true, tierA: true }), false);
 });
 
-test("idea-3172: an owner grant:<id> ref never authorizes a Review provider/model pin and is not consumed by it", async t => {
-  const { mintGrant, liveGrant } = await import("../server/review-override-grants.mjs");
+test("idea-3172: a non-ISO grant:<id> ref never authorizes a Review provider/model pin", async t => {
   const { spawn, posts, setPaseo } = rig(t);
   setPaseo(roster(hubAgent, implementer));
-  const { grant } = mintGrant({ team, lane, caller: worker.id, cardId: "ny-00000000000000000009" });
-  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: `grant:${grant.id}` }), refused);
+  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: "grant:0123456789abcdef0123456789abcdef" }), refused);
   assert.equal(posts.length, 0);
-  assert.ok(liveGrant(`grant:${grant.id}`), "not consumed");
 });
 
 test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, removed/ambiguous fail-closed", async t => {
@@ -2316,6 +2313,6 @@ test("idea-3666: override records canonicalize lane at issue and never rebind on
     matchReviewOverrideAuth(issued, { caller: "rn-3666", lane: "bug-chaser", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange }),
     "caller",
   );
-  // Issuing with raw @code without canonicalizeLane is refused.
-  assert.throws(() => formatReviewOverrideAuth({ caller: "rn-3666", lane: "@bug" }), /invalid lane id/);
+  // Issuing with raw @code without canonicalizeLane is refused with clear guidance.
+  assert.throws(() => formatReviewOverrideAuth({ caller: "rn-3666", lane: "@bug" }), /invalid lane id.*raw @code.*canonical lane id/);
 });

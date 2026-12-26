@@ -2,18 +2,18 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
-  listRepoWorktrees, liveAgentCwds, liveAgentIds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees, worktreeInUse,
+  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepLiveAgentIds, sweepMergedWorktrees, worktreeInUse,
 } from "./team-worktrees.mjs";
-import { assertManagedScratchPath, LOCAL_HOST, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
+import { assertManagedScratchPath, LOCAL_HOST, recheckScratchRecordForRemoval, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 
 function rosterSnapshot(readRoster) {
   try {
     const agents = readRoster({ requireComplete: true });
     const live = liveAgentCwds(agents);
-    const liveIds = liveAgentIds(agents);
+    const liveIds = sweepLiveAgentIds(agents);
     const hold = holdAgentCwds(agents);
-    // idea-3484: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch keeps `live`.
+    // idea-3484 + idea-3793: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch cwd holds keep `live`, while scratch holder IDs use sweepLiveAgentIds.
     const sweepLive = sweepLiveAgentCwds(agents);
     if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, liveIds, hold, sweepLive };
   } catch {}
@@ -116,7 +116,8 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
         return true;
       },
       guardRemoval(row, rec, remove) {
-        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)], alsoHoldAgentIds: scratchHolderIds(rec) });
+        const knownHolderIds = scratchHolderIds(rec);
+        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)], alsoHoldAgentIds: knownHolderIds });
         if (guard.reason) return { action: "kept", reason: guard.reason };
         try {
           const target = approvedPaths.get(row.path);
@@ -124,6 +125,11 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
           if (identity?.key !== target.identity || row.head !== target.head) {
             return { action: "kept", reason: "target-changed" };
           }
+          const recReason = recheckScratchRecordForRemoval(rec, {
+            knownHolderIds,
+            readLiveIds: () => rosterSnapshot(readRoster).liveIds,
+          });
+          if (recReason) return { action: "kept", reason: recReason };
           return remove();
         } finally {
           guard.release();

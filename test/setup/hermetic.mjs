@@ -9,12 +9,12 @@
 //  - VIBESQUAD_RUNTIME_DIR is an empty temp dir: runtimeDir() prefers it, and a test that synced with the live one would prune
 //    and overwrite the running install.
 // Tests that need their own home still set VIBESQUAD_HOME; process.env is per test file (one process each). Spawned children inherit.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import "../helpers/default-test-isolation.mjs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { hermeticizeEnv, TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
+import { TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
 
-hermeticizeEnv(process.env);
 // idea-2153: the overnight quiet-hours spawn gate is clock-driven; the suite runs it off (test/quiet-hours.test.mjs turns it back on).
 process.env.VS_QUIET_HOURS = "off";
 // idea-977: one scratch dir per test run (under `node --test --import` the parent runner creates it and every file inherits it, so it
@@ -29,7 +29,9 @@ if (scratch) {
   else process.env.TMPDIR = scratch;
   // idea-3632: stop git (and gitDirsFs) from walking out of this run's scratch dir into a stray .git in a shared temp root.
   const ceil = String(process.env.GIT_CEILING_DIRECTORIES || "").split(delimiter).filter(Boolean);
-  if (!ceil.includes(scratch)) ceil.push(scratch);
+  for (const p of [scratch, (() => { try { return realpathSync(scratch); } catch { return null; } })()]) {
+    if (p && !ceil.includes(p)) ceil.push(p);
+  }
   process.env.GIT_CEILING_DIRECTORIES = ceil.join(delimiter);
 }
 const home = mkdtempSync(join(tmpdir(), "vs-test-home-"));

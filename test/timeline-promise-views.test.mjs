@@ -6,6 +6,8 @@ import {
   cleanChangeTitle,
   countDonePieces,
   countReadyParts,
+  countWorkingAgents,
+  countWorkingParts,
   defaultSelectedPartId,
   DONUT_LIST_THRESHOLD,
   donutUsesListLabels,
@@ -20,11 +22,19 @@ import {
   partAccessibleLabel,
   partDoneShare,
   pieceEvidenceLabel,
+  PROMISE_SORT_KEY,
+  PROMISE_SORT_OPTIONS,
   PROMISE_VIEW_KEY,
+  promiseCompletionRatio,
   promiseGroupsWithParts,
+  promiseLastChangedMs,
+  promiseSummaryLine,
+  readPromiseSortMode,
   readPromiseViewMode,
   safePartImageUrl,
+  sortPromises,
   workerNamesText,
+  writePromiseSortMode,
   writePromiseViewMode,
 } from "../src/timelinePromiseLogic.ts";
 
@@ -223,6 +233,21 @@ test("promiseGroupsWithParts preserves order and buckets orphans into Other", ()
 });
 
 test("buildDonutSlices handles zero, one, and 40+ parts and switches to list labels past threshold", () => {
+  const angleDiff = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+  const assertArc = (path, { cx, cy, rInner, rOuter, startAngle, endAngle, expectedLargeArc }, label) => {
+    const m = /^M ([-\d.]+) ([-\d.]+) A ([-\d.]+) ([-\d.]+) 0 ([01]) 1 ([-\d.]+) ([-\d.]+) L ([-\d.]+) ([-\d.]+) A ([-\d.]+) ([-\d.]+) 0 ([01]) 0 ([-\d.]+) ([-\d.]+) Z$/.exec(path);
+    assert.ok(m, `${label}: unexpected arc path: ${path}`);
+    const [, x0, y0, rxOut, ryOut, largeOut, x1, y1, , , rxIn, ryIn, largeIn] = m.map(Number);
+    assert.equal(rxOut, rOuter, `${label}: outer rx`);
+    assert.equal(ryOut, rOuter, `${label}: outer ry`);
+    assert.equal(rxIn, rInner, `${label}: inner rx`);
+    assert.equal(ryIn, rInner, `${label}: inner ry`);
+    assert.equal(largeOut, expectedLargeArc, `${label}: outer largeArc`);
+    assert.equal(largeIn, expectedLargeArc, `${label}: inner largeArc`);
+    assert.ok(angleDiff(Math.atan2(y0 - cy, x0 - cx), startAngle) < 0.002, `${label}: start point angle`);
+    assert.ok(angleDiff(Math.atan2(y1 - cy, x1 - cx), endAngle) < 0.002, `${label}: end point angle`);
+  };
+
   const zero = buildDonutSlices([], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.deepEqual(zero, []);
 
@@ -233,12 +258,21 @@ test("buildDonutSlices handles zero, one, and 40+ parts and switches to list lab
   const slices = buildDonutSlices(parts, { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.equal(slices.length, 2);
   assert.equal(slices[0].fillPath, "");
-  assert.match(slices[0].outerPath, /^M /);
-  assert.match(slices[1].fillPath, /^M /);
+  assert.equal(slices[1].fillPath, slices[1].outerPath);
+  const twoSweep = Math.PI - 0.045;
+  for (const [i, s] of slices.entries()) {
+    assert.ok(Math.abs((s.endAngle - s.startAngle) - twoSweep) < 1e-9, `slice ${i} sweep`);
+    assert.ok(Math.abs(s.midAngle - (s.startAngle + s.endAngle) / 2) < 1e-9, `slice ${i} midAngle`);
+    assertArc(s.outerPath, { cx: 300, cy: 250, rInner: 80, rOuter: 150, startAngle: s.startAngle, endAngle: s.endAngle, expectedLargeArc: 0 }, `slice ${i}`);
+  }
+  assert.ok(Math.abs((slices[1].startAngle - slices[0].endAngle) - 0.045) < 1e-9, "gap between 2 slices");
+  assert.ok(Math.abs(((slices[1].endAngle - slices[0].startAngle) + 0.045) - Math.PI * 2) < 1e-9, "total span of 2 slices");
 
   const single = buildDonutSlices([parts[1]], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.equal(single.length, 1);
-  assert.match(single[0].outerPath, /A 150 150 0 1 1/);
+  assert.ok(Math.abs(single[0].startAngle - (-Math.PI / 2)) < 1e-9);
+  assert.ok(Math.abs((single[0].endAngle - single[0].startAngle) - Math.PI * 2) < 1e-9);
+  assertArc(single[0].outerPath, { cx: 300, cy: 250, rInner: 80, rOuter: 150, startAngle: single[0].startAngle, endAngle: single[0].endAngle - 0.0001, expectedLargeArc: 1 }, "single slice");
 
   const many = Array.from({ length: 42 }, (_, i) => ({
     id: `p-${i}`,
@@ -249,9 +283,20 @@ test("buildDonutSlices handles zero, one, and 40+ parts and switches to list lab
     ready: i % 2 === 0,
     working: [],
   }));
-  const manySlices = buildDonutSlices(many, { cx: 350, cy: 250, rInner: 94, rOuter: 172, labelRadius: 202, gapRad: 0.025 });
+  const manyGap = 0.025;
+  const manySlices = buildDonutSlices(many, { cx: 350, cy: 250, rInner: 94, rOuter: 172, labelRadius: 202, gapRad: manyGap });
   assert.equal(manySlices.length, 42);
-  assert.ok(manySlices.every((s) => s.outerPath.startsWith("M ")));
+  const expectedSweep = (Math.PI * 2) / 42 - manyGap;
+  for (let i = 0; i < manySlices.length; i += 1) {
+    const s = manySlices[i];
+    assert.ok(s.endAngle > s.startAngle, `many[${i}] positive sweep`);
+    assert.ok(Math.abs((s.endAngle - s.startAngle) - expectedSweep) < 1e-9, `many[${i}] expected sweep`);
+    assertArc(s.outerPath, { cx: 350, cy: 250, rInner: 94, rOuter: 172, startAngle: s.startAngle, endAngle: s.endAngle, expectedLargeArc: 0 }, `many[${i}]`);
+    if (i > 0) {
+      assert.ok(Math.abs((s.startAngle - manySlices[i - 1].endAngle) - manyGap) < 1e-9, `many[${i}] gap`);
+    }
+  }
+  assert.ok(Math.abs(((manySlices[41].endAngle - manySlices[0].startAngle) + manyGap) - Math.PI * 2) < 1e-9, "many total span");
   assert.equal(donutUsesListLabels(15), false);
   assert.equal(donutUsesListLabels(DONUT_LIST_THRESHOLD), false);
   assert.equal(donutUsesListLabels(42), true);
@@ -424,4 +469,166 @@ test("Eastern time, change title stripping, and piece evidence wording helpers",
   assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", at: "bad-date" } }, nowMs), "Marked done, no record of when");
 
   assert.match(partAccessibleLabel(sampleParts()[0], true), /could not load who is working/i);
+});
+
+test("promise sort storage defaults to order and remembers valid choices", () => {
+  const store = makeMemoryStorage();
+  assert.equal(readPromiseSortMode(store), "order");
+  for (const opt of PROMISE_SORT_OPTIONS) {
+    writePromiseSortMode(store, opt.id);
+    assert.equal(readPromiseSortMode(store), opt.id);
+    assert.equal(store.raw.get(PROMISE_SORT_KEY), opt.id);
+  }
+  store.setItem(PROMISE_SORT_KEY, "invalid-sort");
+  assert.equal(readPromiseSortMode(store), "order");
+  assert.equal(readPromiseSortMode(null), "order");
+});
+
+test("sortPromises handles order, closest, recent, working, ties, missing dates, and empty parts", () => {
+  const mkPart = (id, ready, workingCount = 0, lastChangeAt = null, evidenceAt = null) => ({
+    id,
+    title: `Part ${id}`,
+    groupId: "g",
+    image: null,
+    ready,
+    working: Array.from({ length: workingCount }, (_, i) => ({ agentId: `${id}-w${i}`, title: `W${i}` })),
+    ...(lastChangeAt ? { lastChange: { at: lastChangeAt, commit: "abc", title: "change" } } : {}),
+    pieces: [
+      {
+        id: `${id}-pc1`,
+        text: "Piece",
+        done: ready,
+        ...(evidenceAt ? { evidence: { kind: "merge", at: evidenceAt, commit: "def" } } : {}),
+      },
+    ],
+  });
+
+  const list = [
+    {
+      id: "p-empty",
+      title: "Empty",
+      detail: "",
+      order: 1,
+      updatedAt: "",
+      groups: [],
+      parts: [],
+    },
+    {
+      id: "p-half-old",
+      title: "Half old",
+      detail: "",
+      order: 3,
+      updatedAt: "2026-12-20T10:00:00Z",
+      groups: [],
+      parts: [mkPart("a1", true), mkPart("a2", false, 1)],
+    },
+    {
+      id: "p-half-tie-earlier",
+      title: "Half tie earlier",
+      detail: "",
+      order: 2,
+      updatedAt: "not-a-date",
+      groups: [],
+      parts: [
+        mkPart("b1", true, 0, null, "2026-12-25T15:00:00Z"),
+        mkPart("b2", false, 1),
+      ],
+    },
+    {
+      id: "p-mostly-done",
+      title: "Mostly done",
+      detail: "",
+      order: 4,
+      updatedAt: "2026-12-22T00:00:00Z",
+      groups: [],
+      parts: [
+        mkPart("c1", true, 0, "2026-12-24T12:00:00Z"),
+        mkPart("c2", true),
+        mkPart("c3", true),
+        mkPart("c4", false, 2),
+      ],
+    },
+    {
+      id: "p-busy",
+      title: "Busy",
+      detail: "",
+      order: 5,
+      updatedAt: "2026-12-24T12:00:00Z",
+      groups: [],
+      parts: [
+        mkPart("d1", false, 1),
+        mkPart("d2", false, 1),
+        mkPart("d3", false, 1),
+      ],
+    },
+    {
+      id: "p-nodate",
+      title: "No date",
+      detail: "",
+      order: 0,
+      updatedAt: "   ",
+      groups: [],
+      parts: [mkPart("e1", false)],
+    },
+  ];
+
+  const origIds = list.map((p) => p.id);
+
+  // Helpers
+  assert.equal(countWorkingParts(list[4].parts), 3);
+  assert.equal(countWorkingAgents(list[3].parts), 2);
+  assert.equal(promiseCompletionRatio(list[0].parts), -1);
+  assert.equal(promiseCompletionRatio(list[3].parts), 0.75);
+  assert.equal(promiseLastChangedMs(list[0]), null);
+  assert.equal(promiseLastChangedMs(list[5]), null);
+  assert.equal(promiseLastChangedMs(list[2]), Date.parse("2026-12-25T15:00:00Z"));
+  assert.equal(promiseLastChangedMs(list[3]), Date.parse("2026-12-24T12:00:00Z"));
+
+  // Our order
+  assert.deepEqual(
+    sortPromises(list, "order").map((p) => p.id),
+    ["p-nodate", "p-empty", "p-half-tie-earlier", "p-half-old", "p-mostly-done", "p-busy"],
+  );
+
+  // Closest to done (empty last; 0.5 tie falls back to order: 2 before 3; 0 before -1)
+  assert.deepEqual(
+    sortPromises(list, "closest").map((p) => p.id),
+    ["p-mostly-done", "p-half-tie-earlier", "p-half-old", "p-nodate", "p-busy", "p-empty"],
+  );
+
+  // Recently changed (tie at 2026-12-24T12:00:00Z falls back to order 4 before 5; missing/invalid last by order 0 before 1)
+  assert.deepEqual(
+    sortPromises(list, "recent").map((p) => p.id),
+    ["p-half-tie-earlier", "p-mostly-done", "p-busy", "p-half-old", "p-nodate", "p-empty"],
+  );
+
+  // Being worked on (3 parts > 1 part; 1-part ties broken by agents 2 > 1, then order 2 < 3; 0-part ties by order 0 < 1)
+  assert.deepEqual(
+    sortPromises(list, "working").map((p) => p.id),
+    ["p-busy", "p-mostly-done", "p-half-tie-earlier", "p-half-old", "p-nodate", "p-empty"],
+  );
+
+  // Must not mutate input
+  assert.deepEqual(list.map((p) => p.id), origIds);
+});
+
+test("promiseSummaryLine reports accurate short status for every state", () => {
+  const mk = (parts) => ({ parts });
+  const p = (id, title, ready, working = 0) => ({
+    id,
+    title,
+    groupId: "g",
+    image: null,
+    pieces: [],
+    ready,
+    working: Array.from({ length: working }, (_, i) => ({ agentId: `${id}-${i}`, title: `A${i}` })),
+  });
+
+  assert.equal(promiseSummaryLine(mk([])), "No parts listed");
+  assert.equal(promiseSummaryLine(mk([p("a", "A", true), p("b", "B", true)])), "All ready to check");
+  assert.equal(promiseSummaryLine(mk([p("a", "A", false, 1), p("b", "B", false, 1), p("c", "C", false, 1)])), "3 being worked on");
+  assert.equal(promiseSummaryLine(mk([p("a", "A", false, 1), p("b", "B", true)]), true), "Still open: A");
+  assert.equal(promiseSummaryLine(mk([p("a", "Timeline", false), p("b", "Home", true)])), "Still open: Timeline");
+  assert.equal(promiseSummaryLine(mk([p("a", "Alpha", false), p("b", "Beta", false)])), "2 open: Alpha, Beta");
+  assert.equal(promiseSummaryLine(mk([p("a", "Alpha", false), p("b", "Beta", false), p("c", "Gamma", false)])), "3 open: Alpha, Beta…");
 });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import { formatLanCertNotice, lanCertHeading, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -70,6 +70,7 @@ type PairStartResponse = {
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
   lanCertDirectRefused?: boolean | null;
+  lanCertCaMismatch?: boolean | null;
   lanHttpsUrl?: string | null;
   lanCaUrl?: string | null;
   lanDesktopInstallerUrl?: string | null;
@@ -110,6 +111,7 @@ type DevicesResponse = {
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
   lanCertDirectRefused?: boolean | null;
+  lanCertCaMismatch?: boolean | null;
   port: number;
   caHttpUrl: string | null;
   desktopSetupHttpUrl?: string | null;
@@ -149,6 +151,7 @@ export type LanCertMeta = {
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
   lanCertDirectRefused?: boolean | null;
+  lanCertCaMismatch?: boolean | null;
 };
 
 /**
@@ -179,6 +182,7 @@ export function mergeDevicesLanCert({
       lanCertAction: pairLanCert ? (pairLanCert.lanCertAction ?? null) : (prevMeta?.lanCertAction ?? null),
       lanCertNextStep: pairLanCert ? (pairLanCert.lanCertNextStep ?? null) : (prevMeta?.lanCertNextStep ?? null),
       lanCertDirectRefused: pairLanCert ? (pairLanCert.lanCertDirectRefused ?? null) : (prevMeta?.lanCertDirectRefused ?? null),
+      lanCertCaMismatch: pairLanCert ? (pairLanCert.lanCertCaMismatch ?? null) : (prevMeta?.lanCertCaMismatch ?? null),
     };
   }
   const devCovered = devices.lanCertCovered ?? null;
@@ -191,6 +195,7 @@ export function mergeDevicesLanCert({
       lanCertAction: null,
       lanCertNextStep: null,
       lanCertDirectRefused: null,
+      lanCertCaMismatch: null,
     };
   }
   return {
@@ -201,6 +206,7 @@ export function mergeDevicesLanCert({
     lanCertAction: devices.lanCertAction ?? null,
     lanCertNextStep: devices.lanCertNextStep ?? null,
     lanCertDirectRefused: devices.lanCertDirectRefused ?? null,
+    lanCertCaMismatch: devices.lanCertCaMismatch ?? null,
   };
 }
 
@@ -230,6 +236,7 @@ export function resolvePairModalUrls({
     lanCertAction?: LanCertAction | null;
     lanCertNextStep?: string | null;
     lanCertDirectRefused?: boolean | null;
+    lanCertCaMismatch?: boolean | null;
     port?: number | null;
     caHttpUrl?: string | null;
     lanCaUrl?: string | null;
@@ -252,6 +259,7 @@ export function resolvePairModalUrls({
   const lanCertAction = (pair?.lanCertAction ?? meta?.lanCertAction ?? null) as LanCertAction | null;
   const lanCertNextStep = (pair?.lanCertNextStep || meta?.lanCertNextStep || "").trim();
   const lanCertDirectRefused = Boolean(pair?.lanCertDirectRefused ?? meta?.lanCertDirectRefused ?? false);
+  const lanCertCaMismatch = Boolean(pair?.lanCertCaMismatch ?? meta?.lanCertCaMismatch ?? false);
   const lanIp = lanCertBlocked ? "" : rawLanIp;
   const port = meta?.port || 4180;
   const isLan = networkMode === "lan" && Boolean(lanIp);
@@ -317,6 +325,7 @@ export function resolvePairModalUrls({
     lanCertAction,
     lanCertNextStep,
     lanCertDirectRefused,
+    lanCertCaMismatch,
     port,
     isLan,
     effectiveIpMode,
@@ -386,8 +395,24 @@ export const PINNED_RELEASE_REPO = "Pizzarar/VibeSquad";
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_SVG_TAGS = new Set(["svg", "path", "rect", "g", "title", "desc"]);
 
+function hasUnsafeEncodedSegment(value: string): boolean {
+  let cur = value;
+  for (let i = 0; i < 6; i++) {
+    if (/\.\.|%2e|%25/i.test(cur)) return true;
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (next === cur) return false;
+    cur = next;
+  }
+  return true;
+}
+
 export function isCleanPinnedGithubApkUrl(rawUrl: string): boolean {
-  if (!rawUrl || /\s/.test(rawUrl) || rawUrl.includes("..") || /%2e%2e/i.test(rawUrl)) return false;
+  if (!rawUrl || /\s/.test(rawUrl) || rawUrl.includes("/./") || hasUnsafeEncodedSegment(rawUrl)) return false;
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -401,6 +426,23 @@ export function isCleanPinnedGithubApkUrl(rawUrl: string): boolean {
   if (!u.pathname.endsWith("/VibeSquad.apk")) return false;
   const tagPart = u.pathname.slice(prefix.length, -"/VibeSquad.apk".length);
   if (!tagPart || tagPart.includes("/") || tagPart.includes("..")) return false;
+  let decodedTag: string;
+  try {
+    decodedTag = decodeURIComponent(tagPart);
+  } catch {
+    return false;
+  }
+  if (
+    !decodedTag ||
+    decodedTag === "." ||
+    decodedTag === ".." ||
+    decodedTag.includes("/") ||
+    decodedTag.includes("\\") ||
+    decodedTag.includes("..") ||
+    /[\s\x00-\x1f]/.test(decodedTag)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -536,6 +578,8 @@ export function PairDeviceModal({
   const [showWinHelp, setShowWinHelp] = useState(false);
   const [showAndroidHelp, setShowAndroidHelp] = useState(false);
   const browserDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  const qrBoxRef = useRef<HTMLDivElement | null>(null);
+  const focusQrRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [revokeErr, setRevokeErr] = useState("");
@@ -564,6 +608,7 @@ export function PairDeviceModal({
         lanCertAction: data.lanCertAction ?? null,
         lanCertNextStep: data.lanCertNextStep ?? null,
         lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+        lanCertCaMismatch: data.lanCertCaMismatch ?? null,
       };
       if (!pairSettledRef.current && mintInFlightRef.current && devicesLan.lanCertCovered === false) {
         pendingDevicesLanCertRef.current = devicesLan;
@@ -626,6 +671,7 @@ export function PairDeviceModal({
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
             lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+            lanCertCaMismatch: data.lanCertCaMismatch ?? null,
           };
           setMeta((prev) => ({
             caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
@@ -638,6 +684,7 @@ export function PairDeviceModal({
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
             lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+            lanCertCaMismatch: data.lanCertCaMismatch ?? null,
             port: prev?.port ?? 4180,
             caHttpUrl: prev?.caHttpUrl ?? null,
             lanCaUrl: null,
@@ -667,6 +714,7 @@ export function PairDeviceModal({
         lanCertAction: data.lanCertAction ?? null,
         lanCertNextStep: data.lanCertNextStep ?? null,
         lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+        lanCertCaMismatch: data.lanCertCaMismatch ?? null,
       };
       setPair(data);
       setMeta((prev) =>
@@ -680,6 +728,7 @@ export function PairDeviceModal({
               lanCertAction: data.lanCertAction ?? null,
               lanCertNextStep: data.lanCertNextStep ?? null,
               lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+              lanCertCaMismatch: data.lanCertCaMismatch ?? null,
             }
           : prev,
       );
@@ -881,6 +930,7 @@ export function PairDeviceModal({
     lanCertAction,
     lanCertNextStep,
     lanCertDirectRefused,
+    lanCertCaMismatch,
     port,
     isLan,
     effectiveIpMode,
@@ -907,46 +957,81 @@ export function PairDeviceModal({
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   const hasRelayOffer = Boolean(pair?.relay?.link && remainingSec > 0);
-  const nothingUsable = lanCertBlocked && !hasAnyNetwork && !hasRelayOffer;
-  const relayOnlyLanBlocked = lanCertBlocked && !hasAnyNetwork && hasRelayOffer;
-  const lanBannerNeutral = hasMeshnet || hasRelayOffer;
-  const lanCertMessage = formatLanCertNotice({
+  const showCertNotice =
+    lanCertBlocked ||
+    lanCertAction === "starting" ||
+    lanCertAction === "ca-key-problem" ||
+    lanCertAction === "meshnet-ip-changed" ||
+    lanCertAction === "meshnet-new" ||
+    lanCertAction === "meshnet-uncovered" ||
+    lanCertAction === "lan-off" ||
+    lanCertAction === "restart-listener" ||
+    (lanCertAction === "unverified" && lanCertDirectRefused);
+  const nothingUsable = pairChecked && !hasAnyNetwork && !hasRelayOffer;
+  const relayOnly = pairChecked && !hasAnyNetwork && hasRelayOffer;
+  const lanBannerNeutral =
+    hasMeshnet ||
+    hasRelayOffer ||
+    lanCertAction === "starting" ||
+    ((lanCertAction === "meshnet-ip-changed" ||
+      lanCertAction === "meshnet-new" ||
+      lanCertAction === "meshnet-uncovered" ||
+      lanCertAction === "restart-listener") &&
+      Boolean(lanIp));
+  const lanCertInput = {
     lanCertAction,
     lanCertNextStep,
     hasMeshnet,
+    hasLan: Boolean(lanIp),
     hasRelay: hasRelayOffer,
     directRefused: lanCertDirectRefused,
-    surface: "modal",
-  });
+    caMismatch: lanCertCaMismatch,
+    surface: "modal" as const,
+  };
+  const lanCertParts = lanCertNoticeParts(lanCertInput);
+  const lanCertMessage = formatLanCertNotice(lanCertInput);
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
   const networkSummaryLabel = !pairChecked
     ? "Checking…"
     : !hasAnyNetwork
       ? hasRelayOffer
         ? "Relay only"
-        : lanCertBlocked
-          ? "Phone pairing unavailable"
-          : "No network available"
+        : null
       : isLan
         ? "Home Wi-Fi"
         : "NordVPN Meshnet";
-  const summaryAttention = pairChecked && ((!hasAnyNetwork && !hasRelayOffer && !lanCertBlocked) || (Boolean(err) && !nothingUsable) || !isOwnerRole || testerBlocked);
+  const summaryAttention = pairChecked && ((Boolean(err) && !nothingUsable && !relayOnly) || !isOwnerRole || testerBlocked);
   const optionsOpen = showOptions || testerBlocked;
   const showPairingQrBlock = hasAnyApkDownload || showQrWithoutApp;
+  const showNoNetworkBanner = pairChecked && !hasAnyNetwork && !showCertNotice && !hasRelayOffer;
+  const showLanBanner = showCertNotice || showNoNetworkBanner;
   const lanUnavailable = lanCertBlocked || !lanIp;
   const meshnetUnavailable = !hasMeshnet;
-  const showFooterErr = Boolean(err) && !nothingUsable && !relayOnlyLanBlocked;
+  const showFooterErr = Boolean(err) && !nothingUsable && !relayOnly && !showLanBanner;
+
+  useEffect(() => {
+    if (showQrWithoutApp && focusQrRef.current) {
+      focusQrRef.current = false;
+      qrBoxRef.current?.focus({ preventScroll: true });
+    }
+  }, [showQrWithoutApp]);
 
   const openBrowserSection = () => {
     const el = browserDetailsRef.current;
     if (!el) return;
     el.open = true;
     el.scrollIntoView({ behavior: "smooth", block: "start" });
+    const summary = el.querySelector("summary");
+    if (summary instanceof HTMLElement) summary.focus({ preventScroll: true });
+    else el.focus({ preventScroll: true });
   };
 
   const psCmd = `Invoke-WebRequest ${caUrl} -OutFile $env:TEMP\\vs-ca.crt; Import-Certificate -FilePath $env:TEMP\\vs-ca.crt -CertStoreLocation Cert:\\CurrentUser\\Root`;
 
-  const securityCodeNode = isOwnerRole ? (
+  const safeActiveQrSvg = activeQrSvg && isSafeQrSvg(activeQrSvg) ? activeQrSvg : "";
+  const safeRelayQrSvg = pair?.relay?.qrSvg && isSafeQrSvg(pair.relay.qrSvg) ? pair.relay.qrSvg : "";
+
+  const securityCodeNode = (
     <div className="pair-fp-row" data-testid="pair-security-code">
       <span className="field-label">SECURITY CODE</span>
       <code className="pair-code-accent">{fp?.short ?? "generating…"}</code>
@@ -958,6 +1043,57 @@ export function PairDeviceModal({
       {showFullFp && fp?.full && (
         <code className="small pair-fp-full">{renderGroupedFingerprint(fp.full)}</code>
       )}
+    </div>
+  );
+
+  const relayCardNode = pair?.relay?.link && remainingSec > 0 ? (
+    <div className="preview pair-relay-card" data-testid="relay-pair-card">
+      <div className="field-label">RELAY PAIRING LINK (WORKS ANYWHERE · END-TO-END ENCRYPTED)</div>
+      <div className="muted small pair-relay-help">
+        For the VibeSquad app on your phone — works anywhere, on or off home Wi-Fi. Same one-time code; it never reaches a server log.
+      </div>
+      <div className="pair-relay-row">
+        <div className="pair-relay-qr-wrap">
+          {safeRelayQrSvg ? (
+            <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: safeRelayQrSvg }} />
+          ) : (
+            <div className="pair-relay-qr pair-qr-invalid" role="alert" data-testid="relay-qr-invalid">
+              <span className="muted small">QR unavailable — use the link.</span>
+            </div>
+          )}
+          <span className="muted small" data-testid="relay-qr-caption">
+            Scan with the VibeSquad app
+          </span>
+        </div>
+        <div className="pair-relay-body">
+          <span className={`pair-relay-state${pair.relay.connected ? "" : " off"}`} data-testid="relay-pair-state">
+            {pair.relay.connected ? "● relay connected" : "○ relay not connected yet (link works once it is)"}
+          </span>
+          <span className="muted small">via {pair.relay.endpoint}</span>
+          <code className="small pair-relay-link" data-testid="relay-pair-link">
+            {pair.relay.link}
+          </code>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button className="btn ghost small" data-testid="relay-app-copy" onClick={() => copyText("relay", pair.relay!.link)}>
+              {copied === "relay" ? "✓ Copied App Link" : copied === "!relay" ? "Couldn't copy: select the link above" : "Copy App Link (phone)"}
+            </button>
+          </div>
+          {pair.relay.browserLink && (
+            <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+              <span className="field-label">OPEN ON ANOTHER COMPUTER (ANY BROWSER, NO APP)</span>
+              <span className="muted small">Open on another computer: paste into any browser, no app needed. Same one-time code.</span>
+              <code className="small pair-relay-link" data-testid="relay-browser-link">
+                {pair.relay.browserLink}
+              </code>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
+                  {copied === "relay-browser" ? "✓ Copied Computer Link" : copied === "!relay-browser" ? "Couldn't copy: select the link above" : "Copy Computer Link"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   ) : null;
 
@@ -977,19 +1113,23 @@ export function PairDeviceModal({
       }
     >
       <div className="pair-modal">
+        {/* When only the relay works, surface its card first so it sits above the fold at 390px */}
+        {pairChecked && !isPlaytestRole && relayOnly && relayCardNode}
+
         {/* Compact single-line summary bar showing current network & role, with Change toggle */}
         <div
           className={`preview pair-summary-bar${summaryAttention ? " is-attention" : ""}`}
           data-testid="pair-summary-bar"
         >
           <span className="pair-summary-text" data-testid="pair-summary-text">
-            <b>{networkSummaryLabel}</b>
-            <span className="muted" aria-hidden="true"> · </span>
+            {networkSummaryLabel && (
+              <>
+                <b>{networkSummaryLabel}</b>
+                <span className="muted" aria-hidden="true"> · </span>
+              </>
+            )}
             <span className={!isOwnerRole ? "pair-summary-role-highlight" : ""}>{roleSummaryLabel}</span>
             {testerBlocked && <span className="stat-alert small"> — pick a project</span>}
-            {pairChecked && !hasAnyNetwork && !lanCertBlocked && (
-              <span className="stat-alert small"> — check Wi-Fi or Meshnet</span>
-            )}
             {pairChecked && showFooterErr && <span className="stat-alert small"> — error</span>}
           </span>
           <button
@@ -997,6 +1137,7 @@ export function PairDeviceModal({
             className="btn ghost small pair-summary-toggle"
             aria-expanded={optionsOpen}
             aria-controls="pair-options-panel"
+            aria-label={optionsOpen ? "Done changing network or role" : "Change network or role"}
             data-testid="pair-options-toggle"
             onClick={() => setShowOptions((v) => !v)}
           >
@@ -1004,19 +1145,129 @@ export function PairDeviceModal({
           </button>
         </div>
 
-        {lanCertBlocked && (
+        {showLanBanner && (
           <div
-            className={`preview pair-lan-unavailable${lanBannerNeutral ? " is-info" : ""}`}
+            className={`preview pair-lan-unavailable${showCertNotice && lanBannerNeutral ? " is-info" : ""}`}
             role="status"
             data-testid="pair-lan-unavailable"
           >
-            <div className="field-label">
-              {hasMeshnet || hasRelayOffer
-                ? "HOME WI-FI UNAVAILABLE"
-                : "PHONE PAIRING UNAVAILABLE"}
-            </div>
-            <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
-              {lanCertMessage}
+            <div className="pair-lan-unavailable-row">
+              <div className="pair-lan-unavailable-copy">
+                <div className="field-label" data-testid="pair-lan-unavailable-heading">
+                  {lanCertHeading({
+                    lanCertAction: showCertNotice ? lanCertAction : null,
+                    lanCertBlocked,
+                    hasLan: Boolean(lanIp),
+                    hasMeshnet,
+                    hasRelay: hasRelayOffer,
+                    directRefused: lanCertDirectRefused,
+                  })}
+                </div>
+                <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
+                  {showCertNotice ? (
+                    lanCertParts.command ? (
+                      lanCertParts.secondaryCommand ? (
+                        <div className="pair-lan-cmd-notice">
+                          <div className="pair-lan-cmd-lead" data-testid="pair-lan-command-lead">
+                            <b>{lanCertParts.lead}</b>
+                          </div>
+                          <div className="pair-lan-cmd-detail">Run this command in a terminal to see why:</div>
+                          <div className="pair-lan-cmd-row">
+                            <code className="pair-lan-cmd" data-testid="pair-lan-command">{lanCertParts.command}</code>
+                            <button
+                              type="button"
+                              className="btn ghost small"
+                              data-testid="pair-lan-command-copy"
+                              onClick={() => copyText("tls-show", lanCertParts.command!)}
+                            >
+                              {copied === "tls-show" ? "Copied" : copied === "!tls-show" ? "Couldn't copy" : "Copy"}
+                            </button>
+                          </div>
+                          <div className="pair-lan-cmd-detail">Replaces the certificate (phones pair again):</div>
+                          <div className="pair-lan-cmd-row">
+                            <code className="pair-lan-cmd" data-testid="pair-lan-command-secondary">{lanCertParts.secondaryCommand}</code>
+                            <button
+                              type="button"
+                              className="btn ghost small"
+                              data-testid="pair-lan-command-secondary-copy"
+                              onClick={() => copyText("tls-renew", lanCertParts.secondaryCommand!)}
+                            >
+                              {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                            </button>
+                          </div>
+                          {lanCertParts.alt && <div className="pair-lan-cmd-detail">{lanCertParts.alt}</div>}
+                        </div>
+                      ) : lanCertParts.commandLabel ? (
+                        <div className="pair-lan-cmd-notice">
+                          <div className="pair-lan-cmd-lead" data-testid="pair-lan-command-lead">
+                            <b>{lanCertParts.lead}</b>
+                          </div>
+                          <div className="pair-lan-cmd-detail">
+                            {[lanCertParts.detail, lanCertParts.alt].filter(Boolean).join(" ")}
+                          </div>
+                          <div className="pair-lan-cmd-detail">
+                            <b>{lanCertParts.commandLabel}</b> {lanCertParts.commandLead}
+                          </div>
+                          <div className="pair-lan-cmd-row">
+                            <code className="pair-lan-cmd" data-testid="pair-lan-command">{lanCertParts.command}</code>
+                            <button
+                              type="button"
+                              className="btn ghost small"
+                              data-testid="pair-lan-command-copy"
+                              onClick={() => copyText("tls-renew", lanCertParts.command!)}
+                            >
+                              {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                            </button>
+                          </div>
+                          {(lanCertParts.rePairNote || lanCertParts.backupNote) && (
+                            <div className="pair-lan-cmd-detail">
+                              {[lanCertParts.rePairNote, lanCertParts.backupNote].filter(Boolean).join(" ")}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="pair-lan-cmd-notice">
+                          <div className="pair-lan-cmd-lead" data-testid="pair-lan-command-lead">
+                            <b>{lanCertParts.lead}</b>
+                          </div>
+                          <div className="pair-lan-cmd-row">
+                            <code className="pair-lan-cmd" data-testid="pair-lan-command">{lanCertParts.command}</code>
+                            <button
+                              type="button"
+                              className="btn ghost small"
+                              data-testid="pair-lan-command-copy"
+                              onClick={() => copyText("tls-renew", lanCertParts.command!)}
+                            >
+                              {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                            </button>
+                          </div>
+                          <div className="pair-lan-cmd-detail">
+                            {[lanCertParts.detail, lanCertParts.rePairNote, lanCertParts.alt, lanCertParts.backupNote].filter(Boolean).join(" ")}
+                          </div>
+                        </div>
+                      )
+                    ) : (
+                      lanCertMessage
+                    )
+                  ) : (
+                    "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."
+                  )}
+                </div>
+              </div>
+              {!hasAnyNetwork && (
+                <button
+                  type="button"
+                  className="btn ok small"
+                  data-testid="pair-lan-unavailable-retry"
+                  disabled={busy}
+                  onClick={() => {
+                    void loadDevices();
+                    if (!testerBlocked) mintCurrent();
+                  }}
+                >
+                  {busy ? "Checking…" : lanCertRetryLabel(showCertNotice ? lanCertAction : null)}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1029,7 +1280,7 @@ export function PairDeviceModal({
                 <div className="field-label">HOW TO CONNECT (same 6-digit code works either way)</div>
                 {!lanCertBlocked && (
                   <div className="muted small" style={{ marginTop: 2 }}>
-                    Use <b>Home Wi-Fi</b> on the same Wi-Fi/Ethernet ({lanIp ? `${lanIp}:${port}` : "unavailable"}), or <b>NordVPN Meshnet</b> when away ({hasMeshnet ? `${host}:${port}` : "unavailable"}).
+                    Use <b>Home Wi-Fi</b> on the same Wi-Fi/Ethernet{lanIp ? ` (${lanIp}:${port})` : ""}, or <b>NordVPN Meshnet</b> when away{hasMeshnet ? ` (${host}:${port})` : ""}.
                   </div>
                 )}
               </div>
@@ -1039,7 +1290,7 @@ export function PairDeviceModal({
                   className={isLan ? "on" : lanUnavailable ? "is-unavailable" : ""}
                   disabled={lanUnavailable}
                   aria-disabled={lanUnavailable || undefined}
-                  aria-describedby={lanUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  aria-describedby={lanUnavailable && showCertNotice ? "pair-lan-unavailable-text" : undefined}
                   onClick={() => {
                     if (!lanUnavailable) pickNetworkMode("lan");
                   }}
@@ -1052,7 +1303,7 @@ export function PairDeviceModal({
                   className={!isLan && hasMeshnet ? "on" : meshnetUnavailable ? "is-unavailable" : ""}
                   disabled={meshnetUnavailable}
                   aria-disabled={meshnetUnavailable || undefined}
-                  aria-describedby={meshnetUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  aria-describedby={meshnetUnavailable && showCertNotice ? "pair-lan-unavailable-text" : undefined}
                   onClick={() => {
                     if (!meshnetUnavailable) pickNetworkMode("meshnet");
                   }}
@@ -1211,7 +1462,7 @@ export function PairDeviceModal({
 
         {pairChecked && !isPlaytestRole && (
         <div className="pair-phone-stack">
-          {!nothingUsable && !relayOnlyLanBlocked && (
+          {!nothingUsable && !relayOnly && (
           <div className="preview pair-phone-card" data-testid="pair-phone-card">
             <div className="muted small pair-phone-lead" data-testid="pair-no-cert-note">
               The VibeSquad app needs no security certificate — it checks automatically when you scan.
@@ -1326,10 +1577,7 @@ export function PairDeviceModal({
               </li>
 
               <li className="pair-phone-step" data-testid="pair-step-scan">
-                <div className="pair-phone-step-title">
-                  Scan the code in the app
-                  {!hasAnyApkDownload && <span className="muted pair-step-after"> — after you install the app</span>}
-                </div>
+                <div className="pair-phone-step-title">Scan the code in the app</div>
 
                 {!showPairingQrBlock ? (
                   <div className="pair-have-app-row">
@@ -1337,23 +1585,32 @@ export function PairDeviceModal({
                       type="button"
                       className="btn ghost small"
                       data-testid="pair-have-app-btn"
-                      onClick={() => setShowQrWithoutApp(true)}
+                      onClick={() => {
+                        focusQrRef.current = true;
+                        setShowQrWithoutApp(true);
+                      }}
                     >
                       I already have the app
                     </button>
                   </div>
                 ) : (
-                  <div className="pair-phone-step-box" data-testid="pair-qr-box">
+                  <div className="pair-phone-step-box" data-testid="pair-qr-box" ref={qrBoxRef} tabIndex={-1}>
                     <div className="pair-qr-label pair-qr-label-pair" data-testid="pair-qr-label">
                       Scan inside the VibeSquad app
                     </div>
 
                     {pair && remainingSec > 0 && activePairUrl ? (
                       <div className="pair-phone-qr-row">
-                        <div
-                          className="pair-phone-qr"
-                          dangerouslySetInnerHTML={{ __html: activeQrSvg }}
-                        />
+                        {safeActiveQrSvg ? (
+                          <div
+                            className="pair-phone-qr"
+                            dangerouslySetInnerHTML={{ __html: safeActiveQrSvg }}
+                          />
+                        ) : (
+                          <div className="pair-phone-qr pair-qr-invalid" role="alert" data-testid="pair-qr-invalid">
+                            <span className="muted small">QR unavailable — use the pairing link.</span>
+                          </div>
+                        )}
                         <div className="pair-phone-qr-meta">
                           <div className="small">
                             Expires in{" "}
@@ -1407,10 +1664,7 @@ export function PairDeviceModal({
               </li>
 
               <li className="pair-phone-step" data-testid="pair-step-pair">
-                <div className="pair-phone-step-title">
-                  Tap Pair
-                  {!hasAnyApkDownload && <span className="muted pair-step-after"> — after you install the app</span>}
-                </div>
+                <div className="pair-phone-step-title">Tap Pair</div>
                 <div className="muted small">Tap Pair on your phone to finish connecting.</div>
               </li>
             </ol>
@@ -1419,52 +1673,9 @@ export function PairDeviceModal({
           </div>
           )}
 
-          {pair?.relay?.link && remainingSec > 0 && (
-            <div className="preview pair-relay-card" data-testid="relay-pair-card">
-              <div className="field-label">RELAY PAIRING LINK (WORKS ANYWHERE · END-TO-END ENCRYPTED)</div>
-              <div className="muted small pair-relay-help">
-                For the VibeSquad app on your phone — works anywhere, on or off home Wi-Fi. Same one-time code; it never reaches a server log.
-              </div>
-              <div className="pair-relay-row">
-                <div className="pair-relay-qr-wrap">
-                  <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
-                  <span className="muted small" data-testid="relay-qr-caption">
-                    Scan with the VibeSquad app
-                  </span>
-                </div>
-                <div className="pair-relay-body">
-                  <span className={`pair-relay-state${pair.relay.connected ? "" : " off"}`} data-testid="relay-pair-state">
-                    {pair.relay.connected ? "● relay connected" : "○ relay not connected yet (link works once it is)"}
-                  </span>
-                  <span className="muted small">via {pair.relay.endpoint}</span>
-                  <code className="small pair-relay-link" data-testid="relay-pair-link">
-                    {pair.relay.link}
-                  </code>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button className="btn ghost small" data-testid="relay-app-copy" onClick={() => copyText("relay", pair.relay!.link)}>
-                      {copied === "relay" ? "✓ Copied App Link" : copied === "!relay" ? "Couldn't copy: select the link above" : "Copy App Link (phone)"}
-                    </button>
-                  </div>
-                  {pair.relay.browserLink && (
-                    <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                      <span className="field-label">OPEN ON ANOTHER COMPUTER (ANY BROWSER, NO APP)</span>
-                      <span className="muted small">Open on another computer: paste into any browser, no app needed. Same one-time code.</span>
-                      <code className="small pair-relay-link" data-testid="relay-browser-link">
-                        {pair.relay.browserLink}
-                      </code>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
-                          {copied === "relay-browser" ? "✓ Copied Computer Link" : copied === "!relay-browser" ? "Couldn't copy: select the link above" : "Copy Computer Link"}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
+          {!relayOnly && relayCardNode}
 
-          {isOwnerRole && !nothingUsable && !relayOnlyLanBlocked && (
+          {isOwnerRole && !nothingUsable && !relayOnly && (
             <details className="preview pair-browser-details" data-testid="pair-browser-details" ref={browserDetailsRef}>
               <summary className="pair-browser-summary" data-testid="pair-browser-toggle">
                 Use a browser instead
@@ -1543,12 +1754,12 @@ export function PairDeviceModal({
         <details className="preview pair-browser-details pair-desktop-details" data-testid="desktop-pair-hero">
           <summary className="pair-browser-summary pair-desktop-summary" data-testid="desktop-pair-toggle">
             <span>Windows Desktop App</span>
-            <span className="badge">
-              {lanCertBlocked
-                ? hasAnyNetwork
-                  ? "Meshnet only right now"
-                  : "Unavailable right now"
-                : "Found automatically on your network"}
+            <span className="badge" data-testid="desktop-pair-badge">
+              {lanCertBlocked && hasAnyNetwork
+                ? "Meshnet only right now"
+                : !hasAnyNetwork
+                  ? "Unavailable right now"
+                  : "Found automatically on your network"}
             </span>
           </summary>
           <div className="pair-browser-body" data-testid="desktop-pair-body">
@@ -1557,7 +1768,9 @@ export function PairDeviceModal({
                 ? hasAnyNetwork
                   ? "Install the app, open it, and enter this 6-digit code over Meshnet (Home Wi-Fi is unavailable right now)."
                   : "Home Wi-Fi is unavailable right now, and no Meshnet address is set up."
-                : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
+                : !hasAnyNetwork
+                  ? "No covered Home Wi-Fi or Meshnet address is available right now."
+                  : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
             </div>
             <div className="na-grid" style={{ alignItems: "stretch" }}>
               <div className="pair-desktop-card">
@@ -1568,7 +1781,9 @@ export function PairDeviceModal({
                       ? hasAnyNetwork
                         ? "Single installer file with the security certificate built in (Meshnet; Home Wi-Fi is unavailable right now), tray icon, and notifications."
                         : "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
-                      : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
+                      : !hasAnyNetwork
+                        ? "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
+                        : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
                   </div>
                 </div>
                 {setupUrl ? (
@@ -1646,6 +1861,8 @@ export function PairDeviceModal({
                         ) : (
                           <>No usable server address right now (Home Wi-Fi is unavailable, and no Meshnet address is set up).</>
                         )
+                      ) : !hasAnyNetwork ? (
+                        <>No usable server address right now (no covered Home Wi-Fi or Meshnet address is active).</>
                       ) : (
                         <>Server address in app: <code>{lanIp}:{port}</code> (Home Wi-Fi) or <code>{host}:{port}</code> (Meshnet)</>
                       )}
@@ -1656,11 +1873,11 @@ export function PairDeviceModal({
                     <span className="muted small">
                       {busy
                         ? "Generating 6-digit pairing code…"
-                        : lanCertBlocked && !hasAnyNetwork
+                        : !hasAnyNetwork
                           ? "Pairing isn't available right now without a covered network address."
                           : "Pairing code expired."}
                     </span>
-                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || (lanCertBlocked && !hasAnyNetwork)} onClick={mintCurrent}>
+                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || !hasAnyNetwork} onClick={mintCurrent}>
                       ↻ New Code
                     </button>
                   </div>
@@ -1720,7 +1937,9 @@ export function PairDeviceModal({
                   ? hasAnyNetwork
                     ? "Use the Meshnet address above in the Desktop App's Server Address field along with the 6-digit code."
                     : "Phone and Desktop pairing aren't available right now without a covered network address."
-                  : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
+                  : !hasAnyNetwork
+                    ? "Phone and Desktop pairing aren't available right now without a covered network address."
+                    : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
               </div>
             </div>
           </div>

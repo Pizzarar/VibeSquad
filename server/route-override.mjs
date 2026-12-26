@@ -340,7 +340,12 @@ export function formatReviewOverrideAuth({ caller, lane, note, canonicalizeLane 
     l = String(canonicalizeLane(l) ?? "").trim();
     if (!l) throw new Error(`review-override-auth: lane "${String(lane ?? "").trim()}" could not be resolved to a unique live lane id`);
   }
-  if (!REVIEW_OVERRIDE_ID.test(l)) throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  if (!REVIEW_OVERRIDE_ID.test(l)) {
+    if (l.startsWith("@")) {
+      throw new Error(`review-override-auth: invalid lane id "${l}" (raw @code handles are refused; pass the canonical lane id or resolve it via canonicalizeLane)`);
+    }
+    throw new Error(`review-override-auth: invalid lane id "${l}"`);
+  }
   const n = String(note ?? "").trim();
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} caller=${c} lane=${l}${n ? "; " + n : ""}`;
 }

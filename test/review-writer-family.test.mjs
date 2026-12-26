@@ -1668,7 +1668,7 @@ test("2217 agy weekly window over the line counts as gemini capped (idea-2074 a)
     { id: "codex", status: "exhausted", usedPct: 100 },
     { id: "claude", usedPct: 10 },
   ];
-  const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true });
+  const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true, now: Date.parse("2026-12-12T20:00:00Z") });
   assert.ok(caps.includes("antigravity-cli") && caps.includes("codex"), caps.join(","));
   assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps: [...caps, OPENCODE_GO_POOL, GROK_SUB_POOL] }).mode, "self");
 });

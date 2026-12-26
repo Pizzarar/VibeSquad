@@ -381,16 +381,19 @@ html[data-vibe="boring"] .shell-v2-card-actions button {
 }
 html[data-vibe="boring"] .shell-v2-card-actions button:disabled { color: var(--text-2); cursor: default; opacity: 0.5; }
 html[data-vibe="boring"] .shell-v2-center .drawer-shell { position: relative; }
-html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[data-open="true"] {
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: 0;
-  max-width: 90%;
-  z-index: 2;
-}
-html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data-open="true"]) > .composer {
-  --d4-panel-w: 0px;
-  padding-inline-end: 16px;
+/* Keep the context panel side-by-side when the center workspace is wide enough (e.g. 1440px/1920px) so it never covers question cards or chat; only overlay when narrow. */
+@container shell-v2-center (max-width: 960px) {
+  html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[data-open="true"] {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    max-width: 90%;
+    z-index: 2;
+  }
+  html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data-open="true"]) > .composer {
+    --d4-panel-w: 0px;
+    padding-inline-end: 16px;
+  }
 }
 
 @media (min-width: 1091px) {

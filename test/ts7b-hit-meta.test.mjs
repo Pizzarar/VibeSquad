@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
 import {
   getPreviewBuildHook,
@@ -247,7 +247,17 @@ test("TS7b #4: per-project build hook (registered fn, argv hook, custom distDir,
   f.cleanup(() => stopPreview({ project: "webgame", ref: "feat/meta", repoRoot: f.repo, root: f.root, home: f.home }));
   assert.equal(seenCtx.project, "webgame");
   assert.equal(seenCtx.ref, "feat/meta");
-  assert.ok(seenCtx.env.HOME.startsWith(p.scratch));
+  const isWithin = (child, parent) => {
+    const c = resolve(child);
+    const dir = resolve(parent);
+    return c === dir || c.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+  };
+  assert.equal(seenCtx.env.HOME, seenCtx.buildHome);
+  assert.notEqual(resolve(seenCtx.env.HOME), resolve(process.env.HOME));
+  assert.equal(isWithin(seenCtx.env.HOME, p.scratch), false, "private build HOME must stay outside preview scratch checkout");
+  assert.equal(isWithin(seenCtx.env.HOME, f.repo), false, "private build HOME must stay outside repo checkout");
+  assert.equal(isWithin(seenCtx.env.HOME, join(f.home, "branch-previews", "webgame")), true, "private build HOME must live in the preview state dir");
+  assert.equal(existsSync(seenCtx.env.HOME), false, "private build HOME must be removed after build");
   assert.equal(await (await fetch(p.url)).text(), "<h1>webgame-custom</h1>");
 
   // Declarative { argv, distDir } hook via per-call buildHooks overrides registered hook

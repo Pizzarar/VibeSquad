@@ -601,7 +601,14 @@ export function classifyItem(item, set, ctx) {
     if (last.ok === true) {
       const cut = Array.isArray(last.cutAgents) ? last.cutAgents.length : 0;
       const resumed = Array.isArray(last.resumedAgents) ? last.resumedAgents.length : 0;
-      return { phase: "finished", state: "done", report: `restart ok: cut ${cut}, resumed ${resumed}${last.newHash ? `, now ${String(last.newHash).slice(0, 12)}` : ""}${which}${stale}` };
+      // idea-3752: last.newHash is runner/server.mjs hashRunnerFiles() (SHA-256 of runner/*.mjs), NOT a git commit.
+      // Label it explicitly as "runner hash" and show the verified live build commit when known.
+      const commitRaw = (typeof owner?.sync?.commit === "string" && owner.sync.commit)
+        || (owner?.state === "done" && /^[0-9a-f]{7,40}$/i.test(String(owner?.tip ?? "")) ? String(owner.tip) : "")
+        || "";
+      const commitPart = commitRaw ? `, commit ${commitRaw.slice(0, 9)}` : "";
+      const hashPart = last.newHash ? `, runner hash ${String(last.newHash).slice(0, 12)}` : "";
+      return { phase: "finished", state: "done", report: `restart ok: cut ${cut}, resumed ${resumed}${commitPart}${hashPart}${which}${stale}` };
     }
     const errs = (Array.isArray(last.errors) ? last.errors : []).map((e) => (typeof e === "string" ? e : e?.message ?? e?.step ?? JSON.stringify(e)));
     return { phase: "finished", state: "stalled", reason: "restart-failed", report: `restart failed${errs.length ? `: ${errs.join("; ")}` : ""}${which}${stale}` };

@@ -9,7 +9,7 @@ export type TryPlace = { place: string; scroll: [number, number] };
 /** Something the owner could try: a line of work, started or not. */
 export type TryOption = {
   ref: string; title: string; updatedAt: string; landed?: boolean; state: "ready" | "building" | "running" | "failed";
-  error?: string; versionId?: string; behind?: number; nextFixes?: string[];
+  error?: string; versionId?: string; behind?: number; behindBase?: number; nextFixes?: string[]; startedAt?: string;
 };
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
 
@@ -93,9 +93,11 @@ export type TryBucket = "keep" | "change" | "next";
 export type TryPoint = { x: number; y: number };
 /** Travels in telemetry.mark. versionId is repeated here because intake drops one it cannot resolve to a commit. */
 export type TryMarkShape = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; session: string; versionId: string } & Partial<TryPlace>;
+export type TryMarkSpot = { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null } & Partial<TryPlace>;
 export type TryMark = {
   cardId: string; n: number; text: string; bucket: TryBucket | null; status: TryMarkStatus; versionId: string | null;
-  mark: { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null } & Partial<TryPlace>;
+  /** Null for in-game notes sent without a screen spot (e.g. dock/note-only reports). Never invent a pin. */
+  mark: TryMarkSpot | null;
 };
 export type TryMarkStatus = "Kept" | "Saved for next" | "Saved" | "Waiting for Bugs" | "With Bugs" | "Handed off" | "Closed" | "Turned down";
 
@@ -179,9 +181,25 @@ export function readTryPlace(value: { place?: unknown; scroll?: unknown }): TryP
   return { place, scroll: at };
 }
 
-export const placeHref = (build: TryBuild, spot: TryPlace | null) => spot ? new URL(spot.place, build.href).href : build.href;
+export function placeHref(build: TryBuild, spot: TryPlace | null, frameHref?: string | null): string {
+  const base = frameHref || build.href;
+  if (!spot) return base;
+  if (base.startsWith("/")) {
+    const prefix = base.endsWith("/") ? base.slice(0, -1) : base;
+    return prefix + spot.place;
+  }
+  const url = new URL(base);
+  if (url.pathname && url.pathname !== "/") {
+    const prefix = url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname;
+    return `${url.origin}${prefix}${spot.place}`;
+  }
+  return new URL(spot.place, url.href).href;
+}
 
 const LOOPBACK = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
+export function isLoopbackHref(href: string): boolean {
+  try { return LOOPBACK.test(new URL(href).hostname); } catch { return false; }
+}
 /** A build on a loopback address opens only on the computer that serves it. */
 export const opensHere = (href: string, pageHost: string) => !LOOPBACK.test(new URL(href).hostname) || LOOPBACK.test(pageHost) || pageHost === "tauri.localhost";
 
@@ -205,7 +223,7 @@ function readPoint(point?: Partial<TryPoint>): TryPoint | null {
   return Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: fraction(point!.x!), y: fraction(point!.y!) } : null;
 }
 
-function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mark"] | null {
+function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMarkSpot | null {
   const { mark, clickedPoint, viewport } = telemetry;
   const from = readPoint(mark?.from);
   const to = readPoint(mark?.to);
@@ -222,14 +240,15 @@ function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mar
   return spot && { shape: "mark", from: spot, to: spot, at: null, session: null };
 }
 
-/** Every preview mark on the project, oldest first and numbered in that order, so a mark keeps its number when it closes. */
+/** Every preview mark on the project, oldest first and numbered in that order, so a mark keeps its number when it closes.
+ *  In-game playtest notes without a clicked screen spot are kept with `mark: null` (never given a fake pin). */
 export function readTryMarks(cards: (InboxCard | null)[], projectId: string): TryMark[] {
   const found = cards.flatMap(card => {
     if (!card?.id || card.teamId?.toLowerCase() !== projectId.toLowerCase() || !card.telemetry
       || (card.source !== "owner-playtest" && card.source !== "alpha-tester")
       || !Number.isFinite(Date.parse(card.createdAt ?? ""))) return [];
     const mark = readShape(card.telemetry);
-    return mark ? [{ card, mark, telemetry: card.telemetry }] : [];
+    return [{ card, mark, telemetry: card.telemetry }];
   });
   found.sort((a, b) => Date.parse(a.card.createdAt!) - Date.parse(b.card.createdAt!));
   return found.map(({ card, mark, telemetry }, index) => {
@@ -321,8 +340,11 @@ export async function reopenTryMark(projectId: string, mark: TryMark, build: Try
   return { told };
 }
 
-export async function fetchTryOptions(projectId: string, signal: AbortSignal, request = fetch): Promise<TryOption[]> {
-  const response = await request(`/__vibesquad/try-builds?${new URLSearchParams({ project: projectId.toLowerCase() })}`, { signal, cache: "no-store" });
+export async function fetchTryOptions(projectId: string, signal: AbortSignal, request = fetch, query = ""): Promise<TryOption[]> {
+  const params = new URLSearchParams({ project: projectId.toLowerCase() });
+  const trimmed = query.trim();
+  if (trimmed) params.set("q", trimmed.slice(0, 120));
+  const response = await request(`/__vibesquad/try-builds?${params}`, { signal, cache: "no-store" });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true) throw new Error("Could not load what is ready to try.");
   return Array.isArray(result.options) ? result.options : [];
@@ -335,4 +357,130 @@ export async function startTryOption(projectId: string, ref: string, request = f
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true) throw new Error([404, 429].includes(response.status) && result?.error || "It could not be started. Try again.");
+}
+
+/** Stop a running build (keeps its pin) or cancel one that is still building. */
+export async function stopTryOption(projectId: string, ref: string, request = fetch): Promise<{ stopped: boolean; cancelled?: boolean }> {
+  const response = await request("/__vibesquad/try-builds", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: projectId.toLowerCase(), ref, stop: true }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) throw new Error([400, 403, 404].includes(response.status) && result?.error || "It could not be stopped. Try again.");
+  return { stopped: result.stopped === true, ...(result.cancelled === true && { cancelled: true }) };
+}
+
+export const TRY_RELAY_UNAVAILABLE_MESSAGE =
+  "This build can't be shown over the relay yet. Open VibeSquad on your home network or the desktop app to play it.";
+
+/** Refresh try-frame links slightly before the server's TTL (2h) expires. */
+export const TRY_FRAME_EXPIRY_MARGIN_MS = 45_000;
+
+export type TryFrameLink = { url: string; expiresAt: number | null };
+export type TryFrameResolved = { href: string | null; reason: "ok" | "relay" | "unavailable"; expiresAt: number | null };
+export type TryFrameCacheEntry = { key: string; href: string; expiresAt: number | null };
+
+export function parseTryFrameExpiresAt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function isTryFrameEntryValid(
+  entry: TryFrameCacheEntry | null | undefined,
+  key: string,
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): entry is TryFrameCacheEntry {
+  if (!entry || entry.key !== key) return false;
+  if (entry.expiresAt === null) return true;
+  return entry.expiresAt - marginMs > now;
+}
+
+export function shouldFetchTryFrame(
+  cached: TryFrameCacheEntry | null | undefined,
+  failedAttemptKey: string | null | undefined,
+  key: string,
+  attemptKey: string,
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): boolean {
+  if (isTryFrameEntryValid(cached, key, now, marginMs)) return false;
+  if (failedAttemptKey === attemptKey) return false;
+  return true;
+}
+
+export function nextTryFrameCacheState(
+  key: string,
+  attemptKey: string,
+  result: { href: string | null; expiresAt: number | null },
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): { resolved: TryFrameCacheEntry | null; failedAttemptKey: string | null } {
+  if (result.href && (result.expiresAt === null || result.expiresAt - marginMs > now)) {
+    return {
+      resolved: { key, href: result.href, expiresAt: result.expiresAt },
+      failedAttemptKey: null,
+    };
+  }
+  return { resolved: null, failedAttemptKey: attemptKey };
+}
+
+/** Mint a short-lived VibeSquad-served URL (plus expiry timestamp) for a running preview build so it opens on any device. */
+export async function fetchTryFrameLink(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<TryFrameLink | null> {
+  try {
+    const response = await request("/__vibesquad/try-frame", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: projectId.toLowerCase(), versionId }),
+      signal,
+    });
+    if (!response.ok) return null;
+    const result = await response.json().catch(() => null);
+    if (result?.ok !== true || typeof result.url !== "string" || !result.url.startsWith("/__vibesquad/try-frame/")) {
+      return null;
+    }
+    return { url: result.url, expiresAt: parseTryFrameExpiresAt(result.expiresAt) };
+  } catch {
+    return null;
+  }
+}
+
+/** Mint a short-lived VibeSquad-served URL for a running preview build so it opens on any device. */
+export async function fetchTryFrameUrl(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<string | null> {
+  const link = await fetchTryFrameLink(projectId, versionId, signal, request);
+  return link?.url ?? null;
+}
+
+/** Resolve the frame URL and its expiry timestamp (pure helper for relay gating + local fallback + cache expiry). */
+export async function resolveTryFrameLink(
+  projectId: string,
+  build: TryBuild,
+  pageHost: string,
+  signal: AbortSignal,
+  { relay = false, request = fetch }: { relay?: boolean; request?: typeof fetch } = {},
+): Promise<TryFrameResolved> {
+  if (!isLoopbackHref(build.href)) return { href: build.href, reason: "ok", expiresAt: null };
+  if (relay) return { href: null, reason: "relay", expiresAt: null };
+  const link = await fetchTryFrameLink(projectId, build.versionId, signal, request);
+  if (link) return { href: link.url, reason: "ok", expiresAt: link.expiresAt };
+  const fallback = opensHere(build.href, pageHost) ? build.href : null;
+  return { href: fallback, reason: fallback ? "ok" : "unavailable", expiresAt: null };
+}
+
+/**
+ * Resolve the frame URL for a build (pure helper for relay gating + local fallback).
+ * In a relay tab, never mint a try-frame token — the relay static host doesn't serve try-frame URLs yet.
+ */
+export async function resolveTryFrameUrl(
+  projectId: string,
+  build: TryBuild,
+  pageHost: string,
+  signal: AbortSignal,
+  { relay = false, request = fetch }: { relay?: boolean; request?: typeof fetch } = {},
+): Promise<{ href: string | null; reason: "ok" | "relay" | "unavailable" }> {
+  const { href, reason } = await resolveTryFrameLink(projectId, build, pageHost, signal, { relay, request });
+  return { href, reason };
 }

@@ -15,7 +15,8 @@ import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommit
 import { recordReplySourceMsgId } from "./owner-replies.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
-import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
+import { loadTeamsRegistry } from "./identity.mjs";
+import { annotateOwnerChatForOpenDecisions } from "./decisions.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -282,6 +283,19 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // answer ({ delivered, reason? }) goes back to the caller so it learns whether the steer was dropped.
           const steerOnly = body?.steerOnly === true;
           const inputText = String(body?.text ?? "");
+          const trimmedInput = inputText.trim();
+          const isOwnerChat = caller?.kind === "owner" && !agent && !steerOnly && Boolean(trimmedInput);
+          let targetAgent = null;
+          let targetFetched = false;
+          const resolveTargetAgent = async () => {
+            if (targetFetched) return targetAgent;
+            targetFetched = true;
+            targetAgent = backend.live?.known?.get?.(id) ?? null;
+            if (!targetAgent && typeof backend.fetchAgent === "function") {
+              targetAgent = (await backend.fetchAgent(id).catch(() => null))?.agent ?? null;
+            }
+            return targetAgent;
+          };
           // Only owner text directed to a pilot lead participates in reply delivery.
           let pilot = null;
           const pilotRootOpts = rootDir ? { rootDir } : undefined;
@@ -289,8 +303,34 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             // Local registry check first: with no one-chat lane configured a Classic send makes no runner read at all (pre-B7
             // baseline). Pilot-ness needs the agent's lane labels, so with pilot lanes present use the backend's known-agent
             // snapshot and fetch only on a miss; only a pilot lead pays for the roster read.
-            const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
+            const target = await resolveTargetAgent();
             if (isPilotLead(target, pilotRootOpts)) pilot = target;
+          }
+          // w2-chat-answer-names-card: when the owner chats with an agent that has open non-action needs-you card(s)
+          // in its lane/context, annotate the delivered prompt with card IDs and `vs log decision "<why>" --closes <id>`.
+          // Button-only approval cards are never annotated or closable by chat.
+          let deliveredText = inputText;
+          if (isOwnerChat && !trimmedInput.startsWith("/")) {
+            try {
+              const teams = loadTeamsRegistry(rootDir);
+              if (teams.length > 0) {
+                const target = await resolveTargetAgent();
+                if (target?.id) {
+                  const roster = backend.live?.known instanceof Map && backend.live.known.size > 0
+                    ? (backend.live.known.has(target.id) ? [...backend.live.known.values()] : [...backend.live.known.values(), target])
+                    : [target];
+                  deliveredText = await annotateOwnerChatForOpenDecisions({
+                    text: inputText,
+                    target,
+                    agents: roster,
+                    teams,
+                    ...(homeDir ? { homeDir } : {}),
+                  });
+                }
+              }
+            } catch (err) {
+              console.warn(`[vibesquad] open-decision chat annotation failed for ${id}: ${err?.message ?? err}`);
+            }
           }
           let sendResult = null;
           const send = async (text, opts) => {
@@ -309,18 +349,16 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             });
             return sendResult;
           };
-          const serverMsgAt = caller?.kind === "owner" && !steerOnly ? Date.now() : undefined;
           const pilotChatOpts = {
             ...(rootDir ? { rootDir } : {}),
             ...(homeDir ? { baseHome: homeDir } : {}),
             clientMsgId: body?.clientMsgId,
           };
-          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send, pilotChatOpts) : await send(inputText);
+          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), deliveredText, send, pilotChatOpts) : await send(deliveredText);
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           // One Chat K6: auto-create one "ask" commitment per owner message to a lane coordinator.
           // Idempotent on sourceMsgId; skips agent-to-agent sends, slash commands, and empty text.
           // A store failure logs a warning and never blocks delivery.
-          const trimmedInput = inputText.trim();
           if (caller?.kind === "owner" && pilot && r?.ok && r.scope && trimmedInput && !trimmedInput.startsWith("/")) {
             try {
               const replyFallback = r.replySourceMsgId || `r:${r.seq}`;
@@ -356,13 +394,6 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               }
             } catch (err) {
               console.warn(`[vibesquad] auto-intake commitment failed for ${id}: ${err?.message ?? err}`);
-            }
-          }
-          if (caller?.kind === "owner" && !steerOnly && hasPendingChatGrantFor(id)) {
-            try {
-              await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, msgAt: serverMsgAt, postChat: chatGrantPostSink(backend, appendLog), homeDir });
-            } catch (err) {
-              console.warn(`[vibesquad] chat-grant hook failed for ${id}: ${err?.message ?? err}`);
             }
           }
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });

@@ -862,6 +862,20 @@ test("idea-3150: pruneWorktreeEntry and sweepMergedWorktrees remove only target 
     assert.equal(pruneWorktreeEntry(repo, liveWt), false);
     assert.ok(existsSync(liveAdmin), "existing worktree entry must never be pruned");
 
+    // 4. u10-followups: pruneWorktreeEntry deletes ONLY the target missing unlocked entry, leaving another missing unlocked entry intact.
+    const targetWt = join(root, "target-3150");
+    const siblingWt = join(root, "sibling-3150");
+    runGit(["worktree", "add", "-b", "target-3150", targetWt, "master"], repo);
+    runGit(["worktree", "add", "-b", "sibling-3150", siblingWt, "master"], repo);
+    rmSync(targetWt, { recursive: true, force: true });
+    rmSync(siblingWt, { recursive: true, force: true });
+    const targetAdmin = join(repo, ".git", "worktrees", "target-3150");
+    const siblingAdmin = join(repo, ".git", "worktrees", "sibling-3150");
+    assert.ok(existsSync(targetAdmin) && existsSync(siblingAdmin));
+    assert.equal(pruneWorktreeEntry(repo, targetWt), true, "missing unlocked target entry is pruned");
+    assert.equal(existsSync(targetAdmin), false, "target metadata removed");
+    assert.equal(existsSync(siblingAdmin), true, "sibling missing unlocked metadata untouched");
+
     // Repairing the moved worktree still works.
     runGit(["worktree", "repair", movedWt], repo);
     assert.match(runGit(["status", "--short"], movedWt), /A\s+wip\.txt/);

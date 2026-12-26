@@ -27,6 +27,7 @@ import {
   setRelayStatus,
 } from "./vibesquad-api.mjs";
 import { startRelayFromSettings } from "./relay-wiring.mjs";
+import { createTryFrameStore, isTryFrameAssetRequest } from "./try-frame.mjs";
 import { createDeviceRoutes, installDeviceShutdown } from "./device-routes.mjs";
 import {
   authenticate,
@@ -45,6 +46,10 @@ import {
   originRefusal,
   sendCrossSiteRefused,
   sendUnpaired,
+  dropLanIpListening,
+  recordLanIpListening,
+  setLanListeningState,
+  setLanStarting,
   setLanTlsRefused,
   setNoFraming,
 } from "./auth.mjs";
@@ -348,9 +353,13 @@ function renderMissingDistHtml() {
 
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
 // Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
+// Share one try-frame token store between the API middleware (POST mint) and handleMeshnetHttps (cookie-less asset serving).
+let tryFrameStore = null;
+const getTryFrame = () => (tryFrameStore ??= createTryFrameStore());
 let api = null;
 const getApi = () => (api ??= createVibesquadMiddleware(rootDir, {
   getBootId: () => getServerLockState().bootId,
+  tryFrame: getTryFrame(),
 }));
 // @and P3 phone pane: /__vibesquad/device/* has its own owner-only gate (server/device-routes.mjs deviceGate) and runs
 // before the api middleware. Its WebSocket is wired only on the loopback server and the meshnet HTTPS server below.
@@ -397,7 +406,7 @@ export function httpsTargetHost(hostHeader, { port: p = port, meshnetHost = "", 
   return `${meshnetHost || meshnetIp || "localhost"}:${p}`;
 }
 
-export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls() } = {}) {
+export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls(), tryFrame = getTryFrame() } = {}) {
   const target = (req) => httpsTargetHost(req.headers.host, { port: p, meshnetHost, meshnetIp });
   const handleMeshnetHttp = (req, res) => {
     const path = (req.url ?? "").split("?")[0];
@@ -467,6 +476,10 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     // lookup, then owner-only auth), so they go before the generic authenticate() and its 401.
     const device = deviceRoutes.handleHttp(req, res);
     if (device) return device;
+    // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
+    // Route ONLY exact GET/HEAD asset paths straight to tryFrame so unknown/expired tokens end in its own 404
+    // and can never read cookies, set cookies, or fall through to any other route.
+    if (isTryFrameAssetRequest(req)) return tryFrame.handleAssetRequest(req, res, path);
     const dev = authenticate(req);
     if (!dev) return originRefusal(req) ? sendCrossSiteRefused(req, res) : sendUnpaired(req, res); // X1-E4b L4: cookie write off-site
     return handle(req, res);
@@ -678,6 +691,7 @@ if (isMain) {
     console.error("reconcileWavesOnBoot failed (server continues booting):", err?.message ?? err);
   }
   getApi();
+  setLanListeningState({ enabled: Boolean(lanEnabled), starting: Boolean(lanEnabled) });
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
     if (process.env.VS_RUNNER_HOOKS !== "0") {
@@ -724,6 +738,7 @@ if (isMain) {
       const { meshnetIp, meshnetHost, lanIp } = netConfig();
       const bindIps = wantLan ? [...new Set([lanIp, meshnetIp].filter((ip) => ip && ip !== "127.0.0.1"))] : [];
       setExposure(wantLan, bindIps, applyLanListeners);
+      const listenGen = setLanListeningState({ enabled: Boolean(wantLan), starting: Boolean(wantLan) && bindIps.length > 0 });
       if (!wantLan) {
         setLanTlsRefused(null);
         console.log("Loopback only. Pass --lan (or VIBESQUAD_LAN=1) or enable in Settings to listen on LAN/meshnet.");
@@ -731,21 +746,44 @@ if (isMain) {
       }
       if (bindIps.length > 0) {
         const nextMuxes = [];
+        let pending = bindIps.length;
         try {
           const tls = getTls();
           const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
           for (const ip of bindIps) {
             const { mux } = createMeshnetMux({ port, meshnetHost, tls });
+            let muxDead = false;
+            let settled = false;
+            const settle = () => {
+              if (settled) return;
+              settled = true;
+              pending -= 1;
+              if (pending <= 0) setLanStarting(false, listenGen);
+            };
             mux.on("error", (err) => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
               console.warn(`TLS/HTTP mux listener on ${ip}:${port} failed:`, err.message);
+              settle();
+            });
+            mux.on("close", () => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
+              settle();
             });
             mux.listen(port, ip, () => {
+              if (muxDead) {
+                settle();
+                return;
+              }
+              recordLanIpListening(ip, mux, listenGen, tls.ca);
               const label = ip === lanIp
                 ? lanCert.covered
                   ? `Home LAN https://${ip}:${port}`
                   : `Home LAN ${ip}:${port} (HTTPS unavailable: certificate doesn't cover ${ip})`
                 : `Meshnet https://${meshnetHost}:${port} (${ip}:${port})`;
               console.log(`VibeSquad HTTPS/HTTP mux serving on ${label}`);
+              settle();
             });
             nextMuxes.push(mux);
           }
@@ -757,6 +795,7 @@ if (isMain) {
               m.close();
             } catch {}
           }
+          setLanListeningState({ enabled: true, starting: false });
           setLanTlsRefused(err);
           console.warn("TLS setup skipped:", err);
         }

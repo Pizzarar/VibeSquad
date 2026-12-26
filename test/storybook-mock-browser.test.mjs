@@ -8,9 +8,10 @@ import { buildSnapshot, ADAPTERS } from "../server/storybook/api.mjs";
 import { marksFor } from "../server/storybook/marks.mjs";
 import { FILES, git, makeFakeRepo } from "./storybook-fake-repo.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 
 const SHOTS = process.env.VS_TEST_STORYBOOK_SHOTS || path.join(os.homedir(), ".cache", "vs-test-tmp", "hub-mock-storybook");
-const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/10-storybook.png";
+const REF_IMG = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "10-storybook.png");
 const EFI_MINI_PATH = path.resolve("test/fixtures/storybook/efi-mini.json");
 
 const TEST_TMP = os.tmpdir(); // before Playwright setup may move TMPDIR to a browser-only folder, where test git repos do not belong
@@ -517,10 +518,17 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
     await page.getByTestId("sb-mock-fix-btn").first().click();
     await page.getByTestId("sb-mock-notice").waitFor();
 
-    // Views menu preserves all existing Storybook tabs
+    // Views menu preserves all existing Storybook tabs (Review defaults to One at a time with tabs folded)
     await page.getByTestId("sb-mock-views-btn").click();
     await page.getByTestId("sb-mock-views-menu").waitFor();
     await page.getByTestId("sb-mock-view-review").click();
+    const chromeToggle = page.getByTestId("sb-focus-chrome-toggle");
+    if (await chromeToggle.isVisible().catch(() => false)) {
+      await chromeToggle.click();
+    } else {
+      await page.locator(".sb-tabs, [data-testid='sb-focus-chrome-toggle']").first().waitFor();
+      if (await chromeToggle.isVisible().catch(() => false)) await chromeToggle.click();
+    }
     await page.locator(".sb-tabs").waitFor();
     await page.getByTestId("sb-mock-to-map").click();
     await page.getByTestId("sb-mock-map").waitFor();

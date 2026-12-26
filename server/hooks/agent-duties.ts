@@ -67,7 +67,7 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { SEAT_PROVIDER } from "../mock-seat.mjs";
-import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
+import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isModelCapUsage, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
@@ -154,12 +154,15 @@ import {
   isWeakestReviewLine,
   crossLineProviderOf,
   isRegionGated,
+  capBlocksModel,
+  catalogFallbacks,
   isCheapModelCap,
   poolOfRun,
   providerUsesThinkingSuffixes,
   registryRow,
   resolveModelRequest,
   resolveRegisteredModel,
+  rungModels,
   splitThinkingSuffix,
   supportsRequestModality,
 } from "../provider-registry.mjs";
@@ -3447,6 +3450,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.mark("match-profile");
         slots.refresh();
         const usageList = currentUsageList();
+        const modelCaps = usageList.filter(isModelCapUsage).map((e) => e.id);
+        const isModelCapped = (model?: string, pool?: string) =>
+          Boolean(model && modelCaps.some((cap) => capBlocksModel(cap, model, pool)));
         let stakesRaw = reqLabels.stakes || env?.VS_STAKES;
         const kindRaw = reqLabels.kind || env?.VS_KIND;
         let softFailoverReason = "";
@@ -3492,7 +3498,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const leadDefaultOn = leadRequest && reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" &&
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
         if (leadDefaultOn && matchedProfile) {
-          const cur = currentLeadModel(matchedProfile);
+          const cur = currentLeadModel(matchedProfile, { caps: modelCaps });
           if (cur && isLeadUpgradeProvider(matchedProfile.provider)) {
             const m = String(matchedProfile.model ?? "");
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
@@ -4081,11 +4087,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               throw routingModeRefusal(requestedProfileName || matchedProfile.name, `${pinPool}/${callerModelOnMatched}`, reason, "off");
             }
           }
-          // idea-3109 r6 M1: an explicit, available model pin on the matched profile's own provider is judged by
-          // explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to another family.
-          if (callerModelOnMatched && (overrideOnMatched === callerModelOnMatched
-            ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
-            : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
+          // idea-3109 r6 M1 + idea-3161 H1: an explicit, available, non-model-capped pin on the matched profile's own
+          // provider is judged by explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to
+          // another family. A model-capped pin is dropped so failover / stakes routing hops to an uncapped model.
+          if (callerModelOnMatched && !isModelCapped(callerModelOnMatched, spawnFamily(matchedPm.provider, callerModelOnMatched)) &&
+            (overrideOnMatched === callerModelOnMatched
+              ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
+              : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
           if (legacyReviewPinned || legacyContextPinned) {
             // idea-1414 / idea-2067: an explicit provider/model pin on a review-kind or context-resume spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -4152,7 +4160,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               matchedProfile = fo.profile;
               // 12-22 owner Lead 5.6 default: a Lead request failing over onto the stock Lead - Claude row runs the Lead default
               // too (same claude pool admission already judged; 5.6 only while active and advertised).
-              const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile) : "";
+              const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile, { caps: modelCaps }) : "";
               if (foCur && !String(fo.profile.model ?? "").includes("/")) matchedProfile = { ...fo.profile, model: foCur };
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
@@ -4578,8 +4586,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const reason = effectiveProviderMode(finalFamily) === "off" ? "provider-disabled" : "model-disabled";
             throw routingModeRefusal(requestedProfileName || matchedProfile?.name || "spawn", `${finalFamily}/${callerModel}`, reason, "off");
           }
+          const callerModelCapped = Boolean(callerModel) && isModelCapped(callerModel, finalFamily);
           const keepModel =
-            ladderActive && sameProvider && !roleRoute?.explicitCapped && Boolean(callerModel) &&
+            ladderActive && sameProvider && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
@@ -4610,7 +4619,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 effort: undefined as string | undefined,
               }
             // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes() });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
@@ -4659,7 +4668,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (meta) {
               routeTier = meta.route.tier;
               routeRole = meta.route.role ?? "";
-              explicitCapped = meta.explicitCapped && !keepModel && !keepCaller && !legacyReviewPinned;
+              explicitCapped = (meta.explicitCapped || callerModelCapped) && !keepModel && !keepCaller && !legacyReviewPinned;
               // The automatic replay cannot predict a retained caller setting or a pinned legacy reviewer.
               if (!keepCaller && !legacyReviewPinned) {
                 shadow = legacyShadowMismatch(
@@ -4741,14 +4750,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3109 r14 H1: last word on the Lead model (run again after the stakes block for routes that skip it).
         applyLeadGuard();
         const launch = splitProviderModel(next.provider ?? provider, next.model);
-        const cheapLaunch = isCheapModelCap(launch.model) && !keepCaller && !routeOverride?.model;
-        const launchModel = cheapLaunch
-          ? availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: Object.keys(readCappedProviderMap()), routingModes: readRoutingModes() })
-          : availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
+        const launchPool = spawnFamily(launch.provider, launch.model);
+        const launchModelCapped = isModelCapped(launch.model, launchPool);
+        const cheapLaunch = isCheapModelCap(launch.model) && (launchModelCapped || (!keepCaller && !routeOverride?.model));
+        let launchModel: string | null = null;
+        if (cheapLaunch) {
+          launchModel = availableCheapModel(launch.provider, launch.model, next.thinkingOptionId, { caps: modelCaps, routingModes: readRoutingModes() });
+          if (launchModel === null && launchModelCapped) {
+            throw spillRefusal(requestedProfileName || matchedProfile?.name || "spawn", { [launchPool]: "model-capped" }, "all-capped");
+          }
+        } else if (launchModelCapped) {
+          const familyLadder = (loadTierLadder() as Record<string, any>)[launchPool];
+          const tierOrder = [stampTier, "top", "mid", "cheap"].filter((t, i, arr) => t && arr.indexOf(t) === i);
+          const candidates = [
+            ...catalogFallbacks(launch.provider, launch.model),
+            ...tierOrder.flatMap((t) => rungModels(familyLadder?.[t]).map((r: any) => String(r?.model ?? "").trim())),
+          ].filter((id, i, arr) => id && id !== launch.model && arr.indexOf(id) === i);
+          for (const id of candidates) {
+            if (isModelCapped(id, launchPool) || isRegionGated(id)) continue;
+            if (effectiveModelMode(launchPool, id) !== "active") continue;
+            const avail = availableSpawnModel(launch.provider, id, next.thinkingOptionId);
+            if (avail !== null) {
+              launchModel = avail;
+              break;
+            }
+          }
+          if (launchModel === null) {
+            throw spillRefusal(requestedProfileName || matchedProfile?.name || "spawn", { [launchPool]: "model-capped" }, "all-capped");
+          }
+        } else {
+          launchModel = availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
+        }
         if (launchModel !== null && launchModel !== launch.model) {
           next.provider = launch.provider;
           next.model = launchModel;
-          const swappedEffort = cheapLaunch && providerUsesThinkingSuffixes(launch.provider)
+          const swappedEffort = (cheapLaunch || launchModelCapped) && providerUsesThinkingSuffixes(launch.provider)
             ? splitThinkingSuffix(launchModel).effort
             : null;
           if (swappedEffort && next.thinkingOptionId !== swappedEffort) next.thinkingOptionId = swappedEffort;

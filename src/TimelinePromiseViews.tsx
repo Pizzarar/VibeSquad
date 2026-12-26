@@ -15,6 +15,7 @@ import {
   buildDonutSlices,
   countDonePieces,
   countReadyParts,
+  countWorkingParts,
   defaultSelectedPartId,
   donutUsesListLabels,
   formatEasternClockWithSeconds,
@@ -25,12 +26,18 @@ import {
   otherPromisesOf,
   partAccessibleLabel,
   pieceEvidenceLabel,
+  PROMISE_SORT_OPTIONS,
   promiseGroupsWithParts,
+  promiseSummaryLine,
+  readPromiseSortMode,
   safePartImageUrl,
+  sortPromises,
   workerNamesText,
+  writePromiseSortMode,
   type PromiseGitStatus,
   type PromisePart,
   type TimelinePromise,
+  type TimelinePromiseSortMode,
   type TimelinePromiseViewMode,
 } from "./timelinePromiseLogic";
 import "./timelinePromiseViews.css";
@@ -102,16 +109,27 @@ function PartThumbnail({
 }) {
   const src = safePartImageUrl(part.image);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [natSize, setNatSize] = useState<{ src: string; w: number; h: number } | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const showImg = !!src && failedSrc !== src;
+  const activeNat = showImg && natSize && natSize.src === src && natSize.w > 0 && natSize.h > 0
+    ? natSize
+    : null;
+  const thumbStyle: CSSProperties | undefined = size === "lg" && activeNat
+    ? ({ "--pv-img-ar": `${activeNat.w} / ${activeNat.h}` } as CSSProperties)
+    : undefined;
 
   useEffect(() => {
     setLightboxOpen(false);
   }, [src, part.id]);
 
   return (
-    <span className={`pv-thumb pv-thumb-${size}`} data-missing={!showImg || undefined}>
+    <span
+      className={`pv-thumb pv-thumb-${size}`}
+      data-missing={!showImg || undefined}
+      style={thumbStyle}
+    >
       {showImg ? (
         size === "lg" ? (
           <button
@@ -128,6 +146,12 @@ function PartThumbnail({
               alt={`${part.title} preview`}
               loading="eager"
               decoding="async"
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0 && src) {
+                  setNatSize({ src, w: img.naturalWidth, h: img.naturalHeight });
+                }
+              }}
               onError={() => setFailedSrc(src)}
             />
             <span className="pv-thumb-zoom-hint" aria-hidden="true">
@@ -502,6 +526,93 @@ function OtherPromisesBar({
         ))}
       </div>
     </footer>
+  );
+}
+
+function DonutPromiseNav({
+  promises,
+  activePromiseId,
+  sortMode,
+  onSortModeChange,
+  onPickPromise,
+  workingUnavailable = false,
+}: {
+  promises: readonly TimelinePromise[];
+  activePromiseId: string;
+  sortMode: TimelinePromiseSortMode;
+  onSortModeChange: (next: TimelinePromiseSortMode) => void;
+  onPickPromise: (id: string) => void;
+  workingUnavailable?: boolean;
+}) {
+  return (
+    <nav
+      className="pv-donut-promises"
+      aria-label="All promises"
+      data-testid="pv-donut-promises"
+    >
+      <div className="pv-donut-promises-head">
+        <h2 className="mock-px pv-donut-promises-title">Promises ({promises.length})</h2>
+        <label className="pv-donut-sort-wrap">
+          <span className="pv-donut-sort-label">Sort</span>
+          <select
+            className="pv-donut-sort-select"
+            data-testid="pv-donut-sort"
+            aria-label="Sort promises"
+            value={sortMode}
+            onChange={(e) => onSortModeChange(e.target.value as TimelinePromiseSortMode)}
+          >
+            {PROMISE_SORT_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="pv-donut-promises-scroll" data-testid="pv-donut-promises-scroll">
+        {promises.map((p) => {
+          const isCurrent = p.id === activePromiseId;
+          const { ready, total } = countReadyParts(p.parts);
+          const working = !workingUnavailable && countWorkingParts(p.parts) > 0;
+          const summary = promiseSummaryLine(p, workingUnavailable);
+          return (
+            <button
+              key={p.id}
+              type="button"
+              className="pv-promise-nav-row"
+              data-testid={`pv-donut-promise-${p.id}`}
+              data-active={isCurrent || undefined}
+              data-working={working || undefined}
+              data-all-ready={(total > 0 && ready === total) || undefined}
+              aria-current={isCurrent ? "true" : undefined}
+              onClick={() => onPickPromise(p.id)}
+            >
+              <span className="pv-promise-nav-top">
+                <span className="pv-promise-nav-title">{p.title}</span>
+                <span className="pv-promise-nav-count">{formatPartsCount(p.parts)}</span>
+              </span>
+              <span className="pv-promise-nav-bar" aria-hidden="true">
+                {p.parts.length > 0 ? (
+                  p.parts.map((part) => (
+                    <i
+                      key={part.id}
+                      className="pv-promise-nav-seg"
+                      data-ready={part.ready || undefined}
+                      data-working={(!workingUnavailable && part.working.length > 0) || undefined}
+                    />
+                  ))
+                ) : (
+                  <i className="pv-promise-nav-seg pv-promise-nav-seg-empty" />
+                )}
+              </span>
+              <span className="pv-promise-nav-sub" title={summary}>
+                {summary}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </nav>
   );
 }
 
@@ -1552,6 +1663,9 @@ export function PromiseDonutView({
   onCloseDetail,
   otherPromises,
   onPickPromise,
+  allPromises,
+  sortMode = "order",
+  onSortModeChange,
 }: {
   promise: TimelinePromise;
   light: boolean;
@@ -1564,6 +1678,9 @@ export function PromiseDonutView({
   onCloseDetail?: () => void;
   otherPromises?: readonly TimelinePromise[];
   onPickPromise?: (id: string) => void;
+  allPromises?: readonly TimelinePromise[];
+  sortMode?: TimelinePromiseSortMode;
+  onSortModeChange?: (next: TimelinePromiseSortMode) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLElement | null>(null);
@@ -1881,98 +1998,111 @@ export function PromiseDonutView({
       </div>
 
       <div className="pv-donut-body" data-list-labels={useListLabels || undefined}>
-        <div className="pv-donut-stage">
-          <div className="pv-donut-box" data-list-labels={useListLabels || undefined}>
-            <svg
-              className="pv-donut-svg"
-              viewBox={
-                useListLabels
-                  ? `${DONUT_CX - 186} ${DONUT_CY - 186} 372 372`
-                  : `0 0 ${DONUT_VB_W} ${DONUT_VB_H}`
-              }
-              role="presentation"
-            >
-              {slices.map((s) => {
-                const isSelected = selectedPart?.id === s.part.id;
-                const working = !workingUnavailable && s.part.working.length > 0;
-                const workerTitle = workerNamesText(s.part);
-                return (
-                  <g
-                    key={s.part.id}
-                    className="pv-slice"
-                    data-testid={`pv-donut-slice-${s.part.id}`}
-                    data-ready={s.part.ready || undefined}
-                    data-selected={isSelected || undefined}
-                    data-working={working || undefined}
-                    data-working-unknown={workingUnavailable || undefined}
-                    onClick={() => handlePickPart(s.part.id)}
-                  >
-                    <title>{s.part.ready ? `${s.part.title} — Ready to check` : `${s.part.title} — ${missingPiecesText(s.part)}`}</title>
-                    <path className="pv-slice-track" d={s.outerPath} />
-                    {s.fillPath && <path className="pv-slice-fill" d={s.fillPath} />}
-                    <path className="pv-slice-edge" d={s.outerPath} />
-                    {working && (
-                      <image
-                        className="pv-slice-sprite"
-                        href={workerSpriteSrc(light)}
-                        x={s.spriteX - spriteSize / 2}
-                        y={s.spriteY - spriteSize / 2 - 2}
-                        width={spriteSize}
-                        height={spriteSize}
-                        aria-label={workerTitle}
-                        data-testid={`pv-donut-worker-${s.part.id}`}
-                      >
-                        <title>{workerTitle}</title>
-                      </image>
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-
-            <div className="pv-donut-center" data-testid="pv-donut-center" aria-live="polite">
-              <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
-              <span className="pv-kpi-sub">parts ready<br />to check</span>
-            </div>
-
-            {!useListLabels && (
-              <div className="pv-donut-labels" role="group" aria-label={`Parts of ${promise.title}`}>
+        <div className="pv-donut-left">
+          <div className="pv-donut-stage">
+            <div className="pv-donut-box" data-list-labels={useListLabels || undefined}>
+              <svg
+                className="pv-donut-svg"
+                viewBox={
+                  useListLabels
+                    ? `${DONUT_CX - 186} ${DONUT_CY - 186} 372 372`
+                    : `0 0 ${DONUT_VB_W} ${DONUT_VB_H}`
+                }
+                role="presentation"
+              >
                 {slices.map((s) => {
                   const isSelected = selectedPart?.id === s.part.id;
-                  const leftPct = (s.labelX / DONUT_VB_W) * 100;
-                  const topPct = (s.labelY / DONUT_VB_H) * 100;
-                  const tx =
-                    s.labelAlign === "left" ? "0%" : s.labelAlign === "right" ? "-100%" : "-50%";
-                  const style: CSSProperties = {
-                    left: `${leftPct.toFixed(2)}%`,
-                    top: `${topPct.toFixed(2)}%`,
-                    transform: `translate(${tx}, -50%)`,
-                  };
-                  const missing = s.part.ready ? "" : ` — ${missingPiecesText(s.part)}`;
                   const working = !workingUnavailable && s.part.working.length > 0;
+                  const workerTitle = workerNamesText(s.part);
                   return (
-                    <button
+                    <g
                       key={s.part.id}
-                      type="button"
-                      className="pv-donut-label"
-                      style={style}
-                      data-testid={`pv-donut-label-${s.part.id}`}
+                      className="pv-slice"
+                      data-testid={`pv-donut-slice-${s.part.id}`}
                       data-ready={s.part.ready || undefined}
-                      data-working={working || undefined}
                       data-selected={isSelected || undefined}
-                      aria-pressed={isSelected}
-                      aria-label={partAccessibleLabel(s.part, workingUnavailable)}
-                      title={`${s.part.title}${missing}${working ? ` — ${workerNamesText(s.part)}` : ""}`}
+                      data-working={working || undefined}
+                      data-working-unknown={workingUnavailable || undefined}
                       onClick={() => handlePickPart(s.part.id)}
                     >
-                      {working && <span className="pv-work-dot" aria-hidden="true" />}
-                      {s.part.title}
-                    </button>
+                      <title>{s.part.ready ? `${s.part.title} — Ready to check` : `${s.part.title} — ${missingPiecesText(s.part)}`}</title>
+                      <path className="pv-slice-track" d={s.outerPath} />
+                      {s.fillPath && <path className="pv-slice-fill" d={s.fillPath} />}
+                      <path className="pv-slice-edge" d={s.outerPath} />
+                      {working && (
+                        <image
+                          className="pv-slice-sprite"
+                          href={workerSpriteSrc(light)}
+                          x={s.spriteX - spriteSize / 2}
+                          y={s.spriteY - spriteSize / 2 - 2}
+                          width={spriteSize}
+                          height={spriteSize}
+                          aria-label={workerTitle}
+                          data-testid={`pv-donut-worker-${s.part.id}`}
+                        >
+                          <title>{workerTitle}</title>
+                        </image>
+                      )}
+                    </g>
                   );
                 })}
+              </svg>
+
+              <div className="pv-donut-center" data-testid="pv-donut-center" aria-live="polite">
+                <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
+                <span className="pv-kpi-sub">parts ready<br />to check</span>
               </div>
-            )}
+
+              {!useListLabels && (
+                <div className="pv-donut-labels" role="group" aria-label={`Parts of ${promise.title}`}>
+                  {slices.map((s) => {
+                    const isSelected = selectedPart?.id === s.part.id;
+                    const leftPct = (s.labelX / DONUT_VB_W) * 100;
+                    const topPct = (s.labelY / DONUT_VB_H) * 100;
+                    const tx =
+                      s.labelAlign === "left" ? "0%" : s.labelAlign === "right" ? "-100%" : "-50%";
+                    const style: CSSProperties = {
+                      left: `${leftPct.toFixed(2)}%`,
+                      top: `${topPct.toFixed(2)}%`,
+                      transform: `translate(${tx}, -50%)`,
+                    };
+                    const missing = s.part.ready ? "" : ` — ${missingPiecesText(s.part)}`;
+                    const working = !workingUnavailable && s.part.working.length > 0;
+                    return (
+                      <button
+                        key={s.part.id}
+                        type="button"
+                        className="pv-donut-label"
+                        style={style}
+                        data-testid={`pv-donut-label-${s.part.id}`}
+                        data-ready={s.part.ready || undefined}
+                        data-working={working || undefined}
+                        data-selected={isSelected || undefined}
+                        aria-pressed={isSelected}
+                        aria-label={partAccessibleLabel(s.part, workingUnavailable)}
+                        title={`${s.part.title}${missing}${working ? ` — ${workerNamesText(s.part)}` : ""}`}
+                        onClick={() => handlePickPart(s.part.id)}
+                      >
+                        {working && <span className="pv-work-dot" aria-hidden="true" />}
+                        {s.part.title}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
+
+          {allPromises && allPromises.length > 1 && onPickPromise && onSortModeChange && (
+            <DonutPromiseNav
+              promises={allPromises}
+              activePromiseId={promise.id}
+              sortMode={sortMode}
+              onSortModeChange={onSortModeChange}
+              onPickPromise={onPickPromise}
+              workingUnavailable={workingUnavailable}
+            />
+          )}
         </div>
 
         {useListLabels && (
@@ -2095,6 +2225,14 @@ export function TimelinePromiseView({
   phone?: boolean;
 }) {
   const light = useThemeLight();
+  const [sortMode, setSortMode] = useState<TimelinePromiseSortMode>(() =>
+    readPromiseSortMode(typeof localStorage !== "undefined" ? localStorage : null),
+  );
+  const handleSortModeChange = useCallback((next: TimelinePromiseSortMode) => {
+    setSortMode(next);
+    writePromiseSortMode(typeof localStorage !== "undefined" ? localStorage : null, next);
+  }, []);
+  const sortedPromises = useMemo(() => sortPromises(promises, sortMode), [promises, sortMode]);
   const [activePromiseId, setActivePromiseId] = useState<string | null>(() => promises[0]?.id ?? null);
   const activePromise = useMemo(
     () => promises.find((p) => p.id === activePromiseId) ?? promises[0] ?? null,
@@ -2230,6 +2368,7 @@ export function TimelinePromiseView({
   };
 
   const others = activePromise ? otherPromisesOf(promises, activePromise.id) : [];
+  const showDonutPromiseNav = !phone && mode === "donut" && promises.length > 1;
   const countLabel = promises.length
     ? `${promises.length} ${promises.length === 1 ? "promise" : "promises"}`
     : "";
@@ -2393,6 +2532,7 @@ export function TimelinePromiseView({
       className="pv-win mock-win"
       data-testid="promise-view"
       data-mode={mode}
+      data-donut-promises={showDonutPromiseNav || undefined}
       data-owns-escape={ownsMapEscape ? "detail" : undefined}
       aria-label="Timeline promises"
     >
@@ -2507,6 +2647,10 @@ export function TimelinePromiseView({
                 workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
                 onSelectPart={(id) => setSelectedPartId(id)}
+                allPromises={sortedPromises}
+                sortMode={sortMode}
+                onSortModeChange={handleSortModeChange}
+                onPickPromise={handlePickPromise}
               />
             )}
           </div>

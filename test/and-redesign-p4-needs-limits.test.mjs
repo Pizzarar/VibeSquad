@@ -544,23 +544,51 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         await page.getByTestId("phone-more").tap();
         await page.getByTestId("phone-usage-btn").tap();
         await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
-        const mixedCheck = await page.evaluate(() => ({
-          rows: [...document.querySelectorAll(".usage-mock-limit-row")].map((el) => ({
-            provider: el.getAttribute("data-provider"),
-            fresh: el.getAttribute("data-has-data"),
-            stale: el.getAttribute("data-stale"),
-            warn: el.classList.contains("is-warn"),
-            text: el.textContent ?? "",
-          })),
-          toolbarNote: document.querySelector('[data-testid="usage-mock-toolbar-note"]')?.textContent?.trim() ?? "",
-          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-        }));
+        const mixedCheck = await page.evaluate(() => {
+          const probe = document.createElement("span");
+          probe.style.display = "none";
+          document.body.appendChild(probe);
+          const resolveColor = (expr) => {
+            probe.style.color = expr;
+            return getComputedStyle(probe).color;
+          };
+          const tokens = {
+            amber: resolveColor("var(--amber)"),
+            amberT: resolveColor("var(--amber-t)"),
+            mintT: resolveColor("var(--mint-t)"),
+            muted: resolveColor("var(--muted)"),
+          };
+          probe.remove();
+          return {
+            tokens,
+            rows: [...document.querySelectorAll(".usage-mock-limit-row")].map((el) => {
+              const pct = el.querySelector(".usage-mock-limit-pct");
+              const filled = el.querySelector(".usage-mock-seg.is-filled");
+              return {
+                provider: el.getAttribute("data-provider"),
+                fresh: el.getAttribute("data-has-data"),
+                stale: el.getAttribute("data-stale"),
+                warn: el.classList.contains("is-warn"),
+                pctColor: pct ? getComputedStyle(pct).color : "",
+                barColor: filled ? getComputedStyle(filled).backgroundColor : "",
+                text: el.textContent ?? "",
+              };
+            }),
+            toolbarNote: document.querySelector('[data-testid="usage-mock-toolbar-note"]')?.textContent?.trim() ?? "",
+            overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        });
         assert.equal(mixedCheck.rows.length, 3);
         assert.equal(mixedCheck.rows[0].provider, "claude");
         assert.equal(mixedCheck.rows[0].fresh, "true");
+        assert.equal(mixedCheck.rows[0].pctColor, mixedCheck.tokens.mintT, "fresh ok row value color must stay --mint-t");
+        assert.notEqual(mixedCheck.rows[0].pctColor, mixedCheck.tokens.amberT);
         assert.equal(mixedCheck.rows[2].provider, "claude");
         assert.equal(mixedCheck.rows[2].stale, "true");
         assert.equal(mixedCheck.rows[2].warn, true);
+        assert.equal(mixedCheck.rows[2].pctColor, mixedCheck.tokens.amberT, "stale row value color must use --amber-t");
+        assert.equal(mixedCheck.rows[2].pctColor, mixedCheck.rows[2].barColor, "stale row value color must match its amber bar");
+        assert.notEqual(mixedCheck.rows[2].pctColor, mixedCheck.tokens.muted, "stale row value color must not be muted lavender");
         assert.match(mixedCheck.rows[2].text, /weekly.*18% left.*Last known · age unknown/);
         assert.equal(mixedCheck.toolbarNote, "Old: Claude weekly (age unknown)");
         assert.equal(mixedCheck.overflow, false, `unexpected horizontal overflow at ${vp.width}x${vp.height}`);
