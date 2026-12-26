@@ -103,9 +103,10 @@ export function isTemporaryExclusion(reason) {
   return reason === "reserved" || reason === "canary-in-flight";
 }
 
-export function spillRefusal(role, exclusions, reason = "all-capped") {
-  return Object.assign(new Error(`No eligible pool for ${role}: ${JSON.stringify(exclusions)}`),
-    { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason, role, exclusions });
+export function spillRefusal(role, exclusions, reason = "all-capped", { nextResetAt = null } = {}) {
+  const suffix = nextResetAt ? `; next reset: ${nextResetAt}` : "";
+  return Object.assign(new Error(`No eligible pool for ${role}: ${JSON.stringify(exclusions)}${suffix}`),
+    { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason, role, exclusions, ...(nextResetAt ? { nextResetAt } : {}) });
 }
 
 // Candidates are already scoped to the requested role, tier and independent

@@ -164,7 +164,7 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
     ...extra.filter(isModelCap),
   ];
   const unknown = [], softCaps = {}, quota = {};
-  const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
+  const options = { ...opts, disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
   for (const pool of poolIds(extra.filter(key => !isModelCap(key)))) {
     const q = poolQuota(pool, usageList, options);
@@ -406,7 +406,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       }
       route = earlyPairRoute;
     } else {
-      return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
+      return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route?.spill?.nextResetAt ?? null }) };
     }
   }
   let explicitCapped = false;
@@ -509,7 +509,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     return { profile: null, route: route.provider ? route : null, explicitCapped, override: applied, reviewWaits };
   }
   if (route.capped && !applied?.refused) {
-    return { profile: null, route, explicitCapped, override: applied, refusal: spillRefusal(found.key, route.spill?.exclusions ?? {}) };
+    return { profile: null, route, explicitCapped, override: applied, refusal: spillRefusal(found.key, route.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route.spill?.nextResetAt ?? null }) };
   }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();

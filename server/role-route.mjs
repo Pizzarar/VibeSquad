@@ -11,7 +11,7 @@ import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-
 import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, nextQuotaResetAt, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
 import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, isModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
@@ -498,12 +498,16 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   }
   let spill;
   if (!provider || disabledOverride) {
-    const candidates = order.map(pool => ({
-      pool,
-      ...(legacy ? { model: hopOf(pool)?.model } : choice(pool)),
-      quota: { ...quota?.[pool], softOverQuota: softMap.has(pool) },
-      exclude: capped.has(pool) && (quota?.[pool]?.reason || "hard-capped"),
-    }));
+    const candidates = order.map((pool, index) => {
+      const q = quota?.[pool];
+      const fallbackWeekly = index > 0 && !capped.has(pool) && Boolean(q?.fallbackWeeklyOverQuota);
+      return {
+        pool,
+        ...(legacy ? { model: hopOf(pool)?.model } : choice(pool)),
+        quota: { ...q, softOverQuota: softMap.has(pool), ...(fallbackWeekly && q?.fallbackWeeklyResetsAt ? { resetsAt: q.fallbackWeeklyResetsAt } : {}) },
+        exclude: capped.has(pool) ? (q?.reason || "hard-capped") : fallbackWeekly ? (q?.fallbackWeeklyReason || "fallback-weekly-capped") : false,
+      };
+    });
     // The flags-only API has no numeric margins. Preserve its known/unknown
     // partition and chain ties without assigning a synthetic usage percentage.
     const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, useOwnerChain: useScores || legacy, slots, modality, exclusions, unknownSet, now, lookup });
@@ -527,6 +531,8 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       }
     } else {
       // The pure resolver retains a diagnostic route. Dispatchers refuse it.
+      const nextResetAt = nextQuotaResetAt(candidates.map(c => c.quota), now);
+      if (nextResetAt) spill = { ...spill, nextResetAt };
       const direct = ROUTE_POOLS[order[0]]?.direct;
       provider = direct && order.includes(direct) ? direct : order[0];
       if (order.length) reasons.push("all-capped");
