@@ -1,9 +1,12 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import {
   isProviderOverQuota,
   normalizedCapKey,
@@ -293,4 +296,136 @@ test("L4: pinned-rung path in resolveRoute passes pool to modelCapped", () => {
   });
   assert.equal(direct.provider, "claude");
   assert.equal(direct.model, "claude-opus-5-5");
+});
+
+test("H1 + L2: legacy spawn-hook keepModel and last-word launch never launch model-capped claude-opus-5-6", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "w15-legacy-hook-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  const profilesPath = join(vsHome, "profiles.json");
+  const capPath = join(vsHome, "capped-providers.json");
+  const cwd = "/projects/VibeSquad/.worktrees/w15-legacy-hook";
+  writeFileSync(
+    teamsFile,
+    JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+    "utf8",
+  );
+  writeFileSync(profilesPath, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }), "utf8");
+  const envKeys = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+  const prev = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  process.env.VIBESQUAD_HOME = vsHome;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  process.env.VIBESQUAD_PROFILES_PATH = profilesPath;
+  process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capPath;
+
+  const makeHarness = (overrides = {}) => {
+    const before = new Map();
+    const server = {
+      before: (name, fn) => (before.set(name, fn), () => before.delete(name)),
+      on: () => () => {},
+    };
+    let now = 0;
+    const stop = createPlugin({
+      dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }),
+      startWatcher: false,
+      setLabels: async () => {},
+      archiveAgent: async () => {},
+      applyAgentSettings: async () => {},
+      refuseAgent: async () => {},
+      ...overrides,
+    })(server);
+    const spawn = async (config, labels, env = {}) => {
+      now++;
+      const req = { config: { cwd, ...config }, labels, env };
+      return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
+    };
+    return { stop, spawn };
+  };
+
+  try {
+    // 1. Disk/vs cap on claude-opus-5-6: legacy Lead and legacy Worker at non-normal stakes with explicit 5.6 pin.
+    const hCap = makeHarness({ cappedProviders: { "claude-opus-5-6": { reason: "cli cap" } } });
+    try {
+      const leadOut = await hCap.spawn(
+        { title: "★ Solid", provider: "claude", model: "claude-opus-5-6" },
+        { profile: "Lead - Claude", team: "vibesquad", lane: "vibesquad", role: "lead", stakes: "tierA-invariant" },
+      );
+      assert.equal(leadOut.config.provider, "claude");
+      assert.equal(leadOut.config.model, "claude-opus-5-5", "legacy Lead with explicit 5.6 pin hops to 5.5 when 5.6 is capped");
+
+      const workerOut = await hCap.spawn(
+        { title: "Solid worker", provider: "claude", model: "claude-opus-5-6" },
+        { profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", role: "worker", stakes: "tierA-invariant" },
+      );
+      assert.equal(workerOut.config.provider, "claude");
+      assert.equal(workerOut.config.model, "claude-opus-5-5", "legacy Worker with explicit 5.6 pin hops to 5.5 when 5.6 is capped");
+
+      // Last-word launch path: profile-override keeps caller's 5.6 past profile/stakes, last-word rewrites to uncapped claude model.
+      const keepCallerOut = await hCap.spawn(
+        { title: "Solid override", provider: "claude", model: "claude-opus-5-6" },
+        { profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", role: "worker", "profile-override": "1" },
+      );
+      assert.equal(keepCallerOut.config.provider, "claude");
+      assert.notEqual(keepCallerOut.config.model, "claude-opus-5-6", "last-word launch rewrites model-capped 5.6");
+    } finally {
+      hCap.stop?.();
+    }
+
+    // 2. Usage-reported exhaustion on claude-opus-5-6 (no disk cap): same protection on keepModel and last-word launch.
+    const hUsage = makeHarness({
+      cappedProviders: {},
+      usageProviders: [{ id: "claude-opus-5-6", status: "exhausted", usedPct: 100 }],
+    });
+    try {
+      const leadUsage = await hUsage.spawn(
+        { title: "★ Solid usage", provider: "claude", model: "claude-opus-5-6" },
+        { profile: "Lead - Claude", team: "vibesquad", lane: "vibesquad", role: "lead", stakes: "tierA-security" },
+      );
+      assert.equal(leadUsage.config.provider, "claude");
+      assert.equal(leadUsage.config.model, "claude-opus-5-5", "usage cap on 5.6 hops legacy Lead to 5.5");
+
+      const keepUsage = await hUsage.spawn(
+        { title: "Solid usage override", provider: "claude", model: "claude-opus-5-6" },
+        { profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", role: "worker", "profile-override": "1" },
+      );
+      assert.equal(keepUsage.config.provider, "claude");
+      assert.notEqual(keepUsage.config.model, "claude-opus-5-6", "last-word launch respects usage-based model cap");
+    } finally {
+      hUsage.stop?.();
+    }
+
+    // 3. Last-word launch refuses when claude-opus-5-6 is capped and no uncapped active model remains in claude.
+    writeFileSync(
+      profilesPath,
+      JSON.stringify({
+        profiles: DEFAULT_PACK_PROFILES,
+        providers: {
+          modelModes: {
+            "claude-opus-5-5": "off",
+            "claude-sonnet-5-5": "off",
+            "claude-haiku-5-5": "off",
+          },
+        },
+      }),
+      "utf8",
+    );
+    const hRefuse = makeHarness({ cappedProviders: { "claude-opus-5-6": { reason: "cli cap" } } });
+    try {
+      await assert.rejects(
+        () =>
+          hRefuse.spawn(
+            { title: "Solid none left", provider: "claude", model: "claude-opus-5-6" },
+            { profile: "Implement - Sonnet", team: "vibesquad", lane: "vibesquad", role: "worker", "profile-override": "1" },
+          ),
+        (err) => Boolean(err?.spawnRefused),
+        "last-word launch refuses when no uncapped active model exists in the family",
+      );
+    } finally {
+      hRefuse.stop?.();
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

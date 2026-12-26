@@ -25,7 +25,7 @@ export async function assertStudioSpawnLocked(opts) {
   return gate.workId;
 }
 
-import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage, isModelCapUsage } from "./provider-failover.mjs";
+import { availableSpawnModel, availableCheapModel, isModelCapUsage } from "./provider-failover.mjs";
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
