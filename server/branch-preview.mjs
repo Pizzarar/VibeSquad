@@ -13,6 +13,7 @@ import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteSt
 import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
+import { buildGodotWeb, isGodotProject } from "./try-godot.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import {
   getJudgingSession,
@@ -280,6 +281,10 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
+    const gzManifest = buildOut && typeof buildOut === "object" && buildOut.gzManifest && typeof buildOut.gzManifest === "object"
+      ? buildOut.gzManifest
+      : null;
+    const isGodot = Boolean(buildOut && typeof buildOut === "object" && buildOut.isGodot);
     const dist = customDist ? resolve(sc.path, customDist) : join(sc.path, "dist");
     if (!existsSync(dist)) {
       throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
@@ -292,7 +297,15 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     }
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
-    writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
+    writeFileSync(cfg, JSON.stringify({
+      project,
+      ref,
+      repoRoot,
+      pinnedSha: sha,
+      home: home ?? null,
+      ...(isGodot ? { isGodot: true } : {}),
+      ...(gzManifest ? { gzManifest } : {}),
+    }));
     const spawnEnv = { ...process.env };
     if (watchParent) spawnEnv.VS_PREVIEW_PARENT_PID = String(process.pid);
     else delete spawnEnv.VS_PREVIEW_PARENT_PID;
@@ -415,8 +428,9 @@ function waitReady(child, timeoutMs = 10_000) {
   });
 }
 
-/** `vite build` of the branch with a scrubbed env (no inherited secrets; HOME/TMPDIR inside the scratch unit), own process group. */
+/** `vite build` (or Godot web export when `project.godot` is present) with scrubbed env and own process group. */
 async function defaultBuild(cwd, ctx) {
+  if (isGodotProject(cwd)) return buildGodotWeb(cwd, ctx);
   const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
