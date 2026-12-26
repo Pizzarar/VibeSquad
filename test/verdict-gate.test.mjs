@@ -529,7 +529,9 @@ test("idea-2408 evaluateVerdictGate: 4-count PASS on the tip passes, FAIL fails 
   assert.equal(stale.code, GATE_EXIT.staleHash);
   // idea-2838: a 4-count PASS with C+H>0 behaves exactly as a 3-count PASS with H>0 does: neither passes (fail closed).
   assert.equal(gate("PASS 1/0/0/0 9c961780").code, GATE_EXIT.noVerdict);
-  assert.equal(gate("PASS 1/0/0/0 9c961780").reason, gate("PASS 1/0/0 9c961780").reason);
+  // idea-3556: both name the contradictory line as the reason.
+  assert.match(gate("PASS 1/0/0/0 9c961780").reason, /^no verdict line \(contradictory: PASS 1\/0\/0\/0 9c961780\)/);
+  assert.match(gate("PASS 1/0/0 9c961780").reason, /^no verdict line \(contradictory: PASS 1\/0\/0 9c961780\)/);
   assert.equal(gate("PASS 0/0/0/0/2 9c961780").code, GATE_EXIT.noVerdict, "5-count is not a verdict");
 });
 
