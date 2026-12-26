@@ -1597,7 +1597,7 @@ export class Runner {
     // inflight: OPEN TURNS, not prompts (each adapter emits one idle per finished turn); > 0 means this agent holds a
     // turn slot. A steer into a turn already running merges into it (one idle), so it must not open a second slot.
     this._startGen.set(id, (this._startGen.get(id) ?? 0) + 1); // before the start: a reap armed by an earlier end sees it at once
-    const entry = { status: 'starting', handle: null, provider, family: providerFamily(provider), systemPrompt, sessionId: resume ?? null, parked: false, lastActive: Date.now(), lastEvent: Date.now(), quiet: false, inflight: 0, turns: resume ? 1 : 0, perms: new Set(), criticalTools: new Map(), parkTimer: null, progress: 0, idleProgress: 0, turnGen: 0, work: null, heldSince: null, role: roleOf(meta), team: meta?.team ?? meta?.labels?.team ?? null, lane: meta?.lane ?? meta?.labels?.lane ?? null };
+    const entry = { status: 'starting', handle: null, provider, family: providerFamily(provider), systemPrompt, sessionId: resume ?? null, parked: false, lastActive: Date.now(), lastEvent: Date.now(), quiet: false, inflight: 0, turns: resume ? 1 : 0, perms: new Set(), criticalTools: new Map(), parkTimer: null, progress: 0, idleProgress: 0, turnGen: 0, work: null, heldSince: null, role: roleOf(meta), profile: (typeof meta?.profile === 'string' && meta.profile.trim()) ? meta.profile.trim() : ((typeof meta?.labels?.profile === 'string' && meta.labels.profile.trim()) ? meta.labels.profile.trim() : null), stopCause: null, stopKilling: false, team: meta?.team ?? meta?.labels?.team ?? null, lane: meta?.lane ?? meta?.labels?.lane ?? null };
     this.live.set(id, entry);
     const emit = (type, data) => {
       // A late event from a child that was just parked/killed (killTree is async on Windows) must not touch a dead
@@ -1621,6 +1621,8 @@ export class Runner {
           // slot after the previous idle cleared it. Over-cap is allowed (like OWNER_OVER_CAP / a quiet turn): the
           // agent was already admitted, so it is never re-queued or cancelled for a turn it is already running.
           if (entry.inflight === 0) entry.inflight = 1;
+          // A fresh turn starting after an earlier turn interrupt must not blame that old cause on a later exit.
+          if (!entry.stopKilling) entry.stopCause = null;
           this._turnStarted(entry);
         }
         if (data.status === 'idle') {
@@ -1628,6 +1630,8 @@ export class Runner {
           entry.slashTurn = false; // idea-869: the slash-command turn (if it was one) is over
           entry.turns++;
           entry.idleProgress = entry.progress;
+          // A completed turn ends a plain cancel interrupt; keep review-timeout until a fresh turn starts, and keep process-killing stops.
+          if (!entry.stopKilling && entry.stopCause !== 'review-timeout') entry.stopCause = null;
           turnEnded = true;
           this._releaseOverCap(entry, 1); // an owner/digest turn that was running over the cap just ended
         }
@@ -1668,6 +1672,8 @@ export class Runner {
             ? `refused session start: adapter omitted session model for attested Tier A Review (attested="${attested}")`
             : `refused session start: adapter selected model "${reportedModel}"${reportedEffort ? ` (effort="${reportedEffort}")` : ''} does not match server-attested model "${attested}"${attestedEffort ? ` (effort="${attestedEffort}")` : ''}`;
           entry.cancelled = true;
+          entry.stopCause = 'attested-mismatch';
+          entry.stopKilling = true;
           this.store.append(id, 'error', { message: msg, code });
           if (entry.handle) { try { entry.handle.kill(); } catch { /* best effort */ } }
           else entry.killOnStart = true;
@@ -1693,7 +1699,7 @@ export class Runner {
       if (permResolved && !turnEnded && entry.inflight === 0 && entry.turns >= 1 && this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
       if (turnEnded) { // after the idle is logged, so a queued follow-up for this same agent logs its running after it
         this._clearSwapForSuccessor(id);
-        if (entry.archiveWhenIdle) this._stopKeepingSession(id, entry); // archived mid-turn: stop now (any prompts still queued in the child are moot)
+        if (entry.archiveWhenIdle) this._stopKeepingSession(id, entry, 'archive'); // archived mid-turn: stop now (any prompts still queued in the child are moot)
         else this._scheduleParkAfterTurn(id, entry);
         this._pump(); // a turn slot just freed
       }
@@ -1721,7 +1727,15 @@ export class Runner {
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
               ...(!entry.sessionId ? { retryText: entry.setupText } : {}) });
             this.store.append(id, 'status', { status: 'parked' });
-          } else this.store.append(id, 'exit', info);
+          } else {
+            const isNotableExit = Boolean(info?.error || info?.signal || (info?.code != null && info.code !== 0));
+            const exitEvent = {
+              ...info,
+              ...(entry.stopCause ? { stoppedBy: entry.stopCause } : {}),
+              ...(isNotableExit && entry.profile ? { profile: entry.profile } : {}),
+            };
+            this.store.append(id, 'exit', exitEvent);
+          }
           if (this.live.get(id) === entry) this.live.delete(id);
           this._reapAfterEnd(id, entry, 'exit');
           this._pump();
@@ -1925,7 +1939,7 @@ export class Runner {
       // Interrupt just the open turn. Archive arms a hard kill, unsafe here.
       if (f.status !== 'running' || entry.limit === 'confirmed-quota-exhausted' || entry.cancelled || entry.archiveWhenIdle) return false;
       this.store.append(id, 'error', { message, code: 'REVIEW_TIMEOUT' });
-      try { this.cancel(id); } catch (err) { console.error('review interrupt failed', id, err); }
+      try { this.cancel(id, 'review-timeout'); } catch (err) { console.error('review interrupt failed', id, err); }
     } else {
       if (f.lastState !== 'queued' || this.live.get(id)?.inflight) return false;
       // All queued inputs are stale (a new input advances lastActivityTs).
@@ -2353,11 +2367,14 @@ export class Runner {
 
   // Ends an agent's process for good measure but leaves it resumable: with a session it is logged as parked (so unarchive + send
   // resumes it) even when mid-turn or still starting; without one the kill logs a plain exit. Frees its live and turn slots.
-  _stopKeepingSession(id, entry) {
+  _stopKeepingSession(id, entry, cause = 'stop') {
     clearTimeout(entry.parkTimer);
     this._clearArchive(entry);
     this._releaseOverCap(entry, Infinity); // any owner/digest over-cap turns end with the session stop
     if (!entry.handle || this.live.get(id) !== entry) return;
+    entry.stopCause = cause;
+    entry.stopKilling = true;
+    entry.killSent = true;
     if (entry.sessionId && this.adapters[entry.provider]?.canPark) {
       entry.parked = true;
       this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null });
@@ -3284,15 +3301,24 @@ export class Runner {
   // Live tail of every log append: fn(id, event). Returns the unsubscribe.
   subscribe(fn) { return this.store.onAppend(fn); }
 
-  cancel(id) {
+  cancel(id, reason = 'cancel') {
     const entry = this.live.get(id);
     if (!entry?.handle) throw new Error(`agent ${id} is not running`);
     entry.cancelled = true;
-    this.store.append(id, 'cancel', {});
+    if (!entry.stopKilling && (!entry.stopCause || entry.stopCause === 'cancel')) entry.stopCause = reason;
+    this.store.append(id, 'cancel', reason && reason !== 'cancel' ? { reason } : {});
     entry.handle.cancel();
   }
 
-  kill(id) { this.live.get(id)?.handle?.kill(); }
+  kill(id, cause = 'kill') {
+    const entry = this.live.get(id);
+    if (entry) {
+      entry.stopCause = cause;
+      entry.stopKilling = true;
+      entry.killSent = true;
+    }
+    entry?.handle?.kill();
+  }
 
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
   updateMeta(id, patch = {}) {
@@ -3466,11 +3492,13 @@ export class Runner {
     this._announceQueue();
     const e = this.live.get(id);
     if (e?.handle) {
-      if (e.inflight === 0) this._stopKeepingSession(id, e); // idle or starting, no turn open: nothing to wait for
+      if (e.inflight === 0) this._stopKeepingSession(id, e, 'archive'); // idle or starting, no turn open: nothing to wait for
       else {
         e.archiveWhenIdle = true;
-        try { this.cancel(id); } catch { /* already ending */ }
-        e.archiveTimer = setTimeout(() => { if (this.live.get(id) === e) this._stopKeepingSession(id, e); this._pump(); }, this.archiveKillMs); // hung or ignoring cancel
+        e.stopCause = 'archive';
+        e.stopKilling = true;
+        try { this.cancel(id, 'archive'); } catch { /* already ending */ }
+        e.archiveTimer = setTimeout(() => { if (this.live.get(id) === e) this._stopKeepingSession(id, e, 'archive'); this._pump(); }, this.archiveKillMs); // hung or ignoring cancel
         e.archiveTimer.unref?.();
       }
     } else this._reapArchivedNotLive(id);
@@ -3514,7 +3542,9 @@ export class Runner {
       }
       if (!isDirectory) throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
       const wasAutoArchived = this._fold(id)?.meta?.labels?.['vs.auto-archived'] === '1';
-      this._clearArchive(this.live.get(id));
+      const live = this.live.get(id);
+      this._clearArchive(live);
+      if (live && live.stopCause === 'archive' && !live.killSent) { live.stopCause = null; live.stopKilling = false; }
       this.store.append(id, 'unarchive', {});
       if (wasAutoArchived) (this._revivedRetired ??= new Set()).add(id);
     });
@@ -4073,7 +4103,7 @@ export class Runner {
       try { e.handle?.interruptMeter?.(); } catch { /* unmatched meter_start still fails closed */ }
     }
     for (const id of [...this.live.keys()]) {
-      if (waiting.has(id)) { const e = this.live.get(id); if (e) e.parked = true; this.kill(id); continue; } // parked flag: onExit logs nothing
+      if (waiting.has(id)) { const e = this.live.get(id); if (e) e.parked = true; this.kill(id, 'runner-shutdown'); continue; } // parked flag: onExit logs nothing
       if (keepResumable) {
         const e = this.live.get(id);
         if (e) e.parked = true; // onExit/emit log nothing, even for a child still starting
@@ -4087,7 +4117,7 @@ export class Runner {
         continue;
       }
       try { this.store.append(id, 'exit', { code: null, reason: 'runner-shutdown' }); } catch { /* best effort */ }
-      this.kill(id);
+      this.kill(id, 'runner-shutdown');
     }
     this.live.clear();
     try { this.foldIndexSave = this.saveFoldIndexSync(); } catch { /* only a cache: the next boot folds what it lacks */ }

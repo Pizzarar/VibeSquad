@@ -13,7 +13,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runne
 import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
-import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
+import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE, formatStderrTail } from "../../runner/provider-errors.mjs";
 import { pidAlive, WORKTREE_CLEANUP_BUSY, worktreeLogDirs } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
@@ -804,7 +804,9 @@ export function reduceTurn(t, e) {
     if (inTurn && (e.error || e.signal || (e.code ?? 0) !== 0)) t.errored = true; // died mid-turn
     if (!inTurn) return null;
     const exitReason = e.signal && e.code == null ? `signal ${e.signal}` : `code ${e.code ?? "?"}`;
-    const error = { message: String(e.error ?? `agent exited (${exitReason})`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
+    const stopNote = typeof e.stoppedBy === "string" && e.stoppedBy ? `, stopped by ${e.stoppedBy}` : "";
+    const stderrNote = typeof e.stderr === "string" && e.stderr.trim() ? `: stderr: ${formatStderrTail([e.stderr])}` : "";
+    const error = { message: String(e.error ?? `agent exited (${exitReason}${stopNote})${stderrNote}`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
     t.failedTurn = String(e.seq);
     return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error } };
   }

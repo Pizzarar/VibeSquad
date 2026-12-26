@@ -17,6 +17,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
+import { clipRedacted, formatStderrTail, redactStderr } from "../runner/provider-errors.mjs";
 import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily, registryRow } from "./provider-registry.mjs";
 import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
@@ -559,7 +560,19 @@ function foldEvent(st, ev) {
     if (ev.meta?.labels?.["vs.restarted-from"]) st.restartedOrResumed = true;
   } else if (ev.type === "resume") {
     st.restartedOrResumed = true;
+    st.exitFolded = false;
+    st.pendingStopCause = undefined;
+    st.lastStopCause = undefined;
+  } else if (ev.type === "parked") {
+    st.exitFolded = false;
+    st.pendingStopCause = undefined;
+    st.lastStopCause = undefined;
   } else if (ev.type === "session" && (ev.sessionId || ev.model)) {
+    if (st.exitFolded) {
+      st.exitFolded = false;
+      st.pendingStopCause = undefined;
+      st.lastStopCause = undefined;
+    }
     if (ev.model) st.model = ev.model;
     // Provider totals survive a resume of the same session. Estimates restart
     // with every ACP process, even if the session id stays the same.
@@ -581,16 +594,55 @@ function foldEvent(st, ev) {
     }
     if (ev.status === "parked" || ev.status === "exited") st.parkedEnd = true; // usa-70: an ended (not just idle) run
     else if (ev.status === "running" || ev.status === "starting" || ev.status === "queued") st.parkedEnd = false;
+    if (ev.status === "starting") {
+      st.exitFolded = false;
+      st.pendingStopCause = undefined;
+      st.lastStopCause = undefined;
+    }
     // working intervals run from status "running" to "idle"/"parked"/"exited"; an open interval is closed at lastTs.
     if (ev.status === "running") {
       if (st.runningSince === undefined && t !== null) st.runningSince = t;
+      if (st.exitFolded) {
+        st.exitFolded = false;
+        st.pendingStopCause = undefined;
+        st.lastStopCause = undefined;
+      } else if (st.pendingStopCause && !PROCESS_STOP_CAUSES.has(st.pendingStopCause)) {
+        st.pendingStopCause = undefined;
+      }
     } else if (WORKING_END_STATUSES.has(ev.status)) {
       if (st.runningSince !== undefined && t !== null) {
         st.workingMs += Math.max(0, t - st.runningSince);
         st.runningSince = undefined;
       }
+      if (ev.status === "idle" && st.pendingStopCause && st.pendingStopCause !== "review-timeout" && !PROCESS_STOP_CAUSES.has(st.pendingStopCause)) {
+        st.pendingStopCause = undefined;
+      }
     }
+  } else if (ev.type === "cancel") {
+    const reason = typeof ev.reason === "string" && ev.reason.trim() ? ev.reason.trim() : "cancel";
+    if (!st.pendingStopCause || st.pendingStopCause === "cancel") st.pendingStopCause = reason;
+  } else if (ev.type === "archive") {
+    st.pendingStopCause = "archive";
+  } else if (ev.type === "unarchive") {
+    if (st.pendingStopCause === "archive") st.pendingStopCause = undefined;
   } else if (ev.type === "exit" || ev.type === "error") {
+    if (ev.type === "error" && ev.code === "REVIEW_TIMEOUT") st.pendingStopCause = "review-timeout";
+    else if (ev.type === "error" && (ev.code === "ATTESTED_MODEL_MISMATCH" || ev.code === "ATTESTED_MODEL_UNVERIFIED")) st.pendingStopCause = "attested-mismatch";
+    let exitStopCause = "";
+    if (ev.type === "exit") {
+      if (typeof ev.profile === "string" && ev.profile.trim() && !st.profile) {
+        const raw = ev.profile.trim();
+        st.profile = PROFILE_NAME_BY_ID.get(raw) ?? raw;
+      }
+      const evStop = (typeof ev.stoppedBy === "string" && ev.stoppedBy.trim())
+        || (typeof ev.reason === "string" && ev.reason.trim())
+        || "";
+      exitStopCause = evStop || st.pendingStopCause || (st.exitFolded ? (st.lastStopCause ?? "") : "");
+      if (exitStopCause) st.lastStopCause = exitStopCause;
+      else if (!st.exitFolded) st.lastStopCause = undefined;
+      st.pendingStopCause = undefined;
+      st.exitFolded = true;
+    }
     st.curTools = undefined; // usa-40 R1 M3: a failed turn's tools must not leak into the next turn
     st.curTurnDispatched = false;
     st.curTrigger = "none";
@@ -600,8 +652,27 @@ function foldEvent(st, ev) {
     if (ev.type === "error" || ev.error != null || (ev.code != null && ev.code !== 0)) {
       st.exitError = true;
       st.errors = (st.errors ?? 0) + 1;
-      const msg = ev.type === "error" ? (ev.message ?? ev.error) : (ev.error ?? (ev.code != null && ev.code !== 0 ? `exit code ${ev.code}` : ""));
-      if (msg) { st.lastError = String(msg).slice(0, 200); st.lastErrorTs = t; }
+      const stderrTail = typeof ev.stderr === "string" && ev.stderr.trim() ? formatStderrTail([ev.stderr]) : "";
+      let msg;
+      if (ev.type === "error") {
+        const base = ev.message ?? ev.error ?? "";
+        msg = base && stderrTail && !String(base).includes("stderr:") ? `${redactStderr(base)} (stderr: ${stderrTail})` : (base ? String(base) : "");
+      } else if (ev.error != null) {
+        msg = ev.error;
+      } else if (ev.code != null && ev.code !== 0) {
+        const prefix = `exit code ${ev.code}${exitStopCause ? ` (stopped by ${exitStopCause})` : ""}`;
+        if (stderrTail) {
+          const room = Math.max(0, 200 - prefix.length - ": stderr: ".length);
+          msg = room > 0 ? `${prefix}: stderr: ${clipRedacted(stderrTail, room, "tail")}` : prefix;
+        } else if (st.lastError && /^error_during_execution\b/i.test(st.lastError)) {
+          msg = `${prefix} after: ${st.lastError}`;
+        } else {
+          msg = prefix;
+        }
+      } else {
+        msg = "";
+      }
+      if (msg) { st.lastError = clipRedacted(String(msg), 200, "head"); st.lastErrorTs = t; }
     }
     if (st.runningSince !== undefined && t !== null) {
       st.workingMs += Math.max(0, t - st.runningSince);
@@ -1066,6 +1137,7 @@ const COORDINATION_ROLES = new Set(["brainstorm", "lead"]);
 const ROLE_ORDER = ["brainstorm", "lead", "worker"];
 // v2 efficiency signals (usa-5): statuses that close a working interval, spawn-storm windows/thresholds, fix-after-merge.
 const WORKING_END_STATUSES = new Set(["idle", "parked", "exited"]);
+const PROCESS_STOP_CAUSES = new Set(["archive", "kill", "runner-shutdown", "attested-mismatch", "stop"]);
 const SPAWN_BURST_WINDOW_MS = 2 * 60_000;
 const SPAWN_BURST_MIN = 3;
 // usa-40: lead turns past this index are the "long tail"; mirrors RESPAWN_OF_LABEL in server/hooks/agent-duties.ts (a .ts module this .mjs can't import).
@@ -2083,6 +2155,7 @@ function agentV2(st, agentId, archived = false) {
     errors: st.errors ?? 0,
     lastError: st.lastError ?? "",
     lastErrorTs: st.lastErrorTs ?? null,
+    lastStopCause: st.lastStopCause ?? null,
     handoff: !!st.handoff,
     catchupCapped: !!st.catchupCapped,
     firstTurnCostUsd: st.firstTurnCostUsd ?? null,
@@ -4616,7 +4689,16 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   const recentErrors = u.recentErrors ?? [];
   if (recentErrors.length) {
     out.push("Recent agent errors:");
-    for (const e of recentErrors) out.push(`- ${e.profile || e.role} (${e.agentId}): ${clip(e.message)}`);
+    for (const e of recentErrors) {
+      const label = e.profile && e.profile !== "unknown"
+        ? e.profile
+        : (e.role && e.role !== "unknown" ? e.role : "unknown");
+      const actual = e.provider && e.provider !== "unknown"
+        ? ` [${e.provider}${e.model && e.model !== "unknown" ? `/${e.model}` : ""}]`
+        : "";
+      const stopNote = e.stoppedBy && !String(e.message ?? "").includes(e.stoppedBy) ? ` (stopped by ${e.stoppedBy})` : "";
+      out.push(`- ${label}${actual} (${e.agentId}): ${clip(e.message)}${stopNote}`);
+    }
   }
   const profiles = profileList(home);
   out.push(`Active profiles: ${profiles.map((p) => `${p.name} (${p.role}/${p.provider}/${p.model})`).join("; ")}.`);
@@ -6270,7 +6352,17 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     .filter((a) => (a.errors ?? 0) > 0)
     .sort((a, b) => (b.lastErrorTs ?? 0) - (a.lastErrorTs ?? 0))
     .slice(0, 10)
-    .map((a) => ({ agentId: a.agentId, profile: a.profile, provider: a.provider, role: a.role, lane: a.lane, message: a.lastError ?? "", errors: a.errors }));
+    .map((a) => ({
+      agentId: a.agentId,
+      profile: a.profile,
+      provider: a.provider,
+      role: a.role,
+      lane: a.lane,
+      message: a.lastError ?? "",
+      errors: a.errors,
+      ...(a.model && a.model !== "unknown" ? { model: a.model } : {}),
+      ...(a.lastStopCause ? { stoppedBy: a.lastStopCause } : {}),
+    }));
 
   yield;
   const acceptedUnitAccounting = yield* acceptedUnitAccountingSteps({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped: !!(since || until || squad), nowMs: now(), logTokens: (mergedSrc ?? mergedRawAll).logTokens ?? new Set(), ledgerNames: new Set(readUsageLedger(homeDir).filter((r) => r.kind === "unit" && typeof r.unit === "string" && r.unit).map((r) => r.unit.toLowerCase())) });
