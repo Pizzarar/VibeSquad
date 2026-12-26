@@ -9,12 +9,12 @@
 //  - VIBESQUAD_RUNTIME_DIR is an empty temp dir: runtimeDir() prefers it, and a test that synced with the live one would prune
 //    and overwrite the running install.
 // Tests that need their own home still set VIBESQUAD_HOME; process.env is per test file (one process each). Spawned children inherit.
+import "../helpers/default-test-isolation.mjs";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { hermeticizeEnv, TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
+import { TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
 
-hermeticizeEnv(process.env);
 // idea-2153: the overnight quiet-hours spawn gate is clock-driven; the suite runs it off (test/quiet-hours.test.mjs turns it back on).
 process.env.VS_QUIET_HOURS = "off";
 // idea-977: one scratch dir per test run (under `node --test --import` the parent runner creates it and every file inherits it, so it
