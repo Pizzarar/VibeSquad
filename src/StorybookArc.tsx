@@ -236,7 +236,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
     if (!movedStep) return;
     const el = stepRefs.current[movedStep.id];
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.scrollIntoView({ block: "nearest" });
     el.classList.remove("sb-flash");
     void el.offsetWidth;
     el.classList.add("sb-flash");
@@ -247,7 +247,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
     if (!removedSlot) return;
     const el = removedBannerRef.current;
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.scrollIntoView({ block: "nearest" });
     el.focus({ preventScroll: true });
   }, [removedSlot, arc]);
   useEffect(() => {
@@ -269,7 +269,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
     if (!focusStepBanner) return;
     const el = stepRefs.current[focusStepBanner.id]?.querySelector<HTMLElement>('[data-testid="sb-author-result"]');
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.scrollIntoView({ block: "nearest" });
     el.setAttribute("tabindex", "-1");
     el.focus({ preventScroll: true });
   }, [focusStepBanner, arc]);
@@ -430,7 +430,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
   const jumpToTrader = (tid: string) => {
     const el = sectionRefs.current[tid];
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    el.scrollIntoView({ block: "start" });
     el.classList.add("sb-flash");
     setTimeout(() => el.classList.remove("sb-flash"), 1400);
   };

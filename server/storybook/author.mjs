@@ -13,19 +13,25 @@ import {
   assertNoGitRedirections,
   assertSafeRepo,
   assertSupportedRefFormat,
+  buildStagedTx,
+  clearStagedTx,
   commitIn,
   ensureSession,
   git,
   hasReviewTool,
   listMarks,
   locked,
+  parseNulPaths,
   pendingRows,
   readSheet,
+  recoverStagedTx,
   resolveInsideWorktree,
   rollbackWorktree,
   runReviewTool,
+  snapshotWorktreeFiles,
   statusEntries,
   tail,
+  writeStagedTx,
 } from "./marks.mjs";
 import { runGit } from "./git-read.mjs";
 import { JsonSpanError, applyJsonEdits, parseJsonSpans } from "./json-span.mjs";
@@ -1468,7 +1474,7 @@ async function getStagedFiles(wt) {
   if (!r.ok) {
     throw new MarkError("Could not inspect staged files in the review worktree.", 500);
   }
-  return r.out.split("\0").filter(Boolean);
+  return parseNulPaths(r.out);
 }
 
 async function assertNoStagedFiles(wt) {
@@ -1490,6 +1496,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   await assertOnReviewBranch(wt, branch);
+  await recoverStagedTx(wt, wtInfo.gitDirReal);
 
   const relFile = targetFileFor(cmd);
   // Pre-check target path confinement before snapshotting or mutating anything.
@@ -1522,27 +1529,18 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
 
   const headBefore = await git(wt, ["rev-parse", "HEAD"]);
   const preStatus = await statusEntries(wt);
-  const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
+  const { preUntracked, preDeleted, preDirty, savedBuffers: rollbackBuffers, savedModes } = snapshotWorktreeFiles(wt, preStatus, {
+    includeReviewUntracked: true,
+    extraFiles: [relFile],
+  });
   const preReviewDirty = new Map();
-  const savedBuffers = new Map();
-  for (const { xy, file } of preStatus) {
-    const full = resolveInsideWorktree(wt, file);
-    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
-    const isReg = Boolean(lst && !lst.isSymbolicLink() && lst.isFile());
-    if (file.startsWith(`${REVIEW_DIR}/`)) {
-      preReviewDirty.set(file, isReg ? fs.readFileSync(full) : null);
-    }
-    if (xy === "??") continue;
-    if (isReg) savedBuffers.set(file, fs.readFileSync(full));
-  }
-  const targetFull = resolveInsideWorktree(wt, relFile);
-  if (targetFull && !savedBuffers.has(relFile)) savedBuffers.set(relFile, fs.readFileSync(targetFull));
-  const rollbackBuffers = new Map(savedBuffers);
-  for (const [rel, buf] of preReviewDirty.entries()) {
-    if (buf !== null && !rollbackBuffers.has(rel)) rollbackBuffers.set(rel, buf);
+  for (const { file } of preStatus) {
+    if (!file.startsWith(`${REVIEW_DIR}/`)) continue;
+    preReviewDirty.set(file, rollbackBuffers.has(file) ? rollbackBuffers.get(file) : null);
   }
 
   const marksSnapBefore = readMarksIfPresent(wt);
+  let txGitDir = null;
 
   try {
     const mutated = await applyMutation(wt, cmd, scanOpts);
@@ -1595,6 +1593,9 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
     await assertOnReviewBranch(wt, branch);
     await assertNoStagedFiles(wt);
+    txGitDir = wtCommitInfo.gitDirReal;
+    const tx = await buildStagedTx(wt, { kind: "author", headBefore, files: toCommit, preUntracked, preDeleted, preDirty, savedBuffers: rollbackBuffers, savedModes });
+    writeStagedTx(txGitDir, tx);
     await git(wt, ["add", "-A", "--", ...toCommit], { literalPathspecs: true });
     const staged = [...new Set(await getStagedFiles(wt))].sort();
     if (!staged.length) {
@@ -1632,6 +1633,10 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       throw new MarkError(`Commit left file(s) staged in the index (${leftStaged.slice(0, 5).join(", ")}). Nothing was kept.`, 500);
     }
     const committed = await git(wt, ["rev-parse", "HEAD"]);
+    if (txGitDir) {
+      clearStagedTx(txGitDir);
+      txGitDir = null;
+    }
     return {
       branch,
       committed,
@@ -1645,7 +1650,8 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       ...(lostMarks.length ? { lostMarks, lostCount: lostMarks.length } : {}),
     };
   } catch (err) {
-    await rollbackWorktree(wt, headBefore, preUntracked, rollbackBuffers);
+    await rollbackWorktree(wt, headBefore, preUntracked, rollbackBuffers, { preDeleted, savedModes });
+    if (txGitDir) clearStagedTx(txGitDir);
     if (marksCommitted?.committed) {
       const mcLost = marksCommitted.lost ?? 0;
       const lostNote = mcLost > 0 ? ` (${mcLost} mark${mcLost === 1 ? "" : "s"} lost in review_pack --write)` : "";
@@ -1669,6 +1675,7 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   await assertOnReviewBranch(wt, branch);
+  await recoverStagedTx(wt, wtInfo.gitDirReal);
 
   const head = await git(wt, ["rev-parse", "HEAD"]);
   if (head !== targetCommit) {
@@ -1699,7 +1706,7 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   if (!touchedRes.ok) {
     throw new MarkError(STALE_UNDO_MSG, 409);
   }
-  const touched = touchedRes.out.split("\0").filter(Boolean);
+  const touched = parseNulPaths(touchedRes.out);
   if (!touched.length) {
     throw new MarkError(STALE_UNDO_MSG, 409);
   }
@@ -1727,8 +1734,7 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   }
 
   const headBefore = head;
-  const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
-  const savedBuffers = new Map();
+  const { preUntracked, preDeleted, preDirty, savedBuffers, savedModes } = snapshotWorktreeFiles(wt, preStatus, { extraFiles: touched });
   for (const { xy, file } of preStatus) {
     if (xy === "??") continue;
     const full = resolveInsideWorktree(wt, file);
@@ -1736,22 +1742,21 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
     if (lst?.isSymbolicLink()) {
       throw new MarkError(`${file} is a symlink and cannot be undone safely.`, 403);
     }
-    if (lst && lst.isFile()) savedBuffers.set(file, fs.readFileSync(full));
   }
   for (const f of touched) {
-    if (savedBuffers.has(f)) continue;
     const full = resolveInsideWorktree(wt, f);
     const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
     if (lst?.isSymbolicLink()) {
       throw new MarkError(`${f} is a symlink and cannot be undone safely.`, 403);
     }
-    if (lst && lst.isFile()) {
-      savedBuffers.set(f, fs.readFileSync(full));
-    }
   }
 
+  let txGitDir = null;
   try {
     const touchedSet = new Set(touched);
+    txGitDir = wtInfo.gitDirReal;
+    const tx = await buildStagedTx(wt, { kind: "undo", headBefore, files: touched, preUntracked, preDeleted, preDirty, savedBuffers, savedModes });
+    writeStagedTx(txGitDir, tx);
     for (const f of touched) {
       const existsInParent = (await runGit(wt, ["cat-file", "-e", `${parent}:${f}`])).ok;
       if (existsInParent) {
@@ -1789,6 +1794,8 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
       throw new MarkError(`Undo left file(s) staged in the index (${leftStaged.slice(0, 5).join(", ")}). Nothing was undone.`, 500);
     }
     const committed = await git(wt, ["rev-parse", "HEAD"]);
+    clearStagedTx(txGitDir);
+    txGitDir = null;
     const dataFiles = staged.filter((f) => ALLOWED_DATA_FILES.has(f));
     return {
       branch,
@@ -1802,7 +1809,8 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
       result: { reverted: targetCommit, originalAction: origAction },
     };
   } catch (err) {
-    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, { preDeleted, savedModes });
+    if (txGitDir) clearStagedTx(txGitDir);
     throw err;
   }
 }

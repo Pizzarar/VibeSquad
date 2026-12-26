@@ -450,3 +450,28 @@ test("walk-fix-lows: apply dialog title & plain quest/step labels, tooltip keeps
   assert.equal(M.isStaleAuthorError("Unknown item id \"bad\"."), false);
   assert.equal(M.isStaleAuthorError("Something else changed since, so this can't be undone here."), false);
 });
+
+test("sb-author-lows 4: undo disabled reasons use clear plain wording", () => {
+  assert.equal(M.authorUndoDisabledReason({}), null);
+  assert.equal(
+    M.authorUndoDisabledReason({ blockedReason: "Undo unavailable — a mark was saved after this change." }),
+    "Undo unavailable — a mark was saved after this change.",
+  );
+  assert.match(M.authorUndoDisabledReason({ stale: true }), /refresh/i);
+  assert.match(M.authorUndoDisabledReason({ undoing: true }), /undoing/i);
+  assert.match(M.authorUndoDisabledReason({ busy: true }), /another save/i);
+
+  assert.equal(M.focusUndoDisabledReason({ hasMarks: true, autoCommitBlocked: false, canUndo: true }), null);
+  assert.match(M.focusUndoDisabledReason({ hasMarks: false, autoCommitBlocked: false, canUndo: true }), /not ready/i);
+  assert.match(M.focusUndoDisabledReason({ hasMarks: true, autoCommitBlocked: true, canUndo: true }), /auto-save/i);
+  assert.match(M.focusUndoDisabledReason({ hasMarks: true, autoCommitBlocked: false, canUndo: false }), /nothing to undo/i);
+
+  const marksSrc = fs.readFileSync("src/StorybookMarks.tsx", "utf8");
+  const breakSrc = fs.readFileSync("src/StorybookBreakFix.tsx", "utf8");
+  const focusSrc = fs.readFileSync("src/StorybookFocusReview.tsx", "utf8");
+  assert.match(marksSrc, /authorUndoDisabledReason\(/);
+  assert.match(breakSrc, /authorUndoDisabledReason\(/);
+  assert.match(focusSrc, /focusUndoDisabledReason\(/);
+  assert.match(marksSrc, /aria-describedby=\{undoDisabled && undoWhyId \? undoWhyId : undefined\}/);
+  assert.match(breakSrc, /aria-describedby=\{!canUndo && undoWhyId \? undoWhyId : undefined\}/);
+});

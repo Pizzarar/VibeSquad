@@ -8,6 +8,8 @@ import {
   pyRow, csvSafe, csvUnsafe, textHash, splitRecords, toObj, findRecord, parseNote, joinNote, markRow, applyMarks,
   listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, reviewPack, buildSafePythonEnv,
   rollbackWorktree, assertNoGitRedirections, assertSupportedRefFormat,
+  parseNulPaths, pendingRows, snapshotWorktreeFiles, statusEntries,
+  writeStagedTx, recoverStagedTx, STAGED_TX_FILE,
 } from "../server/storybook/marks.mjs";
 import { runGit, fetchRepo } from "../server/storybook/git-read.mjs";
 import { scrubPaths } from "../server/storybook/api.mjs";
@@ -1374,5 +1376,140 @@ test("sb-apply-residuals L4: reftable repos are rejected with 400 and symlinked 
     }
   } finally {
     f2.cleanup();
+  }
+}));
+
+test("sb-author-lows 1: rollbackWorktree preserves earlier deletes and file modes", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  try {
+    const wt = fake.clone;
+    const deletedRel = "docs/review/old.txt";
+    const execRel = "docs/review/helper.sh";
+    const customRel = "docs/review/notes.txt";
+    fs.mkdirSync(path.join(wt, "docs/review"), { recursive: true });
+    fs.writeFileSync(path.join(wt, deletedRel), "old\n");
+    fs.writeFileSync(path.join(wt, execRel), "#!/bin/sh\necho orig\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(wt, customRel), "orig\n", { mode: 0o644 });
+    git(wt, "add", deletedRel, execRel, customRel);
+    git(wt, "commit", "-q", "-m", "seed files for rollback test");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+
+    // Pre-existing working-tree state: one tracked delete, one chmod +x dirty file, one custom-mode dirty file.
+    fs.rmSync(path.join(wt, deletedRel));
+    fs.writeFileSync(path.join(wt, execRel), "#!/bin/sh\necho dirty-exec\n");
+    fs.chmodSync(path.join(wt, execRel), 0o755);
+    fs.writeFileSync(path.join(wt, customRel), "dirty-custom\n");
+    fs.chmodSync(path.join(wt, customRel), 0o600);
+
+    const preStatus = await statusEntries(wt);
+    const snap = snapshotWorktreeFiles(wt, preStatus);
+    assert.ok(snap.preDeleted.has(deletedRel), "snapshot captures pre-existing tracked delete");
+    assert.equal(snap.savedModes.get(execRel), 0o755);
+    assert.equal(snap.savedModes.get(customRel), 0o600);
+
+    // Simulate failed mutation that resurrects the deleted file, clobbers content + modes, and stages everything.
+    fs.writeFileSync(path.join(wt, deletedRel), "resurrected\n");
+    fs.writeFileSync(path.join(wt, execRel), "clobbered\n");
+    fs.chmodSync(path.join(wt, execRel), 0o644);
+    fs.writeFileSync(path.join(wt, customRel), "clobbered\n");
+    fs.chmodSync(path.join(wt, customRel), 0o644);
+    git(wt, "add", deletedRel, execRel, customRel);
+
+    await rollbackWorktree(wt, headBefore, snap.preUntracked, snap.savedBuffers, {
+      preDeleted: snap.preDeleted,
+      savedModes: snap.savedModes,
+    });
+
+    assert.equal(fs.lstatSync(path.join(wt, deletedRel), { throwIfNoEntry: false }), undefined, "pre-existing delete must stay deleted");
+    assert.equal(fs.readFileSync(path.join(wt, execRel), "utf8"), "#!/bin/sh\necho dirty-exec\n");
+    assert.equal(fs.lstatSync(path.join(wt, execRel)).mode & 0o777, 0o755, "executable mode must be preserved");
+    assert.equal(fs.readFileSync(path.join(wt, customRel), "utf8"), "dirty-custom\n");
+    assert.equal(fs.lstatSync(path.join(wt, customRel)).mode & 0o777, 0o600, "custom file mode must be preserved");
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "", "index must be unstaged after rollback");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-lows 2: crash between git add and git commit recovers cleanly for marks and author journals", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    const set = await api.set([{ target: WARY, action: "ok" }]);
+    assert.equal(set.pending, 1);
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const wtGitDir = fs.realpathSync.native(git(wt, "rev-parse", "--absolute-git-dir"));
+    const headBefore = git(wt, "rev-parse", "HEAD");
+
+    // 1. Simulate crash after `git add` in commitIn (no journal yet): pendingRows still sees staged SHEET and commit succeeds.
+    git(wt, "add", "--", SHEET);
+    assert.equal(await pendingRows(wt), 1, "pendingRows must count staged sheet changes vs HEAD");
+    const committed = await api.commit();
+    assert.ok(committed.committed, "commitIn must recover and commit staged marks");
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "");
+
+    // 2. Simulate crash after `git add` with a `marks` journal: recovery unstages docs/review and keeps working-tree marks.
+    await api.set([{ target: WARY, action: "redo", note: "retry me" }]);
+    const headBefore2 = git(wt, "rev-parse", "HEAD");
+    git(wt, "add", "--", "docs/review");
+    writeStagedTx(wtGitDir, { version: 1, kind: "marks", headBefore: headBefore2, files: ["docs/review"] });
+    const recMarks = await recoverStagedTx(wt, wtGitDir);
+    assert.equal(recMarks.recovered, true);
+    assert.equal(recMarks.action, "unstaged");
+    assert.equal(fs.existsSync(path.join(wtGitDir, STAGED_TX_FILE)), false, "journal removed after recovery");
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "", "docs/review unstaged");
+    assert.equal(await pendingRows(wt), 1, "owner marks kept in working tree");
+    await api.commit();
+
+    // 3. Simulate stale journal whose HEAD already advanced (crash right after commit): clears journal without reverting commit.
+    const headNow = git(wt, "rev-parse", "HEAD");
+    writeStagedTx(wtGitDir, { version: 1, kind: "author", headBefore, files: ["data/questlines.json"], cleanAtHead: ["data/questlines.json"] });
+    const recStale = await recoverStagedTx(wt, wtGitDir);
+    assert.equal(recStale.action, "cleared-after-commit");
+    assert.equal(git(wt, "rev-parse", "HEAD"), headNow, "must not reset past completed commit");
+    assert.equal(fs.existsSync(path.join(wtGitDir, STAGED_TX_FILE)), false);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-lows 3: parseNulPaths and commitIn rollback handle spaces, quotes, brackets, and non-ASCII via -z", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const tricky = [
+    'docs/review/café "1" [draft].txt',
+    "docs/review/ trailing space ",
+    "docs/review/plain\\slash.txt",
+  ];
+  assert.deepEqual(parseNulPaths(tricky.join("\0") + "\0"), tricky);
+
+  const fake = makeFakeRepo({
+    ...FILES,
+    'docs/review/café "1" [draft].txt': "original café\n",
+    "docs/review/ leading.txt": "original leading\n",
+    "tools/review_pack.py": [
+      "import sys",
+      "if '--check' in sys.argv: sys.exit(0)",
+      "if '--write' in sys.argv:",
+      "    open('docs/review/café \"1\" [draft].txt', 'w', encoding='utf-8').write('CORRUPT\\n')",
+      "    open('docs/review/ leading.txt', 'w', encoding='utf-8').write('CORRUPT\\n')",
+      "    sys.stderr.write('boom\\n')",
+      "    sys.exit(2)",
+    ].join("\n") + "\n",
+  });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await api.set([{ target: WARY, action: "ok" }]);
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const sheetMarked = fs.readFileSync(path.join(wt, SHEET), "utf8");
+    await assert.rejects(
+      api.commit(),
+      (e) => e.status === 409 && /review_pack --write failed/.test(e.message),
+    );
+    assert.equal(fs.readFileSync(path.join(wt, 'docs/review/café "1" [draft].txt'), "utf8"), "original café\n", "quoted/unicode/bracket file restored");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/ leading.txt"), "utf8"), "original leading\n", "leading-space file restored");
+    assert.equal(fs.readFileSync(path.join(wt, SHEET), "utf8"), sheetMarked, "owner marks sheet preserved");
+  } finally {
+    fake.cleanup();
   }
 }));

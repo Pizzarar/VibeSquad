@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { entityKey, type EntityIndex, type SbEntity } from "./storybookLogic";
-import { allLines, applyButtonState, applyChangeLocation, applyPreviewHeading, applyResultSummary, authorResultSummary, authorResultTooltip, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, isStaleAuthorError, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type ApplyPreview, type ApplyResult, type AuthorDisplayMeta, type AuthorPayload, type AuthorResult, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
+import { allLines, applyButtonState, applyChangeLocation, applyPreviewHeading, applyResultSummary, authorResultSummary, authorResultTooltip, authorUndoDisabledReason, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, isStaleAuthorError, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type ApplyPreview, type ApplyResult, type AuthorDisplayMeta, type AuthorPayload, type AuthorResult, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
 import "./StorybookApply.css";
 
 export type AuthorSyncResult = { ok: boolean; error?: string; switched?: boolean };
@@ -495,6 +495,14 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
   );
   const undoBlocked = m.lastAuthor.action !== "undo" ? (m.authorUndoBlockedReason ?? null) : null;
   const canUndo = m.lastAuthor.action !== "undo" && !undoBlocked && Boolean(m.undoAuthor);
+  const undoDisabled = Boolean(m.authorBusy || m.authorStale);
+  const undoDisabledReason = authorUndoDisabledReason({
+    busy: Boolean(m.authorBusy),
+    undoing: Boolean(m.authorUndoing),
+    stale: Boolean(m.authorStale),
+    blockedReason: undoBlocked,
+  });
+  const undoWhyId = undoDisabledReason ? `sb-author-undo-why-${String(m.lastAuthor.committed ?? "cur").slice(0, 8)}` : undefined;
   const tip = authorResultTooltip(m.lastAuthor, m.lastAuthorMeta);
   return (
     <div
@@ -524,15 +532,19 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
           type="button"
           className="sb-mbtn sb-author-btn sb-author-undo"
           data-testid="sb-author-undo"
-          disabled={Boolean(m.authorBusy || m.authorStale)}
+          disabled={undoDisabled}
+          title={undoDisabled ? (undoDisabledReason ?? undefined) : "Undo this change"}
+          aria-describedby={undoDisabled && undoWhyId ? undoWhyId : undefined}
           onClick={() => void m.undoAuthor!()}
         >
           {m.authorUndoing ? "Undoing…" : "Undo"}
         </button>
       )}
-      {undoBlocked && (
-        <span className="sb-author-undo-note" data-testid="sb-author-undo-note">{undoBlocked}</span>
-      )}
+      {undoBlocked ? (
+        <span id={undoWhyId} className="sb-author-undo-note" data-testid="sb-author-undo-note">{undoBlocked}</span>
+      ) : (canUndo && undoDisabled && !m.authorUndoing && undoDisabledReason ? (
+        <span id={undoWhyId} className="sb-author-undo-note" data-testid="sb-author-undo-note">{undoDisabledReason}</span>
+      ) : null)}
       {m.dismissAuthorStatus && (
         <button type="button" className="sb-mbtn sb-author-btn sb-marksbar-dismiss" aria-label="Dismiss authoring summary" onClick={m.dismissAuthorStatus}>×</button>
       )}

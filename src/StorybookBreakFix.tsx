@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { buildBreakFixPayload, breakMatchKey, codeBreakReason, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
 import type { MarksApi } from "./StorybookMarks";
-import { authorResultSummary } from "./storybookMarksLogic";
+import { authorResultSummary, authorUndoDisabledReason } from "./storybookMarksLogic";
 
 export type ResolvedFixState = {
   fixKey: string;
@@ -53,6 +53,13 @@ export function BreakFixResultBanner({
   const isCurrentHead = Boolean(m.lastAuthor && m.lastAuthor.committed === resolved.committed && m.lastAuthor.action !== "undo");
   const isUndone = Boolean(m.lastAuthor && m.lastAuthor.action === "undo" && m.lastAuthor.reverted === resolved.committed);
   const canUndo = isCurrentHead && !m.authorBusy && !m.authorStale && !m.authorUndoBlockedReason;
+  const undoDisabledReason = authorUndoDisabledReason({
+    busy: Boolean(m.authorBusy),
+    undoing: Boolean(m.authorBusy && isCurrentHead),
+    stale: Boolean(m.authorStale),
+    blockedReason: m.authorUndoBlockedReason ?? null,
+  });
+  const undoWhyId = undoDisabledReason ? `sb-break-undo-why-${resolved.committed.slice(0, 8)}` : undefined;
   const stillBroken = Boolean(resolved.stillBrokenDesc);
   const refreshPending = Boolean(resolved.refreshPending && !isUndone);
   const slot = `fix:${resolved.fixKey}`;
@@ -114,9 +121,9 @@ export function BreakFixResultBanner({
             {undoError}
           </span>
         )}
-        {isCurrentHead && m.authorUndoBlockedReason && (
-          <span className="sb-author-undo-note" data-testid="sb-break-undo-why">
-            {m.authorUndoBlockedReason}
+        {isCurrentHead && !isUndone && undoDisabledReason && (m.authorUndoBlockedReason || (!canUndo && !(m.authorBusy && isCurrentHead))) && (
+          <span id={undoWhyId} className="sb-author-undo-note" data-testid="sb-break-undo-why">
+            {undoDisabledReason}
           </span>
         )}
         {m.authorStale && m.authorRefreshError && (
@@ -132,6 +139,8 @@ export function BreakFixResultBanner({
             className="sb-mbtn sb-author-btn sb-author-undo"
             data-testid="sb-break-fix-undo"
             disabled={!canUndo}
+            title={!canUndo ? (undoDisabledReason ?? undefined) : "Undo this fix"}
+            aria-describedby={!canUndo && undoWhyId ? undoWhyId : undefined}
             onClick={() => {
               setUndoFailed(false);
               setRechecking(true);

@@ -340,6 +340,32 @@ export function isStaleAuthorError(msg: string | null | undefined): boolean {
   return /this file changed since you opened it|something else changed this file|file is out of date|press refresh,\s*then try again|refresh and try again/i.test(msg);
 }
 
+/** Plain-word reason when an authoring Undo button is disabled, or null when enabled. */
+export function authorUndoDisabledReason(opts: {
+  busy?: boolean;
+  undoing?: boolean;
+  stale?: boolean;
+  blockedReason?: string | null;
+}): string | null {
+  if (opts.blockedReason) return opts.blockedReason;
+  if (opts.stale) return "Undo unavailable until you press Refresh to load the latest list.";
+  if (opts.undoing) return "Undoing this change…";
+  if (opts.busy) return "Undo unavailable while another save is running.";
+  return null;
+}
+
+/** Plain-word reason when the Focus review Undo button is disabled, or null when enabled. */
+export function focusUndoDisabledReason(opts: {
+  hasMarks: boolean;
+  autoCommitBlocked: boolean;
+  canUndo: boolean;
+}): string | null {
+  if (!opts.hasMarks) return "Review session is not ready yet.";
+  if (opts.autoCommitBlocked) return "Undo unavailable while auto-save needs attention.";
+  if (!opts.canUndo) return "Nothing to undo on this line yet.";
+  return null;
+}
+
 export type AuthorTask = {
   type: "deliver" | "kill" | "extract" | "reach" | "other";
   item_id?: string;
