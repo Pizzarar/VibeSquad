@@ -1,7 +1,7 @@
 // idea-2923 round 4 M1: the clients re-fetch the seat list while any seat is pending and stop once none is.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SEAT_FETCH_TIMEOUT_TEXT, anySeatPending, sharedSeatLoader, watchSeats } from "../src/seatWatch.ts";
+import { SEAT_FETCH_TIMEOUT_TEXT, anySeatPending, anySeatTransientFailure, isTransientSeatCheckFailure, sharedSeatLoader, watchSeats } from "../src/seatWatch.ts";
 
 const settle = () => new Promise(r => setTimeout(r, 30));
 const lists = (...states) => {
@@ -35,6 +35,43 @@ test("no pending seat: one fetch only", async () => {
   watchSeats(load, { onReply() {}, onError: e => assert.fail(String(e)) }, { delays: [1] });
   await settle();
   assert.equal(calls.length, 1);
+});
+
+test("transient app version check failure auto-retries (bounded) and recovers without errors", async () => {
+  const UNREADABLE = { available: false, reason: "unavailable: could not read `codex --version` (the tools-off proof covers codex-cli 0.177.3)" };
+  const CHANGED = { available: false, reason: "unavailable: `codex` changed while its version was read; retry" };
+  const BAD_VER = { available: false, reason: "unavailable: codex-cli 0.178.0 is not the tools-off-probed version (codex-cli 0.177.3)" };
+  const CAPPED = { available: false, reason: "capped" };
+  assert.equal(isTransientSeatCheckFailure(UNREADABLE), true);
+  assert.equal(isTransientSeatCheckFailure(CHANGED), true);
+  assert.equal(isTransientSeatCheckFailure(BAD_VER), false);
+  assert.equal(isTransientSeatCheckFailure(CAPPED), false);
+  assert.equal(isTransientSeatCheckFailure(OK), false);
+  assert.equal(isTransientSeatCheckFailure({ ...UNREADABLE, pending: true }), false);
+  assert.equal(anySeatTransientFailure([OK, BAD_VER, CAPPED]), false);
+  assert.equal(anySeatTransientFailure([OK, UNREADABLE]), true);
+
+  // Recovers on the second check.
+  const r1 = lists([OK, UNREADABLE], [OK, OK]);
+  const replies = [];
+  watchSeats(r1.load, {
+    onReply: r => replies.push(r.seats),
+    onError: e => assert.fail(String(e)),
+    onGiveUp: () => assert.fail("no give up on transient"),
+  }, { transientDelays: [1, 1] });
+  await settle();
+  assert.equal(r1.calls.length, 2);
+  assert.deepEqual(replies.at(-1), [OK, OK]);
+
+  // Bounded: stops after transientDelays are exhausted.
+  const r2 = lists([OK, UNREADABLE]);
+  watchSeats(r2.load, {
+    onReply() {},
+    onError: e => assert.fail(String(e)),
+    onGiveUp: () => assert.fail("no give up on transient"),
+  }, { transientDelays: [1, 1] });
+  await settle();
+  assert.equal(r2.calls.length, 3, "initial fetch + 2 transient retries");
 });
 
 test("cancel stops polling and aborts the in-flight load; a late reply is ignored", async () => {

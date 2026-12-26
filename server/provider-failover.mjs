@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, modelCapKey, isModelCap, capBlocksModel } from "./provider-registry.mjs";
+import { CONFERENCE_LAST_QUOTA_FAMILIES, familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, modelCapKey, isModelCap, capBlocksModel } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -80,12 +80,7 @@ export { INTERRUPTIBLE_KINDS };
  * threshold still wins (min).
  */
 export const AGY_CLAUDE_FAILOVER_THRESHOLD = 85;
-/**
- * Flat-rate subscription pools whose last few percent (up to, not including, 100%) may be used by explicit opt-in
- * (conferences and Council Ask only). Shared/metered/API-key routes (opencode-go, opencode-xai, deepseek, opencode-qwen,
- * opencode-llama, custom providers) are intentionally excluded so they can never overflow into paid usage.
- */
-export const CONFERENCE_LAST_QUOTA_FAMILIES = new Set(["claude", "codex", "antigravity-cli", AGY_CLAUDE_FAMILY, GROK_SUB_POOL]);
+export { CONFERENCE_LAST_QUOTA_FAMILIES };
 
 function parseSoftPct(raw) {
   if (raw === undefined || raw === null) return null;

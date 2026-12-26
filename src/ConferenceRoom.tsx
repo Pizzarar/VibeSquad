@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -1483,7 +1483,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       ? selectedSeat
       : (room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : (lineup.length ? lineup.length - 1 : -1));
     const availableSeats = seats.filter(s => s.available || s.pending);
-    const unavailableSeats = seats.filter(s => !s.available && !s.pending);
+    const unavailableSeats = visibleUnavailableSeats(seats, lineup);
     const docsCount = (room.docs ?? []).length;
         const freeCount = Math.max(0, MAX_LINEUP - lineup.length);
     const nextChars = nextRoundDocChars(room);

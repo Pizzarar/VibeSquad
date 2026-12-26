@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { hasWebSearch } from "./councilAsk";
 import { conference, MAX_LINEUP, type Room, type RoomSummary, type Seat, type TraySeat } from "./conferenceRoomClient";
-import { filterRooms, modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
+import { filterRooms, modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine, visibleUnavailableSeats } from "./conferenceRoomLogic";
 import { watchSeats } from "./seatWatch";
 
 const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
@@ -37,10 +37,10 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
 
   const ready = seats?.filter(seat => seat.available) ?? [];
   const pending = seats?.filter(seat => seat.pending) ?? [];
-  const unavailable = seats?.filter(seat => !seat.available && !seat.pending) ?? [];
   const wanted = picked ?? [...new Set(lastLineup.map(seatKey))];
   // A model that stopped being available since it was picked drops out here, before anything starts.
   const lineup = wanted.flatMap(key => ready.find(seat => seatKey(seat) === key) ?? []);
+  const unavailable = seats ? visibleUnavailableSeats(seats, lastLineup) : [];
 
   function toggle(seat: TraySeat) {
     const keys = lineup.map(seatKey);
