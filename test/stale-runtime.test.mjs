@@ -26,11 +26,30 @@ test("same commit is not stale", () => {
   assert.equal(computeStale({ rootDir, git: gitFor("aaaaaaa1111", 0), exists: () => true }), null);
 });
 
-test("missing stamp, missing repo, or git failure is not stale", () => {
-  assert.equal(computeStale({ rootDir: runtimeWith(null) }), null);
+test("missing stamp, corrupt stamp, missing repo, missing ref, or git failure returns unknown (never null/up-to-date)", async () => {
+  const { computeStaleAsync } = await import("../server/stale-runtime.mjs");
+  const missingDir = runtimeWith(null);
+  assert.deepEqual(computeStale({ rootDir: missingDir }), { unknown: true, reason: "stamp-missing" });
+  assert.deepEqual(await computeStaleAsync({ rootDir: missingDir }), { unknown: true, reason: "stamp-missing" });
+
+  const corruptDir = tmp();
+  writeFileSync(join(corruptDir, "build-stamp.json"), "{not json");
+  assert.deepEqual(computeStale({ rootDir: corruptDir }), { unknown: true, reason: "stamp-corrupt" });
+  assert.deepEqual(await computeStaleAsync({ rootDir: corruptDir }), { unknown: true, reason: "stamp-corrupt" });
+
   const rootDir = runtimeWith({ commit: "aaaaaaa1111", repo: "/r" });
-  assert.equal(computeStale({ rootDir, git: gitFor("b", 3), exists: () => false }), null);
-  assert.equal(computeStale({ rootDir, git: () => { throw new Error("no git"); }, exists: () => true }), null);
+  assert.deepEqual(computeStale({ rootDir, git: gitFor("b", 3), exists: () => false }), { unknown: true, reason: "repo-missing" });
+  assert.deepEqual(computeStale({ rootDir, git: () => { throw new Error("no git"); }, exists: () => true }), { unknown: true, reason: "ref-missing" });
+  assert.deepEqual(computeStale({ rootDir, git: (_r, a) => (a[0] === "rev-parse" ? "bbbbbbb2222" : "not-a-number"), exists: () => true }), { unknown: true, reason: "git-failed" });
+
+  // staleWarning surfaces unknown distinctly without telling the user to rebuild.
+  const home = tmp();
+  const env = { VIBESQUAD_HOME: home };
+  writeFileSync(join(home, "stale.json"), JSON.stringify({ stale: { unknown: true, reason: "stamp-corrupt" } }));
+  const warn = staleWarning(env);
+  assert.match(warn, /unknown/i);
+  assert.match(warn, /stamp-corrupt/);
+  assert.doesNotMatch(warn, /rebuild/i);
 });
 
 test("packaged stamp has no repo path; a repo-less stamp reads fine and is never stale", () => {

@@ -4645,6 +4645,11 @@ button.file-chip { cursor: pointer; font: inherit; }
   color: var(--amber-t);
 }
 
+.diag-build-status.unknown {
+  border-color: color-mix(in srgb, var(--amber) 60%, var(--line));
+  color: var(--text-dim);
+}
+
 /* ---- Settings home: app prefs (src/prefs.ts) ---- */
 .tl-assistant { max-width: var(--chat-max-width, none); }
 :root[data-accent="magenta"] { --cyan: #ff4fd8; --cyan-dim: #ff4fd826; }

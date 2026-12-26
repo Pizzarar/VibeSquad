@@ -1,4 +1,5 @@
 import { ChatFileDialogHost } from "./ChatFileActions";
+import { dismissDroppedQueued, useDroppedQueued } from "./composerQueue";
 import { isTrustedWindowMessage } from "./trustedMessage";
 import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
@@ -9,7 +10,7 @@ import { statusDot } from "./daemonOverlay";
 import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import type { ProviderQuotaView } from "./antigravity";
-import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
+import { dismissStaleBuild, dismissUpdateBanner, isStaleBuildUnknown, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, staleBuildReasonLabel, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
 import { archiveAgent, detachAgent, getPaseoState, hasAnyArchived, retireAgent, spawnTeamAgent, updateAgent, upsertLocalAgent, usePaseo } from "./paseo";
 import { dateBucketBounds, mergeArchivedMembers, useArchivedQuery } from "./archivedQuery";
 import { defaultSpawnConfigFor } from "./antigravity";
@@ -644,11 +645,11 @@ const Sidebar = memo(function Sidebar(props: {
               className="btn ghost small sidebar-icon-btn"
               data-testid="open-diagnostics-btn"
               onClick={props.onDiagnostics}
-              title={staleBuild ? `Diagnostics & Logs (build ${staleBuild.behind} commit(s) behind)` : "Diagnostics & Logs"}
+              title={isStaleBuildUnknown(staleBuild) ? `Diagnostics & Logs (build freshness unknown)` : staleBuild ? `Diagnostics & Logs (build ${staleBuild.behind} commit(s) behind)` : "Diagnostics & Logs"}
               aria-label="Diagnostics & Logs"
             >
               🩺
-              {staleBuild && !isRemote() && <span className="sidebar-stale-dot" />}
+              {staleBuild && !isStaleBuildUnknown(staleBuild) && !isRemote() && <span className="sidebar-stale-dot" />}
             </button>
             <button
               type="button"
@@ -1635,6 +1636,7 @@ export function App() {
   const configWarnings = useConfigWarnings();
   const staleBuild = useStaleBuild();
   const staleBuildDismissed = useStaleBuildDismissed();
+  const droppedQueued = useDroppedQueued();
   const localReadOnly = useLocalReadOnly();
   const deviceRole = useDeviceRole();
   useEffect(() => {
@@ -2470,10 +2472,13 @@ export function App() {
         <div
           className="stale-build-banner"
           data-testid="stale-build-banner"
+          data-unknown={isStaleBuildUnknown(staleBuild) ? "true" : undefined}
           role="status"
         >
           <span>
-            {`Running an older build: ${staleBuild.behind} commit${staleBuild.behind === 1 ? "" : "s"} behind (${staleBuild.built} → ${staleBuild.head}).`}
+            {isStaleBuildUnknown(staleBuild)
+              ? `Build freshness unknown (${staleBuildReasonLabel(staleBuild.reason)}).`
+              : `Running an older build: ${staleBuild.behind} commit${staleBuild.behind === 1 ? "" : "s"} behind (${staleBuild.built} → ${staleBuild.head}).`}
           </span>
           <button
             type="button"
@@ -2491,6 +2496,42 @@ export function App() {
           >
             ✕
           </button>
+        </div>
+      )}
+      {droppedQueued.length > 0 && (
+        <div
+          className="dropped-queued-banner warning-banner"
+          data-testid="dropped-queued-banner"
+          role="alert"
+        >
+          <div>
+            <strong>{`${droppedQueued.length} unsent queued ${droppedQueued.length === 1 ? "message" : "messages"} (agent left roster)`}</strong>
+            <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+              {droppedQueued.map((item) => (
+                <div key={`${item.agentId}:${item.id}`} data-testid={`dropped-queued-item-${item.id}`} style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                  <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", flex: 1, fontFamily: "inherit" }}>{item.text}</pre>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    data-testid={`copy-dropped-queued-${item.id}`}
+                    aria-label="Copy unsent message"
+                    onClick={() => void navigator.clipboard?.writeText(item.text).catch(() => {})}
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    data-testid={`dismiss-dropped-queued-${item.id}`}
+                    aria-label="Dismiss unsent message"
+                    onClick={() => dismissDroppedQueued(item.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
       {configWarnings.length > 0 && (

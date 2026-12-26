@@ -26,15 +26,28 @@ export function packagedStamp({ commit, builtAt }) {
   return { commit, builtAt };
 }
 
+/** Inspect `build-stamp.json`, distinguishing missing vs corrupt/malformed vs valid. */
+export function inspectBuildStamp(rootDir) {
+  if (!rootDir) return { status: "missing" };
+  let raw;
+  try {
+    raw = readFileSync(join(rootDir, STAMP_FILE), "utf8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? { status: "missing" } : { status: "corrupt" };
+  }
+  try {
+    const s = JSON.parse(raw);
+    if (!s || typeof s.commit !== "string" || !s.commit.trim()) return { status: "corrupt" };
+    return { status: "ok", stamp: typeof s.repo === "string" ? s : { ...s, repo: undefined } };
+  } catch {
+    return { status: "corrupt" };
+  }
+}
+
 /** Build stamp `{commit, builtAt, repo?}`; `repo` exists only for dev-synced runtimes, not the packaged app. Null when absent or malformed. */
 export function readBuildStamp(rootDir) {
-  try {
-    const s = JSON.parse(readFileSync(join(rootDir, STAMP_FILE), "utf8"));
-    if (!s || typeof s.commit !== "string") return null;
-    return typeof s.repo === "string" ? s : { ...s, repo: undefined };
-  } catch {
-    return null;
-  }
+  const res = inspectBuildStamp(rootDir);
+  return res.status === "ok" ? res.stamp : null;
 }
 
 let bootStamp = null;
@@ -177,9 +190,11 @@ const TRACKED_REFS = ["refs/remotes/origin/master", "refs/heads/master"];
 // Paths sync never copies into the runtime (sync-runtime DIRT_IGNORED_DIRS): commits touching only these are not "behind".
 const NON_RUNTIME_PATHSPEC = ["--", ":(exclude)docs", ":(exclude)artifacts"];
 const countArgs = (stamp, head) => ["rev-list", "--count", `${stamp}..${head}`, ...NON_RUNTIME_PATHSPEC];
+const unknownStale = (reason) => ({ unknown: true, reason });
 const staleOf = (stamp, head, behindRaw) => {
   const behind = Number.parseInt(behindRaw, 10);
-  if (!Number.isFinite(behind) || behind <= 0) return null;
+  if (!Number.isFinite(behind)) return unknownStale("git-failed");
+  if (behind <= 0) return null;
   return { built: stamp.commit.slice(0, 7), head: head.slice(0, 7), behind };
 };
 
@@ -192,37 +207,47 @@ export function trackedRefSha(repo) {
   return null;
 }
 
-/** `{built, head, behind}` when the stamped build trails origin/master in runtime paths, else null. Any git/stamp failure means not stale. */
+/** `{built, head, behind}` when stale, `null` when up to date (or packaged without repo), `{unknown: true, reason}` when freshness cannot be checked. */
 export function computeStale({ rootDir, git = defaultGit, exists = existsSync } = {}) {
   try {
-    const stamp = readBuildStamp(rootDir);
-    if (!stamp?.repo || !exists(stamp.repo)) return null;
+    const inspected = inspectBuildStamp(rootDir);
+    if (inspected.status === "missing") return unknownStale("stamp-missing");
+    if (inspected.status === "corrupt") return unknownStale("stamp-corrupt");
+    const stamp = inspected.stamp;
+    if (!stamp.repo) return null;
+    if (!exists(stamp.repo)) return unknownStale("repo-missing");
     let head = "";
     for (const ref of ["origin/master", "master"]) {
       try { head = git(stamp.repo, ["rev-parse", "--verify", "-q", ref]); } catch { head = ""; }
       if (head) break;
     }
-    if (!head || head === stamp.commit) return null;
+    if (!head) return unknownStale("ref-missing");
+    if (head === stamp.commit) return null;
     return staleOf(stamp, head, git(stamp.repo, countArgs(stamp.commit, head)));
   } catch {
-    return null;
+    return unknownStale("git-failed");
   }
 }
 
 /** computeStale with an async git: the /health path must never block the loop on two git spawns (idea-225). */
 export async function computeStaleAsync({ rootDir, git = defaultGitAsync, exists = existsSync } = {}) {
   try {
-    const stamp = readBuildStamp(rootDir);
-    if (!stamp?.repo || !exists(stamp.repo)) return null;
+    const inspected = inspectBuildStamp(rootDir);
+    if (inspected.status === "missing") return unknownStale("stamp-missing");
+    if (inspected.status === "corrupt") return unknownStale("stamp-corrupt");
+    const stamp = inspected.stamp;
+    if (!stamp.repo) return null;
+    if (!exists(stamp.repo)) return unknownStale("repo-missing");
     let head = "";
     for (const ref of ["origin/master", "master"]) {
       try { head = await git(stamp.repo, ["rev-parse", "--verify", "-q", ref]); } catch { head = ""; }
       if (head) break;
     }
-    if (!head || head === stamp.commit) return null;
+    if (!head) return unknownStale("ref-missing");
+    if (head === stamp.commit) return null;
     return staleOf(stamp, head, await git(stamp.repo, countArgs(stamp.commit, head)));
   } catch {
-    return null;
+    return unknownStale("git-failed");
   }
 }
 
@@ -306,7 +331,11 @@ export function staleWarning(env = process.env) {
   try {
     const s = JSON.parse(readFileSync(staleFilePath(env), "utf8"));
     const stale = s?.stale;
-    if (!stale || !(stale.behind > 0)) return null;
+    if (!stale) return null;
+    if (stale.unknown === true) {
+      return `vs: build freshness unknown (${typeof stale.reason === "string" && stale.reason ? stale.reason : "unknown"}).`;
+    }
+    if (!(stale.behind > 0)) return null;
     if (typeof s.repo === "string" && typeof s.master === "string") {
       const cur = trackedRefSha(s.repo);
       if (cur && cur !== s.master) return null; // master moved since this was computed: don't name a dropped commit

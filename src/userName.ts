@@ -16,7 +16,25 @@ let remoteEnabled = false;
 let exposedIps: string[] = [];
 let serverConfigWarnings: { file: string; label?: string; error: string; kind?: string }[] = [];
 let desktopConfigWarning = "";
-let staleBuild: { built: string; head: string; behind: number } | null = null;
+export type StaleBuildState =
+  | { built: string; head: string; behind: number }
+  | { unknown: true; reason: string };
+
+export const isStaleBuildUnknown = (s: StaleBuildState | null): s is { unknown: true; reason: string } =>
+  Boolean(s && "unknown" in s && s.unknown);
+
+export const staleBuildReasonLabel = (reason: string): string => {
+  switch (reason) {
+    case "stamp-missing": return "build stamp missing";
+    case "stamp-corrupt": return "build stamp corrupt";
+    case "repo-missing": return "repo unavailable";
+    case "ref-missing": return "tracking branch missing";
+    case "git-failed": return "git check failed";
+    default: return reason || "check failed";
+  }
+};
+
+let staleBuild: StaleBuildState | null = null;
 const listeners = new Set<() => void>();
 
 export const getUserName = () => userName;
@@ -64,8 +82,13 @@ export function setServerConfigWarnings(warnings: unknown): void {
 }
 
 export function setStaleBuild(stale: unknown): void {
-  const s = stale as { built?: unknown; head?: unknown; behind?: unknown } | null;
-  const next = s && typeof s.behind === "number" && s.behind > 0 ? { built: String(s.built), head: String(s.head), behind: s.behind } : null;
+  const s = stale as { built?: unknown; head?: unknown; behind?: unknown; unknown?: unknown; reason?: unknown } | null;
+  const next: StaleBuildState | null =
+    s && typeof s.behind === "number" && s.behind > 0
+      ? { built: String(s.built), head: String(s.head), behind: s.behind }
+      : s && s.unknown === true
+        ? { unknown: true, reason: typeof s.reason === "string" && s.reason ? s.reason : "unknown" }
+        : null;
   if (JSON.stringify(next) !== JSON.stringify(staleBuild)) {
     staleBuild = next;
     listeners.forEach((l) => l());
@@ -88,8 +111,9 @@ export const DISMISSED_STALE_BUILD_KEY = "vs.dismissedStaleBuild";
 
 let dismissedStaleBuildKey = typeof localStorage !== "undefined" ? localStorage.getItem(DISMISSED_STALE_BUILD_KEY) || "" : "";
 
-export function staleBuildKey(s: { built: string; head: string } | null): string {
-  return s ? `${s.built}..${s.head}` : "";
+export function staleBuildKey(s: StaleBuildState | null): string {
+  if (!s) return "";
+  return isStaleBuildUnknown(s) ? `unknown:${s.reason}` : `${s.built}..${s.head}`;
 }
 
 export function dismissStaleBuild(): void {

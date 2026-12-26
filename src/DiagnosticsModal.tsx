@@ -3,7 +3,7 @@ import { Modal } from "./TeamActions";
 import { usePaseo } from "./paseo";
 import { decideOverlay, pillText } from "./daemonOverlay";
 import { isAndroidUserAgent } from "./remoteSession";
-import { getStaleBuild, loadUpdaterStatus, setStaleBuild, useStaleBuild, useUpdaterStatus } from "./userName";
+import { getStaleBuild, isStaleBuildUnknown, loadUpdaterStatus, setStaleBuild, staleBuildReasonLabel, useStaleBuild, useUpdaterStatus, type StaleBuildState } from "./userName";
 import "./ResponsiveSmallWindow.css";
 
 export type DiagnosticsBundle = {
@@ -12,7 +12,7 @@ export type DiagnosticsBundle = {
   environment: { userAgent: string; viewport: string; zoom: number };
   agents: { id: string; status: string; provider?: string }[];
   recentErrors: string[];
-  staleBuild: { built: string; head: string; behind: number } | null;
+  staleBuild: StaleBuildState | null;
 };
 
 async function refreshStaleFromHealth(): Promise<void> {
@@ -139,10 +139,14 @@ export function DiagnosticsModal({ onClose }: { onClose: () => void }) {
     <Modal title="Diagnostics & Logs" onClose={onClose} wide>
       <div data-testid="diagnostics-modal">
         <div
-          className={`diag-build-status ${staleBuild ? "stale" : "ok"}`}
+          className={`diag-build-status ${isStaleBuildUnknown(staleBuild) ? "unknown" : staleBuild ? "stale" : "ok"}`}
           data-testid="diagnostics-build-status"
         >
-          {staleBuild ? (
+          {isStaleBuildUnknown(staleBuild) ? (
+            <span>
+              {`? Runtime build freshness unknown (${staleBuildReasonLabel(staleBuild.reason)}).`}
+            </span>
+          ) : staleBuild ? (
             <span>
               {`⚠ Runtime build is ${staleBuild.behind} commit${staleBuild.behind === 1 ? "" : "s"} behind local repo (${staleBuild.built} → ${staleBuild.head}) — run npm run build / rebuild installer to sync.`}
             </span>

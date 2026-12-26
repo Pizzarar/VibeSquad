@@ -43,6 +43,17 @@ async function git(repoRoot, args) {
   return result.out;
 }
 
+/** Commit count for `range`, or `null` when git rev-list fails or returns an invalid number. */
+export async function revListCount(repoRoot, range, gitFn = git) {
+  try {
+    const raw = (await gitFn(repoRoot, ["rev-list", "--count", range])).trim();
+    const count = Number.parseInt(raw, 10);
+    return Number.isFinite(count) && count >= 0 ? count : null;
+  } catch {
+    return null;
+  }
+}
+
 const MAINLINES = GODOT_MAINLINES;
 const isMainline = ref => MAINLINES.includes(`refs/heads/${ref}`) || MAINLINES.includes(`refs/remotes/${ref}`);
 const ROW = "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)";
@@ -78,7 +89,8 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
     localMainlines
       .filter(item => item.ref !== base.ref && item.sha !== base.sha)
       .map(async item => {
-        const count = Number(await git(repoRoot, ["rev-list", "--count", `${item.sha}..${base.ref}`]).catch(() => 0));
+        const count = await revListCount(repoRoot, `${item.sha}..${base.ref}`);
+        if (count === null) return { ...item, behindBaseUnknown: true };
         return count > 0 ? { ...item, behindBase: count } : null;
       }),
   )).filter(Boolean);
@@ -102,7 +114,7 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
   const items = [...landed, ...staleRows, ...older, ...open];
   // Counted off the server's own thread: the page asks again every few seconds.
   const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, sha }) =>
-    [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${sha}`]).catch(() => 0))])));
+    [ref, await revListCount(repoRoot, `${previews.get(ref).pinnedSha}..${sha}`)])));
   return items.map(({ sha, ...item }) => {
     const preview = previews.get(item.ref);
     const job = jobs.get(`${project}:${item.ref}`);
@@ -114,6 +126,8 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
       ...(state === "building" && job?.startedAt && { startedAt: job.startedAt }),
       ...(preview?.running && { versionId: preview.versionId }),
       ...(behindBase > 0 && { behindBase }),
+      ...(item.behindBaseUnknown && { behindBaseUnknown: true }),
+      ...(behind === null && { behindUnknown: true }),
       ...(behind > 0 && { behind, nextFixes: fixedCards(project, sha, repoRoot, { home }) }),
     };
   });
