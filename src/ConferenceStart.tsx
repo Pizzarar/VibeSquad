@@ -96,6 +96,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
                 <span className="conf-start-num" aria-hidden="true">{at >= 0 ? at + 1 : "+"}</span>
                 <span title={seat.label}>{modelName(seat)}</span>
                 {hasWebSearch(seat.toolsAllowed) && <small>web search</small>}
+                {seat.almostUsedUp && <small data-testid="conf-seat-almost-used-up">almost used up</small>}
                 {at >= 0 && at === lineup.length - 1 && <small>writes the outcome</small>}
               </button>
             );

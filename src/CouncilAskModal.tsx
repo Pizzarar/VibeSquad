@@ -148,7 +148,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
                   >
                     <span className="council-seat-name">{s.label}</span>
                     <span className="council-seat-meta">{hasWebSearch(s.toolsAllowed) ? WEB_SEARCH_LABEL : s.toolsAllowed?.includes("read_file") ? "Read-only (ask mode)" : "No tools"}</span>
-                    <span className="council-seat-meta">{s.available ? s.provider : s.pending ? <span data-testid="council-seat-reason" role="status">Checking…</span> : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
+                    <span className="council-seat-meta">{s.available ? (s.almostUsedUp ? <span data-testid="council-seat-almost-used-up">almost used up</span> : s.provider) : s.pending ? <span data-testid="council-seat-reason" role="status">Checking…</span> : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
                   </button>
                 );
               })}

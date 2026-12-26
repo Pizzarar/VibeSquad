@@ -1026,6 +1026,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
 
   const canGraduate = !locked && !!room.slate.trim() && (slateDraft === null || slateDraft === room.slate);
   const showRetryFinalizer = !locked && canRetryFinalizer(room);
+  const finalizerReply = latest?.replies.find(r => r.seatIndex === finalizer);
+  const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && plainReplyError(finalizerReply.error) === "usage limit reached");
 
   async function retryFinalizer() {
     if (!showRetryFinalizer || lock.current) return;
@@ -1639,6 +1641,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   onClick={() => changeLineup(indices, seat)}>
                   <span className="conf-mock-model-name" title={seat.label}>{modelName(seat)}</span>
                   {hasWebSearch(seat.toolsAllowed) && <span className="conf-mock-web-note">web</span>}
+                  {seat.almostUsedUp && <span className="conf-mock-web-note" data-testid="conf-seat-almost-used-up">almost used up</span>}
                   {seat.pending && <span className="conf-mock-web-note" data-testid="conf-seat-reason" role="status">checking…</span>}
                   <span className="conf-mock-add-cue" aria-hidden="true">Add</span>
                 </button>
@@ -1705,7 +1708,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   onClick={() => setSlateOpen(o => !o)}>
                   <span className="mock-px">Outcome</span>
                   <span className="conf-mock-slate-title">{slateSummary.title || "No outcome yet"}</span>
-                  <span className="conf-mock-slate-sub">{room.slateFlagged ? (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.") : slateSummary.subtitle}</span>
+                  <span className="conf-mock-slate-sub">{room.slateFlagged
+                    ? finalizerHitLimit
+                      ? (room.slate.trim() ? "From an earlier round. The last model hit its usage limit." : "The last model hit its usage limit, so no outcome was written.")
+                      : (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.")
+                    : slateSummary.subtitle}</span>
                   <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
                 </button>
                 {showRetryFinalizer && (
@@ -1735,7 +1742,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
                 {room.slateFlagged && (
                   <p className="conf-warning">
-                    The last round ended without a new outcome from {finalizerName}.{" "}
+                    {finalizerHitLimit
+                      ? `${finalizerName} hit its usage limit, so no new outcome was written.${room.slate.trim() ? " The earlier outcome is kept below." : ""}`
+                      : `The last round ended without a new outcome from ${finalizerName}.`}{" "}
                     {showRetryFinalizer && (
                       <button type="button" className="mock-t" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
                     )}
@@ -1881,6 +1890,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                 <div className="conf-seat-label"><strong>{seat.label}</strong>
                   <SearchBadge toolsAllowed={seat.toolsAllowed} />
                   {seat.pending ? <small data-testid="conf-seat-reason" role="status">Checking…</small>
+                    : seat.available && seat.almostUsedUp ? <small data-testid="conf-seat-almost-used-up">almost used up</small>
                     : !seat.available && <small data-testid="conf-seat-reason">{seat.reason || "Unavailable"}</small>}
                 </div>
                 <button disabled={!enabled} aria-label={`Add ${seat.label}`} onClick={() => changeLineup(indices, seat)}>+ Add</button>
@@ -1897,7 +1907,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               {!slateOpen && <span className="conf-preview">{room.slateFlagged ? "Finalizer warning" : room.slate}</span>}
             </button>
             <div id={slateId} hidden={!slateOpen}>
-              {room.slateFlagged && <p className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</p>}
+              {room.slateFlagged && <p className="conf-warning">{finalizerHitLimit
+                ? `Finalizer hit its usage limit, so no new outcome was written.${room.slate.trim() ? " Previous outcome kept." : ""}`
+                : "Finalizer did not return a valid slate block; previous slate kept"}</p>}
               <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
                 <textarea aria-label="Room Slate" rows={4} aria-describedby={slateError ? `${slateId}-error` : undefined} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
                 {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}

@@ -30,7 +30,8 @@ import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestCliVersions, guestModelUnprobed, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
+import { CONFERENCE_LAST_QUOTA_FAMILIES, isModelHardDisabled, isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "./provider-failover.mjs";
+import { capProviderOnUpstreamExit } from "./backend/runner-backend.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
 export const MAX_OUTPUT_CHARS = 200_000;
@@ -300,14 +301,47 @@ export async function warmGuestSeat(guest, capOpts = {}) {
   } catch { /* the sync check that follows reports the reason */ }
 }
 
-// A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it); only acp seats take
-// live usage (explicit opts.usageProviders, else the live quota); legacy CLI/HTTP seats always get an empty list.
-function seatCapped(family, acp, opts) {
-  const base = acp ? { ...opts, explicitPick: true } : opts;
+/** Opt a guest capOpts object into using a flat-rate subscription's last few percent (unless caller set useLastQuota explicitly). */
+export const withLastQuota = (capOpts = {}) => ({ useLastQuota: true, ...capOpts });
+
+const QUOTA_ERROR_RE = /quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i;
+/** True when a guest run error string indicates a quota / usage limit refusal. */
+export const isGuestQuotaError = (error) => typeof error === "string" && QUOTA_ERROR_RE.test(error);
+
+/**
+ * Record a provider quota refusal observed during a conference/council guest run. Reuses capProviderOnUpstreamExit
+ * (keepLonger, seat: true so raw error text never leaks into caps/metrics). Skips disk writes when the caller disabled
+ * disk caps without specifying a cappedProvidersPath. Returns true when the error was a quota refusal.
+ */
+export function recordGuestQuotaRefusal(seat, error, { capOpts = {}, baseHome } = {}) {
+  if (!error || !seat?.provider) return false;
+  const family = spawnFamily(seat.provider, seat.model);
+  const hit = isGuestQuotaError(error);
+  if (capOpts.ignoreDiskCaps === true && !capOpts.cappedProvidersPath) return hit;
+  const capReadOpts = {
+    ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
+    ...(baseHome && !capOpts.baseHome ? { baseHome } : capOpts.baseHome ? { baseHome: capOpts.baseHome } : {}),
+  };
+  const capped = capProviderOnUpstreamExit(family, { type: "error", message: error }, {
+    seat: true,
+    cap: (p, on, o) => setProviderCapped(p, on, { ...o, ...capReadOpts }),
+    readCaps: () => readCappedProviders({ ...capReadOpts, useDiskCaps: true }),
+    log: () => {},
+  });
+  return hit || Boolean(capped);
+}
+
+// A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it). By default only acp seats
+// read live usage; when opts.useLastQuota is true (conferences & Council Ask only), flat-rate subscription families also
+// read live usage so they stay open until 100% or an active provider refusal, marking seats >= normal line almostUsedUp.
+function seatQuota(family, acp, opts) {
+  const useLastQuota = opts.useLastQuota === true;
+  const base = (acp || useLastQuota) ? { ...opts, explicitPick: true } : opts;
   const manual = isProviderOverQuota(family, [], undefined, base);
-  if (manual.overQuota && /manual cap/.test(manual.capDetail ?? "")) return true;
-  if (!acp) return manual.overQuota;
-  return isProviderOverQuota(family, opts.usageProviders ?? liveQuotaUsage({ home: opts.baseHome }), undefined, base).overQuota;
+  if (manual.overQuota && /manual cap/.test(manual.capDetail ?? "")) return manual;
+  const checkLive = acp || (useLastQuota && CONFERENCE_LAST_QUOTA_FAMILIES.has(family));
+  if (!checkLive) return manual;
+  return isProviderOverQuota(family, opts.usageProviders ?? liveQuotaUsage({ home: opts.baseHome }), undefined, base);
 }
 
 /** Every guest seat the registry knows: active / trial rows of the built-in providers, with availability and the reason. */
@@ -320,7 +354,7 @@ export function guestSeats(capOpts = {}) {
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
       const tools = getAllowedGuestTools(route, row.id);
-      let version;
+      let version, quota;
       // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
       const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
@@ -329,7 +363,7 @@ export function guestSeats(capOpts = {}) {
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
-      else if (seatCapped(spawnFamily(provider, row.id), acp, opts)) seat.reason = "capped";
+      else if ((quota = seatQuota(spawnFamily(provider, row.id), acp, opts)).overQuota) seat.reason = "capped";
       // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
       // Model eligibility first: an out-of-scope model keeps its own reason; the platform reason is only for eligible seats.
       else if (tools === null) {
@@ -341,7 +375,10 @@ export function guestSeats(capOpts = {}) {
         seat.reason = version.reason;
         // Not a verdict yet: the probe is running. Clients re-fetch and hold launch/send while any requested seat is pending.
         if (version.pending) seat.pending = true;
-      } else seat.available = true;
+      } else {
+        seat.available = true;
+        if (quota.almostUsedUp) seat.almostUsedUp = true;
+      }
       out.push(seat);
     }
   }
@@ -964,9 +1001,10 @@ export function createCouncilAsk(opts = {}) {
     const deadline = new AbortController();
     const warmStop = opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal;
     const deadlineTimer = setTimeout(() => deadline.abort(), timeoutMs);
-    try { await untilAborted(warmGuestSeat(input?.guest, opts.capOpts), warmStop); }
+    const capOpts = withLastQuota(opts.capOpts);
+    try { await untilAborted(warmGuestSeat(input?.guest, capOpts), warmStop); }
     finally { clearTimeout(deadlineTimer); }
-    const seat = findSeat(input?.guest, opts.capOpts);
+    const seat = findSeat(input?.guest, capOpts);
     if (!seat) return fail(400, "council ask: unknown guest seat (not in the provider registry)");
     // Cut short while the probe still runs: the run below ends at once (its own deadline/stop has fired) and is recorded
     // as a timeout or a stop, never spawned. Any other unavailable seat is refused as before.
@@ -984,7 +1022,7 @@ export function createCouncilAsk(opts = {}) {
         const run = opts.runGuest ?? guestRunFor(seat);
         res = await run({
           prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, fetchImpl: opts.fetchImpl,
-          timeoutMs, startedAt: askStartedAt, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
+          timeoutMs, startedAt: askStartedAt, capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
         });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };
@@ -993,6 +1031,7 @@ export function createCouncilAsk(opts = {}) {
       let status = res?.timedOut ? "timeout" : res?.ok ? "ok" : "error";
       let error = res?.ok ? undefined : String(res?.error ?? "guest run failed").slice(0, 500);
       if (status === "ok" && (parsed.isError || !parsed.text.trim())) { status = "error"; error = parsed.isError ? "guest reported an error" : "guest returned no text"; }
+      if (status === "error" && error) recordGuestQuotaRefusal(seat, error, { capOpts, baseHome: opts.baseHome });
       const record = {
         askId, agentId,
         guest: { provider: seat.provider, model: seat.model, family: seat.family, label: seat.label, toolsAllowed: seat.toolsAllowed },
@@ -1039,7 +1078,7 @@ const forbidden = (ctx, res) => ctx.sendJson(res, 403, { ok: false, error: "forb
 export async function handleCouncilSeats(req, res, ctx) {
   if (!ctx.owner) return forbidden(ctx, res);
   if (req.method !== "GET") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
-  const seats = await listGuestSeats(ctx.capOpts, { waitMs: ctx.seatWaitMs });
+  const seats = await listGuestSeats(withLastQuota(ctx.capOpts), { waitMs: ctx.seatWaitMs });
   return ctx.sendJson(res, 200, { ok: true, seats, preamble: GUEST_PREAMBLE, limits: { maxPacketChars: MAX_PACKET_CHARS, maxOutputChars: MAX_OUTPUT_CHARS } });
 }
 

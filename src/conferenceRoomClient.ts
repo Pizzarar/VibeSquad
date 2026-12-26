@@ -13,7 +13,7 @@ export type RoomImage = { id: string; name: string; mime: string; bytes: number;
 export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
 
 // pending: the seat's CLI version check is still running (not a verdict); re-fetch until it clears (src/seatWatch.ts).
-export type TraySeat = Seat & { available: boolean; reason?: string; pending?: boolean };
+export type TraySeat = Seat & { available: boolean; reason?: string; pending?: boolean; almostUsedUp?: boolean };
 type Usage = { inputTokens: number; outputTokens: number; costUsd: number | null };
 export type Reply = {
   seatIndex: number;
