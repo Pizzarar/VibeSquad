@@ -60,9 +60,9 @@ for (const theme of ["light", "dark"]) {
     test(`U3: One Decide rows at ${width}px (${theme}): long project/lane names readable, no overflow, Waiting in chat + Decide card bounds`, T, async (t) => {
       if (unavailable) return t.skip(unavailable);
       const context = await newCtx({ viewport, colorScheme: theme });
-      await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-      const page = await newPg(context);
       try {
+        await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+        const page = await newPg(context);
         await page.goto(`${baseUrl}/?demo=1&riff=1&crowd=1&view=decisions`, { waitUntil: "domcontentloaded" });
         await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
         await page.waitForSelector('.boring-decision-feed .boring-decision-card', { timeout: 20000 });

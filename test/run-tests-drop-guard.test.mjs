@@ -2,12 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { dropGuardFindings } from "../scripts/test-drop-guard.mjs";
-import { readLast, suitePaths } from "../scripts/suite-lock.mjs";
+import { readLast, SMALL_MAX_FILES, suitePaths } from "../scripts/suite-lock.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FX = "test/fixtures/drop-guard";
@@ -15,9 +15,15 @@ const FX = "test/fixtures/drop-guard";
 function runSuite(t, file) {
   const dir = mkdtempSync(path.join(tmpdir(), "vs-drop-guard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // > SMALL_MAX_FILES puts the run on the main suite slot so it writes vibesquad-npm-test-last.json.
+  const extras = Array.from({ length: SMALL_MAX_FILES }, (_, i) => {
+    const f = path.join(dir, `noop-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("noop", () => {});\n');
+    return f;
+  });
   const env = { ...process.env, VIBESQUAD_TEST_LOCK_DIR: dir, VIBESQUAD_HOME: dir, VS_TEST_ORPHAN_GUARD: "0" };
   delete env.NODE_TEST_CONTEXT; // we run under node --test; the inner run must be a top-level one with its own reporters
-  const r = spawnSync(process.execPath, ["scripts/run-tests.mjs", `${FX}/${file}`], {
+  const r = spawnSync(process.execPath, ["scripts/run-tests.mjs", `${FX}/${file}`, ...extras], {
     cwd: root, encoding: "utf8", timeout: 90000,
     env,
   });
