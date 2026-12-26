@@ -249,10 +249,10 @@ test("S4 M1: RESTART_GUARD_PREFIX mirrors GUARD_OUTCOME_PREFIX and confirmRestar
   assert.equal(passed, "started");
   assert.equal(polls, 2, "waited past STARTED_LINE for guard outcome");
 
-  // 3. Slow detect() past timeoutMs after STARTED_LINE -> does not hang, falls back to "started"
+  // 3. Slow detect() past timeoutMs after STARTED_LINE -> does not hang, returns distinct "guard_pending" (Solid457 M1)
   writeFileSync(log, `[x] ${STARTED_LINE} (pid 5)\n`);
   const slow = await confirmRestartStarted(log, 5, { waitForGuard: true, alive: () => true, timeoutMs: 500, ...clock });
-  assert.equal(slow, "started");
+  assert.equal(slow, "guard_pending");
 });
 
 test("S4 M1: commandRestart throws refusal (non-zero, no 'restart launched', no duplicate launchFailed record) when guard refuses", async () => {

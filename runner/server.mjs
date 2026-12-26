@@ -130,8 +130,19 @@ export function configChangeMetric(runner, teamLog, id, body, source) {
   } catch (err) { console.error('effort-change metric failed', err); }
 }
 
+export function readBootCommit(dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')) {
+  try {
+    const data = JSON.parse(readFileSync(path.join(dir, 'build-stamp.json'), 'utf8'));
+    const c = typeof data?.commit === 'string' ? data.commit.trim() : '';
+    return /^[0-9a-f]{7,40}$/i.test(c) ? c.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 // teamLog(entry): appends { team, lane, agent, type, text, refs } to the VS team log (teamLogWriter); a no-op when not wired (tests).
-export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, maxInputBytes = MAX_INPUT_BYTES, heartbeatMs = SSE_HEARTBEAT_MS, hash = hashRunnerFiles(), onShutdown = null, teamLog = () => {}, processSnapshot, processSnapshotTtlMs, checkBudget = checkPoolBudget } = {}) {
+export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, maxInputBytes = MAX_INPUT_BYTES, heartbeatMs = SSE_HEARTBEAT_MS, hash = hashRunnerFiles(), bootCommit = readBootCommit(), onShutdown = null, teamLog = () => {}, processSnapshot, processSnapshotTtlMs, checkBudget = checkPoolBudget } = {}) {
+  const resolvedBootCommit = typeof bootCommit === 'string' && /^[0-9a-f]{7,40}$/i.test(bootCommit.trim()) ? bootCommit.trim().toLowerCase() : null;
   const getHealthProcs = createHealthSnapshotCache({
     ...(processSnapshot !== undefined ? { snapshot: processSnapshot } : {}),
     ...(processSnapshotTtlMs !== undefined ? { ttlMs: processSnapshotTtlMs } : {}),
@@ -212,7 +223,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const procs = await getHealthProcs();
         const diag = buildHealthLiveDiag(runner, { heldAgents, heldWork, procs });
         // drain: { since, until, reason } while a `vs restart` refuses new background work (ideas 198 + 186), else null.
-        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, seatSecurity: SEAT_SECURITY, ...loopLagStats() });
+        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, bootCommit: resolvedBootCommit, seatSecurity: SEAT_SECURITY, ...loopLagStats() });
       }
       if (req.method === 'GET' && parts[0] === 'write-seq' && parts.length === 1) return json(res, 200, { boot: writes.boot, seq: writes.seq });
       if (parts[0] === 'drain' && parts.length === 1 && (req.method === 'POST' || req.method === 'DELETE')) {
