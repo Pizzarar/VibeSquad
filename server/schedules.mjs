@@ -225,10 +225,14 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     } catch {}
   };
 
-  const finishIfDone = (s, t) => {
+  const finishIfDone = (s, t, { lastFailed = false } = {}) => {
     if (s.status !== "active") return;
     const expired = s.expiresAt && Date.parse(s.expiresAt) <= t;
-    if (expired || (s.maxRuns && s.runCount >= s.maxRuns)) {
+    const reachedMax = Boolean(s.maxRuns && s.runCount >= s.maxRuns);
+    if (reachedMax && lastFailed) {
+      s.status = "failed";
+      s.nextRunAt = null;
+    } else if (expired || reachedMax) {
       s.status = "completed";
       s.nextRunAt = null;
     }
@@ -326,10 +330,12 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         log(id, entry);
         const t = now();
         cur.lastRunAt = t;
+        if (entry.ok) delete cur.lastError;
+        else cur.lastError = entry.error;
         if (advance) {
           cur.runCount = (cur.runCount ?? 0) + 1;
           cur.nextRunAt = cur.status === "active" ? nextRunFor(cur.cadence, t) : cur.nextRunAt;
-          finishIfDone(cur, t);
+          finishIfDone(cur, t, { lastFailed: !entry.ok });
         }
         save(fresh);
       }
@@ -433,7 +439,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       }
       if (req.maxRuns !== undefined || req.expiresAt !== undefined) {
         const t = now();
-        if (s.status === "completed") {
+        if (s.status === "completed" || s.status === "failed") {
           const done = (s.expiresAt && Date.parse(s.expiresAt) <= t) || (s.maxRuns && s.runCount >= s.maxRuns);
           if (!done) { // limits were extended or cleared: back to work
             s.status = "active";
