@@ -183,5 +183,5 @@ test("item 5: unknown decision count does not look like zero in tab title or fav
   const ui = read("src/QuickWinsUi.tsx");
   assert.doesNotMatch(ui, /published\.total\s*\?\?\s*0/);
   assert.doesNotMatch(ui, /local\.total\s*\?\?\s*0/);
-  assert.match(ui, /function paintFavicon\(count: number \| null\)/);
+  assert.match(ui, /function paintFavicon\(count: number \| null(?:, unreadable = 0)?\)/);
 });

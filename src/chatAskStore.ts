@@ -25,9 +25,11 @@ type ChatAskStoreState = {
   authoritative: boolean;
   /** True when the server's chat-ask scan completed cleanly (agents reachable and no read failure). */
   ok: boolean;
+  /** Count of chats that could not be completely read (permanent lookup/read failures or dropped oversized lines). */
+  unreadable: number;
 };
 
-let state: ChatAskStoreState = { asks: [], authoritative: false, ok: false };
+let state: ChatAskStoreState = { asks: [], authoritative: false, ok: false, unreadable: 0 };
 const listeners = new Set<() => void>();
 const notify = () => {
   for (const fn of listeners) fn();
@@ -37,13 +39,14 @@ const subscribe = (fn: () => void) => {
   return () => { listeners.delete(fn); };
 };
 
-export function setServerChatAsks(asks: readonly ServerChatAsk[], authoritative: boolean, ok = authoritative): void {
-  state = { asks, authoritative, ok };
+export function setServerChatAsks(asks: readonly ServerChatAsk[], authoritative: boolean, ok = authoritative, unreadable = 0): void {
+  const safeUnreadable = typeof unreadable === "number" && Number.isFinite(unreadable) && unreadable > 0 ? Math.floor(unreadable) : 0;
+  state = { asks, authoritative, ok, unreadable: safeUnreadable };
   notify();
 }
 
 export function resetServerChatAsksForTest(): void {
-  state = { asks: [], authoritative: false, ok: false };
+  state = { asks: [], authoritative: false, ok: false, unreadable: 0 };
   notify();
 }
 
@@ -61,6 +64,10 @@ export function useChatAsksAuthoritative(): boolean {
 
 export function useChatAsksOk(): boolean {
   return useSyncExternalStore(subscribe, () => state.ok, () => false);
+}
+
+export function useChatAsksUnreadable(): number {
+  return useSyncExternalStore(subscribe, () => state.unreadable, () => 0);
 }
 
 /**

@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEv
 import { AskText, useDecisionKnown, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt, useRememberedChatAsks } from "./decideLink";
-import { computeDecideCounts, formatDecideCount } from "./decideCounts";
-import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { computeDecideCounts, formatDecideCount, isDecideCountDash } from "./decideCounts";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
 import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
@@ -50,6 +50,7 @@ type Props = {
   inWorkspace?: boolean;
   decisions: DecisionItem[];
   decideCount?: number | null;
+  decideUnreadable?: number;
   decideCountsByProject?: ReadonlyMap<string, number>;
   attention: NeedsYouRow[];
   onOpenAttentionRow: (row: NeedsYouRow) => void;
@@ -70,7 +71,7 @@ export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
-export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideUnreadable, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const skinOn = useSkin();
   const runnerLink = useRunnerLink();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
@@ -113,6 +114,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
   const serverChatAsks = useOpenChatAsks();
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
   const rememberedChatAsks = useRememberedChatAsks();
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const needsFallback = decideCount === undefined || decideCountsByProject === undefined;
@@ -131,8 +133,11 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
     chatOffersByProject: fallbackChatOffers,
     proposalCounts,
     decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
+    unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0,
   });
   const badgeCount = decideCount !== undefined ? decideCount : fallbackCounts.total;
+  const badgeUnreadable = decideUnreadable !== undefined ? decideUnreadable : fallbackCounts.unreadableCount;
+  const badgeUnknown = isDecideCountDash(badgeCount, badgeUnreadable);
   const countsByProject = decideCountsByProject ?? fallbackCounts.byProject;
   const moreTry = active.length - HOME_TRY_VISIBLE;
   const record = (row: HomeTryRow, action: "openedAt" | "restoredAt") =>
@@ -149,6 +154,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         onRetry={() => setRequest(value => value + 1)}
         decideRows={decideRows}
         badgeCount={badgeCount}
+        badgeUnreadable={badgeUnreadable}
         history={history}
         watch={watch}
         showAllTry={showAllTry}
@@ -179,7 +185,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
       </p>}
       <div className="home-columns" data-workspace={inWorkspace || undefined}>
         {!inWorkspace && <section className="home-column" aria-labelledby="home-decide">
-          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" title="Open items">{formatDecideCount(badgeCount)}</span></div>
+          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" data-status={badgeUnknown ? "unknown" : undefined} title="Open items">{formatDecideCount(badgeCount, badgeUnreadable)}</span></div>
           {decideRows.length > 0 ? <ul className="home-list">
             {decideRows.slice(0, NEEDS_YOU_VISIBLE).map(entry => "row" in entry ? (
               <li className="home-row" key={`attention-${entry.row.item.id}`}>
@@ -236,7 +242,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        decideCountsByProject={countsByProject} countsKnown={badgeCount !== null} watch={watch} runnerKnown={runnerLink === "up"} />
+        decideCountsByProject={countsByProject} countsKnown={!badgeUnknown} watch={watch} runnerKnown={runnerLink === "up"} />
     </div>
   );
 }
@@ -252,6 +258,7 @@ type HomeMockViewProps = {
   onRetry: () => void;
   decideRows: DecideEntry[];
   badgeCount: number | null;
+  badgeUnreadable: number;
   history: ReturnType<typeof readTryHistory>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   showAllTry: boolean;
@@ -273,7 +280,7 @@ type HomeMockViewProps = {
 };
 
 function HomeMockView({
-  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, history, watch,
+  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, badgeUnreadable, history, watch,
   showAllTry, setShowAllTry, record, restoredFocus,
   views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
   onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
@@ -461,8 +468,8 @@ function HomeMockView({
       )}
 
       <section className="home-mock-kpi-strip" aria-label="Studio status">
-        <button type="button" className="home-mock-kpi" data-tone="pink" data-testid="home-kpi-decide" onClick={onOpenAttention}>
-          <span className="home-mock-kpi-num">{formatDecideCount(badgeCount)}</span>
+        <button type="button" className="home-mock-kpi" data-tone={isDecideCountDash(badgeCount, badgeUnreadable) ? "unknown" : "pink"} data-testid="home-kpi-decide" onClick={onOpenAttention}>
+          <span className="home-mock-kpi-num">{formatDecideCount(badgeCount, badgeUnreadable)}</span>
           <span className="home-mock-kpi-label">to decide</span>
         </button>
         <button type="button" className="home-mock-kpi" data-tone="amber" data-testid="home-kpi-try" onClick={() => jumpTo("home-try")}>
@@ -538,7 +545,7 @@ function HomeMockView({
           onOpenAttention={onOpenAttention}
           onOpenMain={onOpenMain}
           decideCountsByProject={decideCountsByProject}
-          countsKnown={badgeCount !== null}
+          countsKnown={!isDecideCountDash(badgeCount, badgeUnreadable)}
           watch={watch}
           mockLayout
           newFolderSignal={newFolderSignal}
@@ -1046,10 +1053,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                       type="button"
                       className="home-mock-need-btn"
                       data-testid={`home-project-needs-${team.id}`}
-                      aria-label={`Decision count unknown in ${team.name}`}
+                      data-state="unknown"
+                      aria-label={`Can't check what needs you in ${team.name}`}
                       onClick={onOpenAttention}
                     >
-                      — need you
+                      Count unavailable
                     </button>
                   </>
                 ) : statusLine.needCount > 0 && (
@@ -1181,8 +1189,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           {!countsKnown ? (
             <button type="button" className="home-badge home-attention"
               data-testid={`home-project-needs-${team.id}`}
-              data-status="unknown" aria-label={`Decision count unknown in ${team.name}`}
-              onClick={onOpenAttention}>— need you</button>
+              data-status="unknown" aria-label={`Can't check what needs you in ${team.name}`}
+              onClick={onOpenAttention}>Count unavailable</button>
           ) : projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
             data-testid={`home-project-needs-${team.id}`}
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}

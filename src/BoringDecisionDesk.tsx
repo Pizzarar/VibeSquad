@@ -9,8 +9,8 @@ import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
-import { computeDecideCounts } from "./decideCounts";
-import { resetServerChatAsksForTest, setServerChatAsks, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks, type ServerChatAsk } from "./chatAskStore";
+import { computeDecideCounts, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "./decideCounts";
+import { resetServerChatAsksForTest, setServerChatAsks, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks, type ServerChatAsk } from "./chatAskStore";
 import type { DecideFeatureResult } from "./DecideFeatureWatch";
 import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
@@ -942,13 +942,16 @@ export async function refreshDecisions(): Promise<void> {
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
         return;
       }
-      const data = got.data as { items?: unknown; agentsOk?: unknown; chatAsks?: unknown; chatAsksOk?: unknown } | null;
+      const data = got.data as { items?: unknown; agentsOk?: unknown; chatAsks?: unknown; chatAsksOk?: unknown; chatAsksUnreadable?: unknown } | null;
       // A 200 without a list is not "nothing open": it reads as unknown.
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
       if (Array.isArray(data.chatAsks)) {
-        setServerChatAsks(data.chatAsks as ServerChatAsk[], true, data.chatAsksOk !== false);
+        const unreadable = typeof data.chatAsksUnreadable === "number" && Number.isFinite(data.chatAsksUnreadable) && data.chatAsksUnreadable > 0
+          ? Math.floor(data.chatAsksUnreadable)
+          : 0;
+        setServerChatAsks(data.chatAsks as ServerChatAsk[], true, data.chatAsksOk !== false, unreadable);
       } else {
-        setServerChatAsks([], false, false);
+        setServerChatAsks([], false, false, 0);
       }
       const agentsKnown = data.agentsOk !== false;
       const items = (data.items as DecisionItem[]).map((i) => (isOlderDecision(i, agentsKnown) ? { ...i, older: true } : i));
@@ -3297,6 +3300,7 @@ export function BoringDecisionDesk({
   const serverChatAsks = useOpenChatAsks();
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
   const decideHeadingRef = useRef<HTMLHeadingElement>(null);
   const heldSectionRef = useRef<HTMLElement>(null);
   const heldHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -3469,8 +3473,9 @@ export function BoringDecisionDesk({
       chatOffersByProject,
       proposalCounts,
       decisionsKnown: store.loaded && !store.error && !projectsError && (!chatAsksAuthoritative || chatAsksOk),
+      unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0,
     }),
-    [store.items, store.loaded, store.error, projectsError, chatAsksAuthoritative, chatAsksOk, views, folders, chatOffersByProject, proposalCounts],
+    [store.items, store.loaded, store.error, projectsError, chatAsksAuthoritative, chatAsksOk, chatAsksUnreadable, views, folders, chatOffersByProject, proposalCounts],
   );
   // Single per-project asleep ask count (logged asleep decisions + unlogged chat asks + waiting proposals)
   // used for asleep pills, aria-labels, the hidden-asleep summary line, and "Show them" target selection.
@@ -4933,7 +4938,7 @@ export function BoringDecisionDesk({
 
   /** Same per-project numbers as the skin-off pills. Asleep projects are not part of the title's total, so they say "asleep". */
   const mockProjectCount = (p: DecisionFilterPill): number | string => {
-    if (decideCounts.total === null) return "—";
+    if (isDecideCountDash(decideCounts.total, decideCounts.unreadableCount)) return "—";
     return p.asleep ? asleepAskCount(p.squadId) : decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
   };
 
@@ -5446,6 +5451,36 @@ export function BoringDecisionDesk({
     </div>
   );
 
+  const incompleteCountAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert"} role="status" data-testid="boring-decision-incomplete">
+      <span>Can&apos;t check everything right now. The questions below may be incomplete.</span>
+      <button
+        type="button"
+        className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"}
+        data-testid="boring-decision-incomplete-refresh"
+        disabled={store.loading}
+        onClick={useMockLayout ? refreshMockProposals : () => { void refreshDecisions(); setLogRev((n) => n + 1); }}
+      >
+        {store.loading ? "Refreshing…" : "Refresh"}
+      </button>
+    </div>
+  );
+
+  const unreadableChatsAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert"} role="status" data-testid="boring-decision-unreadable">
+      <span>{unreadableChatsCopy(decideCounts.unreadableCount)}</span>
+      <button
+        type="button"
+        className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"}
+        data-testid="boring-decision-unreadable-refresh"
+        disabled={store.loading}
+        onClick={useMockLayout ? refreshMockProposals : () => { void refreshDecisions(); setLogRev((n) => n + 1); }}
+      >
+        {store.loading ? "Refreshing…" : "Refresh"}
+      </button>
+    </div>
+  );
+
   const emptyStateContent = (
     <div className="boring-decision-empty" data-testid="boring-decision-empty">
       {emptyState.kind === "unknown" ? (
@@ -5829,7 +5864,12 @@ export function BoringDecisionDesk({
     heading.scrollIntoView?.({ block: "start" });
   };
 
-  const mockRampTitle = projectsError ? "Decide: couldn't load projects" : decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`;
+  const countDash = isDecideCountDash(decideCounts.total, decideCounts.unreadableCount);
+  const mockRampTitle = projectsError
+    ? "Decide: couldn't load projects"
+    : countDash
+      ? "Decide: — unknown"
+      : `Decide: ${formatDecideCount(decideCounts.total, decideCounts.unreadableCount)} waiting`;
   useLayoutEffect(() => {
     if (!inMockFrame || !mockFrame) return;
     mockFrame.onTitle(mockRampTitle);
@@ -5862,7 +5902,7 @@ export function BoringDecisionDesk({
                     value={activeSingleProject}
                     onChange={(e) => applyMockProjectFilter(e.target.value)}
                   >
-                    <option value="__all__">{`All projects (${decideCounts.total ?? "—"})`}</option>
+                    <option value="__all__">{`All projects (${formatDecideCount(decideCounts.total, decideCounts.unreadableCount)})`}</option>
                     {pills.all.map((p) => (
                       <option key={p.squadId} value={p.squadId.toLowerCase()}>
                         {`${p.squadName} (${mockProjectCount(p)}${p.asleep ? ", asleep" : ""})`}
@@ -5935,6 +5975,8 @@ export function BoringDecisionDesk({
           {!hasHiddenAsleep && anyAsleepShown && asleepShownNote}
           {askGoneNotice && askGoneAlert}
           {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
+          {!store.error && !projectsError && store.loaded && decideCounts.total === null && incompleteCountAlert}
+          {!store.error && !projectsError && store.loaded && decideCounts.total !== null && decideCounts.unreadableCount > 0 && unreadableChatsAlert}
 
           {permErr && (
             <div className="bdd-mock-scope-bar" role="alert" data-testid="decide-mock-perm-error">
@@ -6333,8 +6375,16 @@ export function BoringDecisionDesk({
         {isOneDecide ? (
           <div className="boring-one-decide-title-row">
             <h1 className="boring-one-decide-title" ref={decideHeadingRef} tabIndex={-1}>Decide</h1>
-            <span className={`boring-one-decide-count${decideCounts.total === 0 ? " is-zero" : ""}`} data-testid="one-decide-count">
-              {projectsError ? "Couldn't load projects" : decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+            <span className={`boring-one-decide-count${countDash ? " is-unknown" : decideCounts.total === 0 ? " is-zero" : ""}`} data-testid="one-decide-count">
+              {projectsError
+                ? "Couldn't load projects"
+                : decideCounts.total === null
+                  ? "Status unknown"
+                  : decideCounts.unreadableCount > 0
+                    ? decideCounts.total === 0
+                      ? "Count unavailable"
+                      : `${decideCounts.total}+ asks need you`
+                    : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
             </span>
             <div className="boring-one-decide-actions">
               {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
@@ -6401,7 +6451,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-pill${p.active ? " on" : ""}${hiddenCount > 0 ? " has-hidden-staged" : ""}`}
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       aria-pressed={p.active}
-                      aria-label={decideCounts.total === null ? `${p.squadName}, status unknown` : hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
+                      aria-label={countDash ? `${p.squadName}, count unknown` : hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
                       title={hiddenCount > 0 ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden` : undefined}
                       onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
                     >
@@ -6409,7 +6459,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : pillCount}</span>
+                      <span className="boring-decision-pill-count">{countDash ? "—" : pillCount}</span>
                     </button>
                   );
                 })}
@@ -6447,7 +6497,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : asleepPillCount}</span>
+                      <span className="boring-decision-pill-count">{countDash ? "—" : asleepPillCount}</span>
                     </button>
                   );
                 })}
@@ -6461,6 +6511,8 @@ export function BoringDecisionDesk({
       {!useMockLayout && isOneDecide && !hasHiddenAsleep && anyAsleepShown && asleepShownNote}
       {!useMockLayout && isOneDecide && askGoneNotice && askGoneAlert}
       {!useMockLayout && store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
+      {!useMockLayout && isOneDecide && !store.error && !projectsError && store.loaded && decideCounts.total === null && incompleteCountAlert}
+      {!useMockLayout && isOneDecide && !store.error && !projectsError && store.loaded && decideCounts.total !== null && decideCounts.unreadableCount > 0 && unreadableChatsAlert}
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {!useMockLayout && (moreOnly ? (canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">

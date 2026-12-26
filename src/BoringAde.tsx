@@ -64,7 +64,7 @@ import { applyAllPreset } from "./decisionFilter";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionKnown, useDecisionRefresh, useDecisionRefreshError, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { OPEN_DECIDE_EVENT, SHOW_DECIDE_EVENT, consumePendingDecideOpen, getDecideTarget, requestDecideHeadingFocus, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts } from "./decideCounts";
-import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
 import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
@@ -1481,6 +1481,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const serverChatAsks = useOpenChatAsks();
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
   const rememberedChatAsks = useRememberedChatAsks();
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const allTeamIdsKey = allViews.map((v) => v.team.id).join("|");
@@ -1500,8 +1501,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     chatOffersByProject: localChatOffersByProject,
     proposalCounts,
     decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
+    unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0,
   });
   const decideCount = shellV2 ? decideBadgeCount(publishedAttention, shellProject?.id ?? null, localDecideCounts.total) : localDecideCounts.total;
+  const decideUnreadable = shellV2 && publishedAttention ? (publishedAttention.unreadable ?? 0) : localDecideCounts.unreadableCount;
   const decideCountsByProject = publishedAttention?.counts ?? localDecideCounts.byProject;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
   // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
@@ -1952,7 +1955,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       {!cockpit && !mockSingleBar && <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
         projects={allViews.map(({ team }) => ({ id: team.id, name: team.name || team.id }))}
-        attentionCount={decideCount} attentionError={pendingAttention.some(({ item }) => item.kind === "error")} decisionRefreshError={decisionRefreshError}
+        attentionCount={decideCount} attentionUnreadable={decideUnreadable} attentionError={pendingAttention.some(({ item }) => item.kind === "error")} decisionRefreshError={decisionRefreshError}
         onHome={owner ? () => setMode("home") : undefined}
         onTry={owner ? () => { setMode("home"); setTryRequest(true); } : undefined}
         onDecide={() => openOneDecide()}
@@ -2056,7 +2059,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         {wrapWorkspace(<>
         {!opening && homeView && (() => {
           const homeEl = (
-            <BoringHome schedulerFeed={schedulerFeed} inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome schedulerFeed={schedulerFeed} inWorkspace={workspace} decisions={decisionScope.portfolioItems} decideCount={decideCount} decideUnreadable={decideUnreadable} decideCountsByProject={decideCountsByProject} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={ownerCanEdit ? onNewSquad : undefined} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => openOneDecide()}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}

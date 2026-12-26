@@ -1945,6 +1945,7 @@ export async function handleDecisionsList(req, res, ctx) {
     // Open unlogged `vs:decision` chat asks across live eligible agents (owner-only, incremental JSONL index).
     let chatAsks = [];
     let chatAsksOk = agentsOk;
+    let chatAsksUnreadable = 0;
     if (agentsOk) {
       try {
         const homeDir = ctx.homeDir ?? vsHome();
@@ -1965,12 +1966,15 @@ export async function handleDecisionsList(req, res, ctx) {
         });
         chatAsks = collected.asks;
         if (collected.degraded) chatAsksOk = false;
+        if (Number.isFinite(collected.unreadableCount) && collected.unreadableCount > 0) {
+          chatAsksUnreadable = Math.floor(collected.unreadableCount);
+        }
       } catch (e) {
         chatAsksOk = false;
         console.warn(`[vibesquad] decisions chat-asks failed: ${e?.message ?? e}`);
       }
     }
-    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, chatAsks, chatAsksOk, agentsOk, generatedAt: new Date(now).toISOString() });
+    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, chatAsks, chatAsksOk, chatAsksUnreadable, agentsOk, generatedAt: new Date(now).toISOString() });
   } catch (e) {
     console.warn(`[vibesquad] decisions list failed: ${e?.message ?? e}`);
     return sendJson(res, 500, { ok: false, error: "decisions list failed; see the server log" });

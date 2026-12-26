@@ -375,6 +375,7 @@ function createEmptyAgentState(file = "") {
     headHash: "",
     pendingLine: Buffer.alloc(0),
     oversizedLine: false,
+    oversizedDropped: false,
     resets: 0,
     lastBytesRead: 0,
     currentAssistant: null, // { text, timestamp, tsMs, sourceRef, offerKeys: Set<string> }
@@ -383,6 +384,26 @@ function createEmptyAgentState(file = "") {
     replies: [], // { text, transferRef, tsMs, seq, matchedOfferTsMs }
     withdrawals: new Map(), // key -> { summary, supersedes, tsMs, seq }
     supersedesRefs: new Map(), // key -> { target, tsMs, seq }
+  };
+}
+
+function cloneAgentState(state) {
+  const offers = new Map();
+  for (const [k, v] of state.offers) offers.set(k, { ...v });
+  const withdrawals = new Map();
+  for (const [k, v] of state.withdrawals) withdrawals.set(k, { ...v });
+  const supersedesRefs = new Map();
+  for (const [k, v] of state.supersedesRefs) supersedesRefs.set(k, { ...v });
+  return {
+    ...state,
+    pendingLine: state.pendingLine.length ? Buffer.from(state.pendingLine) : Buffer.alloc(0),
+    currentAssistant: state.currentAssistant
+      ? { ...state.currentAssistant, offerKeys: new Set(state.currentAssistant.offerKeys) }
+      : null,
+    offers,
+    replies: state.replies.slice(),
+    withdrawals,
+    supersedesRefs,
   };
 }
 
@@ -656,14 +677,12 @@ function withDeadline(promise, timeoutMs) {
 async function resolveRestartChainRaw(agent, projectId, agentById, teams, {
   maxChainHops = MAX_RESTART_CHAIN_HOPS,
   lookupPredecessor = null,
-  shouldStop = null,
 } = {}) {
   const chain = [agent.id]; // newest -> oldest
   const visited = new Set([agent.id]);
   let cur = agent;
   let hops = 0;
   while (cur && hops < maxChainHops) {
-    if (shouldStop?.()) break;
     const raw = cur.labels?.["vs.restarted-from"];
     const prevId = typeof raw === "string" ? raw.trim() : "";
     if (!prevId || prevId === "start-brainstorm" || prevId === cur.id || !RUNNER_ID_RE.test(prevId)) break;
@@ -772,10 +791,47 @@ export function createChatAskIndex({
 } = {}) {
   const states = new Map(); // agentId -> agent incremental state
   const predCache = new Map(); // predId -> { agent | null, expiresAt }
+  const predLastGood = new Map(); // predId -> last validated non-live predecessor record
   const predFailures = new Map(); // predId -> { firstFailAt, lastFailAt, attempts, nextRetryAt, logged }
   const logFailures = new Map(); // agentId -> { firstFailAt, lastFailAt, attempts, nextRetryAt, logged }
+  const fnIds = new WeakMap();
+  let nextFnId = 1;
+  let activeCollect = null; // { key, promise }
+  let queueTail = Promise.resolve();
   let totalBytesRead = 0;
   let totalFileOpens = 0;
+
+  function fnKey(fn) {
+    if (typeof fn !== "function") return "none";
+    let id = fnIds.get(fn);
+    if (!id) {
+      id = nextFnId++;
+      fnIds.set(fn, id);
+    }
+    return String(id);
+  }
+
+  function collectKey(opts = {}) {
+    const nowKey = opts.now === undefined ? "<default>" : String(opts.now);
+    return JSON.stringify([
+      opts.homeDir ?? vsHome(),
+      nowKey,
+      fnKey(opts.resolvePredecessor),
+      opts.teams ?? [],
+      opts.agents ?? [],
+      opts.dismissedCards ?? [],
+      opts.openDecisions ?? [],
+    ]);
+  }
+
+  function cloneCollectResult(res) {
+    return {
+      asks: res.asks.slice(),
+      scannedAgentIds: res.scannedAgentIds.slice(),
+      degraded: res.degraded,
+      unreadableCount: res.unreadableCount,
+    };
+  }
 
   function isFailureDegraded(entry, now) {
     return Boolean(entry && (now - entry.firstFailAt) < predecessorFailGiveUpMs);
@@ -801,7 +857,13 @@ export function createChatAskIndex({
   async function syncAgent(agentId, file, now) {
     const prevFail = logFailures.get(agentId);
     if (prevFail && now < prevFail.nextRetryAt) {
-      return { state: states.get(agentId) ?? null, degraded: isFailureDegraded(prevFail, now) };
+      const prevState = states.get(agentId) ?? null;
+      const degraded = isFailureDegraded(prevFail, now);
+      return {
+        state: prevState,
+        degraded,
+        unreadable: !degraded || Boolean(prevState?.oversizedDropped),
+      };
     }
     let st;
     try {
@@ -810,30 +872,30 @@ export function createChatAskIndex({
       if (e?.code === "ENOENT") {
         states.delete(agentId);
         logFailures.delete(agentId);
-        return { state: null, degraded: false };
+        return { state: null, degraded: false, unreadable: false };
       }
-      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
-      return { state: states.get(agentId) ?? null, degraded };
+      const { degraded, givenUp } = noteFailure(logFailures, "log", agentId, e, now);
+      const prevState = states.get(agentId) ?? null;
+      return { state: prevState, degraded, unreadable: givenUp || Boolean(prevState?.oversizedDropped) };
     }
     if (!st.isFile()) {
       logFailures.delete(agentId);
-      return { state: null, degraded: false };
+      return { state: null, degraded: false, unreadable: false };
     }
 
     const prevState = states.get(agentId);
-    let state = prevState;
     if (
-      state &&
-      state.file === file &&
-      state.dev === st.dev &&
-      state.ino === st.ino &&
-      state.size === st.size &&
-      state.mtimeMs === st.mtimeMs &&
-      state.offset === st.size
+      prevState &&
+      prevState.file === file &&
+      prevState.dev === st.dev &&
+      prevState.ino === st.ino &&
+      prevState.size === st.size &&
+      prevState.mtimeMs === st.mtimeMs &&
+      prevState.offset === st.size
     ) {
       logFailures.delete(agentId);
-      state.lastBytesRead = 0;
-      return { state, degraded: false };
+      prevState.lastBytesRead = 0;
+      return { state: prevState, degraded: false, unreadable: Boolean(prevState.oversizedDropped) };
     }
 
     let fh;
@@ -843,32 +905,35 @@ export function createChatAskIndex({
       if (e?.code === "ENOENT") {
         states.delete(agentId);
         logFailures.delete(agentId);
-        return { state: null, degraded: false };
+        return { state: null, degraded: false, unreadable: false };
       }
-      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
-      return { state: prevState ?? null, degraded };
+      const { degraded, givenUp } = noteFailure(logFailures, "log", agentId, e, now);
+      return { state: prevState ?? null, degraded, unreadable: givenUp || Boolean(prevState?.oversizedDropped) };
     }
     totalFileOpens++;
     try {
       const headLen = Math.min(HEAD_BYTES, st.size);
       const headHash = await hashFileHead(fh, headLen);
       let rotated = false;
-      if (!state || state.file !== file || state.dev !== st.dev || state.ino !== st.ino || st.size < state.offset) {
-        rotated = Boolean(state);
-      } else if (state.headLen > 0 && st.size >= state.headLen) {
-        const prefixHash = state.headLen === headLen ? headHash : await hashFileHead(fh, state.headLen);
-        if (prefixHash !== state.headHash) rotated = true;
-      } else if (state.headLen === 0 && st.size > 0 && state.offset > 0) {
+      if (!prevState || prevState.file !== file || prevState.dev !== st.dev || prevState.ino !== st.ino || st.size < prevState.offset) {
+        rotated = Boolean(prevState);
+      } else if (prevState.headLen > 0 && st.size >= prevState.headLen) {
+        const prefixHash = prevState.headLen === headLen ? headHash : await hashFileHead(fh, prevState.headLen);
+        if (prefixHash !== prevState.headHash) rotated = true;
+      } else if (prevState.headLen === 0 && st.size > 0 && prevState.offset > 0) {
         rotated = true;
       }
 
-      if (!state || rotated) {
-        const prevResets = state?.resets ?? 0;
+      let state;
+      if (!prevState || rotated) {
+        const prevResets = prevState?.resets ?? 0;
         state = createEmptyAgentState(file);
         state.resets = rotated ? prevResets + 1 : 0;
         state.dev = st.dev;
         state.ino = st.ino;
-        states.set(agentId, state);
+      } else {
+        // Clone before reading so a mid-file read error leaves the cached state untouched.
+        state = cloneAgentState(prevState);
       }
 
       const startOffset = state.offset;
@@ -899,8 +964,11 @@ export function createChatAskIndex({
               const full = state.pendingLine.length ? Buffer.concat([state.pendingLine, slice]) : slice;
               state.pendingLine = Buffer.alloc(0);
               if (full.length <= maxLineBytes) ingestLine(agentId, state, full);
-              else if (/"type"\s*:\s*"(?:tool|error|turn_done|exit)"/.test(full.subarray(0, 256).toString("utf8"))) {
-                flushAssistant(agentId, state, { allowUnclosed: true });
+              else {
+                state.oversizedDropped = true;
+                if (/"type"\s*:\s*"(?:tool|error|turn_done|exit)"/.test(full.subarray(0, 256).toString("utf8"))) {
+                  flushAssistant(agentId, state, { allowUnclosed: true });
+                }
               }
             }
             lineStart = i + 1;
@@ -913,6 +981,7 @@ export function createChatAskIndex({
             if (nextLen > maxLineBytes) {
               state.pendingLine = Buffer.concat([state.pendingLine, tail]).subarray(0, 256);
               state.oversizedLine = true;
+              state.oversizedDropped = true;
             } else {
               state.pendingLine = state.pendingLine.length ? Buffer.concat([state.pendingLine, tail]) : Buffer.from(tail);
             }
@@ -925,25 +994,31 @@ export function createChatAskIndex({
         flushAssistant(agentId, state, { allowUnclosed: false });
       }
 
+      const truncated = pos < st.size;
       state.offset = pos;
       state.size = st.size;
       state.mtimeMs = st.mtimeMs;
       state.headLen = headLen;
       state.headHash = headHash;
       state.lastBytesRead = bytesReadTotal;
+      states.set(agentId, state);
       totalBytesRead += bytesReadTotal;
       logFailures.delete(agentId);
-      return { state, degraded: false };
+      return {
+        state,
+        degraded: truncated,
+        unreadable: Boolean(state.oversizedDropped),
+      };
     } catch (e) {
       if (prevState) states.set(agentId, prevState);
       else states.delete(agentId);
       if (e?.code === "ENOENT") {
         states.delete(agentId);
         logFailures.delete(agentId);
-        return { state: null, degraded: false };
+        return { state: null, degraded: false, unreadable: false };
       }
-      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
-      return { state: prevState ?? null, degraded };
+      const { degraded, givenUp } = noteFailure(logFailures, "log", agentId, e, now);
+      return { state: prevState ?? null, degraded, unreadable: givenUp || Boolean(prevState?.oversizedDropped) };
     } finally {
       await fh.close();
     }
@@ -951,13 +1026,15 @@ export function createChatAskIndex({
 
   /**
    * Collect open chat asks across all eligible live agents.
-   * Returns `{ asks, scannedAgentIds, degraded }` where `asks` contains unanswered open asks plus
+   * Returns `{ asks, scannedAgentIds, degraded, unreadableCount }` where `asks` contains unanswered open asks plus
    * `answered: true` offers ONLY when they match one of `openDecisions` (so logged mirrors
    * stay suppressed without leaking unrelated old answered chat text).
-   * `degraded` is true whenever a lookup/read failed transiently (within `predecessorFailGiveUpMs`)
-   * or the poll timed out.
+   * `degraded` is true whenever a lookup/read failed transiently (within `predecessorFailGiveUpMs`),
+   * a read stopped at `maxBytesPerAgent`, or the poll timed out.
+   * `unreadableCount` counts chats that could not be completely read (never-readable predecessors past
+   * `predecessorFailGiveUpMs`, logs failing past `predecessorFailGiveUpMs`, or dropped lines over `maxLineBytes`).
    */
-  async function collect({
+  async function collectInner({
     teams = [],
     agents = [],
     homeDir = vsHome(),
@@ -969,6 +1046,7 @@ export function createChatAskIndex({
     const deadlineMs = Number.isFinite(pollTimeoutMs) ? Date.now() + Math.max(0, pollTimeoutMs) : Infinity;
     let degraded = false;
     let timedOut = false;
+    const unreadableIds = new Set();
 
     const replacedIds = replacedChatAgentIds(agents, teams);
     const agentById = new Map((agents ?? []).filter((a) => a?.id).map((a) => [a.id, a]));
@@ -990,25 +1068,36 @@ export function createChatAskIndex({
     const failedKeepIds = new Set();
     const inFlightLookups = new Map();
 
+    const recordPredFailure = (prevId, err) => {
+      const f = noteFailure(predFailures, "predecessor", prevId, err, now);
+      const lastGood = predLastGood.get(prevId) ?? null;
+      if (f.degraded) degraded = true;
+      else if (!lastGood) unreadableIds.add(prevId);
+      failedKeepIds.add(prevId);
+      return lastGood;
+    };
+
     const lookupPredecessor = typeof resolvePredecessor === "function"
       ? (prevId) => {
           referencedPredIds.add(prevId);
           const prevFail = predFailures.get(prevId);
           if (prevFail && now < prevFail.nextRetryAt) {
+            const lastGood = predLastGood.get(prevId) ?? null;
             if (isFailureDegraded(prevFail, now)) degraded = true;
+            else if (!lastGood) unreadableIds.add(prevId);
             failedKeepIds.add(prevId);
-            return Promise.resolve(null);
+            return Promise.resolve(lastGood);
           }
           const cached = predCache.get(prevId);
           if (cached && cached.expiresAt > now) return Promise.resolve(cached.agent);
           const existing = inFlightLookups.get(prevId);
           if (existing) return existing;
           const remaining = deadlineMs - Date.now();
-          if (remaining <= 0) {
+          if (timedOut || remaining <= 0) {
             timedOut = true;
             degraded = true;
             failedKeepIds.add(prevId);
-            return Promise.resolve(null);
+            return Promise.resolve(predLastGood.get(prevId) ?? null);
           }
           const p = (async () => {
             let outcome;
@@ -1017,34 +1106,34 @@ export function createChatAskIndex({
             } catch (e) {
               if (isPredecessorNotFoundError(e)) {
                 predFailures.delete(prevId);
+                predLastGood.delete(prevId);
                 predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
                 return null;
               }
-              const f = noteFailure(predFailures, "predecessor", prevId, e, now);
-              if (f.degraded) degraded = true;
-              failedKeepIds.add(prevId);
-              return null;
+              return recordPredFailure(prevId, e);
             }
             if (outcome.timedOut) {
               timedOut = true;
-              const f = noteFailure(predFailures, "predecessor", prevId, new Error("predecessor lookup timed out"), now);
-              if (f.degraded) degraded = true;
-              failedKeepIds.add(prevId);
-              return null;
+              return recordPredFailure(prevId, new Error("predecessor lookup timed out"));
             }
             const fetched = outcome.value;
             if (fetched === null || fetched === undefined) {
               predFailures.delete(prevId);
+              predLastGood.delete(prevId);
               predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
               return null;
             }
-            if (typeof fetched !== "object" || fetched.id !== prevId) return null;
+            if (typeof fetched !== "object" || Array.isArray(fetched) || fetched.id !== prevId) {
+              return recordPredFailure(prevId, new Error(`predecessor lookup returned invalid record for ${prevId}`));
+            }
             predFailures.delete(prevId);
             // Only cache non-live predecessors; live records must always be re-checked against the roster.
             if (!isLiveAgent(fetched)) {
               predCache.set(prevId, { agent: fetched, expiresAt: now + predecessorCacheTtlMs });
+              predLastGood.set(prevId, fetched);
             } else {
               predCache.delete(prevId);
+              predLastGood.delete(prevId);
             }
             return fetched;
           })().finally(() => {
@@ -1055,19 +1144,19 @@ export function createChatAskIndex({
         }
       : null;
 
-    // L4: resolve separate chains concurrently with a bounded worker pool.
+    // L4/L3: resolve separate chains concurrently with a bounded worker pool.
+    // Never skip remaining candidates after a timeout so cached/last-good chains keep their carried questions.
     const rawChains = new Array(candidates.length);
     let nextIdx = 0;
     const workerCount = Math.max(1, Math.min(lookupConcurrency, candidates.length));
     await Promise.all(Array.from({ length: workerCount }, async () => {
-      while (!timedOut) {
+      while (true) {
         const idx = nextIdx++;
         if (idx >= candidates.length) break;
         const entry = candidates[idx];
         rawChains[idx] = await resolveRestartChainRaw(entry.agent, entry.projectId, agentById, teams, {
           maxChainHops,
           lookupPredecessor,
-          shouldStop: () => timedOut,
         });
       }
     }));
@@ -1107,7 +1196,7 @@ export function createChatAskIndex({
     while (keepStack.length > 0) {
       const id = keepStack.pop();
       keepIds.add(id);
-      const cached = predCache.get(id)?.agent;
+      const cached = predLastGood.get(id) ?? predCache.get(id)?.agent;
       const rawParent = cached?.labels?.["vs.restarted-from"];
       const parentId = typeof rawParent === "string" ? rawParent.trim() : "";
       if (parentId && RUNNER_ID_RE.test(parentId) && !keepVisited.has(parentId)) {
@@ -1127,6 +1216,9 @@ export function createChatAskIndex({
           predCache.delete(cachedId);
         }
       }
+      for (const cachedId of [...predLastGood.keys()]) {
+        if (!referencedPredIds.has(cachedId)) predLastGood.delete(cachedId);
+      }
       for (const failedId of [...predFailures.keys()]) {
         if (!referencedPredIds.has(failedId)) predFailures.delete(failedId);
       }
@@ -1142,6 +1234,7 @@ export function createChatAskIndex({
       const file = join(agentsDir, `${cid}.jsonl`);
       const res = await syncAgent(cid, file, now);
       if (res.degraded) degraded = true;
+      if (res.unreadable) unreadableIds.add(cid);
       syncedStates.set(cid, res.state);
       return res.state;
     };
@@ -1242,7 +1335,26 @@ export function createChatAskIndex({
       });
     }
 
-    return { asks, scannedAgentIds, degraded };
+    return { asks, scannedAgentIds, degraded, unreadableCount: unreadableIds.size };
+  }
+
+  function collect(opts = {}) {
+    const key = collectKey(opts);
+    if (activeCollect && activeCollect.key === key) {
+      return activeCollect.promise.then(cloneCollectResult);
+    }
+    const myPromise = queueTail.then(
+      () => collectInner(opts),
+      () => collectInner(opts),
+    );
+    const entry = { key, promise: myPromise };
+    activeCollect = entry;
+    const release = () => {
+      if (activeCollect === entry) activeCollect = null;
+    };
+    myPromise.then(release, release);
+    queueTail = myPromise.then(() => {}, () => {});
+    return myPromise.then(cloneCollectResult);
   }
 
   return {
@@ -1255,8 +1367,10 @@ export function createChatAskIndex({
     reset() {
       states.clear();
       predCache.clear();
+      predLastGood.clear();
       predFailures.clear();
       logFailures.clear();
+      activeCollect = null;
       totalBytesRead = 0;
       totalFileOpens = 0;
     },

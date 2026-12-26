@@ -153,7 +153,7 @@ function makeState() {
   };
 }
 
-function makeRoutes(state, { chatAsksOk = true } = {}) {
+function makeRoutes(state, { chatAsksOk = true, chatAsksUnreadable = 0 } = {}) {
   return [
     ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
     ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
@@ -164,9 +164,12 @@ function makeRoutes(state, { chatAsksOk = true } = {}) {
     [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
     ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
     ["**/__vibesquad/settings", (r) => r.fulfill({ json: { userName: "Owner", dismissedCards: [] } })],
-    ["**/__vibesquad/decisions", (r) => r.fulfill({
-      json: { ok: true, items: state.decisions, count: state.decisions.length, chatAsks: state.chatAsks, chatAsksOk, agentsOk: true, generatedAt: new Date().toISOString() },
-    })],
+    ["**/__vibesquad/decisions", (r) => {
+      state.decisionsHits = (state.decisionsHits ?? 0) + 1;
+      return r.fulfill({
+        json: { ok: true, items: state.decisions, count: state.decisions.length, chatAsks: state.chatAsks, chatAsksOk, chatAsksUnreadable, agentsOk: true, generatedAt: new Date().toISOString() },
+      });
+    }],
     [/\/runner\/agents\/([^/]+)\/timeline/, (r) => {
       state.timelineHits.push(r.request().url());
       return r.fulfill({ json: { entries: [], hasOlder: false } });
@@ -319,9 +322,17 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab tit
     await page.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
 
     assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /—/, "header Decide button must show —");
+    assert.equal(await page.getByTestId("shell-v2-decide-open").getAttribute("aria-label"), "Decide, count unknown");
     assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /—/, "menu/nav Decide badge must show —");
+    assert.equal(await page.getByTestId("boring-decisions-nav-count").getAttribute("data-tone"), "unknown");
     assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /—/, "rail Decide badge must show —");
+    assert.match(await page.locator('[data-rail-project="alpha"]').getAttribute("aria-label") ?? "", /^Alpha, count unknown/);
     assert.match(await page.getByTestId("one-decide-count").innerText(), /Status unknown/, "Decide heading must show unknown");
+    assert.match(await page.getByTestId("boring-decision-incomplete").innerText(), /Can't check everything right now\. The questions below may be incomplete\./);
+    const hitsBeforeRefresh = state.decisionsHits ?? 0;
+    await page.getByTestId("boring-decision-incomplete-refresh").click();
+    await page.waitForTimeout(250);
+    assert.ok((state.decisionsHits ?? 0) > hitsBeforeRefresh, "Refresh button on incomplete banner must re-fetch /decisions");
     assert.equal(await page.title(), "(—) VibeSquad", "tab title must show (—)");
 
     // Open Home in Shell v2 (same session): check menu/rail badge, tab title, and project rows.
@@ -333,12 +344,13 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab tit
     assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /—/, "Home rail badge must show —");
     for (const id of ["alpha", "beta"]) {
       const rowText = (await page.getByTestId(`home-project-needs-${id}`).innerText()).trim();
-      assert.match(rowText, /^—/, `Home project row for ${id} must show — (got: ${rowText})`);
+      assert.equal(rowText, "Count unavailable", `Home project row for ${id} must show Count unavailable (got: ${rowText})`);
+      assert.match(await page.getByTestId(`home-project-needs-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
       assert.doesNotMatch(rowText, /\d/, `Home project row for ${id} must not show a numeric count (got: ${rowText})`);
     }
     assert.equal(await page.title(), "(—) VibeSquad", "Home tab title must show (—)");
 
-    // Default Home skin (mockLayout) also shows — on the Home KPI total and every project row.
+    // Default Home skin (mockLayout) also shows — on the Home KPI total and Count unavailable on every project row.
     const { page: mockPage } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: rosterInit("v2", "final-mock"),
@@ -348,9 +360,11 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab tit
     await mockPage.getByTestId("home-kpi-decide").waitFor({ timeout: 10_000 });
     await mockPage.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
     assert.match(await mockPage.getByTestId("home-kpi-decide").innerText(), /—/, "default Home KPI total must show —");
+    assert.equal(await mockPage.getByTestId("home-kpi-decide").getAttribute("data-tone"), "unknown");
     for (const id of ["alpha", "beta"]) {
       const rowText = (await mockPage.getByTestId(`home-project-needs-${id}`).innerText()).trim();
-      assert.match(rowText, /^—/, `default Home project row for ${id} must show — (got: ${rowText})`);
+      assert.equal(rowText, "Count unavailable", `default Home project row for ${id} must show Count unavailable (got: ${rowText})`);
+      assert.match(await mockPage.getByTestId(`home-project-needs-${id}`).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
       assert.doesNotMatch(rowText, /\d/, `default Home project row for ${id} must not show a numeric count (got: ${rowText})`);
     }
     assert.equal(await mockPage.title(), "(—) VibeSquad", "default Home tab title must show (—)");
@@ -371,6 +385,7 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on tab badge, tab title, Home 
     await page.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
 
     assert.match(await page.locator("#shell-v2-phone-tab-needs").innerText(), /—/, "phone Needs you tab badge must show —");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-label"), "Needs you, count unknown");
     assert.match(await page.getByTestId("one-decide-count").innerText(), /Status unknown/, "phone Decide heading must show unknown");
     assert.equal(await page.title(), "(—) VibeSquad", "phone tab title must show (—)");
 
@@ -379,14 +394,55 @@ test("Solid274 L3: chatAsksOk=false shows em-dash on tab badge, tab title, Home 
 
     const kpiText = (await page.getByTestId("phone-home-kpi-decide").innerText()).trim();
     assert.match(kpiText, /—/, `phone Home total KPI must show — (got: ${kpiText})`);
+    assert.equal(await page.getByTestId("phone-home-kpi-decide").getAttribute("data-tone"), "unknown");
     const projectNeeds = page.getByTestId("phone-home-project-needs");
     const count = await projectNeeds.count();
     assert.equal(count, 2, "expected Alpha and Beta rows on phone Home");
     for (let i = 0; i < count; i++) {
       const txt = (await projectNeeds.nth(i).innerText()).trim();
-      assert.match(txt, /^—/, `phone Home project row ${i} must show — (got: ${txt})`);
+      assert.equal(txt, "Count unavailable", `phone Home project row ${i} must show Count unavailable (got: ${txt})`);
+      assert.match(await projectNeeds.nth(i).getAttribute("aria-label") ?? "", /Can't check what needs you in /);
       assert.doesNotMatch(txt, /\d/, `phone Home project row ${i} must not show a numeric count (got: ${txt})`);
     }
     assert.equal(await page.title(), "(—) VibeSquad", "phone Home tab title must show (—)");
+  });
+});
+
+test("Solid288 1b/12: chatAsksUnreadable shows '4+' with known asks, grey dash with 0 known, and plural banner on Decide", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const partialState = makeState();
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(partialState, { chatAsksOk: true, chatAsksUnreadable: 1 }),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.title.includes("(4+)"), null, { timeout: 10_000 });
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /4\+/);
+    assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /4\+/);
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /4\+/);
+    assert.match(await page.getByTestId("boring-decision-unreadable").innerText(), /1 chat could not be read, so there may be more\./);
+    assert.equal(await page.title(), "(4+) VibeSquad");
+
+    const hitsBefore = partialState.decisionsHits ?? 0;
+    await page.getByTestId("boring-decision-unreadable-refresh").click();
+    await page.waitForTimeout(250);
+    assert.ok((partialState.decisionsHits ?? 0) > hitsBefore, "Refresh button on unreadable banner must re-fetch /decisions");
+
+    const zeroState = { decisions: [], chatAsks: [], timelineHits: [], inputsSent: [], decisionsHits: 0 };
+    const { page: zeroPage } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(zeroState, { chatAsksOk: true, chatAsksUnreadable: 2 }),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+    await zeroPage.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await zeroPage.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
+    assert.match(await zeroPage.getByTestId("shell-v2-decide-open").innerText(), /—/);
+    assert.doesNotMatch(await zeroPage.getByTestId("shell-v2-decide-open").innerText(), /0/);
+    assert.match(await zeroPage.getByTestId("boring-decisions-nav-count").innerText(), /—/);
+    assert.equal(await zeroPage.getByTestId("boring-decisions-nav-count").getAttribute("data-tone"), "unknown");
+    assert.match(await zeroPage.getByTestId("boring-decision-unreadable").innerText(), /2 chats could not be read, so there may be more\./);
   });
 });

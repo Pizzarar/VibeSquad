@@ -4,7 +4,7 @@ import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { isClosedMirrorRef, offerSourceRefAmbiguity, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { computeDecideCounts } from "./decideCounts";
-import { useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
 import { forgetRememberedChatAsk, useRememberedChatAsks } from "./decideLink";
@@ -34,6 +34,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const serverChatAsks = useOpenChatAsks();
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
   const proposals = useProposalCounts();
   const proposalStatus = useProposalStatus();
   const proposalsRef = useRef(proposals);
@@ -267,14 +268,15 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       forgetAskSend(canonicalId);
     }
   }, [canDecide, forgettableKey, dismissedRev]);
-  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" && (!chatAsksAuthoritative || chatAsksOk) });
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" && (!chatAsksAuthoritative || chatAsksOk), unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0 });
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;
+  const unreadable = canDecide ? decideCounts.unreadableCount : 0;
   useEffect(() => {
-    publishAttention(canDecide ? { total, counts } : null);
+    publishAttention(canDecide ? { total, counts, unreadable } : null);
   });
   useEffect(() => () => publishAttention(null), []);
-  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total };
+  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total, unreadable };
 }
 
 export function DirectionQueueSummary({ counts, projectId, onOpen }: {

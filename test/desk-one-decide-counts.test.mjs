@@ -1,7 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeDecideCounts, formatDecideCount } from "../src/decideCounts.ts";
+import { computeDecideCounts, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "../src/decideCounts.ts";
+import { tabTitle } from "../src/quickwins.ts";
 import { clearDecideTarget, getDecideTarget, openDecideAt } from "../src/decideLink.ts";
 
 const makeView = (id, folder) => ({
@@ -216,4 +217,24 @@ test("item 2: open logged ask A sharing a message sourceRef with unlogged ask B 
     decisionsKnown: true,
   });
   assert.equal((dupCounts.unloggedChatOffersByProject.get("alpha") ?? []).length, 2, "ambiguous duplicate summaries keep both visible");
+});
+
+test("Solid288 1b/12: unreadableCount formats as '3+', grey dash when 0 known, and correct plural copy", () => {
+  assert.equal(formatDecideCount(3, 0), "3");
+  assert.equal(formatDecideCount(0, 0), "0");
+  assert.equal(formatDecideCount(null, 0), "—");
+  assert.equal(formatDecideCount(3, 1), "3+");
+  assert.equal(formatDecideCount(0, 1), "—", "0 known + unreadable must show dash, never 0 or 0+");
+  assert.equal(formatDecideCount(0, 2), "—");
+  assert.equal(isDecideCountDash(null, 0), true);
+  assert.equal(isDecideCountDash(0, 1), true);
+  assert.equal(isDecideCountDash(3, 1), false);
+  assert.equal(isDecideCountDash(0, 0), false);
+  assert.equal(unreadableChatsCopy(1), "1 chat could not be read, so there may be more.");
+  assert.equal(unreadableChatsCopy(2), "2 chats could not be read, so there may be more.");
+  assert.equal(tabTitle(3, "VibeSquad", 1), "(3+) VibeSquad");
+  assert.equal(tabTitle(0, "VibeSquad", 1), "(—) VibeSquad");
+  assert.equal(tabTitle(120, "VibeSquad", 1), "(99+) VibeSquad");
+  assert.equal(tabTitle(null, "VibeSquad", 0), "(—) VibeSquad");
+  assert.equal(tabTitle(0, "VibeSquad", 0), "VibeSquad");
 });

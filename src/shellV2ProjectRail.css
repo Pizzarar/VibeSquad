@@ -156,6 +156,14 @@ html[data-vibe="boring"] .shell-v2-rail-badge {
   font-weight: 750;
   line-height: 1;
 }
+html[data-vibe="boring"] .shell-v2-rail-badge[data-unknown="true"] {
+  background: #525866;
+  color: #f3f4f6;
+}
+html[data-vibe="boring"][data-theme="light"] .shell-v2-rail-badge[data-unknown="true"] {
+  background: #5e6673;
+  color: #ffffff;
+}
 .shell-v2-rail-name {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -683,4 +691,18 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-proje
   border: 1px solid var(--mock-chip-bg);
   background: var(--mock-chip-bg);
   color: var(--mock-ink-btn);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge[data-unknown="true"],
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge[data-unknown="true"] {
+  border-image: none;
+  border: 1px solid #525866;
+  background: #525866;
+  color: #f3f4f6;
+}
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge[data-unknown="true"],
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"][data-plain="1"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge[data-unknown="true"] {
+  border-image: none;
+  border: 1px solid #5e6673;
+  background: #5e6673;
+  color: #ffffff;
 }

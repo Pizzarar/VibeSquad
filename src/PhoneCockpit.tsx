@@ -1377,7 +1377,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                   }}
                 >
                   <span className="phone-squad-opt-name">{v.team.name}</span>
-                  {badgeCount > 0 && <span className="phone-badge">{badgeCount}</span>}
+                  {attention.total === null ? (
+                    <span className="phone-badge" data-unknown="true" aria-label="count unknown">—</span>
+                  ) : badgeCount > 0 && (
+                    <span className="phone-badge">{badgeCount}</span>
+                  )}
                 </button>
                 {projectSort === "order" && (
                   <>
@@ -1887,6 +1891,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               current={view?.team.id}
               counts={attention.counts}
               needsTotal={attention.total}
+              needsUnreadable={attention.unreadable}
               decisions={allOpenDecisions}
               schedulerFresh={Boolean(schedulerFeed.status && !schedulerFeed.error)}
               teamsLoaded={teamsLoaded}
@@ -1968,7 +1973,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} tryCount={tryCount} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

@@ -641,13 +641,15 @@ test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged m
   stub("renameAgent.mjs", "export const planAgentRename = () => null; export const renameDraftFor = () => '';");
   stub("teams.mjs", "export const UNASSIGNED = { id: '_unassigned' }; export const getFolders = () => []; export const saveTeams = async () => {};");
   stub("decideCounts.mjs", `
+    export const isDecideCountDash = (count, unreadable = 0) => count === null || (unreadable > 0 && count === 0);
     export const computeDecideCounts = (input) => {
-      if (!input.decisionsKnown) return { total: null, byProject: new Map() };
+      const unreadableCount = input.unreadableCount ?? 0;
+      if (!input.decisionsKnown) return { total: null, unreadableCount, byProject: new Map() };
       let n = input.decisions.length;
       for (const list of input.chatOffersByProject.values()) {
         for (const o of list) if (!o.answered) n++;
       }
-      return { total: n, byProject: new Map() };
+      return { total: n, unreadableCount, byProject: new Map() };
     };
   `);
   stub("BoringDecisionDesk.mjs", "export const useDecisionKnown = () => globalThis.__m4Known ?? true; export const useOpenDecisions = () => [];");
@@ -1216,10 +1218,12 @@ test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, 
   assert.equal(warns.filter((w) => w.includes("rn-mp-2")).length, 0);
   fakeNow += 10 * 60_000 + 1000;
   const p2 = await callWithBackend(permBackend, permIdx);
-  assert.equal(p2.body.chatAsksOk, true, "after 10 minutes of failure, record is treated as unreadable and count returns to normal");
+  assert.equal(p2.body.chatAsksOk, true, "after 10 minutes of failure, record is treated as unreadable rather than unknown forever");
+  assert.equal(p2.body.chatAsksUnreadable, 1, "after 10 minutes, never-readable record must report chatAsksUnreadable=1");
   assert.deepEqual(p2.body.chatAsks.map((a) => a.offer.summary), ["Still readable?"]);
   const p3 = await callWithBackend(permBackend, permIdx);
   assert.equal(p3.body.chatAsksOk, true);
+  assert.equal(p3.body.chatAsksUnreadable, 1);
   assert.equal(warns.filter((w) => w.includes("rn-mp-2")).length, 1, "permanent failure must be logged once");
 });
 
@@ -1360,4 +1364,237 @@ test("Solid274 L4: separate chains look up in parallel with concurrency limit, a
   });
   assert.equal(rt.degraded, true, "timed-out poll must be marked degraded");
   assert.ok(Date.now() - start < 2_000, "poll timeout must return promptly");
+});
+
+test("Solid288 M1a/M1b: last-good predecessor keeps carried ask after 10m; never-readable record sets unreadableCount", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const pred = makeAgent("rn-m1-pred", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const succ = makeAgent("rn-m1-succ", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:01:00.000Z",
+    labels: { "vs.restarted-from": pred.id },
+  });
+  const neverSucc = makeAgent("rn-m1-never", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:02:00.000Z",
+    labels: { "vs.restarted-from": "rn-m1-missing-rec" },
+  });
+  writeAgentLog(home, pred.id, [
+    { type: "output", text: fence({ summary: "Carried?", action: "Go" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, succ.id, [{ type: "status", status: "idle", ts: t0 + 60_000 }]);
+  writeAgentLog(home, neverSucc.id, [{ type: "status", status: "idle", ts: t0 + 60_000 }]);
+
+  let failPred = false;
+  const resolvePredecessor = async (id) => {
+    if (id === "rn-m1-missing-rec") throw Object.assign(new Error("runner 500"), { status: 500 });
+    if (failPred) throw Object.assign(new Error("runner 500"), { status: 500 });
+    return id === pred.id ? pred : null;
+  };
+  const origWarn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = origWarn; });
+
+  // M1a: warm cache, then fail permanently past 10m -> carried ask must stay listed and counted (incl during backoff).
+  const idxA = createChatAskIndex();
+  const T = t0 + 3600_000;
+  const rOk = await idxA.collect({ teams: TEAMS, agents: [succ], homeDir: home, now: T, resolvePredecessor });
+  assert.equal(rOk.degraded, false);
+  assert.deepEqual(rOk.asks.map((a) => a.offer.summary), ["Carried?"]);
+
+  failPred = true;
+  const rFail1 = await idxA.collect({ teams: TEAMS, agents: [succ], homeDir: home, now: T + 61_000, resolvePredecessor });
+  assert.deepEqual(rFail1.asks.map((a) => a.offer.summary), ["Carried?"], "last-good copy must keep carried ask during lookup failure");
+  assert.equal(rFail1.degraded, true);
+
+  const rBackoff = await idxA.collect({ teams: TEAMS, agents: [succ], homeDir: home, now: T + 62_000, resolvePredecessor });
+  assert.deepEqual(rBackoff.asks.map((a) => a.offer.summary), ["Carried?"], "last-good copy must keep carried ask during backoff");
+
+  const rGiveUp = await idxA.collect({ teams: TEAMS, agents: [succ], homeDir: home, now: T + 61_000 + 660_000, resolvePredecessor });
+  assert.deepEqual(rGiveUp.asks.map((a) => a.offer.summary), ["Carried?"], "last-good copy must keep carried ask after 10m give-up");
+  assert.equal(rGiveUp.degraded, false);
+  assert.equal(rGiveUp.unreadableCount, 0);
+
+  // M1b: never-readable record stays degraded for 10m, then reports unreadableCount: 1 (never looks clean).
+  const idxB = createChatAskIndex();
+  const b1 = await idxB.collect({ teams: TEAMS, agents: [neverSucc], homeDir: home, now: T, resolvePredecessor });
+  assert.equal(b1.degraded, true);
+  assert.equal(b1.unreadableCount, 0);
+
+  const b2 = await idxB.collect({ teams: TEAMS, agents: [neverSucc], homeDir: home, now: T + 11 * 60_000, resolvePredecessor });
+  assert.equal(b2.degraded, false);
+  assert.equal(b2.unreadableCount, 1, "never-readable record must stay flagged as unreadable after 10m");
+});
+
+test("Solid288 M2/L5: overlapping collect polls on a growing log never corrupt state or mix different options", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const a = makeAgent("rn-overlap", "alpha", "feat", "worker");
+  const f = join(home, "runner", "agents", `${a.id}.jsonl`);
+  mkdirSync(join(home, "runner", "agents"), { recursive: true });
+  const line = (e) => JSON.stringify(e) + "\n";
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const key = (r) => JSON.stringify(r.asks.map((x) => [x.offer.summary, x.offer.answered]).sort());
+
+  let mismatches = 0;
+  for (let it = 0; it < 20; it++) {
+    writeFileSync(f, line({ type: "status", status: "idle", ts: t0 }));
+    const idx = createChatAskIndex();
+    const opts = { teams: TEAMS, agents: [a], homeDir: home, now: t0 + 1e7 };
+    await idx.collect(opts);
+    let ts = t0 + 10;
+    for (let round = 0; round < 3; round++) {
+      let chunk = "";
+      const nAsk = 1 + Math.floor(rnd() * 3);
+      for (let q = 0; q < nAsk; q++) {
+        const id = `${it}-${round}-${q}`;
+        const pad = Math.floor(rnd() * 80_000);
+        chunk += line({ type: "output", text: `\`\`\`vs:decision\nsummary: Q${id}?\ndecides: d\n`, ts: ts++ });
+        chunk += line({ type: "usage", pad: "y".repeat(pad), ts: ts++ });
+        chunk += line({ type: "output", text: `do: Do ${id}\nalt: Hold\n\`\`\`\n`, ts: ts++ });
+        chunk += line({ type: "turn_done", ts: ts++ });
+        chunk += line({ type: "usage", pad: "z".repeat(Math.floor(rnd() * 80_000)), ts: ts++ });
+        if (rnd() < 0.5) chunk += line({ type: "input", text: `Approved: Do ${id}. Go ahead.`, owner: true, ts: ts++ });
+      }
+      appendFileSync(f, chunk);
+      const k = 2 + Math.floor(rnd() * 3);
+      await Promise.all(Array.from({ length: k }, () => idx.collect(opts)));
+    }
+    const got = await idx.collect(opts);
+    const fresh = await createChatAskIndex().collect(opts);
+    if (key(got) !== key(fresh)) mismatches++;
+  }
+  assert.equal(mismatches, 0, `overlapping polls corrupted read state in ${mismatches}/20 runs`);
+
+  // Different options must not share a result; rejected run must not block later ones.
+  const b = makeAgent("rn-overlap-b", "alpha", "feat", "worker");
+  writeAgentLog(home, b.id, [
+    { type: "output", text: fence({ summary: "Ask B?", action: "Yes B" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  const idxShare = createChatAskIndex();
+  const [resA, resB] = await Promise.all([
+    idxShare.collect({ teams: TEAMS, agents: [a], homeDir: home, now: t0 + 1e7 }),
+    idxShare.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 1e7 }),
+  ]);
+  assert.ok(resB.asks.some((x) => x.offer.summary === "Ask B?"), "caller with agent B must not receive agent A's result");
+  assert.ok(!resA.asks.some((x) => x.offer.summary === "Ask B?"), "caller with agent A must not receive agent B's result");
+
+  // Rejected run (e.g. non-string homeDir causing TypeError inside collectInner) must not block later polls.
+  const idxRej = createChatAskIndex();
+  await assert.rejects(() => idxRej.collect({ teams: TEAMS, agents: [b], homeDir: null, now: t0 + 1e7 }));
+  const afterRej = await idxRej.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 1e7 });
+  assert.ok(afterRej.asks.some((x) => x.offer.summary === "Ask B?"), "subsequent poll must succeed after a rejected run");
+});
+
+test("Solid288 L1: lookup returning wrong id, array, or non-object counts as a failure", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const succ = makeAgent("rn-l1-succ", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:01:00.000Z",
+    labels: { "vs.restarted-from": "rn-l1-pred" },
+  });
+  writeAgentLog(home, succ.id, [{ type: "status", status: "idle", ts: t0 }]);
+  const origWarn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = origWarn; });
+
+  for (const bad of ["not-an-object", ["array"], { id: "rn-wrong-id", labels: {} }]) {
+    const idx = createChatAskIndex();
+    const r1 = await idx.collect({
+      teams: TEAMS,
+      agents: [succ],
+      homeDir: home,
+      now: t0 + 10_000,
+      resolvePredecessor: async () => bad,
+    });
+    assert.equal(r1.degraded, true, `invalid lookup result ${JSON.stringify(bad)} must mark degraded`);
+    const r2 = await idx.collect({
+      teams: TEAMS,
+      agents: [succ],
+      homeDir: home,
+      now: t0 + 10_000 + 11 * 60_000,
+      resolvePredecessor: async () => bad,
+    });
+    assert.equal(r2.degraded, false);
+    assert.equal(r2.unreadableCount, 1, `invalid lookup result ${JSON.stringify(bad)} must count as unreadable after 10m`);
+  }
+});
+
+test("Solid288 L2: maxBytesPerAgent cap marks degraded until caught up; dropped oversized line sets unreadableCount", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const a = makeAgent("rn-l2-cap", "alpha", "feat", "worker");
+  writeAgentLog(home, a.id, [
+    { type: "usage", pad: "x".repeat(400), ts: t0 },
+    { type: "output", text: fence({ summary: "After cap?", action: "Yes" }), ts: t0 + 1 },
+    { type: "turn_done", ts: t0 + 2 },
+  ]);
+  const idxCap = createChatAskIndex({ maxBytesPerAgent: 250 });
+  const c1 = await idxCap.collect({ teams: TEAMS, agents: [a], homeDir: home, now: t0 + 10_000 });
+  assert.equal(c1.degraded, true, "truncated read under maxBytesPerAgent must mark degraded");
+  const c2 = await idxCap.collect({ teams: TEAMS, agents: [a], homeDir: home, now: t0 + 10_000 });
+  const c3 = await idxCap.collect({ teams: TEAMS, agents: [a], homeDir: home, now: t0 + 10_000 });
+  assert.equal(c3.degraded, false, "once caught up to EOF, degraded must clear");
+  assert.deepEqual(c3.asks.map((x) => x.offer.summary), ["After cap?"]);
+  assert.equal(c3.unreadableCount, 0);
+  void c2;
+
+  const b = makeAgent("rn-l2-line", "alpha", "feat", "worker");
+  writeAgentLog(home, b.id, [
+    { type: "output", text: `${"z".repeat(400)}`, ts: t0 },
+    { type: "output", text: fence({ summary: "Still visible?", action: "Yes" }), ts: t0 + 1 },
+    { type: "turn_done", ts: t0 + 2 },
+  ]);
+  const idxLine = createChatAskIndex({ maxLineBytes: 250 });
+  const l1 = await idxLine.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 10_000 });
+  assert.equal(l1.degraded, false, "dropped oversized line must not leave count unknown forever");
+  assert.equal(l1.unreadableCount, 1, "dropped oversized line must be reported via unreadableCount");
+  assert.deepEqual(l1.asks.map((x) => x.offer.summary), ["Still visible?"]);
+  // Subsequent unchanged poll keeps unreadableCount=1 rather than claiming a clean zero.
+  const l2 = await idxLine.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 11_000 });
+  assert.equal(l2.unreadableCount, 1);
+});
+
+test("Solid288 L3: one timed-out lookup does not drop other chains' cached/last-good carried questions", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const predGood = makeAgent("rn-l3-gp", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" });
+  const succGood = makeAgent("rn-l3-gs", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:02:00.000Z",
+    labels: { "vs.restarted-from": predGood.id },
+  });
+  const succHang = makeAgent("rn-l3-hs", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:03:00.000Z", // newer -> processed first in worker pool
+    labels: { "vs.restarted-from": "rn-l3-hp" },
+  });
+  writeAgentLog(home, predGood.id, [
+    { type: "output", text: fence({ summary: "Good carried?", action: "Keep" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, succGood.id, []);
+  writeAgentLog(home, succHang.id, []);
+
+  const idx = createChatAskIndex({ lookupConcurrency: 1, pollTimeoutMs: 40 });
+  // Warm good chain first.
+  const warm = await idx.collect({
+    teams: TEAMS,
+    agents: [succGood],
+    homeDir: home,
+    now: t0 + 10_000,
+    resolvePredecessor: async (id) => (id === predGood.id ? predGood : null),
+  });
+  assert.deepEqual(warm.asks.map((a) => a.offer.summary), ["Good carried?"]);
+
+  // Now add a hanging newer chain; with concurrency 1, hang hits poll timeout BEFORE good chain is visited.
+  const r = await idx.collect({
+    teams: TEAMS,
+    agents: [succHang, succGood],
+    homeDir: home,
+    now: t0 + 20_000,
+    resolvePredecessor: (id) => (id === "rn-l3-hp" ? new Promise(() => {}) : Promise.resolve(predGood)),
+  });
+  assert.equal(r.degraded, true);
+  assert.deepEqual(r.asks.map((a) => a.offer.summary), ["Good carried?"], "other chain's carried question must survive a timed-out lookup");
 });

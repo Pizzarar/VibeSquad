@@ -18,6 +18,7 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
   if (specifier === "./phoneBack") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const isPhoneBackPop = () => false;"))}`;
   if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const fetchTryOptions = async () => []; export const startTryOption = async () => {}; export const stopTryOption = async () => ({ stopped: true }); export const TRY_RELAY_UNAVAILABLE_MESSAGE = '';"))}`;
   if (specifier === "./TryFrameStage") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const TRY_FRAME_SANDBOX = 'allow-scripts allow-forms allow-pointer-lock'; export const useTryFrameHref = () => ({ href: null, pending: false, relay: false }); export const useTrySaveVault = () => ({ resetProjectSave: async () => {} }); export const TrySandboxedFrame = () => null;"))}`;
+  if (specifier === "./decideCounts") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const isDecideCountDash = (c, u = 0) => c === null || (u > 0 && c === 0); export const formatDecideCount = (c, u = 0) => c === null ? '—' : u > 0 ? (c > 0 ? c + '+' : '—') : String(c);"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });
@@ -34,7 +35,7 @@ test("phone tabs: Home, Chat, Timeline, Try, one Needs you entry with its count;
     ["try", "false"],
     ["needs", "true"],
   ]);
-  assert.match(html, /Needs you<span class="shell-v2-decide-count">3<\/span>/);
+  assert.match(html, /Needs you<span class="shell-v2-decide-count"(?: aria-hidden="true")?>3<\/span>/);
   assert.doesNotMatch(html, /Decide|Direction|Projects/);
   assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction|Projects/);
   assert.match(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 3 })), /Try<span class="shell-v2-decide-count">3<\/span>/);
