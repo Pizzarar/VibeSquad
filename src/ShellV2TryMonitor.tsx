@@ -9,12 +9,37 @@ import { openOneChat } from "./openOneChat";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
 import {
-  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
+  agoText, buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds,
   markKeepRef, opensHere, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
   selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, tagTryPoint, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
 import "./shellV2TryMonitor.css";
+
+/** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
+function useTryFrameHref(projectId: string, build: TryBuild | null | undefined, enabled = true): { href: string | null; pending: boolean } {
+  const versionId = build?.versionId ?? "";
+  const rawHref = build?.href ?? "";
+  const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref));
+  const [resolved, setResolved] = useState<{ key: string; href: string | null } | null>(null);
+  const key = `${projectId}:${versionId}:${rawHref}`;
+
+  useEffect(() => {
+    if (!needsFrame) return;
+    const abort = new AbortController();
+    void fetchTryFrameUrl(projectId, versionId, abort.signal).then(url => {
+      if (abort.signal.aborted) return;
+      const fallback = opensHere(rawHref, window.location.hostname) ? rawHref : null;
+      setResolved({ key, href: url ?? fallback });
+    });
+    return () => abort.abort();
+  }, [needsFrame, projectId, versionId, rawHref, key]);
+
+  if (!enabled || !build) return { href: null, pending: false };
+  if (!needsFrame) return { href: rawHref, pending: false };
+  if (resolved?.key === key) return { href: resolved.href, pending: false };
+  return { href: null, pending: true };
+}
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -224,12 +249,15 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
     }
   }
 
+  const frameTarget = useTryFrameHref(projectId, build);
+  const frameHref = frameTarget.href;
+
   return (
     <>
       <header className="shell-v2-try-header">
         <h2>Try</h2>
         <span className="shell-v2-try-meta" title={build.label}>{build.label}</span>
-        <a href={build.href} target="_blank" rel="noopener noreferrer">Open build</a>
+        <a href={frameHref ?? build.href} target="_blank" rel="noopener noreferrer">Open build</a>
         <button type="button" disabled={loading || sending} onClick={() => { setTagging(false); setTag(null); refresh(); }}>Refresh</button>
         <div className="shell-v2-try-size" role="group" aria-label="Preview size">
           <button type="button" aria-pressed={!phone} disabled={sending} onClick={() => { if (phone) setTag(null); setPhone(false); }}>Desktop</button>
@@ -240,8 +268,8 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
       <div className="shell-v2-try-stage">
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
-          <iframe key={revision} src={build.href} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
-            referrerPolicy="no-referrer" inert={tagging} />
+          {frameHref && <iframe key={revision} src={frameHref} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
+            referrerPolicy="no-referrer" inert={tagging} />}
           {tagging && !sending && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
             aria-label="Tag a preview spot, or press Enter to tag the center"
             onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); } }} />}
@@ -611,7 +639,9 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const rebuilding = option?.state === "building" || (starting !== null && starting === option?.ref);
   const nextFixes = (option?.nextFixes ?? []).filter(id => !build.fixes.includes(id));
   const offer = !newBuild && option && (rebuilding || nextFixes.some(id => marks?.some(item => item.cardId === id)) && putOff !== nextFixes.join()) ? option : null;
-  const loads = opensHere(build.href, window.location.hostname);
+  const frameTarget = useTryFrameHref(projectId, build);
+  const previousTarget = useTryFrameHref(projectId, previous, compare);
+  const loads = frameTarget.pending || Boolean(frameTarget.href);
   const shiftOf = (mark: TryMark["mark"]): [number, number] | undefined => here && mark.scroll ? [mark.scroll[0] - here.scroll[0], mark.scroll[1] - here.scroll[1]] : undefined;
   const onThisPage = (mark: TryMark["mark"]) => !here || !mark.place || mark.place === here.place;
   const locked = drafting || sending;
@@ -828,7 +858,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       <button type="button" className="mock-t" disabled={locked || rebuilding} title={rebuilding ? "Wait for the newer build" : lockTitle} onClick={() => restart()}>Restart</button>
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
-      <a className="mock-t" href={build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>
+      <a className="mock-t" href={frameTarget.href ?? build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>
       {reportHits && <span className="try-mock-hint">{talks ? "Holds still while you mark" : "Keeps running while you mark"}</span>}
     </StationSubbar>
     <div className="try-mock-main">
@@ -860,11 +890,11 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>
-              <iframe ref={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to)} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"
+              {frameTarget.href && <iframe ref={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to, frameTarget.href)} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"
                 inert={holding} onLoad={() => {
                   setSession(current => current.startedAt ? current : { ...current, startedAt: Date.now() });
                   if (sent.to) tell({ scroll: sent.to.scroll });
-                }} />
+                }} />}
               {(tool !== "play" || drafting) && <button ref={picker} type="button" className="try-mock-picker" disabled={sending}
                 aria-label={`${TOOLS.find(item => item.id === tool)?.label ?? "Mark"}: draw on the build, or press Enter to mark the middle`}
                 onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); const start = pointAt(event); setDrag({ start, end: start }); }}
@@ -903,7 +933,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               {compare && previous && <span className="try-mock-side">This build</span>}
             </div>
             {compare && previous && <div className="try-mock-screen" data-last="" data-phone={phone || undefined}>
-              <iframe src={previous.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />
+              {previousTarget.href && <iframe src={previousTarget.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />}
               <span className="try-mock-side">Last build</span>
             </div>}
             {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>

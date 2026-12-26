@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildKeepRef, defaultMarkText, fetchTryMarks, formatPlayed, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
+  buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
   reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
@@ -184,4 +184,22 @@ test("a place stays inside the build, fixes name the owner's own numbers, and a 
   assert.equal(opensHere(build.href, "localhost"), true);
   assert.equal(opensHere(build.href, "box.example"), false);
   assert.equal(opensHere("https://play.example/", "box.example"), true);
+  assert.equal(isLoopbackHref(build.href), true);
+  assert.equal(isLoopbackHref("https://play.example/"), false);
+  assert.equal(placeHref(build, readTryPlace({ place: "/level#boss" }), "/__vibesquad/try-frame/tok123/"), "/__vibesquad/try-frame/tok123/level#boss");
+  assert.equal(placeHref(build, readTryPlace({ place: "/" }), "/__vibesquad/try-frame/tok123/"), "/__vibesquad/try-frame/tok123/");
+  assert.equal(placeHref(build, null, "/__vibesquad/try-frame/tok123/"), "/__vibesquad/try-frame/tok123/");
+});
+
+test("fetchTryFrameUrl mints a try-frame URL and returns null on refusal or non-frame responses", async () => {
+  const { signal } = new AbortController();
+  const okUrl = await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async (path, init) => {
+    assert.equal(path, "/__vibesquad/try-frame");
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(init.body), { project: "studio", versionId: "pv_aaaaaa" });
+    return Response.json({ ok: true, url: "/__vibesquad/try-frame/tok123/" });
+  });
+  assert.equal(okUrl, "/__vibesquad/try-frame/tok123/");
+  assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => new Response(null, { status: 404 })), null);
+  assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => Response.json({ ok: true, url: "https://evil.example/" })), null);
 });

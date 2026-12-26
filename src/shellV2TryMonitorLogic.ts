@@ -179,9 +179,25 @@ export function readTryPlace(value: { place?: unknown; scroll?: unknown }): TryP
   return { place, scroll: at };
 }
 
-export const placeHref = (build: TryBuild, spot: TryPlace | null) => spot ? new URL(spot.place, build.href).href : build.href;
+export function placeHref(build: TryBuild, spot: TryPlace | null, frameHref?: string | null): string {
+  const base = frameHref || build.href;
+  if (!spot) return base;
+  if (base.startsWith("/")) {
+    const prefix = base.endsWith("/") ? base.slice(0, -1) : base;
+    return prefix + spot.place;
+  }
+  const url = new URL(base);
+  if (url.pathname && url.pathname !== "/") {
+    const prefix = url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname;
+    return `${url.origin}${prefix}${spot.place}`;
+  }
+  return new URL(spot.place, url.href).href;
+}
 
 const LOOPBACK = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
+export function isLoopbackHref(href: string): boolean {
+  try { return LOOPBACK.test(new URL(href).hostname); } catch { return false; }
+}
 /** A build on a loopback address opens only on the computer that serves it. */
 export const opensHere = (href: string, pageHost: string) => !LOOPBACK.test(new URL(href).hostname) || LOOPBACK.test(pageHost) || pageHost === "tauri.localhost";
 
@@ -335,4 +351,23 @@ export async function startTryOption(projectId: string, ref: string, request = f
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true) throw new Error([404, 429].includes(response.status) && result?.error || "It could not be started. Try again.");
+}
+
+/** Mint a short-lived VibeSquad-served URL for a running preview build so it opens on any device. */
+export async function fetchTryFrameUrl(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<string | null> {
+  try {
+    const response = await request("/__vibesquad/try-frame", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: projectId.toLowerCase(), versionId }),
+      signal,
+    });
+    if (!response.ok) return null;
+    const result = await response.json().catch(() => null);
+    return result?.ok === true && typeof result.url === "string" && result.url.startsWith("/__vibesquad/try-frame/")
+      ? result.url
+      : null;
+  } catch {
+    return null;
+  }
 }
