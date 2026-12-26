@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { PROMISE_SORT_KEY, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -305,14 +305,31 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       assert.equal(await page.getByTestId("pv-donut-label-wireframe").getAttribute("aria-pressed"), "true");
       assert.match(await page.getByTestId("pv-detail").innerText(), /Wireframe/);
 
-      // Clicking another promise swaps it into view
-      await page.getByTestId("pv-other-one-chat-solid").click();
-      assert.match(await page.getByTestId("pv-donut-center").innerText(), /7 of 9/);
+      // On desktop Donut with multiple promises, the promise nav list shows under the ring and bottom Other promises is hidden
+      await page.getByTestId("pv-donut-promises").waitFor({ state: "visible" });
+      assert.equal(
+        await page.evaluate(() => getComputedStyle(document.querySelector(".pv-others")).display),
+        "none",
+        "Bottom Other promises bar must be hidden while Donut promise list is showing",
+      );
+      assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
 
-      // Reload remembers Donut
+      // Sorting reorders rows without changing the active promise
+      const sortSel = page.getByTestId("pv-donut-sort");
+      await sortSel.selectOption("closest");
+      assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_SORT_KEY), "closest");
+
+      // Clicking another promise swaps it into view
+      await page.getByTestId("pv-donut-promise-one-chat-solid").click();
+      assert.match(await page.getByTestId("pv-donut-center").innerText(), /7 of 9/);
+      assert.equal(await page.getByTestId("pv-donut-promise-one-chat-solid").getAttribute("aria-current"), "true");
+
+      // Reload remembers Donut and sort choice
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "donut");
+      assert.equal(await page.getByTestId("pv-donut-sort").inputValue(), "closest");
 
       // Switch to Timeline shows existing bar view unchanged and remembers it
       await page.getByTestId("pv-switch-timeline").click();
@@ -3004,5 +3021,480 @@ test("Donut preview at 2000x1070 with chat open fills right column without cropp
 
       await context.close();
     }
+  });
+});
+
+function makeThreePromisesPayload() {
+  const real = loadRealUiPromisePayload().promises[0];
+  return {
+    promises: [
+      {
+        ...real,
+        id: "ui-complete",
+        title: "VibeSquad's UI is complete",
+        order: 1,
+        updatedAt: "2026-12-25T20:00:00Z",
+        parts: real.parts.map((p, i) => ({
+          ...p,
+          working: i === 4 ? [{ agentId: "hub-ui", title: "Hub UI builder" }] : [],
+          ...(i === 4 ? { lastChange: { at: "2026-12-25T20:10:00Z", commit: "aaa1111", title: "Timeline tweak" } } : {}),
+        })),
+      },
+      {
+        id: "chat-solid",
+        title: "One chat holds everything, and nothing gets lost",
+        detail: "Every reply, link and draft stays put across restarts.",
+        order: 2,
+        updatedAt: "2026-12-25T22:00:00Z",
+        groups: [{ id: "chat", title: "Chat guarantees" }],
+        parts: Array.from({ length: 10 }, (_, i) => ({
+          id: `chat-${i + 1}`,
+          title: `Chat part ${i + 1}`,
+          groupId: "chat",
+          image: i === 0 ? "/ui/promise/one-chat.webp" : "/ui/promise/timeline.webp",
+          pieces: [{ id: `c-${i}-1`, text: `Verify chat ${i + 1}`, done: i < 8 }],
+          ready: i < 8,
+          working: i === 8 || i === 9 ? [{ agentId: `chat-w-${i}`, title: `Chat Worker ${i}` }] : [],
+        })),
+      },
+      {
+        id: "release-ready",
+        title: "Release builds pass cleanly every time",
+        detail: "Signed packages build and install without manual steps.",
+        order: 3,
+        updatedAt: "2026-12-25T18:00:00Z",
+        groups: [{ id: "rel", title: "Release flow" }],
+        parts: Array.from({ length: 8 }, (_, i) => ({
+          id: `rel-${i + 1}`,
+          title: `Release step ${i + 1}`,
+          groupId: "rel",
+          image: "/ui/promise/release.webp",
+          pieces: [{ id: `r-${i}-1`, text: `Check release ${i + 1}`, done: i < 2 }],
+          ready: i < 2,
+          working: [],
+        })),
+      },
+    ],
+  };
+}
+
+function makeTwelvePromisesPayload() {
+  const base = makeThreePromisesPayload().promises;
+  const extras = Array.from({ length: 9 }, (_, idx) => {
+    const num = idx + 4;
+    const total = 4 + (idx % 7);
+    const readyCount = Math.min(total, idx % (total + 1));
+    const workingCount = idx % 3 === 0 ? 1 : idx % 4 === 0 ? 2 : 0;
+    return {
+      id: `extra-${num}`,
+      title: `Promise ${num}: Keep workflow step ${num} reliable`,
+      detail: `Details for promise ${num}.`,
+      order: num,
+      updatedAt: `2026-12-25T${String(10 + idx).padStart(2, "0")}:00:00Z`,
+      groups: [{ id: `g-${num}`, title: `Group ${num}` }],
+      parts: Array.from({ length: total }, (_, pIdx) => ({
+        id: `e${num}-p${pIdx + 1}`,
+        title: `Part ${pIdx + 1}`,
+        groupId: `g-${num}`,
+        image: "/ui/promise/home.webp",
+        pieces: [{ id: `e${num}-pc${pIdx}`, text: `Check ${pIdx + 1}`, done: pIdx < readyCount }],
+        ready: pIdx < readyCount,
+        working: pIdx >= readyCount && pIdx < readyCount + workingCount
+          ? [{ agentId: `ew-${num}-${pIdx}`, title: `Worker ${num}` }]
+          : [],
+      })),
+    };
+  });
+  return { promises: [...base, ...extras] };
+}
+
+test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise centering, fallbacks, and preview frame fit", { skip, timeout: 180_000 }, async (t) => {
+  const shotsRoot = process.env.VS_TEST_SHOTS_DIR || "";
+  if (shotsRoot) fs.mkdirSync(shotsRoot, { recursive: true });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const threePayload = makeThreePromisesPayload();
+    const twelvePayload = makeTwelvePromisesPayload();
+    const singlePayload = { promises: [threePayload.promises[0]] };
+    const failures = [];
+    const check = (cond, msg) => {
+      if (!cond) failures.push(msg);
+    };
+
+    const desktopViewports = [
+      { width: 1366, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 1920, height: 1080 },
+      { width: 2560, height: 1440 },
+    ];
+
+    const ringHeightsByVp = new Map();
+
+    // A. 3 promises across desktop viewports in dark & light
+    for (const theme of ["dark", "light"]) {
+      for (const vp of desktopViewports) {
+        const tag = `3p ${vp.width}x${vp.height} ${theme}`;
+        const { page, context } = await openPage({
+          contextOptions: { viewport: vp, colorScheme: theme },
+          initScript: makeInitScript(`
+            localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+            localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
+          `),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
+          url,
+        });
+
+        await page.getByTestId("pv-donut-promises").waitFor({ state: "visible", timeout: 20_000 });
+        await page.evaluate(() => document.fonts?.ready);
+        await page.waitForTimeout(150);
+
+        if (shotsRoot && theme === "dark" && (vp.width === 1920 || vp.width === 2560)) {
+          await page.screenshot({ path: path.join(shotsRoot, `donut-3p-${vp.width}x${vp.height}-dark.png`) });
+        }
+        if (shotsRoot && theme === "light" && vp.width === 1920) {
+          await page.screenshot({ path: path.join(shotsRoot, `donut-3p-${vp.width}x${vp.height}-light.png`) });
+        }
+
+        const report = await page.evaluate((helpersSrc) => {
+          eval(helpersSrc);
+          const doc = document.documentElement;
+          const nav = document.querySelector("[data-testid='pv-donut-promises']");
+          const others = document.querySelector(".pv-others");
+          const leftCol = document.querySelector(".pv-donut-left");
+          const stage = document.querySelector(".pv-donut-stage");
+          const detailCol = document.querySelector(".pv-donut-detail-col");
+          const svg = document.querySelector(".pv-donut-svg");
+          const header = document.querySelector(".pv-donut-header");
+          const rows = [...document.querySelectorAll(".pv-promise-nav-row")];
+          const labels = [...document.querySelectorAll(".pv-donut-label")];
+
+          const navRect = nav?.getBoundingClientRect();
+          const leftRect = leftCol?.getBoundingClientRect();
+          const stageRect = stage?.getBoundingClientRect();
+          const detailRect = detailCol?.getBoundingClientRect();
+          const headerRect = header?.getBoundingClientRect();
+          const svgRect = svg?.getBoundingClientRect();
+          const vpRect = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+
+          const overlaps = [];
+          if (stageRect && navRect && rectsOverlap(stageRect, navRect)) overlaps.push("stage↔promises");
+          if (navRect && detailRect && rectsOverlap(navRect, detailRect)) overlaps.push("promises↔detail");
+          if (navRect && headerRect && rectsOverlap(navRect, headerRect)) overlaps.push("promises↔header");
+          for (const lbl of labels) {
+            const r = lbl.getBoundingClientRect();
+            if (navRect && rectsOverlap(r, navRect)) overlaps.push(`label:${lbl.textContent?.trim()}↔promises`);
+            if (detailRect && rectsOverlap(r, detailRect)) overlaps.push(`label:${lbl.textContent?.trim()}↔detail`);
+            if (headerRect && rectsOverlap(r, headerRect)) overlaps.push(`label:${lbl.textContent?.trim()}↔header`);
+            if (rectOutside(r, vpRect)) overlaps.push(`label:${lbl.textContent?.trim()} outside viewport`);
+          }
+
+          const mediaEl = document.querySelector(".pv-donut-detail-col .pv-detail-media");
+          const mediaVisible = Boolean(mediaEl && getComputedStyle(mediaEl).display !== "none");
+          const thumbEl = document.querySelector(".pv-donut-detail-col .pv-thumb-lg:not([data-missing='true'])");
+          const imgEl = thumbEl?.querySelector("img:not(.pv-worker-sprite)");
+          const mediaRect = mediaVisible ? mediaEl.getBoundingClientRect() : null;
+          const thumbRect = mediaVisible ? thumbEl?.getBoundingClientRect() : null;
+          const thumbRatio = thumbRect && thumbRect.height > 0 ? thumbRect.width / thumbRect.height : 0;
+          const natRatio = imgEl && imgEl.complete && imgEl.naturalHeight > 0 ? imgEl.naturalWidth / imgEl.naturalHeight : 0;
+          const expectedH = thumbRect && natRatio > 0 ? thumbRect.width / natRatio : 0;
+
+          return {
+            pageOverflowY: doc.scrollHeight - doc.clientHeight,
+            pageOverflowX: doc.scrollWidth - doc.clientWidth,
+            navVisible: Boolean(nav && navRect && navRect.height > 40),
+            navOutsideViewport: navRect ? rectOutside(navRect, vpRect) : true,
+            navOutsideLeft: navRect && leftRect ? rectOutside(navRect, leftRect, 2) : true,
+            othersDisplay: others ? getComputedStyle(others).display : "missing",
+            rowCount: rows.length,
+            rowIds: rows.map((el) => el.getAttribute("data-testid")),
+            rowButtons: rows.every((el) => el.tagName === "BUTTON"),
+            activeIds: rows.filter((el) => el.getAttribute("aria-current") === "true").map((el) => el.getAttribute("data-testid")),
+            svgH: svgRect ? Math.round(svgRect.height) : 0,
+            sortLabelled: Boolean(document.querySelector("[data-testid='pv-donut-sort']")?.getAttribute("aria-label")),
+            overlaps,
+            hasBarsAndCounts: rows.every((el) => {
+              const bar = el.querySelector(".pv-promise-nav-bar");
+              const cnt = el.querySelector(".pv-promise-nav-count");
+              const sub = el.querySelector(".pv-promise-nav-sub");
+              return Boolean(bar && cnt && /\d+ of \d+/.test(cnt.textContent ?? "") && sub && (sub.textContent ?? "").trim().length > 0);
+            }),
+            thumbCheck: mediaRect && thumbRect && imgEl && imgEl.complete && imgEl.naturalWidth > 0 ? {
+              thumbW: Math.round(thumbRect.width),
+              thumbH: Math.round(thumbRect.height),
+              mediaW: Math.round(mediaRect.width),
+              mediaH: Math.round(mediaRect.height),
+              thumbRatio,
+              natRatio,
+              heightDiff: Math.abs(thumbRect.height - expectedH),
+              thumbBg: getComputedStyle(thumbEl).backgroundColor,
+              fit: getComputedStyle(imgEl).objectFit,
+            } : null,
+          };
+        }, MEASURE_HELPERS_SRC);
+
+        check(report.navVisible, `${tag}: promise list should be visible`);
+        check(report.othersDisplay === "none", `${tag}: bottom Other promises must be hidden (got ${report.othersDisplay})`);
+        check(report.rowCount === 3, `${tag}: expected 3 rows, got ${report.rowCount}`);
+        check(report.rowButtons, `${tag}: all rows must be real buttons`);
+        check(report.hasBarsAndCounts, `${tag}: each row must have bar, count, and summary line`);
+        check(report.sortLabelled, `${tag}: sort control must have aria-label`);
+        check(!report.navOutsideViewport, `${tag}: promise list clipped outside viewport`);
+        check(!report.navOutsideLeft, `${tag}: promise list overflows left column`);
+        check(report.pageOverflowY <= 2 && report.pageOverflowX <= 2, `${tag}: page overflow Y=${report.pageOverflowY} X=${report.pageOverflowX}`);
+        check(report.overlaps.length === 0, `${tag}: overlaps: ${report.overlaps.join(", ")}`);
+        check(report.activeIds.length === 1 && report.activeIds[0] === "pv-donut-promise-ui-complete", `${tag}: wrong active row ${JSON.stringify(report.activeIds)}`);
+        if (vp.width >= 1920) {
+          check(Boolean(report.thumbCheck), `${tag}: expected loaded preview image inside .pv-thumb-lg`);
+        }
+        if (report.thumbCheck) {
+          const tc = report.thumbCheck;
+          check(tc.fit === "contain", `${tag}: preview image must use object-fit: contain (got ${tc.fit})`);
+          check(tc.thumbBg !== "rgb(7, 4, 15)", `${tag}: preview frame must not be pitch-black well (got ${tc.thumbBg})`);
+          check(tc.thumbW <= tc.mediaW + 2 && tc.thumbH <= tc.mediaH + 2, `${tag}: preview frame (${tc.thumbW}x${tc.thumbH}) exceeds media box (${tc.mediaW}x${tc.mediaH})`);
+          check(Math.abs(tc.thumbRatio - tc.natRatio) < 0.05 && tc.heightDiff <= 6, `${tag}: preview frame (${tc.thumbW}x${tc.thumbH}, ratio ${tc.thumbRatio.toFixed(2)}) must hug picture ratio (${tc.natRatio.toFixed(2)}, heightDiff=${tc.heightDiff.toFixed(1)}px)`);
+        }
+
+        if (theme === "dark") ringHeightsByVp.set(`${vp.width}x${vp.height}`, report.svgH);
+
+        // Verify all 4 sorts keep active promise unchanged and order rows correctly
+        if (theme === "dark" && vp.width === 1920) {
+          const orderIds = async () => page.evaluate(() =>
+            [...document.querySelectorAll(".pv-promise-nav-row")].map((el) => el.getAttribute("data-testid")),
+          );
+          assert.deepEqual(await orderIds(), [
+            "pv-donut-promise-ui-complete",
+            "pv-donut-promise-chat-solid",
+            "pv-donut-promise-release-ready",
+          ]);
+          await page.getByTestId("pv-donut-sort").selectOption("closest");
+          assert.deepEqual(await orderIds(), [
+            "pv-donut-promise-chat-solid", // 8/10 = 0.8
+            "pv-donut-promise-ui-complete", // 9/15 = 0.6
+            "pv-donut-promise-release-ready", // 2/8 = 0.25
+          ]);
+          assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
+
+          await page.getByTestId("pv-donut-sort").selectOption("recent");
+          assert.deepEqual(await orderIds(), [
+            "pv-donut-promise-chat-solid", // 22:00Z
+            "pv-donut-promise-ui-complete", // 20:10Z
+            "pv-donut-promise-release-ready", // 18:00Z
+          ]);
+          assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
+
+          await page.getByTestId("pv-donut-sort").selectOption("working");
+          assert.deepEqual(await orderIds(), [
+            "pv-donut-promise-chat-solid", // 2 working
+            "pv-donut-promise-ui-complete", // 1 working
+            "pv-donut-promise-release-ready", // 0 working
+          ]);
+          assert.equal(await page.getByTestId("pv-donut-promise-ui-complete").getAttribute("aria-current"), "true");
+
+          // Keyboard switch row via Enter
+          await page.getByTestId("pv-donut-promise-release-ready").focus();
+          const hasFocusOutline = await page.evaluate(() => {
+            const ae = document.activeElement;
+            if (!ae) return false;
+            const cs = getComputedStyle(ae);
+            return cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) >= 1;
+          });
+          check(hasFocusOutline, `${tag}: focused promise row must have visible focus outline`);
+          await page.keyboard.press("Enter");
+          assert.match(await page.getByTestId("pv-donut-center").innerText(), /2 of 8/);
+          assert.equal(await page.getByTestId("pv-donut-promise-release-ready").getAttribute("aria-current"), "true");
+        }
+
+        await context.close();
+      }
+    }
+
+    // B. 12 promises: list scrolls inside its own area, page doesn't grow, ring doesn't shrink
+    for (const vp of [{ width: 1920, height: 1080 }, { width: 2560, height: 1440 }]) {
+      const tag = `12p ${vp.width}x${vp.height} dark`;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: vp, colorScheme: "dark" },
+        initScript: makeInitScript(`
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
+        `),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: twelvePayload })),
+        url,
+      });
+      await page.getByTestId("pv-donut-promises").waitFor({ state: "visible", timeout: 20_000 });
+      await page.evaluate(() => document.fonts?.ready);
+      await page.waitForTimeout(150);
+
+      if (shotsRoot) {
+        await page.screenshot({ path: path.join(shotsRoot, `donut-12p-${vp.width}x${vp.height}-dark.png`) });
+      }
+
+      const m = await page.evaluate(() => {
+        const doc = document.documentElement;
+        const sc = document.querySelector("[data-testid='pv-donut-promises-scroll']");
+        const svg = document.querySelector(".pv-donut-svg");
+        const nav = document.querySelector("[data-testid='pv-donut-promises']");
+        const rows = document.querySelectorAll(".pv-promise-nav-row");
+        return {
+          rowCount: rows.length,
+          pageOverflowY: doc.scrollHeight - doc.clientHeight,
+          scrollOverflowY: sc ? sc.scrollHeight - sc.clientHeight : 0,
+          svgH: svg ? Math.round(svg.getBoundingClientRect().height) : 0,
+          navBottom: nav ? Math.round(nav.getBoundingClientRect().bottom) : 9999,
+          vpH: window.innerHeight,
+        };
+      });
+
+      check(m.rowCount === 12, `${tag}: expected 12 rows, got ${m.rowCount}`);
+      check(m.pageOverflowY <= 2, `${tag}: page grew vertically (overflow=${m.pageOverflowY})`);
+      check(m.navBottom <= m.vpH + 1, `${tag}: promise list extends past viewport bottom (${m.navBottom} > ${m.vpH})`);
+      if (vp.width === 1920) {
+        check(m.scrollOverflowY > 10, `${tag}: expected internal scroll for 12 promises at 1920x1080 (overflow=${m.scrollOverflowY})`);
+      }
+      const baseSvgH = ringHeightsByVp.get(`${vp.width}x${vp.height}`) ?? 0;
+      check(m.svgH >= baseSvgH - 2, `${tag}: ring shrank with 12 promises (${m.svgH} < ${baseSvgH})`);
+      await context.close();
+    }
+
+    // C. 1 promise: no list, no Others bar, ring centered in left column
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: singlePayload })),
+        url,
+      });
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.evaluate(() => document.fonts?.ready);
+      await page.waitForTimeout(150);
+      const m = await page.evaluate(() => {
+        const left = document.querySelector(".pv-donut-left")?.getBoundingClientRect();
+        const box = document.querySelector(".pv-donut-box")?.getBoundingClientRect();
+        return {
+          promisesCount: document.querySelectorAll("[data-testid='pv-donut-promises']").length,
+          othersCount: document.querySelectorAll(".pv-others").length,
+          vCenterDelta: left && box ? Math.abs((left.top + left.bottom) / 2 - (box.top + box.bottom) / 2) : 999,
+        };
+      });
+      check(m.promisesCount === 0, "1p: promise list must not render");
+      check(m.othersCount === 0, "1p: Other promises must not render");
+      check(m.vCenterDelta <= 20, `1p: ring should be vertically centered (delta=${m.vCenterDelta.toFixed(1)}px)`);
+      await context.close();
+    }
+
+    // D. Short (1280x620) & narrow (640x900) windows hide promise list and keep Other promises strip
+    for (const vp of [{ width: 1280, height: 620 }, { width: 640, height: 900 }]) {
+      const tag = `fallback ${vp.width}x${vp.height}`;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: vp, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
+        url,
+      });
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(100);
+      const m = await page.evaluate(() => {
+        const nav = document.querySelector("[data-testid='pv-donut-promises']");
+        const others = document.querySelector(".pv-others");
+        return {
+          navDisplay: nav ? getComputedStyle(nav).display : "none",
+          othersDisplay: others ? getComputedStyle(others).display : "none",
+        };
+      });
+      check(m.navDisplay === "none", `${tag}: promise list should be hidden (got ${m.navDisplay})`);
+      check(m.othersDisplay !== "none", `${tag}: Other promises bar should be visible (got ${m.othersDisplay})`);
+      await context.close();
+    }
+
+    // E. Phone 390x844 dark & light: scrolls ring + list + other promises together, no horizontal overflow
+    for (const theme of ["dark", "light"]) {
+      const tag = `phone 390x844 ${theme}`;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme },
+        initScript: makeInitScript(`localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
+        url: `${baseUrl}/?team=vibesquad`,
+      });
+      const tlTab = page.locator("#shell-v2-phone-tab-timeline");
+      await tlTab.waitFor({ state: "visible", timeout: 20_000 });
+      await tlTab.tap();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(150);
+      const m = await page.evaluate(() => {
+        const sc = document.querySelector("[data-testid='pv-phone-donut-scroll']");
+        const others = document.querySelector(".pv-others");
+        const nav = document.querySelector("[data-testid='pv-donut-promises']");
+        return {
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          scrollOverflowX: sc ? sc.scrollWidth - sc.clientWidth : 0,
+          othersVisible: Boolean(others && getComputedStyle(others).display !== "none"),
+          navHidden: !nav || getComputedStyle(nav).display === "none",
+        };
+      });
+      check(m.overflowX <= 2, `${tag}: page horizontal overflow=${m.overflowX}`);
+      check(m.scrollOverflowX <= 2, `${tag}: phone scroll horizontal overflow=${m.scrollOverflowX}`);
+      check(m.othersVisible, `${tag}: Other promises should stay visible on phone`);
+      check(m.navHidden, `${tag}: desktop promise list should be hidden on phone`);
+      await context.close();
+    }
+
+    // F. Non-16:9 preview image (4:3) hugs picture without black band or cropping
+    {
+      const svg4x3 = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#4f46e5"/><text x="400" y="300" fill="#fff" font-size="48" text-anchor="middle">4:3</text></svg>`;
+      const customPayload = {
+        promises: [
+          {
+            ...threePayload.promises[0],
+            parts: [
+              {
+                ...threePayload.promises[0].parts[0],
+                id: "four-three",
+                image: "/ui/promise/ratio-4x3.svg",
+                ready: false,
+                working: [{ agentId: "w1", title: "Worker" }],
+              },
+              ...threePayload.promises[0].parts.slice(1),
+            ],
+          },
+          threePayload.promises[1],
+        ],
+      };
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        routeHandlers: [
+          ["**/ui/promise/ratio-4x3.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: svg4x3 })],
+          ...makeRoutes((r) => r.fulfill({ json: customPayload })),
+        ],
+        url,
+      });
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector(".pv-donut-detail-col .pv-thumb-lg img:not(.pv-worker-sprite)");
+        return img && img.complete && img.naturalWidth === 800;
+      });
+      await page.waitForTimeout(100);
+      const m = await page.evaluate(() => {
+        const thumb = document.querySelector(".pv-donut-detail-col .pv-thumb-lg");
+        const img = thumb?.querySelector("img:not(.pv-worker-sprite)");
+        const tRect = thumb?.getBoundingClientRect();
+        const iRect = img?.getBoundingClientRect();
+        const tBg = thumb ? getComputedStyle(thumb).backgroundColor : "";
+        return {
+          thumbRatio: tRect ? tRect.width / tRect.height : 0,
+          imgRatio: iRect ? iRect.width / iRect.height : 0,
+          natRatio: img ? img.naturalWidth / img.naturalHeight : 0,
+          fit: img ? getComputedStyle(img).objectFit : "",
+          tBg,
+        };
+      });
+      check(m.fit === "contain", `4:3 preview must use object-fit: contain (got ${m.fit})`);
+      check(Math.abs(m.thumbRatio - m.natRatio) < 0.08, `4:3 preview frame ratio (${m.thumbRatio.toFixed(2)}) should match picture (${m.natRatio.toFixed(2)})`);
+      check(m.tBg !== "rgb(7, 4, 15)", `4:3 preview background must not be pitch-black well (got ${m.tBg})`);
+      await context.close();
+    }
+
+    assert.deepEqual(failures, [], `Donut promise nav checks failed:\n${failures.join("\n")}`);
   });
 });
