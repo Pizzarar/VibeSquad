@@ -327,7 +327,7 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
     for (const [key, value] of Object.entries(fields)) assert.equal(item[key], value);
   }
   const response = await post("prune", { items: [take, other, take] });
-  assert.deepEqual(await response.json(), { ok: true, prunedCount: 2, reclaimedBytes: bytes.length + 3 });
+  assert.deepEqual(await response.json(), { ok: true, prunedCount: 2, trashedBytes: bytes.length + 3 });
   assert.equal(existsSync(target) || existsSync(draft), false);
   entry.pruned = true;
   assert.deepEqual(json(file), data);
@@ -336,13 +336,13 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
   assert.ok(items.every((item) => item.pruned && item.size === 0));
   const item = items.find((item) => item.path === take.path);
   assert.deepEqual([item.takeLabel, item.layer, item.anchorRef, item.verdict, item.pinned], ["Rain", "sky", "a1", "PASS", false]);
-  assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, trashedBytes: 0 });
   const missingLane = { source: "generated", path: "no-such-lane/no-such-unit/r1/a.png" };
   const missingUnit = { source: "generated", path: "lane/no-such-unit/r1/a.png" };
-  assert.deepEqual(await (await post("prune", { items: [missingLane, missingUnit] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  assert.deepEqual(await (await post("prune", { items: [missingLane, missingUnit] })).json(), { ok: true, prunedCount: 0, trashedBytes: 0 });
   const live = { source: "generated", path: "lane/unit/r1/b.png" };
   put(join(generated, live.path));
-  assert.deepEqual(await (await post("prune", { items: [missingUnit, live] })).json(), { ok: true, prunedCount: 1, reclaimedBytes: bytes.length });
+  assert.deepEqual(await (await post("prune", { items: [missingUnit, live] })).json(), { ok: true, prunedCount: 1, trashedBytes: bytes.length });
   symlinkSync(join(generated, "lane/unit"), join(generated, "lane/sym-unit"), "dir");
   assert.equal((await post("prune", { items: [{ source: "generated", path: "lane/sym-unit/r1/a.png" }] })).status, 400);
 });

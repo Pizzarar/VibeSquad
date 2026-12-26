@@ -32,6 +32,7 @@ const defaultFsOps = {
   fsyncDirAsync,
   commitJson,
   withFileLock,
+  warn: (msg) => console.warn(msg),
 };
 let fsOps = defaultFsOps;
 
@@ -302,7 +303,7 @@ function ensureTrashGitignore(trashPath) {
       opened = openFile(trashPath, TRASH_GITIGNORE);
       if (opened && opened.stat.size === expectedBytes.length) {
         const current = readFileSync(opened.fd);
-        if (current.equals(expectedBytes)) return;
+        if (current.equals(expectedBytes)) return "ok";
       }
     } catch (error) {
       if (error?.code !== "ENOENT") throw error;
@@ -314,6 +315,7 @@ function ensureTrashGitignore(trashPath) {
   let fd;
   let fdClosed = false;
   let committed = false;
+  let wasReset = Boolean(existing);
   try {
     fd = openSync(
       tmp,
@@ -330,9 +332,11 @@ function ensureTrashGitignore(trashPath) {
       if (!st?.isFile()) {
         failTrash(403, "Trash ignore file is a symlink or invalid.");
       }
+      wasReset = true;
     }
     fsOps.renameSync(tmp, target);
     committed = true;
+    return wasReset ? "reset" : "created";
   } finally {
     if (fd !== undefined && !fdClosed) {
       try { closeSync(fd); } catch { /* best effort */ }
@@ -343,12 +347,13 @@ function ensureTrashGitignore(trashPath) {
   }
 }
 
-function ensureTrashDir(root, create = false) {
+function ensureTrashDir(root, create = false, { onNote } = {}) {
   if (realpathSync(root) !== root) {
     failTrash(403, "Root is redirected.");
   }
   const trashPath = join(root, TRASH_DIR_NAME);
   const existing = lstatSync(trashPath, { throwIfNoEntry: false });
+  const trashExisted = Boolean(existing);
   if (!existing) {
     if (!create) return null;
     try {
@@ -366,7 +371,16 @@ function ensureTrashDir(root, create = false) {
     failTrash(403, "Trash folder escapes root.");
   }
   if (create) {
-    ensureTrashGitignore(trashPath);
+    const gitignoreState = ensureTrashGitignore(trashPath);
+    const note = gitignoreState === "reset"
+      ? 'Reset .trash/.gitignore because its contents did not match "*".'
+      : gitignoreState === "created" && trashExisted
+        ? "Recreated missing .trash/.gitignore to keep trashed files ignored."
+        : null;
+    if (note) {
+      fsOps.warn?.(`[darkroom-trash] ${note}`);
+      onNote?.(note);
+    }
   }
   return trashPath;
 }
@@ -380,8 +394,8 @@ function assertTrashLockSafe(trashDir) {
   }
 }
 
-async function withTrashLock(root, fn, { create = false } = {}) {
-  const trashDir = ensureTrashDir(root, create);
+async function withTrashLock(root, fn, { create = false, onNote } = {}) {
+  const trashDir = ensureTrashDir(root, create, { onNote });
   if (!trashDir) return fn(null);
   assertTrashLockSafe(trashDir);
   try {
@@ -575,12 +589,13 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
     if (!tmpStat.isFile() || tmpStat.size !== expectedStat.size || pos !== expectedStat.size) {
       failTrash(403, "Source file changed during move.");
     }
-    // Verify the fsynced temp file on disk matches the expected sha256 before linking it into place.
-    const { sha256: diskSha256, bytes: diskBytes } = await hashOpenedFileAsync(tmpFd);
+    // Re-hash the fsynced temp file via its fd before linking it into place
+    // (catches write/copy corruption; buffered read may be served from the page cache).
+    const { sha256: tempSha256, bytes: tempBytes } = await hashOpenedFileAsync(tmpFd);
     if (
-      diskBytes !== expectedStat.size
-      || diskSha256 !== streamSha256
-      || (expectedSha256 && diskSha256 !== expectedSha256)
+      tempBytes !== expectedStat.size
+      || tempSha256 !== streamSha256
+      || (expectedSha256 && tempSha256 !== expectedSha256)
     ) {
       failTrash(403, "Copied file failed integrity check.");
     }
@@ -592,7 +607,7 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
       failTrash(403, "Source file changed during move.");
     }
 
-    // Strictly synchronous from here through source unlink (no await between rechecks and unlink).
+    // Strictly synchronous through destination link (no await between rechecks and link).
     verifySource?.();
     const curSrcBeforeLink = lstatSync(srcPath, { throwIfNoEntry: false });
     if (!isSameFileIdentity(curSrcBeforeLink, expectedStat)) {
@@ -613,6 +628,15 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
       throw error;
     }
 
+    // Sync the destination directory before removing the source so power loss
+    // cannot lose the moved file between the two steps.
+    await fsOps.fsyncDirAsync(destDir);
+
+    // Recheck source after directory sync, then unlink synchronously.
+    const srcFstatAfterSync = await fstatAsync(srcFd);
+    if (!isSameFstatIdentity(srcFstatAfterSync, expectedStat)) {
+      failTrash(403, "Source file changed during move.");
+    }
     verifySource?.();
     const curSrc = lstatSync(srcPath, { throwIfNoEntry: false });
     if (!isSameFileIdentity(curSrc, expectedStat)) {
@@ -640,10 +664,7 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
   try {
     await fsOps.fsyncDirAsync(destDir);
   } catch {
-    if (srcUnlinked) {
-      failTrash(500, "Could not finish syncing moved file; current state is unknown.", { stateUnknown: true });
-    }
-    failTrash(500, "Could not finish moving file; current state is unknown.", { stateUnknown: true });
+    failTrash(500, "Could not finish syncing moved file; current state is unknown.", { stateUnknown: true });
   }
 }
 
@@ -691,7 +712,7 @@ async function moveFileNoOverwriteAsync(srcPath, destPath, expectedStat, {
     return;
   }
   // Cross-device or non-hardlinkable filesystem fallback: copy to temp in dest dir,
-  // fsync, verify sha256, linkSync (never overwrites), recheck source synchronously, unlink source.
+  // fsync, re-hash temp fd, linkSync (never overwrites), fsync dest dir, recheck source synchronously, unlink source.
   const opened = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const fstat = await fstatAsync(opened);
@@ -809,7 +830,7 @@ function unlinkEntryContents(entryDir, payloadName) {
  * with durably committed `meta.json` written BEFORE the payload move.
  * Used by both `/__vibesquad/darkroom/trash` and `pruneAssets`.
  */
-export async function moveToTrashEntry(root, relPath, { source, expectedStat } = {}) {
+export async function moveToTrashEntry(root, relPath, { source, expectedStat, onNote } = {}) {
   validateSource(source);
   // Preflight confinement before creating .trash/ or .gitignore so rejected paths leave no trace.
   const preflight = assertConfinedMediaPath(root, relPath, { source, mustExist: true });
@@ -916,7 +937,7 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
       }
       throw error;
     }
-  }, { create: true });
+  }, { create: true, onNote });
 }
 
 /**
@@ -1213,12 +1234,12 @@ export function listTrashEntries({ home = darkroomHome(), cwd, project, source }
   return { ok: true, items, totalBytes, count: items.length, ...(unreadable.length ? { unreadable } : {}) };
 }
 
-export async function moveToTrash({ home = darkroomHome(), cwd, project, source, path }) {
+export async function moveToTrash({ home = darkroomHome(), cwd, project, source, path, onNote }) {
   if (!safeProject(project)) failTrash(400, "Invalid project.");
   const root = requireRoot(home, cwd, project, source);
   const gen = source === "generated" ? generatedUnitParts(path) : null;
   if (!gen) {
-    return moveToTrashEntry(root, path, { source });
+    return moveToTrashEntry(root, path, { source, onNote });
   }
   return withUnitManifestLock(root, gen.dir, async (locked) => {
     let staged;
@@ -1232,7 +1253,7 @@ export async function moveToTrash({ home = darkroomHome(), cwd, project, source,
     }
     let meta;
     try {
-      meta = await moveToTrashEntry(root, path, { source });
+      meta = await moveToTrashEntry(root, path, { source, onNote });
       if (staged) {
         fsOps.commitJson(staged);
         staged = undefined;
@@ -1553,17 +1574,24 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
     if (c.error) return fail(c.status ?? 400, c.error);
 
     if (action === "trash") {
+      const warnings = [];
+      const onNote = (note) => {
+        if (!warnings.includes(note)) warnings.push(note);
+      };
       if (Array.isArray(body.items)) {
         if (body.items.length === 0 || body.items.length > MAX_BATCH_ITEMS) {
           return fail(400, "Invalid items list.");
         }
-        // Preflight every item and collect generated unit locks in sorted order.
+        // Preflight every item, drop duplicate paths, and collect generated unit locks in sorted order.
         const prepared = [];
+        const seen = new Set();
         const lockMap = new Map();
         for (const item of body.items) {
           if (!item || typeof item !== "object") return fail(400, "Invalid item.");
           const root = requireRoot(vibesquadHome, c.cwd, body.project, item.source);
-          assertConfinedMediaPath(root, item.path, { source: item.source, mustExist: true });
+          const check = assertConfinedMediaPath(root, item.path, { source: item.source, mustExist: true });
+          if (seen.has(check.fullPath)) continue;
+          seen.add(check.fullPath);
           const gen = item.source === "generated" ? generatedUnitParts(item.path) : null;
           if (gen) {
             const key = `${root}\0${gen.dir}`;
@@ -1611,6 +1639,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
               const meta = await moveToTrashEntry(entry.root, entry.path, {
                 source: entry.source,
                 expectedStat: entry.stat,
+                onNote,
               });
               moved.push({ root: entry.root, meta });
             }
@@ -1644,7 +1673,13 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
           }
         }, { optional: true });
         const totalBytes = items.reduce((sum, item) => sum + item.bytes, 0);
-        return sendJson(res, 200, { ok: true, items, count: items.length, totalBytes });
+        return sendJson(res, 200, {
+          ok: true,
+          items,
+          count: items.length,
+          totalBytes,
+          ...(warnings.length ? { warnings } : {}),
+        });
       }
       mutationStarted = true;
       const item = await moveToTrash({
@@ -1653,8 +1688,9 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
         project: body.project,
         source: body.source,
         path: body.path,
+        onNote,
       });
-      return sendJson(res, 200, { ok: true, item });
+      return sendJson(res, 200, { ok: true, item, ...(warnings.length ? { warnings } : {}) });
     }
 
     if (action === "restore") {

@@ -424,7 +424,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
           }
           if (url.pathname === "/__vibesquad/darkroom/prune" && req.method() === "POST") {
             const body = req.postDataJSON();
-            return route.fulfill({ json: { ok: true, prunedCount: body.items?.length ?? 1, reclaimedBytes: 2048 } });
+            return route.fulfill({ json: { ok: true, prunedCount: body.items?.length ?? 1, trashedBytes: 2048 } });
           }
           if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
           if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
@@ -1821,19 +1821,19 @@ test("Darkroom items 1 & 5: Checking Trash, failed-load Restore lookup, reload a
           if (url.pathname === "/__vibesquad/darkroom/prune" && req.method() === "POST") {
             const body = req.postDataJSON();
             const items = body.items ?? [];
-            let reclaimedBytes = 0;
+            let trashedBytes = 0;
             for (const entry of items) {
               const target = generatedItems.find((g) => g.path === entry.path);
               if (target) {
                 target.pruned = true;
-                reclaimedBytes += target.size || 512;
+                trashedBytes += target.size || 512;
               }
               trashItems = [
                 { id: `trash-pruned-${entry.path.split("/").pop()}`, originalRelPath: entry.path, source: entry.source, sha256: "3".repeat(64), bytes: 512, deletedAt: new Date().toISOString() },
                 ...trashItems,
               ];
             }
-            return route.fulfill({ json: { ok: true, reclaimedBytes } });
+            return route.fulfill({ json: { ok: true, trashedBytes } });
           }
           if (url.pathname === "/__vibesquad/darkroom/restore" && req.method() === "POST") {
             const body = req.postDataJSON();

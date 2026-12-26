@@ -923,7 +923,7 @@ async function pruneAssets(home, { project, items }) {
     const staged = [];
     const committed = [];
     const trashed = [];
-    let reclaimedBytes = 0;
+    let trashedBytes = 0;
     try {
       for (const [dir, { root, manifest, prevData, changed }] of units) {
         if (changed) {
@@ -939,7 +939,7 @@ async function pruneAssets(home, { project, items }) {
         );
         const entry = await moveToTrashEntry(root, path, { source, expectedStat: stat });
         trashed.push({ root, id: entry.id, source });
-        reclaimedBytes += entry.bytes;
+        trashedBytes += entry.bytes;
       }
       while (staged.length) {
         const item = staged.pop();
@@ -969,7 +969,7 @@ async function pruneAssets(home, { project, items }) {
     } finally {
       for (const { tmp } of staged) discardTemp(tmp);
     }
-    return { ok: true, prunedCount: files.size, reclaimedBytes };
+    return { ok: true, prunedCount: files.size, trashedBytes };
   }, { optional: true });
 }
 
