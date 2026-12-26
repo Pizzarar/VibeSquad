@@ -53,7 +53,17 @@ const {
   formatInlineDigest,
   reviewMediumCardRequestId,
 } = await import("../server/hooks/agent-duties.ts");
-const { attestedVerdict, entryVerdict, latestRecordedVerdict, recordedVerdictsForTip } = await import("../server/verdict.mjs");
+const {
+  attestedVerdict,
+  classifyVerdict,
+  digestVerdictText,
+  entryVerdict,
+  evaluateVerdictGate,
+  latestRecordedVerdict,
+  recordedVerdictsForTip,
+  reviewVerdict,
+  runnerRecordVerdict,
+} = await import("../server/verdict.mjs");
 const { clearUsageCache, getUsage } = await import("../server/providers-catalog.mjs");
 const { buildReturnDigest } = await import("../server/return-digest.mjs");
 
@@ -875,4 +885,316 @@ test("L1: sweep paths file one Mediums card and replay creates no duplicate (liv
   }
   const afterOld2 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums");
   assert.equal(afterOld2.length, cardsBeforeOld + 1, "old/silent sweep replay must not create a second card");
+});
+
+// --- Bug815 P1/L1/L2: inline turn_ended must not record PASS or file a card on CONTINUE: ---
+
+test("Bug815 P1/L1/L2: inline turn_ended refuses PASS+CONTINUE (wakes lead, no card), keeps normal PASS and FAIL+CONTINUE", async () => {
+  const passContTip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+  const passOkTip = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+  const failContTip = "ccccccccccccccccccccccccccccccccccccccc3";
+  const multiMsgTip = "ddddddddddddddddddddddddddddddddddddddd4";
+
+  // 1) PASS then CONTINUE: -> no PASS recorded, no Mediums card, log says unfinished, lead is woken.
+  clearTeamLog();
+  const cardsBefore1 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const passContId = "rn-rev-inline-pass-cont";
+  const passContText = [
+    `PASS 0/1/0 ${passContTip}`,
+    "",
+    "Findings:",
+    "- M1 [state] server/foo.mjs:10 needs cleanup",
+    "",
+    "CONTINUE: run the tests",
+  ].join("\n");
+  const f1 = makeFakeBackend({
+    reviewerId: passContId,
+    reviewerText: passContText,
+    reviewerLabels: { "vs.review-branch": "bug-inline-pass-cont", "vs.review-tip": passContTip },
+  });
+  const host1 = await createRunnerHookHost(f1.backend, {
+    startWatcher: false,
+    pollMs: 20,
+    deps: { debounceMs: 20, leadWakeCooldownMs: 0 },
+    log: () => {},
+  });
+  try {
+    host1.scanLogs(true);
+    await host1.emit("agent.turn_ended", {
+      agent: await f1.backend.getAgent(passContId),
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+    host1.scanLogs(false);
+    await waitFor(() => f1.sends.length > 0, 3000, "lead wake for unfinished PASS+CONTINUE review");
+  } finally {
+    host1.dispose();
+  }
+  const log1 = readTeamLog();
+  const done1 = log1.find((e) => e.type === "done" && e.agent === passContId);
+  assert.ok(done1, "inline turn_ended still logs a done entry for PASS+CONTINUE");
+  assert.match(done1.text, /^NO-VERDICT: unfinished review \(CONTINUE: run the tests\)/, `log must say unfinished: ${done1.text}`);
+  assert.equal(done1.verdict, undefined, "PASS+CONTINUE must NOT record a verdict");
+  assert.equal(entryVerdict(done1), null, "entryVerdict must be null for PASS+CONTINUE");
+  assert.deepEqual(recordedVerdictsForTip(log1, passContTip), [], "recordedVerdictsForTip must not count PASS+CONTINUE");
+  assert.equal(latestRecordedVerdict(log1, passContTip), null, "latestRecordedVerdict must not count PASS+CONTINUE");
+  assert.equal(
+    readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length,
+    cardsBefore1,
+    "PASS+CONTINUE must NOT file a Mediums card",
+  );
+  assert.match(f1.sends[0].text, /unfinished review \(CONTINUE: run the tests\)/, `lead wake must report unfinished review: ${f1.sends[0].text}`);
+
+  // 2) Normal PASS (no CONTINUE:) -> still recorded and still files 1 Mediums card.
+  clearTeamLog();
+  const cardsBefore2 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const passOkId = "rn-rev-inline-pass-ok";
+  const passOkText = [
+    `PASS 0/1/0 ${passOkTip}`,
+    "",
+    "Findings:",
+    "- M1 [state] server/bar.mjs:20 add regression test",
+  ].join("\n");
+  const f2 = makeFakeBackend({
+    reviewerId: passOkId,
+    reviewerText: passOkText,
+    reviewerLabels: { "vs.review-branch": "bug-inline-pass-ok", "vs.review-tip": passOkTip },
+  });
+  const host2 = await createRunnerHookHost(f2.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host2.emit("agent.turn_ended", {
+      agent: await f2.backend.getAgent(passOkId),
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+  } finally {
+    host2.dispose();
+  }
+  const log2 = readTeamLog();
+  const done2 = log2.find((e) => e.type === "done" && e.agent === passOkId);
+  assert.ok(done2, "normal PASS writes a done entry");
+  assert.equal(entryVerdict(done2)?.verdict, "PASS", "normal PASS verdict is still recorded");
+  assert.equal(recordedVerdictsForTip(log2, passOkTip).length, 1, "normal PASS is counted by recordedVerdictsForTip");
+  assert.equal(
+    readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length,
+    cardsBefore2 + 1,
+    "normal PASS with Medium still files 1 card",
+  );
+
+  // 3) FAIL then CONTINUE: -> FAIL is still recorded, no Mediums card.
+  clearTeamLog();
+  const cardsBefore3 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const failContId = "rn-rev-inline-fail-cont";
+  const failContText = [
+    `FAIL 1/1/0 ${failContTip}`,
+    "",
+    "Findings:",
+    "- H1 [auth] server/auth.mjs:42 missing check",
+    "- M1 [state] server/auth.mjs:60 stale cache",
+    "",
+    "CONTINUE: finish remaining files",
+  ].join("\n");
+  const f3 = makeFakeBackend({
+    reviewerId: failContId,
+    reviewerText: failContText,
+    reviewerLabels: { "vs.review-branch": "bug-inline-fail-cont", "vs.review-tip": failContTip },
+  });
+  const host3 = await createRunnerHookHost(f3.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host3.emit("agent.turn_ended", {
+      agent: await f3.backend.getAgent(failContId),
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+  } finally {
+    host3.dispose();
+  }
+  const log3 = readTeamLog();
+  const done3 = log3.find((e) => e.type === "done" && e.agent === failContId);
+  assert.ok(done3, "FAIL+CONTINUE writes a done entry");
+  assert.equal(entryVerdict(done3)?.verdict, "FAIL", "FAIL+CONTINUE must still record FAIL");
+  assert.equal(recordedVerdictsForTip(log3, failContTip).length, 1, "FAIL+CONTINUE is counted by recordedVerdictsForTip");
+  assert.equal(
+    readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length,
+    cardsBefore3,
+    "FAIL+CONTINUE must not file a Mediums card",
+  );
+
+  // 4) Multi-message turn: PASS in message 1, CONTINUE: in message 2 -> no PASS recorded, no card.
+  clearTeamLog();
+  const multiId = "rn-rev-inline-multi-cont";
+  const f4 = makeFakeBackend({
+    reviewerId: multiId,
+    reviewerText: `PASS 0/1/0 ${multiMsgTip}\n\nFindings:\n- M1 [ui] src/x.tsx:5 align badge`,
+    reviewerLabels: { "vs.review-branch": "bug-inline-multi-cont", "vs.review-tip": multiMsgTip },
+  });
+  f4.push(multiId, { type: "assistant_message", text: "CONTINUE: check mobile viewport" }, { turnEnd: true });
+  const host4 = await createRunnerHookHost(f4.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host4.emit("agent.turn_ended", {
+      agent: await f4.backend.getAgent(multiId),
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+  } finally {
+    host4.dispose();
+  }
+  const log4 = readTeamLog();
+  const done4 = log4.find((e) => e.type === "done" && e.agent === multiId);
+  assert.ok(done4, "multi-message PASS+CONTINUE writes done entry");
+  assert.match(done4.text, /^NO-VERDICT: unfinished review \(CONTINUE: check mobile viewport\)/);
+  assert.deepEqual(recordedVerdictsForTip(log4, multiMsgTip), []);
+  assert.equal(
+    readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length,
+    cardsBefore3,
+    "multi-message PASS+CONTINUE must NOT file a card",
+  );
+});
+
+test("Bug815 P1: direct verdict readers (evaluateVerdictGate, runnerRecordVerdict, reviewVerdict, digestVerdictText, classifyVerdict) refuse PASS+CONTINUE and keep FAIL+CONTINUE", () => {
+  const tip = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5";
+  const agent = {
+    id: "rn-rev-direct",
+    profile: "Review",
+    labels: { role: "worker", profile: "Review", "vs.review-branch": "bug-direct", "vs.review-tip": tip },
+  };
+  const passCont = `PASS 0/1/0 ${tip}\n\nFindings:\n- M1 [state] server/a.mjs:10 issue\n\nCONTINUE: finish suite`;
+  const failCont = `FAIL 1/0/0 ${tip}\n\nFindings:\n- H1 [auth] server/b.mjs:20 bug\n\nCONTINUE: check more`;
+
+  assert.equal(reviewVerdict(passCont), null, "reviewVerdict rejects PASS+CONTINUE");
+  assert.equal(attestedVerdict({ worker: agent, workerText: passCont }), null, "attestedVerdict rejects PASS+CONTINUE");
+  const gatePass = evaluateVerdictGate({ agent, lastMessage: passCont, tip, branch: "bug-direct" });
+  assert.equal(gatePass.ok, false, "vs verdict gate refuses PASS+CONTINUE");
+  assert.match(gatePass.reason, /unfinished review/i);
+  assert.equal(runnerRecordVerdict({ agent, lastMessage: passCont, tip }), null, "runnerRecordVerdict refuses PASS+CONTINUE");
+  const digPass = digestVerdictText({ workerText: passCont, digestText: `PASS 0/1/0 ${tip} ok`, reviewer: true, profile: "Review" });
+  assert.equal(digPass.noVerdict, true);
+  assert.match(digPass.text, /^NO-VERDICT: unfinished review \(CONTINUE: finish suite\)/);
+  const clsPass = classifyVerdict({
+    text: passCont,
+    reviewed: { commit: tip, artifactHash: "a".repeat(64) },
+    current: { commit: tip, artifactHash: "a".repeat(64) },
+    resolve: (s) => (tip.startsWith(s) ? tip : null),
+  });
+  assert.equal(clsPass.status, "unreadable");
+  assert.match(clsPass.reason, /unfinished review/i);
+
+  assert.equal(reviewVerdict(failCont)?.verdict, "FAIL", "reviewVerdict keeps FAIL+CONTINUE");
+  assert.equal(evaluateVerdictGate({ agent, lastMessage: failCont, tip, branch: "bug-direct" }).code, 1, "gate returns FAIL for FAIL+CONTINUE");
+  assert.equal(runnerRecordVerdict({ agent, lastMessage: failCont, tip })?.verdict, "FAIL", "runnerRecordVerdict keeps FAIL+CONTINUE");
+});
+
+test("Bug815 L3: wake cut applies to reviewer done entries without a recorded verdict, not non-reviewer done entries", async () => {
+  // 1) NO-VERDICT untyped-FAIL review with multi-line findings (no verdict field).
+  clearTeamLog();
+  const revId = "rn-rev-l3-noverdict";
+  const f1 = makeFakeBackend({ reviewerId: revId, reviewerText: "VERDICT: FAIL 1/1/0\nH1 server/x.mjs:10 bad" });
+  const host1 = await createRunnerHookHost(f1.backend, {
+    startWatcher: false,
+    deps: { debounceMs: 20, leadWakeCooldownMs: 0 },
+    log: () => {},
+  });
+  try {
+    host1.scanLogs(true);
+    appendLog(
+      "vibesquad",
+      {
+        agent: revId,
+        lane: "bug-chaser",
+        type: "done",
+        text: "NO-VERDICT: untyped FAIL (no PASS|FAIL H/M/L <target> line): VERDICT: FAIL 1/1/0\nH1 [auth] server/x.mjs:10 long finding detail\nM1 [state] server/y.mjs:20 second detail",
+        refs: [revId],
+      },
+      { maxText: REVIEW_FINDINGS_MAX },
+    );
+    host1.scanLogs(false);
+    await waitFor(() => f1.sends.length > 0, 3000, "NO-VERDICT reviewer wake");
+    const wake = f1.sends[0].text;
+    assert.match(wake, /\(2 findings in log\)/, `NO-VERDICT reviewer wake must collapse findings: ${wake}`);
+    assert.ok(!wake.includes("server/x.mjs:10"), `wake must not inline findings: ${wake}`);
+  } finally {
+    host1.dispose();
+  }
+
+  // 2) Non-reviewer done entry with multi-line text keeps all lines and no findings hint.
+  clearTeamLog();
+  const implId = "rn-impl-l3-keep";
+  const f2 = makeFakeBackend({ reviewerId: "rn-rev-l3-unused", reviewerText: "ok" });
+  f2.agents.set(implId, {
+    id: implId,
+    title: "Implement feature",
+    status: "idle",
+    cwd: CWD,
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    archivedAt: null,
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "impl", profile: "Implement" },
+    createdAt: new Date(Date.now() - 30_000).toISOString(),
+  });
+  const host2 = await createRunnerHookHost(f2.backend, {
+    startWatcher: false,
+    deps: { debounceMs: 20, leadWakeCooldownMs: 0 },
+    log: () => {},
+  });
+  try {
+    host2.scanLogs(true);
+    appendLog("vibesquad", {
+      agent: implId,
+      lane: "bug-chaser",
+      type: "done",
+      text: "PASS: Implemented foo\nLine 2: details kept for impl worker.",
+      refs: [implId],
+    });
+    host2.scanLogs(false);
+    await waitFor(() => f2.sends.length > 0, 3000, "non-reviewer done wake");
+    const wake = f2.sends[0].text;
+    assert.ok(wake.includes("Line 2: details kept"), `non-reviewer done wake must keep lines: ${wake}`);
+    assert.ok(!/finding[s]? in log/i.test(wake), `non-reviewer done wake must not say findings in log: ${wake}`);
+  } finally {
+    host2.dispose();
+  }
+
+  // 3) Reviewer done entry with no verdict field and no NO-VERDICT prefix (identified via agent snapshot).
+  clearTeamLog();
+  const revId3 = "rn-rev-l3-snap";
+  const f3 = makeFakeBackend({ reviewerId: revId3, reviewerText: "ok" });
+  const host3 = await createRunnerHookHost(f3.backend, {
+    startWatcher: false,
+    deps: { debounceMs: 20, leadWakeCooldownMs: 0 },
+    log: () => {},
+  });
+  try {
+    host3.scanLogs(true);
+    appendLog(
+      "vibesquad",
+      {
+        agent: revId3,
+        lane: "bug-chaser",
+        type: "done",
+        text: "FAIL: malformed summary\nH1 [bug] server/z.mjs:99 should stay in log only",
+        refs: [revId3],
+      },
+      { maxText: REVIEW_FINDINGS_MAX },
+    );
+    host3.scanLogs(false);
+    await waitFor(() => f3.sends.length > 0, 3000, "reviewer snap wake");
+    const wake = f3.sends[0].text;
+    assert.match(wake, /\(1 finding in log\)/, `reviewer done wake without verdict/NO-VERDICT must still cut: ${wake}`);
+    assert.ok(!wake.includes("server/z.mjs:99"), `wake must not inline findings: ${wake}`);
+  } finally {
+    host3.dispose();
+  }
+});
+
+test("Bug815 L4: extractReviewFindings strips ANSI escapes and control/format chars", () => {
+  const raw = [
+    "Findings:",
+    "- M1 [sec] \x1b[31mred\x1b[0m\u0007\u200b\u202e server/foo.mjs:12 bad escape",
+  ].join("\n");
+  const out = extractReviewFindings(raw);
+  assert.equal(out.length, 1);
+  assert.ok(!out[0].text.includes("\x1b"), `ANSI escape leaked: ${JSON.stringify(out[0].text)}`);
+  assert.ok(!out[0].text.includes("[31m"), `CSI payload leaked: ${JSON.stringify(out[0].text)}`);
+  assert.ok(!/[\p{Cc}\p{Cf}]/u.test(out[0].text), `control/format chars leaked: ${JSON.stringify(out[0].text)}`);
+  assert.ok(out[0].text.includes("red server/foo.mjs:12 bad escape"), `clean text preserved: ${out[0].text}`);
 });
