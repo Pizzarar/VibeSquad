@@ -84,6 +84,7 @@ const {
   RESUME_DEPTH_LABEL,
   CONTEXT_RESUME_MAX_DEPTH,
   CONTEXT_RESUME_PENDING_FILE,
+  CONTEXT_RESUME_PENDING_MAX_AGE_MS,
   MIDRUN_BRIEF_MAX_CHARS,
   formatMidRunResumeBrief,
   unwrapOriginalPrompt,
@@ -892,5 +893,63 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
     assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-c"], undefined);
   } finally {
     hostC.dispose();
+  }
+
+  // Case D: restart BEFORE archive (pending mark exists, worker still unarchived) -> archives worker and spawns exactly one successor even with racing recovery calls.
+  const wD = makeWorker("rn-crash-d", { labels: {} });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-crash-d": mkPending("rn-crash-d") }));
+  const backendD = makeFakeBackend({ agents: [lead, wD] });
+  const hostD = await createRunnerHookHost(backendD, { startWatcher: false });
+  try {
+    await Promise.all([
+      hostD.dispose.recoverPendingContextResumes(),
+      hostD.dispose.recoverPendingContextResumes(),
+    ]);
+    assert.ok(backendD.archived.includes("rn-crash-d"), "recovery must archive unarchived worker");
+    assert.equal(backendD.created.length, 1, "restart before archive must spawn exactly one successor");
+    assert.equal(backendD.created[0].labels[RESPAWN_OF_LABEL], "rn-crash-d");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-d"], undefined);
+  } finally {
+    hostD.dispose();
+  }
+
+  // Case E: corrupt pending file (bad JSON and malformed entry) must not block startup or spawn anything.
+  writeFileSync(pendingPath, "{not valid json!!!");
+  const backendE1 = makeFakeBackend({ agents: [lead] });
+  const hostE1 = await createRunnerHookHost(backendE1, { startWatcher: false });
+  try {
+    await hostE1.dispose.recoverPendingContextResumes();
+    assert.equal(backendE1.created.length, 0, "corrupt JSON must not spawn anything");
+  } finally {
+    hostE1.dispose();
+  }
+
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-bad-1": null,
+    "rn-bad-2": { deadId: "rn-bad-2" }, // missing where/worktreePath/fromProvider/labels/createdAt
+  }));
+  const backendE2 = makeFakeBackend({ agents: [lead] });
+  const hostE2 = await createRunnerHookHost(backendE2, { startWatcher: false });
+  try {
+    await hostE2.dispose.recoverPendingContextResumes();
+    assert.equal(backendE2.created.length, 0, "malformed entries must not spawn anything");
+    assert.deepEqual(JSON.parse(readFileSync(pendingPath, "utf8")), {}, "malformed entries dropped");
+  } finally {
+    hostE2.dispose();
+  }
+
+  // Case F: old/expired pending entry must not block startup or spawn anything, and is cleared.
+  const wF = makeWorker("rn-crash-f", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const stale = { ...mkPending("rn-crash-f"), createdAt: Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 60_000 };
+  writeFileSync(pendingPath, JSON.stringify({ "rn-crash-f": stale }));
+  const backendF = makeFakeBackend({ agents: [lead, wF] });
+  const hostF = await createRunnerHookHost(backendF, { startWatcher: false });
+  try {
+    await hostF.dispose.recoverPendingContextResumes();
+    assert.equal(backendF.created.length, 0, "stale pending entry must not spawn anything");
+    assert.equal(backendF.sent.length, 0, "stale pending entry must not send lead pings");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-f"], undefined, "stale entry cleared");
+  } finally {
+    hostF.dispose();
   }
 });
