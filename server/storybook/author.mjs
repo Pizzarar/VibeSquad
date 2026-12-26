@@ -488,12 +488,46 @@ function readOptionalJsonSafe(wt, rel) {
 
 const CODE_SCAN_EXTS = new Set([".gd", ".tscn", ".py", ".json"]);
 const CODE_SCAN_SKIP_DIRS = new Set([".git", ".godot", "addons"]);
+const OPEN_NOFOLLOW_NONBLOCK =
+  fs.constants.O_RDONLY |
+  (fs.constants.O_NOFOLLOW ?? 0) |
+  (fs.constants.O_NONBLOCK ?? 0) |
+  (fs.constants.O_CLOEXEC ?? 0);
+const CODE_SCAN_CHUNK_BYTES = 256 * 1024;
 export const CODE_SCAN_LIMITS = Object.freeze({
   maxFiles: 2000,
-  maxFileBytes: 1024 * 1024,
-  maxTotalBytes: 20 * 1024 * 1024,
-  maxMs: 1500,
+  maxFileBytes: 8 * 1024 * 1024,
+  maxTotalBytes: 64 * 1024 * 1024,
+  maxMs: 4000,
+  yieldSliceMs: 15,
 });
+
+function isInsideRealRoot(realRoot, candidateReal) {
+  if (candidateReal === realRoot) return true;
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  return candidateReal.startsWith(prefix);
+}
+
+function readBoundedRegularFd(fd, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const want = Math.min(CODE_SCAN_CHUNK_BYTES, maxBytes - total + 1);
+    const buf = Buffer.allocUnsafe(want);
+    const n = fs.readSync(fd, buf, 0, want, null);
+    if (n <= 0) break;
+    total += n;
+    if (total > maxBytes) {
+      return { exceeded: true, buf: null, bytes: maxBytes };
+    }
+    chunks.push(n === buf.length ? buf : buf.subarray(0, n));
+  }
+  return { exceeded: false, buf: total ? Buffer.concat(chunks, total) : Buffer.alloc(0), bytes: total };
+}
+
+function yieldEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 function countTokenInText(text, token) {
   let count = 0;
@@ -511,19 +545,31 @@ function countTokenInText(text, token) {
 }
 
 /**
- * Read-only, symlink-free, bounded search across the review copy's game code/tests/data
- * for an exact quoted token (no shell, no regex).
+ * Read-only, symlink-free, bounded async search across the review copy's game code/tests/data
+ * for an exact quoted token (no shell, no regex). Optionally also scans for a bare `maybeToken`
+ * reported only when no exact matches are found. Yields between slices to avoid stalling the server.
  */
-export function scanCodeReferences(wt, token, {
+export async function scanCodeReferences(wt, token, {
+  maybeToken = "",
   excludeRel = "",
   maxFiles = CODE_SCAN_LIMITS.maxFiles,
   maxFileBytes = CODE_SCAN_LIMITS.maxFileBytes,
   maxTotalBytes = CODE_SCAN_LIMITS.maxTotalBytes,
   maxMs = CODE_SCAN_LIMITS.maxMs,
+  yieldSliceMs = CODE_SCAN_LIMITS.yieldSliceMs,
   now = Date.now,
 } = {}) {
-  const res = { hits: 0, files: [], incomplete: false };
+  const res = {
+    hits: 0,
+    files: [],
+    fileCount: 0,
+    maybeHits: 0,
+    maybeFiles: [],
+    maybeFileCount: 0,
+    incomplete: false,
+  };
   if (typeof token !== "string" || !token) return res;
+  const checkMaybe = typeof maybeToken === "string" && maybeToken.length > 0 && maybeToken !== token;
   let realRoot;
   try {
     realRoot = fs.realpathSync.native(path.resolve(wt));
@@ -532,6 +578,7 @@ export function scanCodeReferences(wt, token, {
     return res;
   }
   const deadline = now() + maxMs;
+  let sliceStart = now();
   let filesScanned = 0;
   let bytesScanned = 0;
   const normExclude = excludeRel.replace(/\\/g, "/");
@@ -544,9 +591,20 @@ export function scanCodeReferences(wt, token, {
     }
     const relDir = stack.pop();
     const absDir = relDir ? path.join(realRoot, relDir) : realRoot;
+    let dirReal;
+    try {
+      dirReal = fs.realpathSync.native(absDir);
+    } catch {
+      res.incomplete = true;
+      continue;
+    }
+    if (!isInsideRealRoot(realRoot, dirReal) || dirReal !== absDir) {
+      res.incomplete = true;
+      continue;
+    }
     let entries;
     try {
-      entries = fs.readdirSync(absDir);
+      entries = fs.readdirSync(dirReal);
     } catch {
       res.incomplete = true;
       continue;
@@ -557,8 +615,16 @@ export function scanCodeReferences(wt, token, {
         res.incomplete = true;
         return res;
       }
+      if (yieldSliceMs >= 0 && now() - sliceStart >= yieldSliceMs) {
+        await yieldEventLoop();
+        sliceStart = now();
+        if (now() > deadline) {
+          res.incomplete = true;
+          return res;
+        }
+      }
       const rel = relDir ? `${relDir}/${name}` : name;
-      const abs = path.join(realRoot, rel);
+      const abs = path.join(dirReal, name);
       let lst;
       try {
         lst = fs.lstatSync(abs);
@@ -583,41 +649,97 @@ export function scanCodeReferences(wt, token, {
         res.incomplete = true;
         continue;
       }
-      filesScanned++;
-      bytesScanned += lst.size;
-      let text;
+      const remainingBudget = Math.min(maxFileBytes, maxTotalBytes - bytesScanned);
+      let fd = null;
+      let readOut = null;
       try {
-        text = fs.readFileSync(abs, "utf8");
+        fd = fs.openSync(abs, OPEN_NOFOLLOW_NONBLOCK);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+          // Swapped to non-regular file (FIFO, dir, device, etc.) between lstat and open.
+          res.incomplete = true;
+          continue;
+        }
+        if (st.size > maxFileBytes || st.size > remainingBudget) {
+          res.incomplete = true;
+          continue;
+        }
+        readOut = readBoundedRegularFd(fd, remainingBudget);
       } catch {
         res.incomplete = true;
         continue;
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
       }
+      if (readOut.exceeded) {
+        res.incomplete = true;
+        continue;
+      }
+      filesScanned++;
+      bytesScanned += readOut.bytes;
+      const text = readOut.buf.toString("utf8");
       const n = countTokenInText(text, token);
       if (n > 0) {
         res.hits += n;
+        res.fileCount++;
         if (res.files.length < 20) res.files.push(rel);
+      }
+      if (checkMaybe) {
+        const m = countTokenInText(text, maybeToken);
+        if (m > 0) {
+          res.maybeHits += m;
+          res.maybeFileCount++;
+          if (res.maybeFiles.length < 20) res.maybeFiles.push(rel);
+        }
       }
     }
   }
   return res;
 }
 
+function formatCodeRefFiles(files, totalFileCount) {
+  if (!Array.isArray(files) || files.length === 0) return "";
+  const shown = files.slice(0, 2).map((f) => path.posix.basename(String(f).replace(/\\/g, "/")));
+  const total = Math.max(files.length, Number.isFinite(totalFileCount) ? totalFileCount : 0);
+  const more = total - shown.length;
+  return more > 0 ? `${shown.join(", ")} and ${more} more` : shown.join(", ");
+}
+
 function codeRefFields(scan) {
-  if (!scan || (scan.hits === 0 && !scan.incomplete)) return {};
-  const placeWord = scan.hits === 1 ? "place" : "places";
-  let warning;
-  if (scan.hits > 0 && scan.incomplete) {
-    warning = `Heads up: also mentioned in ${scan.hits} other ${placeWord} in game files (couldn't check everything).`;
-  } else if (scan.hits > 0) {
-    warning = `Heads up: also mentioned in ${scan.hits} other ${placeWord} in game files.`;
-  } else {
-    warning = "Note: couldn't check everything for other mentions in game files.";
+  const hasExact = Boolean(scan && scan.hits > 0);
+  const hasMaybeOnly = Boolean(scan && !hasExact && scan.maybeHits > 0);
+  if (!scan || (!hasExact && !hasMaybeOnly && !scan.incomplete)) return {};
+  if (hasExact) {
+    const placeWord = scan.hits === 1 ? "place" : "places";
+    const fileList = formatCodeRefFiles(scan.files, scan.fileCount);
+    const fileSuffix = fileList ? `: ${fileList}` : "";
+    const incompleteSuffix = scan.incomplete ? " (couldn't check everything)" : "";
+    return {
+      codeRefHits: scan.hits,
+      codeRefIncomplete: Boolean(scan.incomplete),
+      ...(scan.files.length ? { codeRefFiles: scan.files.slice(0, 10) } : {}),
+      codeRefWarning: `Heads up: also mentioned in ${scan.hits} other ${placeWord} in game files${fileSuffix}${incompleteSuffix}.`,
+    };
+  }
+  if (hasMaybeOnly) {
+    const placeWord = scan.maybeHits === 1 ? "place" : "places";
+    const fileList = formatCodeRefFiles(scan.maybeFiles, scan.maybeFileCount);
+    const fileSuffix = fileList ? `: ${fileList}` : "";
+    const incompleteSuffix = scan.incomplete ? " (couldn't check everything)" : "";
+    return {
+      codeRefHits: scan.maybeHits,
+      codeRefPossible: true,
+      codeRefIncomplete: Boolean(scan.incomplete),
+      ...(scan.maybeFiles.length ? { codeRefFiles: scan.maybeFiles.slice(0, 10) } : {}),
+      codeRefWarning: `Heads up: possibly used in ${scan.maybeHits} other ${placeWord} in game files${fileSuffix}${incompleteSuffix}.`,
+    };
   }
   return {
-    codeRefHits: scan.hits,
-    codeRefIncomplete: Boolean(scan.incomplete),
-    ...(scan.files.length ? { codeRefFiles: scan.files.slice(0, 10) } : {}),
-    codeRefWarning: warning,
+    codeRefHits: 0,
+    codeRefIncomplete: true,
+    codeRefWarning: "Note: couldn't check everything for other mentions in game files.",
   };
 }
 
@@ -746,19 +868,11 @@ function describeReorderDependencies(steps, oldIdx, newIdx) {
   const movedLabel = stepLabel(moved, moved?.id);
   const displacedLabel = stepLabel(displaced, displaced?.id);
   const changes = [];
-  const lowIdx = Math.min(oldIdx, newIdx);
   const highIdx = Math.max(oldIdx, newIdx);
-  const prevBeforeLow = lowIdx > 0 ? steps[lowIdx - 1] : null;
   if (newIdx < oldIdx) {
     changes.push(`${movedLabel} now comes before ${displacedLabel}.`);
-    changes.push(prevBeforeLow
-      ? `${movedLabel} now comes after ${stepLabel(prevBeforeLow, prevBeforeLow.id)} instead of ${displacedLabel}.`
-      : `${movedLabel} is now first and no longer comes after ${displacedLabel}.`);
   } else {
     changes.push(`${movedLabel} now comes after ${displacedLabel}.`);
-    changes.push(prevBeforeLow
-      ? `${displacedLabel} now comes after ${stepLabel(prevBeforeLow, prevBeforeLow.id)} instead of ${movedLabel}.`
-      : `${displacedLabel} is now first and no longer comes after ${movedLabel}.`);
   }
   if (collectRefsInObject(moved, displaced?.id, STRUCTURED_QUEST_REF_KEYS)) {
     changes.push(`${movedLabel} explicitly references ${displacedLabel}.`);
@@ -968,7 +1082,7 @@ function targetFileFor(cmd) {
   }
 }
 
-function applyMutation(wt, cmd, scanOpts = {}) {
+async function applyMutation(wt, cmd, scanOpts = {}) {
   const rel = targetFileFor(cmd);
   const { full, doc, rawText, mode } = readJsonChecked(wt, rel, { allowArray: rel === DATA_FILES.locations });
   const ops = [];
@@ -1037,7 +1151,7 @@ function applyMutation(wt, cmd, scanOpts = {}) {
       );
     }
     const dependencyChanges = describeRemoveDependencies(steps, idx);
-    const codeScan = scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
+    const codeScan = await scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
     steps.splice(idx, 1);
     ops.push({ op: "delete", path: ["questlines", cmd.trader, "steps", idx] });
     commitJsonEdit(full, rawText, mode, ops, doc);
@@ -1329,7 +1443,7 @@ function applyMutation(wt, cmd, scanOpts = {}) {
         409,
       );
     }
-    const codeScan = scanCodeReferences(wt, `${cmd.speaker}.${cmd.key}`, { ...scanOpts, excludeRel: rel });
+    const codeScan = await scanCodeReferences(wt, `${cmd.speaker}.${cmd.key}`, { ...scanOpts, maybeToken: cmd.key, excludeRel: rel });
     delete lines[cmd.key];
     ops.push({ op: "delete", path: ["traders", cmd.speaker, "lines", cmd.key] });
     commitJsonEdit(full, rawText, mode, ops, doc);
@@ -1429,7 +1543,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   const marksSnapBefore = readMarksIfPresent(wt);
 
   try {
-    const mutated = applyMutation(wt, cmd, scanOpts);
+    const mutated = await applyMutation(wt, cmd, scanOpts);
     let reviewPackState = "absent";
     if (hasReviewTool(wt)) {
       const written = await runReviewTool(wt, ["tools/review_pack.py", "--write"], toolOpts);
@@ -1472,7 +1586,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
         }),
     )].sort();
     if (!toCommit.length) {
-      throw new MarkError("Nothing changed to commit.", 409);
+      throw new MarkError("Nothing to change.", 409);
     }
 
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
@@ -1482,7 +1596,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     await git(wt, ["add", "-A", "--", ...toCommit], { literalPathspecs: true });
     const staged = [...new Set(await getStagedFiles(wt))].sort();
     if (!staged.length) {
-      throw new MarkError("Nothing changed to commit.", 409);
+      throw new MarkError("Nothing to change.", 409);
     }
     const unexpected = staged.filter((f) => f !== mutated.file && !(reviewPackState === "ok" && f.startsWith(`${REVIEW_DIR}/`)));
     if (unexpected.length) {

@@ -387,3 +387,66 @@ test("C9: deriveStepId builds valid, unique ids from titles", () => {
   assert.ok(re.test(long1) && long1.length <= 64, `invalid long1: ${long1}`);
   assert.ok(re.test(long2) && long2.length <= 64 && long2 !== long1, `invalid long2: ${long2}`);
 });
+
+test("walk-fix-lows: apply dialog title & plain quest/step labels, tooltip keeps raw path/id, double-submit guard, selective stale clear", () => {
+  const tsx = fs.readFileSync(new URL("../src/StorybookMarks.tsx", import.meta.url), "utf8");
+  const bfTsx = fs.readFileSync(new URL("../src/StorybookBreakFix.tsx", import.meta.url), "utf8");
+
+  // 6: synchronous double-submit guards in useMarks and BreakFixPanel.
+  assert.match(tsx, /authorStaleRef\.current \|\| authorBusyRef\.current/);
+  assert.match(tsx, /applyBusyRef\.current = true/);
+  assert.match(bfTsx, /if \(busy\) return;/);
+
+  // 7: apply dialog title is "Save edits to your review copy" and visible rows use applyChangeLocation (not sb-apply-file).
+  assert.match(tsx, /aria-label="Save edits to your review copy"/);
+  assert.match(tsx, /<h3 className="sb-apply-title">Save edits to your review copy<\/h3>/);
+  assert.doesNotMatch(tsx, /className="sb-apply-file"/);
+
+  // 7: applyChangeLocation resolves quest and step names and puts raw path/dataPath/id in tooltip only.
+  const idx = {
+    all: [],
+    get: (k, id) => {
+      if (k === "quest_step" && id === "broker_2") return { id: "broker_2", kind: "quest_step", display: "Pier Watch", links: [], data: { trader: "broker", index: 2 } };
+      if (k === "trader" && id === "broker") return { id: "broker", kind: "trader", display: "The Broker", links: [], data: {} };
+      return null;
+    },
+    byKind: (k) => (k === "quest_step"
+      ? [{ id: "broker_2", kind: "quest_step", display: "Pier Watch", links: [], data: { trader: "broker", index: 2 } }]
+      : []),
+  };
+  const loc = M.applyChangeLocation({
+    file: "data/questlines.json",
+    line: "42",
+    dataPath: '["questlines","broker","steps",1,"story"]',
+    id: "broker_2",
+    speaker: "broker",
+  }, idx);
+  assert.equal(loc.primary, "The Broker quest");
+  assert.equal(loc.secondary, "Pier Watch");
+  assert.equal(loc.field, "Story line");
+  assert.doesNotMatch(`${loc.primary} ${loc.secondary} ${loc.field}`, /questlines\.json|broker_2/);
+  assert.match(loc.tooltip, /data\/questlines\.json:42/);
+  assert.match(loc.tooltip, /\["questlines","broker","steps",1,"story"\]/);
+  assert.match(loc.tooltip, /id: broker_2/);
+
+  // 7: matches by dataPath index when id is absent (data.index is 1-based, dataPath index is 0-based).
+  const locByPath = M.applyChangeLocation({
+    file: "data/questlines.json",
+    line: "40",
+    dataPath: '["questlines","broker","steps",1,"title"]',
+    id: "",
+    speaker: "",
+  }, idx);
+  assert.equal(locByPath.primary, "The Broker quest");
+  assert.equal(locByPath.secondary, "Pier Watch");
+  assert.equal(locByPath.field, "Title");
+
+  // 8: clearAuthorStale & refreshSnapshot clear only out-of-date errors, not unrelated refusals.
+  assert.match(tsx, /setAuthorError\(\(prev\) => \(isStaleAuthorError\(prev\) \? null : prev\)\)/);
+  assert.equal(M.isStaleAuthorError("This file changed since you opened it. Refresh and try again."), true);
+  assert.equal(M.isStaleAuthorError("Something else changed this file. Press Refresh, then try again."), true);
+  assert.equal(M.isStaleAuthorError("Can't remove line \"greet\" for \"popper\" because other parts of the story still point to it."), false);
+  assert.equal(M.isStaleAuthorError("Nothing to change."), false);
+  assert.equal(M.isStaleAuthorError("Unknown item id \"bad\"."), false);
+  assert.equal(M.isStaleAuthorError("Something else changed since, so this can't be undone here."), false);
+});

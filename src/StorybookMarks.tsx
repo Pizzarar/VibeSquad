@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { entityKey, type EntityIndex, type SbEntity } from "./storybookLogic";
-import { allLines, applyButtonState, applyPreviewHeading, applyResultSummary, authorResultSummary, authorResultTooltip, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type ApplyPreview, type ApplyResult, type AuthorDisplayMeta, type AuthorPayload, type AuthorResult, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
+import { allLines, applyButtonState, applyChangeLocation, applyPreviewHeading, applyResultSummary, authorResultSummary, authorResultTooltip, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, isStaleAuthorError, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type ApplyPreview, type ApplyResult, type AuthorDisplayMeta, type AuthorPayload, type AuthorResult, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
 import "./StorybookApply.css";
 
 export type AuthorSyncResult = { ok: boolean; error?: string; switched?: boolean };
@@ -58,6 +58,7 @@ export type MarksApi = {
   refreshSnapshot?: () => void;
   authorRefreshBusy?: boolean;
   dismissAuthorStatus?: () => void;
+  entityIndex?: EntityIndex;
 };
 
 const EMPTY: MarksState = { exists: false, branch: null, pending: 0, marks: [] };
@@ -76,10 +77,12 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const [lastCommit, setLastCommit] = useState<string | null>(null);
   const [siblingOks, setSiblingOks] = useState<Set<string>>(() => new Set());
   const [applyBusy, setApplyBusy] = useState(false);
+  const applyBusyRef = useRef(false);
   const [applyPreview, setApplyPreview] = useState<ApplyPreview | null>(null);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResult | null>(null);
   const [authorBusy, setAuthorBusy] = useState(false);
+  const authorBusyRef = useRef(false);
   const [authorUndoing, setAuthorUndoing] = useState(false);
   const [authorStale, setAuthorStale] = useState(false);
   const authorStaleRef = useRef(false);
@@ -108,10 +111,10 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     const p = onRefreshSnapshotRef.current?.();
     if (p && typeof (p as Promise<unknown>).then === "function") {
       void (p as Promise<boolean | void>).then((ok) => {
-        if (cur.current === forUrl && ok === true) setAuthorError(null);
+        if (cur.current === forUrl && ok === true) setAuthorError((prev) => (isStaleAuthorError(prev) ? null : prev));
       });
     } else if (p === true) {
-      setAuthorError(null);
+      setAuthorError((prev) => (isStaleAuthorError(prev) ? null : prev));
     }
   }, []);
   const authorUrl = `/api/storybook/${encodeURIComponent(projectId)}/author`;
@@ -131,8 +134,8 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   useEffect(() => {
     // project switch: nothing of the previous project's session may show while this one loads
     setState(EMPTY); setError(null); setLastCommit(null); setBusy(false); setStarting(false); setSiblingOks(new Set());
-    setApplyBusy(false); setApplyPreview(null); setApplyError(null); setLastApply(null);
-    setAuthorBusy(false); setAuthorUndoing(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
+    setApplyBusy(false); applyBusyRef.current = false; setApplyPreview(null); setApplyError(null); setLastApply(null);
+    setAuthorBusy(false); authorBusyRef.current = false; setAuthorUndoing(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
     setAuthorError(null); setAuthorSlot(null); setLastAuthor(null); setLastAuthorMeta(null); setAuthorSwitchedNotice(false);
     void reload(url);
   }, [url, reload]);
@@ -180,38 +183,50 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     } catch (e) { if (cur.current === url) setError(e instanceof Error ? e.message : String(e)); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
   const previewApply = useCallback(async () => {
+    if (applyBusyRef.current) return null;
+    const forUrl = url;
+    applyBusyRef.current = true;
     setApplyBusy(true); setApplyError(null);
     try {
-      const r = await fetch(`${url}/apply-preview`, { method: "POST" });
+      const r = await fetch(`${forUrl}/apply-preview`, { method: "POST" });
       const b = await r.json().catch(() => null);
-      if (cur.current !== url) return null;
+      if (cur.current !== forUrl) return null;
       if (!r.ok) { setApplyError(b?.error ?? `preview failed (${r.status})`); return null; }
       setApplyPreview(b as ApplyPreview);
       return b as ApplyPreview;
     } catch (e) {
-      if (cur.current === url) setApplyError(e instanceof Error ? e.message : String(e));
+      if (cur.current === forUrl) setApplyError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
-      if (cur.current === url) setApplyBusy(false);
+      if (cur.current === forUrl) {
+        applyBusyRef.current = false;
+        setApplyBusy(false);
+      }
     }
   }, [url]);
   const confirmApply = useCallback(async (digest: string) => {
+    if (applyBusyRef.current) return null;
+    const forUrl = url;
+    applyBusyRef.current = true;
     setApplyBusy(true); setApplyError(null);
     try {
-      const r = await fetch(`${url}/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ digest }) });
+      const r = await fetch(`${forUrl}/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ digest }) });
       const b = await r.json().catch(() => null);
-      if (cur.current !== url) return null;
-      if (!r.ok) { setApplyError(b?.error ?? `apply failed (${r.status})`); await reload(url); return null; }
+      if (cur.current !== forUrl) return null;
+      if (!r.ok) { setApplyError(b?.error ?? `apply failed (${r.status})`); await reload(forUrl); return null; }
       const res = b as ApplyResult;
       setLastApply(res);
       setApplyPreview(null);
-      await reload(url);
+      await reload(forUrl);
       return res;
     } catch (e) {
-      if (cur.current === url) setApplyError(e instanceof Error ? e.message : String(e));
+      if (cur.current === forUrl) setApplyError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
-      if (cur.current === url) setApplyBusy(false);
+      if (cur.current === forUrl) {
+        applyBusyRef.current = false;
+        setApplyBusy(false);
+      }
     }
   }, [url, reload]);
   const clearApplyPreview = useCallback(() => { setApplyPreview(null); setApplyError(null); }, []);
@@ -219,7 +234,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const clearAuthorStale = useCallback(() => {
     setAuthorStale(false);
     setAuthorRefreshError(null);
-    setAuthorError(null);
+    setAuthorError((prev) => (isStaleAuthorError(prev) ? null : prev));
   }, []);
   const dismissAuthorStatus = useCallback(() => {
     setAuthorError(null);
@@ -230,7 +245,9 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setAuthorSwitchedNotice(false);
   }, []);
   const author = useCallback(async (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => {
-    if (authorStaleRef.current) return null;
+    if (authorStaleRef.current || authorBusyRef.current) return null;
+    const forUrl = url;
+    authorBusyRef.current = true;
     setAuthorBusy(true); setAuthorUndoing(payload.action === "undo"); setAuthorError(null); setAuthorSwitchedNotice(false);
     if (slot !== undefined) setAuthorSlot(slot);
     else if (payload.action !== "undo") setAuthorSlot(null);
@@ -278,7 +295,11 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
       if (cur.current === url) setAuthorError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
-      if (cur.current === url) { setAuthorBusy(false); setAuthorUndoing(false); }
+      if (cur.current === forUrl) {
+        authorBusyRef.current = false;
+        setAuthorBusy(false);
+        setAuthorUndoing(false);
+      }
     }
   }, [authorUrl, url, reload]);
   const undoAuthor = useCallback(async () => {
@@ -303,7 +324,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setBusy(true);
     try { await reload(url); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
-  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorUndoing, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus };
+  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorUndoing, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus, entityIndex: idx };
 }
 
 
@@ -740,9 +761,9 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
       )}
       {applyOpen && typeof document !== "undefined" && createPortal(
         <div className="sb-apply-backdrop" data-testid="sb-apply-backdrop" onClick={(ev) => { if (ev.target === ev.currentTarget) closeApply(); }}>
-          <div ref={applyModalRef} tabIndex={-1} className="sb-apply-modal" data-testid="sb-apply-modal" role="dialog" aria-modal="true" aria-label="Put edits into the game files">
+          <div ref={applyModalRef} tabIndex={-1} className="sb-apply-modal" data-testid="sb-apply-modal" role="dialog" aria-modal="true" aria-label="Save edits to your review copy">
             <div className="sb-apply-head">
-              <h3 className="sb-apply-title">Put edits into the game files</h3>
+              <h3 className="sb-apply-title">Save edits to your review copy</h3>
               <button type="button" className="sb-apply-close" data-testid="sb-apply-close" disabled={m.applyBusy} aria-label="Close preview" onClick={closeApply}>×</button>
             </div>
             <div className="sb-apply-body">
@@ -770,25 +791,28 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
                   </p>
                   {m.applyPreview.changes.length > 0 && (
                     <ul className="sb-apply-list" data-testid="sb-apply-changes">
-                      {m.applyPreview.changes.map((ch, idx) => (
-                        <li key={`${ch.file}:${ch.dataPath}:${idx}`} className="sb-apply-item" data-testid="sb-apply-change">
-                          <div className="sb-apply-loc">
-                            <span className="sb-apply-file">{ch.file}{ch.line ? `:${ch.line}` : ""}</span>
-                            {ch.speaker && <span>{ch.speaker}</span>}
-                            {ch.id && <span>{ch.id}</span>}
-                          </div>
-                          <div className="sb-apply-diff">
-                            <div className="sb-apply-row sb-apply-before">
-                              <span className="sb-apply-label">Before</span>
-                              <span>{ch.before}</span>
+                      {m.applyPreview.changes.map((ch, idx) => {
+                        const loc = applyChangeLocation(ch, m.entityIndex);
+                        return (
+                          <li key={`${ch.file}:${ch.dataPath}:${idx}`} className="sb-apply-item" data-testid="sb-apply-change">
+                            <div className="sb-apply-loc" title={loc.tooltip}>
+                              <span className="sb-apply-name">{loc.primary}</span>
+                              {loc.secondary && <span className="sb-apply-step">{loc.secondary}</span>}
+                              {loc.field && <span className="sb-apply-field">{loc.field}</span>}
                             </div>
-                            <div className="sb-apply-row sb-apply-after">
-                              <span className="sb-apply-label">After</span>
-                              <span>{ch.after}</span>
+                            <div className="sb-apply-diff">
+                              <div className="sb-apply-row sb-apply-before">
+                                <span className="sb-apply-label">Before</span>
+                                <span>{ch.before}</span>
+                              </div>
+                              <div className="sb-apply-row sb-apply-after">
+                                <span className="sb-apply-label">After</span>
+                                <span>{ch.after}</span>
+                              </div>
                             </div>
-                          </div>
-                        </li>
-                      ))}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                   {m.applyPreview.skipped.length > 0 && (
@@ -797,25 +821,29 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
                         Could not apply automatically ({m.applyPreview.skipped.length})
                       </h4>
                       <ul className="sb-apply-list" data-testid="sb-apply-skipped">
-                        {m.applyPreview.skipped.map((sk, idx) => (
-                          <li key={`${sk.file}:${sk.line}:${idx}`} className="sb-apply-item sb-apply-item-skipped" data-testid="sb-apply-skipped-item">
-                            <div className="sb-apply-loc">
-                              <span className="sb-apply-file">{sk.file}{sk.line ? `:${sk.line}` : ""}</span>
-                              {sk.id && <span>{sk.id}</span>}
-                            </div>
-                            <span className="sb-apply-reason">{sk.reason}</span>
-                            <div className="sb-apply-diff">
-                              <div className="sb-apply-row sb-apply-before">
-                                <span className="sb-apply-label">Before</span>
-                                <span>{sk.before}</span>
+                        {m.applyPreview.skipped.map((sk, idx) => {
+                          const loc = applyChangeLocation(sk, m.entityIndex);
+                          return (
+                            <li key={`${sk.file}:${sk.line}:${idx}`} className="sb-apply-item sb-apply-item-skipped" data-testid="sb-apply-skipped-item">
+                              <div className="sb-apply-loc" title={loc.tooltip}>
+                                <span className="sb-apply-name">{loc.primary}</span>
+                                {loc.secondary && <span className="sb-apply-step">{loc.secondary}</span>}
+                                {loc.field && <span className="sb-apply-field">{loc.field}</span>}
                               </div>
-                              <div className="sb-apply-row sb-apply-after">
-                                <span className="sb-apply-label">After</span>
-                                <span>{sk.after}</span>
+                              <span className="sb-apply-reason">{sk.reason}</span>
+                              <div className="sb-apply-diff">
+                                <div className="sb-apply-row sb-apply-before">
+                                  <span className="sb-apply-label">Before</span>
+                                  <span>{sk.before}</span>
+                                </div>
+                                <div className="sb-apply-row sb-apply-after">
+                                  <span className="sb-apply-label">After</span>
+                                  <span>{sk.after}</span>
+                                </div>
                               </div>
-                            </div>
-                          </li>
-                        ))}
+                            </li>
+                          );
+                        })}
                       </ul>
                     </>
                   )}

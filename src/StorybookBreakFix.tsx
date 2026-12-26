@@ -242,6 +242,7 @@ export function BreakFixPanel({
 
   const handleSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault();
+    if (busy) return;
     if (!marks.author) {
       setLocalErr("Editing is not available here right now.");
       return;

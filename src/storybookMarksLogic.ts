@@ -248,6 +248,98 @@ export function applyResultSummary(r: ApplyResult | null | undefined): string {
   return `Updated ${fileList} (${edits}) on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — not in the main game yet.`;
 }
 
+function humanizeToken(raw: string): string {
+  const cleaned = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/**
+ * Plain-language location for a row inside the "Save edits to your review copy" preview dialog.
+ * Shows the quest/speaker and step/line name; keeps raw file path, data path, and IDs in tooltip only.
+ */
+export function applyChangeLocation(
+  ch: Pick<ApplyPreviewChange, "file" | "line" | "dataPath" | "id" | "speaker">,
+  idx?: EntityIndex | null,
+): { primary: string; secondary: string; field: string; tooltip: string } {
+  const rawLoc = `${ch.file}${ch.line ? `:${ch.line}` : ""}`;
+  const rawParts = [rawLoc];
+  if (ch.dataPath) rawParts.push(ch.dataPath);
+  if (ch.speaker) rawParts.push(`speaker: ${ch.speaker}`);
+  if (ch.id) rawParts.push(`id: ${ch.id}`);
+  const tooltip = rawParts.join("\n");
+
+  let dp: unknown[] | null = null;
+  if (ch.dataPath) {
+    try {
+      const parsed = JSON.parse(ch.dataPath);
+      if (Array.isArray(parsed)) dp = parsed;
+    } catch { /* ignore malformed dataPath */ }
+  }
+
+  const dpRoot = dp && typeof dp[0] === "string" ? dp[0] : "";
+  const dpTrader = dpRoot === "questlines" && typeof dp?.[1] === "string" ? dp[1] : "";
+  const dpStepIdx = dpRoot === "questlines" && dp?.[2] === "steps" && typeof dp?.[3] === "number" ? dp[3] : null;
+  const dpQuestField = dpRoot === "questlines" && dp?.[2] === "steps" && typeof dp?.[4] === "string" ? dp[4] : "";
+
+  let step: SbEntity | null = (ch.id && idx?.get("quest_step", ch.id)) || null;
+  if (!step && dpTrader && dpStepIdx !== null && idx) {
+    step = idx.byKind("quest_step").find((s) => s.data?.trader === dpTrader && s.data?.index === dpStepIdx + 1) ?? null;
+  }
+
+  if (step) {
+    const tid = String(step.data?.trader ?? dpTrader ?? "");
+    const traderName = (tid && idx?.get("trader", tid)?.display) || (tid ? humanizeToken(tid) : "") || (ch.speaker ? humanizeToken(ch.speaker) : "");
+    const stepName = step.display || humanizeToken(ch.id);
+    const field = dpQuestField === "title" ? "Title" : dpQuestField === "story" ? "Story line" : (dpQuestField ? humanizeToken(dpQuestField) : "");
+    return {
+      primary: traderName ? `${traderName} quest` : "Quest",
+      secondary: stepName,
+      field,
+      tooltip,
+    };
+  }
+
+  if (dpRoot === "traders" && typeof dp?.[1] === "string") {
+    const tid = dp[1];
+    const who = idx?.get("trader", tid)?.display || humanizeToken(tid);
+    if (dp[2] === "lines" && typeof dp[3] === "string") {
+      return { primary: who, secondary: `${humanizeToken(dp[3])} line`, field: "", tooltip };
+    }
+    const field = typeof dp[2] === "string" ? humanizeToken(dp[2]) : "";
+    return { primary: who, secondary: field, field: "", tooltip };
+  }
+
+  if (dpRoot === "members" && dp) {
+    const who = (ch.id && idx?.get("squad", ch.id)?.display) || (ch.speaker ? humanizeToken(ch.speaker) : "") || "Squad member";
+    const field = typeof dp[2] === "string" ? humanizeToken(dp[2]) : "";
+    return { primary: who, secondary: field, field: "", tooltip };
+  }
+
+  if (idx && ch.dataPath) {
+    const norm = normDataPath(ch.dataPath);
+    const lineEnt = idx.byKind("line").find((l) => l.data?.file === ch.file && normDataPath(l.data?.data_path) === norm) ?? null;
+    if (lineEnt) {
+      const spLink = lineEnt.links.find((lk) => lk.kind === "trader" || lk.kind === "squad");
+      const who = (spLink && idx.get(spLink.kind, spLink.id)?.display) || (ch.speaker ? humanizeToken(ch.speaker) : "") || "Dialogue";
+      return { primary: who, secondary: lineEnt.display || "", field: "", tooltip };
+    }
+  }
+
+  const who = (ch.speaker && (idx?.get("trader", ch.speaker)?.display || idx?.get("squad", ch.speaker)?.display || humanizeToken(ch.speaker))) || "";
+  const what = ch.id ? humanizeToken(ch.id) : "";
+  if (who && what) return { primary: who, secondary: what, field: "", tooltip };
+  if (who) return { primary: who, secondary: "", field: "", tooltip };
+  if (what) return { primary: what, secondary: "", field: "", tooltip };
+  return { primary: "Game text", secondary: "", field: "", tooltip };
+}
+
+/** True only when an authoring error says the file/copy is out of date and needs a refresh. */
+export function isStaleAuthorError(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  return /this file changed since you opened it|something else changed this file|file is out of date|press refresh,\s*then try again|refresh and try again/i.test(msg);
+}
+
 export type AuthorTask = {
   type: "deliver" | "kill" | "extract" | "reach" | "other";
   item_id?: string;

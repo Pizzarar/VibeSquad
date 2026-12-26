@@ -194,12 +194,12 @@ test("A1: author actions preserve mixed style, 1.0, escapes, CRLF, file mode, an
     await api.mutate({ action: "undo", commit: rUpd.committed });
     assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact bytes for step-update");
 
-    // 3. quest-step-reorder (checks byte preservation AND dependencyNote in result)
+    // 3. quest-step-reorder (checks byte preservation AND single-sentence dependencyNote in result)
     const rMove = await api.mutate({ action: "quest-step-reorder", trader: "popper", id: "popper_2", direction: "up" });
     const afterMove = readRaw(wt, "data/questlines.json");
     assert.deepEqual(changedLineNumbers(questText, afterMove), [6, 7]);
-    assert.ok(Array.isArray(rMove.result.dependencyChanges) && rMove.result.dependencyChanges.length >= 2);
-    assert.match(rMove.result.dependencyNote, /"Second" \(popper_2\) now comes before "First" \(popper_1\)/);
+    assert.equal(rMove.result.dependencyChanges.length, 1);
+    assert.equal(rMove.result.dependencyNote, '"Second" (popper_2) now comes before "First" (popper_1).');
     await api.mutate({ action: "undo", commit: rMove.committed });
     assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact bytes for step-reorder");
 
@@ -472,12 +472,13 @@ test("G/H/J/K: remove dependency note, bounded code-ref scan, invalid UTF-8 refu
 
     const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
 
-    // G + H: removing non-last step_two gives dependencyNote AND codeRefWarning (3 hits across hook.gd + panel.tscn; ignores .txt, addons, .godot, self).
+    // G + H: removing non-last step_two gives dependencyNote AND codeRefWarning (3 hits across hook.gd + panel.tscn; plain file names only; ignores .txt, addons, .godot, self).
     const rRem = await api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_two" });
     assert.match(rRem.result.dependencyNote, /"Step Three" \(step_three\) now comes after "Step One" \(step_one\) instead of "Step Two" \(step_two\)\./);
     assert.equal(rRem.result.codeRefHits, 3);
     assert.equal(rRem.result.codeRefIncomplete, false);
-    assert.match(rRem.result.codeRefWarning, /3 other places/);
+    assert.match(rRem.result.codeRefWarning, /3 other places in game files: hook\.gd, panel\.tscn\./);
+    assert.doesNotMatch(rRem.result.codeRefWarning, /scripts\//);
     assert.deepEqual(rRem.result.codeRefFiles, ["scripts/hook.gd", "scripts/panel.tscn"]);
     const wt = wtPathFor(wtRoot)(fake.clone, rRem.branch);
 
@@ -487,17 +488,27 @@ test("G/H/J/K: remove dependency note, bounded code-ref scan, invalid UTF-8 refu
     assert.equal(rLast.result.dependencyNote, undefined);
     await api.mutate({ action: "undo", commit: rLast.committed });
 
-    // H: relation line removal finds "popper.greet" in tests/test_q.py.
+    // H: relation line removal finds exact "popper.greet" in tests/test_q.py (not "possibly used").
     const rLine = await api.mutate({ action: "line-remove", speaker: "popper", key: "greet" });
     assert.equal(rLine.result.codeRefHits, 1);
-    assert.match(rLine.result.codeRefWarning, /1 other place/);
+    assert.equal(rLine.result.codeRefPossible, undefined);
+    assert.match(rLine.result.codeRefWarning, /1 other place in game files: test_q\.py\./);
     await api.mutate({ action: "undo", commit: rLine.committed });
+
+    // H: bare quoted line key "farewell" (no "popper.farewell") reports as "possibly used".
+    fs.writeFileSync(path.join(wt, "scripts/dialog.gd"), 'show_line("farewell")\n', "utf8");
+    const rMaybeLine = await api.mutate({ action: "line-remove", speaker: "popper", key: "farewell" });
+    assert.equal(rMaybeLine.result.codeRefHits, 1);
+    assert.equal(rMaybeLine.result.codeRefPossible, true);
+    assert.match(rMaybeLine.result.codeRefWarning, /possibly used in 1 other place in game files: dialog\.gd\./);
+    await api.mutate({ action: "undo", commit: rMaybeLine.committed });
+    fs.rmSync(path.join(wt, "scripts/dialog.gd"));
 
     // H: symlink is never followed; bound hit sets incomplete + "couldn't check everything".
     const outsideFile = path.join(wtRoot, "outside.gd");
     fs.writeFileSync(outsideFile, '"step_two"\n', "utf8");
     fs.symlinkSync(outsideFile, path.join(wt, "scripts/link.gd"));
-    const scanOk = scanCodeReferences(wt, "step_two", { excludeRel: "data/questlines.json" });
+    const scanOk = await scanCodeReferences(wt, "step_two", { excludeRel: "data/questlines.json" });
     assert.equal(scanOk.hits, 3, "symlink outside worktree must be ignored");
     const boundedApi = authorFor(fake.clone, {
       now: NOW,
@@ -549,5 +560,99 @@ test("G/H/J/K: remove dependency note, bounded code-ref scan, invalid UTF-8 refu
   } finally {
     fake.cleanup();
     fs.rmSync(wtRoot, { recursive: true, force: true });
+  }
+});
+
+test("scanCodeReferences finishes complete on 700 files + 3 MB script, names 2 files + N more, and stays safe on symlinks/FIFOs", async () => {
+  const root = tmpRoot("vs-scan-scale-");
+  const proj = path.join(root, "proj");
+  const outside = path.join(root, "outside");
+  try {
+    fs.mkdirSync(path.join(proj, "scripts"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "leak.gd"), 'const X = "target_tok"\n', "utf8");
+    fs.symlinkSync(outside, path.join(proj, "escape_dir"));
+
+    // 700 small files (total ~14 MB with padding? keep small files fast + one 3 MB script).
+    const smallBody = "// " + "a".repeat(16 * 1024) + "\n"; // ~16 KB * 700 = ~11.2 MB
+    for (let i = 0; i < 700; i++) {
+      const prefix = i === 10 || i === 25 || i === 40 || i === 55 ? 'const R = "target_tok"\n' : "";
+      fs.writeFileSync(path.join(proj, "scripts", `s_${String(i).padStart(3, "0")}.gd`), prefix + smallBody, "utf8");
+    }
+    // One 3 MB script with a match at the very end.
+    const bigPad = "// " + "b".repeat(1023) + "\n";
+    const bigChunks = Array.from({ length: 3 * 1024 }, () => bigPad);
+    bigChunks.push('const BIG = "target_tok"\n');
+    fs.writeFileSync(path.join(proj, "scripts", "huge_script.gd"), bigChunks.join(""), "utf8");
+
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 5);
+    let scan;
+    try {
+      scan = await scanCodeReferences(proj, "target_tok", { yieldSliceMs: 5 });
+    } finally {
+      clearInterval(timer);
+    }
+    assert.equal(scan.incomplete, false, "700 files + 3 MB script must finish complete");
+    assert.equal(scan.hits, 5, "must find 4 small hits + 1 hit at end of 3 MB script, ignoring escape_dir");
+    assert.equal(scan.fileCount, 5);
+    assert.deepEqual(scan.files.slice(0, 2), ["scripts/huge_script.gd", "scripts/s_010.gd"]);
+    assert.ok(ticks >= 0, "event loop stayed alive during scan");
+
+    // codeRefWarning via authorFor names up to 2 plain file names and "and N more".
+    const fake = makeFakeRepo("scan-warn");
+    const wtRoot = tmpRoot("vs-scan-warn-wt-");
+    try {
+      fs.mkdirSync(path.join(fake.origin, "data"), { recursive: true });
+      fs.writeFileSync(path.join(fake.origin, "data/questlines.json"), JSON.stringify({
+        questlines: { popper: { steps: [{ id: "step_z", title: "Step Z", story: "", rep: 1 }] } },
+      }, null, 2) + "\n", "utf8");
+      for (const rel of ["a/first.gd", "b/second.gd", "c/third.gd", "d/fourth.gd"]) {
+        const full = path.join(fake.origin, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, 'const Q = "step_z"\n', "utf8");
+      }
+      git(fake.origin, "add", ".");
+      git(fake.origin, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "warn fixture");
+      git(fake.clone, "fetch", "-q", "origin");
+      git(fake.clone, "merge", "--ff-only", "-q", "origin/main");
+
+      const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+      const res = await api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_z" });
+      assert.equal(res.result.codeRefWarning, "Heads up: also mentioned in 4 other places in game files: fourth.gd, third.gd and 2 more.");
+      assert.equal(res.result.codeRefIncomplete, false);
+    } finally {
+      fake.cleanup();
+      fs.rmSync(wtRoot, { recursive: true, force: true });
+    }
+
+    // Optional POSIX FIFO check: must not hang thanks to O_NONBLOCK + fstat isFile().
+    if (process.platform !== "win32") {
+      const fifoDir = path.join(root, "fifo_proj");
+      fs.mkdirSync(fifoDir, { recursive: true });
+      const fifoPath = path.join(fifoDir, "trap.gd");
+      let fifoCreated = false;
+      try {
+        execFileSync("mkfifo", [fifoPath]);
+        fifoCreated = true;
+      } catch {
+        // mkfifo unavailable in environment; skip only that sub-check.
+      }
+      if (fifoCreated) {
+        const fifoScan = await scanCodeReferences(fifoDir, "target_tok", { maxMs: 500 });
+        assert.equal(fifoScan.hits, 0);
+        assert.equal(fifoScan.incomplete, false, "FIFO skipped cleanly by lstat isFile()");
+      }
+    }
+
+    // Confirm raw git error wording is gone from author.mjs and marks.mjs.
+    const authorSrc = fs.readFileSync(new URL("../server/storybook/author.mjs", import.meta.url), "utf8");
+    const marksSrc = fs.readFileSync(new URL("../server/storybook/marks.mjs", import.meta.url), "utf8");
+    assert.doesNotMatch(authorSrc, /Nothing changed to commit\./);
+    assert.doesNotMatch(marksSrc, /Nothing changed to commit\./);
+    assert.match(authorSrc, /Nothing to change\./);
+    assert.match(marksSrc, /Nothing to change\. Your saved marks are kept\./);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

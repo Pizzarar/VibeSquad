@@ -234,6 +234,19 @@
   color: var(--sb-text);
 }
 
+.sb-apply-name {
+  font-weight: 600;
+  color: var(--sb-text);
+}
+
+.sb-apply-step {
+  color: var(--sb-text);
+}
+
+.sb-apply-field {
+  color: var(--sb-text2);
+}
+
 .sb-apply-diff {
   display: flex;
   flex-direction: column;

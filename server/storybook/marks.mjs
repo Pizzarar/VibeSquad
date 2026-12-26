@@ -991,7 +991,7 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
 
     await git(wt, ["add", "--", ...toCommit]);
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
-      throw new MarkError("Nothing changed to commit. Your saved marks are kept.", 409);
+      throw new MarkError("Nothing to change. Your saved marks are kept.", 409);
     }
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
