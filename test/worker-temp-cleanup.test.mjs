@@ -1,0 +1,161 @@
+// idea-1842 & idea-1827: per-worker temp dir cleanup on exit + test tmp inode preflight.
+import "./setup/hermetic.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Runner, WORKER_TMP_PREFIX, createWorkerTempDir, removeWorkerTempDir } from "../runner/runner.mjs";
+import { isManagedDir } from "../runner/dir-guard.mjs";
+import { checkTestTmp } from "../scripts/test-child-env.mjs";
+
+function fakeAdapter() {
+  const started = [];
+  return {
+    started,
+    canPark: false,
+    start({ id, env, onExit }) {
+      const rec = { id, env, onExit, killed: false };
+      started.push(rec);
+      return {
+        pid: 999999,
+        send() {},
+        kill() { rec.killed = true; },
+      };
+    },
+  };
+}
+
+test("idea-1842: worker gets its own vs-w-* TMPDIR that is removed on exit without touching other workers", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "vs-wt-clean-"));
+  try {
+    const adapter = fakeAdapter();
+    const runner = new Runner({
+      dir: path.join(root, "agents"),
+      adapters: { claude: adapter },
+      reaper: null,
+      maxLive: 4,
+    });
+    const w1 = runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
+    const w2 = runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
+    const lead = runner.create({ provider: "claude", cwd: root, meta: { role: "lead", team: "t", lane: "l" } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const r1 = adapter.started.find((x) => x.id === w1);
+    const r2 = adapter.started.find((x) => x.id === w2);
+    const rl = adapter.started.find((x) => x.id === lead);
+    assert.ok(r1 && r2 && rl);
+
+    assert.ok(path.basename(r1.env.TMPDIR).startsWith(WORKER_TMP_PREFIX), r1.env.TMPDIR);
+    assert.ok(path.basename(r2.env.TMPDIR).startsWith(WORKER_TMP_PREFIX), r2.env.TMPDIR);
+    assert.notEqual(r1.env.TMPDIR, r2.env.TMPDIR);
+    assert.equal(path.basename(rl.env.TMPDIR || "").startsWith(WORKER_TMP_PREFIX), false, "lead keeps shared TMPDIR");
+
+    // Simulate worker 1 creating a shot/chromium dir inside its own TMPDIR, and worker 2 creating its own file.
+    mkdirSync(path.join(r1.env.TMPDIR, "shots"), { recursive: true });
+    writeFileSync(path.join(r1.env.TMPDIR, "shots", "a.png"), "x");
+    writeFileSync(path.join(r2.env.TMPDIR, "keep.txt"), "y");
+
+    // Worker 1 exits: only its own temp dir is removed; worker 2's remains intact.
+    r1.onExit({ code: 0 });
+    assert.equal(existsSync(r1.env.TMPDIR), false);
+    assert.equal(existsSync(path.join(r2.env.TMPDIR, "keep.txt")), true);
+
+    // Worker 2 exits: its own temp dir is removed.
+    r2.onExit({ code: 0 });
+    assert.equal(existsSync(r2.env.TMPDIR), false);
+    runner.shutdown?.();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1842: with reaper configured, worker temp dir is removed after reaper completes", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "vs-wt-reap-"));
+  try {
+    const adapter = fakeAdapter();
+    let reaped = false;
+    const runner = new Runner({
+      dir: path.join(root, "agents"),
+      adapters: { claude: adapter },
+      reapDelayMs: 10,
+      reaper: async () => { reaped = true; return { reaped: [], skipped: [] }; },
+      maxLive: 2,
+    });
+    runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
+    await new Promise((r) => setTimeout(r, 20));
+    const rec = adapter.started[0];
+    assert.ok(existsSync(rec.env.TMPDIR));
+    rec.onExit({ code: 0 });
+    // Still exists until reaper runs.
+    assert.equal(existsSync(rec.env.TMPDIR), true);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(reaped, true);
+    assert.equal(existsSync(rec.env.TMPDIR), false);
+    runner.shutdown?.();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1842: removeWorkerTempDir refuses non-vs-w- dirs and symlinks", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "vs-wt-safe-"));
+  try {
+    const other = path.join(root, "other-dir");
+    mkdirSync(other);
+    assert.equal(removeWorkerTempDir(other), false);
+    assert.equal(existsSync(other), true);
+
+    const link = path.join(root, `${WORKER_TMP_PREFIX}link`);
+    symlinkSync(other, link, "junction");
+    assert.equal(removeWorkerTempDir(link), false);
+    assert.equal(existsSync(other), true);
+
+    const own = createWorkerTempDir("rn-123", { TMPDIR: root });
+    assert.ok(own && existsSync(own));
+    assert.equal(removeWorkerTempDir(own), true);
+    assert.equal(existsSync(own), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dir-guard allows subdirs inside a worker's own vs-w-* TMPDIR while still refusing bare /tmp/other", () => {
+  const base = mkdtempSync(path.join(tmpdir(), "vs-dg-base-"));
+  const fakeHome = path.join(base, "home");
+  mkdirSync(fakeHome, { recursive: true });
+  try {
+    const workerTmp = createWorkerTempDir("rn-dg", { TMPDIR: base });
+    const env = { ...process.env, HOME: fakeHome, TMPDIR: workerTmp };
+    assert.equal(isManagedDir(path.join(workerTmp, "shots"), { env }), true);
+    assert.equal(isManagedDir(path.join("/tmp", "not-vs-dir-guard-probe"), { env }), false);
+    removeWorkerTempDir(workerTmp);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("idea-1827: checkTestTmp fails fast on low free inodes and ignores files=0 filesystems", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "vs-inode-check-"));
+  try {
+    const low = checkTestTmp(dir, {
+      statfs: () => ({ bavail: 10 ** 7, bsize: 4096, files: 1_000_000, ffree: 500 }),
+    });
+    assert.equal(low.ok, false);
+    assert.match(low.error, /500 free inodes/);
+
+    const ok = checkTestTmp(dir, {
+      statfs: () => ({ bavail: 10 ** 7, bsize: 4096, files: 1_000_000, ffree: 500_000 }),
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.freeInodes, 500_000);
+
+    const noInodeTable = checkTestTmp(dir, {
+      statfs: () => ({ bavail: 10 ** 7, bsize: 4096, files: 0, ffree: 0 }),
+    });
+    assert.equal(noInodeTable.ok, true);
+    assert.equal(noInodeTable.freeInodes, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -125,8 +125,7 @@ export function isManagedDir(target, { env = process.env } = {}) {
   // R19 test temp: this also covers a $TMPDIR that resolves under it.
   const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), testTempRoot(home)];
   if (roots.some((r) => within(at, real(r)))) return true;
-  const temp = scratchRootsOf(env).map(real).find((r) => within(at, r));
-  if (temp) return path.relative(temp, at).split(path.sep)[0].startsWith('vs-');
+  if (scratchRootsOf(env).map(real).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
     if (d !== realHome && exists(path.join(d, '.git'))) return true;

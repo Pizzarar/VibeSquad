@@ -1,6 +1,7 @@
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS, canonicalClaudeEffort, isTextOnlyAgent, TEXT_ONLY_LABEL } from './adapters/claude.mjs';
 import { SEAT_LABEL, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
@@ -102,11 +103,43 @@ export function validateCreate({ model, cwd, meta = {} }) {
   if (!st.isDirectory()) throw new Error(`cwd is not a directory: ${cwd}`);
 }
 
+export const WORKER_TMP_PREFIX = 'vs-w-';
+
+/**
+ * idea-1842: create a per-run temp directory for a worker under the runner's temp base (never inside ~/.vibesquad if
+ * TMPDIR is already outside it, e.g. ~/.cache/vibesquad-tmp). Only this exact vs-w-* dir is removed when the run exits.
+ */
+export function createWorkerTempDir(id, baseEnv = process.env) {
+  const base = baseEnv?.TMPDIR || baseEnv?.TMP || baseEnv?.TEMP || os.tmpdir();
+  if (!base) return null;
+  const safeId = String(id ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'worker';
+  try {
+    mkdirSync(base, { recursive: true });
+    return mkdtempSync(path.join(base, `${WORKER_TMP_PREFIX}${safeId}-`));
+  } catch {
+    return null;
+  }
+}
+
+/** Remove a per-worker temp dir created by createWorkerTempDir (real vs-w-* dir only, never a symlink or parent). */
+export function removeWorkerTempDir(dir) {
+  if (typeof dir !== 'string' || !dir) return false;
+  if (!path.basename(dir).startsWith(WORKER_TMP_PREFIX)) return false;
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory()) return false;
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Env a child gets: the runner's own env is stale for identity (it carries whichever lead started the runner),
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider, envRedactShimOpts } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider, envRedactShimOpts, workerTmpDir } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
   stripProviderEnv(provider, env);
   delete env.VS_AGENT_TOKEN;
@@ -126,6 +159,10 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentD
   applyShellGate(env, { gate: false });
   // idea-888: a worker gets the git shim first on PATH, whatever its provider (runner/git-guard.mjs applyGitShim).
   const worker = isWorkerAgent(meta, env);
+  if (worker && workerTmpDir) {
+    env.TMPDIR = workerTmpDir;
+    if (process.platform === 'win32') { env.TMP = workerTmpDir; env.TEMP = workerTmpDir; }
+  }
   // idea-3031: Linux workers get the snap-safe Chromium shim on PATH + durable Playwright defaults (never shadows macOS or leads).
   applyBrowserShim(env, { worker });
   applyGitShim(env, { worker });
@@ -773,6 +810,7 @@ export class Runner {
     this._bgWakeTimers = new Set();
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
+    this._workerTmpById = new Map(); // id -> per-run worker temp dir (idea-1842), removed on exit/stop after reap
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
     this.store.secrets = () => this.tokensById.values(); // every append (and SSE tail) is scrubbed of every live token
     // @Dra M3b fix2 H1: archived mock seats whose log was scrubbed (scrubSeatTranscript): later appends are scrubbed at write time.
@@ -1698,9 +1736,17 @@ export class Runner {
         this._pump(); // a turn slot just freed
       }
     };
+    if (isWorkerAgent(meta)) {
+      const prevTmp = this._workerTmpById.get(id);
+      const tmpDir = (prevTmp && existsSync(prevTmp)) ? prevTmp : createWorkerTempDir(id, process.env);
+      if (tmpDir) {
+        entry.workerTmpDir = tmpDir;
+        this._workerTmpById.set(id, tmpDir);
+      }
+    }
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
@@ -1731,6 +1777,8 @@ export class Runner {
     } catch (err) {
       this._clearSwapForSuccessor(id);
       if (this.live.get(id) === entry) this.live.delete(id);
+      this._cleanupWorkerTempDir(id, entry.workerTmpDir);
+      entry.workerTmpDir = null;
       if (resume) this.store.append(id, 'error', { message: err.message }); // a failed resume must not end the agent: _failJob re-parks it
       else this.store.append(id, 'exit', { code: null, error: err.message });
       throw err;
@@ -2312,10 +2360,30 @@ export class Runner {
   // worker resumes with the same token, and work it detached on purpose (`nohup suite &`, checked next turn) is still its
   // work; only its leaked listeners are reaped there, as before. If such work outlives a later exit or archive, that end reaps it
   // (an archive of the already-parked worker too: _reapArchivedNotLive).
+  _cleanupWorkerTempDir(id, dir = this._workerTmpById.get(id)) {
+    if (!dir) return;
+    if (this._workerTmpById.get(id) === dir) this._workerTmpById.delete(id);
+    removeWorkerTempDir(dir);
+  }
+
   _reapAfterEnd(id, entry, why) {
-    if (!this.reaper || entry.reapArmed || entry.role !== 'worker' || this._shutDown) return;
+    const leftovers = why === 'exit' || why === 'stop';
+    const tmpDir = entry.workerTmpDir ?? (leftovers ? this._workerTmpById.get(id) : null);
+    if (!this.reaper || entry.reapArmed || entry.role !== 'worker' || this._shutDown) {
+      if (leftovers && tmpDir && entry.role === 'worker') {
+        entry.workerTmpDir = null;
+        this._cleanupWorkerTempDir(id, tmpDir);
+      }
+      return;
+    }
     const token = this.tokensById.get(id);
-    if (!token) return;
+    if (!token) {
+      if (leftovers && tmpDir) {
+        entry.workerTmpDir = null;
+        this._cleanupWorkerTempDir(id, tmpDir);
+      }
+      return;
+    }
     entry.reapArmed = true;
     const endedAt = Date.now();
     const cliPid = Number.isInteger(entry.handle?.pid) ? entry.handle.pid : null;
@@ -2325,7 +2393,6 @@ export class Runner {
     // again inside reapDelayMs). That later process's end arms its own reap; this one never kills.
     const gen = this._startGen.get(id) ?? 0;
     const stillOk = () => !this._shutDown && !this.live.has(id) && (this._startGen.get(id) ?? 0) === gen;
-    const leftovers = why === 'exit' || why === 'stop';
     const report = (res) => {
       const lo = res.leftovers;
       const loAny = !!lo && (lo.reaped?.length || lo.skipped?.length || lo.error);
@@ -2336,7 +2403,12 @@ export class Runner {
       if (!stillOk()) return; // resumed (its new process owns the tree now) or shutting down: nothing to reap
       const protectedPids = [...own, ...[...this.live.values()].flatMap(shellPids), process.pid, process.ppid].filter((p) => Number.isInteger(p) && p > 0);
       const job = { agentId: id, token, since: this._tokenAt.get(id) ?? 0, endedAt, protectedPids, cliPid, stillOk, ...(leftovers ? { leftovers: true, liveCliPids: this._liveCliPids(), selfPid: process.pid } : {}) };
-      Promise.resolve().then(() => this.reaper(job)).then(report, (err) => report({ error: String(err?.message ?? err) }));
+      Promise.resolve().then(() => this.reaper(job)).then(report, (err) => report({ error: String(err?.message ?? err) })).finally(() => {
+        if (leftovers && tmpDir && stillOk()) {
+          entry.workerTmpDir = null;
+          this._cleanupWorkerTempDir(id, tmpDir);
+        }
+      });
     }, this.reapDelayMs);
     t.unref?.();
   }
