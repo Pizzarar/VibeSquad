@@ -165,8 +165,8 @@ test("search finds settings by label across sections, including rehoused ones", 
   assert.ok(P.searchSettings("profile").some((h) => h.id === "newAgent.profile"));
   assert.ok(P.searchSettings("update channel").some((h) => h.section === "about"));
   assert.ok(P.searchSettings("SCALE").some((h) => h.id === "ui-scale"));
-  // B5: the per-Squad Studio toggle is findable by name and by the EFI view it replaces.
-  for (const q of ["storybook studio", "studio", "efi"]) assert.ok(P.searchSettings(q).some((h) => h.id === "storybook-studio" && h.section === "team"), q);
+  // B5: the per-project Studio toggle is findable by name and by the EFI view it replaces.
+  for (const q of ["storybook studio", "studio", "efi"]) assert.ok(P.searchSettings(q).some((h) => h.id === "storybook-studio" && h.section === "projects"), q);
   assert.deepEqual(P.searchSettings("   "), []);
   assert.deepEqual(P.searchSettings("zzzz"), []);
 });
@@ -242,18 +242,93 @@ test("B9: Legacy: Psycho mode toggle lives in About, backed by app.vibe; no Layo
   assert.ok(!P.visiblePrefDefs().some((d) => d.key === "app.vibe" || d.label === "Layout vibe"));
 });
 
-test("Settings home: one entry point, all sections, rehoused Team/Runner/Profiles, note, push moved", () => {
+test("Settings home: one entry point, all sections, rehoused Projects/Remote/Runner/Specialists, note, push moved", () => {
   const home = src("SettingsHome.tsx");
-  for (const label of ["App", "Chat", "Notifications", "New Agent defaults", "Team", "Models & Providers", "Profiles", "About"]) assert.ok(home.includes(`label: "${label}"`), label);
+  for (const label of ["App", "Chat", "Notifications", "New Agent defaults", "Projects", "Remote Control", "Models & Providers", "Specialists", "About"]) assert.ok(home.includes(`label: "${label}"`), label);
   assert.match(home, /Agents keep running when you close this window — they live in the VibeSquad runner./);
-  assert.match(home, /team: \["account", "teams"\], runner: \["runner"\], profiles: \["profiles"\]/);
+  assert.match(home, /projects: \["teams"\], runner: \["runner"\], profiles: \["profiles"\], remote: \["remote"\]/);
+  assert.match(home, /<TeamSettingsModal embedded parts=\{\["account"\]\}/);
+  assert.match(home, /Who does what, and which model does it\./);
   assert.match(home, /<PushNotificationControls \/>/);
   const app = src("App.tsx");
   assert.match(app, /modal === "settings" && \(\s*<SettingsHome/);
   assert.doesNotMatch(app, /<PushNotificationControls \/>/, "push toggle lives in Settings › Notifications now");
   assert.match(app, /⚙ SETTINGS/);
   // The standalone modal still renders every part when no parts are passed.
-  assert.match(src("TeamSettingsModal.tsx"), /const show = \(p: TeamSettingsPart\) => !parts \|\| parts\.includes\(p\);/);
+  const modal = src("TeamSettingsModal.tsx");
+  assert.match(modal, /const show = \(p: TeamSettingsPart\) => !parts \|\| parts\.includes\(p\);/);
+  assert.doesNotMatch(modal, /Cast reference/);
+});
+
+test("Projects settings helpers: old team link, save round trip preserving hidden fields, add project, deep-link reveal, undo index shift", async () => {
+  const PS = await import("../src/projectsSettings.ts");
+
+  // Old saved "team" section link goes to Projects.
+  assert.equal(P.normalizeHomeSection("team"), "projects");
+  assert.equal(P.normalizeHomeSection("projects"), "projects");
+  assert.equal(P.normalizeHomeSection("remote"), "remote");
+  assert.equal(P.normalizeHomeSection("bogus"), "app");
+
+  // Moved setting sections.
+  assert.equal(P.EXTRA_SETTINGS.find((s) => s.id === "user-name")?.section, "app");
+  assert.equal(P.EXTRA_SETTINGS.find((s) => s.id === "lan")?.section, "remote");
+  for (const id of ["teams", "path-matchers", "crunch-mode", "storybook-studio", "token-thresholds"]) {
+    assert.equal(P.EXTRA_SETTINGS.find((s) => s.id === id)?.section, "projects", id);
+  }
+
+  // Byte-for-byte equal save for unchanged project, including absent token fields, non-slugged id, hidden fields, and lanes.
+  const baseTeam = {
+    id: "Legacy_ID",
+    name: "My App",
+    color: "#112233",
+    paths: ["my-app"],
+    lanes: [{ id: "main", name: "Main", aliases: ["core"], state: "pinned", extraLaneField: "keep-me" }],
+    controller: "one-chat",
+    direction: { priority: "high", polishStopped: true },
+    quickLanes: { bugs: "bug-box" },
+    folder: "Active",
+    main: true,
+    unknownExtra: { nested: [1, 2, 3] },
+  };
+  const baseRaw = JSON.stringify(baseTeam);
+  const unchangedClone = JSON.parse(baseRaw);
+  const savedUnchanged = PS.prepareTeamsForSave([unchangedClone], [baseTeam]);
+  assert.equal(savedUnchanged[0], baseTeam);
+  assert.equal(JSON.stringify(savedUnchanged[0]), baseRaw);
+  assert.equal("brainstormWarnTokens" in savedUnchanged[0], false);
+
+  // Editing name preserves id, hidden fields, lanes, aliases, and absent token fields.
+  const edited = { ...JSON.parse(baseRaw), name: "Renamed App" };
+  const savedEdited = PS.prepareTeamsForSave([edited], [baseTeam]);
+  assert.equal(savedEdited[0].id, "Legacy_ID");
+  assert.equal(savedEdited[0].name, "Renamed App");
+  assert.deepEqual(savedEdited[0].lanes, baseTeam.lanes);
+  assert.equal(savedEdited[0].controller, "one-chat");
+  assert.deepEqual(savedEdited[0].direction, baseTeam.direction);
+  assert.deepEqual(savedEdited[0].quickLanes, baseTeam.quickLanes);
+  assert.equal(savedEdited[0].folder, "Active");
+  assert.equal(savedEdited[0].main, true);
+  assert.deepEqual(savedEdited[0].unknownExtra, baseTeam.unknownExtra);
+  assert.equal("brainstormWarnTokens" in savedEdited[0], false);
+
+  // Add project derives unique slug id from name and keeps only name + folder.
+  const added1 = PS.createProjectDef("Cool Game!", "cool-game-", [{ id: "other" }]);
+  assert.deepEqual(added1, { id: "cool-game", name: "Cool Game!", color: "#00f0ff", lanes: [], paths: ["cool-game-"] });
+  const added2 = PS.createProjectDef("Cool Game!", "   ", [added1]);
+  assert.deepEqual(added2, { id: "cool-game-2", name: "Cool Game!", color: "#00f0ff", lanes: [], paths: [] });
+
+  // Deep links reveal the right row and open Advanced only for token-thresholds.
+  const list = [{ id: "first" }, { id: "second" }];
+  assert.equal(PS.revealProjectSettingTarget("teams", list, "second"), null);
+  assert.deepEqual(PS.revealProjectSettingTarget("path-matchers", list, "second"), { index: 0, openAdvanced: false });
+  assert.deepEqual(PS.revealProjectSettingTarget("token-thresholds", list, "second"), { index: 0, openAdvanced: true });
+  assert.deepEqual(PS.revealProjectSettingTarget("crunch-mode", list, "second"), { index: 1, openAdvanced: false });
+  assert.deepEqual(PS.revealProjectSettingTarget("storybook-studio", list, "second"), { index: 1, openAdvanced: false });
+  assert.equal(PS.revealProjectSettingTarget("lan", list, "second"), null);
+
+  // Remove/Undo index shifting.
+  assert.deepEqual([...PS.shiftIndexSetOnRemove(new Set([0, 1, 3]), 1)], [0, 2]);
+  assert.deepEqual([...PS.shiftIndexSetOnInsert(new Set([0, 2]), 1)], [0, 3]);
 });
 
 test("nit 1: every jumpable setting has a data-setting-id anchor in the component that renders it", () => {
