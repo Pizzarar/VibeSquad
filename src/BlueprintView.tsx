@@ -286,13 +286,15 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
           {!composer && !!unsureControls.length && <div className="bp-mock-checks">
             <span>Couldn't tell what {unsureControls.length === 1 ? "this button does" : "these buttons do"}: {nameList(unsureControls.map(({ control }) => control.label))}.</span>
           </div>}
-          {composer ? composer : (node || edge) && (
+          {composer ? composer : (node || edge) && (() => {
+            const changeThisClass = canWireDeadScreen ? "bp-mock-btn" : "mock-b1";
+            return (
             <div className="bp-mock-actions">
               {node?.kind === "screen" && isRealDead && onWire && (
                 <button type="button" className="mock-b1" onClick={() => onWire(node)}>Connect it to a screen…</button>
               )}
               {canChange && onChangeThis && (
-                <button type="button" className={canWireDeadScreen ? "bp-mock-btn" : "mock-b1"} onClick={onChangeThis}>Change this</button>
+                <button type="button" className={changeThisClass} onClick={onChangeThis}>Change this</button>
               )}
               {node?.kind === "screen" && openScreen && (
                 openScreen.ok
@@ -303,7 +305,8 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
                 {showDetails ? "Hide details" : "Details"}
               </button>
             </div>
-          )}
+            );
+          })()}
           {!composer && showDetails && (edge ? (
             <div className="bp-mock-details">
               <dl title={locationLabel(edge)}>

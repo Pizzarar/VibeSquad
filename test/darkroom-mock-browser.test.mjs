@@ -194,9 +194,9 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await subbar.getByRole("button", { name: "Ask Overlord" }).isVisible(), true);
     assert.equal(await subbar.getByRole("button", { name: /Send to/ }).isVisible(), true);
 
-    // Honest summary: no "being painted". "Make the N missing" sends one brief to the live lead (idea-3607).
+    // Honest summary: no "being painted". Counts match Review pile's deduped list (Signal Shed has 2 takes). "Make the N missing" sends one brief to the live lead (idea-3607).
     const summaryText = await page.getByTestId("dr-mock-summary").textContent();
-    assert.equal(summaryText, "9 made, 1 to review, 3 missing");
+    assert.equal(summaryText, "10 made, 2 to review, 3 missing");
     assert.equal(await page.getByRole("button", { name: "Make the 3 missing", exact: true }).isEnabled(), true);
     for (const shelf of ["People", "Buildings", "Things"]) {
       await page.locator(".dr-mock-group-head h3").getByText(shelf, { exact: true }).waitFor();
@@ -334,7 +334,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     // Verify filtering keeps the unit summary consistent (does not mix filtered made with unfiltered missing).
     await page.getByRole("button", { name: "Filter", exact: true }).click();
     await page.getByRole("searchbox", { name: "Search art" }).fill("Signal");
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 3 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "10 made, 2 to review, 3 missing");
     await page.getByRole("searchbox", { name: "Search art" }).fill("");
     await page.getByRole("button", { name: "Filter", exact: true }).click();
 
@@ -381,7 +381,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     // The piece that had landed is on the shelf without a reload, and nothing is left to ask for.
     await page.locator(".dr-mock-tile", { hasText: "Night Pilot" }).locator("img").waitFor();
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "10 made, 1 to review, 2 asked for, 0 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "11 made, 2 to review, 2 asked for, 0 missing");
     assert.equal(await page.getByRole("button", { name: /^Make the/ }).count(), 0);
     await page.getByTestId("dr-mock-waiting").getByText(/Waiting for 2 pieces/).waitFor();
     await page.screenshot({ path: join(shotsDir, "darkroom-waiting-1440x900.png") });
@@ -390,7 +390,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     agents.push({ ...agents[0], id: "rn-paint", title: "North Gate", status: "running", labels: { team: project.id, lane: project.id, role: "implement", profile: "Art Painter" } });
     await page.locator(".dr-mock-missing-box[data-painting]", { hasText: "Painting" }).waitFor();
     assert.equal(await page.locator(".dr-mock-missing-box[data-painting]").count(), 1);
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "10 made, 1 to review, 1 being painted, 1 asked for, 0 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "11 made, 2 to review, 1 being painted, 1 asked for, 0 missing");
 
     // Asked-for art shows up by itself when it is done, waiting for a look.
     const northGate = { ...generatedPayload[6], path: "art/alpha/north_gate.png", name: "north_gate.png", takeLabel: undefined };
@@ -446,6 +446,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.getByText("A new take is here.", { exact: true }).waitFor();
     assert.equal(await page.locator(".dr-mock-take-waiting").count(), 0);
+    assert.equal(await page.locator(".dr-new-take-pill").count(), 0, "Fallback take clears waiting without claiming exact New highlight");
     assert.equal(await compare.getByRole("button").count(), 3);
     await places.getByRole("button", { name: "All", exact: true }).click();
     await page.getByRole("button", { name: "Show all 301", exact: true }).waitFor();

@@ -19,3 +19,4 @@ html[data-theme="light"] .vs-working-offline, .light .vs-working-offline { --ws:
 
 /* The unknown state is always amber (never green/teal, never neutral grey). */
 .vs-unknown { color: var(--st-attn, var(--amber-t, #d9a21b)); font-weight: 700; }
+html[data-theme="light"] .vs-unknown, .light .vs-unknown { color: var(--amber-t, #664a20); }

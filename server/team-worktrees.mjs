@@ -137,6 +137,7 @@ export function defaultGit(
   cwd,
   {
     env,
+    replaceEnv = false,
     input,
     buffer = false,
     timeoutMs,
@@ -158,7 +159,7 @@ export function defaultGit(
     ...(buffer ? {} : { encoding: "utf8" }), // no encoding = Buffer out; "buffer" would also be used to encode a string `input` (ERR_UNKNOWN_ENCODING)
     stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     ...(input === undefined ? {} : { input }),
-    ...(env ? { env: { ...process.env, ...env } } : {}),
+    ...(env ? { env: replaceEnv ? { ...env } : { ...process.env, ...env } } : {}),
     windowsHide: true,
     maxBuffer: buffer ? 2 ** 31 : 64 << 20, // not `2 << 30`: that overflows int32 to a negative (ERR_OUT_OF_RANGE)
   };

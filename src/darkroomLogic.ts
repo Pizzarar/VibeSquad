@@ -1,6 +1,7 @@
 export type MediaKind = "image" | "audio" | "video";
 export type AssetSource = "generated" | "scratch" | "repo-scratch";
 export type SourceFilter = "all" | "project" | "generated";
+export type SkippedFolder = { source: AssetSource; folder: string; reason: string };
 export type GeneratedAssetItem = {
   source: AssetSource;
   path: string;
@@ -8,6 +9,7 @@ export type GeneratedAssetItem = {
   ext: string;
   size: number;
   modifiedAt: string;
+  contentHash?: string;
   unit?: string;
   lane?: string;
   file?: string;
@@ -25,6 +27,7 @@ export type GeneratedAssetItem = {
   takeLabel?: string;
   layer?: string;
   anchorRef?: string;
+  parentTake?: string;
   palette?: string;
   promotedTo?: string;
   ts?: string;
@@ -33,9 +36,16 @@ export type GeneratedAssetIndex = {
   items: GeneratedAssetItem[];
   verdicts?: Record<string, string>; // keyed by assetKey for project and scratch media
   counts: { generated: number; scratch: number; repoScratch: number };
+  totalCounts?: { generated: number; scratch: number; repoScratch: number };
+  total?: number;
+  offset?: number;
+  limit?: number;
+  hasMore?: boolean;
+  nextOffset?: number | null;
   truncated: boolean;
+  skippedFolders?: SkippedFolder[];
 };
-export type MediaAsset = { path: string; name: string; folder: string; kind: MediaKind; manifest?: GeneratedAssetItem };
+export type MediaAsset = { path: string; name: string; folder: string; kind: MediaKind; size?: number; contentHash?: string; manifest?: GeneratedAssetItem };
 
 const MEDIA_EXTENSION: Readonly<Record<string, MediaKind>> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", bmp: "image", ico: "image",
@@ -57,7 +67,9 @@ export function indexMedia(paths: readonly string[]): MediaAsset[] {
 }
 
 export function indexGeneratedMedia(items: readonly GeneratedAssetItem[]): MediaAsset[] {
-  return items.flatMap((manifest) => mediaAsset(manifest.path, manifest.mediaKind).map((asset) => ({ ...asset, manifest })))
+  return items.flatMap((manifest) => mediaAsset(manifest.path, manifest.mediaKind).map((asset) => ({
+    ...asset, size: manifest.size, contentHash: manifest.contentHash, manifest,
+  })))
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
