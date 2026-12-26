@@ -760,7 +760,7 @@ test("L3: recordGuestQuotaRefusal keeps fault family scope and unconfirmed-balan
   }
 });
 
-test("review lows: pretty-printed Gemini daily-quota message line and confirmed quota followed by connection drop", async () => {
+test("classifier stays conservative: skips JSON property lines, stops at connection drops, rejects transient Gemini regressions", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-review-lows-"));
   const cappedPath = join(dir, "capped-providers.json");
   const capOpts = {
@@ -798,25 +798,44 @@ test("review lows: pretty-printed Gemini daily-quota message line and confirmed 
     "}",
   ].join("\n");
 
+  const agyRegressions = [
+    ["a: 429 retry GaxiosError + RESOURCE_EXHAUSTED + ECONNRESET", [
+      "Attempt 1 failed with status 429. Retrying with backoff... GaxiosError: x",
+      "  status: 'RESOURCE_EXHAUSTED'",
+      "}",
+      "Error: read ECONNRESET",
+    ].join("\n")],
+    ["b: RESOURCE_EXHAUSTED + ECONNRESET", [
+      "RESOURCE_EXHAUSTED",
+      "Error: read ECONNRESET",
+    ].join("\n")],
+    ["c: exhausted capacity + fallback + socket hang up", [
+      "You have exhausted your capacity on this model.",
+      "Switching to fallback model",
+      "Error: socket hang up",
+    ].join("\n")],
+    ["d: 429 retry JSON per-minute quota + fetch failed", [
+      "Attempt 1 failed with status 429. Retrying with backoff...",
+      "{",
+      '"message": "Quota exceeded for quota metric \'Generate Content API requests per minute\',',
+      "}",
+      "Error: fetch failed",
+    ].join("\n")],
+    ["d: 429 retry JSON per-minute quota + ECONNRESET", [
+      "Attempt 1 failed with status 429. Retrying with backoff...",
+      "{",
+      '"message": "Quota exceeded for quota metric \'Generate Content API requests per minute\',',
+      "}",
+      "Error: read ECONNRESET",
+    ].join("\n")],
+  ];
+
   try {
     await withFakeHome(dir, async () => {
-      // 1) Pretty-printed Gemini daily-quota "message": line IS caught (both directly and via real CLI stderr).
-      assert.equal(classifyGuestQuotaError("antigravity-cli", prettyDailyQuota)?.code, GUEST_QUOTA_EXHAUSTED_CODE);
-      const gemDaily = await runGuestSeat(
-        { provider: "antigravity-cli", model: "gemini-4-neon" },
-        {
-          prompt: "hello",
-          capOpts: withLastQuota(capOpts),
-          baseHome: dir,
-          spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr: prettyDailyQuota })),
-        },
-      );
-      assert.equal(gemDaily.ok, false);
-      assert.equal(gemDaily.errorCode, GUEST_QUOTA_EXHAUSTED_CODE);
-      assert.equal(gemDaily.error, GUEST_QUOTA_EXHAUSTED_ERROR);
-
-      // 2) Retry fragments and generic boilerplate "message": lines stay null.
+      // 1) Regression cases for antigravity-cli must all stay NOT exhausted.
       for (const [label, stderr] of [
+        ...agyRegressions,
+        ["pretty daily quota JSON message skipped", prettyDailyQuota],
         ["generic 429 json", prettyGeneric429],
         ["generic 429 json + ECONNRESET", `${prettyGeneric429}\nError: read ECONNRESET`],
         ["retry inside message", prettyRetryMetric],
@@ -839,14 +858,14 @@ test("review lows: pretty-printed Gemini daily-quota message line and confirmed 
         assert.equal(res.errorCode, undefined, `runGuestSeat must stay non-quota: ${label}`);
       }
 
-      // 3) Confirmed usage-limit line followed by connection-closed / socket hang up still counts.
+      // 2) Confirmed usage-limit lines followed by connection drops stop at the drop (stay NOT exhausted).
       for (const [provider, model, stderr] of [
         ["claude", "claude-sonnet-5-5", `${CLAUDE_SAMPLE}\nsocket hang up`],
         ["codex", "gpt-6.2-sol", `${CODEX_PLACEHOLDER}\nError: read ECONNRESET`],
         ["antigravity-cli", "gemini-4-neon", `${AGY_INDIVIDUAL_SAMPLE}\nconnection closed`],
         ["antigravity-cli", "gemini-4-neon", `${prettyDailyQuota}\nsocket hang up`],
       ]) {
-        assert.equal(classifyGuestQuotaError(provider, stderr)?.code, GUEST_QUOTA_EXHAUSTED_CODE, `direct drop: ${provider}`);
+        assert.equal(classifyGuestQuotaError(provider, stderr), null, `direct drop must stay null: ${provider}`);
         const res = await runGuestSeat(
           { provider, model },
           {
@@ -856,8 +875,7 @@ test("review lows: pretty-printed Gemini daily-quota message line and confirmed 
             spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr })),
           },
         );
-        assert.equal(res.errorCode, GUEST_QUOTA_EXHAUSTED_CODE, `runGuestSeat drop: ${provider}`);
-        assert.equal(res.error, GUEST_QUOTA_EXHAUSTED_ERROR);
+        assert.equal(res.errorCode, undefined, `runGuestSeat drop must stay non-quota: ${provider}`);
       }
       assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
     });

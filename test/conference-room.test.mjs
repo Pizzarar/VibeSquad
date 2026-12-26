@@ -1283,15 +1283,15 @@ test("conference seat timeouts: 10m normal, 20m finalizer (including Retry Final
   assert.equal(formatSeatTimeoutError(60_000), "Ran out of time after 1 minute");
   assert.equal(formatSeatTimeoutError(20), "Ran out of time");
 
-  // Remote relay request timeouts agree with the 10m/20m conference limits and keep Council Ask at 5m.
+  // Remote relay request timeouts match d8b7542ca: /round and /retry-finalizer return 202 immediately after setup.
   assert.equal(relayGuestTimeout("POST", "/__vibesquad/council/ask"), GUEST_TIMEOUT_MS + 30_000);
   assert.equal(
     relayGuestTimeout("POST", "/__vibesquad/conference/rooms/r1/round"),
-    (MAX_LINEUP_SEATS - 1) * SEAT_TIMEOUT_MS + FINALIZER_TIMEOUT_MS + 30_000,
+    MAX_LINEUP_SEATS * SEAT_TIMEOUT_MS + 30_000,
   );
   assert.equal(
     relayGuestTimeout("POST", "/__vibesquad/conference/rooms/r1/retry-finalizer"),
-    FINALIZER_TIMEOUT_MS + 30_000,
+    undefined,
   );
 
   // Retry Finalizer receives FINALIZER_TIMEOUT_MS (20m) when no override is injected.
@@ -1329,23 +1329,28 @@ test("conference seat timeouts: 10m normal, 20m finalizer (including Retry Final
   assert.equal(timedRoom.slateFlagged, true);
 
   // Stop still aborts a running Retry Finalizer immediately.
-  const started = Promise.withResolvers();
+  const retryStarted = Promise.withResolvers();
+  let calls = 0;
   let abortSignal;
   const svc3 = createConferenceRoom({
     ...opts,
     baseHome: mkdtempSync(join(tmpdir(), "conference-fin-stop-")),
     runGuest: ({ signal }) => {
+      calls++;
+      if (calls === 1) return { ok: false, timedOut: true };
       abortSignal = signal;
-      started.resolve();
+      retryStarted.resolve();
       return new Promise(() => {});
     },
   });
   const r3 = await svc3.create({ ...spec, lineup: lineup(1) });
-  const { done: runDone } = await svc3.startRound(r3.id, { message: "stop me" });
-  await started.promise;
+  await svc3.round(r3.id, { message: "stop me" });
+  const { done: retryDone } = await svc3.startRetryFinalizer(r3.id);
+  await retryStarted.promise;
+  assert.equal(calls, 2);
   assert.equal(abortSignal.aborted, false);
   const stoppedRoom = await svc3.stop(r3.id);
   assert.equal(abortSignal.aborted, true);
   assert.equal(stoppedRoom.rounds.at(-1).status, "stopped");
-  await runDone;
+  await retryDone;
 });
