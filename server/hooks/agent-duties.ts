@@ -1421,13 +1421,18 @@ function formatCutNotice(cut: { H: number; M: number; L: number }): string {
  * Format extracted findings lines within `maxRoom` chars.
  * Drops lows first (from the end), then mediums, then highs, and appends a cut count note when any are dropped.
  */
-export function formatFindingsWithinBudget(findings: ReviewFindingLine[], maxRoom: number): string {
+export function formatFindingsWithinBudget(
+  findings: ReviewFindingLine[],
+  maxRoom: number,
+  opts?: { formatCut?: (cut: { H: number; M: number; L: number }) => string },
+): string {
   if (!findings.length || maxRoom <= 0) return "";
+  const formatCut = opts?.formatCut ?? formatCutNotice;
   const kept = findings.map((f) => ({ ...f }));
   const cut = { H: 0, M: 0, L: 0 };
 
   const render = (): string => {
-    const notice = formatCutNotice(cut);
+    const notice = formatCut(cut);
     const lines = kept.map((f) => f.text);
     if (notice) lines.push(notice);
     return lines.join("\n");
@@ -1446,7 +1451,7 @@ export function formatFindingsWithinBudget(findings: ReviewFindingLine[], maxRoo
     }
     if (dropIdx < 0) break;
     if (kept.length === 1) {
-      const notice = formatCutNotice(cut);
+      const notice = formatCut(cut);
       const room = maxRoom - (notice ? notice.length + 1 : 0);
       if (room >= 24) {
         kept[0] = { ...kept[0], text: clipFindingLine(kept[0].text, room) };
@@ -1458,7 +1463,7 @@ export function formatFindingsWithinBudget(findings: ReviewFindingLine[], maxRoo
   }
 
   const result = render();
-  return result.length <= maxRoom ? result : formatCutNotice(cut).slice(0, maxRoom);
+  return result.length <= maxRoom ? result : formatCut(cut).slice(0, maxRoom);
 }
 
 export interface InlineDigestWorker {
@@ -1661,6 +1666,20 @@ export interface ReviewMediumsCardSpec {
   };
 }
 
+const CARD_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const CARD_CTRL_NON_NL_RE = /(?!\n)[\p{Cc}\p{Cf}]/gu;
+const CARD_CTRL_ALL_RE = /[\p{Cc}\p{Cf}]/gu;
+
+function sanitizeReviewCardText(text: string, repoRoots: string[], singleLine = false): string {
+  let s = String(text ?? "").replace(CARD_ANSI_ESCAPE_RE, "");
+  if (singleLine) {
+    s = s.replace(/\s+/g, " ").replace(CARD_CTRL_ALL_RE, "").trim();
+  } else {
+    s = s.replace(/\r\n?/g, "\n").replace(/\t/g, " ").replace(CARD_CTRL_NON_NL_RE, "");
+  }
+  return redactHostPathTokens(s, { repoRoots });
+}
+
 /**
  * Build the single follow-up inbox card for a PASS review with one or more Mediums.
  * Reuses `entryVerdict` (never writes a second verdict reader). Returns null for FAIL,
@@ -1678,40 +1697,53 @@ export function buildReviewMediumsCard(input: {
   if (!parsed || parsed.verdict !== "PASS") return null;
   const mediumCount = parsed.v.medium ?? 0;
   if (mediumCount <= 0) return null;
-  const reviewerId = String(input.reviewerId || parsed.reviewer || "").trim();
-  const tip = String(parsed.hash || input.workerLabels?.["vs.review-tip"] || "").trim() || "unknown";
-  const base = String(parsed.v.base || input.workerLabels?.["vs.review-base"] || "").trim().toLowerCase();
-  const branch = String(
-    parsed.branch || input.workerLabels?.["vs.review-branch"] || input.workerLabels?.branch || input.workerLabels?.unit || "",
-  ).trim() || "unknown";
+  const repoRoots = (input.repoRoots ?? []).filter((r): r is string => typeof r === "string" && r.length > 0);
+  const reviewerId = sanitizeReviewCardText(String(input.reviewerId || parsed.reviewer || ""), repoRoots, true);
+  const tip = sanitizeReviewCardText(String(parsed.hash || input.workerLabels?.["vs.review-tip"] || ""), repoRoots, true) || "unknown";
+  const base = sanitizeReviewCardText(String(parsed.v.base || input.workerLabels?.["vs.review-base"] || ""), repoRoots, true).toLowerCase();
+  const branch = sanitizeReviewCardText(
+    String(parsed.branch || input.workerLabels?.["vs.review-branch"] || input.workerLabels?.branch || input.workerLabels?.unit || ""),
+    repoRoots,
+    true,
+  ) || "unknown";
   const rangeKey = base ? `${base}..${tip.toLowerCase()}` : tip.toLowerCase();
   const rangeDisplay = base ? `${base.slice(0, 12)}..${tip.slice(0, 12)}` : tip;
-  const mediums = extractReviewFindings(input.workerText).filter((f) => f.severity === "M");
+  const mediums = extractReviewFindings(input.workerText)
+    .filter((f) => f.severity === "M")
+    .map((f) => ({ ...f, text: sanitizeReviewCardText(f.text, repoRoots, true) }))
+    .filter((f) => f.text.length > 0);
+  const mediumsBlock = mediums.length
+    ? formatFindingsWithinBudget(mediums, REVIEW_FINDINGS_MAX, {
+        formatCut: (cut) => {
+          const n = cut.H + cut.M + cut.L;
+          return n > 0 ? `(+${n} more; vs status ${reviewerId})` : "";
+        },
+      })
+    : `- ${mediumCount} Medium finding${mediumCount === 1 ? "" : "s"} reported; run \`vs status ${reviewerId}\` for details.`;
   const requestId = reviewMediumCardRequestId(reviewerId, rangeKey);
-  const title = `Review mediums on ${branch}: ${mediumCount}M (${reviewerId})`.slice(0, 120);
+  const title = sanitizeReviewCardText(`Review mediums on ${branch}: ${mediumCount}M (${reviewerId})`, repoRoots, true).slice(0, 120);
+  const verdictLine = sanitizeReviewCardText(parsed.line, repoRoots, true);
   const lines = [
     `PASS with ${mediumCount} Medium${mediumCount === 1 ? "" : "s"} — follow-up card`,
     `Branch: ${branch}`,
     `Tip: ${tip}${base ? ` (range ${rangeDisplay})` : ""}`,
     `Reviewer: ${reviewerId}`,
-    `Verdict: ${parsed.line}`,
+    `Verdict: ${verdictLine}`,
     "",
     "Mediums:",
-    ...(mediums.length
-      ? mediums.map((m) => m.text)
-      : [`- ${mediumCount} Medium finding${mediumCount === 1 ? "" : "s"} reported; run \`vs status ${reviewerId}\` for details.`]),
+    mediumsBlock,
   ];
   return {
     requestId,
     title,
-    text: lines.join("\n"),
+    text: sanitizeReviewCardText(lines.join("\n"), repoRoots, false),
     meta: {
       branch,
       tip,
       ...(base ? { base } : {}),
       reviewerId,
       mediumCount,
-      verdict: parsed.line,
+      verdict: verdictLine,
     },
   };
 }
@@ -8007,6 +8039,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             workerLabels: labels,
             verdict,
             workerText: finalHasMedium ? parts!.final : last,
+            workerCwd: fresh?.cwd ?? worker.cwd,
           });
         }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
@@ -9726,13 +9759,18 @@ ${detail}` : text, refs: [d.setId] };
             body += b.text;
             wakeFinals.push({ worker: b.worker, hash: b.hash });
           }
-          const wakeLines = last.text.split(/\r?\n/);
-          const wakeHead = wakeLines[0] ?? last.text;
-          const findingLineCount = wakeLines.slice(1).filter((l) => l.trim() && !/^\(\.{3}\s/.test(l.trim())).length;
-          const findingHint = findingLineCount > 0
-            ? ` (${findingLineCount} finding${findingLineCount === 1 ? "" : "s"} in log)`
-            : "";
-          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${wakeHead}${findingHint}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
+          const hasReviewVerdict = last.type === "done" && Boolean(entryVerdict(last));
+          let wakeSummary = last.text;
+          if (hasReviewVerdict) {
+            const wakeLines = last.text.split(/\r?\n/);
+            const wakeHead = wakeLines[0] ?? last.text;
+            const findingLineCount = wakeLines.slice(1).filter((l) => l.trim() && !/^\(\.{3}\s/.test(l.trim())).length;
+            const findingHint = findingLineCount > 0
+              ? ` (${findingLineCount} finding${findingLineCount === 1 ? "" : "s"} in log)`
+              : "";
+            wakeSummary = `${wakeHead}${findingHint}`;
+          }
+          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${wakeSummary}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
         }
         // idea-419: the whole wake is redacted at the send: the relayed [done]/log line (last.text) is raw worker text too.
         const text = (await redactReportText(parts.join("\n\n"), [liveLead.cwd])) || REDACTION_WITHHELD;
@@ -10457,6 +10495,7 @@ ${detail}` : text, refs: [d.setId] };
                       workerLabels: a.labels,
                       verdict: inspected.verdict,
                       workerText: inspected.raw,
+                      workerCwd: a.cwd,
                     });
                   }
                   logIndex.get(where.team)?.set(a.id, entry);
@@ -10491,6 +10530,7 @@ ${detail}` : text, refs: [d.setId] };
                     workerLabels: a.labels,
                     verdict: inspected.verdict,
                     workerText: inspected.raw,
+                    workerCwd: a.cwd,
                   });
                 }
                 logIndex.get(where.team)?.set(a.id, entry);

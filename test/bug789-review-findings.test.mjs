@@ -439,15 +439,19 @@ test("Point 2 (end-to-end): PASS M>0 writes ONE real temp inbox card, replay doe
   const blocker = readTeamLog().find((e) => e.type === "blocker" && (e.refs ?? []).includes(failRevId));
   assert.ok(blocker, "failed card write must emit a visible blocker entry");
   assert.match(blocker.text, /disk full/);
+  assert.ok(!/^FAIL:/i.test(blocker.text), `L3: card-failure blocker must not begin with FAIL:, got: ${blocker.text}`);
 });
 
 // --- Point 3: wake message to the lead stays short ---
 
-test("Point 3: wake message to the lead stays short for a multi-line review done entry", async () => {
+test("Point 3: wake message to the lead stays short for a multi-line review done entry with recorded verdict", async () => {
   clearTeamLog();
   const revId = "rn-rev-wake-short";
   const raw = fixture("rn-bc369c440c56");
-  const digestText = formatInlineDigest(raw, { ...REV_DESC, id: revId }, { finalMessage: raw, includeFindings: true });
+  const revDesc = { ...REV_DESC, id: revId };
+  const digestText = formatInlineDigest(raw, revDesc, { finalMessage: raw, includeFindings: true });
+  const verdict = attestedVerdict({ worker: revDesc, workerText: raw });
+  assert.ok(verdict, "attested verdict for review fixture");
   assert.ok(digestText && digestText.split("\n").length >= 4, "digest has multiple finding lines");
 
   const f = makeFakeBackend({ reviewerId: revId, reviewerText: raw });
@@ -466,6 +470,7 @@ test("Point 3: wake message to the lead stays short for a multi-line review done
         type: "done",
         text: digestText,
         refs: [revId],
+        verdict,
       },
       { maxText: REVIEW_FINDINGS_MAX },
     );
@@ -591,4 +596,105 @@ test("H1: context-resume fallback never records PASS or files a Mediums card for
   assert.ok(failDone, "fallback writes a done log entry for the FAIL+CONTINUE wrap-up");
   assert.equal(entryVerdict(failDone)?.verdict, "FAIL", "recording a FAIL on context-resume fallback is fine");
   assert.equal(recordedVerdictsForTip(logEntries, failTip).length, 1, "FAIL verdict is still counted");
+});
+
+// --- M1: buildReviewMediumsCard caps the Mediums block (~1800 chars) and appends (+N more; vs status <reviewer>) ---
+
+test("M1: buildReviewMediumsCard caps 300 Mediums to ~1800 chars and ends with (+N more; vs status <reviewer>)", () => {
+  const tip = "3333333333333333333333333333333333333333";
+  const revId = "rn-rev-m1-300";
+  const mediumLines = Array.from(
+    { length: 300 },
+    (_, i) => `M${i + 1} [state] server/module-${i + 1}.mjs:${i + 10} stale cache entry causes mismatch on retry path`,
+  );
+  const workerText = [`PASS 0/300/0 ${tip}`, "", "Findings:", ...mediumLines].join("\n");
+  const worker = {
+    id: revId,
+    profile: "Review",
+    labels: { role: "worker", profile: "Review", "vs.review-branch": "bug-m1-cap", "vs.review-tip": tip },
+  };
+  const verdict = attestedVerdict({ worker, workerText });
+  assert.ok(verdict);
+  const card = buildReviewMediumsCard({ verdict, workerText, workerLabels: worker.labels, reviewerId: revId });
+  assert.ok(card);
+  const idx = card.text.indexOf("Mediums:\n");
+  assert.ok(idx >= 0, "card has Mediums: header");
+  const mediumsBlock = card.text.slice(idx + "Mediums:\n".length);
+  assert.ok(
+    mediumsBlock.length <= REVIEW_FINDINGS_MAX,
+    `Mediums block must be <= ${REVIEW_FINDINGS_MAX} chars, got ${mediumsBlock.length}`,
+  );
+  const tailMatch = mediumsBlock.match(/\(\+(\d+) more; vs status rn-rev-m1-300\)$/);
+  assert.ok(tailMatch, `Mediums block must end with (+N more; vs status ${revId}), got tail: ${mediumsBlock.slice(-120)}`);
+  const dropped = Number(tailMatch[1]);
+  const keptLines = mediumsBlock.split("\n").slice(0, -1);
+  assert.equal(keptLines.length + dropped, 300, "kept + dropped must equal 300");
+  assert.ok(dropped > 250, `expected >250 dropped out of 300, got ${dropped}`);
+});
+
+// --- L2: strip control/format chars and redact host paths in buildReviewMediumsCard ---
+
+test("L2: buildReviewMediumsCard strips ANSI/control/format chars and redacts host paths", () => {
+  const tip = "4444444444444444444444444444444444444444";
+  const revId = "rn-rev-l2-clean";
+  const worktreeFile = path.join(CWD, "server", "foo.mjs");
+  const workerText = [
+    `PASS 0/2/0 ${tip}`,
+    "",
+    "Findings:",
+    `- M1 [sec] \x1b[31mred\x1b[0m\u0007\u200b\u202e leaked /home/alice/secrets/key.pem and C:\\Users\\bob\\private\\notes.txt`,
+    `- M2 [path] check ${worktreeFile}:42 for cleanup`,
+  ].join("\n");
+  const worker = {
+    id: revId,
+    profile: "Review",
+    labels: { role: "worker", profile: "Review", "vs.review-branch": "bug-l2-redact", "vs.review-tip": tip },
+  };
+  const verdict = attestedVerdict({ worker, workerText });
+  assert.ok(verdict);
+  const card = buildReviewMediumsCard({
+    verdict,
+    workerText,
+    workerLabels: worker.labels,
+    reviewerId: revId,
+    repoRoots: [CWD],
+  });
+  assert.ok(card);
+  assert.ok(!/(?!\n)[\p{Cc}\p{Cf}]/u.test(card.text), `card text must have no control/format chars: ${JSON.stringify(card.text)}`);
+  assert.ok(!/[\p{Cc}\p{Cf}]/u.test(card.title), `card title must have no control/format chars: ${JSON.stringify(card.title)}`);
+  assert.ok(!card.text.includes("\x1b"), "ANSI escape must be stripped");
+  assert.ok(!card.text.includes("[31m"), "ANSI CSI payload must be stripped");
+  assert.ok(!card.text.includes("/home/alice/secrets/key.pem"), "POSIX host path must be redacted");
+  assert.ok(!card.text.includes("C:\\Users\\bob\\private\\notes.txt"), "Windows host path must be redacted");
+  assert.ok(card.text.includes("<host-path>"), `external host paths should become <host-path>: ${card.text}`);
+  assert.ok(!card.text.includes(CWD), `worktree root must not leak in card text: ${card.text}`);
+  assert.ok(card.text.includes("server/foo.mjs:42"), `worktree path should become repo-relative: ${card.text}`);
+});
+
+// --- L4: wake first-line cut and "(N findings in log)" hint apply ONLY to done entries with a recorded review verdict ---
+
+test("L4: multi-line decision and blocker wakes keep all lines without '(N findings in log)'", async () => {
+  for (const [type, text] of [
+    ["decision", "Ship option A for retry backoff.\nLine 2: keep 30s cap.\nLine 3: card follow-up."],
+    ["blocker", "Blocked on missing migration.\nLine 2: schema v4 needs owner sign-off."],
+  ]) {
+    clearTeamLog();
+    const f = makeFakeBackend({ reviewerId: "rn-rev-l4-unused", reviewerText: "ok" });
+    const host = await createRunnerHookHost(f.backend, {
+      startWatcher: false,
+      deps: { debounceMs: 20, leadWakeCooldownMs: 0 },
+      log: () => {},
+    });
+    try {
+      host.scanLogs(true);
+      appendLog("vibesquad", { agent: "plugin", lane: "bug-chaser", type, text });
+      host.scanLogs(false);
+      await waitFor(() => f.sends.length > 0, 3000, `${type} wake sent`);
+      const wake = f.sends[0].text;
+      assert.ok(wake.includes("Line 2:"), `${type} wake must keep second line: ${wake}`);
+      assert.ok(!/finding[s]? in log/i.test(wake), `${type} wake must not say findings in log: ${wake}`);
+    } finally {
+      host.dispose();
+    }
+  }
 });
