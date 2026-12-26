@@ -359,7 +359,10 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       release();
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(250);
-      assert.equal(await page.getByTestId("pv-switch").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-map").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-donut").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-timeline").isVisible(), true);
+      assert.equal(await page.getByTestId("pv-switch-floor").isVisible(), true);
       await context.close();
     }
 

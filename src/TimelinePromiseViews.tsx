@@ -69,7 +69,7 @@ function workerSpriteSrc(light: boolean): string {
 export function PromiseViewSwitch({
   mode,
   onChange,
-  modes = ["map", "donut", "timeline"],
+  modes = ["map", "donut", "timeline", "floor"],
 }: {
   mode: TimelinePromiseViewMode;
   onChange: (next: TimelinePromiseViewMode) => void;
@@ -79,6 +79,7 @@ export function PromiseViewSwitch({
     { id: "map", label: "Map" },
     { id: "donut", label: "Donut" },
     { id: "timeline", label: "Timeline" },
+    { id: "floor", label: "Floor" },
   ];
   const items = allItems.filter((item) => modes.includes(item.id));
   return (
