@@ -330,15 +330,15 @@ test('idea-3532: _forcedWake refuses to deliver when the agent is archived even 
   const h = fakeHarness({ parkHoldMaxMs: 60, bgWakeRetryMs: 500 });
   try {
     const id = h.create();
-    h.work.set(h.pidOf(id), SHELL);
     h.endTurn(id);
-    await until(() => types(h.runner, id).includes('park-forced'));
-    h.runner.archive(id);
     await until(() => !h.runner.live.has(id) && h.runner.queue.length === 0);
+    h.runner.archive(id);
+    assert.equal(h.runner._fold(id)?.archived, true);
+    assert.equal(h.runner.live.has(id), false);
     const sendsBefore = h.sends.length;
     const wakesBefore = types(h.runner, id).filter((t) => t === 'bg-wake').length;
     const curGen = h.runner._bgWakeGen.get(id) ?? 0;
-    h.runner._forcedWake(id, [SHELL], 60, 'max', null, curGen);
+    h.runner._forcedWake(id, SHELL, 60, 'max', null, curGen);
     await tick(40);
     assert.equal(h.sends.length, sendsBefore, 'archived agent must not receive a forced-park wake');
     assert.equal(types(h.runner, id).filter((t) => t === 'bg-wake').length, wakesBefore, 'no bg-wake event logged for archived agent');
