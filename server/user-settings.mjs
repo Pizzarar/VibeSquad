@@ -2,7 +2,7 @@
 // and BOM-tolerant JSON readers with visible parse-error warnings.
 // The legacy names are assembled at runtime so the old literal never appears in tracked files.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -122,11 +122,43 @@ export function readJsonFileWithBom(
 }
 
 /**
+ * Maximum `.corrupt-<sha256-12>` backups kept beside a damaged JSON file.
+ * Always keeps the first (oldest) backup plus the newest `MAX_CORRUPT_BACKUPS - 1` backups.
+ */
+export const MAX_CORRUPT_BACKUPS = 5;
+
+function pruneCorruptBackups(target, maxBackups = MAX_CORRUPT_BACKUPS) {
+  const limit = Number.isInteger(maxBackups) && maxBackups >= 1 ? maxBackups : MAX_CORRUPT_BACKUPS;
+  try {
+    const dir = dirname(target);
+    const prefix = `${basename(target)}.corrupt-`;
+    const entries = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      if (!/^[0-9a-f]{12}$/.test(name.slice(prefix.length))) continue;
+      const full = join(dir, name);
+      try {
+        const st = statSync(full, { bigint: true });
+        if (st.isFile()) entries.push({ name, path: full, mtimeNs: st.mtimeNs });
+      } catch { /* raced delete or unreadable */ }
+    }
+    if (entries.length <= limit) return;
+    entries.sort((a, b) => (a.mtimeNs < b.mtimeNs ? -1 : a.mtimeNs > b.mtimeNs ? 1 : a.name.localeCompare(b.name)));
+    // Always preserve entries[0] (the first/oldest damaged copy) and keep the newest (limit - 1) copies.
+    const dropEnd = entries.length - Math.max(0, limit - 1);
+    for (let i = 1; i < dropEnd; i++) {
+      try { rmSync(entries[i].path, { force: true }); } catch { /* best-effort */ }
+    }
+  } catch { /* best-effort */ }
+}
+
+/**
  * Best-effort copy of a damaged JSON file's raw bytes beside it as `<file>.corrupt-<sha256-12>`.
- * Keeps the original file intact and skips duplicating identical copies across repeated reads/restarts.
+ * Keeps the original file intact, skips duplicating identical copies across repeated reads/restarts,
+ * and caps the total backup count while never deleting the first (oldest) backup.
  * Returns the backup path if saved or already present, else null.
  */
-export function backupDamagedJsonFile(filePath) {
+export function backupDamagedJsonFile(filePath, { maxBackups = MAX_CORRUPT_BACKUPS } = {}) {
   const target = String(filePath ?? "");
   if (!target) return null;
   let buf;
@@ -137,12 +169,15 @@ export function backupDamagedJsonFile(filePath) {
   }
   const digest = createHash("sha256").update(buf).digest("hex").slice(0, 12);
   const backupPath = `${target}.corrupt-${digest}`;
+  let saved = false;
   try {
     writeFileSync(backupPath, buf, { flag: "wx" });
-    return backupPath;
+    saved = true;
   } catch (err) {
-    return err?.code === "EEXIST" ? backupPath : null;
+    if (err?.code !== "EEXIST") return null;
   }
+  if (saved) pruneCorruptBackups(target, maxBackups);
+  return backupPath;
 }
 
 /**

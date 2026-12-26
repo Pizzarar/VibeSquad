@@ -15,7 +15,8 @@ export function readJsonFileWithBom(
   filePath: string,
   opts?: { label?: string; fallback?: any; recordWarning?: boolean; rewriteBom?: boolean; rewriteIfBom?: boolean },
 ): { ok: boolean; exists: boolean; data: any; value: any; error: string | null; hadBom: boolean };
-export function backupDamagedJsonFile(filePath: string): string | null;
+export const MAX_CORRUPT_BACKUPS: number;
+export function backupDamagedJsonFile(filePath: string, opts?: { maxBackups?: number }): string | null;
 export function readJsonFileStrict(
   filePath: string,
   opts?: {
