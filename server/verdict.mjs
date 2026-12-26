@@ -109,9 +109,11 @@ const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefix(EMPH_MARK) + "FAIL
 const LEAD_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*(?=[-*+#\\d])" + LEAD_SRC + `(?:${EMPH_MARK}[ \\t]*)?` +
   `(?:verdict[ \\t]*:[ \\t]*(?:${EMPH_MARK}[ \\t]*)?FAIL${FAIL_END}|FAIL(?:${EMPH_MARK})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)` +
   `(?:\\d+\\/\\d|[a-z]+=\\d|[HML][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b)|FAIL(?:${EMPH_MARK})?[ \\t]*[.!]?[ \\t]*$)`, "i");
-// idea-3710: a leading PASS/FAIL word label before a nested verdict (`PASS: Verdict: FAIL 0/1/0 <sha>`). Group 1 is the label,
-// group 2 the nested line; scanVerdicts reads the nested line, so the label can never turn it into a PASS.
-const LABELED_RE = new RegExp(`^[ \\t]*${LEAD_SRC}(?:${EMPH_MARK})?(PASS|FAIL)(?:${EMPH_MARK})?[ \\t]*[:\\u2013\\u2014-][ \\t]*(\\S.*)$`, "i");
+// idea-3710: a leading PASS/FAIL word label before a nested verdict (`PASS: Verdict: FAIL 0/1/0 <sha>`).
+// Solid91/118 M1: closing emphasis may sit after the colon/dash (`**PASS:** Verdict: FAIL 0/1/0 <sha>`); match the opening marker
+// via `\1` so `PASS: **Verdict: FAIL 0/1/0 <sha>**` keeps its balanced inner bold.
+// Group 1 is the opening emphasis, group 2 the label, group 3 the nested line.
+const LABELED_RE = new RegExp(`^[ \\t]*${LEAD_SRC}(${EMPH_MARK})?(PASS|FAIL)(?:${EMPH_MARK})?[ \\t]*[:\\u2013\\u2014-]\\1?[ \\t]*(\\S.*)$`, "i");
 // idea-3220: a typed FAIL glued to the end of prose (`...assertion.FAIL 0/1/1 <sha>`) is not a verdict line, but it still blocks.
 const GLUED_FAIL_RE = /[.!?;:)\]]FAIL[ \t]+\d+\/\d+\/\d+/;
 // idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
@@ -125,7 +127,7 @@ const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("m
 const KV_FAIL_VERDICT_SRC = `${ci("verdict")}(?:${EMPH_MARK})?(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${EMPH_MARK}[ \\t]*)?`;
 const KV_FAIL_PREFIX_SRC = `(?:(?=[-*+#\\d])${LEAD_SRC}(?:${EMPH_MARK}[ \\t]*)?${KV_FAIL_VERDICT_SRC}|(?:${EMPH_MARK}[ \\t]*)?(?:${KV_FAIL_VERDICT_SRC})?)`;
 const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_FAIL_PREFIX_SRC + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
-  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
+  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*\\([ \\t]*[^\\s)]|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** idea-2838: the head of a numeric PASS (3 or 4 counts), with or without a target, for contradictoryPass. */
 const NUMERIC_PASS_HEAD_RE = new RegExp("^[ \\t]*" + LINE_PREFIX_SRC + "PASS[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?)(?![\\d/])");
@@ -303,7 +305,7 @@ function verdictHead(line) {
 
 /** idea-2827/2838: a PASS that reports crit/critical or major/high findings (with or without a target): the key=value form,
  * or the numeric H/M/L or C/H/M/L form (C + H > 0). */
-function contradictoryPass(line) {
+export function contradictoryPass(line) {
   const s = String(line ?? "");
   const n = NUMERIC_PASS_HEAD_RE.exec(s);
   if (n) {
@@ -406,10 +408,12 @@ function scanVerdicts(text) {
     // idea-3710: `PASS: Verdict: FAIL ...` is the nested FAIL; `FAIL: Verdict: PASS ...` stays a FAIL attempt (below). A PASS
     // label over a nested PASS is not a verdict line.
     const labeled = LINE_PARSE_RE.test(line) ? null : LABELED_RE.exec(line);
-    const nested = labeled ? parseVerdictLine(labeled[2]) : null;
-    if (labeled && labeled[1].toUpperCase() === "PASS" && nested?.verdict !== "PASS" &&
-        (nested || FAIL_ATTEMPT_RE.test(labeled[2]) || LEAD_FAIL_ATTEMPT_RE.test(labeled[2]) || KV_FAIL_ATTEMPT_RE.test(labeled[2]) || contradictoryPass(labeled[2]))) {
-      if (nested) entries.push({ line: labeled[2].trimEnd(), verdict: nested });
+    const labelWord = labeled?.[2];
+    const nestedLine = labeled?.[3];
+    const nested = labeled ? parseVerdictLine(nestedLine) : null;
+    if (labeled && labelWord.toUpperCase() === "PASS" && nested?.verdict !== "PASS" &&
+        (nested || FAIL_ATTEMPT_RE.test(nestedLine) || LEAD_FAIL_ATTEMPT_RE.test(nestedLine) || KV_FAIL_ATTEMPT_RE.test(nestedLine) || contradictoryPass(nestedLine))) {
+      if (nested) entries.push({ line: nestedLine.trimEnd(), verdict: nested });
       else malformedFail = true;
       firstFail ??= line.trim();
       continue;

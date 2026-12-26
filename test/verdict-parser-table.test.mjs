@@ -68,6 +68,21 @@ const TABLE = [
   ["two PASS lines that disagree", "PASS 0/0/0 abc1234\nPASS 0/0/1 abc1234", "none"],
   ["inline-code PASS", "`PASS 0/0/0 abc1234`", "none"],
   ["Bug66 UX line", "Verdict: PASS (abc1234): no critical or major findings open", "none"],
+  // Solid91/118 M1: LABELED_RE closing emphasis after colon/dash.
+  ["bold-colon PASS label over nested FAIL", "**PASS:** Verdict: FAIL 0/1/0 abc1234", "fail"],
+  ["italic-colon PASS label over nested FAIL", "*PASS:* Verdict: FAIL 0/1/0 abc1234", "fail"],
+  ["underscore-bold-colon PASS label over nested FAIL", "__PASS:__ Verdict: FAIL 0/1/0 abc1234", "fail"],
+  ["bold-colon PASS label over bold Verdict FAIL", "**PASS:** **Verdict:** FAIL 0/1/0 abc1234", "fail"],
+  ["plain PASS label over bold nested FAIL", "PASS: **Verdict: FAIL 0/1/0 abc1234**", "fail"],
+  ["bold-colon PASS label over untyped nested FAIL blocks a PASS", "PASS 0/0/0 abc1234\n**PASS:** Verdict: FAIL, see H1", "none"],
+  ["bold-colon FAIL label over nested PASS blocks a PASS", "PASS 0/0/0 abc1234\n**FAIL:** Verdict: PASS 0/0/0 abc1234", "none"],
+  ["bold-colon PASS label over nested PASS is not a verdict", "**PASS:** Verdict: PASS 0/0/0 abc1234", "none"],
+  // Solid84 gap: colon-less `Verdict FAIL (see H1)` blocks a PASS without loosening PASS parsing.
+  ["colon-less Verdict FAIL parenthetical blocks a PASS", "PASS 0/0/0 abc1234\nVerdict FAIL (see H1)", "none"],
+  ["bold colon-less Verdict FAIL parenthetical blocks a PASS", "PASS 0/0/0 abc1234\n**Verdict** FAIL (see H1)", "none"],
+  ["list colon-less Verdict FAIL parenthetical blocks a PASS", "PASS 0/0/0 abc1234\n- Verdict FAIL (see H1)", "none"],
+  ["bold-colon PASS label over colon-less Verdict FAIL parenthetical blocks a PASS", "PASS 0/0/0 abc1234\n**PASS:** Verdict FAIL (see H1)", "none"],
+  ["colon-less Verdict PASS is still not accepted by the PASS gate", "Verdict PASS 0/0/0 abc1234", "none"],
 ];
 
 const CODE = { pass: 0, fail: 1, none: 2, stale: 3 };

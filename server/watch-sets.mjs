@@ -741,7 +741,9 @@ export function itemVerdict(item) {
     // and never a PASS. It shows the reviewer's own line; the merge gate (vs verdict) still refuses it as untyped.
     // Known implementers keep `done (impl)`: their FAIL words are reports, not review verdicts.
     if (isImplItem(item)) return null;
-    const fail = untypedFailLine(source) ?? untypedFailLine(item.report);
+    // The agent's own final (or extracted verdictLine, even when empty) is authoritative: never fall back to a
+    // digest-synthesized `FAIL:` in item.report when we already read the final and found no FAIL line.
+    const fail = untypedFailLine(source) ?? (item.final == null && item.verdictLine == null ? untypedFailLine(item.report) : null);
     return fail ? `FAIL (untyped) ${oneLine(fail, 120)}` : null;
   }
   const prefix = v.kind === "plan" ? "plan:" : v.base ? v.base + ".." : "";

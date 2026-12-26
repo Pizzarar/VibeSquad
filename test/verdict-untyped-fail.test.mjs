@@ -52,6 +52,17 @@ test("3381 null paths: no verdict stays NO VERDICT, a typed PASS stays PASS, pro
   assert.equal(untypedFailLine(undefined), null);
 });
 
+test("no-verdict-label: authoritative item.final or empty item.verdictLine ignores a digest-synthesized FAIL in item.report", () => {
+  const ux = { kind: "agent", ref: "rn-ux", state: "done", labels: { role: "worker", profile: "UX Review" } };
+  const cleanFinal = "Verdict for be3972f0e: PASS. No critical or major issues.\n| Send error | Partly fixed | Banner says \"Not sent: 1 failed (kept open below)\" |";
+  const staleReport = "FAIL: Verdict for be3972f0e: PASS. No critical or major issues.";
+  assert.equal(itemVerdict({ ...ux, final: cleanFinal, report: staleReport }), null);
+  assert.match(verdictBlock({ items: [{ ...ux, final: cleanFinal, report: staleReport }] }), /agent rn-ux: NO VERDICT/);
+  assert.equal(itemVerdict({ ...ux, verdictLine: "", report: staleReport }), null);
+  // Real untyped FAIL in item.final still reports FAIL (untyped).
+  assert.equal(itemVerdict({ ...ux, final: "Verdict FAIL (see H1)", report: "PASS: ok" }), "FAIL (untyped) Verdict FAIL (see H1)");
+});
+
 test("3380: reduceTurn reads an adapter's own turn_done stopReason cancelled as a cancelled turn, with the runner's note", () => {
   const t = { status: "idle", errored: false };
   reduceTurn(t, { type: "input" });

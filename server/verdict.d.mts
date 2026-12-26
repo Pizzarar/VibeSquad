@@ -20,6 +20,9 @@ export function extractVerdictLine(text: unknown): string | null;
 export function reportsFailure(text: unknown): boolean;
 export function failureVerdictLine(text: unknown): string | null;
 export const UNTYPED_FAIL_TAG: string;
+export const CONTRADICTORY_PASS_TAG: string;
+export function contradictoryPass(line: unknown): boolean;
+export function stripUnverifiedPrefix(text: unknown): string;
 export function failureDigestLabel(line: unknown): string;
 export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string; base?: string } | null;
 export type ReviewVerdict = {
