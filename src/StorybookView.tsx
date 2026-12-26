@@ -2087,16 +2087,17 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     if (snap?.availableRefs?.length) setLastKnownAvailableRefs(snap.availableRefs);
   }, [snap?.defaultRef, snap?.availableRefs]);
   const defaultRef = snap?.defaultRef ?? lastKnownDefaultRef;
+  const snapRef = snap?.ref?.trim() || "";
   const availableRefs = useMemo(() => {
     if (snap?.availableRefs?.length) return snap.availableRefs;
     if (lastKnownAvailableRefs.length) return lastKnownAvailableRefs;
-    return snap?.ref ? [snap.ref] : [];
-  }, [snap?.availableRefs, snap?.ref, lastKnownAvailableRefs]);
+    return snapRef ? [snapRef] : [];
+  }, [snap?.availableRefs, snapRef, lastKnownAvailableRefs]);
   const freshness = useMemo(() => (snap ? describeFreshness(snap) : null), [snap]);
   const isLoading = state.kind === "loading";
   const activeRefValue = isLoading
     ? (selectedRef ?? defaultRef ?? "")
-    : (snap?.ref ?? selectedRef ?? defaultRef ?? "");
+    : (snapRef || selectedRef || defaultRef || "");
   const isReviewRef = Boolean(freshness?.isReviewBranch);
   const activeRefIsReview = activeRefValue.startsWith("storybook/review-");
   const showRefSelect = availableRefs.length > 1;
@@ -2104,10 +2105,12 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     ? `${activeRefValue}${activeRefIsReview ? " (read-only review copy)" : ""} — switch Storybook branch`
     : "Switch between the game branch and a local review branch (read-only)";
   const loadingRef = selectedRef ?? defaultRef;
-  const loadingText = loadingRef
-    ? `Loading ${refDisplayLabel(loadingRef, defaultRef)}…${loadingRef.startsWith("storybook/review-") ? " (read-only)" : ""}`
+  const loadingRefLabel = refDisplayLabel(loadingRef, defaultRef);
+  const loadingText = loadingRefLabel
+    ? `Loading ${loadingRefLabel}…${loadingRef?.startsWith("storybook/review-") ? " (read-only)" : ""}`
     : "Loading Storybook…";
-  const defaultRefLabel = defaultRef ? refDisplayLabel(defaultRef, defaultRef) : "game branch";
+  const defaultRefLabel = refDisplayLabel(defaultRef, defaultRef) || "game branch";
+  const snapRefLabel = snapRef ? refDisplayLabel(snapRef, defaultRef) : "";
   const switchRef = useCallback((nextRef: string) => {
     const target = !nextRef || (defaultRef && nextRef === defaultRef) ? null : nextRef;
     setSelectedRef(target);
@@ -2189,7 +2192,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const applySha = marks.lastApply?.committed ?? null;
     const applyBranch = marks.lastApply?.branch ?? branch;
     const needsBranchList = Boolean(branch && branch !== syncedBranchRef.current && !availableRefs.includes(branch));
-    const needsApplyReload = Boolean(applySha && applySha !== syncedApplyShaRef.current && snap.ref === applyBranch);
+    const needsApplyReload = Boolean(applySha && applySha !== syncedApplyShaRef.current && applyBranch && snap.ref === applyBranch);
     if (!needsBranchList && !needsApplyReload) return;
     if (needsBranchList) syncedBranchRef.current = branch;
     if (needsApplyReload) syncedApplyShaRef.current = applySha;
@@ -2481,13 +2484,13 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   const mockSummaryText = useMemo(() => {
     if (!storyMap || !snap) return "";
-    if (storyMap.mode === "empty") return `${snap.entities.length} items · ${snap.ref} @ ${shortSha(snap.sha)}`;
+    if (storyMap.mode === "empty") return `${snap.entities.length} items · ${snapRef ? `${snapRef} @ ` : ""}${shortSha(snap.sha)}`;
     const unit = storyMap.mode === "scenes" ? "scene" : "quest";
     const parts = [`${storyMap.nodes.length} ${unit}${storyMap.nodes.length === 1 ? "" : "s"}`];
     if (storyMap.endingCount > 0) parts.push(`${storyMap.endingCount} ending${storyMap.endingCount === 1 ? "" : "s"}`);
     parts.push(`${storyMap.breaks.length} break${storyMap.breaks.length === 1 ? "" : "s"}`);
     return parts.join(", ");
-  }, [storyMap, snap]);
+  }, [storyMap, snap, snapRef]);
 
   const activeTabContent = snap && (
     <>
@@ -2672,7 +2675,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </span>
           )}
           {snap && mockSummaryText && (
-            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={freshness?.tooltip ?? `${snap.ref} ${shortSha(snap.sha)}`}>
+            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={freshness?.tooltip ?? (snapRef ? `${snapRef} ${shortSha(snap.sha)}` : shortSha(snap.sha))}>
               {mockSummaryText}
             </span>
           )}
@@ -2799,8 +2802,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </span>
           )}
           {snap && (
-            <span className={`sb-sha sb-mono${isReviewRef ? " sb-sha-review" : ""}`} title={freshness?.tooltip ?? `${snap.ref} @ ${snap.sha}`} data-testid="sb-sha">
-              {refDisplayLabel(snap.ref, defaultRef)} @ {shortSha(snap.sha)}
+            <span className={`sb-sha sb-mono${isReviewRef ? " sb-sha-review" : ""}`} title={freshness?.tooltip ?? (snapRef ? `${snapRef} @ ${snap.sha}` : shortSha(snap.sha))} data-testid="sb-sha">
+              {snapRefLabel ? `${snapRefLabel} @ ${shortSha(snap.sha)}` : shortSha(snap.sha)}
             </span>
           )}
           {snap && freshness && (
