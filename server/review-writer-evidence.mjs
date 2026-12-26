@@ -285,28 +285,46 @@ async function gitCommonDir(dir, git) {
 }
 
 /**
- * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
- * directory is a missing worktree in the configured sanctuary namespace for that repo.
+ * idea-2983: partition candidate runs into those sharing the review repo's git common dir (`sameRepo`) and those on disk
+ * in a different valid git repo (`otherRepo`). Any missing, relative, unreadable, or non-git cwd (except a swept worktree
+ * in *this* repo's managed sanctuary when `allowSwept` is true) fails closed (`ok: false`).
  */
-export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
+export async function partitionRunsByRepo(cwd, runs, git = defaultGit, { allowSwept = false } = {}) {
   const want = await gitCommonDir(cwd, git);
-  if (!want) return false;
+  if (!want) return { ok: false, sameRepo: [], otherRepo: [] };
   const seen = new Map();
+  const sameRepo = [];
+  const otherRepo = [];
   for (const a of runs) {
     const raw = typeof a?.cwd === "string" ? a.cwd.trim() : "";
-    if (!raw || !path.isAbsolute(raw)) return false;
+    if (!raw || !path.isAbsolute(raw)) return { ok: false, sameRepo: [], otherRepo: [] };
     const dir = path.resolve(raw);
     try {
       fs.lstatSync(dir);
     } catch (error) {
       if (allowSwept && error.code === "ENOENT" &&
-          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) continue;
-      return false;
+          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) {
+        sameRepo.push(a);
+        continue;
+      }
+      return { ok: false, sameRepo: [], otherRepo: [] };
     }
     if (!seen.has(dir)) seen.set(dir, await gitCommonDir(dir, git));
-    if (seen.get(dir) !== want) return false;
+    const common = seen.get(dir);
+    if (!common) return { ok: false, sameRepo: [], otherRepo: [] };
+    if (common === want) sameRepo.push(a);
+    else otherRepo.push(a);
   }
-  return true;
+  return { ok: true, sameRepo, otherRepo };
+}
+
+/**
+ * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
+ * directory is a missing worktree in the configured sanctuary namespace for that repo.
+ */
+export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
+  const res = await partitionRunsByRepo(cwd, runs, git, { allowSwept });
+  return res.ok && res.otherRepo.length === 0;
 }
 
 /**

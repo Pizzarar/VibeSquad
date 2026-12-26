@@ -1939,12 +1939,46 @@ function runBranchLabel(run, worktrees) {
   return worktreeNameOfCwd(run?.cwd) || "unknown";
 }
 
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
+/**
+ * idea-2983 / Solid223 H1: true unless we can prove NO in-scope commit's author or committer time falls inside the
+ * other-repo run's window. Fails closed (keeps the run as an extra writer, never explaining a commit) when the run's
+ * window or a commit timestamp is unknown, or when a live run started before an in-scope commit.
+ */
+function otherRepoRunOverlapsCommits(run, act, commits) {
+  const scope = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
+  if (!scope.length) return true;
+  const recStart = isoMs(run?.createdAt);
+  const recEnd = Math.max(isoMs(run?.updatedAt) || -Infinity, isoMs(run?.lastActivityAt) || -Infinity, recStart);
+  const starts = [act?.startMs, recStart].filter(Number.isFinite);
+  const ends = [act?.endMs, recEnd].filter(Number.isFinite);
+  if (!starts.length || !ends.length) return true;
+  const winStart = Math.min(...starts) - COMMIT_SLACK_BEFORE_MS;
+  const status = clean(run?.status).toLowerCase();
+  const winEnd = ["idle", "closed", "error"].includes(status)
+    ? Math.max(...ends) + COMMIT_SLACK_AFTER_MS
+    : Infinity;
+  for (const c of scope) {
+    if (!Number.isFinite(c.authorMs) || !Number.isFinite(c.commitMs)) return true;
+    if ((c.authorMs >= winStart && c.authorMs <= winEnd) || (c.commitMs >= winStart && c.commitMs <= winEnd)) return true;
+  }
+  return false;
+}
+
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
   if (worktrees) ({ runs, extras } = await widenBranchRuns({ runs, names: [...names], agents, worktrees, commits, namesBranch }));
-  const activity = await activityFor(runs);
+  let otherRepo = [];
+  if (typeof partitionRuns === "function") {
+    const part = await partitionRuns(runs);
+    runs = part.sameRepo;
+    otherRepo = part.otherRepo;
+  }
+  const activity = await activityFor([...runs, ...otherRepo]);
+  for (const run of otherRepo) {
+    if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits)) extras.push(run);
+  }
   const unexplained = [];
   const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
   if (judged.fallback || !judged.runs.length) {
