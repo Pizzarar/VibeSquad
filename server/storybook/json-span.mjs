@@ -323,9 +323,10 @@ function detectIndentUnit(text, root) {
 }
 
 function eolAround(text, start, end, fallback) {
-  const idx = text.indexOf("\n", start);
-  if (idx >= 0 && idx < end) {
-    return idx > 0 && text.charCodeAt(idx - 1) === 0x0d ? "\r\n" : "\n";
+  for (let i = start; i < end; i++) {
+    if (text.charCodeAt(i) === 0x0a) {
+      return i > 0 && text.charCodeAt(i - 1) === 0x0d ? "\r\n" : "\n";
+    }
   }
   return fallback;
 }
@@ -354,7 +355,7 @@ function inferStyle(text, node, defaultIndentUnit, defaultEol) {
   if (node.kind === "object" && node.props.length > 0) {
     const ml = hasNewline(text, node.start, node.end);
     base.multiline = ml;
-    base.eol = eolAround(text, node.start, node.end, defaultEol);
+    base.eol = ml ? eolAround(text, node.start, node.end, defaultEol) : defaultEol;
     const p0 = node.props[0];
     const colonToVal = text.slice(p0.colonPos, p0.value.start);
     base.colonSep = /^:[ \t]*$/.test(colonToVal) ? colonToVal : ": ";
@@ -384,7 +385,7 @@ function inferStyle(text, node, defaultIndentUnit, defaultEol) {
   if (node.kind === "array" && node.items.length > 0) {
     const ml = hasNewline(text, node.start, node.end);
     base.multiline = ml;
-    base.eol = eolAround(text, node.start, node.end, defaultEol);
+    base.eol = ml ? eolAround(text, node.start, node.end, defaultEol) : defaultEol;
     if (!ml) {
       const openToItem = text.slice(node.start + 1, node.items[0].start);
       base.bracketSpace = openToItem.length > 0 && /^[ \t]+$/.test(openToItem);

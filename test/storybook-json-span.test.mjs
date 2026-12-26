@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { applyJsonEdits, JsonSpanError, parseJsonSpans } from "../server/storybook/json-span.mjs";
-import { authorFor } from "../server/storybook/author.mjs";
+import { authorFor, scanCodeReferences } from "../server/storybook/author.mjs";
 import { makeFakeRepo } from "./storybook-fake-repo.mjs";
 
 const NOW = () => new Date("2026-12-26T12:00:00Z");
@@ -407,5 +407,147 @@ test("A1: randomized span edits match plain object edits across styles", () => {
       assert.deepEqual(JSON.parse(text), doc);
       assert.equal(text.endsWith(eol), finalNl !== "", "final newline preserved across random edits");
     }
+  }
+});
+
+test("I: json-span handles a 3 MB single-line JSON file without quadratic slowdown", { timeout: 15_000 }, () => {
+  const entries = [];
+  let bytes = 0;
+  for (let i = 0; bytes < 3 * 1024 * 1024; i++) {
+    const item = `{"id":"item_${i}","label":"Synthetic entry ${i} for single-line speed verification","val":1.0}`;
+    entries.push(item);
+    bytes += item.length + 1;
+  }
+  const raw = `{"items":[${entries.join(",")}]}`;
+  assert.ok(raw.length > 3 * 1024 * 1024, `expected > 3 MB, got ${raw.length}`);
+  assert.equal(raw.includes("\n"), false);
+
+  const t0 = Date.now();
+  const out = applyJsonEdits(raw, [{ op: "set", path: ["items", 0, "label"], value: "Updated entry 0" }]);
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 10_000, `expected < 10s on 3 MB single-line JSON, took ${elapsedMs}ms`);
+  assert.ok(out.includes('"label":"Updated entry 0"'));
+  assert.ok(out.includes('"val":1.0'));
+  assert.equal(out.includes("\n"), false);
+});
+
+test("G/H/J/K: remove dependency note, bounded code-ref scan, invalid UTF-8 refusal, and optional ref file safety", async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = tmpRoot("vs-ghjk-wt-");
+  try {
+    fs.writeFileSync(path.join(fake.origin, "data/questlines.json"), JSON.stringify({
+      questlines: {
+        popper: {
+          steps: [
+            { id: "step_one", title: "Step One", story: "First.", rep: 0.1 },
+            { id: "step_two", title: "Step Two", story: "Second.", rep: 0.1 },
+            { id: "step_three", title: "Step Three", story: "Third.", rep: 0.1 },
+          ],
+        },
+      },
+    }, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), JSON.stringify({
+      traders: {
+        popper: {
+          rivals: [],
+          lines: { greet: "Hello.", farewell: "Bye." },
+        },
+      },
+    }, null, 2) + "\n", "utf8");
+    // Code/test references to step_two (and noise inside skipped dirs).
+    fs.mkdirSync(path.join(fake.origin, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(fake.origin, "tests"), { recursive: true });
+    fs.mkdirSync(path.join(fake.origin, "addons/thirdparty"), { recursive: true });
+    fs.mkdirSync(path.join(fake.origin, ".godot"), { recursive: true });
+    fs.writeFileSync(path.join(fake.origin, "scripts/hook.gd"), 'const Q = "step_two"\nvar alt = \'step_two\'\n', "utf8");
+    fs.writeFileSync(path.join(fake.origin, "scripts/panel.tscn"), '[node name="step_two"]\n', "utf8");
+    fs.writeFileSync(path.join(fake.origin, "tests/test_q.py"), 'assert "popper.greet" in lines\n', "utf8");
+    fs.writeFileSync(path.join(fake.origin, "scripts/notes.txt"), '"step_two"\n', "utf8"); // ignored extension
+    fs.writeFileSync(path.join(fake.origin, "addons/thirdparty/x.gd"), '"step_two"\n', "utf8"); // skipped dir
+    fs.writeFileSync(path.join(fake.origin, ".godot/cache.json"), '"step_two"\n', "utf8"); // skipped dir
+    git(fake.origin, "add", ".");
+    git(fake.origin, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "ghjk fixture");
+    git(fake.clone, "fetch", "-q", "origin");
+    git(fake.clone, "merge", "--ff-only", "-q", "origin/main");
+
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+
+    // G + H: removing non-last step_two gives dependencyNote AND codeRefWarning (3 hits across hook.gd + panel.tscn; ignores .txt, addons, .godot, self).
+    const rRem = await api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_two" });
+    assert.match(rRem.result.dependencyNote, /"Step Three" \(step_three\) now comes after "Step One" \(step_one\) instead of "Step Two" \(step_two\)\./);
+    assert.equal(rRem.result.codeRefHits, 3);
+    assert.equal(rRem.result.codeRefIncomplete, false);
+    assert.match(rRem.result.codeRefWarning, /3 other places/);
+    assert.deepEqual(rRem.result.codeRefFiles, ["scripts/hook.gd", "scripts/panel.tscn"]);
+    const wt = wtPathFor(wtRoot)(fake.clone, rRem.branch);
+
+    // Undo and confirm removing the LAST step omits dependencyNote.
+    await api.mutate({ action: "undo", commit: rRem.committed });
+    const rLast = await api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_three" });
+    assert.equal(rLast.result.dependencyNote, undefined);
+    await api.mutate({ action: "undo", commit: rLast.committed });
+
+    // H: relation line removal finds "popper.greet" in tests/test_q.py.
+    const rLine = await api.mutate({ action: "line-remove", speaker: "popper", key: "greet" });
+    assert.equal(rLine.result.codeRefHits, 1);
+    assert.match(rLine.result.codeRefWarning, /1 other place/);
+    await api.mutate({ action: "undo", commit: rLine.committed });
+
+    // H: symlink is never followed; bound hit sets incomplete + "couldn't check everything".
+    const outsideFile = path.join(wtRoot, "outside.gd");
+    fs.writeFileSync(outsideFile, '"step_two"\n', "utf8");
+    fs.symlinkSync(outsideFile, path.join(wt, "scripts/link.gd"));
+    const scanOk = scanCodeReferences(wt, "step_two", { excludeRel: "data/questlines.json" });
+    assert.equal(scanOk.hits, 3, "symlink outside worktree must be ignored");
+    const boundedApi = authorFor(fake.clone, {
+      now: NOW,
+      managedPath: wtPathFor(wtRoot),
+      allowedGitRoots: [fake.root],
+      codeScan: { maxFiles: 1 },
+    });
+    const rBound = await boundedApi.mutate({ action: "quest-step-remove", trader: "popper", id: "step_two" });
+    assert.equal(rBound.result.codeRefIncomplete, true);
+    assert.match(rBound.result.codeRefWarning, /couldn't check everything/i);
+    await api.mutate({ action: "undo", commit: rBound.committed });
+    fs.rmSync(path.join(wt, "scripts/link.gd"));
+
+    // K: missing optional data/contracts.json is fine (already tested above); invalid JSON refuses removal.
+    const contractsPath = path.join(wt, "data/contracts.json");
+    fs.writeFileSync(contractsPath, "{not valid json", "utf8");
+    const qlBeforeBad = fs.readFileSync(path.join(wt, "data/questlines.json"));
+    await assert.rejects(
+      api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_two" }),
+      (e) => e.status === 409 && /contracts\.json/.test(e.message) && /not valid JSON/i.test(e.message),
+    );
+    assert.deepEqual(fs.readFileSync(path.join(wt, "data/questlines.json")), qlBeforeBad, "nothing written on invalid optional file");
+
+    // K: symlinked optional data/contracts.json refuses removal (even pointing outside).
+    fs.rmSync(contractsPath);
+    const outsideContracts = path.join(wtRoot, "outside-contracts.json");
+    fs.writeFileSync(outsideContracts, JSON.stringify({ contracts: [] }), "utf8");
+    fs.symlinkSync(outsideContracts, contractsPath);
+    await assert.rejects(
+      api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_two" }),
+      (e) => e.status === 403 && /contracts\.json/.test(e.message) && /symlink/i.test(e.message),
+    );
+    assert.deepEqual(fs.readFileSync(path.join(wt, "data/questlines.json")), qlBeforeBad, "nothing written on symlinked optional file");
+    fs.rmSync(contractsPath);
+
+    // J: invalid UTF-8 bytes in target file refuse in plain words and leave bytes untouched.
+    const badBytes = Buffer.concat([Buffer.from('{"questlines":{"popper":{"steps":[{"id":"x","title":"'), Buffer.from([0xff, 0xfe]), Buffer.from('"}]}}}')]);
+    const qlPath = path.join(wt, "data/questlines.json");
+    const origQlBytes = fs.readFileSync(qlPath);
+    fs.writeFileSync(qlPath, badBytes);
+    git(wt, "add", "data/questlines.json");
+    git(wt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "bad utf8");
+    await assert.rejects(
+      api.mutate({ action: "quest-step-remove", trader: "popper", id: "x" }),
+      (e) => e.status === 409 && /not valid UTF-8/i.test(e.message),
+    );
+    assert.deepEqual(fs.readFileSync(qlPath), badBytes, "invalid UTF-8 file left untouched");
+    fs.writeFileSync(qlPath, origQlBytes);
+  } finally {
+    fake.cleanup();
+    fs.rmSync(wtRoot, { recursive: true, force: true });
   }
 });

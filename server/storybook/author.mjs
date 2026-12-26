@@ -408,9 +408,18 @@ function readLookupJson(wt, rel, { allowArray = false } = {}) {
   return doc;
 }
 
+function readUtf8Strict(full, label) {
+  const rawBytes = fs.readFileSync(full);
+  const rawText = rawBytes.toString("utf8");
+  if (!Buffer.from(rawText, "utf8").equals(rawBytes)) {
+    throw new MarkError(`${label} is not valid UTF-8 text and cannot be edited safely.`, 409);
+  }
+  return rawText;
+}
+
 function readJsonChecked(wt, rel, { allowArray = false } = {}) {
   const full = assertSafeDataFile(wt, rel);
-  const rawText = fs.readFileSync(full, "utf8");
+  const rawText = readUtf8Strict(full, rel);
   const mode = fs.lstatSync(full).mode & 0o777;
   let doc;
   try {
@@ -427,16 +436,189 @@ function readJsonChecked(wt, rel, { allowArray = false } = {}) {
 }
 
 function readOptionalJsonSafe(wt, rel) {
-  const full = resolveInsideWorktree(wt, rel);
-  if (!full) return null;
-  const lst = fs.lstatSync(full, { throwIfNoEntry: false });
-  if (!lst || lst.isSymbolicLink() || !lst.isFile()) return null;
-  try {
-    const doc = JSON.parse(fs.readFileSync(full, "utf8"));
-    return doc && typeof doc === "object" ? doc : null;
-  } catch {
-    return null;
+  if (typeof rel !== "string" || !rel || path.isAbsolute(rel) || rel.includes("\\")) {
+    throw new MarkError(`Can't check references in ${String(rel)} because the path is invalid. Nothing was removed.`, 403);
   }
+  const parts = rel.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new MarkError(`Can't check references in ${rel} because the path is invalid. Nothing was removed.`, 403);
+  }
+  const realRoot = fs.realpathSync.native(path.resolve(wt));
+  for (let i = 0; i < parts.length; i++) {
+    const cur = path.join(realRoot, ...parts.slice(0, i + 1));
+    const isLast = i === parts.length - 1;
+    const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (!lst) return null;
+    if (lst.isSymbolicLink()) {
+      throw new MarkError(`Can't check references in ${rel} because it is a symlink. Nothing was removed.`, 403);
+    }
+    if (isLast) {
+      if (!lst.isFile()) {
+        throw new MarkError(`Can't check references in ${rel} because it is not a regular file. Nothing was removed.`, 409);
+      }
+    } else if (!lst.isDirectory()) {
+      throw new MarkError(`Can't check references in ${rel} because its folder path is not a directory. Nothing was removed.`, 409);
+    }
+    if (!sameReal(fs.realpathSync.native(cur), cur)) {
+      throw new MarkError(`Can't check references in ${rel} because it points outside the review copy. Nothing was removed.`, 403);
+    }
+  }
+  const full = path.join(realRoot, ...parts);
+  let rawBytes;
+  try {
+    rawBytes = fs.readFileSync(full);
+  } catch {
+    throw new MarkError(`Can't check references in ${rel} because it could not be read. Nothing was removed.`, 409);
+  }
+  const rawText = rawBytes.toString("utf8");
+  if (!Buffer.from(rawText, "utf8").equals(rawBytes)) {
+    throw new MarkError(`Can't check references in ${rel} because it is not valid UTF-8 text. Nothing was removed.`, 409);
+  }
+  let doc;
+  try {
+    doc = JSON.parse(rawText);
+  } catch {
+    throw new MarkError(`Can't check references in ${rel} because it is not valid JSON. Nothing was removed.`, 409);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new MarkError(`Can't check references in ${rel} because its format is unexpected. Nothing was removed.`, 409);
+  }
+  return doc;
+}
+
+const CODE_SCAN_EXTS = new Set([".gd", ".tscn", ".py", ".json"]);
+const CODE_SCAN_SKIP_DIRS = new Set([".git", ".godot", "addons"]);
+export const CODE_SCAN_LIMITS = Object.freeze({
+  maxFiles: 2000,
+  maxFileBytes: 1024 * 1024,
+  maxTotalBytes: 20 * 1024 * 1024,
+  maxMs: 1500,
+});
+
+function countTokenInText(text, token) {
+  let count = 0;
+  for (const quote of ['"', "'"]) {
+    const needle = `${quote}${token}${quote}`;
+    let pos = 0;
+    while (true) {
+      const idx = text.indexOf(needle, pos);
+      if (idx < 0) break;
+      count++;
+      pos = idx + needle.length;
+    }
+  }
+  return count;
+}
+
+/**
+ * Read-only, symlink-free, bounded search across the review copy's game code/tests/data
+ * for an exact quoted token (no shell, no regex).
+ */
+export function scanCodeReferences(wt, token, {
+  excludeRel = "",
+  maxFiles = CODE_SCAN_LIMITS.maxFiles,
+  maxFileBytes = CODE_SCAN_LIMITS.maxFileBytes,
+  maxTotalBytes = CODE_SCAN_LIMITS.maxTotalBytes,
+  maxMs = CODE_SCAN_LIMITS.maxMs,
+  now = Date.now,
+} = {}) {
+  const res = { hits: 0, files: [], incomplete: false };
+  if (typeof token !== "string" || !token) return res;
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync.native(path.resolve(wt));
+  } catch {
+    res.incomplete = true;
+    return res;
+  }
+  const deadline = now() + maxMs;
+  let filesScanned = 0;
+  let bytesScanned = 0;
+  const normExclude = excludeRel.replace(/\\/g, "/");
+  const stack = [""];
+
+  while (stack.length > 0) {
+    if (now() > deadline) {
+      res.incomplete = true;
+      break;
+    }
+    const relDir = stack.pop();
+    const absDir = relDir ? path.join(realRoot, relDir) : realRoot;
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir);
+    } catch {
+      res.incomplete = true;
+      continue;
+    }
+    entries.sort();
+    for (const name of entries) {
+      if (now() > deadline) {
+        res.incomplete = true;
+        return res;
+      }
+      const rel = relDir ? `${relDir}/${name}` : name;
+      const abs = path.join(realRoot, rel);
+      let lst;
+      try {
+        lst = fs.lstatSync(abs);
+      } catch {
+        res.incomplete = true;
+        continue;
+      }
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        if (CODE_SCAN_SKIP_DIRS.has(name)) continue;
+        stack.push(rel);
+        continue;
+      }
+      if (!lst.isFile()) continue;
+      if (rel === normExclude) continue;
+      if (!CODE_SCAN_EXTS.has(path.extname(name).toLowerCase())) continue;
+      if (filesScanned >= maxFiles) {
+        res.incomplete = true;
+        return res;
+      }
+      if (lst.size > maxFileBytes || bytesScanned + lst.size > maxTotalBytes) {
+        res.incomplete = true;
+        continue;
+      }
+      filesScanned++;
+      bytesScanned += lst.size;
+      let text;
+      try {
+        text = fs.readFileSync(abs, "utf8");
+      } catch {
+        res.incomplete = true;
+        continue;
+      }
+      const n = countTokenInText(text, token);
+      if (n > 0) {
+        res.hits += n;
+        if (res.files.length < 20) res.files.push(rel);
+      }
+    }
+  }
+  return res;
+}
+
+function codeRefFields(scan) {
+  if (!scan || (scan.hits === 0 && !scan.incomplete)) return {};
+  const placeWord = scan.hits === 1 ? "place" : "places";
+  let warning;
+  if (scan.hits > 0 && scan.incomplete) {
+    warning = `Heads up: also mentioned in ${scan.hits} other ${placeWord} in game files (couldn't check everything).`;
+  } else if (scan.hits > 0) {
+    warning = `Heads up: also mentioned in ${scan.hits} other ${placeWord} in game files.`;
+  } else {
+    warning = "Note: couldn't check everything for other mentions in game files.";
+  }
+  return {
+    codeRefHits: scan.hits,
+    codeRefIncomplete: Boolean(scan.incomplete),
+    ...(scan.files.length ? { codeRefFiles: scan.files.slice(0, 10) } : {}),
+    codeRefWarning: warning,
+  };
 }
 
 const STRUCTURED_QUEST_REF_KEYS = new Set([
@@ -587,6 +769,22 @@ function describeReorderDependencies(steps, oldIdx, newIdx) {
   if (highIdx + 1 < steps.length) {
     const afterStep = steps[highIdx + 1];
     changes.push(`${stepLabel(afterStep, afterStep.id)} now comes after ${stepLabel(steps[highIdx], steps[highIdx]?.id)}.`);
+  }
+  return changes;
+}
+
+function describeRemoveDependencies(steps, idx) {
+  if (idx < 0 || idx >= steps.length - 1) return [];
+  const removed = steps[idx];
+  const next = steps[idx + 1];
+  const prev = idx > 0 ? steps[idx - 1] : null;
+  const changes = [];
+  changes.push(prev
+    ? `${stepLabel(next, next.id)} now comes after ${stepLabel(prev, prev.id)} instead of ${stepLabel(removed, removed?.id)}.`
+    : `${stepLabel(next, next.id)} is now first and no longer comes after ${stepLabel(removed, removed?.id)}.`);
+  const laterCount = steps.length - 1 - idx;
+  if (laterCount > 1) {
+    changes.push(`${laterCount} later steps moved up one position.`);
   }
   return changes;
 }
@@ -770,7 +968,7 @@ function targetFileFor(cmd) {
   }
 }
 
-function applyMutation(wt, cmd) {
+function applyMutation(wt, cmd, scanOpts = {}) {
   const rel = targetFileFor(cmd);
   const { full, doc, rawText, mode } = readJsonChecked(wt, rel, { allowArray: rel === DATA_FILES.locations });
   const ops = [];
@@ -838,13 +1036,21 @@ function applyMutation(wt, cmd) {
         409,
       );
     }
+    const dependencyChanges = describeRemoveDependencies(steps, idx);
+    const codeScan = scanCodeReferences(wt, cmd.id, { ...scanOpts, excludeRel: rel });
     steps.splice(idx, 1);
     ops.push({ op: "delete", path: ["questlines", cmd.trader, "steps", idx] });
     commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `remove quest step ${cmd.id} from ${cmd.trader}`,
-      result: { trader: cmd.trader, id: cmd.id, count: steps.length },
+      result: {
+        trader: cmd.trader,
+        id: cmd.id,
+        count: steps.length,
+        ...(dependencyChanges.length ? { dependencyChanges, dependencyNote: dependencyChanges.join(" ") } : {}),
+        ...codeRefFields(codeScan),
+      },
     };
   }
 
@@ -1123,13 +1329,19 @@ function applyMutation(wt, cmd) {
         409,
       );
     }
+    const codeScan = scanCodeReferences(wt, `${cmd.speaker}.${cmd.key}`, { ...scanOpts, excludeRel: rel });
     delete lines[cmd.key];
     ops.push({ op: "delete", path: ["traders", cmd.speaker, "lines", cmd.key] });
     commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `remove line ${cmd.speaker}.${cmd.key}`,
-      result: { target: "relation", speaker: cmd.speaker, key: cmd.key },
+      result: {
+        target: "relation",
+        speaker: cmd.speaker,
+        key: cmd.key,
+        ...codeRefFields(codeScan),
+      },
     };
   }
 
@@ -1158,7 +1370,7 @@ async function assertNoStagedFiles(wt) {
  * Execute one validated authoring mutation inside the linked review worktree, sync tools/review_pack.py --write when
  * present, and commit on storybook/review-*. Rolls back cleanly on any error. Never touches the main checkout.
  */
-async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null) {
+async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null, scanOpts = {}) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   await assertOnReviewBranch(wt, branch);
@@ -1217,7 +1429,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   const marksSnapBefore = readMarksIfPresent(wt);
 
   try {
-    const mutated = applyMutation(wt, cmd);
+    const mutated = applyMutation(wt, cmd, scanOpts);
     let reviewPackState = "absent";
     if (hasReviewTool(wt)) {
       const written = await runReviewTool(wt, ["tools/review_pack.py", "--write"], toolOpts);
@@ -1484,9 +1696,10 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
  */
 export function authorFor(
   repo,
-  { now = () => new Date(), toolTimeoutMs = APPLY_TOOL_TIMEOUT_MS, toolMaxOutputBytes = APPLY_TOOL_MAX_OUTPUT, pythons, ...o } = {},
+  { now = () => new Date(), toolTimeoutMs = APPLY_TOOL_TIMEOUT_MS, toolMaxOutputBytes = APPLY_TOOL_MAX_OUTPUT, pythons, codeScan, ...o } = {},
 ) {
   const toolOpts = { timeoutMs: toolTimeoutMs, maxOutputBytes: toolMaxOutputBytes, ...(pythons ? { pythons } : {}) };
+  const scanOpts = codeScan && typeof codeScan === "object" ? codeScan : {};
   return {
     mutate: (payload) => {
       let cmd;
@@ -1503,7 +1716,7 @@ export function authorFor(
           return undoAuthorIn(ses.path, ses.branch, cmd.commit, repoInfo.commonDirReal);
         }
         const ses = await ensureSession(repo, { ...o, now: now(), create: true });
-        return authorIn(ses.path, ses.branch, cmd, toolOpts, repoInfo.commonDirReal);
+        return authorIn(ses.path, ses.branch, cmd, toolOpts, repoInfo.commonDirReal, scanOpts);
       });
     },
   };
