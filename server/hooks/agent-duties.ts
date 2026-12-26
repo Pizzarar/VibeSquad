@@ -2718,6 +2718,8 @@ function log(message: string) {
   (toStderr ? console.error : console.log)(`[vibesquad] ${message}`);
 }
 
+const loggedLegacyWaiverFiles = new Set<string>();
+
 export function createPlugin(overrides: Partial<Deps> = {}) {
   const deps: Deps = { ...DEFAULT_DEPS, ...overrides };
   // idea-2821: the daemon compare-and-clear pairs with the daemon setLabels only. A host that brings its own label writer
@@ -2728,11 +2730,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
     const openAskIndex = createOpenAskIndex({ ...(deps.openAskMaxBytes !== undefined ? { maxBytes: deps.openAskMaxBytes } : {}) });
-    // idea-2795: review-waivers/grants.json has no integrity check, so a process running as the same OS user
-    // (which can already read ~/.vibesquad/local-token) could forge a record; accepted within the same-user trust boundary.
+    // idea-2826: waivers are admitted only through the authenticated owner route and held in memory.
+    // Ignore any legacy review-waivers/grants.json on disk without reading or deleting it, and log once.
+    const legacyGrantsFile = path.join(baseDir(), "review-waivers", "grants.json");
+    if (!loggedLegacyWaiverFiles.has(legacyGrantsFile) && fs.existsSync(legacyGrantsFile)) {
+      loggedLegacyWaiverFiles.add(legacyGrantsFile);
+      log("review-waiver: ignoring legacy grants.json (waivers are memory-only; re-approve from chat/Decide if needed)");
+    }
     const reviewWaivers = createReviewWaivers({
-      file: path.join(baseDir(), "review-waivers", "grants.json"),
-      log,
       appendLog,
       laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
         ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),

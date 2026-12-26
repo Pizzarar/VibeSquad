@@ -32,7 +32,6 @@ let fixtureRuns = 0;
 let onFixtureRun;
 const waiverTime = Date.parse("2026-12-18T13:00:00Z");
 const waiverBook = createReviewWaivers({
-  file: join(home, "fixture-waivers.json"),
   laneExists: (t, l) => t === team && l === lane,
   now: () => waiverTime,
   appendLog: (teamId, { lane: laneId, ...entry }) => appendVsLogEntry({ teamId, laneId, ...entry }, { homeDir: home }),
