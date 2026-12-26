@@ -3701,3 +3701,21 @@ html[data-vibe="boring"] .phone-action-slide-handle {
   cursor: grab;
   touch-action: none;
 }
+
+/* idea-3748: flatten nested proposal Apply card borders inside a chat bubble to one visible border. */
+html[data-vibe="boring"] .tl-assistant .decision-card .proposal-apply-card {
+  border: 0;
+  border-radius: 0;
+  padding: 6px 0 0;
+  background: transparent;
+}
+html[data-vibe="boring"] .tl-assistant .proposal-apply-card .phone-action-diff {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+}
+html[data-vibe="boring"] .tl-assistant .proposal-apply-card .phone-action-slide {
+  border: 0;
+  background: var(--surface-3, var(--surface-2, var(--bg)));
+}
