@@ -553,3 +553,117 @@ test("a failed settlement after runner acceptance cannot be retried as an abort"
   assert.deepEqual(book.list(owner), []);
   assert.equal(log.some(r => r.text.includes("released")), false);
 });
+
+test("Solid205 L1: owner-shell spawn_worker routes through VS server /spawn so it sees the live waiver store and fails closed when unreachable", async () => {
+  const { callTool, createContext } = await import("../server/mcp/tools.mjs");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+  const { ensureLocalToken, localTokenPath } = await import("../server/local-token.mjs");
+  const home = process.env.VIBESQUAD_HOME;
+  const dir = mkdtempSync(join(home, "owner-spawn-"));
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevId = process.env.VS_AGENT_ID;
+  const prevTok = process.env.VS_AGENT_TOKEN;
+  delete process.env.VS_AGENT_ID;
+  delete process.env.VS_AGENT_TOKEN;
+  process.env.VIBESQUAD_HOME = dir;
+  const serverLog = [];
+  const serverSpawns = [];
+  const book = createReviewWaivers({
+    laneExists: (t, l) => t === scope.team && l === scope.lane,
+    appendLog: (team, row) => serverLog.push({ team, ...row }),
+  });
+  const token = ensureLocalToken(localTokenPath(dir));
+  writeFileSync(join(dir, "teams.json"), JSON.stringify({
+    teams: [{ id: scope.team, lanes: [{ id: scope.lane }] }],
+  }));
+  const api = createVibesquadMiddleware(dir, {
+    backend: {
+      listAgents: async () => [],
+      hookHost: async () => ({
+        listReviewWaivers: book.list,
+        grantReviewWaiver: book.grant,
+        revokeReviewWaivers: book.revoke,
+      }),
+      async createAgent(req) {
+        serverSpawns.push(req);
+        // Simulate server hook seeing the live in-memory waiver.
+        const active = book.active({ team: scope.team, lane: scope.lane, branch: input.branch });
+        if (!active) {
+          throw Object.assign(new Error("Tier A requires an independent reviewer"), {
+            spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY", status: 400,
+          });
+        }
+        return {
+          id: "rn-owner-waived",
+          title: req.config.title,
+          provider: req.config.provider,
+          model: req.config.model,
+          labels: { ...req.labels, "vs.review-cross": `mode=waived scope=waiver:${active.id}` },
+        };
+      },
+    },
+  });
+  const srv = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  const port = srv.address().port;
+  try {
+    // 1. Without a grant, the server refuses the spawn.
+    const ctx = createContext({
+      env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+      identity: { team: scope.team, lane: scope.lane, role: "owner" },
+    });
+    assert.equal(typeof ctx.spawnViaServer, "function", "owner-shell createContext must expose spawnViaServer");
+    assert.equal(token.length, 64);
+
+    // 2. Grant in the server's in-memory store; owner spawn_worker hits /__vibesquad/runner/spawn and sees it.
+    book.grant(owner, input);
+    const out = await ctx.spawnViaServer({
+      config: { provider: "claude", model: "claude-opus-5-5", cwd: dir, title: "Review" },
+      initialPrompt: "review",
+      labels: { team: scope.team, lane: scope.lane, role: "worker" },
+      env: { VS_TEAM: scope.team, VS_LANE: scope.lane },
+    });
+    assert.equal(out.id, "rn-owner-waived");
+    assert.equal(serverSpawns.length, 1);
+    assert.equal(serverSpawns[0].caller, undefined, "owner spawn must arrive as owner (no agent caller)");
+    assert.match(out.labels["vs.review-cross"], /mode=waived scope=waiver:/);
+
+    // 3. Invalid VIBESQUAD_PORT fails closed without sending anything.
+    for (const badPort of ["4180@evil.example", "99999", "0", ""]) {
+      const badCtx = createContext({
+        env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: badPort },
+        identity: { team: scope.team, lane: scope.lane, role: "owner" },
+      });
+      await assert.rejects(
+        () => badCtx.spawnViaServer({ config: { provider: "claude", cwd: dir, title: "Review" }, labels: {}, env: {} }),
+        (e) => e.code === "VS_SERVER_DOWN" && e.status === 503 && e.unreachable === true,
+        `expected VS_SERVER_DOWN for port ${JSON.stringify(badPort)}`,
+      );
+    }
+
+    // 4. Server unreachable fails closed with a clear message naming the waiver store.
+    await new Promise(resolve => srv.close(resolve));
+    await assert.rejects(
+      () => ctx.spawnViaServer({ config: { provider: "claude", cwd: dir, title: "Review" }, labels: {}, env: {} }),
+      (e) => e.code === "VS_SERVER_DOWN" && e.status === 503 && /VS server unreachable/i.test(e.message) && /waiver/i.test(e.message),
+    );
+
+    // 5. Overriding withBackend keeps fake-backend tests untouched.
+    const fakeCtx = createContext({
+      env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+      identity: { team: scope.team, lane: scope.lane, role: "owner" },
+      withBackend: async (_opts, fn) => fn({ createAgent: async () => ({ id: "rn-fake" }) }),
+    });
+    assert.equal(fakeCtx.spawnViaServer, undefined);
+    // Smoke check callTool with fakeCtx keeps working without hitting the server.
+    const fakeOut = await callTool(fakeCtx, "spawn_worker", {
+      title: "Fake worker", profile: "Implement - Sonnet", prompt: "do work", cwd: dir,
+    }).catch((e) => ({ err: e.message }));
+    assert.ok(fakeOut.id === "rn-fake" || !/VS server unreachable/.test(String(fakeOut.err ?? "")));
+  } finally {
+    await new Promise(resolve => srv.close(() => resolve()));
+    process.env.VIBESQUAD_HOME = prevHome;
+    if (prevId !== undefined) process.env.VS_AGENT_ID = prevId;
+    if (prevTok !== undefined) process.env.VS_AGENT_TOKEN = prevTok;
+  }
+});

@@ -9,7 +9,8 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
 import path from "node:path";
-import { isRunnerId } from "../backend/runner-backend.mjs";
+import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
+import { underTestRunner } from "../test-guard.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken } from "../local-token.mjs";
@@ -315,6 +316,35 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       const teams = ctx.teams ?? loadTeamsRegistry();
       return list.map((e) => e?.agent ?? e).filter((a) => a && whoCandidate(a, { teams, wantTeamId: team, wantLane: lane })?.role === "lead");
     },
+    // Solid205 L1: owner-shell spawns go through the running VS server's /spawn so they use its single
+    // in-memory review-waiver store instead of building an empty local hook host. Skipped when a caller
+    // overrides withBackend (tests).
+    ...(!overrides.withBackend ? {
+      async spawnViaServer(body) {
+        const testRun = underTestRunner();
+        const portVar = String((testRun && ctx?.env === process.env ? "" : ctx?.env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
+        const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
+        const port = portVar ? (portOk ? Number(portVar) : NaN) : 4180;
+        const url = `http://127.0.0.1:${portVar ? (portOk ? port : "(invalid port)") : 4180}${VS_SERVER_SPAWN_ROUTE}`;
+        const down = (why) => Object.assign(
+          new Error(`VS server unreachable at ${url} (${why}): owner-shell spawns run through the VibeSquad server so they see its in-memory review waivers; nothing was spawned. Start or restart VibeSquad, then retry.`),
+          { code: "VS_SERVER_DOWN", status: 503, unreachable: true },
+        );
+        if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
+        if (portVar && !portOk) throw down(`VIBESQUAD_PORT ${JSON.stringify(portVar.slice(0, 32))} is not a port number (1-65535)`);
+        let json;
+        try {
+          json = await postToVsServer({ ...ctx, env: { ...ctx.env, VIBESQUAD_PORT: String(port) } }, VS_SERVER_SPAWN_ROUTE, body, { timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS });
+        } catch (e) {
+          if (e?.unreachable) throw down(e.message);
+          throw e;
+        }
+        if (!json?.agent || typeof json.agent !== "object" || !json.agent.id) {
+          throw Object.assign(new Error(`VS server spawn answered without an agent (${url})`), { status: 502 });
+        }
+        return json.agent;
+      },
+    } : {}),
     ...overrides,
   };
   return ctx;
@@ -843,22 +873,23 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     ...(labels.lane ? { VS_LANE: labels.lane } : {}),
     ...(labels.team ? { VS_TEAM: labels.team } : {}),
   };
-  const created = await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) =>
-    b.createAgent({
-      config: {
-        provider, model, cwd: spawnCwd, title,
-        ...(modeId ? { modeId } : {}),
-        ...(thinkingOptionId ? { thinkingOptionId } : {}),
-        ...(spawn.systemPrompt ? { systemPrompt: spawn.systemPrompt } : {}),
-      },
-      // G2: a non-Claude lead cannot cap its own tool output; first boot gets the rule line the successor prompt carries.
-      initialPrompt: asLead && isNonClaudeProvider(provider) ? `${prompt}
+  const spawnBody = {
+    config: {
+      provider, model, cwd: spawnCwd, title,
+      ...(modeId ? { modeId } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(spawn.systemPrompt ? { systemPrompt: spawn.systemPrompt } : {}),
+    },
+    // G2: a non-Claude lead cannot cap its own tool output; first boot gets the rule line the successor prompt carries.
+    initialPrompt: asLead && isNonClaudeProvider(provider) ? `${prompt}
 
 ${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
-      labels,
-      env,
-    }),
-  );
+    labels,
+    env,
+  };
+  const created = !agentCallerOf(ctx) && typeof ctx.spawnViaServer === "function"
+    ? await ctx.spawnViaServer(spawnBody)
+    : await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) => b.createAgent(spawnBody));
   const agent = agentOf(created);
   const result = { id: agent?.id ?? created?.agentId ?? created?.id, title: agent?.title || title };
   const spawnWarnings = [featureWarning, partWarning].filter(Boolean);
