@@ -1,23 +1,41 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstat as fsFstat, fsync as fsFsync,
-  fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as fsRead, readdirSync, readFileSync,
-  realpathSync, renameSync, rmdirSync, unlinkSync, write as fsWrite, writeSync,
+  closeSync, constants, fchmodSync, fstat as fsFstat, fstatSync, fsync as fsFsync,
+  fsyncSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, read as fsRead, readdirSync,
+  readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, write as fsWrite, writeSync,
 } from "node:fs";
-import { join, posix, sep } from "node:path";
+import { dirname, join, posix, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   commitJson, confinedStat, darkroomHome, manifestFor, openFile, resetDarkroomCache,
   safeMedia, safeProject, safeSegment, sourceRoot, stageJson, withUnitManifestLock,
   withUnitManifestLocks,
 } from "./darkroom-assets.mjs";
-import { withFileLock } from "./file-lock.mjs";
+import { isFileLockError, withFileLock } from "./file-lock.mjs";
 import { confineReq } from "./file-search.mjs";
 
 const fstatAsync = promisify(fsFstat);
 const fsyncAsync = promisify(fsFsync);
 const readAsync = promisify(fsRead);
 const writeAsync = promisify(fsWrite);
+
+const defaultFsOps = {
+  renameSync,
+  linkSync,
+  unlinkSync,
+  mkdirSync,
+  fchmodSync,
+  futimesSync,
+  writeAsync,
+  commitJson,
+  withFileLock,
+};
+let fsOps = defaultFsOps;
+
+/** Test-only seam to simulate EXDEV, EPERM, mid-copy crashes, EEXIST races, or lock/commit failures. */
+export function setTrashFsOpsForTest(overrides) {
+  fsOps = overrides ? { ...defaultFsOps, ...overrides } : defaultFsOps;
+}
 
 const ALLOWED_SOURCES = new Set(["generated", "scratch", "repo-scratch", "project"]);
 const TRASH_DIR_NAME = ".trash";
@@ -233,8 +251,12 @@ function ensureParentDirsConfined(root, relPath, source) {
       const target = join(parent, part);
       const existing = lstatSync(target, { throwIfNoEntry: false });
       if (!existing) {
-        mkdirSync(target, { mode: 0o755 });
-        createdDirs.push(target);
+        try {
+          fsOps.mkdirSync(target, { mode: 0o755 });
+          createdDirs.push(target);
+        } catch (error) {
+          if (error?.code !== "EEXIST") throw error;
+        }
       }
       const st = confinedStat(parent, part, false);
       if (!st?.isDirectory()) {
@@ -254,34 +276,56 @@ function ensureParentDirsConfined(root, relPath, source) {
 
 function ensureTrashGitignore(trashPath) {
   const target = join(trashPath, TRASH_GITIGNORE);
+  const expectedBytes = Buffer.from(TRASH_GITIGNORE_BODY, "utf8");
   const existing = lstatSync(target, { throwIfNoEntry: false });
   if (existing) {
     const st = confinedStat(trashPath, TRASH_GITIGNORE, false);
     if (!st?.isFile()) {
       failTrash(403, "Trash ignore file is a symlink or invalid.");
     }
-    return;
+    let opened;
+    try {
+      opened = openFile(trashPath, TRASH_GITIGNORE);
+      if (opened && opened.stat.size === expectedBytes.length) {
+        const current = readFileSync(opened.fd);
+        if (current.equals(expectedBytes)) return;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    } finally {
+      if (opened) closeSync(opened.fd);
+    }
   }
+  const tmp = join(trashPath, `${TRASH_GITIGNORE}.${randomUUID()}.tmp`);
   let fd;
+  let fdClosed = false;
+  let committed = false;
   try {
     fd = openSync(
-      target,
+      tmp,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
       0o600,
     );
-  } catch (error) {
-    if (error?.code === "EEXIST") {
-      const st = confinedStat(trashPath, TRASH_GITIGNORE, false);
-      if (!st?.isFile()) failTrash(403, "Trash ignore file is a symlink or invalid.");
-      return;
-    }
-    throw error;
-  }
-  try {
-    writeSync(fd, TRASH_GITIGNORE_BODY);
+    writeSync(fd, expectedBytes);
     fsyncSync(fd);
-  } finally {
     closeSync(fd);
+    fdClosed = true;
+    const preRename = lstatSync(target, { throwIfNoEntry: false });
+    if (preRename) {
+      const st = confinedStat(trashPath, TRASH_GITIGNORE, false);
+      if (!st?.isFile()) {
+        failTrash(403, "Trash ignore file is a symlink or invalid.");
+      }
+    }
+    fsOps.renameSync(tmp, target);
+    committed = true;
+  } finally {
+    if (fd !== undefined && !fdClosed) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    if (fd !== undefined && !committed) {
+      discardTemp(tmp);
+    }
   }
 }
 
@@ -293,7 +337,11 @@ function ensureTrashDir(root, create = false) {
   const existing = lstatSync(trashPath, { throwIfNoEntry: false });
   if (!existing) {
     if (!create) return null;
-    mkdirSync(trashPath, { mode: 0o700 });
+    try {
+      fsOps.mkdirSync(trashPath, { mode: 0o700 });
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
   }
   const st = confinedStat(root, TRASH_DIR_NAME, false);
   if (!st?.isDirectory()) {
@@ -322,16 +370,23 @@ async function withTrashLock(root, fn, { create = false } = {}) {
   const trashDir = ensureTrashDir(root, create);
   if (!trashDir) return fn(null);
   assertTrashLockSafe(trashDir);
-  return withFileLock(
-    join(trashDir, TRASH_LOCK_BASE),
-    () => fn(trashDir),
-    {
-      timeoutMs: TRASH_LOCK_WAIT_MS,
-      staleMs: TRASH_LOCK_STALE_MS,
-      checkProcessStart: true,
-      keepProvenLive: true,
-    },
-  );
+  try {
+    return await fsOps.withFileLock(
+      join(trashDir, TRASH_LOCK_BASE),
+      () => fn(trashDir),
+      {
+        timeoutMs: TRASH_LOCK_WAIT_MS,
+        staleMs: TRASH_LOCK_STALE_MS,
+        checkProcessStart: true,
+        keepProvenLive: true,
+      },
+    );
+  } catch (error) {
+    if (isFileLockError(error)) {
+      failTrash(503, "Darkroom trash is busy; please try again.");
+    }
+    throw error;
+  }
 }
 
 async function withTrashLocks(roots, fn) {
@@ -363,7 +418,7 @@ async function fsyncDirAsync(dir) {
 async function writeAllAsync(fd, buffer) {
   let offset = 0;
   while (offset < buffer.length) {
-    const { bytesWritten } = await writeAsync(fd, buffer, offset, buffer.length - offset);
+    const { bytesWritten } = await fsOps.writeAsync(fd, buffer, offset, buffer.length - offset);
     if (bytesWritten <= 0) failTrash(500, "Failed to write trash metadata.");
     offset += bytesWritten;
   }
@@ -415,95 +470,208 @@ async function hashOpenedFileAsync(fd) {
   return { sha256: hash.digest("hex"), bytes: pos };
 }
 
-async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, { verifySource, verifyDest } = {}) {
-  verifyDest?.();
-  const destFd = openSync(
-    destPath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o600,
-  );
-  let destClosed = false;
-  let committed = false;
+function isHardLinkFallbackCode(error) {
+  const code = error?.code;
+  return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EMLINK" || code === "ENOSYS";
+}
+
+function undoLinkedDest(destPath, expectedStat) {
   try {
+    const cur = lstatSync(destPath, { throwIfNoEntry: false });
+    if (!cur || cur.isSymbolicLink() || !cur.isFile()) return;
+    if (expectedStat && (cur.dev !== expectedStat.dev || cur.ino !== expectedStat.ino)) return;
+    fsOps.unlinkSync(destPath);
+  } catch { /* best effort */ }
+}
+
+function safeTimestampsSeconds(stat) {
+  const mtimeSec = Number.isFinite(stat?.mtimeMs) ? Math.max(0, stat.mtimeMs / 1000) : null;
+  const atimeSec = Number.isFinite(stat?.atimeMs) ? Math.max(0, stat.atimeMs / 1000) : mtimeSec;
+  if (mtimeSec === null || atimeSec === null) return null;
+  return { atimeSec, mtimeSec };
+}
+
+function applySafeMetadataToFd(fd, stat) {
+  const safeMode = stat.mode & 0o777;
+  fsOps.fchmodSync(fd, safeMode);
+  const times = safeTimestampsSeconds(stat);
+  if (times) {
+    fsOps.futimesSync(fd, times.atimeSec, times.mtimeSec);
+  }
+}
+
+function stripSpecialModeBitsIfNeeded(destPath, expectedStat) {
+  if ((expectedStat.mode & 0o7000) === 0) return;
+  let fd;
+  try {
+    fd = openSync(destPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== expectedStat.dev || st.ino !== expectedStat.ino) return;
+    applySafeMetadataToFd(fd, expectedStat);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
+async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
+  verifySource,
+  verifyDest,
+  expectedSha256,
+  preserveMetadata = false,
+} = {}) {
+  verifyDest?.();
+  const destDir = dirname(destPath);
+  const tmpPath = join(destDir, `.vs-copy-${randomUUID()}.tmp`);
+  let tmpFd;
+  let tmpCreated = false;
+  let tmpClosed = false;
+  let linked = false;
+  let tmpStat;
+  try {
+    tmpFd = openSync(
+      tmpPath,
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+    tmpCreated = true;
+
+    const srcHash = createHash("sha256");
     const buf = Buffer.allocUnsafe(MAX_HASH_CHUNK);
     let pos = 0;
     while (true) {
       const { bytesRead } = await readAsync(srcFd, buf, 0, buf.length, pos);
       if (bytesRead === 0) break;
-      await writeAllAsync(destFd, bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      const chunk = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+      srcHash.update(chunk);
+      await writeAllAsync(tmpFd, chunk);
       pos += bytesRead;
     }
-    await fsyncAsync(destFd);
-    const destStat = await fstatAsync(destFd);
-    if (!destStat.isFile() || destStat.size !== expectedStat.size || pos !== expectedStat.size) {
+    const streamSha256 = srcHash.digest("hex");
+    if (preserveMetadata) {
+      applySafeMetadataToFd(tmpFd, expectedStat);
+    }
+    await fsyncAsync(tmpFd);
+    tmpStat = await fstatAsync(tmpFd);
+    if (!tmpStat.isFile() || tmpStat.size !== expectedStat.size || pos !== expectedStat.size) {
       failTrash(403, "Source file changed during move.");
     }
-    closeSync(destFd);
-    destClosed = true;
-    committed = true;
-  } finally {
-    if (!destClosed) {
-      try { closeSync(destFd); } catch { /* best effort */ }
+    // Verify the fsynced temp file on disk matches the expected sha256 before linking it into place.
+    const { sha256: diskSha256, bytes: diskBytes } = await hashOpenedFileAsync(tmpFd);
+    if (
+      diskBytes !== expectedStat.size
+      || diskSha256 !== streamSha256
+      || (expectedSha256 && diskSha256 !== expectedSha256)
+    ) {
+      failTrash(403, "Copied file failed integrity check.");
     }
-    if (!committed) {
-      try { unlinkSync(destPath); } catch { /* best effort */ }
+    closeSync(tmpFd);
+    tmpClosed = true;
+
+    const srcFstat = await fstatAsync(srcFd);
+    if (!isSameFstatIdentity(srcFstat, expectedStat)) {
+      failTrash(403, "Source file changed during move.");
     }
-  }
-  const srcFstat = await fstatAsync(srcFd);
-  if (!isSameFstatIdentity(srcFstat, expectedStat)) {
-    try { unlinkSync(destPath); } catch { /* best effort */ }
-    failTrash(403, "Source file changed during move.");
-  }
-  try {
+
+    // Strictly synchronous from here through source unlink (no await between rechecks and unlink).
     verifySource?.();
+    const curSrcBeforeLink = lstatSync(srcPath, { throwIfNoEntry: false });
+    if (!isSameFileIdentity(curSrcBeforeLink, expectedStat)) {
+      failTrash(403, "Source file changed during move.");
+    }
+    verifyDest?.();
+    try {
+      fsOps.linkSync(tmpPath, destPath);
+      linked = true;
+    } catch (error) {
+      if (error instanceof DarkroomTrashError) throw error;
+      if (error?.code === "EEXIST") {
+        failTrash(409, "Destination file already exists.");
+      }
+      if (isHardLinkFallbackCode(error)) {
+        failTrash(501, "Target filesystem does not support hard links; original file was kept intact.");
+      }
+      throw error;
+    }
+
+    verifySource?.();
+    const curSrc = lstatSync(srcPath, { throwIfNoEntry: false });
+    if (!isSameFileIdentity(curSrc, expectedStat)) {
+      failTrash(403, "Source file changed during move.");
+    }
+    fsOps.unlinkSync(srcPath);
+    linked = false;
   } catch (error) {
-    try { unlinkSync(destPath); } catch { /* best effort */ }
+    if (linked) {
+      undoLinkedDest(destPath, tmpStat);
+    }
     throw error;
+  } finally {
+    if (tmpFd !== undefined && !tmpClosed) {
+      try { closeSync(tmpFd); } catch { /* best effort */ }
+    }
+    if (tmpCreated) {
+      discardTemp(tmpPath);
+    }
   }
-  const curSrc = lstatSync(srcPath, { throwIfNoEntry: false });
-  if (!isSameFileIdentity(curSrc, expectedStat)) {
-    try { unlinkSync(destPath); } catch { /* best effort */ }
-    failTrash(403, "Source file changed during move.");
-  }
-  unlinkSync(srcPath);
+  await fsyncDirAsync(destDir);
 }
 
-async function moveFileNoOverwriteAsync(srcPath, destPath, expectedStat, { verifySource, verifyDest } = {}) {
+async function moveFileNoOverwriteAsync(srcPath, destPath, expectedStat, {
+  verifySource,
+  verifyDest,
+  expectedSha256,
+  preserveMetadata = false,
+} = {}) {
   verifyDest?.();
   // Prefer hard link + unlink on the same filesystem: atomic AND fails with EEXIST
   // without overwriting an existing file or dangling symlink.
+  let linkSucceeded = false;
   try {
-    linkSync(srcPath, destPath);
-    try {
-      verifySource?.();
-    } catch (error) {
-      try { unlinkSync(destPath); } catch { /* best effort */ }
-      throw error;
-    }
-    const curSrc = lstatSync(srcPath, { throwIfNoEntry: false });
-    if (!isSameFileIdentity(curSrc, expectedStat)) {
-      try { unlinkSync(destPath); } catch { /* best effort */ }
-      failTrash(403, "Source file changed during move.");
-    }
-    unlinkSync(srcPath);
-    return;
+    fsOps.linkSync(srcPath, destPath);
+    linkSucceeded = true;
   } catch (error) {
     if (error instanceof DarkroomTrashError) throw error;
     if (error?.code === "EEXIST") {
       failTrash(409, "Destination file already exists.");
     }
-    if (error?.code !== "EXDEV" && error?.code !== "EPERM" && error?.code !== "ENOTSUP" && error?.code !== "EMLINK") {
+    if (!isHardLinkFallbackCode(error)) {
       throw error;
     }
   }
-  // Cross-device or non-hardlinkable filesystem fallback: O_EXCL async stream copy + fsync + unlink.
+  if (linkSucceeded) {
+    try {
+      verifySource?.();
+      const curSrc = lstatSync(srcPath, { throwIfNoEntry: false });
+      if (!isSameFileIdentity(curSrc, expectedStat)) {
+        failTrash(403, "Source file changed during move.");
+      }
+      fsOps.unlinkSync(srcPath);
+    } catch (error) {
+      // Never treat unlink failure (including EPERM) as "cannot hard-link".
+      undoLinkedDest(destPath, expectedStat);
+      throw error;
+    }
+    if (preserveMetadata) {
+      stripSpecialModeBitsIfNeeded(destPath, expectedStat);
+    }
+    return;
+  }
+  // Cross-device or non-hardlinkable filesystem fallback: copy to temp in dest dir,
+  // fsync, verify sha256, linkSync (never overwrites), recheck source synchronously, unlink source.
   const opened = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const fstat = await fstatAsync(opened);
     if (!isSameFstatIdentity(fstat, expectedStat)) {
       failTrash(403, "Source file changed during move.");
     }
-    await copyFileExclusiveAsync(opened, srcPath, destPath, expectedStat, { verifySource, verifyDest });
+    await copyFileExclusiveAsync(opened, srcPath, destPath, expectedStat, {
+      verifySource,
+      verifyDest,
+      expectedSha256,
+      preserveMetadata,
+    });
   } finally {
     closeSync(opened);
   }
@@ -572,7 +740,7 @@ function classifyMetaError(error) {
 }
 
 function discardTemp(tmp) {
-  try { unlinkSync(tmp); } catch { /* best effort */ }
+  try { fsOps.unlinkSync(tmp); } catch { /* best effort */ }
 }
 
 function unlinkEntryContents(entryDir, payloadName) {
@@ -586,8 +754,11 @@ function unlinkEntryContents(entryDir, payloadName) {
       failTrash(403, "Trash entry contains a symlink or non-file.");
     }
   }
-  for (const name of names) {
-    unlinkSync(join(entryDir, name));
+  // Unlink payload BEFORE meta.json so a failure never leaves an orphaned payload.
+  const ordered = names.filter((n) => n !== META_FILE_NAME);
+  if (names.includes(META_FILE_NAME)) ordered.push(META_FILE_NAME);
+  for (const name of ordered) {
+    fsOps.unlinkSync(join(entryDir, name));
   }
   rmdirSync(entryDir);
 }
@@ -653,7 +824,6 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
       failTrash(403, "Invalid media file name.");
     }
     const destPath = join(entryDir, payloadName);
-    let moved = false;
     let metaWritten = false;
 
     try {
@@ -668,10 +838,12 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
         failTrash(403, "Source asset changed before move.");
       }
       try {
-        renameSync(latest.fullPath, destPath);
+        fsOps.renameSync(latest.fullPath, destPath);
       } catch (error) {
         if (error?.code !== "EXDEV") throw error;
         await moveFileNoOverwriteAsync(latest.fullPath, destPath, fileStat, {
+          expectedSha256: sha256,
+          preserveMetadata: true,
           verifySource: () => {
             const cur = assertConfinedMediaPath(root, relPath, { source, mustExist: true });
             if (!isSameFileIdentity(cur.stat, fileStat)) {
@@ -680,20 +852,17 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
           },
         });
       }
-      moved = true;
       await fsyncDirAsync(entryDir);
       return meta;
     } catch (error) {
-      if (moved) {
+      if (metaWritten) {
+        // Keep meta.json whenever any payload remains (or entry contents cannot be verified).
         try {
-          const trashedStat = lstatSync(destPath);
-          await moveFileNoOverwriteAsync(destPath, check.fullPath, trashedStat);
-        } catch {
-          // Leave file safely inside .trash with its committed meta.json if rollback fails.
-        }
-      }
-      if (!moved && metaWritten) {
-        try { unlinkSync(join(entryDir, META_FILE_NAME)); } catch { /* best effort */ }
+          const remaining = readdirSync(entryDir);
+          if (!remaining.some((name) => name !== META_FILE_NAME)) {
+            fsOps.unlinkSync(join(entryDir, META_FILE_NAME));
+          }
+        } catch { /* best effort */ }
       }
       try {
         if (readdirSync(entryDir).length === 0) rmdirSync(entryDir);
@@ -773,6 +942,8 @@ export async function restoreFromTrashEntry(root, id, { expectedSource } = {}) {
       }
       const payloadPath = join(entryDir, payloadName);
       await moveFileNoOverwriteAsync(payloadPath, recheck.fullPath || targetCheck.fullPath, payloadStat, {
+        expectedSha256: meta.sha256,
+        preserveMetadata: true,
         verifySource: () => {
           const cur = confinedStat(entryDir, payloadName, false);
           if (!isSameFileIdentity(cur, payloadStat)) {
@@ -806,7 +977,7 @@ function clearGeneratedPrunedFlagLocked(root, dir, file) {
   const entry = manifest?.entries.get(file);
   if (entry && entry.pruned === true) {
     delete entry.pruned;
-    commitJson(stageJson(root, `${dir}/manifest.json`, manifest.data));
+    fsOps.commitJson(stageJson(root, `${dir}/manifest.json`, manifest.data));
   }
 }
 
@@ -1016,14 +1187,18 @@ export async function moveToTrash({ home = darkroomHome(), cwd, project, source,
     try {
       meta = await moveToTrashEntry(root, path, { source });
       if (staged) {
-        commitJson(staged);
+        fsOps.commitJson(staged);
         staged = undefined;
       }
       return meta;
     } catch (error) {
       if (staged) discardTemp(staged.tmp);
       if (meta) {
-        try { await restoreFromTrashEntry(root, meta.id, { expectedSource: source }); } catch { /* best effort */ }
+        try {
+          await restoreFromTrashEntry(root, meta.id, { expectedSource: source });
+        } catch {
+          failTrash(500, "Could not update manifest and failed to restore trashed file; it remains safe in .trash.");
+        }
       }
       throw error;
     }
@@ -1082,8 +1257,11 @@ export async function restoreFromTrash({ home = darkroomHome(), cwd, project, so
     if (locked) {
       try {
         clearGeneratedPrunedFlagLocked(targetRoot, gen.dir, gen.file);
-      } catch {
-        // Payload is already restored cleanly.
+      } catch (error) {
+        if (isFileLockError(error)) {
+          failTrash(503, "File was restored, but its manifest is busy; please retry.");
+        }
+        failTrash(500, "File was restored, but its manifest could not be updated to clear the pruned flag.");
       }
     }
     return { ok: true, ...meta };
@@ -1216,6 +1394,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
       return sendJson(res, 200, result);
     } catch (error) {
       if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
+      if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
       return fail(400, "Invalid Darkroom trash request.");
     }
   }
@@ -1253,6 +1432,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
         const items = await withUnitManifestLocks(lockMap.values(), async (unlockedKeys) => {
           const units = new Map();
           const staged = [];
+          const committed = [];
           const moved = [];
           try {
             for (const entry of prepared) {
@@ -1262,10 +1442,12 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
               const unitKey = `${entry.root}\0${entry.gen.dir}`;
               if (unlockedKeys.has(unitKey)) continue;
               if (!units.has(unitKey)) {
+                const manifest = manifestFor(entry.root, entry.gen.dir);
                 units.set(unitKey, {
                   root: entry.root,
                   dir: entry.gen.dir,
-                  manifest: manifestFor(entry.root, entry.gen.dir),
+                  manifest,
+                  prevData: manifest ? structuredClone(manifest.data) : null,
                   changed: false,
                 });
               }
@@ -1276,8 +1458,11 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
                 record.changed = true;
               }
             }
-            for (const { root, dir, manifest, changed } of units.values()) {
-              if (changed) staged.push(stageJson(root, `${dir}/manifest.json`, manifest.data));
+            for (const { root, dir, manifest, prevData, changed } of units.values()) {
+              if (changed) {
+                const item = stageJson(root, `${dir}/manifest.json`, manifest.data);
+                staged.push({ ...item, root, manifestPath: `${dir}/manifest.json`, prevData });
+              }
             }
             for (const entry of prepared) {
               const meta = await moveToTrashEntry(entry.root, entry.path, {
@@ -1286,14 +1471,31 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
               });
               moved.push({ root: entry.root, meta });
             }
-            while (staged.length) commitJson(staged.pop());
+            while (staged.length) {
+              const item = staged.pop();
+              fsOps.commitJson(item);
+              committed.push(item);
+            }
             return moved.map((m) => m.meta);
           } catch (error) {
             for (const s of staged) discardTemp(s.tmp);
+            const rollbackErrors = [];
+            for (const item of committed.reverse()) {
+              try {
+                fsOps.commitJson(stageJson(item.root, item.manifestPath, item.prevData));
+              } catch (rbErr) {
+                rollbackErrors.push(rbErr);
+              }
+            }
             for (const prev of moved.reverse()) {
               try {
                 await restoreFromTrashEntry(prev.root, prev.meta.id, { expectedSource: prev.meta.source });
-              } catch { /* best effort */ }
+              } catch (rbErr) {
+                rollbackErrors.push(rbErr);
+              }
+            }
+            if (rollbackErrors.length > 0) {
+              failTrash(500, "Trash batch failed and rollback was incomplete; some files or manifests may need review.");
             }
             throw error;
           }
@@ -1336,7 +1538,11 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
     return fail(404, "unknown darkroom trash action");
   } catch (error) {
     if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
+    if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
     if (error?.status === 413) return fail(413, "Request payload too large.");
+    if (error?.code === "EPERM" || error?.code === "EACCES") {
+      return fail(500, "Could not finish moving file; original copy was kept intact.");
+    }
     return fail(400, "Invalid Darkroom trash request.");
   } finally {
     resetDarkroomCache();

@@ -7,9 +7,9 @@ import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { withFileLock } from "./file-lock.mjs";
+import { isFileLockError, withFileLock } from "./file-lock.mjs";
 import { promisify } from "node:util";
-import { moveToTrashEntry, restoreFromTrashEntry } from "./darkroom-trash.mjs";
+import { DarkroomTrashError, moveToTrashEntry, restoreFromTrashEntry } from "./darkroom-trash.mjs";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
 
 const readAsync = promisify(fsRead);
@@ -202,13 +202,14 @@ async function buildIndex(sources, includeNoise) {
     skippedFolders.push({ source, folder, reason });
   };
 
-  async function walk(source, root, dir = "", depth = 0, manifest) {
+  async function walk(source, root, dir = "", depth = 0, manifest, livePruned) {
     if (depth > MAX_DEPTH) {
       budget.truncated = true;
       noteSkipped(source, dir, "too deep");
       return;
     }
     if (source === "generated" && depth === 2) {
+      livePruned = new Set();
       const beforeTruncated = budget.truncated;
       try {
         manifest = manifestFor(root, dir, budget);
@@ -223,6 +224,13 @@ async function buildIndex(sources, includeNoise) {
       for (const [file, entry] of manifest?.entries ?? []) {
         if (entry.pruned !== true) continue;
         const path = dir + "/" + file;
+        let liveStat;
+        try { liveStat = confinedStat(root, path, true); } catch { /* treat as not live */ }
+        if (liveStat?.isFile()) {
+          // A file physically present on disk must not be hidden as a pruned ghost.
+          livePruned.add(file);
+          continue;
+        }
         const fields = metadata(path, manifest);
         pruned.push({
           source, path, name: posix.basename(path), ext: extname(path).slice(1).toLowerCase(),
@@ -257,12 +265,15 @@ async function buildIndex(sources, includeNoise) {
       try {
         if (entry.isDirectory()) {
           if (!includeNoise && (isMediaNoise(path + "/") || (source !== "generated" && isMediaNoise("scratch/" + path + "/")))) continue;
-          if (confinedStat(root, path)?.isDirectory()) await walk(source, root, path, depth + 1, manifest);
+          if (confinedStat(root, path)?.isDirectory()) await walk(source, root, path, depth + 1, manifest, livePruned);
         } else if (entry.isFile() && isMediaPath(name)) {
           const stat = confinedStat(root, path);
           if (!stat?.isFile()) continue;
           const fields = source === "generated" ? metadata(path, manifest, verdicts) : { unit: dir.split("/")[0] || undefined };
-          if (fields.pruned) continue; // already indexed from the manifest
+          if (fields.pruned) {
+            if (!fields.file || !livePruned?.has(fields.file)) continue; // already indexed from the manifest
+            delete fields.pruned;
+          }
           if (source === "scratch") fields.verdict = string(verdicts["scratch:" + path]);
           items.push({
             source, path, name, ext: extname(name).slice(1).toLowerCase(),
@@ -460,9 +471,15 @@ export function stageJson(root, path, data) {
   }
 }
 
+let commitRenameImpl = renameSync;
+/** Test-only seam to simulate partial manifest commit failures during prune rollback. */
+export function setCommitRenameForTest(fn) {
+  commitRenameImpl = fn ?? renameSync;
+}
+
 export function commitJson({ tmp, target }) {
   try {
-    renameSync(tmp, target);
+    commitRenameImpl(tmp, target);
   } catch (error) {
     discardTemp(tmp);
     throw error;
@@ -887,7 +904,10 @@ async function pruneAssets(home, { project, items }) {
         requireValid(!stat);
         continue;
       }
-      if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget) });
+      if (!units.has(dir)) {
+        const manifest = manifestFor(root, dir, budget);
+        units.set(dir, { root, manifest, prevData: manifest ? structuredClone(manifest.data) : null });
+      }
       const record = units.get(dir);
       const entry = record.manifest?.entries.get(file.join("/"));
       requireValid(entry?.pinned !== true);
@@ -900,11 +920,15 @@ async function pruneAssets(home, { project, items }) {
     // Stage all metadata before moving files to trash so size, permission or disk-space
     // failures during writes leave every original file in place.
     const staged = [];
+    const committed = [];
     const trashed = [];
     let reclaimedBytes = 0;
     try {
-      for (const [dir, { root, manifest, changed }] of units) {
-        if (changed) staged.push(stageJson(root, dir + "/manifest.json", manifest.data));
+      for (const [dir, { root, manifest, prevData, changed }] of units) {
+        if (changed) {
+          const item = stageJson(root, dir + "/manifest.json", manifest.data);
+          staged.push({ ...item, root, manifestPath: dir + "/manifest.json", prevData });
+        }
       }
       for (const { source, root, path, stat } of files.values()) {
         const current = mediaStat(root, path, true);
@@ -916,10 +940,29 @@ async function pruneAssets(home, { project, items }) {
         trashed.push({ root, id: entry.id, source });
         reclaimedBytes += entry.bytes;
       }
-      while (staged.length) commitJson(staged.pop());
+      while (staged.length) {
+        const item = staged.pop();
+        commitJson(item);
+        committed.push(item);
+      }
     } catch (error) {
+      const rollbackErrors = [];
+      for (const item of committed.reverse()) {
+        try {
+          commitJson(stageJson(item.root, item.manifestPath, item.prevData));
+        } catch (rbErr) {
+          rollbackErrors.push(rbErr);
+        }
+      }
       for (const entry of trashed.reverse()) {
-        try { await restoreFromTrashEntry(entry.root, entry.id, { expectedSource: entry.source }); } catch { /* best effort */ }
+        try {
+          await restoreFromTrashEntry(entry.root, entry.id, { expectedSource: entry.source });
+        } catch (rbErr) {
+          rollbackErrors.push(rbErr);
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        throw new DarkroomTrashError(500, "Prune failed and rollback was incomplete; some files or manifests may need review.");
       }
       throw error;
     } finally {
@@ -944,6 +987,8 @@ export async function handleDarkroomMutation(req, res, roots, sendJson, readBody
     const result = action === "prune" ? await pruneAssets(home, body) : await updateAsset(home, c.cwd, action, body);
     return sendJson(res, result?.ok === false ? 400 : 200, result);
   } catch (error) {
+    if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
+    if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
     return fail(error.status === 413 ? 413 : 400, "Invalid Darkroom request or inaccessible asset");
   } finally {
     resetDarkroomCache();
