@@ -529,6 +529,17 @@ export async function gatherWorktreeResumeState(worktreeCwd: string, dirs?: GitD
   };
 }
 
+function clampHeadTail(text: string, max: number): string {
+  const t = String(text ?? "");
+  if (t.length <= max) return t;
+  const marker = "\n...(middle truncated)...\n";
+  if (max <= marker.length + 2) return t.slice(0, max);
+  const budget = max - marker.length;
+  const headLen = Math.floor(budget / 2);
+  const tailLen = budget - headLen;
+  return `${t.slice(0, headLen)}${marker}${t.slice(-tailLen)}`;
+}
+
 /** Pure formatter for the mid-run quota or context-limit resume brief passed to the successor worker. */
 export function formatMidRunResumeBrief(spec: {
   mode?: "quota" | "context";
@@ -556,7 +567,7 @@ export function formatMidRunResumeBrief(spec: {
     status: clampLines(spec.status, MIDRUN_STATUS_MAX_CHARS, "status lines"),
     diffStat: clampLines(spec.diffStat, MIDRUN_DIFFSTAT_MAX_CHARS, "diff-stat lines"),
     diff: spec.diff.length > MIDRUN_DIFF_MAX_CHARS ? `${spec.diff.slice(0, MIDRUN_DIFF_MAX_CHARS)}\n...(diff truncated)` : spec.diff,
-    lastReport: spec.lastReport.length > reportMax ? `${spec.lastReport.slice(0, reportMax)}\n...(truncated)` : spec.lastReport,
+    lastReport: clampHeadTail(spec.lastReport, reportMax),
   };
   const header = spec.mode === "context"
     ? [

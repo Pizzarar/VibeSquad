@@ -1502,3 +1502,30 @@ test("2067-24: L1 — startup recovery must not archive an old worker that is bu
     host2.dispose();
   }
 });
+
+test("2067-25: L3 — long final note preserves both beginning and end (next step + CONTINUE line)", () => {
+  const startMarker = "START_MARKER_DONE_SUMMARY_2067";
+  const endNextStep = "Next step: wire the remaining handler and verify edge cases.";
+  const endContinue = "CONTINUE: wire remaining handler and run tests";
+  const longNote = `${startMarker}\n${"Middle progress line.\n".repeat(400)}${endNextStep}\n${endContinue}`;
+  assert.ok(longNote.length > 8000);
+  const brief = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-l3",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "wire remaining handler and run tests",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: "",
+    status: "",
+    diffStat: "",
+    diff: "",
+    lastReport: longNote,
+    originalPrompt: ORIG_PROMPT,
+  });
+  assert.ok(brief.length <= MIDRUN_BRIEF_MAX_CHARS);
+  assert.ok(brief.includes(startMarker), "beginning of long final note must survive");
+  assert.ok(brief.includes(endNextStep), "next step near end of long final note must survive");
+  assert.ok(brief.includes(endContinue), "CONTINUE line at end of long final note must survive");
+});
