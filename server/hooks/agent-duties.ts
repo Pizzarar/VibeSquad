@@ -5360,8 +5360,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
-        if (role === "lead" || role === "brainstorm") {
+        // Squad direction applies even on lanes without artifacts (including workers, when set). Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm" || role === "worker") {
           const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
           const line = directionLine(spawnTeam?.direction);
           const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
