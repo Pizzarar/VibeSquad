@@ -2732,6 +2732,9 @@ html[data-vibe="boring"] .boring-decision-undo-ans {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+html[data-vibe="boring"] .boring-decision-undo-msg[data-undo-multi="1"] .boring-decision-undo-ans {
+  max-width: none;
+}
 html[data-vibe="boring"] .boring-decision-undo-ask {
   flex: 0 1 auto;
   min-width: min(12ch, 35%);

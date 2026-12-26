@@ -100,6 +100,12 @@ test("320px Android Shell v2 approval slides, survives real tab switch to Try, u
     const track = card.getByTestId("phone-action-slide");
     const undo = page.getByTestId("proposal-apply-undo");
     await track.waitFor();
+    const cardVisible = await card.innerText();
+    assert.ok(!cardVisible.includes(proposal.id), `phone card should hide raw proposal id: ${cardVisible}`);
+    assert.ok(!cardVisible.includes(proposal.targetSha), `phone card should shorten full commit SHA: ${cardVisible}`);
+    assert.ok(cardVisible.includes(proposal.targetSha.slice(0, 8)), `phone card should show short commit SHA: ${cardVisible}`);
+    assert.equal(await card.getAttribute("data-proposal-id"), proposal.id);
+    assert.equal(await card.locator(".phone-action-diff strong").textContent(), "Approve “Preview build”");
     assert.equal(await tabs.getByRole("tab", { name: /^Needs you/ }).locator(".shell-v2-decide-count").textContent(), "1");
     await page.clock.install();
     await slide(page, track, 0.2);
@@ -409,7 +415,7 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     await parked.waitFor({ state: "detached" });
     await page.close();
 
-    // 3. Multiple answers show count + first question (batch Send bar on classic skin).
+    // 3. Multiple answers show count + chosen answers (batch Send bar on classic skin).
     const multi = await openPage({
       url: `${baseUrl}/?team=alpha`,
       initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.shell", "v2");`,
@@ -436,13 +442,20 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     await mUndo.waitFor();
     const multiText = await mUndo.textContent();
     assert.match(multiText, /Sending 2 answers in \ds/);
-    assert.ok(multiText.includes("Ship the new HUD layout?"), `expected first question in multi-answer strip: ${multiText}`);
+    assert.ok(multiText.includes("Ship it"), `expected first chosen answer in multi-answer strip: ${multiText}`);
+    assert.ok(multiText.includes("Ship after playtest"), `expected second chosen answer in multi-answer strip: ${multiText}`);
+    assert.ok(!multiText.includes("Ship the new HUD layout?"), `expected answers, not question, in multi-answer strip: ${multiText}`);
     await pickAndVerify(mTabs, "Home");
     const mParked = mPage.getByTestId("phone-parked-decision-undo");
     await mParked.waitFor();
     const multiParked = await mPage.getByTestId("phone-parked-decision-undo-msg").textContent();
     assert.match(multiParked, /Sending 2 answers in \ds/);
-    assert.ok(multiParked.includes("Ship the new HUD layout?"), `expected first question in multi parked strip: ${multiParked}`);
+    assert.ok(multiParked.includes("Ship it, Ship after playtest"), `expected chosen answers in multi parked strip: ${multiParked}`);
+    assert.ok(!multiParked.includes("First:"), `did not expect First: prefix in multi parked strip: ${multiParked}`);
+    await mPage.setViewportSize({ width: 320, height: 640 });
+    await mPage.waitForTimeout(60);
+    const multiOverflow = await mPage.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+    assert.equal(multiOverflow, false, "multi-answer parked strip overflowed at 320px");
     await mPage.getByTestId("phone-parked-decision-undo-btn").tap();
     assert.equal(posts.length, 0);
     await mPage.close();
