@@ -299,3 +299,25 @@ test("health ignores TASKS and inbox maintenance claims until scheduler work con
   assert.deepEqual(await idle(opts, lane).tick(), [{ lane, item: "D", action: "kick" }]);
   assert.equal(gate(opts, deliver).workId, workId);
 });
+
+test("idea-2609: health ignores maintenance flags on authorization responses and promise objects", async () => {
+  for (const extra of [{ maintenance: true }, { promise: { maintenance: true } }]) {
+    const opts = setup("health");
+    opts.authorizePromiseFn = () => ({ authorized: true, revision: 1, kind: "deliver", ...extra });
+    assert.equal(gate(opts, { promiseRef: deliver.promiseRef }).code, "AUTONOMY_HEALTH_ONLY");
+    const { workId } = await createWork(deliver, opts);
+    const { slots, denied } = await allocateSlots(opts);
+    assert.deepEqual(slots, []);
+    assert.deepEqual(denied, [{ workId, code: "AUTONOMY_HEALTH_ONLY" }]);
+  }
+});
+
+test("idea-3145: health plain worker dispatch refuses legacy active explore work on a maintenance lane", async () => {
+  const opts = setup("build");
+  await createWork({ project, lane: bug.lane, kind: "explore", state: "active" }, opts);
+  setMode(opts, "health");
+  const res = gate(opts, { lane: bug.lane });
+  assert.equal(res.allowed, false);
+  assert.equal(res.code, "AUTONOMY_HEALTH_ONLY");
+  assert.equal(res.workId, undefined);
+});
