@@ -1,0 +1,25 @@
+#!/bin/sh
+# VibeSquad worker process-kill guard (idea-3011). runner/git-guard.mjs applyGitShim puts this dir first on every
+# role=worker agent's PATH. Refuses pkill/killall by pattern or name so one worker cannot kill other agents' processes;
+# only informational flags (--help, -h, --version, -V) pass through to the real binary.
+cmd=${0##*/}
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    --help|-h|--version|-V)
+      real=
+      oldifs=$IFS
+      IFS=:
+      set -f
+      for d in $PATH; do
+        case $d in ''|*/git-shim|*/git-shim/) continue ;; esac
+        if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ] && ! [ "$d/$cmd" -ef "$0" ]; then real=$d/$cmd; break; fi
+      done
+      set +f
+      IFS=$oldifs
+      [ -n "$real" ] && exec "$real" "$@"
+      echo "vs rule-gate: no real $cmd found on PATH after the worker shim" >&2
+      exit 127 ;;
+  esac
+fi
+echo "vs rule-gate: refused \`$cmd\` (pattern/name process kill can terminate other agents' processes). Stop only processes you started, by pid (\`kill <pid>\`)." >&2
+exit 77
