@@ -5950,6 +5950,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 2a: idea-2067 context-limit wrap-up auto-resume ---------------
     const contextResumeInFlight = new Set<string>();
     const contextResumeDone = new Set<string>();
+    const contextResumeFallbackPinged = new Set<string>();
+    const contextResumeFallbackDigested = new Set<string>();
+    const contextResumeFallbackTaken = new Set<string>();
 
     interface PendingContextResume {
       deadId: string;
@@ -6162,20 +6165,36 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     ): Promise<{ handled: boolean; retryNeeded?: boolean }> {
       const effReason = entry.pendingFallbackReason || reason;
       const effMarkAutoArchived = entry.pendingFallbackMarkAutoArchived ?? markAutoArchived;
-      let labelDone = !effMarkAutoArchived || entry.fallbackLabelSet === true;
+      contextResumeFallbackTaken.add(entry.deadId);
+      if (contextResumeFallbackTaken.size > 500) contextResumeFallbackTaken.delete(contextResumeFallbackTaken.values().next().value as string);
+      let curEntry: PendingContextResume = {
+        ...entry,
+        pendingFallbackReason: effReason,
+        pendingFallbackMarkAutoArchived: effMarkAutoArchived,
+      };
+      // Bug707 M2: persist fallback intent BEFORE setLabels/ping so a crash mid-fallback never resumes into a second writer.
+      if (!entry.pendingFallbackReason) {
+        setPendingContextResume(entry.deadId, curEntry);
+        if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
+      }
+      let labelDone = !effMarkAutoArchived || curEntry.fallbackLabelSet === true;
       if (!labelDone) {
         try {
           await deps.setLabels(entry.deadId, { [AUTO_ARCHIVED_LABEL]: "1" });
           labelDone = true;
+          curEntry = { ...curEntry, fallbackLabelSet: true };
         } catch (e: unknown) {
           log(`context-resume fallback auto-archive label failed for ${entry.deadId}: ${e}`);
         }
       }
-      if (!entry.fallbackDigestWritten) {
+      if (!curEntry.fallbackDigestWritten && !contextResumeFallbackDigested.has(entry.deadId)) {
         logContextResumeMetric(entry.where, `result=skipped reason=${effReason} agent=${entry.deadId}`);
         writeArchivedContextDigest(entry);
+        contextResumeFallbackDigested.add(entry.deadId);
+        if (contextResumeFallbackDigested.size > 500) contextResumeFallbackDigested.delete(contextResumeFallbackDigested.values().next().value as string);
+        curEntry = { ...curEntry, fallbackDigestWritten: true };
       }
-      let pingDone = entry.fallbackPingSent === true;
+      let pingDone = curEntry.fallbackPingSent === true || contextResumeFallbackPinged.has(entry.deadId);
       if (!pingDone) {
         const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
         const droppedSnippet = entry.droppedInputs?.length
@@ -6189,7 +6208,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           droppedPart +
           (noteSnippet ? `\n\nFinal note:\n${noteSnippet}` : "");
         const pingRes = await notifyContextResumeLead(paseo, entry.where, entry.labels, pingText);
-        if (pingRes !== "failed") pingDone = true;
+        if (pingRes !== "failed") {
+          pingDone = true;
+          contextResumeFallbackPinged.add(entry.deadId);
+          if (contextResumeFallbackPinged.size > 500) contextResumeFallbackPinged.delete(contextResumeFallbackPinged.values().next().value as string);
+          curEntry = { ...curEntry, fallbackPingSent: true };
+          // Bug707 M2: persist fallbackPingSent right after ping so a crash before clear never double-pings.
+          setPendingContextResume(entry.deadId, curEntry);
+        }
       }
       if (labelDone && pingDone) {
         setPendingContextResume(entry.deadId, null);
@@ -6199,15 +6225,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return { handled: true, retryNeeded: false };
       }
       // Bug703 M2: keep entry on disk and retry via bounded backoff until both label and lead ping succeed.
-      const updated: PendingContextResume = {
-        ...entry,
-        pendingFallbackReason: effReason,
-        pendingFallbackMarkAutoArchived: effMarkAutoArchived,
+      curEntry = {
+        ...curEntry,
         fallbackDigestWritten: true,
         fallbackLabelSet: labelDone,
         fallbackPingSent: pingDone,
       };
-      setPendingContextResume(entry.deadId, updated);
+      setPendingContextResume(entry.deadId, curEntry);
       if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
       schedulePendingContextRecoveryRetry(paseo);
       return { handled: true, retryNeeded: true };
@@ -6270,6 +6294,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           logContextResumeMetric(where, `result=skipped reason=already-resumed(${priorNow.id}) agent=${deadId}`);
           return { handled: true };
+        }
+        const deadNow = curAll.find((a: any) => a?.id === deadId);
+        if (deadNow && (!deadNow.archivedAt || deadNow.labels?.[AUTO_ARCHIVED_LABEL] === "1")) {
+          return await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: Boolean(deadNow.archivedAt && deadNow.labels?.[AUTO_ARCHIVED_LABEL] !== "1") });
         }
         const busyNow = findBusyWorktreeAgent(curAll, deadId, worktreePath);
         if (busyNow) {
@@ -6447,8 +6475,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             continue;
           }
-          if (entry.pendingFallbackReason) {
-            const fbRes = await fallbackAfterArchive(paseo, entry, entry.pendingFallbackReason, {
+          if (entry.pendingFallbackReason || contextResumeFallbackTaken.has(deadId)) {
+            const fbRes = await fallbackAfterArchive(paseo, entry, entry.pendingFallbackReason || "fallback-taken", {
               markAutoArchived: entry.pendingFallbackMarkAutoArchived ?? Boolean(!deadSnap || deadSnap.archivedAt),
               pendingKey: key,
             });
@@ -6460,6 +6488,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (fbRes.retryNeeded) anyRetryNeeded = true;
             continue;
           }
+          // Bug707 M2: a dead worker that is no longer archived or carries vs.auto-archived=1 means fallback was already taken; never create a successor.
           if (deadSnap && !deadSnap.archivedAt) {
             if (isWorkerBusy(deadSnap)) {
               setPendingContextResume(deadId, null);
@@ -6467,18 +6496,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logContextResumeMetric(entry.where, `result=skipped reason=worker-busy(${deadSnap.status}) agent=${deadId}`);
               continue;
             }
-            let archived = false;
-            try {
-              await paseo.agents.ref(deadId).archive();
-              archived = true;
-            } catch {
-              try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume recovery archive failed for ${deadId}: ${e}`); }
-            }
-            if (!archived) {
-              const fbRes = await fallbackAfterArchive(paseo, entry, "archive-failed", { markAutoArchived: false });
-              if (fbRes.retryNeeded) anyRetryNeeded = true;
-              continue;
-            }
+            const fbRes = await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: false, pendingKey: key });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
+            continue;
+          }
+          if (deadSnap?.labels?.[AUTO_ARCHIVED_LABEL] === "1") {
+            const fbRes = await fallbackAfterArchive(paseo, entry, "fallback-taken", { markAutoArchived: false, pendingKey: key });
+            if (fbRes.retryNeeded) anyRetryNeeded = true;
+            continue;
           }
           if (entry.labels["vs.scheduler-attempt"]) {
             const fbRes = await fallbackAfterArchive(paseo, entry, "scheduler-owned");

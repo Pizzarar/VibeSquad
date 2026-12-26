@@ -872,8 +872,8 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
     createdAt: Date.now(),
   });
 
-  // Case A: archived worker + durable pending mark -> restart finishes the one spawn and clears mark.
-  const wA = makeWorker("rn-crash-a", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  // Case A: archived worker (without vs.auto-archived=1) + durable pending mark -> restart finishes the one spawn and clears mark.
+  const wA = makeWorker("rn-crash-a", { archivedAt: new Date().toISOString() });
   const lead = makeLead();
   writeFileSync(pendingPath, JSON.stringify({ "rn-crash-a": mkPending("rn-crash-a") }));
   const backendA = makeFakeBackend({ agents: [lead, wA] });
@@ -892,7 +892,7 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
   }
 
   // Case B: restart after archive when create fails -> falls back to [done] digest + lead ping with final note.
-  const wB = makeWorker("rn-crash-b", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const wB = makeWorker("rn-crash-b", { archivedAt: new Date().toISOString() });
   writeFileSync(pendingPath, JSON.stringify({ "rn-crash-b": mkPending("rn-crash-b") }));
   const backendB = makeFakeBackend({ agents: [lead, wB], failCreate: true });
   const hostB = await createRunnerHookHost(backendB, { startWatcher: false });
@@ -927,7 +927,7 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
     hostC.dispose();
   }
 
-  // Case D: restart BEFORE archive (pending mark exists, worker still unarchived) -> archives worker and spawns exactly one successor even with racing recovery calls.
+  // Case D: restart when worker is not archived -> Bug707 M2: never archive or spawn a duplicate; falls back to lead ping once even with racing recovery calls.
   const wD = makeWorker("rn-crash-d", { labels: {} });
   writeFileSync(pendingPath, JSON.stringify({ "rn-crash-d": mkPending("rn-crash-d") }));
   const backendD = makeFakeBackend({ agents: [lead, wD] });
@@ -937,9 +937,9 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
       hostD.dispose.recoverPendingContextResumes(),
       hostD.dispose.recoverPendingContextResumes(),
     ]);
-    assert.ok(backendD.archived.includes("rn-crash-d"), "recovery must archive unarchived worker");
-    assert.equal(backendD.created.length, 1, "restart before archive must spawn exactly one successor");
-    assert.equal(backendD.created[0].labels[RESPAWN_OF_LABEL], "rn-crash-d");
+    assert.equal(backendD.archived.length, 0, "recovery must not archive an unarchived worker");
+    assert.equal(backendD.created.length, 0, "unarchived worker in recovery must not spawn a successor");
+    assert.equal(backendD.sent.filter((m) => m.id === lead.id).length, 1, "falls back to one lead ping");
     assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-d"], undefined);
   } finally {
     hostD.dispose();
@@ -1044,7 +1044,7 @@ test("2067-19: busy-worktree check counts subfolder cwds and rechecks right befo
 
   // Case 3: recovery path race — a live agent appears in a subfolder between initial recovery list and pre-create recheck -> fallbackAfterArchive.
   const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
-  const wRec = makeWorker("rn-race-rec", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const wRec = makeWorker("rn-race-rec", { archivedAt: new Date().toISOString() });
   writeFileSync(pendingPath, JSON.stringify({
     "rn-race-rec": {
       deadId: "rn-race-rec",
@@ -1869,4 +1869,154 @@ test("2067-31: Bug707 M1 — all sections at cap plus 5000-char late message kee
   assert.ok(brief.includes(promptEndMarker), "end of 12,000-char original prompt must survive in finished brief");
   assert.ok(brief.includes("LATE_START") && brief.includes("LATE_END"), "late message head and tail must survive");
   assert.ok(brief.includes("CONTINUE: finish tests"), "handoff CONTINUE line must survive");
+});
+
+test("2067-32: Bug707 M2 — crash after label or after ping reloads safely without spawning or double-pinging; unarchived/auto-archived worker blocks create; unwritable pending file never double-pings in-process", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const mkPending = (deadId) => ({
+    deadId,
+    turnId: `t-${deadId}`,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    title: `Worker-${deadId}`,
+    cwd: LINKED_WT,
+    worktreePath: LINKED_WT,
+    profileName: "Implement",
+    fromProvider: "claude",
+    fromModel: "claude-opus-5-5",
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      profile: "Implement",
+      stakes: "normal",
+      unit: "unit-2067-demo",
+      job: "unit-2067-demo",
+      "vs.parent": "rn-lead",
+    },
+    depth: 0,
+    nextStep: "finish tests",
+    rawLast: HANDOFF_NOTE,
+    originalPrompt: ORIG_PROMPT,
+    createdAt: Date.now(),
+  });
+
+  // (a) Crash right after setLabels(vs.auto-archived=1) (before ping completes): pendingFallbackReason must already be on disk,
+  // and reload from disk must NOT spawn a successor (and must complete the 1 lead ping).
+  const wA = makeWorker("rn-b707-m2-a", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m2-a": mkPending("rn-b707-m2-a") }));
+  let diskAtLabelWrite = null;
+  const backendA1 = makeFakeBackend({ agents: [lead, wA], failCreate: true });
+  const origUpdateA1 = backendA1.updateAgent.bind(backendA1);
+  backendA1.updateAgent = async (id, patch) => {
+    if (id === "rn-b707-m2-a" && patch?.labels?.["vs.auto-archived"] === "1") {
+      diskAtLabelWrite = JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m2-a"];
+    }
+    return origUpdateA1(id, patch);
+  };
+  backendA1.sendAgentPrompt = async () => { throw new Error("simulated crash before ping"); };
+  const hostA1 = await createRunnerHookHost(backendA1, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 60_000, contextResumeRecoveryMaxRetryMs: 60_000 },
+  });
+  try {
+    await hostA1.dispose.recoverPendingContextResumes();
+    assert.ok(diskAtLabelWrite?.pendingFallbackReason, "pendingFallbackReason must be persisted BEFORE setLabels");
+  } finally {
+    hostA1.dispose();
+  }
+  // Reload a fresh plugin host from the file on disk (now create would succeed if it tried!).
+  const backendA2 = makeFakeBackend({ agents: [lead, backendA1.agents.get("rn-b707-m2-a")] });
+  const hostA2 = await createRunnerHookHost(backendA2, { startWatcher: false });
+  try {
+    await hostA2.dispose.recoverPendingContextResumes();
+    assert.equal(backendA2.created.length, 0, "reloaded host must NOT spawn a successor after fallback label was set");
+    assert.equal(backendA2.sent.filter((m) => m.id === lead.id).length, 1, "reloaded host delivers the one lead ping");
+  } finally {
+    hostA2.dispose();
+  }
+
+  // (b) Crash right after lead ping (before record cleared): fallbackPingSent must be persisted right after ping,
+  // and reload from disk must NOT spawn and must NOT ping lead a second time.
+  const wB = makeWorker("rn-b707-m2-b", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m2-b": mkPending("rn-b707-m2-b") }));
+  const backendB1 = makeFakeBackend({ agents: [lead, wB], failCreate: true });
+  // Make setLabels fail so fallback keeps the record after ping succeeds (simulating post-ping crash state).
+  backendB1.updateAgent = async () => { throw new Error("label write failed"); };
+  const hostB1 = await createRunnerHookHost(backendB1, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 60_000, contextResumeRecoveryMaxRetryMs: 60_000 },
+  });
+  try {
+    await hostB1.dispose.recoverPendingContextResumes();
+    assert.equal(backendB1.sent.filter((m) => m.id === lead.id).length, 1, "first host sent 1 lead ping");
+    const onDisk = JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m2-b"];
+    assert.equal(onDisk?.fallbackPingSent, true, "fallbackPingSent must be persisted on disk after ping");
+  } finally {
+    hostB1.dispose();
+  }
+  // Reload from disk with healthy backend: must set label, clear record, NOT spawn, NOT ping lead again.
+  const backendB2 = makeFakeBackend({ agents: [lead, wB] });
+  const hostB2 = await createRunnerHookHost(backendB2, { startWatcher: false });
+  try {
+    await hostB2.dispose.recoverPendingContextResumes();
+    assert.equal(backendB2.created.length, 0, "reloaded host must NOT spawn after ping");
+    assert.equal(backendB2.sent.filter((m) => m.id === lead.id).length, 0, "reloaded host must NOT ping lead a second time");
+    assert.equal(backendB2.agents.get("rn-b707-m2-b").labels["vs.auto-archived"], "1");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m2-b"], undefined);
+  } finally {
+    hostB2.dispose();
+  }
+
+  // (c) Recovery when dead worker already carries vs.auto-archived=1 (even without pendingFallbackReason on disk) -> never spawns.
+  const wC = makeWorker("rn-b707-m2-c", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m2-c": mkPending("rn-b707-m2-c") }));
+  const backendC = makeFakeBackend({ agents: [lead, wC] });
+  const hostC = await createRunnerHookHost(backendC, { startWatcher: false });
+  try {
+    await hostC.dispose.recoverPendingContextResumes();
+    assert.equal(backendC.created.length, 0, "worker with vs.auto-archived=1 means fallback taken: never spawn");
+  } finally {
+    hostC.dispose();
+  }
+
+  // (d) Pre-create check in finishArchivedContextResume: dead worker unarchived right after archive -> never spawns.
+  const wD = makeWorker("rn-b707-m2-d");
+  setGuardMarks({ "rn-b707-m2-d": { soft: new Date().toISOString() } });
+  const backendD = makeFakeBackend({
+    agents: [lead, wD],
+    timelines: { "rn-b707-m2-d": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    onArchive: (b, id) => {
+      // Simulate someone unarchiving the worker before pre-create list runs.
+      b.agents.get(id).archivedAt = null;
+    },
+  });
+  const hostD = await createRunnerHookHost(backendD, { startWatcher: false });
+  try {
+    await hostD.emit("agent.turn_ended", { agent: wD, turnId: "t-m2-d", outcome: { kind: "completed" } });
+    assert.equal(backendD.created.length, 0, "pre-create check must refuse spawn when dead worker is no longer archived");
+  } finally {
+    hostD.dispose();
+  }
+
+  // (e) Pending file write fails during fallback: within the same process, retries must NOT ping lead again.
+  const wE = makeWorker("rn-b707-m2-e", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m2-e": mkPending("rn-b707-m2-e") }));
+  const blockerTmpDir = `${pendingPath}.${process.pid}.tmp`;
+  mkdirSync(blockerTmpDir, { recursive: true });
+  const backendE = makeFakeBackend({ agents: [lead, wE], failCreate: true });
+  backendE.updateAgent = async () => { throw new Error("label write still failing"); };
+  const hostE = await createRunnerHookHost(backendE, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 60_000, contextResumeRecoveryMaxRetryMs: 60_000 },
+  });
+  try {
+    await hostE.dispose.recoverPendingContextResumes();
+    await hostE.dispose.recoverPendingContextResumes();
+    assert.equal(backendE.sent.filter((m) => m.id === lead.id).length, 1, "unwritable pending file must not cause duplicate lead pings in-process");
+  } finally {
+    hostE.dispose();
+    try { rmSync(blockerTmpDir, { recursive: true, force: true }); } catch {}
+  }
 });
