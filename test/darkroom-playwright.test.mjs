@@ -604,7 +604,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     assert.equal(mutations.length, beforeStageDelete);
     await stageDelete.click();
     await stageConfirm.click();
-    await triage.getByText("Reclaimed 4.0 KB.").waitFor();
+    await triage.getByText("Moved 4.0 KB to trash.").waitFor();
     assert.deepEqual(mutations.at(-1).body.items, [{ source: "generated", path: alternate.path }]);
     const readsBeforePrunedTake = alternateReads;
     await codex.click();
@@ -642,7 +642,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await hall.focus();
     await hallCard.getByRole("button", { name: "✕ Delete", exact: true }).click();
     await cardConfirm.click();
-    await board.getByText("Reclaimed 4.0 KB.").waitFor();
+    await board.getByText("Moved 4.0 KB to trash.").waitFor();
     assert.equal(await hall.count(), 0);
     assert.equal(noiseRequests, 0);
     await status("Old / Cleanup").click();
@@ -664,7 +664,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await second.check();
     await bulkDelete.click();
     await bulkConfirm.click();
-    await board.getByText("Reclaimed 2.00 MB.").waitFor();
+    await board.getByText("Moved 2.00 MB to trash.").waitFor();
     assert.equal(mutations.at(-1).body.items.length, 2);
     assert.equal(historyReads, 0);
     await status("Missing").click();

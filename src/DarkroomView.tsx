@@ -29,7 +29,8 @@ import {
 } from "./darkroomBoard";
 import { DarkroomEditOverlay, DarkroomEditToolbar, createInitialEditState, type DarkroomEditState } from "./DarkroomEditTools";
 import { mapServerTakeToAsset, type EditTakeResponse } from "./darkroomEditLogic";
-import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
+import { applyDarkroomToBranch, DarkroomApiError, fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, isRawSystemError, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type TrashEntry, type VerdictValue } from "./darkroomClient";
+import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState } from "./DarkroomUsePanel";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -544,7 +545,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   browseFilter, onBrowseFilter, browseSearch, onBrowseSearch, browseFolder, onBrowseFolder,
   sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
   activeBrowseKey, browseScrollRef, initialModePicked,
-  activeRedos = [], highlightedTakeKey = "", allAssetPaths = [], onRedoSent, onOpenTake }: {
+  activeRedos = [], highlightedTakeKeys = new Set<string>(), allAssetPaths = [], onRedoSent, onOpenTake,
+  trashCount = null, onOpenTrash }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -590,10 +592,12 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   browseScrollRef: React.RefObject<HTMLDivElement | null>;
   initialModePicked: React.MutableRefObject<boolean>;
   activeRedos?: readonly ActiveRedo[];
-  highlightedTakeKey?: string;
+  highlightedTakeKeys?: ReadonlySet<string>;
   allAssetPaths?: readonly string[];
   onRedoSent?: (redo: Omit<ActiveRedo, "sentAt">) => void;
   onOpenTake?: (key: string) => void;
+  trashCount?: number | null;
+  onOpenTrash?: () => void;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -926,7 +930,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           for (const asset of items) next.delete(assetKey(asset));
           return next;
         });
-        setNotice("Reclaimed " + formatFileSize(result.reclaimedBytes) + ".");
+        setNotice("Moved " + formatFileSize(result.reclaimedBytes) + " to trash.");
       } else setNotice(action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not update this asset.");
@@ -1091,6 +1095,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     {tab === "Missing" && (!mockSkin || mockMode === "status") && <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>}
     {tab === "Old / Cleanup" && (!mockSkin || mockMode === "status") && <DeleteButton key={deleteScope} disabled={!canSend || !selected.length || pending || DEMO}
       label={`Delete Selected (${formatFileSize(selectedBytes)})`} onDelete={() => void mutate("prune", selected)} />}
+    {onOpenTrash && <button type="button" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+      {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
+    </button>}
     {notice && <span role="status">{notice}</span>}
   </div>;
 
@@ -1123,7 +1130,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       const canPrune = isPrunable(asset);
       const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
       const waitingRedo = isRedoWaitingForCard(activeRedos, card);
-      const hasNewTake = Boolean(highlightedTakeKey) && card.takes.some((take) => assetKey(take) === highlightedTakeKey);
+      const hasNewTake = highlightedTakeKeys.size > 0 && card.takes.some((take) => highlightedTakeKeys.has(assetKey(take)));
       const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
         manifest?.pinned && "Pinned", (verdicts[assetKey(asset)] ?? manifest?.verdict) && verdictWords(takeVerdict(asset, verdicts))].filter(Boolean).join(" · ");
       return <article key={card.id} className="dr-board-card" data-new-take={hasNewTake ? "true" : undefined}>
@@ -1257,6 +1264,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             {currentSortEntries.length > 0 && <button type="button" className="mock-b1 dr-sort-go-btn"
               data-testid="dr-go-through-btn"
               onClick={() => onStartSort(currentSortEntries, 0)}>Go through them</button>}
+            {onOpenTrash && <button type="button" className="mock-t" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+              {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
+            </button>}
             {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
               disabled={!canSend || !batchAgent || batchSending || DEMO}
               title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
@@ -1324,6 +1334,13 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {actionError && <div role="alert">{actionError}</div>}
         {skippedNotice && <div role="status" data-testid="dr-skipped-warning">{skippedNotice}</div>}
       </div>}
+      {mockMode === "browse" && onOpenTrash && (
+        <div className="dr-browse-trash-strip">
+          <button type="button" className="mock-t" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+            {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
+          </button>
+        </div>
+      )}
       {mockMode === "browse" && !loading && !error && cwd ? (
         <DarkroomBrowseView
           projectId={projectId}
@@ -1403,7 +1420,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                       const canPin = !asset.manifest?.pruned && asset.manifest?.source === "generated";
                       const canPrune = isPrunable(asset);
                       const waitingRedo = isRedoWaitingForCard(activeRedos, card);
-                      const hasNewTake = Boolean(highlightedTakeKey) && card.takes.some((take) => assetKey(take) === highlightedTakeKey);
+                      const hasNewTake = highlightedTakeKeys.size > 0 && card.takes.some((take) => highlightedTakeKeys.has(assetKey(take)));
                       return <div key={card.id} className="dr-mock-tile-wrap" data-selected={isSelected || undefined} data-new-take={hasNewTake ? "true" : undefined}>
                         <button type="button" className="mock-row dr-mock-tile" aria-pressed={isSelected}
                           aria-label={card.title}
@@ -1572,7 +1589,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 {orderedSelectedTakes.map(({ take, verdict, label }) => {
                   const key = assetKey(take);
                   const isPicked = key === assetKey(activeTake);
-                  const isNew = Boolean(highlightedTakeKey) && key === highlightedTakeKey;
+                  const isNew = highlightedTakeKeys.size > 0 && highlightedTakeKeys.has(key);
                   return <button key={key} type="button" className="dr-mock-take" aria-pressed={isPicked}
                     data-new-take={isNew ? "true" : undefined}
                     title={take.path} data-verdict={verdict}
@@ -1683,6 +1700,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {currentSortEntries.length > 0 && (
           <button type="button" className="dr-sort-go-btn" data-testid="dr-go-through-btn" onClick={() => onStartSort(currentSortEntries, 0)}>
             Go through them
+          </button>
+        )}
+        {legacyBrowse && onOpenTrash && (
+          <button type="button" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+            {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
           </button>
         )}
       </div>
@@ -1917,7 +1939,14 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [editOpen, setEditOpen] = useState(false);
   const [editState, setEditState] = useState<DarkroomEditState>();
   const [activeRedos, setActiveRedos] = useState<ActiveRedo[]>([]);
-  const [highlightedTakeKey, setHighlightedTakeKey] = useState("");
+  const [highlightedTakeKeys, setHighlightedTakeKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashCount, setTrashCount] = useState<number | null>(null);
+  const [trashedEntries, setTrashedEntries] = useState<ReadonlyMap<string, { entry: TrashEntry; asset: BoardAsset }>>(() => new Map());
+  const [useDetailsOpen, setUseDetailsOpen] = useState(false);
+  const [applyJob, setApplyJob] = useState<ApplyJobState | null>(null);
+  const applyInFlightRef = useRef(new Set<string>());
+  const currentCwdRef = useRef<string | undefined>(undefined);
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
@@ -2023,46 +2052,91 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return [...current, { ...redo, sentAt: Date.now() }];
     });
   }, []);
+  const clearHighlightedKey = useCallback((key: string) => {
+    setHighlightedTakeKeys((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+  const addHighlightedKeys = useCallback((keys: readonly string[]) => {
+    if (!keys.length) return;
+    setHighlightedTakeKeys((current) => {
+      let changed = false;
+      const next = new Set(current);
+      for (const key of keys) {
+        if (!next.has(key)) {
+          next.add(key);
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, []);
+  currentCwdRef.current = cwd;
+  useEffect(() => {
+    setTrashCount(null);
+    setTrashedEntries(new Map());
+    setApplyJob(null);
+    if (!cwd || !canSend || DEMO) return;
+    const ac = new AbortController();
+    fetchDarkroomTrash(cwd, ac.signal)
+      .then((res) => { if (!ac.signal.aborted && currentCwdRef.current === cwd) setTrashCount(res.count); })
+      .catch(() => { /* Keep badge silent when trash endpoint is unavailable or non-owner. */ });
+    return () => ac.abort();
+  }, [cwd, canSend]);
   useEffect(() => {
     if (!activeRedos.length) return;
     const { waiting, arrived } = resolveActiveRedos(activeRedos, assets, redoSubjects);
     if (!arrived.length) return;
     setActiveRedos(waiting);
-    const exactArrived = arrived.filter((item) => item.exact);
-    if (exactArrived.length) {
-      const latest = exactArrived[exactArrived.length - 1];
-      const arrivedKey = assetKey(latest.take);
-      const openMatch = exactArrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
-      if (openMatch && subject) {
-        const newKey = assetKey(openMatch.take);
-        setHighlightedTakeKey(newKey);
-        setSubject((current) => {
-          if (!current || !current.keys.includes(openMatch.redo.parentTake)) return current;
-          return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
-        });
-        if (editOpen) {
-          setFeedback({ message: "New take arrived. Open it when ready." });
-        } else {
-          clearTakeControls();
-          setSelection({ key: newKey, viewport: undefined });
-          setFeedback({ message: "New take arrived." });
+
+    const openArrived = subject
+      ? arrived.filter(({ redo }) => subject.keys.includes(redo.parentTake))
+      : [];
+    const openKeys = openArrived.map(({ take }) => assetKey(take));
+    const openExact = openArrived.filter((item) => item.exact);
+    const allExact = arrived.filter((item) => item.exact);
+
+    if (openKeys.length && subject) {
+      addHighlightedKeys(openKeys);
+      setSubject((current) => {
+        if (!current) return current;
+        let nextKeys = current.keys;
+        for (const item of openArrived) {
+          if (current.keys.includes(item.redo.parentTake) || nextKeys.includes(item.redo.parentTake)) {
+            nextKeys = mergeArrivedTakeKeys(nextKeys, assetKey(item.take));
+          }
         }
+        return nextKeys === current.keys ? current : { ...current, keys: nextKeys };
+      });
+      const count = new Set(openKeys).size;
+      if (editOpen) {
+        setFeedback({ message: count === 1 ? "New take arrived. Open it when ready." : `${count} new takes arrived. Open them when ready.` });
+      } else if (openExact.length) {
+        const latestKey = assetKey(openExact[openExact.length - 1].take);
+        clearTakeControls();
+        setSelection({ key: latestKey, viewport: undefined });
+        setFeedback({ message: count === 1 ? "New take arrived." : `${count} new takes arrived.` });
       } else {
-        setHighlightedTakeKey(arrivedKey);
-        setFeedback({ message: `New take arrived for ${latest.redo.subjectTitle}.` });
+        setFeedback({ message: count === 1 ? "New take arrived." : `${count} new takes arrived.` });
       }
+      const otherExact = allExact.filter((item) => !openExact.includes(item));
+      if (otherExact.length) addHighlightedKeys(otherExact.map(({ take }) => assetKey(take)));
       return;
     }
-    const openFallback = arrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
-    if (openFallback && subject) {
-      const newKey = assetKey(openFallback.take);
-      setSubject((current) => {
-        if (!current || !current.keys.includes(openFallback.redo.parentTake)) return current;
-        return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
+
+    if (allExact.length) {
+      const latest = allExact[allExact.length - 1];
+      addHighlightedKeys(allExact.map(({ take }) => assetKey(take)));
+      setFeedback({
+        message: allExact.length === 1
+          ? `New take arrived for ${latest.redo.subjectTitle}.`
+          : `${allExact.length} new takes arrived.`,
       });
-      setFeedback({ message: "New take arrived." });
     }
-  }, [activeRedos, assets, redoSubjects, subject, editOpen]);
+  }, [activeRedos, assets, redoSubjects, subject, editOpen, addHighlightedKeys]);
   useEffect(() => {
     if (editOpen && stageTriageRef.current) stageTriageRef.current.scrollLeft = 0;
   }, [editOpen]);
@@ -2090,19 +2164,21 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setTab(statuses.has("Needs Review") || !statuses.has("Good") ? "Needs Review" : "Good");
   }, [chosenTab, index, generatedIndex, visual, verdicts]);
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
-  const asset = assetsByKey.get(selected);
+  const trashedStageRecord = selected ? trashedEntries.get(selected) : undefined;
+  const asset = assetsByKey.get(selected) ?? trashedStageRecord?.asset;
+  const isStageAssetTrashed = Boolean(asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset))));
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
-    const item = assetsByKey.get(key);
+    const item = assetsByKey.get(key) ?? trashedEntries.get(key)?.asset;
     return item ? [item] : [];
-  }), [subject, assetsByKey]);
+  }), [subject, assetsByKey, trashedEntries]);
   const labels = useMemo(() => takeLabels(takes), [takes]);
   const pruneOthers = otherPrunableTakes(takes, selected);
   const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
-  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); setEditOpen(false); setEditState(undefined); };
+  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); setEditOpen(false); setEditState(undefined); setUseDetailsOpen(false); };
   const returnToBoard = () => {
     const pendingRedo = returnToSortAfterRedo.current;
     returnToSortAfterRedo.current = null;
-    if (highlightedTakeKey && selected === highlightedTakeKey) setHighlightedTakeKey("");
+    if (selected) clearHighlightedKey(selected);
     setSelection(undefined);
     setSubject(undefined);
     clearTakeControls();
@@ -2121,9 +2197,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     if (pending?.action === "prune") return;
     const next = switchTake(takes, index, liveViewport.current);
     if (!next) return;
-    if (highlightedTakeKey && (selected === highlightedTakeKey || next.key === highlightedTakeKey)) {
-      setHighlightedTakeKey("");
-    }
+    if (selected) clearHighlightedKey(selected);
+    clearHighlightedKey(next.key);
     if (next.key === selected) return;
     clearTakeControls();
     setSelection(next);
@@ -2131,7 +2206,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const openSubject = (card: Pick<SubjectCard, "title" | "takes">, item: MediaAsset) => {
     if (pending?.action === "prune") return;
     const key = assetKey(item);
-    if (highlightedTakeKey && key === highlightedTakeKey) setHighlightedTakeKey("");
+    clearHighlightedKey(key);
     captureViewport(undefined);
     clearTakeControls();
     setSubject({ title: card.title, keys: card.takes.map(assetKey) });
@@ -2357,7 +2432,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   };
   const stageOpen = Boolean(asset);
   useEffect(() => {
-    if (!highlightedTakeKey) return;
+    if (!highlightedTakeKeys.size) return;
     const raf = window.requestAnimationFrame(() => {
       const selector = stageOpen
         ? '.dr-take-strip [data-new-take="true"]'
@@ -2366,7 +2441,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [highlightedTakeKey, stageOpen, mockSkin]);
+  }, [highlightedTakeKeys, stageOpen, mockSkin]);
   useLayoutEffect(() => {
     if (stageOpen) stageHeading.current?.focus();
   }, [stageOpen, subject]);
@@ -2395,6 +2470,34 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   });
+  const startApplyJob = useCallback((source: string, assetPath: string, targetPath: string) => {
+    if (!cwd || !canSend || DEMO) return;
+    const key = `${cwd}\0${source}\0${assetPath}`;
+    if (applyInFlightRef.current.has(key)) return;
+    applyInFlightRef.current.add(key);
+    const reqCwd = cwd;
+    setApplyJob({ key, targetPath, status: "saving" });
+    applyDarkroomToBranch(reqCwd, source, assetPath, targetPath)
+      .then((res) => {
+        if (currentCwdRef.current !== reqCwd) return;
+        setApplyJob({ key, targetPath, status: "done", result: res });
+        setFeedback({ message: `Saved to branch ${res.branch}.` });
+        void refreshArt().catch(() => { /* Keep branch result visible. */ });
+      })
+      .catch((err) => {
+        if (currentCwdRef.current !== reqCwd) return;
+        const message = err instanceof Error && (!isRawSystemError(err.message) || err instanceof DarkroomApiError)
+          ? err.message
+          : "Could not save this picture to a branch. Try again.";
+        const rawError = err instanceof DarkroomApiError && err.code && err.code !== err.message
+          ? err.code
+          : err instanceof Error && err.message !== message ? err.message : undefined;
+        setApplyJob({ key, targetPath, status: "error", error: message, rawError });
+      })
+      .finally(() => {
+        applyInFlightRef.current.delete(key);
+      });
+  }, [cwd, canSend]);
   const applyChange = (items: BoardAsset[], change: BoardChange) => setChanges((current) => {
     const next = new Map(current);
     for (const item of items) {
@@ -2412,8 +2515,11 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       const { change, result } = await mutateBoardAssets(cwd, action, items);
       applyChange(items, change);
       for (const other of release) applyChange([other], (await mutateBoardAssets(cwd, "status", [other], "NEEDS_REVIEW")).change);
-      const message = action === "prune" ? "Reclaimed " + formatFileSize(result.reclaimedBytes) + "."
+      const message = action === "prune" ? "Moved " + formatFileSize(result.reclaimedBytes) + " to trash."
         : action === "status" ? (mockSkin ? "Keeping this take." : "Marked Good.") : change.pinned ? "Pinned." : "Unpinned.";
+      if (action === "prune") {
+        setTrashCount((current) => current === null ? items.length : current + items.length);
+      }
       setFeedback({ message });
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : "Could not update this asset.", error: true });
@@ -2550,7 +2656,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       // Keep the newly created take visible and selected even if background refresh fails.
     }
   };
-  const activeEdit = editOpen && editState && image && asset?.kind === "image" && !asset.manifest?.pruned
+  const activeEdit = editOpen && editState && image && asset?.kind === "image" && !isStageAssetTrashed
     ? editState
     : undefined;
   const cutoutPreviewActive = Boolean(activeEdit && activeEdit.mode === "cutout" && activeEdit.previewCutout);
@@ -2609,10 +2715,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         browseScrollRef={browseScrollRef}
         initialModePicked={initialModePicked}
         activeRedos={activeRedos}
-        highlightedTakeKey={highlightedTakeKey}
+        highlightedTakeKeys={highlightedTakeKeys}
         allAssetPaths={allAssetPaths}
         onRedoSent={registerRedo}
-        onOpenTake={(key) => { if (key === highlightedTakeKey) setHighlightedTakeKey(""); }} />
+        onOpenTake={clearHighlightedKey}
+        trashCount={trashCount}
+        onOpenTrash={() => setTrashOpen(true)} />
       {sortOpen && !stageOpen && cwd && (
         <DarkroomSortMode
           cwd={cwd}
@@ -2644,7 +2752,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               {takes.map((take, i) => {
                 const key = assetKey(take);
                 const verdict = pending?.action === "status" && pending.key === key ? "PASS" : takeVerdict(take, verdicts);
-                const isNew = Boolean(highlightedTakeKey) && key === highlightedTakeKey;
+                const isNew = highlightedTakeKeys.has(key);
                 return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdictWords(verdict)}
                   data-new-take={isNew ? "true" : undefined}
                   disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
@@ -2660,14 +2768,14 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {needsButton}
           </div>
           <div ref={stageTriageRef} className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
-            {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
+            {!isStageAssetTrashed && asset.manifest?.source !== "repo-scratch" &&
               <button type="button" disabled={!canSend || !!pending || DEMO}
                 onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
-            {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
+            {!isStageAssetTrashed && asset.manifest?.source === "generated" &&
               <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
             <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
-            {asset.kind === "image" && !asset.manifest?.pruned && (
+            {asset.kind === "image" && !isStageAssetTrashed && (
               <button type="button" aria-pressed={Boolean(activeEdit)} disabled={!image || DEMO}
                 data-testid="dr-fix-picture-btn" onClick={handleToggleEdit}>✂ Fix picture</button>
             )}
@@ -2719,36 +2827,129 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   </>
                 : stageOverlay && ((imgSize, transform) => stageOverlay(asset, imgSize, transform))} />
           </section>
-          {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
-            <h2>{mockSkin ? "What’s off" : "Annotations"}</h2>
-            <div className="dr-annotation-list" key={selected}>
-              {!annotations.length && <p>Use Box or Pin on the image {mockSkin ? "to mark what’s off." : "to add an annotation."}</p>}
-              {annotations.map((annotation) => {
-                const label = annotationLabel(annotation);
-                return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>
-                  <div className="dr-annotation-heading">
-                    <button aria-pressed={annotation.id === selectedId} onClick={() => selectAnnotation(annotation.id)}>{label}</button>
-                    <button aria-label={`Delete ${label}`} onClick={() => updateAnnotations((state) => ({
-                      ...state, annotations: state.annotations.filter(({ id }) => id !== annotation.id),
-                      selectedId: state.selectedId === annotation.id ? undefined : state.selectedId,
-                    }))}>Delete</button>
-                  </div>
-                  <CropThumbnail image={image} annotation={annotation} />
-                  <textarea aria-label={`Fix note for ${label}`} placeholder="Fix note…" value={annotation.note}
-                    onFocus={() => selectAnnotation(annotation.id)}
-                    onChange={(e) => {
-                      const note = e.target.value;
-                      updateAnnotations((state) => ({
-                        ...state, annotations: state.annotations.map((item) => item.id === annotation.id ? { ...item, note } : item),
-                      }));
-                    }} />
-                </article>;
-              })}
-            </div>
-            <footer className="dr-inspector-footer">{footer}</footer>
-          </aside>}
+          <aside className="dr-inspector" data-use-details-open={useDetailsOpen ? "true" : undefined} data-edit-open={activeEdit ? "true" : undefined} aria-label={asset?.kind === "image" || footer != null ? "Annotations" : "Game use and trash"}>
+            {cwd && (
+              <DarkroomUsePanel
+                cwd={cwd}
+                asset={asset}
+                projectAssets={projectAssets}
+                canSend={canSend}
+                demo={DEMO}
+                trashCount={trashCount}
+                isTrashed={isStageAssetTrashed}
+                trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? null}
+                applyJob={applyJob}
+                onStartApply={startApplyJob}
+                onClearApplyResult={(key) => setApplyJob((cur) => cur?.key === key && cur.status !== "saving" ? null : cur)}
+                onOpenTrash={() => setTrashOpen(true)}
+                onDetailsOpenChange={setUseDetailsOpen}
+                onTrashMoved={(entry, trashedAsset, message) => {
+                  const key = assetKey(trashedAsset);
+                  setTrashedEntries((current) => {
+                    const next = new Map(current);
+                    next.set(key, { entry, asset: trashedAsset });
+                    return next;
+                  });
+                  if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
+                  setTrashCount((current) => current === null ? 1 : current + 1);
+                  setFeedback({ message });
+                  void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
+                }}
+                onTrashRestored={(source, path, message) => {
+                  const key = `${source}:${path}`;
+                  setTrashedEntries((current) => {
+                    if (!current.has(key)) return current;
+                    const next = new Map(current);
+                    next.delete(key);
+                    return next;
+                  });
+                  setChanges((current) => {
+                    if (!current.has(key)) return current;
+                    const next = new Map(current);
+                    next.set(key, { ...next.get(key), pruned: false });
+                    return next;
+                  });
+                  setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  setFeedback({ message });
+                  void refreshArt().catch(() => { /* Keep restored state visible. */ });
+                  setLoadAttempt((n) => n + 1);
+                }}
+              />
+            )}
+            {(asset?.kind === "image" || footer != null) && <>
+              <h2>{mockSkin ? "What’s off" : "Annotations"}</h2>
+              <div className="dr-annotation-list" key={selected}>
+                {!annotations.length && <p>Use Box or Pin on the image {mockSkin ? "to mark what’s off." : "to add an annotation."}</p>}
+                {annotations.map((annotation) => {
+                  const label = annotationLabel(annotation);
+                  return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>
+                    <div className="dr-annotation-heading">
+                      <button aria-pressed={annotation.id === selectedId} onClick={() => selectAnnotation(annotation.id)}>{label}</button>
+                      <button aria-label={`Delete ${label}`} onClick={() => updateAnnotations((state) => ({
+                        ...state, annotations: state.annotations.filter(({ id }) => id !== annotation.id),
+                        selectedId: state.selectedId === annotation.id ? undefined : state.selectedId,
+                      }))}>Delete</button>
+                    </div>
+                    <CropThumbnail image={image} annotation={annotation} />
+                    <textarea aria-label={`Fix note for ${label}`} placeholder="Fix note…" value={annotation.note}
+                      onFocus={() => selectAnnotation(annotation.id)}
+                      onChange={(e) => {
+                        const note = e.target.value;
+                        updateAnnotations((state) => ({
+                          ...state, annotations: state.annotations.map((item) => item.id === annotation.id ? { ...item, note } : item),
+                        }));
+                      }} />
+                  </article>;
+                })}
+              </div>
+              <footer className="dr-inspector-footer">{footer}</footer>
+            </>}
+          </aside>
         </div>
       </>}
+      {cwd && (
+        <DarkroomTrashDrawer
+          open={trashOpen}
+          cwd={cwd}
+          canSend={canSend && !DEMO}
+          onClose={() => setTrashOpen(false)}
+          onCountChange={setTrashCount}
+          onEmptied={(ids) => {
+            const idSet = new Set(ids);
+            setTrashedEntries((current) => {
+              let changed = false;
+              const next = new Map(current);
+              for (const [k, v] of next) {
+                if (idSet.has(v.entry.id)) {
+                  next.delete(k);
+                  changed = true;
+                }
+              }
+              return changed ? next : current;
+            });
+          }}
+          onChanged={(message, restored) => {
+            if (restored) {
+              const restoredKey = `${restored.source}:${restored.path}`;
+              setTrashedEntries((current) => {
+                if (!current.has(restoredKey)) return current;
+                const next = new Map(current);
+                next.delete(restoredKey);
+                return next;
+              });
+              setChanges((current) => {
+                if (!current.has(restoredKey)) return current;
+                const next = new Map(current);
+                next.set(restoredKey, { ...next.get(restoredKey), pruned: false });
+                return next;
+              });
+            }
+            if (stageOpen) setFeedback({ message });
+            void refreshArt().catch(() => { /* Keep drawer result visible. */ });
+            setLoadAttempt((n) => n + 1);
+          }}
+        />
+      )}
       {cwd && audio.length > 0 && <AudioDock key={cwd} cwd={cwd} tracks={audio} />}
     </main>
   );
