@@ -88,6 +88,7 @@ import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handl
 import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleDarkroomEdit } from "./darkroom-edit.mjs";
+import { handleDarkroomUsage } from "./darkroom-usage.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -743,6 +744,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (isTerminalsPath(path)) return true; // live shells and script logs
   if (isGitPath(path)) return true; // diffs are file contents (writes are owner-gated as non-GET)
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
+  if (path === "/__vibesquad/darkroom/usage") return true; // Darkroom asset usage scan reads project references
   return false;
 }
 
@@ -5018,6 +5020,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
+      case "/__vibesquad/darkroom/usage":
+        return handleDarkroomUsage(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/blueprint/graph":
         return handleBlueprintApi(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/list":

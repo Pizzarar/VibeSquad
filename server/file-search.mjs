@@ -64,12 +64,18 @@ export function searchOptions(params) {
   return { q, regex: flag("regex"), caseSensitive: flag("case") };
 }
 
-export function gitGrepArgs({ q, regex, caseSensitive }, { noIndex = false } = {}) {
-  const args = ["-c", "core.quotepath=off", "grep", "-n", "-I", "--column", "-z", "--no-color"];
+export function gitGrepArgs({ q, regex, caseSensitive }, { noIndex = false, includeIgnored = false, text = false, excludeDirs = [] } = {}) {
+  const args = ["-c", "core.quotepath=off", "grep", "-n", text ? "-a" : "-I", "--column", "-z", "--no-color"];
   args.push(noIndex ? "--no-index" : "--untracked");
-  if (noIndex) args.push("--exclude-standard");
+  if (noIndex && !includeIgnored) args.push("--exclude-standard");
   if (!caseSensitive) args.push("-i");
   args.push(regex ? "-E" : "-F", "-e", q, "--");
+  if (excludeDirs.length > 0) {
+    args.push(".");
+    for (const dir of excludeDirs) {
+      args.push(`:(exclude)${dir}`, `:(exclude,glob)**/${dir}/**`);
+    }
+  }
   return args;
 }
 
