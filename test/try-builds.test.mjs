@@ -151,3 +151,49 @@ test("finished work comes from the newest main branch, and the same work is list
   assert.deepEqual((await listTryOptions(scope)).map(({ ref, state }) => [ref, state])[0], ["origin/master", "running"]);
   await assert.rejects(startTryBuild({ ...scope, root, build, ref: "origin/open-work" }), { status: 404 });
 });
+
+test("a Godot project counts as openable and shows plain Godot errors without host paths", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-godot-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "godot-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "project.godot"), '[application]\nconfig/name="Sample"\nconfig/features=PackedStringArray("4.8")\n');
+  git(repoRoot, "add", "project.godot");
+  git(repoRoot, "commit", "-q", "-m", "feat: playable game");
+  git(repoRoot, "checkout", "-q", "-b", "new-level");
+  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat: add level");
+
+  const scope = { project, repoRoot, home };
+  const options = await listTryOptions(scope);
+  assert.deepEqual(options.map(({ ref, state, landed }) => ({ ref, state, landed })), [
+    { ref: "master", state: "ready", landed: true },
+    { ref: "new-level", state: "ready", landed: undefined },
+  ], "Godot projects are offered on Try");
+
+  t.mock.method(console, "warn", () => {});
+  await (await startTryBuild({
+    ...scope,
+    root,
+    ref: "new-level",
+    build: async () => {
+      throw Object.assign(new Error("The Godot 4.8.dev7 web export template is not installed on this computer."), { code: "GODOT_TEMPLATE_MISSING" });
+    },
+  })).done;
+  const failed = (await listTryOptions(scope)).find(item => item.ref === "new-level");
+  assert.deepEqual([failed.state, failed.error], ["failed", "The Godot 4.8.dev7 web export template is not installed on this computer."]);
+
+  await (await startTryBuild({
+    ...scope,
+    root,
+    ref: "master",
+    build: async () => {
+      throw Object.assign(new Error("The game did not build for the browser. ERROR: Parse Error: bad script"), { code: "GODOT_BUILD_FAILED" });
+    },
+  })).done;
+  const failedBuild = (await listTryOptions(scope)).find(item => item.ref === "master");
+  assert.deepEqual([failedBuild.state, failedBuild.error], ["failed", "The game did not build for the browser. ERROR: Parse Error: bad script"]);
+});

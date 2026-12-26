@@ -264,3 +264,62 @@ test("idea-2991: fixture teardown stops preview server before deleting state dir
   assert.equal(await waitUntil(() => !pidAlive(leaked.pid), 3000), true, "preview server must be stopped when subtest finishes");
   assert.equal(await waitUntil(async () => !(await listening(leaked.port)), 3000), true, "port must be released when subtest finishes");
 });
+
+test("branch-preview-serve serves .wasm/.pck MIME types, gzip/precompressed assets, and ETag 304 vs changed build", async (t) => {
+  const { gzipSync, gunzipSync } = await import("node:zlib");
+  const http = await import("node:http");
+  const { createPreviewServer } = await import("../server/branch-preview-serve.mjs");
+  const f = fixture(t);
+  const dist = join(f.base, "dist");
+  mkdirSync(dist, { recursive: true });
+  const wasmBytes = Buffer.from("\x00asm\x01\x00\x00\x00" + "A".repeat(4096));
+  const pckBytes = Buffer.from("GDPC" + "B".repeat(4096));
+  writeFileSync(join(dist, "index.html"), "<!doctype html><head></head><h1>game</h1>");
+  writeFileSync(join(dist, "index.wasm"), wasmBytes);
+  writeFileSync(join(dist, "index.wasm.gz"), gzipSync(wasmBytes));
+  writeFileSync(join(dist, "index.pck"), pckBytes);
+
+  const srv = createPreviewServer(dist, { pinnedSha: "111111111111" });
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise((ok) => srv.close(() => ok())));
+  const port = srv.address().port;
+
+  const rawGet = (path, headers = {}) => new Promise((ok, no) => {
+    http.get({ host: "127.0.0.1", port, path, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    }).on("error", no);
+  });
+
+  // Precompressed .wasm.gz served with application/wasm + gzip + ETag
+  const wasmRes = await rawGet("/index.wasm", { "accept-encoding": "gzip" });
+  assert.equal(wasmRes.status, 200);
+  assert.equal(wasmRes.headers["content-type"], "application/wasm");
+  assert.equal(wasmRes.headers["content-encoding"], "gzip");
+  assert.equal(wasmRes.headers["cache-control"], "no-cache");
+  assert.match(wasmRes.headers["vary"], /Accept-Encoding/i);
+  assert.ok(wasmRes.headers["etag"]);
+  assert.deepEqual(gunzipSync(wasmRes.body), wasmBytes);
+
+  // Unchanged build returns 304 Not Modified
+  const wasm304 = await rawGet("/index.wasm", { "accept-encoding": "gzip", "if-none-match": wasmRes.headers["etag"] });
+  assert.equal(wasm304.status, 304);
+  assert.equal(wasm304.body.length, 0);
+
+  // Dynamic gzip fallback for .pck (no .pck.gz) with application/octet-stream
+  const pckRes = await rawGet("/index.pck", { "accept-encoding": "gzip" });
+  assert.equal(pckRes.status, 200);
+  assert.equal(pckRes.headers["content-type"], "application/octet-stream");
+  assert.equal(pckRes.headers["content-encoding"], "gzip");
+  assert.deepEqual(gunzipSync(pckRes.body), pckBytes);
+
+  // Changed build invalidates ETag and serves fresh content
+  const wasmBytes2 = Buffer.from("\x00asm\x01\x00\x00\x00" + "C".repeat(5000));
+  writeFileSync(join(dist, "index.wasm"), wasmBytes2);
+  writeFileSync(join(dist, "index.wasm.gz"), gzipSync(wasmBytes2));
+  const wasmFresh = await rawGet("/index.wasm", { "accept-encoding": "gzip", "if-none-match": wasmRes.headers["etag"] });
+  assert.equal(wasmFresh.status, 200);
+  assert.notEqual(wasmFresh.headers["etag"], wasmRes.headers["etag"]);
+  assert.deepEqual(gunzipSync(wasmFresh.body), wasmBytes2);
+});
