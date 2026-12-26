@@ -7,9 +7,9 @@ const issueKinds = ["dead-screen", "unwired-control", "duplicate"];
 const actions = ["wire", "redirect", "remove-dead", "merge-duplicate"];
 const adapterNames = ["react", "godot"];
 const string = (value) => typeof value === "string" && value.length > 0;
-const location = ({ file, line }) => string(file) &&
-  !/^(?:[\\/]|[a-z]:)/i.test(file) && !file.split(/[\\/]/).includes("..") &&
-  Number.isSafeInteger(line) && line > 0;
+const safeRel = (value) => string(value) && !value.includes("\0") &&
+  !/^(?:[\\/]|[a-z]:)/i.test(value) && !value.split(/[\\/]/).includes("..");
+const location = ({ file, line }) => safeRel(file) && Number.isSafeInteger(line) && line > 0;
 const optional = (value, check) => value === undefined || check(value);
 const oneOf = (values) => (value) => values.includes(value);
 const unique = (values) => new Set(values).size === values.length;
@@ -37,6 +37,9 @@ export function validateGraph(graph) {
     typeof graph.cached === "boolean" && typeof graph.truncated === "boolean", "metadata");
   requireValid(optional(graph.truncationReasons, (reasons) =>
     graph.truncated && Array.isArray(reasons) && reasons.every(string)), "truncation reasons");
+  requireValid(optional(graph.scopedFolder, safeRel), "scoped folder");
+  requireValid(optional(graph.folders, (list) =>
+    Array.isArray(list) && list.every(safeRel)), "folders");
   requireValid(graph.limits && Object.values(graph.limits).every((limit) =>
     Number.isSafeInteger(limit) && limit >= 0), "limits");
   requireValid(Array.isArray(graph.adapters) && unique(graph.adapters) &&
@@ -68,10 +71,12 @@ export function validateGraph(graph) {
   return graph;
 }
 
-export function buildGraph({ root, scannedAt, limits, truncated, truncationReasons, results }) {
+export function buildGraph({ root, scannedAt, limits, truncated, truncationReasons, scopedFolder, folders, results }) {
   const graph = {
     version: GRAPH_VERSION, root, scannedAt, limits, truncated, cached: false,
     ...(truncationReasons?.length ? { truncationReasons } : {}),
+    ...(scopedFolder ? { scopedFolder } : {}),
+    ...(folders?.length ? { folders } : {}),
     adapters: results.map(({ adapter }) => adapter).sort(),
     nodes: results.flatMap(({ nodes }) => nodes).sort(byId),
     edges: results.flatMap(({ edges }) => edges).sort(byId),

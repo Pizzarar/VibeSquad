@@ -1,9 +1,11 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
-  blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
-  FLOW_COL_STEP, layoutBlueprint, layoutBlueprintFlow, spreadBlueprintFlow, summarizeHealth, zoomViewport,
-  type BlueprintEdge, type BlueprintGraph, type BlueprintIssue, type BlueprintNode, type HealthFilter, type Viewport,
+  blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, folderDisplayName,
+  groupNodesByFolder, healthLabels, indexBlueprint, issueLabel, layoutBlueprint, layoutBlueprintFlow,
+  layoutBlueprintFolders, nodeBadges, nodeFolder, shouldCollapseFoldersByDefault, shouldGroupByFolder,
+  spreadBlueprintFlow, summarizeHealth, zoomViewport, FLOW_COL_STEP,
+  type BlueprintEdge, type BlueprintGraph, type BlueprintIssue, type BlueprintNode, type FolderBox, type HealthFilter, type Viewport,
 } from "./blueprintLogic";
 import { dispatchBlueprintRewire, resolveBlueprintTargets } from "./blueprintDispatch";
 import {
@@ -469,6 +471,10 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const storybookPresent = useStorybookPresent(projectId);
   const [graph, setGraph] = useState<BlueprintGraph>();
   const [attempt, setAttempt] = useState(0);
+  const [activeFolder, setActiveFolder] = useState<string | undefined>(undefined);
+  const [rootFolders, setRootFolders] = useState<string[]>([]);
+  const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
+  const folderInitFor = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [uiPackScreens, setUiPackScreens] = useState<WireframeScreenRef[]>([]);
@@ -522,6 +528,13 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const drag = useRef<{ id: number; x: number; y: number; view: Viewport } | undefined>(undefined);
 
   useEffect(() => {
+    setActiveFolder(undefined);
+    setRootFolders([]);
+    setOpenFolders(new Set());
+    folderInitFor.current = undefined;
+  }, [projectId]);
+
+  useEffect(() => {
     const abort = new AbortController();
     const { signal } = abort;
     async function load() {
@@ -529,6 +542,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         cwd.current ??= (await vsListProjectMedia(projectId, signal)).cwd;
         if (!cwd.current) throw new Error("No project folder is configured.");
         const query = new URLSearchParams({ project: projectId, cwd: cwd.current });
+        if (activeFolder) query.set("folder", activeFolder);
         if (attempt) query.set("refresh", "1");
         const response = await fetch(`/__vibesquad/blueprint/graph?${query}`, { signal });
         const result = await response.json().catch(() => null);
@@ -536,7 +550,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         if (!Array.isArray(result?.nodes) || !Array.isArray(result.edges) || !Array.isArray(result.issues)) {
           throw new Error("Unexpected graph response.");
         }
-        if (!signal.aborted) setGraph(result);
+        if (!signal.aborted) {
+          setGraph(result);
+          if (!activeFolder && Array.isArray(result.folders) && result.folders.length) {
+            setRootFolders(result.folders);
+          }
+        }
       } catch (cause) {
         if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
@@ -545,7 +564,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
     void load();
     return () => abort.abort();
-  }, [projectId, attempt]);
+  }, [projectId, activeFolder, attempt]);
 
   useEffect(() => () => { previewAbort.current?.abort(); }, []);
   useLayoutEffect(() => {
@@ -673,7 +692,55 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       ? blueprintMap(only(eligibleNodes), index, "all", "", false)
       : blueprintMap(only(data.nodes), index, chosenTarget || highlightDead ? "all" : health, chosenTarget ? "" : search, showControls);
   }, [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget, highlightDead, screensOnly]);
+  const allMapDeadIds = useMemo(() => {
+    const dead = new Set<string>();
+    for (const node of map.nodes) {
+      if (nodeBadges(node, index.issues.get(node.id) ?? []).includes(healthLabels.dead)) dead.add(node.id);
+    }
+    return dead;
+  }, [map.nodes, index.issues]);
+  const allMapIssueIds = useMemo(() => {
+    const withIssue = new Set<string>();
+    for (const node of map.nodes) {
+      const hasNodeIssue = nodeBadges(node, index.issues.get(node.id) ?? []).some((badge) => badge !== healthLabels.dead);
+      const hasControlIssue = (index.controls.get(node.id) ?? []).some((ctrl) =>
+        nodeBadges(ctrl, index.issues.get(ctrl.id) ?? []).length > 0);
+      if (hasNodeIssue || hasControlIssue) withIssue.add(node.id);
+    }
+    return withIssue;
+  }, [map.nodes, index.issues, index.controls]);
+  const folderGroups = useMemo(() => groupNodesByFolder(map.nodes), [map.nodes]);
+  const allGraphGroups = useMemo(() => groupNodesByFolder(data.nodes), [data.nodes]);
+  const folderGrouped = skinOn && !pickingTarget && shouldGroupByFolder(data.nodes);
+  const folderScopeKey = `${projectId}::${activeFolder ?? ""}`;
+  useLayoutEffect(() => {
+    if (!graph || !folderGrouped || folderInitFor.current === folderScopeKey) return;
+    folderInitFor.current = folderScopeKey;
+    if (shouldCollapseFoldersByDefault(data.nodes, allGraphGroups.length)) {
+      setOpenFolders(new Set());
+    } else {
+      setOpenFolders(new Set(allGraphGroups.map((group) => group.folder)));
+    }
+  }, [graph, folderGrouped, folderScopeKey, data.nodes, allGraphGroups]);
+  const effectiveOpenFolders = useMemo(() => {
+    if (!folderGrouped) return new Set<string>();
+    if (search.trim()) return new Set(folderGroups.map((group) => group.folder));
+    if (highlightDead) {
+      const next = new Set(openFolders);
+      for (const group of folderGroups) {
+        if (group.nodes.some((node) => allMapDeadIds.has(node.id))) next.add(group.folder);
+      }
+      return next;
+    }
+    if (health !== "all") return new Set(folderGroups.map((group) => group.folder));
+    return openFolders;
+  }, [folderGrouped, search, highlightDead, health, folderGroups, openFolders, allMapDeadIds]);
+  const folderLayout = useMemo(() => {
+    if (!folderGrouped) return undefined;
+    return layoutBlueprintFolders(folderGroups, effectiveOpenFolders, allMapDeadIds, allMapIssueIds);
+  }, [folderGrouped, folderGroups, effectiveOpenFolders, allMapDeadIds, allMapIssueIds]);
   const flow = useMemo(() => {
+    if (folderLayout) return folderLayout;
     if (!skinOn) return layoutBlueprint(map.nodes);
     const mappedEdges: { from: string; to: string }[] = [];
     for (const edge of mapEdges) {
@@ -681,26 +748,36 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       const to = map.endpoints.get(edge.to);
       if (from && to) mappedEdges.push({ from, to });
     }
-    const deadIds = new Set<string>();
-    for (const node of map.nodes) {
-      if (nodeBadges(node, index.issues.get(node.id) ?? []).includes(healthLabels.dead)) {
-        deadIds.add(node.id);
-      }
-    }
-    return layoutBlueprintFlow(map.nodes, mappedEdges, deadIds);
-  }, [mapEdges, index.issues, map, skinOn]);
-  const layout = useMemo(() => skinOn ? spreadBlueprintFlow(flow, stage) : { ...flow, colStep: undefined }, [flow, skinOn, stage]);
+    return layoutBlueprintFlow(map.nodes, mappedEdges, allMapDeadIds);
+  }, [folderLayout, mapEdges, allMapDeadIds, map, skinOn]);
+  const layout = useMemo(() => (skinOn && !folderLayout) ? spreadBlueprintFlow(flow, stage) : { ...flow, colStep: folderLayout?.colStep }, [flow, folderLayout, skinOn, stage]);
   const edges = useMemo(() => {
     if (pickingTarget) return [];
     const allPlacements = skinOn ? [...layout.placements.values()] : undefined;
+    const seenFolderPairs = new Set<string>();
     return mapEdges.flatMap((edge, ordinal) => {
-      const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
-      const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
-      if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
-      const path = skinOn ? orthogonalEdgePath(from, to, ordinal, allPlacements, layout.colStep) : edgePath(from, to, ordinal);
-      return [{ edge, from: from.node.id, to: to.node.id, path }];
+      const mappedFrom = map.endpoints.get(edge.from) ?? "";
+      const mappedTo = map.endpoints.get(edge.to) ?? "";
+      const fromId = folderLayout?.folderEndpoint.get(mappedFrom) ?? mappedFrom;
+      const toId = folderLayout?.folderEndpoint.get(mappedTo) ?? mappedTo;
+      if (folderLayout && fromId === toId && (fromId.startsWith("folder:") || edge.from !== mappedFrom || edge.to !== mappedTo)) return [];
+      const isFolderEdge = fromId.startsWith("folder:") || toId.startsWith("folder:");
+      if (isFolderEdge) {
+        const pairKey = `${fromId}\n${toId}`;
+        if (seenFolderPairs.has(pairKey)) return [];
+        seenFolderPairs.add(pairKey);
+      }
+      const fromBox = layout.placements.get(fromId) ?? (folderLayout?.folderCardBoxes.has(fromId)
+        ? { ...folderLayout.folderCardBoxes.get(fromId)!, node: index.nodes.get(edge.from)! }
+        : undefined);
+      const toBox = layout.placements.get(toId) ?? (folderLayout?.folderCardBoxes.has(toId)
+        ? { ...folderLayout.folderCardBoxes.get(toId)!, node: index.nodes.get(edge.to)! }
+        : undefined);
+      if (!fromBox || !toBox || (!isFolderEdge && fromBox === toBox && (edge.from !== fromBox.node.id || edge.to !== toBox.node.id))) return [];
+      const path = skinOn ? orthogonalEdgePath(fromBox, toBox, ordinal, allPlacements, layout.colStep) : edgePath(fromBox, toBox, ordinal);
+      return [{ edge, from: fromId, to: toId, path, isFolderEdge }];
     });
-  }, [mapEdges, layout, map, pickingTarget, skinOn]);
+  }, [mapEdges, layout, folderLayout, map, pickingTarget, skinOn, index.nodes]);
   const screenSummary = useMemo(() => {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
@@ -713,19 +790,26 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       else if (screen.meta?.unsure) unsure++;
     }
     if (!graph) return undefined;
-    if (!screens.length) return "No screens found";
+    if (!screens.length) return graph.scopedFolder ? `No screens found in ${graph.scopedFolder}` : "No screens found";
     // The scanner does not look for dead ends on a partial map, so neither count would be true.
-    if (graph.truncated) return `${screens.length} ${screens.length === 1 ? "screen" : "screens"} found${toCheck ? `, ${toCheck} to check` : ""}. Dead ends not checked: part of the project was skipped.`;
+    if (graph.truncated) {
+      return `${graph.scopedFolder ? `${graph.scopedFolder}: ` : ""}${screens.length} ${screens.length === 1 ? "screen" : "screens"} found${toCheck ? `, ${toCheck} to check` : ""}. Whole-project check was cut short; dead ends not checked.`;
+    }
     const working = screens.length - deadEnds - toCheck - unsure;
-    return [
+    const summary = [
       `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`,
       ...(toCheck ? [`${toCheck} to check`] : []),
       ...(unsure ? [`${unsure} couldn't tell`] : []),
       `${working} working ${working === 1 ? "screen" : "screens"}`,
     ].join(", ");
+    return graph.scopedFolder ? `${graph.scopedFolder}: ${summary} (whole-project check cut short)` : summary;
   }, [data.nodes, graph, index]);
   useLayoutEffect(() => {
     if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
+    if (folderGrouped && effectiveOpenFolders.size === 0) {
+      autoSelectedFor.current = projectId;
+      return;
+    }
     const savedId = loadBlueprintSelection(projectId);
     if (savedId && layout.placements.has(savedId)) {
       autoSelectedFor.current = projectId;
@@ -740,7 +824,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       autoSelectedFor.current = projectId;
       setSelected({ kind: "node", id: firstIssue.id });
     }
-  }, [skinOn, graph, pickingTarget, projectId, layout, index]);
+  }, [skinOn, graph, pickingTarget, projectId, layout, index, folderGrouped, effectiveOpenFolders.size]);
   const selectionVisible = !selected || (selected.kind === "node"
     ? layout.placements.has(selected.id)
     : edges.some(({ edge }) => edge.id === selected.id));
@@ -801,10 +885,43 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       if (!filterBlueprint([node], index.issues, "all", search).length) setSearch("");
       if (node.kind === "control") setShowControls(true);
       else if (node.kind === "system") setShowParts(true);
+      if (folderGrouped) {
+        const targetFolder = nodeFolder(node.file);
+        setOpenFolders((prev) => {
+          const next = new Set(prev);
+          next.add(targetFolder);
+          return next;
+        });
+      }
     }
     setCamera(view);
     setCenter(id);
     select({ kind: "node", id });
+  }
+  function toggleFolder(folder: string) {
+    setOpenFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+    moveCamera();
+  }
+  function scanFolder(folder?: string) {
+    changeRewire({ type: "cancel" });
+    setNote("");
+    setTargetSearch("");
+    setSearch("");
+    setHealth("all");
+    setSelected(undefined);
+    setHovered(undefined);
+    setCenter(undefined);
+    setCamera(undefined);
+    setError("");
+    setBusy(true);
+    setActiveFolder(folder);
+    setAttempt(0);
+    autoSelectedFor.current = undefined;
   }
   const selectedNode = selected?.kind === "node" ? index.nodes.get(selected.id) : undefined;
   const selectedEdge = selected?.kind === "edge" ? edges.find(({ edge }) => edge.id === selected.id)?.edge : undefined;
@@ -1011,6 +1128,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
               Show buttons
             </button>
+            {folderGrouped && (
+              <>
+                <button type="button" onClick={() => { setOpenFolders(new Set(allGraphGroups.map((group) => group.folder))); moveCamera(); }}>Open all folders</button>
+                <button type="button" onClick={() => { setOpenFolders(new Set()); moveCamera(); }}>Close all folders</button>
+              </>
+            )}
             <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
               <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
               <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
@@ -1031,7 +1154,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         </div>
       </details>
       <span className="bp-mock-map-note">
-        {busy ? (graph ? "Refreshing map…" : "Loading map…") : !graph ? "No map" : graph.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
+        {busy ? (graph ? "Refreshing map…" : "Loading map…") : !graph ? "No map" : graph.scopedFolder ? `Folder: ${graph.scopedFolder}` : graph.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
       </span>
     </div>
   ) : null;
@@ -1088,9 +1211,35 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       {error && <p className="bp-notice" role="alert">{skinOn && graph ? "Couldn’t rebuild the map, so this is the last one." : "Couldn’t load Blueprint."} {error}
         {skinOn && <>{" "}<button type="button" disabled={busy} onClick={refresh}>Try again</button></>}
       </p>}
-      {skinOn && graph?.truncated && <p className="bp-notice" role="status" title={graph.truncationReasons?.join(" ")}>
-        This project is too big to read in full, so some screens and links may be missing and dead ends are not checked.
-      </p>}
+      {skinOn && (graph?.truncated || graph?.scopedFolder) && (() => {
+        const pickerFolders = [...new Set([
+          ...(graph.folders ?? []),
+          ...(!graph.scopedFolder ? rootFolders : []),
+          ...allGraphGroups.map((group) => group.folder).filter((folder) => folder !== "(root)"),
+        ])].filter((folder) => folder !== graph.scopedFolder).sort().slice(0, 40);
+        const switchFolders = graph.scopedFolder && rootFolders.length
+          ? [...new Set([...(graph.folders ?? []), ...rootFolders])].filter((folder) => folder !== graph.scopedFolder).sort().slice(0, 40)
+          : pickerFolders;
+        return (
+          <div className="bp-notice bp-folder-bar" role="status" title={graph.truncationReasons?.join(" ")}>
+            <span>
+              {graph.scopedFolder
+                ? graph.truncated
+                  ? `Folder ${graph.scopedFolder} is still too big. Whole-project check was cut short — pick a smaller folder.`
+                  : `Showing ${graph.scopedFolder}. Whole-project check was cut short; dead ends here only count links inside this folder.`
+                : "This project is too big to check in full. Whole-project check was cut short, so dead ends are not checked. Scan one folder at a time to check dead ends there."}
+            </span>
+            <div className="bp-folder-chips" role="group" aria-label="Scan one folder">
+              {graph.scopedFolder && (
+                <button type="button" className="bp-folder-chip bp-folder-chip-reset" disabled={busy} onClick={() => scanFolder(undefined)}>Whole project</button>
+              )}
+              {switchFolders.map((folder) => (
+                <button key={folder} type="button" className="bp-folder-chip" disabled={busy} onClick={() => scanFolder(folder)}>{folder}</button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
       {highlightDead && graph && !graph.truncated && !deadCount && <p className="bp-notice" role="status">No dead ends found.</p>}
       {!skinOn && graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.
         {!!graph.truncationReasons?.length && ` ${graph.truncationReasons.join(" · ")}`}
@@ -1133,7 +1282,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             event.preventDefault();
             moveCamera(clampViewport({ ...view, x: view.x + delta[0], y: view.y + delta[1] }, stage, layout));
           }}>
-          {graph && !layout.placements.size && <p className="bp-empty">
+          {graph && !layout.placements.size && !folderLayout?.folderBoxes.length && <p className="bp-empty">
             {!data.nodes.length ? skinOn ? noMapReason(graph) : "No screens, controls, or systems found."
               : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
               : skinOn ? "Nothing matches. Clear the search or pick Everything in Filters." : "No nodes match these filters."}
@@ -1142,6 +1291,41 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             width: layout.width, height: layout.height,
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
           }}>
+            {folderLayout?.folderBoxes.map((box: FolderBox) => {
+              const folderHealth = box.deadCount > 0 ? "dead" : box.issueCount > 0 ? "issue" : "ok";
+              const display = folderDisplayName(box.folder);
+              const metaParts = [
+                `${box.count} ${box.count === 1 ? "item" : "items"}`,
+                ...(box.deadCount ? [`${box.deadCount} dead`] : []),
+                ...(box.issueCount ? [`${box.issueCount} to check`] : []),
+              ];
+              if (box.open) {
+                return (
+                  <div key={`frame:${box.folder}`} className="bp-folder-group" data-bp-health={folderHealth}
+                    data-folder={box.folder}
+                    style={{ left: box.x, top: box.y, width: box.width, height: box.height }}>
+                    <div className="bp-folder-header">
+                      <button type="button" className="bp-folder-toggle" aria-expanded="true" onClick={() => toggleFolder(box.folder)}>
+                        <span aria-hidden="true">▾</span> <strong>{display}</strong> <span className="bp-folder-meta">{metaParts.join(" · ")}</span>
+                      </button>
+                      {(graph?.truncated || graph?.scopedFolder) && box.folder !== "(root)" && box.folder !== graph?.scopedFolder && (
+                        <button type="button" className="bp-folder-scan-btn" disabled={busy} onClick={() => scanFolder(box.folder)}>Scan folder</button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <button key={`card:${box.folder}`} type="button" className="bp-folder-card" data-bp-health={folderHealth}
+                  data-folder={box.folder}
+                  aria-expanded="false"
+                  style={{ left: box.x, top: box.y, width: box.width, height: box.height }}
+                  onClick={() => toggleFolder(box.folder)}>
+                  <strong title={display}>▸ {display}</strong>
+                  <span className="bp-folder-meta">{metaParts.join(" · ")}</span>
+                </button>
+              );
+            })}
             {layout.groups.map(({ kind, x }) => (
               <span key={kind} className={`bp-layer${skinOn && layout.groups.length === 1 ? " bp-mock-layer-hidden" : ""}`} style={{ left: x }}>{layers[kind]}</span>
             ))}
@@ -1210,7 +1394,11 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               <defs><marker id="bp-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M0 0 L8 4 L0 8 Z" />
               </marker></defs>
-              {edges.map(({ edge, from, to, path }) => (
+              {edges.map(({ edge, from, to, path, isFolderEdge }) => isFolderEdge ? (
+                <g key={`folder-edge:${from}:${to}`} className="bp-edge-target bp-folder-edge" data-state={edgeState(edge, from, to)} aria-hidden="true">
+                  <path className="bp-edge" d={path} markerEnd={skinOn ? undefined : "url(#bp-arrow)"} />
+                </g>
+              ) : (
                 <g key={edge.id} className="bp-edge-target" role="button" tabIndex={composing ? -1 : 0}
                   aria-label={skinOn ? `${nodeName(index.nodes.get(edge.from)!)} leads to ${nodeName(index.nodes.get(edge.to)!)}` : `${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
                   aria-pressed={selected?.kind === "edge" && selected.id === edge.id}
@@ -1255,7 +1443,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           onWire={(control) => startRewire("wire", control)}
           links={simple.links}
           partial={graph?.truncated}
-          note={graph ? data.nodes.length ? undefined : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
+          note={graph ? data.nodes.length ? (folderGrouped && effectiveOpenFolders.size === 0 ? "Pick a folder on the map to open its screens." : undefined) : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (

@@ -56,6 +56,8 @@ export type BlueprintGraph = {
   adapters?: string[];
   truncated: boolean;
   truncationReasons?: string[];
+  scopedFolder?: string;
+  folders?: string[];
 };
 
 export const healthLabels: Record<HealthFilter, string> = {
@@ -642,5 +644,205 @@ export function spreadBlueprintFlow<T extends Size & { placements: Map<string, P
     width: layout.width + (layout.width - FLOW_PADDING * 2 - FLOW_CARD.width) * (kx - 1),
     height: layout.height + (layout.height - FLOW_PADDING * 2 - FLOW_CARD.height) * (ky - 1),
     colStep: FLOW_COL_STEP * kx,
+  };
+}
+
+export const LARGE_MAP_THRESHOLD = 40;
+export const ROOT_FOLDER_KEY = "(root)";
+
+export function nodeFolder(file: string): string {
+  const clean = file.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  const slash = clean.lastIndexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : ROOT_FOLDER_KEY;
+}
+
+export function folderDisplayName(folder: string): string {
+  return folder === ROOT_FOLDER_KEY ? "Root folder" : folder;
+}
+
+export type FolderGroup = { folder: string; nodes: BlueprintNode[] };
+
+export function groupNodesByFolder(nodes: readonly BlueprintNode[]): FolderGroup[] {
+  const byFolder = new Map<string, BlueprintNode[]>();
+  for (const node of nodes) {
+    const folder = nodeFolder(node.file);
+    append(byFolder, folder, node);
+  }
+  return [...byFolder.entries()]
+    .sort(([a], [b]) => {
+      if (a === ROOT_FOLDER_KEY) return -1;
+      if (b === ROOT_FOLDER_KEY) return 1;
+      return compare(a, b);
+    })
+    .map(([folder, items]) => ({
+      folder,
+      nodes: [...items].sort((a, b) => compare(a.label, b.label) || compare(a.id, b.id)),
+    }));
+}
+
+export function shouldGroupByFolder(nodes: readonly BlueprintNode[]): boolean {
+  const first = nodes.length ? nodeFolder(nodes[0].file) : undefined;
+  for (let i = 1; i < nodes.length; i++) {
+    if (nodeFolder(nodes[i].file) !== first) return true;
+  }
+  return false;
+}
+
+export function shouldCollapseFoldersByDefault(nodes: readonly BlueprintNode[], folderCount: number): boolean {
+  return folderCount > 1 && nodes.length >= LARGE_MAP_THRESHOLD;
+}
+
+export type FolderBox = {
+  folder: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  open: boolean;
+  count: number;
+  deadCount: number;
+  issueCount: number;
+  nodeIds: string[];
+};
+
+const FOLDER_CARD = { width: 232, height: 74 };
+const FOLDER_GAP_X = 20;
+const FOLDER_GAP_Y = 18;
+const FOLDER_FRAME_PAD = 16;
+const FOLDER_FRAME_HEAD = 40;
+const FOLDER_NODE_GAP_X = 18;
+const FOLDER_NODE_GAP_Y = 16;
+const FOLDER_SECTION_GAP = 28;
+const FOLDER_MAX_COLS = 6;
+
+export function folderEndpointId(folder: string): string {
+  return `folder:${folder}`;
+}
+
+export function layoutBlueprintFolders(
+  groups: readonly FolderGroup[],
+  openFolders: ReadonlySet<string>,
+  deadIds?: ReadonlySet<string>,
+  issueIds?: ReadonlySet<string>,
+) {
+  const placements = new Map<string, Placement>();
+  const folderCardBoxes = new Map<string, Point & Size>();
+  const folderEndpoint = new Map<string, string>();
+  const folderBoxes: FolderBox[] = [];
+  if (!groups.length) {
+    return {
+      groups: [] as { kind: NodeKind; x: number }[],
+      placements,
+      folderCardBoxes,
+      folderEndpoint,
+      folderBoxes,
+      width: FLOW_PADDING * 2,
+      height: FLOW_PADDING * 2,
+      colStep: FLOW_COL_STEP,
+    };
+  }
+
+  const openGroups = groups.filter((group) => openFolders.has(group.folder));
+  const closedGroups = groups.filter((group) => !openFolders.has(group.folder));
+
+  const closedCols = closedGroups.length
+    ? Math.max(1, Math.min(4, closedGroups.length, Math.ceil(Math.sqrt(closedGroups.length * 0.75))))
+    : 0;
+  const closedGridWidth = closedCols
+    ? closedCols * FOLDER_CARD.width + Math.max(0, closedCols - 1) * FOLDER_GAP_X
+    : 0;
+
+  let maxOpenWidth = 0;
+  const openMeta = openGroups.map((group) => {
+    const cols = Math.max(1, Math.min(group.nodes.length, FOLDER_MAX_COLS));
+    const rows = Math.ceil(group.nodes.length / cols);
+    const innerWidth = cols * FLOW_CARD.width + Math.max(0, cols - 1) * FOLDER_NODE_GAP_X;
+    const width = Math.max(360, FOLDER_CARD.width + FOLDER_FRAME_PAD * 2, innerWidth + FOLDER_FRAME_PAD * 2);
+    const height = FOLDER_FRAME_HEAD + rows * FLOW_CARD.height + Math.max(0, rows - 1) * FOLDER_NODE_GAP_Y + FOLDER_FRAME_PAD;
+    if (width > maxOpenWidth) maxOpenWidth = width;
+    return { group, cols, width, height };
+  });
+
+  const contentWidth = Math.max(closedGridWidth, maxOpenWidth);
+  let cursorY = FLOW_TOP;
+
+  for (const { group, cols, width, height } of openMeta) {
+    const frameWidth = contentWidth;
+    const frameX = FLOW_PADDING;
+    const frameY = cursorY;
+    const deadCount = group.nodes.reduce((sum, node) => sum + Number(Boolean(deadIds?.has(node.id) || node.status === "dead")), 0);
+    const issueCount = group.nodes.reduce((sum, node) => sum + Number(Boolean(issueIds?.has(node.id))), 0);
+    folderBoxes.push({
+      folder: group.folder,
+      x: frameX,
+      y: frameY,
+      width: frameWidth,
+      height,
+      open: true,
+      count: group.nodes.length,
+      deadCount,
+      issueCount,
+      nodeIds: group.nodes.map((node) => node.id),
+    });
+    const innerStartX = frameX + FOLDER_FRAME_PAD;
+    const innerStartY = frameY + FOLDER_FRAME_HEAD;
+    const actualCols = Math.max(cols, Math.min(group.nodes.length, Math.max(1, Math.floor((frameWidth - FOLDER_FRAME_PAD * 2 + FOLDER_NODE_GAP_X) / (FLOW_CARD.width + FOLDER_NODE_GAP_X)))));
+    const usedRows = Math.ceil(group.nodes.length / actualCols);
+    const actualHeight = FOLDER_FRAME_HEAD + usedRows * FLOW_CARD.height + Math.max(0, usedRows - 1) * FOLDER_NODE_GAP_Y + FOLDER_FRAME_PAD;
+    folderBoxes[folderBoxes.length - 1].height = actualHeight;
+    void width;
+    group.nodes.forEach((node, idx) => {
+      const col = idx % actualCols;
+      const row = Math.floor(idx / actualCols);
+      placements.set(node.id, {
+        node,
+        x: innerStartX + col * (FLOW_CARD.width + FOLDER_NODE_GAP_X),
+        y: innerStartY + row * (FLOW_CARD.height + FOLDER_NODE_GAP_Y),
+        ...FLOW_CARD,
+      });
+      folderEndpoint.set(node.id, node.id);
+    });
+    cursorY += actualHeight + FOLDER_SECTION_GAP;
+  }
+
+  if (closedGroups.length) {
+    const startX = FLOW_PADDING + (contentWidth - closedGridWidth) / 2;
+    const closedRows = Math.ceil(closedGroups.length / closedCols);
+    closedGroups.forEach((group, idx) => {
+      const col = idx % closedCols;
+      const row = Math.floor(idx / closedCols);
+      const x = startX + col * (FOLDER_CARD.width + FOLDER_GAP_X);
+      const y = cursorY + row * (FOLDER_CARD.height + FOLDER_GAP_Y);
+      const endpointId = folderEndpointId(group.folder);
+      const deadCount = group.nodes.reduce((sum, node) => sum + Number(Boolean(deadIds?.has(node.id) || node.status === "dead")), 0);
+      const issueCount = group.nodes.reduce((sum, node) => sum + Number(Boolean(issueIds?.has(node.id))), 0);
+      folderCardBoxes.set(endpointId, { x, y, ...FOLDER_CARD });
+      folderBoxes.push({
+        folder: group.folder,
+        x,
+        y,
+        ...FOLDER_CARD,
+        open: false,
+        count: group.nodes.length,
+        deadCount,
+        issueCount,
+        nodeIds: group.nodes.map((node) => node.id),
+      });
+      for (const node of group.nodes) folderEndpoint.set(node.id, endpointId);
+    });
+    cursorY += closedRows * FOLDER_CARD.height + Math.max(0, closedRows - 1) * FOLDER_GAP_Y;
+  } else if (openMeta.length) {
+    cursorY -= FOLDER_SECTION_GAP;
+  }
+
+  return {
+    groups: [] as { kind: NodeKind; x: number }[],
+    placements,
+    folderCardBoxes,
+    folderEndpoint,
+    folderBoxes,
+    width: FLOW_PADDING * 2 + contentWidth,
+    height: cursorY + FLOW_PADDING,
+    colStep: FLOW_CARD.width + FOLDER_NODE_GAP_X,
   };
 }

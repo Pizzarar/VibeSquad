@@ -50,7 +50,52 @@ function readSource(target, expected, limit) {
   }
 }
 
-function collect(root, rootStat, limits) {
+function normalizeScopeFolder(root, rawFolder) {
+  if (typeof rawFolder !== "string" || rawFolder.includes("\0")) {
+    const error = new Error("Invalid Blueprint folder");
+    error.code = "EINVAL";
+    throw error;
+  }
+  const normalized = rawFolder.replaceAll("\\", "/").replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  if (!normalized) return "";
+  if (normalized.startsWith("/") || normalized.startsWith("~") || /^[A-Za-z]:/.test(normalized) ||
+      normalized.split("/").some((seg) => seg === ".." || seg === "" || seg.toLowerCase() === ".git")) {
+    const error = new Error("Invalid Blueprint folder");
+    error.code = "EINVAL";
+    throw error;
+  }
+  const target = join(root, normalized);
+  if (realpathSync(target) !== target) {
+    const error = new Error("Blueprint folder escapes project root");
+    error.code = "EPERM";
+    throw error;
+  }
+  if (!lstatSync(target).isDirectory()) {
+    const error = new Error("Blueprint folder is not a directory");
+    error.code = "ENOTDIR";
+    throw error;
+  }
+  return normalized;
+}
+
+function listSubfolders(root, rootStat, scopeDir, max = 200) {
+  const target = join(root, scopeDir);
+  if (realpathSync(target) !== target || !sameFile(rootStat, lstatSync(root))) return [];
+  const names = [];
+  const handle = opendirSync(target);
+  try {
+    for (let entry; (entry = handle.readSync());) {
+      if (entry.name.startsWith(".") || skip.has(entry.name) || entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) names.push(entry.name);
+      if (names.length >= max) break;
+    }
+  } finally {
+    handle.closeSync();
+  }
+  return names.sort().map((name) => (scopeDir ? `${scopeDir}/${name}` : name));
+}
+
+function collect(root, rootStat, limits, scopeDir = "") {
   const files = new Map();
   let visits = 0;
   let bytes = 0;
@@ -118,25 +163,27 @@ function collect(root, rootStat, limits) {
       }
     }
   }
-  walk("", 0);
+  walk(scopeDir, 0);
   return { files, truncated: truncationReasons.size > 0, truncationReasons: [...truncationReasons].sort() };
 }
 
-export function scanBlueprint(rawRoot, { refresh = false, now = Date.now(), ...options } = {}) {
+export function scanBlueprint(rawRoot, { refresh = false, now = Date.now(), folder, ...options } = {}) {
   const root = realpathSync(rawRoot);
   if (root !== resolve(rawRoot) || !lstatSync(root).isDirectory()) throw new Error("Invalid Blueprint root");
+  const scopeDir = folder ? normalizeScopeFolder(root, folder) : "";
   const limits = Object.fromEntries(Object.entries(defaults).map(([key, max]) => {
     const value = options[key] ?? max;
     if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new RangeError("Invalid Blueprint limit: " + key);
     return [key, value];
   }));
   const stat = lstatSync(root);
-  const key = JSON.stringify([root, stat.dev, stat.ino, limits]);
+  const key = JSON.stringify([root, stat.dev, stat.ino, scopeDir, limits]);
   const hit = cache.get(key);
   if (!refresh && hit && now >= hit.at && now - hit.at < TTL) {
     return structuredClone({ ...hit.graph, cached: true });
   }
-  const { files, truncated, truncationReasons } = collect(root, stat, limits);
+  const { files, truncated, truncationReasons } = collect(root, stat, limits, scopeDir);
+  const folders = truncated || scopeDir ? listSubfolders(root, stat, scopeDir) : undefined;
   const results = [];
   const react = new Map([...files].filter(([file]) => reactSource.test(file)));
   const godot = new Map([...files].filter(([file]) => godotSource.test(file)));
@@ -145,7 +192,16 @@ export function scanBlueprint(rawRoot, { refresh = false, now = Date.now(), ...o
     results.push(scanReact(react, truncated));
   }
   if (godot.size) results.push(scanGodot(godot, truncated));
-  const graph = buildGraph({ root, scannedAt: new Date(now).toISOString(), limits, truncated, truncationReasons, results });
+  const graph = buildGraph({
+    root,
+    scannedAt: new Date(now).toISOString(),
+    limits,
+    truncated,
+    truncationReasons,
+    scopedFolder: scopeDir || undefined,
+    folders: folders?.length ? folders : undefined,
+    results,
+  });
   cache.delete(key);
   if (cache.size >= 8) cache.delete(cache.keys().next().value);
   cache.set(key, { at: now, graph });

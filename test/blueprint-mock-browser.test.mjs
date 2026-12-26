@@ -390,7 +390,7 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     graph.truncationReasons = ["File cap hit (limit: 2000)."];
     await toolbar.getByRole("button", { name: "Rebuild map" }).click();
     await toolbar.getByText("Partial map of VibeSquad").waitFor();
-    assert.match(await root.getByTestId("bp-mock-summary").textContent(), /^10 screens found\. Dead ends not checked/);
+    assert.match(await root.getByTestId("bp-mock-summary").textContent(), /^10 screens found\. Whole-project check was cut short; dead ends not checked/);
     assert.equal(await toolbar.getByRole("button", { name: "Show dead ends" }).isDisabled(), true);
     graph.truncated = false;
     delete graph.truncationReasons;
@@ -714,7 +714,7 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
           const p = url.searchParams.get("path") ?? "";
           const body = p === "src/Checkout.tsx"
             ? "line one\nline two\nexport function Checkout() { return <main />; }\nline four\n"
-            : "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nexport function Feature() { return <main />; }\n";
+            : Array.from({ length: 55 }, (_, idx) => (idx === 49 ? "export function Feature() { return <main />; }" : `line ${idx + 1}`)).join("\n");
           return route.fulfill({ contentType: "text/plain; charset=utf-8", body });
         }
         if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
@@ -759,7 +759,7 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     await featOpen.click();
     const preview = page.getByTestId("bp-file-preview");
     await preview.waitFor();
-    await preview.getByText(/src\/Feature\.tsx:10/).waitFor();
+    await preview.getByText(/src\/Feature\.tsx:50/).waitFor();
     assert.match(await preview.getByTestId("files-highlighted-line").textContent(), /export function Feature/);
     await page.keyboard.press("Escape");
     await preview.waitFor({ state: "detached" });

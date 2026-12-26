@@ -605,3 +605,40 @@ test("React does not take any object with a title and content for a tab", (t) =>
   put("src/Icon.tsx", "export function Icon() { return <i />; }");
   assert.deepEqual(scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen").map(({ label }) => label), ["App"]);
 });
+
+test("folder-scoped scanning keeps project-relative paths, re-enables dead-end checks, and rejects unsafe folders", (t) => {
+  const { root, put } = fixture(t);
+  const outside = fixture(t);
+  outside.put("Outside.tsx", "export const Outside = () => <main />;");
+  put("alpha/AlphaScreen.tsx", "export const AlphaScreen = () => <main />;");
+  put("alpha/OtherView.tsx", "export const OtherView = () => <main />;");
+  put("beta/MenuScreen.tsx", "export const MenuScreen = () => <main />;");
+  put("beta/sub/SubMenuScreen.tsx", "export const SubMenuScreen = () => <main />;");
+  symlinkSync(outside.root, join(root, "escape"), "junction");
+
+  // Truncated whole-project scan lists top-level folders (skipping symlinks) and disables dead-end checks.
+  const whole = scanBlueprint(root, { maxFiles: 2, now: 100 });
+  assert.equal(whole.truncated, true);
+  assert.equal(whole.scopedFolder, undefined);
+  assert.deepEqual(whole.folders, ["alpha", "beta"]);
+  assert.deepEqual(whole.issues.filter(({ kind }) => kind === "dead-screen"), []);
+
+  // Scoped folder scan stays under the same cap, runs dead-end checks, and keeps project-relative paths.
+  const alpha = scanBlueprint(root, { maxFiles: 2, folder: "alpha", now: 100 });
+  assert.equal(alpha.truncated, false);
+  assert.equal(alpha.scopedFolder, "alpha");
+  assert.equal(alpha.summary.screens, 2);
+  assert.equal(alpha.summary.deadScreens, 2);
+  assert.ok(alpha.nodes.every((node) => node.file.startsWith("alpha/")));
+
+  // Separate cache entries per folder.
+  assert.equal(scanBlueprint(root, { maxFiles: 2, folder: "alpha", now: 101 }).cached, true);
+  const beta = scanBlueprint(root, { maxFiles: 2, folder: "beta", now: 101 });
+  assert.equal(beta.cached, false);
+  assert.equal(beta.scopedFolder, "beta");
+  assert.deepEqual(beta.folders, ["beta/sub"]);
+
+  for (const bad of ["../outside", "/etc", "escape", "alpha/AlphaScreen.tsx", ".git"]) {
+    assert.throws(() => scanBlueprint(root, { folder: bad }));
+  }
+});
