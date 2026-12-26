@@ -12,7 +12,7 @@ import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -1511,15 +1511,39 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       hasProjectChat,
       expanded: composerOpen,
     });
+    const applyChatPointerAndFocus = (target: string) => {
+      const pointer = conferenceChatPointer(room);
+      const key = `${target}:draft`;
+      if (!getDraft(key).includes(`room: ${room.id}`)) {
+        prefillOverlordChat(target, pointer);
+      } else {
+        focusOneChat(target, { minLen: getDraft(key).length, atEnd: true });
+      }
+    };
     const continueInChat = () => {
       if (mockNav.standalone) {
+        if (chatTargetId) applyChatPointerAndFocus(chatTargetId);
         mockNav.standalone.onExit();
-        focusOneChat(chatTargetId);
+        void (async () => {
+          const deadline = Date.now() + 1500;
+          while (Date.now() < deadline) {
+            if (document.querySelector<HTMLElement>("#shell-v2-overlord-chat")
+              || document.querySelector<HTMLButtonElement>(".shell-v2-right-toggle")) {
+              break;
+            }
+            await new Promise(r => setTimeout(r, 25));
+          }
+          const target = await openOneChat();
+          const resolved = chatTargetId ?? target;
+          if (!resolved) return;
+          if (!chatTargetId && target) applyChatPointerAndFocus(target);
+          else focusOneChat(resolved, { minLen: getDraft(`${resolved}:draft`).length, atEnd: true });
+        })();
         return;
       }
       void openOneChat().then(target => {
         const resolved = target ?? chatTargetId;
-        if (resolved) focusOneChat(resolved);
+        if (resolved) applyChatPointerAndFocus(resolved);
       });
     };
     const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; setMenuOpen(false); };

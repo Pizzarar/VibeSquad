@@ -4,10 +4,15 @@ import {
   canSendConferenceReply,
   checkConferenceRoomSquad,
   conferenceCardStatusLine,
+  conferenceIgnoredFenceFields,
   conferenceOutcomePreview,
+  conferenceStagedImagesNote,
+  formatConferenceRoomDate,
   formatUnavailableSeat,
+  isLatestRoomRef,
   isSafeRoomId,
   parseConferenceLaunch,
+  pickRecentConferenceRooms,
   resolveConferenceSeats,
   shouldPollConferenceCard,
 } from "../src/conferenceLaunch.ts";
@@ -281,9 +286,47 @@ test("second-pass: status line, outcome preview, send gating, and poll gating", 
 
   // Poll gating.
   assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: true, rejected: false }), true);
+  assert.equal(shouldPollConferenceCard({ status: "running", relayActive: true, visible: true, tabVisible: true, rejected: false }), true);
+  assert.equal(shouldPollConferenceCard({ status: "running", relayActive: false, visible: true, tabVisible: true, rejected: false }), false);
   assert.equal(shouldPollConferenceCard({ status: "running", visible: false, tabVisible: true, rejected: false }), false);
   assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: false, rejected: false }), false);
   assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: true, rejected: true }), false);
   assert.equal(shouldPollConferenceCard({ status: "done", visible: true, tabVisible: true, rejected: false }), false);
   assert.equal(shouldPollConferenceCard({ status: undefined, visible: true, tabVisible: true, rejected: false }), false);
+});
+
+test("second-pass: latest resolution, date format, staged images note, and ignored fence fields", () => {
+  assert.equal(isLatestRoomRef("latest"), true);
+  assert.equal(isLatestRoomRef("  LATEST "), true);
+  assert.equal(isLatestRoomRef("room-1"), false);
+  assert.equal(isLatestRoomRef(undefined), false);
+
+  const parsed = parseConferenceLaunch("```vs:conference\ntitle: Another pass\nroom: latest\nseats: Alpha -> Beta\ndocs: docs/a.md\npitch: Go deeper\n```");
+  assert.equal(parsed?.room, "latest");
+  assert.equal(conferenceIgnoredFenceFields(parsed), "Existing room: ignoring seats and docs from this card.");
+  assert.equal(conferenceIgnoredFenceFields({ seats: ["Alpha"], docs: [] }), "Existing room: ignoring seats from this card.");
+  assert.equal(conferenceIgnoredFenceFields({ seats: [], docs: ["docs/a.md"] }), "Existing room: ignoring docs from this card.");
+  assert.equal(conferenceIgnoredFenceFields({ seats: [], docs: [] }), "");
+
+  assert.equal(conferenceStagedImagesNote(0), "");
+  assert.equal(conferenceStagedImagesNote(1), "1 staged image goes with this");
+  assert.equal(conferenceStagedImagesNote(3), "3 staged images go with this");
+
+  const rooms = [
+    { id: "old", title: "Old", squad: "alpha", archived: false, roundCount: 2, updatedAt: "2026-12-20T15:00:00.000Z" },
+    { id: "arch", title: "Archived", squad: "alpha", archived: true, roundCount: 3, updatedAt: "2026-12-26T19:00:00.000Z" },
+    { id: "other", title: "Other squad", squad: "beta", archived: false, roundCount: 3, updatedAt: "2026-12-26T19:00:00.000Z" },
+    { id: "nosquad", title: "No squad", archived: false, roundCount: 3, updatedAt: "2026-12-26T19:00:00.000Z" },
+    { id: "empty", title: "No rounds", squad: "alpha", archived: false, roundCount: 0, updatedAt: "2026-12-26T19:00:00.000Z" },
+    { id: "../bad", title: "Unsafe id", squad: "alpha", archived: false, roundCount: 1, updatedAt: "2026-12-26T19:00:00.000Z" },
+    { id: "mid", title: "Mid", squad: "alpha", archived: false, roundCount: 1, createdAt: "2026-12-24T15:00:00.000Z" },
+    { id: "newest", title: "Newest", squad: "alpha", archived: false, roundCount: 1, updatedAt: "2026-12-26T18:00:00.000Z" },
+  ];
+  assert.deepEqual(pickRecentConferenceRooms(rooms, "alpha", 2).map(r => r.id), ["newest", "mid"]);
+  assert.deepEqual(pickRecentConferenceRooms(rooms, "alpha", 5).map(r => r.id), ["newest", "mid", "old"]);
+
+  const formatted = formatConferenceRoomDate("2026-12-26T18:30:00.000Z", Date.parse("2026-12-26T19:00:00.000Z"));
+  assert.match(formatted, /Dec 26.*1:30 PM EST/);
+  assert.equal(formatConferenceRoomDate(undefined), "");
+  assert.equal(formatConferenceRoomDate("not-a-date"), "");
 });

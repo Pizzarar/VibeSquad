@@ -695,7 +695,7 @@ export const WORKER_PACK = [
 const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
 export const CONFERENCE_FENCE_RULE =
-  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <room id> (continue an existing room in this Squad), optional pitch: |.";
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.";
 
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",

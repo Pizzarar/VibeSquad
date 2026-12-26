@@ -126,6 +126,82 @@ export function isSafeRoomId(id: string): boolean {
   return SAFE_ROOM_ID.test(id);
 }
 
+/** True when a fence's room: field asks the browser to resolve the squad's latest room with a round. */
+export function isLatestRoomRef(room?: string): boolean {
+  return Boolean(room && room.trim().toLowerCase() === "latest");
+}
+
+type RecentRoomLike = {
+  id: string;
+  title: string;
+  squad?: string;
+  archived?: boolean;
+  roundCount?: number;
+  rounds?: readonly unknown[];
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+/** Pick this squad's most recently updated, non-archived rooms that have at least one round. */
+export function pickRecentConferenceRooms<T extends RecentRoomLike>(
+  rooms: readonly T[],
+  squad: string,
+  limit = 5,
+): T[] {
+  const timeOf = (room: T) => {
+    const ms = Date.parse(room.updatedAt || room.createdAt || "");
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  return rooms
+    .map((room, index) => ({ room, index, time: timeOf(room) }))
+    .filter(({ room }) => {
+      if (room.archived) return false;
+      if (room.squad !== squad) return false;
+      if (!isSafeRoomId(room.id)) return false;
+      const rounds = typeof room.roundCount === "number" ? room.roundCount : (room.rounds?.length ?? 0);
+      return rounds >= 1;
+    })
+    .sort((a, b) => (b.time - a.time) || (b.index - a.index))
+    .slice(0, Math.max(0, limit))
+    .map(({ room }) => room);
+}
+
+/** Format a room timestamp for the owner in US Eastern time (R15). */
+export function formatConferenceRoomDate(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    const date = new Date(ms);
+    const sameYear = date.getFullYear() === new Date(nowMs).getFullYear();
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      month: "short",
+      day: "numeric",
+      ...(sameYear ? {} : { year: "numeric" }),
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(date);
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+/** Notice shown on a chat card when staged images in the room will be sent with the next reply. */
+export function conferenceStagedImagesNote(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "";
+  return count === 1 ? "1 staged image goes with this" : `${count} staged images go with this`;
+}
+
+/** Notice when a room: fence also included seats: or docs: lines that will not be applied. */
+export function conferenceIgnoredFenceFields(spec: Pick<ConferenceLaunchSpec, "seats" | "docs">): string {
+  const ignored: string[] = [];
+  if (spec.seats.length) ignored.push("seats");
+  if (spec.docs.length) ignored.push("docs");
+  return ignored.length ? `Existing room: ignoring ${ignored.join(" and ")} from this card.` : "";
+}
+
 /** Reject a room that belongs to another squad. Agent-supplied `room:` ids must carry a matching squad. */
 export function checkConferenceRoomSquad(
   room: { squad?: string } | null | undefined,
@@ -232,12 +308,13 @@ export function canSendConferenceReply(latestStatus: string | undefined, text: s
   return !sending && latestStatus !== "running" && text.trim().length > 0;
 }
 
-/** Poll only while the card is visible, the tab is visible, the room is accepted, and a round is running. */
-export function shouldPollConferenceCard({ status, visible, tabVisible, rejected }: {
+/** Poll only while the card is visible, the tab is visible, the room is accepted, and a live round is running. */
+export function shouldPollConferenceCard({ status, relayActive, visible, tabVisible, rejected }: {
   status: string | undefined;
+  relayActive?: boolean;
   visible: boolean;
   tabVisible: boolean;
   rejected: boolean;
 }): boolean {
-  return Boolean(visible && tabVisible && !rejected && status === "running");
+  return Boolean(visible && tabVisible && !rejected && status === "running" && relayActive !== false);
 }

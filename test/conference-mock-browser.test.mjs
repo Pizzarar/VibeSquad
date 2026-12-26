@@ -343,6 +343,16 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
     await page.getByTestId("conf-continue-chat").click();
     await page.waitForTimeout(100);
     assert.equal(await page.locator("#shell-v2-overlord-chat .composer textarea").evaluate(el => el === document.activeElement), true, "Continue in chat must focus project chat");
+    const chatDraft = await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue();
+    assert.match(chatDraft, /Conference: Premise Review/);
+    assert.match(chatDraft, /room: room-1/);
+    assert.equal(state.pitches.length, 0, "Continue in chat must never send");
+    // Clicking again does not duplicate the pointer and keeps any typed text.
+    await page.locator("#shell-v2-overlord-chat .composer textarea").fill("Owner note\n");
+    await page.getByTestId("conf-continue-chat").click();
+    await page.waitForTimeout(100);
+    const mergedDraft = await page.locator("#shell-v2-overlord-chat .composer textarea").inputValue();
+    assert.match(mergedDraft, /^Owner note[\s\S]*Conference: Premise Review[\s\S]*room: room-1/);
     await page.getByTestId("conf-write-here").click();
     await page.getByTestId("conf-pitch-form").waitFor();
     const plainWellBorder = await page.locator(".conf-mock-composer-well").evaluate(el => getComputedStyle(el).borderTopWidth);

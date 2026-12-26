@@ -306,6 +306,31 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   overflow: auto;
 }
 .conference-launch .launch-status { opacity: 0.85; font-size: 13px; }
+.conference-launch .launch-meta { font-size: 12px; }
+.conference-launch .launch-images { font-weight: 600; color: var(--amber-t); opacity: 1; }
+.conference-launch .launch-ignored { font-style: italic; }
+.conference-launch .launch-room-switch {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.conference-launch .launch-room-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid var(--line, currentColor);
+  background: var(--bg, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+}
+@media (max-width: 680px) {
+  .conference-launch .launch-room-select { min-height: 44px; }
+}
 .conference-launch .launch-outcome {
   border-left: 2px solid var(--cyan);
   padding-left: 10px;

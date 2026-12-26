@@ -65,6 +65,8 @@ type RoomFields = {
   /** Server-computed on GET: this process holds a live relay for the running round. False after a restart orphaned it. */
   relayActive?: boolean;
   archived: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 };
 export type Room = RoomFields & { rounds: Round[]; pendingImages?: RoomImage[] };
 export type RoomSummary = RoomFields & { roundCount: number; status?: Round["status"] };
@@ -166,7 +168,62 @@ function sessionValues(prefix: string) {
   };
 }
 
+// Shared across panes and reloads via localStorage, with an in-memory copy if storage is blocked or full.
+function persistentValues(prefix: string) {
+  const values = new Map<string, string>();
+  const listeners = new Set<() => void>();
+  const notify = () => listeners.forEach(listener => listener());
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", event => {
+      if (event.key === null) {
+        values.clear();
+        notify();
+        return;
+      }
+      if (!event.key.startsWith(prefix)) return;
+      const id = event.key.slice(prefix.length);
+      if (event.newValue === null) values.delete(id);
+      else values.set(id, event.newValue);
+      notify();
+    });
+  }
+  return {
+    get(id: string) {
+      if (values.has(id)) return values.get(id);
+      try {
+        const stored = localStorage.getItem(prefix + id);
+        if (stored !== null) values.set(id, stored);
+        return stored ?? undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    set(id: string, value: string) {
+      if (values.get(id) === value) return;
+      values.set(id, value);
+      try { localStorage.setItem(prefix + id, value); } catch { /* memory only */ }
+      notify();
+    },
+    remove(id: string) {
+      if (!values.has(id)) {
+        try { localStorage.removeItem(prefix + id); } catch { /* memory only */ }
+        return;
+      }
+      values.delete(id);
+      try { localStorage.removeItem(prefix + id); } catch { /* memory only */ }
+      notify();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
 export const conferenceLaunchRooms = sessionValues("vs.conference.room.");
+export const conferenceCardRooms = persistentValues("vs.conference.card.room.");
+export const conferenceCardPitchSent = persistentValues("vs.conference.card.pitchSent.");
+export const conferenceCardDraftKey = (id: string) => `conference:card:${id}:draft`;
 const pitches = sessionValues("vs.conference.pitch.");
 
 export function setPendingConferencePitch(roomId: string, pitch: string) {
