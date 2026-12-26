@@ -456,7 +456,7 @@ fn run_background(cfg: &DesktopConfig) -> i32 {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return 1;
     };
-    let Ok((client, _)) = build_http_and_ws_clients() else {
+    let Ok((client, _, _)) = build_http_and_ws_clients() else {
         return 1;
     };
     if rt.block_on(check_local_server_healthy(&client, &cfg.server_host)).is_ok() {
@@ -502,6 +502,8 @@ pub struct SharedAppState {
     pub needs_count: AtomicUsize,
     pub local_port: AtomicUsize,
     pub http_client: RwLock<reqwest::Client>,
+    pub http_client_long: RwLock<reqwest::Client>,
+    pub pooled_read_timeout: Duration,
     pub ws_tls_connector: RwLock<Connector>,
     pub app_handle: RwLock<Option<AppHandle>>,
     pub tray_needs_item: RwLock<Option<MenuItem<tauri::Wry>>>,
@@ -524,6 +526,8 @@ pub struct SharedAppState {
     pub require_desktop_key: AtomicBool,
     /// `~/.vibesquad/local-token`: sent as x-vibesquad-token to a local VibeSquad server (owner access).
     pub local_token_file: PathBuf,
+    #[cfg(test)]
+    pub test_drop_hyper_conn_once: AtomicBool,
 }
 
 impl SharedAppState {
@@ -540,13 +544,26 @@ impl SharedAppState {
         self.http_client.read().unwrap().clone()
     }
 
+    pub fn long_client(&self) -> reqwest::Client {
+        self.http_client_long.read().unwrap().clone()
+    }
+
+    pub fn client_for_deadline(&self, deadline: Option<Duration>) -> reqwest::Client {
+        if deadline.is_some_and(|d| d > self.pooled_read_timeout) {
+            self.long_client()
+        } else {
+            self.client()
+        }
+    }
+
     pub fn ws_connector(&self) -> Connector {
         self.ws_tls_connector.read().unwrap().clone()
     }
 
     pub fn reload_tls(&self) {
-        if let Ok((http, ws)) = build_http_and_ws_clients() {
+        if let Ok((http, http_long, ws)) = build_http_and_ws_clients() {
             *self.http_client.write().unwrap() = http;
+            *self.http_client_long.write().unwrap() = http_long;
             *self.ws_tls_connector.write().unwrap() = ws;
         }
     }
@@ -971,6 +988,11 @@ async fn fetch_and_pin_remote_ca(
 /// long as it pings, and a call that used to finish inside the old 120 s total can't trip a 120 s idle gap either.
 /// Short-lived callers keep their own per-request `.timeout(...)` (health, shell-ready, ca.crt probes).
 const POOLED_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Read timeout for the long-deadline pooled client: in reqwest 0.12, `read_timeout` also covers waiting for
+/// response headers, so routes whose deadline exceeds `POOLED_READ_TIMEOUT` (git writes 350 s, council ask 330 s,
+/// conference rounds 2430 s) use a second pooled client with `read_timeout >=` the longest route deadline, while
+/// still bounded by the outer `tokio::time::timeout` and body idle/total limits.
+const POOLED_LONG_READ_TIMEOUT: Duration = CONFERENCE_ROUND_DEADLINE;
 
 fn pooled_client_options(builder: reqwest::ClientBuilder, read_timeout: Duration) -> reqwest::ClientBuilder {
     builder
@@ -979,19 +1001,26 @@ fn pooled_client_options(builder: reqwest::ClientBuilder, read_timeout: Duration
         .read_timeout(read_timeout)
 }
 
-fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let ca_pems = load_ca_pems();
+/// Builds a pooled `reqwest::Client` with the pinned CA bundle and `read_timeout`. Both the default and
+/// long-deadline pooled clients are built through this single function so certificate pinning, proxy,
+/// redirect, and pool settings cannot drift apart.
+fn build_pooled_client(ca_pems: &[Vec<u8>], read_timeout: Duration) -> Result<reqwest::Client, String> {
     let mut http_builder = reqwest::Client::builder().use_rustls_tls();
-    for pem in &ca_pems {
+    for pem in ca_pems {
         let cert = reqwest::Certificate::from_pem(pem).map_err(|e| format!("CA PEM err: {}", e))?;
         http_builder = http_builder.add_root_certificate(cert);
     }
-
-    let http_client = pooled_client_options(http_builder, POOLED_READ_TIMEOUT)
+    pooled_client_options(http_builder, read_timeout)
         .build()
-        .map_err(|e| format!("reqwest build err: {}", e))?;
+        .map_err(|e| format!("reqwest build err: {}", e))
+}
+
+fn build_http_and_ws_clients() -> Result<(reqwest::Client, reqwest::Client, Connector), String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let ca_pems = load_ca_pems();
+    let http_client = build_pooled_client(&ca_pems, POOLED_READ_TIMEOUT)?;
+    let http_client_long = build_pooled_client(&ca_pems, POOLED_LONG_READ_TIMEOUT)?;
 
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1012,7 +1041,7 @@ fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
         .with_no_client_auth();
 
     let ws_connector = Connector::Rustls(Arc::new(tls_config));
-    Ok((http_client, ws_connector))
+    Ok((http_client, http_client_long, ws_connector))
 }
 
 #[derive(Deserialize, Default)]
@@ -2481,17 +2510,20 @@ impl Upstream {
             Upstream::Proven(r) => r.headers(),
         }
     }
-    /// The body as a stream (SSE, downloads): the proven connection stays open until the body is drained.
-    fn into_body(self) -> Body {
+    /// The body as a stream (SSE, downloads): the proven connection stays open until the body is drained;
+    /// pooled streams keep their per-read idle limit (`pooled_idle_timeout`, 120 s) even when served on the
+    /// long-deadline client.
+    fn into_body(self, pooled_idle_timeout: Duration) -> Body {
         match self {
-            Upstream::Pooled(r) => Body::from_stream(r.bytes_stream()),
+            Upstream::Pooled(r) => idle_bounded_pooled_body(r.bytes_stream(), pooled_idle_timeout),
             Upstream::Proven(r) => Body::new(r.into_body()),
         }
     }
-    /// Non-stream response body bounded by `deadline` on both the pooled reqwest and proven hyper paths.
-    fn into_bounded_body(self, deadline: tokio::time::Instant) -> Body {
+    /// Non-stream response body bounded by `deadline` (and `pooled_idle_timeout` per read on the pooled path)
+    /// on both the pooled reqwest and proven hyper paths.
+    fn into_bounded_body(self, deadline: tokio::time::Instant, pooled_idle_timeout: Duration) -> Body {
         match self {
-            Upstream::Pooled(r) => bounded_pooled_body(r.bytes_stream(), deadline),
+            Upstream::Pooled(r) => bounded_pooled_body(r.bytes_stream(), deadline, pooled_idle_timeout),
             Upstream::Proven(r) => bounded_proven_body(r.into_body(), deadline),
         }
     }
@@ -2641,6 +2673,46 @@ fn is_streaming_response(headers: &HeaderMap) -> bool {
     false
 }
 
+/// Extended-deadline route table: every route whose total deadline exceeds `DEFAULT_REQUEST_DEADLINE` (120 s).
+/// `request_deadline` walks this table in order, and `every_route_deadline_fits_its_pooled_client_read_timeout`
+/// verifies that every entry (plus the default route) fits within the `read_timeout` of the pooled client it uses.
+const EXTENDED_DEADLINE_ROUTES: &[(&str, Method, &str, Duration, fn(&Method, &str) -> bool)] = &[
+    (
+        "git-write",
+        Method::POST,
+        "/__vibesquad/git/push",
+        GIT_WRITE_DEADLINE,
+        |m, p| *m == Method::POST && p.starts_with("/__vibesquad/git/") && p.len() > "/__vibesquad/git/".len(),
+    ),
+    (
+        "council-ask",
+        Method::POST,
+        "/__vibesquad/council/ask",
+        COUNCIL_ASK_DEADLINE,
+        |m, p| *m == Method::POST && p == "/__vibesquad/council/ask",
+    ),
+    (
+        "conference-round",
+        Method::POST,
+        "/__vibesquad/conference/room-1/round",
+        CONFERENCE_ROUND_DEADLINE,
+        |m, p| *m == Method::POST && is_conference_round_path(p),
+    ),
+];
+
+/// Returns the `read_timeout` of the pooled client selected for `deadline`.
+fn pooled_client_read_timeout(
+    deadline: Option<Duration>,
+    default_read_timeout: Duration,
+    long_read_timeout: Duration,
+) -> Duration {
+    if deadline.is_some_and(|d| d > default_read_timeout) {
+        long_read_timeout
+    } else {
+        default_read_timeout
+    }
+}
+
 /// Per-request total deadline for proxied HTTP calls: `None` for SSE streams and long downloads, extended
 /// deadlines for chained git writes and synchronous council/conference guest rounds, and
 /// `DEFAULT_REQUEST_DEADLINE` (120 s) for all other ordinary requests.
@@ -2649,19 +2721,15 @@ fn request_deadline(method: &Method, path: &str, headers: &HeaderMap) -> Option<
         return None;
     }
     let p = path.split('?').next().unwrap_or(path);
-    if *method == Method::POST && p.starts_with("/__vibesquad/git/") && p.len() > "/__vibesquad/git/".len() {
-        return Some(GIT_WRITE_DEADLINE);
-    }
-    if *method == Method::POST && p == "/__vibesquad/council/ask" {
-        return Some(COUNCIL_ASK_DEADLINE);
-    }
-    if *method == Method::POST && is_conference_round_path(p) {
-        return Some(CONFERENCE_ROUND_DEADLINE);
+    for (_, _, _, deadline, matches) in EXTENDED_DEADLINE_ROUTES {
+        if matches(method, p) {
+            return Some(*deadline);
+        }
     }
     Some(DEFAULT_REQUEST_DEADLINE)
 }
 
-fn bounded_pooled_body<S>(stream: S, deadline: tokio::time::Instant) -> Body
+fn bounded_pooled_body<S>(stream: S, deadline: tokio::time::Instant, idle_timeout: Duration) -> Body
 where
     S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
 {
@@ -2669,7 +2737,26 @@ where
     let pinned = Box::pin(stream);
     let bounded = futures_util::stream::unfold(Some(pinned), move |state| async move {
         let mut s = state?;
-        match tokio::time::timeout_at(deadline, s.next()).await {
+        let next_deadline = std::cmp::min(deadline, tokio::time::Instant::now() + idle_timeout);
+        match tokio::time::timeout_at(next_deadline, s.next()).await {
+            Ok(Some(Ok(data))) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(s))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(bounded)
+}
+
+fn idle_bounded_pooled_body<S>(stream: S, idle_timeout: Duration) -> Body
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let pinned = Box::pin(stream);
+    let bounded = futures_util::stream::unfold(Some(pinned), move |state| async move {
+        let mut s = state?;
+        match tokio::time::timeout(idle_timeout, s.next()).await {
             Ok(Some(Ok(data))) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(s))),
             Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
             Ok(None) => None,
@@ -2706,13 +2793,23 @@ fn format_deadline(d: Duration) -> String {
 
 /// Owner-visible response when a non-stream proxy request hits its deadline: HTML navigations render a
 /// static Request Timed Out page (never auto-reloading the slow page); API/fetch calls return 504 Gateway
-/// Timeout with JSON.
-fn timeout_response(cfg: &DesktopConfig, host: &str, is_html_nav: bool, deadline: Duration) -> Response {
-    let detail = format!(
+/// Timeout with JSON. Reports the real elapsed time, and for non-safe methods (e.g. POST) warns that the
+/// server may still finish the request so the owner checks before sending it again.
+fn timeout_response(
+    cfg: &DesktopConfig,
+    host: &str,
+    method: &Method,
+    is_html_nav: bool,
+    elapsed: Duration,
+) -> Response {
+    let mut detail = format!(
         "Request timed out after {} waiting for VibeSquad server ({}).",
-        format_deadline(deadline),
+        format_deadline(elapsed),
         host
     );
+    if !is_safe_retry_method(method) {
+        detail.push_str(" The server may still finish this request; check before sending it again.");
+    }
     if is_html_nav {
         return html_no_store_response(
             StatusCode::OK,
@@ -2748,6 +2845,16 @@ fn classify_hyper_try_send_error<T>(
     }
 }
 
+#[cfg(test)]
+fn take_test_drop_hyper_conn(state: &SharedAppState) -> bool {
+    state.test_drop_hyper_conn_once.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn take_test_drop_hyper_conn(_state: &SharedAppState) -> bool {
+    false
+}
+
 /// X1 prove-local: one hand-dialed loopback socket carries the HMAC proof (local_proof::dial_proven) and then the
 /// token-bearing request over a hyper http1 connection, so the proof means "this socket". hyper never follows a
 /// redirect, so a 3xx cannot forward the header. Failures before the request is written (dial/proof write,
@@ -2765,6 +2872,7 @@ async fn send_proven_local(
     cookie: Option<&str>,
     body: axum::body::Bytes,
     deadline: Option<Duration>,
+    drop_conn_before_send: bool,
 ) -> Result<Upstream, UpstreamError> {
     let stream = match local_proof::dial_proven(host, token).await {
         Ok(s) => s,
@@ -2775,9 +2883,13 @@ async fn send_proven_local(
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    if drop_conn_before_send {
+        drop(conn);
+    } else {
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
     let mut builder = hyper::Request::builder()
         .method(method.clone())
         .uri(path_and_query)
@@ -2984,11 +3096,12 @@ async fn proxy_http_handler_with_deadline(
                         merged_cookie.as_deref(),
                         body_bytes.clone(),
                         deadline,
+                        take_test_drop_hyper_conn(&state),
                     )
                     .await;
                 }
             }
-            let mut builder = state.client().request(req_method.clone(), &target_url);
+            let mut builder = state.client_for_deadline(deadline).request(req_method.clone(), &target_url);
             for (k, v) in forwarded.iter() {
                 builder = builder.header(k.clone(), v.clone());
             }
@@ -3043,8 +3156,9 @@ async fn proxy_http_handler_with_deadline(
             return timeout_response(
                 &cfg,
                 &host,
+                &method,
                 is_html_nav,
-                deadline.unwrap_or(DEFAULT_REQUEST_DEADLINE),
+                attempt_started.elapsed(),
             );
         }
 
@@ -3117,9 +3231,9 @@ async fn proxy_http_handler_with_deadline(
                     let resp_body = match deadline {
                         Some(d) if !is_streaming_response(&up_headers) => {
                             let rem = d.saturating_sub(attempt_started.elapsed());
-                            up_resp.into_bounded_body(tokio::time::Instant::now() + rem)
+                            up_resp.into_bounded_body(tokio::time::Instant::now() + rem, state.pooled_read_timeout)
                         }
-                        _ => up_resp.into_body(),
+                        _ => up_resp.into_body(state.pooled_read_timeout),
                     };
                     return res_builder
                         .body(resp_body)
@@ -3138,7 +3252,7 @@ async fn proxy_http_handler_with_deadline(
                                 )
                                     .into_response();
                             }
-                            Err(_) => return timeout_response(&cfg, &host, is_html_nav, d),
+                            Err(_) => return timeout_response(&cfg, &host, &method, is_html_nav, attempt_started.elapsed()),
                         }
                     }
                     None => match up_resp.bytes().await {
@@ -3445,7 +3559,7 @@ fn main() {
     // Keep the Run value in step with the config both ways: an explicit off removes a stale entry.
     let _ = set_start_at_login_registry(initial_cfg.start_at_login);
 
-    let (http_client, ws_tls_connector) =
+    let (http_client, http_client_long, ws_tls_connector) =
         build_http_and_ws_clients().expect("Failed to initialize TLS clients with pinned CA");
 
     let shared_state = Arc::new(SharedAppState {
@@ -3456,6 +3570,8 @@ fn main() {
         needs_count: AtomicUsize::new(0),
         local_port: AtomicUsize::new(4189),
         http_client: RwLock::new(http_client),
+        http_client_long: RwLock::new(http_client_long),
+        pooled_read_timeout: POOLED_READ_TIMEOUT,
         ws_tls_connector: RwLock::new(ws_tls_connector),
         app_handle: RwLock::new(None),
         tray_needs_item: RwLock::new(None),
@@ -3470,6 +3586,8 @@ fn main() {
         desktop_key: random_hex_key(),
         require_desktop_key: AtomicBool::new(true),
         local_token_file: default_local_token_file(),
+        #[cfg(test)]
+        test_drop_hyper_conn_once: AtomicBool::new(false),
     });
 
     // Start background Tokio runtime and bind loopback server BEFORE Tauri opens the window
@@ -3781,7 +3899,7 @@ mod tests {
     }
 
     pub(crate) fn make_test_state() -> Arc<SharedAppState> {
-        let (http_client, ws_tls_connector) = build_http_and_ws_clients().unwrap();
+        let (http_client, http_client_long, ws_tls_connector) = build_http_and_ws_clients().unwrap();
         Arc::new(SharedAppState {
             config: RwLock::new(DesktopConfig::default()),
             active_upstream: RwLock::new(None),
@@ -3790,6 +3908,8 @@ mod tests {
             needs_count: AtomicUsize::new(0),
             local_port: AtomicUsize::new(4189),
             http_client: RwLock::new(http_client),
+            http_client_long: RwLock::new(http_client_long),
+            pooled_read_timeout: POOLED_READ_TIMEOUT,
             ws_tls_connector: RwLock::new(ws_tls_connector),
             app_handle: RwLock::new(None),
             tray_needs_item: RwLock::new(None),
@@ -3804,6 +3924,7 @@ mod tests {
             desktop_key: "k".repeat(64),
             require_desktop_key: AtomicBool::new(false),
             local_token_file: std::env::temp_dir().join("vs-desktop-test-no-token"),
+            test_drop_hyper_conn_once: AtomicBool::new(false),
         })
     }
 
@@ -4405,17 +4526,33 @@ mod tests {
         let state = direct_state(&host);
         let short = Some(Duration::from_millis(250));
 
-        // 1. Hung non-stream POST hits the deadline -> 504 Gateway Timeout, JSON error, never retried.
+        // 1. Hung non-stream POST hits the deadline -> 504 Gateway Timeout, JSON error with real elapsed time + write warning, never retried.
         let req = Request::builder().method("POST").uri("/api/hang").body(Body::empty()).unwrap();
         let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
         assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"].as_str(), Some("VibeSquad server timed out"));
-        assert!(v["detail"].as_str().unwrap_or("").contains("250ms"), "{v}");
+        let detail = v["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("Request timed out after "), "{v}");
+        assert!(
+            detail.contains("server may still finish") && detail.contains("check before sending it again"),
+            "POST timeout must warn that server may still finish: {v}"
+        );
+        // L3: reported elapsed time reflects real elapsed time (>= 200ms, < 1500ms).
+        let after = detail.strip_prefix("Request timed out after ").unwrap().split_whitespace().next().unwrap();
+        if let Some(ms_str) = after.strip_suffix("ms") {
+            let ms: u128 = ms_str.parse().unwrap();
+            assert!((200..1500).contains(&ms), "unexpected elapsed ms: {ms} ({detail})");
+        } else if let Some(s_str) = after.strip_suffix('s') {
+            let secs: u64 = s_str.parse().unwrap();
+            assert!(secs <= 2, "unexpected elapsed secs: {secs} ({detail})");
+        } else {
+            panic!("unexpected elapsed format: {after} ({detail})");
+        }
         assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "timed-out POST must not be retried");
 
-        // 2. Hung HTML document navigation renders the static Request Timed Out page (no auto-reload loop).
+        // 2. Hung HTML document navigation renders the static Request Timed Out page (no auto-reload loop, no POST write warning).
         let req = Request::builder()
             .method("GET")
             .uri("/app-slow")
@@ -4427,6 +4564,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let html = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).to_string();
         assert!(html.contains("Request Timed Out") && html.contains("timed out"), "{html}");
+        assert!(!html.contains("check before sending it again"), "GET timeout should not show POST write warning");
         assert!(!html.contains("/__desktop/ping") && !html.contains("setInterval"), "timeout page must not auto-poll or reload: {html}");
 
         // 3. SSE stream running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
@@ -4761,6 +4899,466 @@ mod tests {
         let classified = classify_hyper_try_send_error("127.0.0.1:4180", err);
         assert!(matches!(classified, UpstreamError::Transport(_)), "got {classified:?}");
         assert!(!should_retry_upstream(&Method::POST, &classified));
+    }
+
+    #[test]
+    fn every_route_deadline_fits_its_pooled_client_read_timeout() {
+        let empty = HeaderMap::new();
+        // Walk every extended-deadline route in the table.
+        for &(name, ref method, sample_path, expected, _) in EXTENDED_DEADLINE_ROUTES {
+            let got = request_deadline(method, sample_path, &empty)
+                .unwrap_or_else(|| panic!("extended route {name} ({sample_path}) must have a deadline"));
+            assert_eq!(got, expected, "route {name} ({sample_path}) deadline mismatch");
+            let client_rt = pooled_client_read_timeout(Some(got), POOLED_READ_TIMEOUT, POOLED_LONG_READ_TIMEOUT);
+            assert!(
+                got <= client_rt,
+                "route {name} ({sample_path}) deadline ({got:?}) exceeds its pooled client read_timeout ({client_rt:?})"
+            );
+        }
+        // Default routes must also fit their pooled client's read_timeout.
+        for (method, path) in [
+            (Method::GET, "/api/teams"),
+            (Method::POST, "/api/messages"),
+            (Method::GET, "/"),
+            (Method::GET, "/__vibesquad/git/status"),
+        ] {
+            let got = request_deadline(&method, path, &empty).unwrap();
+            let client_rt = pooled_client_read_timeout(Some(got), POOLED_READ_TIMEOUT, POOLED_LONG_READ_TIMEOUT);
+            assert!(
+                got <= client_rt,
+                "default route {method} {path} deadline ({got:?}) exceeds its pooled client read_timeout ({client_rt:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_long_deadline_route_survives_past_read_timeout_while_short_route_and_silent_body_are_cut() {
+        use axum::routing::post;
+        let upstream = Router::new()
+            .route(
+                "/__vibesquad/git/push",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Json(json!({ "ok": true }))
+                }),
+            )
+            .route(
+                "/api/short-slow",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Json(json!({ "ok": true }))
+                }),
+            )
+            .route(
+                "/__vibesquad/git/silent-stream",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 0 {
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("first")), 1))
+                        } else if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("late")), 2))
+                        } else {
+                            None
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/git/silent-json",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 0 {
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("{\"a\":")), 1))
+                        } else if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("1}")), 2))
+                        } else {
+                            None
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/__vibesquad/git/trickle-json",
+                post(|| async {
+                    let s = futures_util::stream::unfold(0u32, |n| async move {
+                        if n >= 12 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("x")), n + 1))
+                    });
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        // Scaled down like the reviewer's repro: default pooled read_timeout = 200 ms, long client = 3 s.
+        let read_timeout = Duration::from_millis(200);
+        let long_read_timeout = Duration::from_secs(3);
+        let short_client = build_pooled_client(&[], read_timeout).unwrap();
+        let long_client = build_pooled_client(&[], long_read_timeout).unwrap();
+        let state = {
+            let base = direct_state(&host);
+            let cfg = base.config.read().unwrap().clone();
+            Arc::new(SharedAppState {
+                config: RwLock::new(cfg),
+                active_upstream: RwLock::new(None),
+                setup_mode: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
+                needs_count: AtomicUsize::new(0),
+                local_port: AtomicUsize::new(4189),
+                http_client: RwLock::new(short_client),
+                http_client_long: RwLock::new(long_client),
+                pooled_read_timeout: read_timeout,
+                ws_tls_connector: RwLock::new(base.ws_connector()),
+                app_handle: RwLock::new(None),
+                tray_needs_item: RwLock::new(None),
+                tray_login_item: RwLock::new(None),
+                tracker: Mutex::new(AgentAlertTracker::default()),
+                updater: Mutex::new(updater::UpdaterState::default()),
+                managed_server: Mutex::new(None),
+                managed_spawned_at: Mutex::new(None),
+                ensure_lock: tokio::sync::Mutex::new(()),
+                pid_path: base.pid_path.clone(),
+                last_notified_agent_id: RwLock::new(None),
+                desktop_key: base.desktop_key.clone(),
+                require_desktop_key: AtomicBool::new(false),
+                local_token_file: base.local_token_file.clone(),
+                test_drop_hyper_conn_once: AtomicBool::new(false),
+            })
+        };
+        assert!(state.local_token().is_none(), "must exercise the pooled path");
+
+        // 1. Long-deadline route (deadline 2 s > 200 ms read_timeout), headers after 600 ms -> 200 OK, answer arrives.
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/push").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "long-deadline pooled route must not be cut at 200 ms read_timeout");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"].as_bool(), Some(true));
+
+        // 2. Short-deadline route (deadline 180 ms <= 200 ms read_timeout), headers after 600 ms -> 504 with real elapsed time + POST warning.
+        let req = Request::builder().method("POST").uri("/api/short-slow").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_millis(180))).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT, "short-deadline route must still be cut");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let detail = v["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("server may still finish") && detail.contains("check before sending it again"), "{v}");
+
+        // 3. Silent streaming body on the long client (deadline 2 s, idle limit 200 ms, 800 ms gap) -> cut at ~200 ms.
+        let t0 = tokio::time::Instant::now();
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/silent-stream").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "silent stream on long pooled client must be cut after idle read_timeout");
+        assert!(t0.elapsed() < Duration::from_millis(700), "silent stream should be cut near 200 ms, took {:?}", t0.elapsed());
+
+        // 4. Silent ordinary body on the long client (deadline 2 s, idle limit 200 ms, 800 ms gap) -> cut at ~200 ms.
+        let t0 = tokio::time::Instant::now();
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/silent-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_secs(2))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "silent ordinary body on long pooled client must be cut after idle read_timeout");
+        assert!(t0.elapsed() < Duration::from_millis(700), "silent json should be cut near 200 ms, took {:?}", t0.elapsed());
+
+        // 5. Trickling ordinary body on the long client (100 ms chunks < 200 ms idle, total 1.2 s > 600 ms deadline) -> cut at deadline.
+        let req = Request::builder().method("POST").uri("/__vibesquad/git/trickle-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, Some(Duration::from_millis(600))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "trickling ordinary body on long pooled client must still end at its total deadline");
+    }
+
+    #[tokio::test]
+    async fn pooled_short_and_long_clients_both_enforce_ca_pinning() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Throwaway P-256 test CA + leaf pairs for IP:127.0.0.1 (valid 2026-2126).
+        // rustls-webpki forbids using a CA:TRUE cert as an end-entity cert, matching VibeSquad's real CA+leaf setup.
+        const CA_A_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBgzCCASigAwIBAgIUH7zgJPpa0/oEdgq4EgJlvHfj+hgwCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQTAgFw0yNjEyMjYwMTI4MTla\n\
+GA8yMTI2MTIwMjAxMjgxOVowHjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0Eg\n\
+QTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFh6oLQiD9JdqW0YrpFjocWfFfw6\n\
+nbeVwE3McjzKu5oiwhQdRphNSyDbtporfx+eOm1QgjS3etJTsom+sbZ4b42jQjBA\n\
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSmJHMi\n\
+gTXhBgiclgzSveWIZU8EhTAKBggqhkjOPQQDAgNJADBGAiEAsAFERnf/TVMY9MWO\n\
+SuVmfXrWQwnKZpmaR/ofFJtRW48CIQCyFedflHLf3MjWPb//OCxkHLAfnrQKFSAp\n\
+Otm0HdQqNQ==\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_A_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvjCCAWSgAwIBAgIUf2GjUIT2FRGcWCclgKNXSZkGxzgwCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQTAgFw0yNjEyMjYwMTI4MTla\n\
+GA8yMTI2MTIwMjAxMjgxOVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEXwgUWDJ9RO2VjFpRuX6YbwaQSKrXyO3klBlqp6ns\n\
+j38axDvy2VUYfg6JndQJlEldvr2u2dXcAg11KBkmCe3jMaOBhzCBhDAMBgNVHRMB\n\
+Af8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM\n\
+MAoGCCsGAQUFBwMBMB0GA1UdDgQWBBS5jLQHTDlIPMBL8Mb3kOpVpnLX9TAfBgNV\n\
+HSMEGDAWgBSmJHMigTXhBgiclgzSveWIZU8EhTAKBggqhkjOPQQDAgNIADBFAiEA\n\
+5Ae+wwMM9s0yObv/Y9wPLue0GFH4l4N6t0kULcX3mVQCIBj9d27thg9/J/XSTG9S\n\
+ATtNSTIRFzohUIIKXEmCdPQs\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_A_KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+            0x01, 0x01, 0x04, 0x20, 0x1f, 0xec, 0x8e, 0xcb, 0xfe, 0x55, 0x4b, 0xf4, 0xb4, 0xb9, 0x30, 0x89,
+            0xec, 0xcf, 0x73, 0x42, 0x42, 0x2f, 0x35, 0x00, 0x53, 0x6d, 0xa7, 0x08, 0x0a, 0x65, 0x62, 0x48,
+            0xaf, 0xce, 0xd1, 0x48, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x5f, 0x08, 0x14, 0x58, 0x32, 0x7d,
+            0x44, 0xed, 0x95, 0x8c, 0x5a, 0x51, 0xb9, 0x7e, 0x98, 0x6f, 0x06, 0x90, 0x48, 0xaa, 0xd7, 0xc8,
+            0xed, 0xe4, 0x94, 0x19, 0x6a, 0xa7, 0xa9, 0xec, 0x8f, 0x7f, 0x1a, 0xc4, 0x3b, 0xf2, 0xd9, 0x55,
+            0x18, 0x7e, 0x0e, 0x89, 0x9d, 0xd4, 0x09, 0x94, 0x49, 0x5d, 0xbe, 0xbd, 0xae, 0xd9, 0xd5, 0xdc,
+            0x02, 0x0d, 0x75, 0x28, 0x19, 0x26, 0x09, 0xed, 0xe3, 0x31,
+        ];
+        const LEAF_B_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvjCCAWSgAwIBAgIUcYZYxMM/gxHbC6t+UK5N3S8ysjowCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTVmliZVNxdWFkIFRlc3QgQ0EgQjAgFw0yNjEyMjYwMTI4MjBa\n\
+GA8yMTI2MTIwMjAxMjgyMFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEusyzjpGIAn02qaH+Vp/ZclMf4clfI3Xp+25YCFKC\n\
+3IdZLQjWAUOkaBelsKTt4VLU5eMw0BljtPe7sLscFe5j4qOBhzCBhDAMBgNVHRMB\n\
+Af8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM\n\
+MAoGCCsGAQUFBwMBMB0GA1UdDgQWBBQ+MKE9nhkz2ct5ZIg2vNveJQhDxTAfBgNV\n\
+HSMEGDAWgBSIKn9CVs1XxbjU2B007wpZGgnq2zAKBggqhkjOPQQDAgNIADBFAiEA\n\
+hWrKf0afpRv0O3WZeiAxIa2sFLBMhjxY5KB2Q2ogkCsCIB8SuofN+tCTD8A/k+Re\n\
+tc4CZDxS35CwvMkjMtRYZeNt\n\
+-----END CERTIFICATE-----\n";
+        const LEAF_B_KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+            0x01, 0x01, 0x04, 0x20, 0x04, 0x59, 0x2f, 0xad, 0xea, 0x75, 0xd1, 0xc5, 0x61, 0x36, 0x86, 0xe7,
+            0x97, 0xf4, 0xef, 0x2a, 0x1c, 0xa2, 0xf6, 0xbe, 0x45, 0x4b, 0x4d, 0xcc, 0x81, 0x57, 0x5f, 0xf4,
+            0x37, 0x8e, 0x77, 0xce, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xba, 0xcc, 0xb3, 0x8e, 0x91, 0x88,
+            0x02, 0x7d, 0x36, 0xa9, 0xa1, 0xfe, 0x56, 0x9f, 0xd9, 0x72, 0x53, 0x1f, 0xe1, 0xc9, 0x5f, 0x23,
+            0x75, 0xe9, 0xfb, 0x6e, 0x58, 0x08, 0x52, 0x82, 0xdc, 0x87, 0x59, 0x2d, 0x08, 0xd6, 0x01, 0x43,
+            0xa4, 0x68, 0x17, 0xa5, 0xb0, 0xa4, 0xed, 0xe1, 0x52, 0xd4, 0xe5, 0xe3, 0x30, 0xd0, 0x19, 0x63,
+            0xb4, 0xf7, 0xbb, 0xb0, 0xbb, 0x1c, 0x15, 0xee, 0x63, 0xe2,
+        ];
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        async fn spawn_tls_ok_server(cert_pem: &str, key_der: &[u8]) -> (u16, Arc<AtomicUsize>) {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .map(|c| c.unwrap())
+                .collect();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
+            let server_cfg = Arc::new(
+                rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut tcp, _)) = listener.accept().await else { break };
+                    let cfg = server_cfg.clone();
+                    let hits_srv = hits_srv.clone();
+                    tokio::spawn(async move {
+                        let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+                        let mut raw = [0u8; 4096];
+                        let mut out = Vec::new();
+                        let mut app = [0u8; 4096];
+                        let mut replied = false;
+                        loop {
+                            while conn.wants_write() {
+                                out.clear();
+                                if conn.write_tls(&mut out).is_err() || out.is_empty() {
+                                    break;
+                                }
+                                if tcp.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if replied {
+                                return;
+                            }
+                            let Ok(n) = tcp.read(&mut raw).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            let mut slice = &raw[..n];
+                            while !slice.is_empty() {
+                                if conn.read_tls(&mut slice).is_err() || conn.process_new_packets().is_err() {
+                                    return;
+                                }
+                            }
+                            if let Ok(m) = std::io::Read::read(&mut conn.reader(), &mut app) {
+                                if m > 0 {
+                                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let _ = std::io::Write::write_all(
+                                        &mut conn.writer(),
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                    );
+                                    conn.send_close_notify();
+                                    replied = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, hits)
+        }
+
+        let (good_port, good_hits) = spawn_tls_ok_server(LEAF_A_PEM, LEAF_A_KEY_DER).await;
+        let (bad_port, bad_hits) = spawn_tls_ok_server(LEAF_B_PEM, LEAF_B_KEY_DER).await;
+
+        let ca_pems = vec![CA_A_PEM.as_bytes().to_vec()];
+        let short_client = build_pooled_client(&ca_pems, POOLED_READ_TIMEOUT).unwrap();
+        let long_client = build_pooled_client(&ca_pems, POOLED_LONG_READ_TIMEOUT).unwrap();
+
+        // Both clients trust the pinned CA.
+        for (label, client) in [("short", &short_client), ("long", &long_client)] {
+            let r = client.get(format!("https://127.0.0.1:{}/ok", good_port)).send().await
+                .unwrap_or_else(|e| panic!("{label} client should trust pinned CA: {e}"));
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "{label}");
+            assert_eq!(r.text().await.unwrap(), "ok", "{label}");
+        }
+        assert_eq!(good_hits.load(Ordering::SeqCst), 2);
+
+        // Both clients refuse a wrong certificate before any HTTP request is sent.
+        for (label, client) in [("short", &short_client), ("long", &long_client)] {
+            let err = client.get(format!("https://127.0.0.1:{}/ok", bad_port)).send().await.unwrap_err();
+            assert!(err.is_connect() || err.is_request(), "{label}: expected TLS/connect error, got {err}");
+        }
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 0, "wrong certificate must be refused before HTTP write");
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_unsent_post_retries_once_and_reproves_server_before_sending_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let proof_nonces: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let proof_nonces_srv = proof_nonces.clone();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = post_hits.clone();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+        let fail_second_proof = Arc::new(AtomicBool::new(false));
+        let fail_second_proof_srv = fail_second_proof.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let proof_nonces_srv = proof_nonces_srv.clone();
+                let post_hits_srv = post_hits_srv.clone();
+                let token_hits_srv = token_hits_srv.clone();
+                let fail_second_proof_srv = fail_second_proof_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n]);
+                    let Some(after_prefix) = first.strip_prefix("GET /__vibesquad/local-proof?c=") else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    };
+                    let nonce = after_prefix.split([' ', '&', '\r', '\n']).next().unwrap_or("").to_string();
+                    let proof_num = {
+                        let mut v = proof_nonces_srv.lock().unwrap();
+                        v.push(nonce.clone());
+                        v.len()
+                    };
+                    let proof: String = if fail_second_proof_srv.load(Ordering::SeqCst) && proof_num >= 2 {
+                        "00".repeat(32)
+                    } else {
+                        local_proof::local_proof(TEST_TOKEN, &nonce, port)
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect()
+                    };
+                    let body = format!("{{\"proof\":\"{}\",\"port\":{}}}", proof, port);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut req_buf = Vec::new();
+                    loop {
+                        let Ok(m) = s.read(&mut buf).await else { return };
+                        if m == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&buf[..m]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                    if head.contains(&format!("{}: {}", LOCAL_TOKEN_HEADER, TEST_TOKEN)) {
+                        token_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let state = local_token_state(&addr.to_string());
+        state.config.write().unwrap().server_mode = "local".into();
+        // 1. Force hyper's conn task to drop before try_send_request on attempt 1 -> unsent POST recovered -> retried once, re-proved with a fresh nonce.
+        state.test_drop_hyper_conn_once.store(true, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "unsent POST must retry once and succeed");
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1, "POST must arrive on the server exactly once");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1, "token must be sent on the proven retry socket");
+        {
+            let nonces = proof_nonces.lock().unwrap();
+            assert_eq!(nonces.len(), 2, "retry must re-prove the server before sending the token: {nonces:?}");
+            assert_ne!(nonces[0], nonces[1], "each proof challenge must use a fresh nonce");
+        }
+
+        // 2. If the retry hits a listener that fails the proof check, fail closed and never send the token.
+        proof_nonces.lock().unwrap().clear();
+        post_hits.store(0, Ordering::SeqCst);
+        token_hits.store(0, Ordering::SeqCst);
+        fail_second_proof.store(true, Ordering::SeqCst);
+        state.test_drop_hyper_conn_once.store(true, Ordering::SeqCst);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":2}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "failed proof on retry must fail closed");
+        assert_eq!(proof_nonces.lock().unwrap().len(), 2, "both attempts must have challenged the listener");
+        assert_eq!(post_hits.load(Ordering::SeqCst), 0, "POST must not be sent after failed proof");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 0, "token must never be sent after failed proof");
+
+        let _ = fs::remove_file(&state.local_token_file);
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
     }
 
     #[test]
@@ -5100,6 +5698,8 @@ mod tests {
                 needs_count: AtomicUsize::new(0),
                 local_port: AtomicUsize::new(0),
                 http_client: RwLock::new(base.client()),
+                http_client_long: RwLock::new(base.long_client()),
+                pooled_read_timeout: base.pooled_read_timeout,
                 ws_tls_connector: RwLock::new(base.ws_connector()),
                 app_handle: RwLock::new(None),
                 tray_needs_item: RwLock::new(None),
@@ -5114,6 +5714,7 @@ mod tests {
                 desktop_key: random_hex_key(),
                 require_desktop_key: AtomicBool::new(true),
                 local_token_file: dir.join("local-token"),
+                test_drop_hyper_conn_once: AtomicBool::new(false),
             };
             Arc::new(st)
         };
