@@ -26,6 +26,7 @@ export function useTryFrameHref(
   const relay = Boolean(enabled && build && isLoopbackHref(rawHref) && isRelaySessionActive());
   const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref) && !relay);
   const [resolved, setResolved] = useState<TryFrameCacheEntry | null>(null);
+  const [admitted, setAdmitted] = useState<{ attemptKey: string; href: string } | null>(null);
   const [failed, setFailed] = useState<{ attemptKey: string } | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const key = `${projectId}:${versionId}:${rawHref}`;
@@ -34,24 +35,37 @@ export function useTryFrameHref(
   const retry = useCallback(() => {
     setFailed(null);
     setResolved(current => (current?.key === key ? null : current));
+    setAdmitted(null);
     setRetryCount(count => count + 1);
   }, [key]);
 
   useEffect(() => {
     if (!needsFrame) {
       setFailed(null);
+      setAdmitted(null);
       return;
     }
-    if (!shouldFetchTryFrame(resolved, failed?.attemptKey, key, attemptKey, Date.now())) return;
+    if (!shouldFetchTryFrame(resolved, failed?.attemptKey, key, attemptKey, Date.now())) {
+      if (resolved?.key === key && failed?.attemptKey !== attemptKey) {
+        setAdmitted(current =>
+          current?.attemptKey === attemptKey && current.href === resolved.href
+            ? current
+            : { attemptKey, href: resolved.href },
+        );
+      }
+      return;
+    }
     const abort = new AbortController();
     void resolveTryFrameLink(projectId, { versionId, label: "", href: rawHref }, window.location.hostname, abort.signal).then(result => {
       if (abort.signal.aborted) return;
       const next = nextTryFrameCacheState(key, attemptKey, result, Date.now());
       if (next.resolved) {
         setResolved(next.resolved);
+        setAdmitted({ attemptKey, href: next.resolved.href });
         setFailed(null);
       } else {
         setResolved(current => (current?.key === key ? null : current));
+        setAdmitted(current => (current?.attemptKey === attemptKey ? null : current));
         setFailed(next.failedAttemptKey ? { attemptKey: next.failedAttemptKey } : null);
       }
     });
@@ -61,6 +75,7 @@ export function useTryFrameHref(
   if (!enabled || !build) return { href: null, pending: false, relay: false, retry };
   if (relay) return { href: null, pending: false, relay: true, retry };
   if (!needsFrame) return { href: rawHref, pending: false, relay: false, retry };
+  if (admitted?.attemptKey === attemptKey) return { href: admitted.href, pending: false, relay: false, retry };
   if (isTryFrameEntryValid(resolved, key)) return { href: resolved.href, pending: false, relay: false, retry };
   if (failed?.attemptKey === attemptKey) return { href: null, pending: false, relay: false, retry };
   return { href: null, pending: true, relay: false, retry };
