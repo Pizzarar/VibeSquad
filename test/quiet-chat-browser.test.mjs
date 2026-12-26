@@ -13,7 +13,7 @@ import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
-const SHOTS_DIR = "/home/brimblebean/.vibesquad/scratch/VibeSquad/w24-quiet-chat/r3/test-shots";
+const SHOTS_DIR = process.env.W24_SHOTS_DIR || "";
 const LONG_SENDER = "rn-solid-w24-quiet-chat-implementer-with-a-very-long-agent-name-0123456789";
 
 const agents = [
@@ -170,7 +170,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
   timeout: 180_000 + BROWSER_SLOT_WAIT_MS,
   skip: browserSkipReason({ pw, exe }),
 }, async (t) => {
-  await mkdir(SHOTS_DIR, { recursive: true });
+  if (SHOTS_DIR) await mkdir(SHOTS_DIR, { recursive: true });
   const quietEntries = toTimeline(quietEvents);
   const longQuietEntries = toTimeline(longQuietEvents);
   const featureEntries = toTimeline(featureEvents);
@@ -229,7 +229,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
           assert.doesNotMatch(collapsedLabel, /⚙|backstage/i);
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no horizontal overflow");
 
-          await page.screenshot({ path: join(SHOTS_DIR, `${label}-${theme}.png`), fullPage: false });
+          if (SHOTS_DIR) await page.screenshot({ path: join(SHOTS_DIR, `${label}-${theme}.png`), fullPage: false });
 
           // L3 / M1 / M2 (desktop compact rail): expand & collapse preserve toggle position (<= 2px),
           // no "No prompt in loaded chat", no duplicate consecutive sender, jump-to-latest returns to gap <= 2px.
@@ -270,7 +270,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
               delta <= 2,
               `M2: toggle jumped on expand by ${delta}px (before=${JSON.stringify(beforeInfo)}, after=${JSON.stringify(afterInfo)})`,
             );
-            await page.screenshot({ path: join(SHOTS_DIR, `compact-expanded-${label}-${theme}.png`), fullPage: false });
+            if (SHOTS_DIR) await page.screenshot({ path: join(SHOTS_DIR, `compact-expanded-${label}-${theme}.png`), fullPage: false });
 
             // Collapse and assert toggle stays within 2px too
             await toggle.click();
@@ -538,7 +538,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
             assert.ok(metrics.stamp.height <= 22, `timestamp wrapped across lines (height=${metrics.stamp.height}px)`);
           }
 
-          await page.screenshot({ path: join(SHOTS_DIR, `feature-${label}-${theme}.png`), fullPage: false });
+          if (SHOTS_DIR) await page.screenshot({ path: join(SHOTS_DIR, `feature-${label}-${theme}.png`), fullPage: false });
           await page.close?.();
         });
       }
@@ -576,7 +576,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
           colors.ownerBorder,
           `Psycho agent rail ${colors.agentBorder} must differ from owner rail ${colors.ownerBorder} (${theme})`,
         );
-        await page.screenshot({ path: join(SHOTS_DIR, `feature-psycho-desktop-1440-${theme}.png`), fullPage: false });
+        if (SHOTS_DIR) await page.screenshot({ path: join(SHOTS_DIR, `feature-psycho-desktop-1440-${theme}.png`), fullPage: false });
         await page.close?.();
       });
     }
