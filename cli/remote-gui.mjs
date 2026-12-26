@@ -47,6 +47,9 @@ export const DEFAULT_APPROVE_WAIT_SEC = 15 * 60;
 export const MAX_APPROVE_WAIT_SEC = 30 * 60; // the server's approval TTL: waiting longer cannot succeed
 export const DEFAULT_GUI_LOCK_WAIT_SEC = 300;
 export const GUI_WAIT_GRACE_SEC = 20;
+export const GUI_STAGE_MARKER = ".vs-gui-stage";
+export const MAX_STAGED_GUI_DIRS = 5;
+export const GUI_STAGE_STALE_MIN = 60;
 /**
  * Computes a past `/sd` date (`2000-01-01`, so the ONCE trigger only ever starts via explicit `/run`, never at 00:00)
  * in the Windows host's short-date order and separator, normalized to the 2+2+4 Gregorian digits `schtasks /sd` requires
@@ -97,7 +100,36 @@ const INVOKE_NATIVE = [
 /** Remote PowerShell scripts, one per step. `rel` = vs-scratch\<agent>\gui-<id>, `task` = VS-remote-gui-<id>. */
 export const guiScripts = {
   query: () => ["# vsgui:query", "Write-Output ('VSGUI_USER ' + $env:USERNAME)", "$q = & query.exe user 2>&1 | Out-String", "Write-Output $q"].join("\n"),
-  setup: (rel) => ["# vsgui:setup", "$ProgressPreference = 'SilentlyContinue'", runDirExpr(rel), "New-Item -ItemType Directory -Force -Path $d | Out-Null", "Write-Output 'VSGUI_DIR_OK'"].join("\n"),
+  setup: (rel, { maxStaged = MAX_STAGED_GUI_DIRS, staleMin = GUI_STAGE_STALE_MIN } = {}) =>
+    [
+      "# vsgui:setup",
+      "$ProgressPreference = 'SilentlyContinue'",
+      runDirExpr(rel),
+      "$p = Split-Path -Parent $d; $leaf = Split-Path -Leaf $d",
+      "if (Test-Path -LiteralPath $p) {",
+      `  $cut = (Get-Date).ToUniversalTime().AddMinutes(-${Math.max(1, Math.floor(Number(staleMin) || GUI_STAGE_STALE_MIN))}); $kept = 0`,
+      "  foreach ($x in (Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue)) {",
+      "    if ($x.Name -ieq $leaf -or $x.Name -notmatch '^gui-[0-9a-f]{16}$') { continue }",
+      "    if (($x.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }",
+      `    if (-not (Test-Path -LiteralPath (Join-Path $x.FullName '${GUI_STAGE_MARKER}'))) { continue }`,
+      "    $live = $false; $pf = Join-Path $x.FullName 'pids.txt'",
+      "    if ((Test-Path -LiteralPath $pf) -and -not (Test-Path -LiteralPath (Join-Path $x.FullName 'done.json'))) {",
+      "      foreach ($l in (Get-Content -LiteralPath $pf -ErrorAction SilentlyContinue)) { $a = $l -split ','; if ($a.Count -ne 2) { continue }",
+      "        $q = Get-Process -Id ([int]$a[0]) -ErrorAction SilentlyContinue",
+      "        if ($q) { try { if ($q.StartTime.ToUniversalTime().Ticks -eq [long]$a[1]) { $live = $true; break } } catch {} } }",
+      "    }",
+      "    $recent = $x.LastWriteTimeUtc -ge $cut",
+      "    if (-not $recent) { foreach ($f in (Get-ChildItem -LiteralPath $x.FullName -Force -ErrorAction SilentlyContinue)) { if ($f.LastWriteTimeUtc -ge $cut) { $recent = $true; break } } }",
+      "    if ($live -or $recent) { $kept++; continue }",
+      "    Remove-Item -LiteralPath $x.FullName -Recurse -Force -ErrorAction SilentlyContinue",
+      "    if (Test-Path -LiteralPath $x.FullName) { $kept++ }",
+      "  }",
+      `  if ($kept -ge ${Math.max(1, Math.floor(Number(maxStaged) || MAX_STAGED_GUI_DIRS))}) { Write-Output "VSGUI_STAGE_CAP $kept"; exit 32 }`,
+      "}",
+      "New-Item -ItemType Directory -Force -Path $d | Out-Null",
+      `Set-Content -LiteralPath (Join-Path $d '${GUI_STAGE_MARKER}') -Value 'vsgui' -Encoding Ascii`,
+      "Write-Output 'VSGUI_DIR_OK'",
+    ].join("\n"),
   unstage: (rel) =>
     [
       "# vsgui:unstage",
@@ -307,7 +339,7 @@ export async function runRemoteGui(
   };
 
   const startedAt = now();
-  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, taskMaybeCreated: false, aborted: false };
+  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, launched: false, taskMaybeCreated: false, aborted: false };
   const localId = randomBytes(8).toString("hex");
   let runId = localId;
   const scratchAgent = sanitizeScratchAgent(agentId);
@@ -334,19 +366,30 @@ export async function runRemoteGui(
     state.leaveQueue = () => {};
   };
   /**
-   * Removes the pre-staged remote folder when a run exits before launch (denial, timeout, error, or signal).
-   * Memoized so `finally` and the signal handler await the same in-flight ssh call.
+   * Removes the pre-staged remote folder when a run exits before launch succeeds (denial, timeout, error, hash mismatch,
+   * or signal). Awaits any in-flight setup/scp call first so it cannot race with folder creation, and memoizes so
+   * `finally` and the signal handler await the same in-flight ssh call.
    */
+  let stageOpPromise = null;
+  const trackStageOp = (p) => {
+    stageOpPromise = p;
+    return p.finally(() => {
+      if (stageOpPromise === p) stageOpPromise = null;
+    });
+  };
   let unstagePromise = null;
   const removeStagedDir = () => {
-    if (!state.staged || state.taskMaybeCreated) return Promise.resolve(true);
+    if (!state.staged || state.launched) return Promise.resolve(true);
     unstagePromise ??= (async () => {
+      if (stageOpPromise) {
+        try { await stageOpPromise; } catch {}
+      }
       try {
         const r = await sshPs(guiScripts.unstage(stageRel), 30_000);
-        return /^VSGUI_STAGE_GONE\s*$/m.test(String(r.stdout ?? ""));
-      } catch {
-        return false;
-      }
+        if (/^VSGUI_STAGE_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
+      } catch {}
+      say(`WARNING: could not remove staged folder %USERPROFILE%\\${stageRel} on ${hostCfg.name}; remove it manually`);
+      return false;
     })();
     return unstagePromise;
   };
@@ -422,13 +465,21 @@ export async function runRemoteGui(
     }
 
     // 1c. pre-stage wrapper ONLY (never spec.json) before asking for approval so a broken copy never spends a card.
-    const setup = await sshPs(guiScripts.setup(stageRel), 30_000);
-    if (!/^VSGUI_DIR_OK\s*$/m.test(String(setup.stdout ?? ""))) {
+    state.staged = true;
+    const setup = await trackStageOp(sshPs(guiScripts.setup(stageRel), 30_000));
+    const setupOut = String(setup.stdout ?? "");
+    const capCount = lineVal(setupOut, "VSGUI_STAGE_CAP");
+    if (capCount !== null) {
+      state.staged = false;
+      say(`too many staged GUI folders (${capCount}/${MAX_STAGED_GUI_DIRS}) on ${hostCfg.name} under %USERPROFILE%\\vs-scratch\\${scratchAgent}; remove stale gui-* folders or wait for active runs to finish`);
+      return 1;
+    }
+    if (!/^VSGUI_DIR_OK\s*$/m.test(setupOut)) {
       say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
       return 1;
     }
-    state.staged = true;
-    const preStage = await runScp([wrapperPath, remoteDir], { spawnFn, env });
+    if (state.aborted) return 130;
+    const preStage = await trackStageOp(runScp([wrapperPath, remoteDir], { spawnFn, env }));
     if (preStage.exitCode !== 0) {
       say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${preStage.exitCode})${formatScpStderr(preStage.stderr)}`);
       return 1;
@@ -528,7 +579,7 @@ export async function runRemoteGui(
           say(`local wrapper missing or unreadable (${wrapperPath}: ${e?.code ?? e?.message ?? e}); nothing was run`);
           return 1;
         }
-        const up = await runScp([wrapperPath, specPath, remoteDir], { spawnFn, env });
+        const up = await trackStageOp(runScp([wrapperPath, specPath, remoteDir], { spawnFn, env }));
         if (up.exitCode !== 0) {
           say(`could not copy the wrapper and spec to ${hostCfg.name} (scp exit ${up.exitCode})${formatScpStderr(up.stderr)}`);
           return 1;
@@ -547,6 +598,7 @@ export async function runRemoteGui(
         return 1;
       }
       if (dryRun) {
+        state.launched = true;
         const q = lineVal(lout, "VSGUI_QUERY");
         stdout.write(`dry run: created ${task()} (/it /rl LIMITED), schtasks /query exit ${q}; not run\n`);
         stdout.write(capTail(lout.replace(/^VSGUI_\w+.*$/gm, "").trim(), 2000).text + "\n");
@@ -556,6 +608,7 @@ export async function runRemoteGui(
         say(`schtasks /run failed on ${hostCfg.name}: ${capTail(maskOutputSecrets(lout), 2000).text.trim()}`);
         return 1;
       }
+      state.launched = true;
       stderr.write(`vs remote --gui: launched on ${hostCfg.name} for ${timeoutSec}s (task ${task()})\n`);
       const waited = await sshPs(guiScripts.wait(stageRel, timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), (timeoutSec + GUI_WAIT_GRACE_SEC + 30) * 1000);
       const result = parseGuiResult(waited.stdout);
@@ -594,15 +647,16 @@ export async function runRemoteGui(
   };
 
   let code = 1;
+  let unstageOk = true;
   try {
     code = await body();
   } finally {
     disposeSignals();
     await cancelCard();
-    await removeStagedDir();
+    unstageOk = await removeStagedDir();
     releaseSlot();
   }
-  if (!cleanupOk) code = EXIT_GUI_CLEANUP;
+  if (!cleanupOk || !unstageOk) code = EXIT_GUI_CLEANUP;
   if (typeof logMetric === "function") {
     try {
       await logMetric(formatMetricLine({ host: hostCfg.name, agentId, mode: dryRun ? "gui-dry" : "gui", exitCode: code, secs: Math.max(0, (now() - startedAt) / 1000), cmd: cmdLine }));

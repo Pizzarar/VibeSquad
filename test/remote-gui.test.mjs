@@ -1,5 +1,6 @@
 // idea-1395 B4: `vs remote <host> --gui` CLI flow (cli/remote-gui.mjs) with a fake ssh/scp and a fake approval client.
 import assert from "node:assert/strict";
+import { spawn as nodeSpawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -309,7 +310,7 @@ describe("remote --gui flow", () => {
     assert.equal(await runRemote(gui("--", "notepad.exe"), hSetup.deps), 1);
     assert.equal(hSetup.posts.length, 0);
     assert.equal(hSetup.scps.length, 0);
-    assert.deepEqual(hSetup.names(), ["query", "setup"]);
+    assert.deepEqual(hSetup.names(), ["query", "setup", "unstage"]);
 
     const hScp = harness({ answers: { scp: 255 } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), hScp.deps), 1);
@@ -321,7 +322,7 @@ describe("remote --gui flow", () => {
     const h = harness({ answers: { launch: { stdout: "VSGUI_HASH_MISMATCH wrapper\n", code: 24 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), 1);
     assert.match(h.stderr.text, /staged file hash mismatch/);
-    assert.equal(h.names().at(-1), "cleanup");
+    assert.deepEqual(h.names().slice(-2), ["cleanup", "unstage"]);
   });
 
   test("idea-3760: dismiss (voided) and post-consume scp failure remove staged folder; spec.json is never written before consume", async () => {
@@ -346,13 +347,13 @@ describe("remote --gui flow", () => {
   test("create fails / wait gets nothing / scp fails: cleanup runs whenever a task may exist", async () => {
     const h1 = harness({ answers: { launch: { stdout: "VSGUI_CREATE 1\nERROR: access denied\n", code: 22 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h1.deps), 1);
-    assert.equal(h1.names().at(-1), "cleanup");
+    assert.deepEqual(h1.names().slice(-2), ["cleanup", "unstage"]);
     const h2 = harness({ answers: { wait: { stdout: "", code: 255 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h2.deps), 1);
     assert.equal(h2.names().at(-1), "cleanup");
     const h3 = harness({ answers: { launch: { stdout: "", code: 255 } } }); // ssh died mid-create: unknown, so clean up
     assert.equal(await runRemote(gui("--", "notepad.exe"), h3.deps), 1);
-    assert.equal(h3.names().at(-1), "cleanup");
+    assert.deepEqual(h3.names().slice(-2), ["cleanup", "unstage"]);
     const h4 = harness({ answers: { scp: 1 } }); // never reached schtasks: nothing to delete
     assert.equal(await runRemote(gui("--", "notepad.exe"), h4.deps), 1);
     assert.ok(!h4.names().includes("launch"));
@@ -507,5 +508,146 @@ describe("remote --gui flow", () => {
     });
     assert.equal(await runRemote(gui("--screenshot", "1", "--", "notepad.exe"), hShot.deps), 0);
     assert.match(hShot.stderr.text, /could not copy the screenshot back \(scp exit 1\): scp: shot\.png: No such file or directory/);
+  });
+
+  test("idea-3763 M2: launch hash mismatch removes staged folder (incl. spec.json) and reports if unstage fails", async () => {
+    const h = harness({ answers: { launch: { stdout: "VSGUI_HASH_MISMATCH spec\n", code: 24 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), 1);
+    assert.match(h.stderr.text, /staged file hash mismatch/);
+    assert.deepEqual(h.names(), ["query", "setup", "query", "launch", "cleanup", "unstage"]);
+
+    const hFail = harness({
+      answers: {
+        launch: { stdout: "VSGUI_HASH_MISMATCH wrapper\n", code: 24 },
+        unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 },
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hFail.deps), EXIT_GUI_CLEANUP);
+    assert.match(hFail.stderr.text, /could not remove staged folder.*vs-scratch\\rn-test1\\gui-[0-9a-f]{16}/);
+  });
+
+  test("idea-3763 M2: failed unstage is never ignored; reports path plainly and exits 79", async () => {
+    const h = harness({
+      pollStatuses: ["pending", "denied"],
+      answers: { unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 } },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
+    assert.match(h.stderr.text, /could not remove staged folder.*vs-scratch\\rn-test1\\gui-[0-9a-f]{16}/);
+  });
+
+  test("idea-3763 M2: signal during setup removes staged folder after setup settles (in-process and real child process)", async () => {
+    let h;
+    h = harness({ onStep: (s) => { if (s === "setup") h.signal("SIGTERM"); } });
+    await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(h.exits, [143]);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
+    assert.equal(h.scps.length, 0);
+    assert.equal(h.posts.length, 0);
+
+    // Real child process killed with SIGTERM while setup is in flight: staged folder must not remain on disk.
+    const childDir = mkdtempSync(path.join(tmpRoot, "sig-setup-"));
+    const remoteStageRoot = path.join(childDir, "remote-home");
+    const homeDir = path.join(childDir, "vs-home");
+    mkdirSync(homeDir, { recursive: true });
+    writeFileSync(path.join(homeDir, "remote-hosts.json"), JSON.stringify({ winbox: { sshHost: "winbox-ssh", max: 1 } }));
+    const remoteGuiUrl = new URL("../cli/remote-gui.mjs", import.meta.url).href;
+    const childScript = `
+      import { EventEmitter } from "node:events";
+      import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+      import path from "node:path";
+      import { runRemoteGui } from ${JSON.stringify(remoteGuiUrl)};
+      const remoteRoot = ${JSON.stringify(remoteStageRoot)};
+      const spawnFn = (_bin, args) => {
+        const c = new EventEmitter();
+        c.stdout = new EventEmitter();
+        c.stderr = new EventEmitter();
+        c.kill = () => {};
+        const cmd = String(args[args.length - 1]);
+        const b64 = cmd.split("-EncodedCommand ")[1] || "";
+        const ps = Buffer.from(b64, "base64").toString("utf16le");
+        const step = /# vsgui:(\\w+)/.exec(ps)?.[1] || "";
+        const relMatch = /Join-Path \\$env:USERPROFILE '([^']+)'/.exec(ps);
+        const rel = relMatch ? relMatch[1].replace(/\\\\/g, path.sep) : "";
+        if (step === "query") {
+          setTimeout(() => {
+            c.stdout.emit("data", Buffer.from(${JSON.stringify(QUERY_ACTIVE)}));
+            c.emit("close", 0, null);
+          }, 5);
+        } else if (step === "setup") {
+          const dir = path.join(remoteRoot, rel);
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(path.join(dir, ".vs-gui-stage"), "vsgui");
+          process.stdout.write("SETUP_READY:" + dir + "\\n");
+          setTimeout(() => {
+            c.stdout.emit("data", Buffer.from("VSGUI_DIR_OK\\n"));
+            c.emit("close", 0, null);
+          }, 80);
+        } else if (step === "unstage") {
+          const dir = path.join(remoteRoot, rel);
+          rmSync(dir, { recursive: true, force: true });
+          setTimeout(() => {
+            c.stdout.emit("data", Buffer.from("VSGUI_STAGE_GONE\\n"));
+            c.emit("close", 0, null);
+          }, 5);
+        } else {
+          setTimeout(() => c.emit("close", 1, null), 5);
+        }
+        return c;
+      };
+      await runRemoteGui(
+        { host: "winbox", argv: ["notepad.exe"], timeoutSec: 30, guiDryRun: false },
+        {
+          spawnFn,
+          env: { PATH: process.env.PATH, VS_AGENT_ID: "rn-sigtest", VIBESQUAD_HOME: ${JSON.stringify(homeDir)} },
+          lockDir: ${JSON.stringify(path.join(childDir, "locks"))},
+          guiApi: { post: async () => ({ ok: true, rid: "gui-1", id: "ny-1" }) },
+        },
+      );
+    `;
+    const child = nodeSpawn(process.execPath, ["--input-type=module", "-e", childScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let createdDir = null;
+    const exitCode = await new Promise((resolve, reject) => {
+      let out = "";
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+        reject(new Error("child timed out"));
+      }, 10_000);
+      child.stdout.on("data", (chunk) => {
+        out += chunk.toString("utf8");
+        const m = /^SETUP_READY:(.+)$/m.exec(out);
+        if (m && !createdDir) {
+          createdDir = m[1].trim();
+          child.kill("SIGTERM");
+        }
+      });
+      child.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    assert.ok(createdDir, "child must have created the staged dir during setup");
+    assert.equal(exitCode, 143);
+    assert.equal(existsSync(createdDir), false, "staged dir must be removed after SIGTERM during setup");
+  });
+
+  test("idea-3763 M1: setup script marks folders, sweeps only stale tool-created non-active dirs, and enforces cap", async () => {
+    const rel = "vs-scratch\\rn-test1\\gui-0123456789abcdef";
+    const ps = guiScripts.setup(rel);
+    assert.match(ps, /\.vs-gui-stage/, "setup marks tool-created folders");
+    assert.match(ps, /\^gui-\[0-9a-f\]\{16\}\$/, "sweep only matches tool folder names");
+    assert.match(ps, /ReparsePoint/, "sweep skips reparse points");
+    assert.match(ps, /pids\.txt/, "sweep checks active PIDs so in-progress launches are never removed");
+    assert.match(ps, /VSGUI_STAGE_CAP/, "setup enforces a cap on active staged folders");
+
+    const hCap = harness({ answers: { setup: { stdout: "VSGUI_STAGE_CAP 5\n", code: 32 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hCap.deps), 1);
+    assert.equal(hCap.posts.length, 0);
+    assert.equal(hCap.scps.length, 0);
+    assert.deepEqual(hCap.names(), ["query", "setup"]);
+    assert.match(hCap.stderr.text, /too many staged GUI folders/i);
   });
 });
