@@ -133,8 +133,10 @@ type DevicesResponse = {
 };
 
 /**
- * idea-384: installer/APK links are https only (a plain-http first install can be swapped by a LAN MITM). An http:// link
- * from an older server is upgraded to https on the same host:port; the LAN listener serves both schemes on one port.
+ * idea-384 / idea-3773: Windows desktop installer (.exe) links stay HTTPS-only (a plain-HTTP first install can be
+ * swapped by a LAN MITM). An http:// installer link from an older server is upgraded to https on the same host:port;
+ * the LAN listener serves both schemes on one port. Android APK links use plain HTTP per idea-3773 (verified by their
+ * out-of-band SHA-256 fingerprint).
  */
 export const httpsArtifactUrl = (u?: string | null) => (u ? u.trim().replace(/^http:\/\//i, "https://") : "");
 
@@ -1013,9 +1015,15 @@ export function PairDeviceModal({
 
   const fp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
   const installerSha = pair?.desktopInstallerSha256?.short ? pair.desktopInstallerSha256 : meta?.desktopInstallerSha256;
-  const apkSha = pair?.androidApkSha256?.short ? pair.androidApkSha256 : meta?.androidApkSha256;
+  const apkSha =
+    pair?.androidApkSha256?.full && HEX_SHA256_RE.test(pair.androidApkSha256.full)
+      ? pair.androidApkSha256
+      : meta?.androidApkSha256?.full && HEX_SHA256_RE.test(meta.androidApkSha256.full)
+        ? meta.androidApkSha256
+        : null;
+  const hasLocalApk = Boolean(androidApkAvailable && apkUrl && apkSha);
   const ghRelease = validGithubRelease(release);
-  const hasAnyApkDownload = Boolean(ghRelease || (androidApkAvailable && apkUrl));
+  const hasAnyApkDownload = Boolean(ghRelease || hasLocalApk);
   const hasMeshnet = Boolean(host || ip);
   const hasAnyNetwork = Boolean(lanIp || hasMeshnet);
   const remainingSec = pair ? Math.max(0, Math.floor((pair.expiresAt - now) / 1000)) : 0;
@@ -1147,6 +1155,10 @@ export function PairDeviceModal({
     isOwnerRole &&
     showCertNotice &&
     (lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "meshnet-new");
+
+  useEffect(() => {
+    if (!canOfferHostRestart) setConfirmRestart(false);
+  }, [canOfferHostRestart]);
 
   const relayCardNode = pair?.relay?.link && remainingSec > 0 ? (
     <div className="preview pair-relay-card" data-testid="relay-pair-card">
@@ -1660,7 +1672,7 @@ export function PairDeviceModal({
                 )}
 
                 {(() => {
-                  const localApkNode = androidApkAvailable && apkUrl ? (
+                  const localApkNode = hasLocalApk ? (
                     <div className="pair-phone-step-box" data-testid="android-apk-card">
                       <div className="pair-phone-apk-row">
                         <div className="pair-phone-apk-copy">
@@ -1702,7 +1714,7 @@ export function PairDeviceModal({
                   );
 
                   if (ghRelease) {
-                    if (!androidApkAvailable || !apkUrl) return null;
+                    if (!hasLocalApk) return null;
                     return (
                       <details className="pair-local-apk-details" data-testid="android-local-fallback">
                         <summary className="pair-local-apk-summary" data-testid="android-local-fallback-toggle">
@@ -1712,7 +1724,7 @@ export function PairDeviceModal({
                       </details>
                     );
                   }
-                  if (androidApkAvailable && apkUrl) {
+                  if (hasLocalApk) {
                     return (
                       <>
                         <div className="muted small pair-github-fallback-note" data-testid="android-github-unavailable">

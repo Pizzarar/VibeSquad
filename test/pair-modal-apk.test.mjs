@@ -54,6 +54,7 @@ const basePair = (overrides = {}) => ({
   lanAndroidApkUrl: "http://192.0.2.10:4180/VibeSquad.apk",
   androidApkHttpUrl: "http://100.64.0.10:4180/VibeSquad.apk",
   androidApkAvailable: true,
+  androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) },
   caHttpUrl: "http://100.64.0.10:4180/ca.crt",
   caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
   meshnetHost: "pc.example",
@@ -129,6 +130,15 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /APK file fingerprint:/);
     assert.match(html, />Show full fingerprint</);
     assert.doesNotMatch(html, /file check code/);
+  });
+
+  test("withholds plain-HTTP APK link when androidApkSha256 is null or invalid", () => {
+    for (const badSha of [null, undefined, { full: "", short: "" }, { full: "ab".repeat(31), short: "ab".repeat(8) }, { full: "zz".repeat(32), short: "zz".repeat(8) }]) {
+      const html = renderModal(basePair({ androidApkAvailable: true, androidApkSha256: badSha }));
+      assert.doesNotMatch(html, /data-testid="download-android-apk"/, `must hide HTTP APK link for ${JSON.stringify(badSha)}`);
+      assert.doesNotMatch(html, /data-testid="android-apk-card"/);
+      assert.match(html, /data-testid="android-apk-missing"/);
+    }
   });
 
   test("no-app state shows one message, browser button, drops after-install labels, and folds QR behind I already have the app", () => {

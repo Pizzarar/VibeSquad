@@ -165,7 +165,7 @@
   min-width: 0;
 }
 
-.pair-lan-unavailable-retry {
+.btn.pair-lan-unavailable-retry {
   min-width: 44px;
   min-height: 44px;
 }

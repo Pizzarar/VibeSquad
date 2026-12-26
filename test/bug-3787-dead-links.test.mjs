@@ -1694,6 +1694,6 @@ describe("idea-3798: pairing UX minors and And8 PairDeviceModal edits", () => {
     const tsCss = readFileSync(resolve(import.meta.dirname, "..", "src", "teamSettings.css"), "utf8");
     assert.match(modalSrc, /fail closed.*v1%2e0/s);
     assert.match(modalSrc, /className="btn ok small pair-lan-unavailable-retry"/);
-    assert.match(tsCss, /\.pair-lan-unavailable-retry\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
+    assert.match(tsCss, /\.btn\.pair-lan-unavailable-retry\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
   });
 });

@@ -220,7 +220,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     // Rendered window defaults to Meshnet, refuses initialNetworkMode="lan", hides LAN hrefs, shows plain notice.
     assert.equal(defaultPairNetworkMode(MESH_IP, LAN_NEW, false), "meshnet");
     assert.equal(defaultPairNetworkMode("", LAN_NEW, false), "meshnet");
-    const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } }, "owner", "lan");
     assert.match(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /pair-lan-unavailable is-info/, "Meshnet working uses neutral info style");
     assert.match(html, /Home Wi-Fi needs renewal · Meshnet works/);
@@ -308,7 +308,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanDesktopInstallerUrl, `https://${LAN_OLD}:4180/VibeSquad-setup.exe`);
     assert.equal(p.lanAndroidApkUrl, `http://${LAN_OLD}:4180/VibeSquad.apk`);
 
-    const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } }, "owner", "lan");
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
     assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
@@ -328,7 +328,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(p.lanPairUrl, new RegExp(`^https://${esc(LAN_OLD)}:4180/pair\\?code=${p.code}`));
     assert.match(p.lanQrSvg, /<svg/);
 
-    const html = renderModal({ ...p, androidApkAvailable: true });
+    const html = renderModal({ ...p, androidApkAvailable: true, androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) } });
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
     assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));

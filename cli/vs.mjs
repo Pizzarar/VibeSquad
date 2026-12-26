@@ -3203,8 +3203,11 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
   if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
-  if (p.androidApkAvailable && p.androidApkHttpUrl) lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
-  if (p.androidApkAvailable && p.androidApkHttpUrl && p.androidApkSha256?.full) lines.push(`APK SHA-256:    ${p.androidApkSha256.full}`);
+  const apkShaFull = typeof p.androidApkSha256?.full === "string" && /^[0-9a-f]{64}$/i.test(p.androidApkSha256.full) ? p.androidApkSha256.full : "";
+  if (p.androidApkAvailable && p.androidApkHttpUrl && apkShaFull) {
+    lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
+    lines.push(`APK SHA-256:    ${apkShaFull}`);
+  }
   lines.push("");
   lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
   lines.push(`Paired devices: vs devices list   ·   lost phone: vs devices revoke <id|--all>   (port ${port})`);

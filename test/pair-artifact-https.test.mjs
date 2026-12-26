@@ -80,8 +80,11 @@ function assertHttpApksWithSha(payload, label) {
   }
   assert.ok("androidApkSha256" in payload, `${label}: androidApkSha256 must be present`);
 }
-function assertShaShape(sha, label) {
-  if (sha === null) return; // not built in this checkout, or still hashing
+function assertShaShape(sha, label, { required = false } = {}) {
+  if (sha === null) {
+    assert.equal(required, false, `${label}: expected 64-hex SHA-256 when artifact is built, got null`);
+    return; // not built in this checkout, or still hashing
+  }
   assert.match(sha.full, /^[0-9A-F]{64}$/, label);
   assert.equal(sha.short, sha.full.slice(0, 16), label);
 }
@@ -101,7 +104,7 @@ describe("LAN path payloads: desktop installer is https, Android APK is plain ht
     assertHttpApksWithSha(p, "pair/start");
     assert.ok("desktopInstallerSha256" in p && "androidApkSha256" in p);
     assertShaShape(p.desktopInstallerSha256, "pair/start installer");
-    assertShaShape(p.androidApkSha256, "pair/start apk");
+    assertShaShape(p.androidApkSha256, "pair/start apk", { required: Boolean(p.androidApkAvailable) });
     // The CA bootstrap stays on plain http (verified by caFingerprint in the same payload).
     assert.equal(p.lanCaUrl, "http://192.168.1.50:4180/ca.crt");
     assert.match(p.caFingerprint.full, /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
@@ -116,7 +119,7 @@ describe("LAN path payloads: desktop installer is https, Android APK is plain ht
     assertHttpApksWithSha(d, "devices");
     assert.ok("desktopInstallerSha256" in d && "androidApkSha256" in d);
     assertShaShape(d.desktopInstallerSha256, "devices installer");
-    assertShaShape(d.androidApkSha256, "devices apk");
+    assertShaShape(d.androidApkSha256, "devices apk", { required: Boolean(d.androidApkAvailable) });
 
     const s = auth.getAuthStatus();
     for (const [k, v] of artifactLinks(s, INSTALLER_RE)) assert.match(v, /^https:\/\//, `auth status ${k}`);
@@ -127,6 +130,27 @@ describe("LAN path payloads: desktop installer is https, Android APK is plain ht
     const hex = "ab".repeat(32);
     assert.deepEqual(auth.artifactShaFingerprint(hex), { full: hex.toUpperCase(), short: "AB".repeat(8) });
     for (const bad of [null, undefined, "", "ab".repeat(31), "zz".repeat(32), `${hex}00`]) assert.equal(auth.artifactShaFingerprint(bad), null);
+  });
+
+  test("vs pair withholds plain-HTTP APK link when androidApkSha256 is null or not 64-hex", async () => {
+    const cli = await import("../cli/vs.mjs");
+    const base = {
+      code: "123456",
+      pairUrl: "https://100.64.0.7:4180/pair?code=123456",
+      caFingerprint: { full: "AA:BB" },
+      androidApkAvailable: true,
+      androidApkHttpUrl: "http://100.64.0.7:4180/VibeSquad.apk",
+      expiresAt: Date.now() + 60_000,
+    };
+    for (const badSha of [null, undefined, { full: "", short: "" }, { full: "ab".repeat(31), short: "ab".repeat(8) }, { full: "zz".repeat(32), short: "zz".repeat(8) }]) {
+      const out = cli.formatPairOutput({ ...base, androidApkSha256: badSha });
+      assert.doesNotMatch(out, /Android APK:/, `must withhold HTTP APK link for sha=${JSON.stringify(badSha)}`);
+      assert.doesNotMatch(out, /APK SHA-256:/);
+    }
+    const validHex = "CD".repeat(32);
+    const okOut = cli.formatPairOutput({ ...base, androidApkSha256: { full: validHex, short: validHex.slice(0, 16) } });
+    assert.match(okOut, /Android APK:\s+http:\/\/100\.64\.0\.7:4180\/VibeSquad\.apk/);
+    assert.match(okOut, new RegExp(`APK SHA-256:\\s+${validHex}`));
   });
 });
 

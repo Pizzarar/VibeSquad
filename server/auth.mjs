@@ -547,11 +547,7 @@ function fsyncFile(filePath, fsyncFn = fsyncSync) {
     fd = openSync(filePath, "r+");
   } catch (err) {
     if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "EROFS") {
-      try {
-        fd = openSync(filePath, "r");
-      } catch {
-        return;
-      }
+      fd = openSync(filePath, "r");
     } else {
       throw err;
     }
