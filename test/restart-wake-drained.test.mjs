@@ -13,6 +13,7 @@ import {
   createRestartRequest,
   createRestartRequestLoop,
   formatRequestStatus,
+  liveLeads,
   readRestartRequest,
   requestPath,
   stepRequest,
@@ -452,4 +453,29 @@ test("idea-2632: restart-done wakes active leads auto-drained by this request on
   w2.now += MIN;
   assert.equal((await loop2.tick()).state, "done");
   assert.deepEqual(w2.sends().filter((c) => c[1] !== "rn-ove"), [], "already told by doneBroadcast -> not woken twice");
+});
+
+test("u11-followups L1: liveLeads marks lanes active for inflight raw records, queued, bgHeld, and case-insensitive lane keys", () => {
+  // Raw runner record with lagging status 'idle' but inflight: 1 (toAgent drops inflight, so liveLeads must inspect raw).
+  const rawInflightBug = {
+    id: "rn-bug",
+    provider: "claude",
+    status: "idle",
+    inflight: 1,
+    meta: { title: "rn-bug · t", team: "vibesquad", lane: "bug-chaser", role: "lead" },
+  };
+  const queuedUi = { ...UI, status: "idle", queued: { ahead: 0 } };
+  const bgHeldAde = { ...ADE, status: "idle", bgHeld: true };
+  const idleOps = { ...OPS, status: "idle" };
+  const casedWorker = { ...W_UI, id: "rn-w-ops", status: "running", labels: { team: "VibeSquad", lane: "OPS", role: "worker" } };
+  const trulyIdleOther = { ...OTH, status: "idle" };
+
+  const leads = liveLeads([rawInflightBug, queuedUi, bgHeldAde, idleOps, casedWorker, trulyIdleOther], TEAMS);
+  const byId = new Map(leads.map((l) => [l.leadId, l]));
+
+  assert.equal(byId.get("rn-bug")?.active, true, "raw record with inflight > 0 marks lead active");
+  assert.equal(byId.get("rn-ui")?.active, true, "queued turn marks lead active");
+  assert.equal(byId.get("rn-ade")?.active, true, "bgHeld marks lead active");
+  assert.equal(byId.get("rn-ops")?.active, true, "running worker with different team/lane casing marks lane lead active");
+  assert.equal(byId.get("rn-oth")?.active, undefined, "truly idle lead has no active flag");
 });

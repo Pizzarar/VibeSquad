@@ -12,7 +12,7 @@
 //
 // Steps (each logged with a timestamp, all recorded in ~/.vibesquad/restart-<ts>.json):
 //   lock -> detect -> marker (server.restarting, refreshed) -> drain (runner refuses new background work, TTL) ->
-//   wait runner running:0 + held:0 -> stop runner -> stop server ->
+//   wait runner initial in-flight turns:0 + held:0 (mid-wait turns do not lengthen the wait) -> stop runner -> stop server ->
 //   start server (POSIX + the server belongs to the systemd user unit, VIBESQUAD_SYSTEMD_UNIT default vibesquad:
 //   `systemctl --user start <unit>`, the unit's VIBESQUAD_START_RUNNER boots the runner; a systemctl failure or an unhealthy
 //   unit falls back to the detached launch, loudly; a failed `systemctl stop` of the unit's MainPID aborts instead of SIGTERM,
@@ -437,7 +437,7 @@ export function systemctlUserAsync(args, { env = process.env, spawnFn = spawn, u
 }
 /** The real systemd deps (CLI entry only): ctl = systemctl --user (sync: show), ctlAsync = the same off the event loop (stop/start), cgroup = /proc/<pid>/cgroup text or null. */
 export const realSystemd = (env = process.env) => ({ ctl: (args) => systemctlUser(args, { env }), ctlAsync: (args) => systemctlUserAsync(args, { env }), cgroup: (pid) => { try { return readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } } });
-const SHOW_PROPS = ['LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'ControlGroup', 'Environment', 'EnvironmentFiles', 'WorkingDirectory', 'KillMode'];
+const SHOW_PROPS = ['LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'ControlGroup', 'Environment', 'EnvironmentFiles', 'WorkingDirectory', 'KillMode', 'Result', 'ExecMainStatus'];
 /** `systemctl --user show <unit>` -> { ok, props } (props: key -> value), or { ok: false, error }. */
 export function systemdShow(sd, unit) {
   const r = sd.ctl(['show', `${unit}.service`, ...SHOW_PROPS.flatMap((p) => ['-p', p])]);
@@ -1528,6 +1528,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       step('server already up, not starting another', { port: det.port });
       if (sysd) result.relaunch.mode = 'already-up';
     } else if (sysd?.use) {
+      serverLogFile = det.serverLaunch?.logFile ?? null;
+      serverLogOffset = (() => { try { return serverLogFile ? statSync(serverLogFile).size : 0; } catch { return 0; } })();
+      serverExit = null;
+      serverDeathReason = null;
       const r = await ctlLong(['start', `${sysd.unit}.service`]);
       const now = systemdShow(d.systemd, sysd.unit);
       let pid = now.ok ? Number(now.props.MainPID) || null : null;
@@ -1589,8 +1593,9 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // adopted, its death with no live listener left is real death (fail fast).
     let adoptedListener = false;
     const serverDead = () => {
-      if (spawnedServerPid == null) return false;
-      const alive = d.pidAlive(spawnedServerPid);
+      const isSystemd = result.relaunch?.mode === 'systemd' && Boolean(sysd?.unit);
+      if (spawnedServerPid == null && !isSystemd) return false;
+      const alive = spawnedServerPid != null && d.pidAlive(spawnedServerPid);
       if (!alive || serverExit) {
         const lp = d.listenerPid(det.port);
         if (lp != null && lp !== spawnedServerPid && d.pidAlive(lp)) {
@@ -1599,10 +1604,30 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
           return false;
         }
-        // idea-3651: fail fast when the replacement serve exits pre-listen (non-zero exit or SERVER_LOCK_* on stderr).
-        const preListenReason = readPreListenDeathReason(serverLogFile, serverLogOffset, serverExit);
+        let sdExit = null;
+        let sdReason = null;
+        if (isSystemd) {
+          const show = systemdShow(d.systemd, sysd.unit);
+          if (show.ok) {
+            const activeState = show.props.ActiveState;
+            const subState = show.props.SubState;
+            const resProp = show.props.Result;
+            const execStatus = Number(show.props.ExecMainStatus);
+            if (activeState === 'failed' || subState === 'failed' || subState === 'auto-restart' || activeState === 'inactive') {
+              if (Number.isFinite(execStatus) && execStatus > 0) sdExit = { code: execStatus, signal: null };
+              const detail = [resProp && resProp !== 'success' ? resProp : '', sdExit ? `exit code ${sdExit.code}` : ''].filter(Boolean).join(', ');
+              sdReason = `systemd unit ${activeState}/${subState}${detail ? ` (${detail})` : ''}`;
+            }
+          }
+        }
+        // idea-3651: fail fast when the replacement serve exits pre-listen (non-zero exit, SERVER_LOCK_* on stderr, or failed systemd unit).
+        const preListenReason = readPreListenDeathReason(serverLogFile, serverLogOffset, serverExit ?? sdExit);
         if (preListenReason) {
           serverDeathReason = preListenReason;
+          return true;
+        }
+        if (sdReason) {
+          serverDeathReason = sdReason;
           return true;
         }
       }
@@ -1614,7 +1639,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       // The unit started but its server never answered (bad ExecStart, crash loop under Restart=): stop the unit and free the
       // port (freePortForFallback), then the detached launch, as on a start failure.
       const what = sres === 'died'
-        ? `systemd-started server ${spawnedServerPid} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
+        ? `systemd-started server${spawnedServerPid != null ? ` ${spawnedServerPid}` : ''} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
         : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
       const unitMain = spawnedServerPid;
       spawnedServerPid = null; adoptedListener = false;
