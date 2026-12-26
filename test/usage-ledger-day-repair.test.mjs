@@ -358,3 +358,84 @@ test("usa-119: buildLedgerSnapshot records locIncomplete and locIncompleteUnits 
   assert.equal(incompleteDay.locIncomplete, true);
   assert.equal(incompleteDay.locIncompleteUnits, 1);
 });
+
+test("idea-2645: syncUsageLedger recovers incomplete unit LOC on later complete numstat without double counting or clobbering cost", () => {
+  const home = tmp("loc-recovery");
+  const shaCosted = "1".repeat(40);
+  const shaZero = "2".repeat(40);
+  const shaExcluded = "3".repeat(40);
+  const oldCosted = mkUnit("2026-12-13", 1, { sha: shaCosted, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 4.25 });
+  const oldZero = mkUnit("2026-12-13", 2, { sha: shaZero, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 1.75 });
+  const oldExcluded = mkUnit("2026-12-13", 3, { sha: shaExcluded, locAdded: 0, locDeleted: 0, locIncomplete: true, excluded: "back-merge", costUsd: 0.5 });
+  const oldComplete = mkUnit("2026-12-13", 4, { locAdded: 80, locDeleted: 20, costUsd: 2.0 });
+  const oldDay = mkDay("2026-12-13", {
+    unitsMerged: 3,
+    locChanged: 100,
+    costUsd: 8.0,
+    totalTokens: 3000,
+    turns: 12,
+    extra: { locIncomplete: true, locIncompleteUnits: 2 },
+  });
+  writeLedger(home, [oldCosted, oldZero, oldExcluded, oldComplete, oldDay]);
+  const prefixBytes = fs.readFileSync(ledgerFile(home));
+  const now = () => Date.parse("2026-12-14T12:00:00Z");
+
+  // Later numstat succeeds: costed unit gets 40+10 LOC (different cost/tokens must NOT overwrite),
+  // zero-line merge gets 0+0 complete LOC, excluded row must stay untouched.
+  const snap = [
+    mkUnit("2026-12-13", 1, { sha: shaCosted, locAdded: 40, locDeleted: 10, costUsd: 99.99 }),
+    mkUnit("2026-12-13", 2, { sha: shaZero, locAdded: 0, locDeleted: 0, costUsd: 88.88 }),
+    mkUnit("2026-12-13", 3, { sha: shaExcluded, locAdded: 500, locDeleted: 500, costUsd: 77.77 }),
+  ];
+  const appended = syncUsageLedger(home, snap, now);
+  assert.equal(appended, 3, "appends repaired costed unit, repaired zero-line unit, and updated day row");
+
+  const afterBytes = fs.readFileSync(ledgerFile(home));
+  assert.ok(afterBytes.subarray(0, prefixBytes.length).equals(prefixBytes), "append-only prefix preserved");
+
+  const eff = readUsageLedger(home);
+  const units = eff.filter((r) => r.kind === "unit");
+  assert.equal(units.length, 4, "no duplicate unit rows");
+
+  const uCosted = units.find((u) => u.sha === shaCosted);
+  assert.equal(uCosted.locAdded, 40);
+  assert.equal(uCosted.locDeleted, 10);
+  assert.equal(uCosted.locIncomplete, undefined);
+  assert.equal(uCosted.costUsd, 4.25, "existing cost preserved on costed row");
+
+  const uZero = units.find((u) => u.sha === shaZero);
+  assert.equal(uZero.locAdded, 0);
+  assert.equal(uZero.locDeleted, 0);
+  assert.equal(uZero.locIncomplete, undefined);
+  assert.equal(uZero.costUsd, 1.75, "existing cost preserved on zero-line row");
+
+  const uExcl = units.find((u) => u.sha === shaExcluded);
+  assert.equal(uExcl.excluded, "back-merge");
+  assert.equal(uExcl.locIncomplete, true, "excluded row not rewritten");
+
+  const d13 = eff.find((r) => r.kind === "day" && r.day === "2026-12-13");
+  assert.equal(d13.unitsMerged, 3, "no double-counted units");
+  assert.equal(d13.locChanged, 150, "100 existing + 50 recovered = 150");
+  assert.equal(d13.locIncomplete, undefined, "day locIncomplete cleared once all units complete");
+  assert.equal(d13.locIncompleteUnits, undefined);
+  assert.equal(d13.costUsd, 8.0, "day cost preserved");
+
+  // Repeat sync is a strict no-op.
+  assert.equal(syncUsageLedger(home, snap, now), 0);
+
+  // Pure zero-line recovery (eff.units === oldUnits && eff.loc === oldLoc) still clears day locIncomplete.
+  const homeZero = tmp("loc-recovery-zero");
+  const zSha = "4".repeat(40);
+  writeLedger(homeZero, [
+    mkUnit("2026-12-13", 1, { sha: zSha, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 2.5 }),
+    mkDay("2026-12-13", { unitsMerged: 1, locChanged: 0, costUsd: 2.5, extra: { locIncomplete: true, locIncompleteUnits: 1 } }),
+  ]);
+  const zSnap = [mkUnit("2026-12-13", 1, { sha: zSha, locAdded: 0, locDeleted: 0, costUsd: 9.9 })];
+  assert.equal(syncUsageLedger(homeZero, zSnap, now), 2);
+  const zEff = readUsageLedger(homeZero);
+  assert.equal(zEff.find((r) => r.kind === "unit").locIncomplete, undefined);
+  assert.equal(zEff.find((r) => r.kind === "unit").costUsd, 2.5);
+  assert.equal(zEff.find((r) => r.kind === "day").locIncomplete, undefined);
+  assert.equal(zEff.find((r) => r.kind === "day").locIncompleteUnits, undefined);
+  assert.equal(syncUsageLedger(homeZero, zSnap, now), 0);
+});

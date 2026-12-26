@@ -3946,11 +3946,29 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
         costless.delete(rec.sha);
         lines.push(JSON.stringify(rec) + "\n");
         effectiveUnits.set(rec.sha, rec);
-      } else if (rec.kind === "unit" && rec.unit && unitBySha.get(rec.sha)?.unit == null) {
-        const old = unitBySha.get(rec.sha);
-        const updated = ledgerCostMissing(old) ? rec : { ...old, unit: rec.unit }; // a costed row keeps its numbers
-        lines.push(JSON.stringify(updated) + "\n");
-        effectiveUnits.set(rec.sha, updated);
+      } else if (rec.kind === "unit") {
+        const old = effectiveUnits.get(rec.sha) ?? unitBySha.get(rec.sha);
+        if (old && !old.excluded) {
+          const needUnit = Boolean(rec.unit && old.unit == null);
+          const needLoc = !hasCompleteLoc(old) && hasCompleteLoc(rec);
+          if (needUnit || needLoc) {
+            let updated;
+            if (needUnit && ledgerCostMissing(old)) {
+              updated = rec;
+            } else {
+              updated = { ...old };
+              if (needUnit) updated.unit = rec.unit;
+              if (needLoc) {
+                updated.locAdded = rec.locAdded;
+                updated.locDeleted = rec.locDeleted;
+                if (Number.isSafeInteger(rec.filesChanged) && rec.filesChanged >= 0) updated.filesChanged = rec.filesChanged;
+                delete updated.locIncomplete;
+              }
+            }
+            lines.push(JSON.stringify(updated) + "\n");
+            effectiveUnits.set(rec.sha, updated);
+          }
+        }
       }
       continue;
     }
@@ -4002,7 +4020,9 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
     if (!oldDay || !eff) continue;
     const oldUnits = Number.isFinite(oldDay.unitsMerged) ? oldDay.unitsMerged : 0;
     const oldLoc = Number.isFinite(oldDay.locChanged) ? oldDay.locChanged : 0;
-    if (!(eff.units > oldUnits || (eff.units === oldUnits && eff.loc > oldLoc))) continue;
+    const oldLocInc = Number.isFinite(oldDay.locIncompleteUnits) ? oldDay.locIncompleteUnits : 1;
+    const locFixed = Boolean(oldDay.locIncomplete) && eff.locIncompleteUnits < oldLocInc;
+    if (!(eff.units > oldUnits || (eff.units === oldUnits && (eff.loc > oldLoc || locFixed)))) continue;
     const repaired = withDayCoverage(oldDay, Math.max(oldUnits, eff.units), Math.max(oldLoc, eff.loc), eff.locIncompleteUnits);
     lines.push(JSON.stringify(repaired) + "\n");
   }
