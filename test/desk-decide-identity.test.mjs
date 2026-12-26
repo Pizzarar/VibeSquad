@@ -296,7 +296,7 @@ test("H7: sendAskMessage, retryAskSend, and Timeline retrySend share one clientM
     stub("paseoProviders.mjs", "export const loadRunnerUsage = async () => [];");
     stub("userName.mjs", "export const LEGACY_NEEDS_LABEL = 'needs-you-legacy'; export const LEGACY_NEEDS_UNTIL = 'needs-you-until-legacy'; export const LEGACY_NEEDS_REASON = 'needs-you-reason-legacy';");
     stub("token-flag-text.mjs", "export const ownerNeedsYouOf = () => null;");
-    stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("demoFlag.mjs", "export const DEMO = false; export const isDemoFailSend = () => false;");
     stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("demo.mjs", "export const demoAgents = () => new Map(); export const demoArchived = () => new Map(); export const demoProviderUsage = () => []; export const demoWorkspaces = () => new Map();");
     stub("perf.mjs", "export const perfRecord = () => {}; export const perfSendBegin = () => {}; export const perfSendResolved = () => {};");
@@ -477,7 +477,7 @@ test("A (hub141): rejected vs uncertain failed chat ask — edited retry gets ne
     stub("paseoProviders.mjs", "export const loadRunnerUsage = async () => [];");
     stub("userName.mjs", "export const LEGACY_NEEDS_LABEL = 'needs-you-legacy'; export const LEGACY_NEEDS_UNTIL = 'needs-you-until-legacy'; export const LEGACY_NEEDS_REASON = 'needs-you-reason-legacy';");
     stub("token-flag-text.mjs", "export const ownerNeedsYouOf = () => null;");
-    stub("demoFlag.mjs", "export const DEMO = false;");
+    stub("demoFlag.mjs", "export const DEMO = false; export const isDemoFailSend = () => false;");
     stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
     stub("demo.mjs", "export const demoAgents = () => new Map(); export const demoArchived = () => new Map(); export const demoProviderUsage = () => []; export const demoWorkspaces = () => new Map();");
     stub("perf.mjs", "export const perfRecord = () => {}; export const perfSendBegin = () => {}; export const perfSendResolved = () => {};");
