@@ -2412,6 +2412,8 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     assert.equal(evaluateVerdictGate({ agent: { ...delta.config, title: "Review", labels: { ...delta.labels, "review-range": "" } },
       lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
     assert.match(delta.config.systemPrompt, /review of the delta .*not a full-promise verdict/);
+    // idea-2999: the spawn text names the full tip SHA as the verdict target.
+    assert.ok(delta.config.systemPrompt.includes(`use the full tip SHA ${tip} as the target`), delta.config.systemPrompt);
     assert.match((await run(delta.labels, delta.config)).err, /full-promise/);
   } finally { h.stop?.(); }
 }));
