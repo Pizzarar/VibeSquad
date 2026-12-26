@@ -3248,13 +3248,26 @@ export function Timeline({
   const prevScrollAgentRef = useRef(agentId);
   const prevScrollScopeRef = useRef(scopeKey);
   const seenPendingRef = useRef<{ scope: string; states: Map<string, string> }>({ scope: scopeKey, states: new Map() });
+  const pendingRevealRef = useRef<Set<string>>(new Set());
   const entryIdentity = (e: Entry | undefined, fallback: number | string = "none") =>
     e ? (e.sourceAgentId ? `${e.sourceAgentId}:${e.seqStart ?? fallback}:${e.item?.type ?? ""}` : `${e.seqStart ?? fallback}:${e.item?.type ?? ""}`) : "none";
   const firstEntryKey = entryIdentity(entries[0], 0);
+  const revealPendingNow = (el: HTMLDivElement) => {
+    pendingRevealRef.current.clear();
+    pendingPrependRef.current = null;
+    pinned.current = true;
+    setIsPinned((p) => (p ? p : true));
+    seenHeight.current = el.clientHeight;
+    el.scrollTop = el.scrollHeight;
+  };
   const stickToBottom = () => {
     const el = timelineRef.current;
     if (!el || !el.offsetParent) return;
     seenHeight.current = el.clientHeight;
+    if (pendingRevealRef.current.size > 0) {
+      revealPendingNow(el);
+      return;
+    }
     if (pendingPrependRef.current) return;
     if (pinned.current) el.scrollTop = el.scrollHeight;
   };
@@ -3287,24 +3300,24 @@ export function Timeline({
   useLayoutEffect(() => {
     if (seenPendingRef.current.scope !== scopeKey) {
       seenPendingRef.current = { scope: scopeKey, states: new Map(visiblePending.map((p) => [p.id, p.state])) };
+      pendingRevealRef.current.clear();
       return;
     }
     const prev = seenPendingRef.current.states;
-    const shouldReveal = visiblePending.some((p) => {
+    const liveIds = new Set(visiblePending.map((p) => p.id));
+    for (const id of pendingRevealRef.current) {
+      if (!liveIds.has(id)) pendingRevealRef.current.delete(id);
+    }
+    const toReveal = visiblePending.filter((p) => {
       const was = prev.get(p.id);
       return was === undefined || (was !== "failed" && p.state === "failed");
     });
-    if (!shouldReveal) {
-      seenPendingRef.current.states = new Map(visiblePending.map((p) => [p.id, p.state]));
-      return;
-    }
+    seenPendingRef.current.states = new Map(visiblePending.map((p) => [p.id, p.state]));
+    if (toReveal.length === 0) return;
+    for (const p of toReveal) pendingRevealRef.current.add(p.id);
     const el = timelineRef.current;
     if (!el || !el.offsetParent) return;
-    seenPendingRef.current.states = new Map(visiblePending.map((p) => [p.id, p.state]));
-    pinned.current = true;
-    setIsPinned((p) => (p ? p : true));
-    seenHeight.current = el.clientHeight;
-    el.scrollTop = el.scrollHeight;
+    revealPendingNow(el);
   }, [scopeKey, pendingSig]);
   // Live handoff within the same conversation: snapshot scroll spot before the new lead's rows settle.
   useLayoutEffect(() => {
@@ -3354,7 +3367,7 @@ export function Timeline({
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(stickToBottom);
     const watch = () => {
-      if (compactOverlordChat) ro.observe(el);
+      ro.observe(el);
       for (const c of Array.from(el.children)) ro.observe(c);
     };
     watch();

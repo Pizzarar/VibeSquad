@@ -73,6 +73,7 @@ function makeOptions({
   agents = [makeAgent("idle")],
   viewport = { width: 390, height: 844 },
   onRequest = () => null,
+  onRoute = null,
   getTimeline = () => ({ entries: history, hasOlder: false }),
 } = {}) {
   return {
@@ -92,9 +93,10 @@ function makeOptions({
       };`,
     routeHandlers: [
       ["**/api/teams", (r) => r.fulfill({ json: { teams, folders: [] } })],
-      [/\/__vibesquad\//, (r) => {
+      [/\/__vibesquad\//, async (r) => {
         const req = r.request();
         const url = new URL(req.url());
+        if (onRoute && await onRoute(r, req, url)) return;
         const custom = onRequest(req, url);
         if (custom) return r.fulfill(custom);
         const { pathname } = url;
@@ -495,6 +497,165 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         assert.ok(afterTabSwitch.distFromBottom > 80, `reader should remain away from bottom after tab switch (dist=${afterTabSwitch.distFromBottom})`);
         assert.equal(afterTabSwitch.jumpVisible, true, "Follow output pill must stay visible after tab switch with seen failed bubble");
         assert.equal(afterTabSwitch.failedCount, 1, "already-seen failed bubble must survive tab switch");
+        await page.close();
+      });
+
+      await t.test("320x640 send failing while Chat tab is hidden reveals Retry on return, and pendingSig changes respect seenPendingRef", async () => {
+        const longEvents = [];
+        for (let i = 0; i < 12; i++) {
+          const base = START + i * 120_000;
+          longEvents.push(
+            { type: "input", owner: true, text: `Hidden-tab message ${i + 1}: ensuring chat overflows at 320x640.`, seq: i * 3, ts: base },
+            { type: "output", text: `Reply ${i + 1}: keeping transcript comfortably scrollable.`, seq: i * 3 + 1, ts: base + 30_000 },
+            { type: "turn_done", seq: i * 3 + 2, ts: base + 60_000 },
+          );
+        }
+        const heldInputs = [];
+        const holdNextInput = () => new Promise((resolve) => { heldInputs.push(resolve); });
+        const rejectNextHeld = (error = "agent unreachable") => {
+          const resolve = heldInputs.shift();
+          assert.ok(resolve, "expected a held /input request");
+          resolve({ status: 500, json: { ok: false, error } });
+        };
+
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          viewport: { width: 320, height: 640 },
+          getTimeline: () => ({ entries: toTimeline(longEvents), hasOlder: false }),
+          onRoute: async (r, req, url) => {
+            if (req.method() === "POST" && url.pathname.endsWith("/input")) {
+              const reply = await holdNextInput();
+              await r.fulfill(reply);
+              return true;
+            }
+            return false;
+          },
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+        await page.waitForFunction(() => {
+          const tl = document.querySelector('[data-testid="phone-mock-chat"] .timeline');
+          return Boolean(tl && tl.scrollHeight > tl.clientHeight + 80);
+        });
+
+        const tl = frame.locator(".timeline");
+        const jumpPill = frame.getByTestId("tl-jump-bottom");
+        const failed = frame.getByTestId("tl-pending-failed");
+        const pending = frame.getByTestId("tl-pending-pending");
+        const scrollUpToTop = async () => {
+          await tl.evaluate((el) => {
+            el.scrollTop = 0;
+            el.dispatchEvent(new Event("scroll"));
+          });
+          await jumpPill.waitFor({ timeout: 5_000 });
+        };
+        const waitForRetryInView = () => page.waitForFunction(() => {
+          const btn = document.querySelector('[data-testid="phone-mock-chat"] [data-testid="tl-pending-failed"] button');
+          const comp = document.querySelector('[data-testid="phone-mock-chat"] .composer');
+          const jump = document.querySelector('[data-testid="phone-mock-chat"] [data-testid="tl-jump-bottom"]');
+          if (!btn || !comp || jump) return false;
+          const r = btn.getBoundingClientRect();
+          const c = comp.getBoundingClientRect();
+          return r.height >= 40 && r.top >= 0 && r.bottom <= window.innerHeight && r.bottom <= c.top;
+        }, undefined, { timeout: 5_000 });
+        const readRetryMetrics = () => failed.getByRole("button", { name: "Retry", exact: true }).evaluate((btn) => {
+          const r = btn.getBoundingClientRect();
+          const c = document.querySelector('[data-testid="phone-mock-chat"] .composer').getBoundingClientRect();
+          return {
+            top: r.top,
+            bottom: r.bottom,
+            composerTop: c.top,
+            vh: window.innerHeight,
+            jumpCount: document.querySelectorAll('[data-testid="phone-mock-chat"] [data-testid="tl-jump-bottom"]').length,
+          };
+        });
+        const waitForScrollFrames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+        // (a) Send while on Chat (held in flight), scroll up, switch to Needs you, fail send while hidden, return to Chat.
+        await frame.locator("textarea").fill("Failed while tab hidden");
+        await frame.locator(".shell-v2-chat-send").tap();
+        await pending.waitFor({ timeout: 5_000 });
+        assert.equal(heldInputs.length, 1, "first /input should be in flight");
+
+        await scrollUpToTop();
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="phone-mock-chat"] .timeline');
+          return Boolean(el && !el.offsetParent);
+        });
+
+        rejectNextHeld("dropped while hidden");
+        await failed.waitFor({ state: "attached", timeout: 5_000 });
+        assert.equal(await tl.evaluate((el) => el.offsetParent === null), true, "Chat log must still be hidden when send fails");
+
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="phone-mock-chat"] .timeline');
+          return Boolean(el && el.offsetParent);
+        });
+        await waitForRetryInView();
+        const afterReturn = await readRetryMetrics();
+        assert.ok(afterReturn.top >= 0, `Retry top (${afterReturn.top}) must be >= 0 after return`);
+        assert.ok(afterReturn.bottom <= afterReturn.vh, `Retry bottom (${afterReturn.bottom}) must be within ${afterReturn.vh}px viewport`);
+        assert.ok(afterReturn.bottom <= afterReturn.composerTop, `Retry bottom (${afterReturn.bottom}) must sit above composer (${afterReturn.composerTop})`);
+        assert.equal(afterReturn.jumpCount, 0, "Follow output pill must hide when hidden-tab failed send is revealed");
+
+        // Returning again after the bubble was already revealed must NOT re-scroll a scrolled-up reader.
+        await scrollUpToTop();
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForFunction(() => !document.querySelector('[data-testid="phone-mock-chat"] .timeline')?.offsetParent);
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-mock-chat"] .timeline')?.offsetParent));
+        await waitForScrollFrames();
+        assert.ok(await tl.evaluate((el) => el.scrollTop <= 2), "already-flushed failed bubble must not re-scroll on next return");
+        assert.equal(await jumpPill.isVisible(), true, "Follow output pill must stay visible when returning with already-revealed bubble");
+
+        // (b) pendingSig changes while bubble is already seen:
+        // 1) failed -> pending (Retry started while scrolled up) must NOT pull reader down.
+        await failed.getByRole("button", { name: "Retry", exact: true }).evaluate((btn) => btn.click());
+        await pending.waitFor({ state: "attached", timeout: 5_000 });
+        assert.equal(heldInputs.length, 1, "retry /input should be in flight");
+        await waitForScrollFrames();
+        assert.ok(await tl.evaluate((el) => el.scrollTop <= 2), "failed -> pending transition must not pull scrolled-up reader down");
+        assert.equal(await jumpPill.isVisible(), true, "Follow output pill must stay visible during Retry pending");
+
+        // 2) pending -> failed (Retry fails again while still scrolled up) MUST reveal Retry again.
+        rejectNextHeld("retry failed again");
+        await failed.waitFor({ state: "attached", timeout: 5_000 });
+        await waitForRetryInView();
+        const afterRetryFail = await readRetryMetrics();
+        assert.ok(afterRetryFail.top >= 0 && afterRetryFail.bottom <= afterRetryFail.composerTop, `Retry must be revealed again on retry failure: ${JSON.stringify(afterRetryFail)}`);
+        assert.equal(afterRetryFail.jumpCount, 0, "Follow output pill must hide after retry failure reveal");
+
+        // 3) pending -> failed on Retry while Chat tab is hidden MUST also flush and reveal on return.
+        await scrollUpToTop();
+        await failed.getByRole("button", { name: "Retry", exact: true }).evaluate((btn) => btn.click());
+        await pending.waitFor({ state: "attached", timeout: 5_000 });
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForFunction(() => !document.querySelector('[data-testid="phone-mock-chat"] .timeline')?.offsetParent);
+        rejectNextHeld("retry failed while hidden");
+        await failed.waitFor({ state: "attached", timeout: 5_000 });
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-mock-chat"] .timeline')?.offsetParent));
+        await waitForRetryInView();
+        assert.equal((await readRetryMetrics()).jumpCount, 0, "hidden retry failure must reveal on return");
+
+        // 4) Two already-seen failed bubbles: dismissing one changes pendingSig while the other is still seen, and must NOT pull reader down.
+        await frame.locator("textarea").fill("Second failed send");
+        await frame.locator(".shell-v2-chat-send").tap();
+        await pending.waitFor({ timeout: 5_000 });
+        rejectNextHeld("second send failed");
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="phone-mock-chat"] [data-testid="tl-pending-failed"]').length === 2);
+        await waitForRetryInView();
+        await scrollUpToTop();
+        await failed.nth(1).getByRole("button", { name: "Dismiss", exact: true }).evaluate((btn) => btn.click());
+        await page.waitForFunction(() => document.querySelectorAll('[data-testid="phone-mock-chat"] [data-testid="tl-pending-failed"]').length === 1);
+        await waitForScrollFrames();
+        assert.ok(await tl.evaluate((el) => el.scrollTop <= 2), "dismissing a second bubble while scrolled up must not pull reader down to the remaining seen bubble");
+        assert.equal(await jumpPill.isVisible(), true, "Follow output pill must stay visible after dismissing one of two seen failed bubbles");
+
         await page.close();
       });
 
