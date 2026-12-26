@@ -98,25 +98,60 @@ test("idea-1842: with reaper configured, worker temp dir is removed after reaper
   }
 });
 
-test("idea-1842: removeWorkerTempDir refuses non-vs-w- dirs and symlinks", () => {
-  const root = mkdtempSync(path.join(tmpdir(), "vs-wt-safe-"));
+test("idea-1842: removeWorkerTempDir refuses non-vs-w- dirs, symlinks, root itself, outside root, symlink ancestor escape, and other agent ids", () => {
+  const outer = mkdtempSync(path.join(tmpdir(), "vs-wt-safe-"));
+  const expectedRoot = path.join(outer, "expected-root");
+  const outsideRoot = path.join(outer, "outside-root");
+  mkdirSync(expectedRoot, { recursive: true });
+  mkdirSync(outsideRoot, { recursive: true });
   try {
-    const other = path.join(root, "other-dir");
+    const other = path.join(expectedRoot, "other-dir");
     mkdirSync(other);
-    assert.equal(removeWorkerTempDir(other), false);
+    assert.equal(removeWorkerTempDir(other, { root: expectedRoot }), false);
     assert.equal(existsSync(other), true);
 
-    const link = path.join(root, `${WORKER_TMP_PREFIX}link`);
+    // Direct symlink to a directory
+    const link = path.join(expectedRoot, `${WORKER_TMP_PREFIX}rn-123-link`);
     symlinkSync(other, link, "junction");
-    assert.equal(removeWorkerTempDir(link), false);
+    assert.equal(removeWorkerTempDir(link, { root: expectedRoot, id: "rn-123" }), false);
     assert.equal(existsSync(other), true);
 
-    const own = createWorkerTempDir("rn-123", { TMPDIR: root });
+    // The root itself, even if its name starts with vs-w-
+    const rootNamedLikeWorker = path.join(outer, `${WORKER_TMP_PREFIX}rn-123-root`);
+    mkdirSync(rootNamedLikeWorker);
+    assert.equal(removeWorkerTempDir(rootNamedLikeWorker, { root: rootNamedLikeWorker, id: "rn-123" }), false);
+    assert.equal(existsSync(rootNamedLikeWorker), true);
+
+    // Real vs-w-* dir outside expectedRoot
+    const outsideDir = createWorkerTempDir("rn-123", { TMPDIR: outsideRoot });
+    assert.ok(outsideDir && existsSync(outsideDir));
+    assert.equal(removeWorkerTempDir(outsideDir, { root: expectedRoot, id: "rn-123" }), false);
+    assert.equal(existsSync(outsideDir), true);
+
+    // Symlink ancestor inside expectedRoot escaping to outsideRoot
+    const escapeLink = path.join(expectedRoot, "escape-link");
+    symlinkSync(outsideRoot, escapeLink, "junction");
+    const viaEscape = path.join(escapeLink, path.basename(outsideDir));
+    assert.equal(removeWorkerTempDir(viaEscape, { root: expectedRoot, id: "rn-123" }), false);
+    assert.equal(existsSync(outsideDir), true);
+
+    // Another agent's temp dir inside expectedRoot
+    const otherAgentDir = createWorkerTempDir("rn-999", { TMPDIR: expectedRoot });
+    assert.ok(otherAgentDir && existsSync(otherAgentDir));
+    assert.equal(removeWorkerTempDir(otherAgentDir, { root: expectedRoot, id: "rn-123" }), false);
+    assert.equal(existsSync(otherAgentDir), true);
+
+    // Agent's own real temp dir inside expectedRoot: allowed
+    const own = createWorkerTempDir("rn-123", { TMPDIR: expectedRoot });
     assert.ok(own && existsSync(own));
-    assert.equal(removeWorkerTempDir(own), true);
+    assert.equal(removeWorkerTempDir(own, { root: expectedRoot, id: "rn-123" }), true);
     assert.equal(existsSync(own), false);
+
+    // Clean up remaining test dirs using their own valid roots/ids
+    assert.equal(removeWorkerTempDir(outsideDir, { root: outsideRoot, id: "rn-123" }), true);
+    assert.equal(removeWorkerTempDir(otherAgentDir, { root: expectedRoot, id: "rn-999" }), true);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(outer, { recursive: true, force: true });
   }
 });
 
@@ -160,7 +195,7 @@ test("idea-1827: checkTestTmp fails fast on low free inodes and ignores files=0 
   }
 });
 
-test("w27-l2: worker temp dir is kept on rate-limit park, _stopKeepingSession, and failed resume", async () => {
+test("w27-m1: worker temp dir is kept on rate-limit park and failed resume, but removed on both archive paths", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "vs-wt-resumable-"));
   const createdDirs = [];
   try {
@@ -208,16 +243,21 @@ test("w27-l2: worker temp dir is kept on rate-limit park, _stopKeepingSession, a
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(existsSync(path.join(r1.env.TMPDIR, "keep.txt")), true, "failed resume must keep worker TMPDIR");
 
-    // 3. _stopKeepingSession (archive live parkable worker): leaves session parked -> must keep TMPDIR even after reaper.
+    // 3. Archive already-parked worker (_reapArchivedNotLive): archive is end of run -> must remove TMPDIR.
+    runner.archive(w1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(existsSync(r1.env.TMPDIR), false, "archiving a parked worker must remove its TMPDIR");
+
+    // 4. Archive live parkable worker (_stopKeepingSession): archive is end of run -> must remove TMPDIR.
     const w2 = runner.create({ provider: "claude", cwd: root, meta: { role: "worker", team: "t", lane: "l" } });
     await new Promise((r) => setTimeout(r, 20));
     const r2 = started.find((x) => x.id === w2);
     assert.ok(r2);
     r2.emit("session", { sessionId: "sess-2" });
-    writeFileSync(path.join(r2.env.TMPDIR, "keep2.txt"), "state-2");
+    writeFileSync(path.join(r2.env.TMPDIR, "drop2.txt"), "state-2");
     runner.archive(w2);
     await new Promise((r) => setTimeout(r, 60));
-    assert.equal(existsSync(path.join(r2.env.TMPDIR, "keep2.txt")), true, "_stopKeepingSession must keep worker TMPDIR");
+    assert.equal(existsSync(r2.env.TMPDIR), false, "archiving a live parkable worker must remove its TMPDIR");
 
     runner.shutdown?.();
   } finally {
