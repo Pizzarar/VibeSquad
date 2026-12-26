@@ -947,3 +947,38 @@ test("direct /compact whose own turn fails or is cancelled (after its own turn_s
     assert.ok(elapsed < 120, `${kind}: should fail promptly without waiting for timeoutMs, got ${elapsed}ms`);
   }
 });
+
+test("idea-2845: compact-step pins label write to role via updateLabelsIf and skips compaction if lead was retired", async () => {
+  const a = lead("rn-retire-race");
+  const ifCalls = [];
+  const plainCalls = [];
+  const sends = [];
+  const listeners = new Set();
+  const runner = {
+    subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+    async fetchAgent() { return { agent: a }; },
+    async updateAgent(id, body) { plainCalls.push({ id, body }); },
+    async updateLabelsIf(id, op) {
+      ifCalls.push({ id, op });
+      // Lead retired before the label write landed.
+      return { applied: false };
+    },
+    async sendAgentPrompt(id, text) { sends.push({ id, text }); return { ok: true, queued: false }; },
+  };
+  const c = createCompactor({ runner, timeoutMs: 120, settleMs: 40 });
+  const res = await c.run(a, {
+    focus: LEAD_COMPACT_FOCUS,
+    cap: 150_000,
+    kind: "lead",
+    armed: true,
+    labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+  });
+  assert.equal(ifCalls.length, 1, "must route compaction label write through updateLabelsIf");
+  assert.deepEqual(ifCalls[0].op.ifLabels, { role: ["lead"] });
+  assert.equal(ifCalls[0].op.ifArchived, false);
+  assert.equal(plainCalls.length, 0, "must not fall back to unpinned updateAgent when updateLabelsIf rejects");
+  assert.equal(sends.length, 0, "must not send /compact to a lead whose role changed");
+  assert.equal(res.outcome, "skipped");
+  assert.equal(res.reason, "role-changed");
+  assert.equal(compactNotAttempted(res), true);
+});
