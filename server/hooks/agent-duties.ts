@@ -59,7 +59,8 @@ import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
-import { detachLiveChildren } from "../detach-children.mjs";
+import { detachLiveChildren, parentOf } from "../detach-children.mjs";
+import { hasWorkerContextMark, isWorkerAutoResumeEnabled, parseContinueSignal } from "../worker-context-guard.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
@@ -312,6 +313,10 @@ export const RESPAWN_OF_LABEL = "respawnOf";
 export const RESPAWNED_AS_LABEL = "respawnedAs";
 /** idea-1101: label on a mid-run quota-resumed successor ("midrun"), distinguishing it from a 0-turn respawn. */
 export const RESUME_MODE_LABEL = "vs.resume";
+/** idea-2067: chained context-limit resume depth ("1".."3") on a wrap-up successor. */
+export const RESUME_DEPTH_LABEL = "vs.resume-depth";
+/** idea-2067: lifetime cap of automatic wrap-up successors per original task. */
+export const CONTEXT_RESUME_MAX_DEPTH = 3;
 /** An upstream exit older than this is a restart catch-up replay, not a fresh death: never respawned (same window as the cap). */
 export const UPSTREAM_RESPAWN_MAX_AGE_MS = 10 * 60_000;
 /** Timeline rows read to judge the dead worker's first turn; a timeline this long is no first-turn death. */
@@ -322,7 +327,7 @@ const RESPAWN_SAFE_TOOL_KINDS = new Set(["read", "search", "think", "fetch"]);
 const RESPAWN_DROPPED_LABELS = new Set([
   "profile", "provider", "model", "vs.model", "tier", "wf", "vs.route", "vs.profile-derived", "vs.spawn-configured", "vs.mcp", "vs.auto-archived",
   "vs.claude-cross", // CLAUDE_CROSS_LABEL (idea-1798): the hook re-judges claude-cross for the new provider
-  RESPAWNED_AS_LABEL, RESUME_MODE_LABEL, "digestFor", "digestTurn", // digestTurn = DIGEST_TURN_LABEL (declared below)
+  RESPAWNED_AS_LABEL, RESUME_MODE_LABEL, RESUME_DEPTH_LABEL, "digestFor", "digestTurn", // digestTurn = DIGEST_TURN_LABEL (declared below)
   // The respawn moves to the alternate provider on purpose: an inherited caller override would pin it back on the dead one.
   ROUTE_OVERRIDE_LABEL,
   PROVIDER_PIN_LABEL,
@@ -408,6 +413,20 @@ export function extractOriginalPrompt(entries: Array<{ item?: any }>): string {
     }
   }
   return "";
+}
+
+const RESUME_BRIEF_PREFIXES = ["[CONTEXT-LIMIT RESUME from ", "[MID-RUN QUOTA RESUME from "];
+const ORIGINAL_PROMPT_HEADER = "\n## Original task prompt\n";
+
+/** Strip our own resume-brief wrapper on chained resumes so the original prompt never nests inside itself. Pure. */
+export function unwrapOriginalPrompt(prompt: string): string {
+  let out = String(prompt ?? "").trim();
+  while (RESUME_BRIEF_PREFIXES.some((p) => out.startsWith(p))) {
+    const idx = out.indexOf(ORIGINAL_PROMPT_HEADER);
+    if (idx < 0) break;
+    out = out.slice(idx + ORIGINAL_PROMPT_HEADER.length).trim();
+  }
+  return out;
 }
 
 /** Last substantive assistant message before the quota wall (ignoring the quota notice itself). Pure. */
@@ -503,8 +522,9 @@ export async function gatherWorktreeResumeState(worktreeCwd: string, dirs?: GitD
   };
 }
 
-/** Pure formatter for the mid-run quota resume brief passed to the successor worker. */
+/** Pure formatter for the mid-run quota or context-limit resume brief passed to the successor worker. */
 export function formatMidRunResumeBrief(spec: {
+  mode?: "quota" | "context";
   deadId: string;
   fromFam: string;
   toFam: string;
@@ -521,6 +541,7 @@ export function formatMidRunResumeBrief(spec: {
   const orig = spec.originalPrompt.length > MIDRUN_PROMPT_MAX_CHARS
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
     : spec.originalPrompt;
+  const reportMax = spec.mode === "context" ? MIDRUN_PROMPT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
   // idea-1101 M2: every section is bounded here too (the formatter is exported; callers may pass raw git output).
   spec = {
     ...spec,
@@ -528,11 +549,19 @@ export function formatMidRunResumeBrief(spec: {
     status: clampLines(spec.status, MIDRUN_STATUS_MAX_CHARS, "status lines"),
     diffStat: clampLines(spec.diffStat, MIDRUN_DIFFSTAT_MAX_CHARS, "diff-stat lines"),
     diff: spec.diff.length > MIDRUN_DIFF_MAX_CHARS ? `${spec.diff.slice(0, MIDRUN_DIFF_MAX_CHARS)}\n...(diff truncated)` : spec.diff,
-    lastReport: spec.lastReport.length > MIDRUN_REPORT_MAX_CHARS ? `${spec.lastReport.slice(0, MIDRUN_REPORT_MAX_CHARS)}\n...(truncated)` : spec.lastReport,
+    lastReport: spec.lastReport.length > reportMax ? `${spec.lastReport.slice(0, reportMax)}\n...(truncated)` : spec.lastReport,
   };
+  const header = spec.mode === "context"
+    ? [
+        `[CONTEXT-LIMIT RESUME from ${spec.deadId} (${spec.fromFam})]`,
+        `The previous worker (${spec.deadId}) wrapped up at VibeSquad's context limit and requested continuation (${spec.why}).`,
+      ]
+    : [
+        `[MID-RUN QUOTA RESUME from ${spec.deadId} (${spec.fromFam} -> ${spec.toFam})]`,
+        `The previous worker (${spec.deadId}) hit a provider quota wall (${spec.why}) mid-run and was stopped.`,
+      ];
   const sections: string[] = [
-    `[MID-RUN QUOTA RESUME from ${spec.deadId} (${spec.fromFam} -> ${spec.toFam})]`,
-    `The previous worker (${spec.deadId}) hit a provider quota wall (${spec.why}) mid-run and was stopped.`,
+    ...header,
     `Continue its work in this SAME linked worktree (\`${spec.worktreeCwd}\`, branch \`${spec.branch}\`).`,
     `Do NOT redo already-committed or already-applied changes; inspect the worktree state below, finish the remaining work, run the required tests, and report your final result.`,
     `Never run git writes in the main checkout (R17).`,
@@ -5841,10 +5870,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
             const role = effectiveAgentRole({ labels });
             if (role === "worker") {
-              try {
-                await spawnDigest(paseo, agent, turnId, labels, me);
-              } finally {
-                await closeFinishedWorker(paseo, agent.id, { turnEnded: true });
+              const ctxResume = await maybeResumeAfterWrapUp(paseo, agent, labels, me);
+              if (!ctxResume.handled) {
+                try {
+                  await spawnDigest(paseo, agent, turnId, labels, me);
+                } finally {
+                  await closeFinishedWorker(paseo, agent.id, { turnEnded: true });
+                }
               }
             }
             if (role === "lead") {
@@ -5859,6 +5891,209 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         },
       ),
     );
+
+    // ---- Hook 2a: idea-2067 context-limit wrap-up auto-resume ---------------
+    const contextResumeInFlight = new Set<string>();
+    const contextResumeDone = new Set<string>();
+
+    const samePathFs = (a: string, b: string): boolean => {
+      const norm = (p: string) => {
+        try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+      };
+      const na = norm(a), nb = norm(b);
+      return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+    };
+
+    const walkRespawnDepth = (id: string, labels: Labels, all: any[]): number => {
+      const byId = new Map(all.map((a) => [String(a?.id ?? ""), a]));
+      let walked = 0;
+      let cur = String(labels[RESPAWN_OF_LABEL] ?? "").trim();
+      const seen = new Set<string>([id]);
+      while (cur && !seen.has(cur) && walked < 20) {
+        seen.add(cur);
+        walked++;
+        cur = String(byId.get(cur)?.labels?.[RESPAWN_OF_LABEL] ?? "").trim();
+      }
+      return Math.max(Number(labels[RESUME_DEPTH_LABEL]) || 0, walked);
+    };
+
+    async function notifyContextResumeLead(paseo: Paseo, where: { team: string; lane: string }, labels: Labels, text: string) {
+      let lead: AgentSnap | null = null;
+      const pid = parentOf({ labels });
+      if (pid) {
+        const p = await snap(paseo, pid).catch(() => null);
+        if (p && effectiveAgentRole(p) === "lead" && !isRetiredAgent(p)) lead = p;
+      }
+      if (!lead) lead = await findLead(paseo, teamIdOf(where.team, currentTeams()), where.lane).catch(() => null);
+      if (!lead) return;
+      await paseo.agents.ref(lead.id).send(text, { serverPing: true }).catch((e: unknown) => log(`context-resume lead ping failed: ${e}`));
+    }
+
+    async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null): Promise<{ handled: boolean }> {
+      const deadId = String(agent?.id ?? "").trim();
+      if (!deadId) return { handled: false };
+      if (contextResumeInFlight.has(deadId) || contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: true };
+      const title = String(me?.title ?? agent?.title ?? "").trim() || deadId;
+      if (isDigestAgent(labels, title) || isSeatTranscript(agent) || isSeatTranscript(me) || isSeatTranscript({ labels })) return { handled: false };
+      if (labels.conferenceRoom || labels["vs.conference"] || labels.seat || String(labels.role ?? (me as any)?.role ?? agent?.role ?? "").trim().toLowerCase() === "guest") return { handled: false };
+      if (effectiveAgentRole({ labels }) !== "worker") return { handled: false };
+      if (me?.archivedAt || agent?.archivedAt || labels[AUTO_ARCHIVED_LABEL] === "1") return { handled: false };
+      if (me?.status === "cancelled" || me?.status === "closed" || agent?.status === "cancelled" || agent?.status === "closed") return { handled: false };
+      if (isWorkerBusy(agent) || isWorkerBusy(me)) return { handled: false };
+      if (!hasWorkerContextMark(deadId, baseDir())) return { handled: false };
+
+      contextResumeInFlight.add(deadId);
+      try {
+        let entries: any[] = [];
+        try {
+          entries = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: UPSTREAM_RESPAWN_TIMELINE_LIMIT })).entries ?? [];
+        } catch {
+          return { handled: false };
+        }
+        let rawLast = "";
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const it = entries[i]?.item;
+          if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
+            rawLast = it.text.trim();
+            break;
+          }
+        }
+        const nextStep = parseContinueSignal(rawLast);
+        if (!nextStep) return { handled: false };
+
+        const cwd = String(me?.cwd ?? agent?.cwd ?? "").trim();
+        const where = teamOf(labels, cwd || undefined);
+        const metric = (text: string) => {
+          const line = `context-resume ${text}`;
+          log(line);
+          if (!where) return;
+          try { appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text: line }); } catch {}
+        };
+        const fallbackToLead = async (reason: string) => {
+          metric(`result=skipped reason=${reason} agent=${deadId}`);
+          if (where) await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) wrapped up (not auto-resumed: ${reason}); spawn a fresh worker from its final note.`);
+          return { handled: false };
+        };
+        if (!where) return { handled: false };
+        const profileName = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
+        if (isReviewerAgent({ id: deadId, title, profile: profileName, role: labels.role, labels }) || isReviewRole(profileName)) {
+          return await fallbackToLead("reviewer");
+        }
+        if (!isWorkerAutoResumeEnabled({ id: deadId, cwd, labels }, REPO_ROOT)) {
+          return await fallbackToLead("disabled");
+        }
+        let all: any[] = [];
+        try {
+          const { entries: allEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
+          all = (allEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
+        } catch {
+          return await fallbackToLead("list-failed");
+        }
+        const prior = all.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        if (prior) {
+          contextResumeDone.add(deadId);
+          if (labels[RESPAWNED_AS_LABEL] !== prior.id) await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: prior.id }).catch(() => {});
+          if (!me?.archivedAt) {
+            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
+            await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
+          }
+          metric(`result=skipped reason=already-resumed(${prior.id}) agent=${deadId}`);
+          return { handled: true };
+        }
+        const depth = walkRespawnDepth(deadId, labels, all);
+        if (depth >= CONTEXT_RESUME_MAX_DEPTH) return await fallbackToLead(`resume-cap(${depth}/${CONTEXT_RESUME_MAX_DEPTH})`);
+        if (entries.length >= UPSTREAM_RESPAWN_TIMELINE_LIMIT && !extractOriginalPrompt(entries)) {
+          try { entries = (await paseo.agents.ref(deadId).timeline.refetch({ limit: 0 })).entries ?? entries; } catch {}
+        }
+        const originalPrompt = unwrapOriginalPrompt(extractOriginalPrompt(entries) || initialPromptsById.get(deadId) || "");
+        if (!originalPrompt) return await fallbackToLead("no-prompt");
+        const wt = await resolveWorkerWorktree(cwd, originalPrompt, entries, { vsHome: baseDir() });
+        if (wt.kind !== "worktree") return await fallbackToLead(wt.kind);
+        const busyOther = all.find((a) =>
+          a?.id && a.id !== deadId && !a.archivedAt && !a.archived && a.labels?.[AUTO_ARCHIVED_LABEL] !== "1" &&
+          a.status !== "closed" && a.status !== "cancelled" && !isRetiredAgent(a) && !isDigestAgent(a.labels ?? {}, a.title) &&
+          a.cwd && samePathFs(String(a.cwd), wt.path),
+        );
+        if (busyOther) return await fallbackToLead(`worktree-busy(${busyOther.id})`);
+
+        const fresh = await snap(paseo, deadId);
+        if (fresh?.archivedAt || fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: true };
+        if (isWorkerBusy(fresh) || fresh?.status === "cancelled" || fresh?.status === "closed") return { handled: false };
+        const fromProvider = String(fresh?.provider ?? me?.provider ?? agent?.provider ?? "").trim();
+        const fromModel = String(fresh?.model ?? me?.model ?? agent?.model ?? "").trim();
+        if (!fromProvider) return await fallbackToLead("no-provider");
+
+        const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
+        const fromFam = spawnFamily(fromProvider, fromModel) || fromProvider;
+        const spawnPrompt = formatMidRunResumeBrief({
+          mode: "context",
+          deadId,
+          fromFam,
+          toFam: fromFam,
+          why: nextStep.slice(0, 160),
+          worktreeCwd: wt.path,
+          ...gitState,
+          lastReport: rawLast,
+          originalPrompt,
+        });
+        const baseRespawn = respawnLabels(labels, profileName, deadId);
+        if (!profileName) delete baseRespawn.profile;
+        const newLabels: Labels = {
+          ...baseRespawn,
+          ...(fromProvider ? { provider: fromProvider } : {}),
+          ...(fromModel ? { model: fromModel } : {}),
+          [RESUME_MODE_LABEL]: "context",
+          [RESUME_DEPTH_LABEL]: String(depth + 1),
+        };
+        // Archive the finished worker BEFORE spawning the successor so the old worker is archived before the new one can write.
+        await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume auto-archive label failed for ${deadId}: ${e}`));
+        let archived = false;
+        try {
+          await paseo.agents.ref(deadId).archive();
+          archived = true;
+        } catch {
+          try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume archive failed for ${deadId}: ${e}`); }
+        }
+        if (!archived) return await fallbackToLead("archive-failed");
+
+        const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
+        const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;
+        const thinkingOptionId = (fresh as any)?.thinkingOptionId ?? (me as any)?.thinkingOptionId ?? srcCfg.thinkingOptionId;
+        const featureValues = (fresh as any)?.featureValues ?? (me as any)?.featureValues ?? srcCfg.featureValues;
+        let newId = "";
+        try {
+          const handle = await paseo.agents.create({
+            config: {
+              provider: fromModel ? `${fromProvider}/${fromModel}` : fromProvider,
+              ...(modeId ? { modeId } : {}),
+              ...(thinkingOptionId ? { thinkingOptionId } : {}),
+              ...(featureValues ? { featureValues: { ...featureValues } } : {}),
+            },
+            cwd: wt.path,
+            title,
+            prompt: spawnPrompt,
+            labels: newLabels,
+            ...(profileName ? { env: { VS_PROFILE: profileName } } : {}),
+          });
+          newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
+        } catch (err) {
+          return await fallbackToLead(`spawn-failed(${String((err as any)?.message ?? err).slice(0, 80)})`);
+        }
+        if (!newId) return await fallbackToLead("spawn-no-id");
+        contextResumeDone.add(deadId);
+        if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
+        await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: newId }).catch((e: unknown) => log(`context-resume respawnedAs failed for ${deadId}: ${e}`));
+        if (watch) {
+          const { retargeted } = await watch.retarget(deadId, newId, "context-limit resume");
+          if (retargeted.length) log(`watch retarget ${deadId} -> ${newId}: ${retargeted.join(", ")}`);
+        }
+        await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) wrapped up; continued on ${newId} (${depth + 1}/${CONTEXT_RESUME_MAX_DEPTH}).`);
+        metric(`result=resumed agent=${deadId} new=${newId} provider=${fromFam} profile=${profileName || "?"} depth=${depth + 1}`);
+        return { handled: true };
+      } finally {
+        contextResumeInFlight.delete(deadId);
+      }
+    }
 
     // ---- Hook 2b: idea-504 upstream-exit respawn -----------------------------
     // A worker that dies on an upstream model-API failure (runner exit upstream:true, idea-442) in its FIRST turn is re-spawned

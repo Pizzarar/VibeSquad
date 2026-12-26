@@ -321,7 +321,7 @@ test("P0: a running worker crossing 150k gets exactly one wrap-up and its lead e
   assert.deepEqual(to(r, "rn-w").map((s) => s.text), [WORKER_WRAP_NUDGE]);
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
   assert.equal(leadMsgs.length, 1);
-  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; spawn a fresh worker from its final note/);
+  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; VS will continue the work itself if it ends with CONTINUE:/);
   const m = metrics(home).filter((e) => /worker-context/.test(e.text));
   assert.equal(m.length, 1);
   assert.match(m[0].text, /worker-context soft rn-w 151k/);
@@ -707,7 +707,7 @@ test("idea-1069: running worker crossing 120k gets one WIP nudge (steer-only, no
   assert.deepEqual(to(r, "rn-w").map((s) => s.text), [WORKER_WIP_NUDGE, WORKER_WRAP_NUDGE]);
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
   assert.equal(leadMsgs.length, 1, "lead ping still works at soft threshold");
-  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; spawn a fresh worker from its final note/);
+  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; VS will continue the work itself if it ends with CONTINUE:/);
 });
 
 test("idea-1069: WIP threshold is configurable via teams.json (team overrides top-level)", async () => {
