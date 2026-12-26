@@ -15,6 +15,9 @@ export const MAX_QUEUED_SCANS = 4;
 const BLOCKED_SEGMENTS = new Set([".git", ".trash", ".registry", "node_modules"]);
 // Explicit short list of regenerated folders skipped without marking the scan incomplete.
 const SKIP_MATCH_DIRS = new Set([".git", ".godot", ".import", "node_modules"]);
+// Exported game packs (.pck anywhere) and root-level build output folders are never proof of source use.
+const SKIP_EXPORT_EXTS = new Set([".pck"]);
+const SKIP_BUILD_DIRS = new Set(["build", "dist", "export"]);
 const BINARY_RESOURCE_EXTS = new Set([".scn", ".res"]);
 const RSCC_MAGIC = Buffer.from("RSCC", "ascii");
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -452,6 +455,10 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
         if (lower === "node_modules") recordSkipped?.(childRel);
         continue;
       }
+      if (rel === "" && SKIP_BUILD_DIRS.has(lower) && entry.isDirectory()) {
+        recordSkipped?.(childRel);
+        continue;
+      }
       const childAbs = join(absDir, name);
       if (entry.isSymbolicLink()) {
         checkSymlinkEntry(childAbs, rel, lower);
@@ -631,6 +638,12 @@ function usageRgArgs(literal) {
   for (const dir of SKIP_MATCH_DIRS) {
     args.push("--glob", `!${dir}`, "--glob", `!${dir}/**`);
   }
+  for (const ext of SKIP_EXPORT_EXTS) {
+    args.push("--iglob", `!*${ext}`, "--iglob", `!**/*${ext}`);
+  }
+  for (const dir of SKIP_BUILD_DIRS) {
+    args.push("--iglob", `!/${dir}/**`);
+  }
   args.push("-e", literal, "--", ".");
   return args;
 }
@@ -740,6 +753,8 @@ async function runLiteralSearch(cwd, literal, {
           text: true,
           excludeDirs: [...SKIP_MATCH_DIRS],
         }),
+        ...[...SKIP_EXPORT_EXTS].flatMap((ext) => [`:(exclude,icase)*${ext}`, `:(exclude,icase,glob)**/*${ext}`]),
+        ...[...SKIP_BUILD_DIRS].map((dir) => `:(exclude,top,icase)${dir}/**`),
       ];
 
   return new Promise((done) => {
@@ -991,8 +1006,10 @@ export function classifyFileRole(relPath) {
 
 function isSkippedMatchFile(file, relPath) {
   if (!file || file === relPath || file === `${relPath}.import` || file === `${relPath}.uid`) return true;
-  if (file.endsWith(".import")) return true;
+  const lower = file.toLowerCase();
+  if (lower.endsWith(".import") || SKIP_EXPORT_EXTS.has(posix.extname(lower))) return true;
   const segs = file.split("/");
+  if (segs.length > 1 && SKIP_BUILD_DIRS.has(segs[0].toLowerCase())) return true;
   return segs.some((s) => SKIP_MATCH_DIRS.has(s.toLowerCase()));
 }
 
@@ -1216,6 +1233,47 @@ function findOpeningQuote(lineText, idx) {
   return null;
 }
 
+const PREFIX_CHECK_BEFORE_RE = /(?:\?\.|\.)(?:begins_with|starts_with|startsWith|StartsWith|startswith|ends_with|endsWith|EndsWith|endswith|includes|contains|Contains|indexOf|IndexOf|lastIndexOf|LastIndexOf|find|rfind|findn|rfindn|match|matchn|trim_prefix|strip_prefix|removeprefix)\s*\(\s*$/;
+const EQUALITY_CHECK_BEFORE_RE = /(?:===?|!==?)\s*$/;
+const GUARD_CHECK_AFTER_RE = /^\s*(?:(?:not\s+)?in\b|===?|!==?)/;
+
+function findClosingQuote(lineText, open, startIdx) {
+  const openEscaped = open.index > 0 && lineText[open.index - 1] === "\\";
+  for (let j = startIdx; j < lineText.length; j++) {
+    const ch = lineText[j];
+    if (ch === "\n" || ch === "\r") return -1;
+    if (openEscaped) {
+      if (ch === open.quote && lineText[j - 1] === "\\") return j;
+      continue;
+    }
+    if (ch === "\\") {
+      j++;
+      continue;
+    }
+    if (ch === open.quote) return j;
+  }
+  return -1;
+}
+
+/**
+ * True when the quoted folder occurrence at `idx` is used purely in a string/path prefix,
+ * substring, membership, or equality guard check (e.g. `path.begins_with("res://assets/")`,
+ * `path.startsWith("assets/")`, `path.trim_prefix("res://assets/")`, `"res://assets/" in path`,
+ * `path === "assets/"`) rather than a dynamic load or directory traversal.
+ */
+function isPrefixOrGuardCheck(lineText, idx, afterFolderIdx) {
+  const open = findOpeningQuote(lineText, idx);
+  if (!open) return false;
+  const beforeOpen = lineText.slice(Math.max(0, open.index - 64), open.index);
+  if (PREFIX_CHECK_BEFORE_RE.test(beforeOpen) || EQUALITY_CHECK_BEFORE_RE.test(beforeOpen)) {
+    return true;
+  }
+  const closeIdx = findClosingQuote(lineText, open, afterFolderIdx);
+  if (closeIdx < 0) return false;
+  const afterClose = lineText.slice(closeIdx + 1, closeIdx + 24);
+  return GUARD_CHECK_AFTER_RE.test(afterClose);
+}
+
 /**
  * True when text after `folder/` on the same line represents a dynamic/partial filename load:
  * immediately a delimiter/template/wildcard marker, OR up to the closing quote contains `%`/`{`,
@@ -1228,28 +1286,8 @@ function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase) {
 
   const open = findOpeningQuote(lineText, idx);
   if (!open) return false;
-  const openEscaped = open.index > 0 && lineText[open.index - 1] === "\\";
 
-  let closeIdx = -1;
-  for (let j = afterSlashIdx; j < lineText.length; j++) {
-    const ch = lineText[j];
-    if (ch === "\n" || ch === "\r") break;
-    if (openEscaped) {
-      if (ch === open.quote && lineText[j - 1] === "\\") {
-        closeIdx = j;
-        break;
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      j++;
-      continue;
-    }
-    if (ch === open.quote) {
-      closeIdx = j;
-      break;
-    }
-  }
+  const closeIdx = findClosingQuote(lineText, open, afterSlashIdx);
   if (closeIdx < 0) return false;
 
   const rest = lineText.slice(afterSlashIdx, closeIdx);
@@ -1297,6 +1335,7 @@ function findRelativeFolderMatch(lineText, folder, targetBase, matchFile, target
     const prefix = extractRelativePrefix(lineText, idx);
     if (!prefix) continue;
     if (lineText[idx + folder.length] !== "/") continue;
+    if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1)) continue;
     if (!isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) continue;
     const resolved = posix.normalize(dirPrefix ? posix.join(dirPrefix, `${prefix}${folder}`) : `${prefix}${folder}`);
     if (matchFile && targetAncestors && !targetAncestors.has(resolved)) continue;
@@ -1331,12 +1370,27 @@ function lineMentionsFolder(
     const after = lineText[idx + folder.length];
     if (quotedPathStart) {
       if (!hasValidQuotedPathStart(lineText, idx)) continue;
-      if (after === "/" && isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) return true;
+      if (
+        after === "/" &&
+        !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1) &&
+        isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)
+      ) {
+        return true;
+      }
       continue;
     }
     if (!hasValidFolderPrefix(lineText, idx, isResPath)) continue;
-    if (isBoundaryAfter(after)) return true;
-    if (after === "/" && isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) return true;
+    if (isBoundaryAfter(after)) {
+      if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length)) continue;
+      return true;
+    }
+    if (
+      after === "/" &&
+      !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1) &&
+      isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)
+    ) {
+      return true;
+    }
   }
   return false;
 }

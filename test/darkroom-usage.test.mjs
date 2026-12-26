@@ -1516,3 +1516,180 @@ test("Round 4 L1: URL-encoded asset filenames match direct references with path 
     );
   }
 });
+
+test("exported game packs (*.pck) and root build/dist/export dirs are ignored without hiding nested source dirs", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Orphan image referenced only in build/*.pck, dist/*.pck, export/*.pck, nested *.PCK, and root build/dist/export outputs
+    const cwd = mkdtempSync(join(temp, `pck-ignore-${engineMode.label}-`));
+    put(join(cwd, "project.godot"), "[application]\n");
+    put(join(cwd, "art", "orphan.png"));
+    put(join(cwd, "build", "game.pck"), Buffer.concat([Buffer.from("GDPC\x02\x00\x00\x00"), Buffer.from("res://art/orphan.png\n")]));
+    put(join(cwd, "build", "game.js"), 'const img = "res://art/orphan.png";\n');
+    put(join(cwd, "dist", "app.pck"), "res://art/orphan.png\n");
+    put(join(cwd, "dist", "bundle.js"), 'const img = "res://art/orphan.png";\n');
+    put(join(cwd, "export", "demo.pck"), "res://art/orphan.png\n");
+    put(join(cwd, "export", "index.html"), '<img src="art/orphan.png" />\n');
+    put(join(cwd, "release.PCK"), "res://art/orphan.png\n");
+    put(join(cwd, "sub", "archive.pck"), "res://art/orphan.png\n");
+
+    const rIgnored = await scanDarkroomUsage(cwd, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(rIgnored.ok, true);
+    assert.equal(rIgnored.state, "none-found", `${engineMode.label}: ${JSON.stringify(rIgnored)}`);
+    assert.equal(rIgnored.unused, true, engineMode.label);
+    assert.equal(rIgnored.inGame, "no", engineMode.label);
+    assert.equal(rIgnored.incomplete, false, engineMode.label);
+    assert.deepEqual(rIgnored.usedBy, [], engineMode.label);
+    assert.deepEqual(rIgnored.possibleUses, [], engineMode.label);
+    assert.deepEqual(rIgnored.skipped, ["build", "dist", "export"], engineMode.label);
+
+    // 2. Nested source dirs named build/export and root build.mjs must still be scanned.
+    const cwdSrc = mkdtempSync(join(temp, `pck-src-${engineMode.label}-`));
+    put(join(cwdSrc, "project.godot"), "[application]\n");
+    put(join(cwdSrc, "art", "real.png"));
+    put(join(cwdSrc, "src", "export", "helper.ts"), 'import real from "../../art/real.png";\n');
+    put(join(cwdSrc, "scenes", "build", "tower.tscn"), '[ext_resource type="Texture2D" path="res://art/real.png" id="1"]\n');
+    put(join(cwdSrc, "build.mjs"), 'export const icon = "art/real.png";\n');
+    put(join(cwdSrc, "build", "stale.pck"), "res://art/real.png\n");
+
+    const rSrc = await scanDarkroomUsage(cwdSrc, "art/real.png", { rg: engineMode.rg });
+    assert.equal(rSrc.ok, true);
+    assert.equal(rSrc.state, "used", `${engineMode.label}: ${JSON.stringify(rSrc)}`);
+    assert.equal(rSrc.inGame, "yes", engineMode.label);
+    assert.deepEqual(
+      rSrc.usedBy.map((u) => u.file),
+      ["build.mjs", "scenes/build/tower.tscn", "src/export/helper.ts"],
+      engineMode.label,
+    );
+
+    // 3. Stale build/game.pck mentioning a data file must not mark an unread data file as game-used.
+    const cwdData = mkdtempSync(join(temp, `pck-data-${engineMode.label}-`));
+    put(join(cwdData, "art", "item.png"));
+    put(join(cwdData, "data", "items.json"), '{"icon":"art/item.png"}\n');
+    put(join(cwdData, "build", "game.pck"), "data/items.json\n");
+    put(join(cwdData, "dist", "bundle.js"), "data/items.json\n");
+
+    const rData = await scanDarkroomUsage(cwdData, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rData.ok, true);
+    assert.equal(rData.state, "used", engineMode.label);
+    assert.equal(rData.inGame, "no", `${engineMode.label}: ${JSON.stringify(rData)}`);
+    assert.deepEqual(rData.usedBy.map((u) => [u.file, u.kind]), [["data/items.json", "listed"]]);
+
+    // 4. Symlink named "build" at root still fails closed as incomplete/unsure (not skipped).
+    const cwdSym = mkdtempSync(join(temp, `pck-sym-${engineMode.label}-`));
+    const outside = mkdtempSync(join(temp, `pck-sym-out-${engineMode.label}-`));
+    put(join(cwdSym, "art", "hero.png"));
+    symlinkSync(outside, join(cwdSym, "build"), "dir");
+
+    const rSym = await scanDarkroomUsage(cwdSym, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rSym.ok, true);
+    assert.equal(rSym.state, "incomplete", engineMode.label);
+    assert.equal(rSym.unused, false, engineMode.label);
+    assert.ok(rSym.incompleteReasons.includes("symlink-dir"), `${engineMode.label}: ${JSON.stringify(rSym.incompleteReasons)}`);
+  }
+});
+
+test("prefix and guard checks do not mark folders unsure, while real dynamic folder loads still do", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Mere string/path prefix, substring, membership, and equality checks -> none-found / unused:true
+    const cwdGuards = mkdtempSync(join(temp, `prefix-guards-${engineMode.label}-`));
+    put(join(cwdGuards, "project.godot"), "[application]\n");
+    put(join(cwdGuards, "assets", "icons", "sword.png"));
+    put(join(cwdGuards, "scripts", "validate.gd"), [
+      "extends Node",
+      "func is_allowed(path: String) -> bool:",
+      '\tif not path.begins_with("res://assets/icons/"):',
+      "\t\treturn false",
+      '\tif path.begins_with("res://assets/"):',
+      "\t\treturn true",
+      '\tif path.begins_with("res://assets/" + sub):',
+      "\t\treturn true",
+      '\tif path.to_lower().begins_with("res://assets/icons"):',
+      "\t\treturn true",
+      '\tif "res://assets/icons/" in path or "res://assets/" not in path:',
+      "\t\treturn false",
+      '\tif path.contains("res://assets/icons/") or path.find("res://assets/") == 0:',
+      "\t\treturn true",
+      '\tif path.match("res://assets/icons/*"):',
+      "\t\treturn true",
+      '\tvar rel = path.trim_prefix("res://assets/icons/")',
+      '\treturn rel != "" and path == "res://assets/icons/"',
+    ].join("\n") + "\n");
+    put(join(cwdGuards, "src", "validate.ts"), [
+      "export function check(p: string, sub: string) {",
+      '  if (!p.startsWith("assets/")) return false;',
+      '  if (!p.startsWith("assets/icons/")) return false;',
+      '  if (!p.startsWith("/assets/icons/")) return false;',
+      '  if (!p.startsWith("./assets/icons/")) return false;',
+      '  if (!p?.startsWith("assets/" + sub)) return false;',
+      "  if (p.startsWith(`assets/${sub}/`)) return false;",
+      '  if (p.includes("assets/icons/") || p.indexOf("assets/") === 0) return true;',
+      '  if (p === "assets/icons/" || "assets/icons/" !== p) return true;',
+      '  if (p.slice(0, 7) === "assets/") return true;',
+      "  return false;",
+      "}",
+    ].join("\n") + "\n");
+    put(join(cwdGuards, "src", "Check.cs"), 'bool Ok(string p) => p.StartsWith("res://assets/icons/", StringComparison.Ordinal) || p.Contains("res://assets/");\n');
+
+    const rGuards = await scanDarkroomUsage(cwdGuards, "assets/icons/sword.png", { rg: engineMode.rg });
+    assert.equal(rGuards.ok, true);
+    assert.equal(rGuards.state, "none-found", `${engineMode.label}: ${JSON.stringify(rGuards.possibleUses)}`);
+    assert.equal(rGuards.unused, true, engineMode.label);
+    assert.equal(rGuards.inGame, "no", engineMode.label);
+    assert.equal(rGuards.incomplete, false, engineMode.label);
+    assert.deepEqual(rGuards.possibleUses, [], engineMode.label);
+
+    // Also verify relative ./assets/icons/ prefix check on src/assets/icons/sword.png
+    const cwdRelGuard = mkdtempSync(join(temp, `prefix-rel-${engineMode.label}-`));
+    put(join(cwdRelGuard, "src", "assets", "icons", "sword.png"));
+    put(join(cwdRelGuard, "src", "guard.ts"), 'export const isIcon = (p: string) => p.startsWith("./assets/icons/");\n');
+    const rRelGuard = await scanDarkroomUsage(cwdRelGuard, "src/assets/icons/sword.png", { rg: engineMode.rg });
+    assert.equal(rRelGuard.ok, true);
+    assert.equal(rRelGuard.state, "none-found", `${engineMode.label}: ${JSON.stringify(rRelGuard.possibleUses)}`);
+    assert.equal(rRelGuard.unused, true, engineMode.label);
+    assert.equal(rRelGuard.inGame, "no", engineMode.label);
+
+    // 2. Same line containing BOTH a prefix check AND a real load MUST still report maybe/unsure
+    const cwdBoth = mkdtempSync(join(temp, `prefix-and-load-${engineMode.label}-`));
+    put(join(cwdBoth, "project.godot"), "[application]\n");
+    put(join(cwdBoth, "assets", "icons", "sword.png"));
+    put(join(cwdBoth, "scripts", "both.gd"), 'if path.begins_with("res://assets/") and load("res://assets/icons/" + id + ".png") != null: pass\n');
+    const rBoth = await scanDarkroomUsage(cwdBoth, "assets/icons/sword.png", { rg: engineMode.rg });
+    assert.equal(rBoth.ok, true);
+    assert.equal(rBoth.state, "maybe", `${engineMode.label}: ${JSON.stringify(rBoth)}`);
+    assert.equal(rBoth.inGame, "unsure", engineMode.label);
+    assert.equal(rBoth.unused, false, engineMode.label);
+
+    // 3. Genuine dynamic folder loads STILL mark images maybe/unsure
+    const loadCases = [
+      { label: "DirAccess.open", asset: "assets/icons/sword.png", file: "scripts/dir.gd", code: 'var d = DirAccess.open("res://assets/icons")\n' },
+      { label: "DirAccess.get_files_at", asset: "assets/icons/sword.png", file: "scripts/dir.gd", code: 'var files = DirAccess.get_files_at("res://assets/icons/")\n' },
+      { label: "dynamic load concat", asset: "assets/icons/sword.png", file: "scripts/load.gd", code: 'var t = load("res://assets/icons/" + id + ".png")\n' },
+      { label: "load result checked with begins_with", asset: "assets/icons/sword.png", file: "scripts/load.gd", code: 'if str(load("res://assets/icons/" + id)).begins_with("x"): pass\n' },
+      { label: "import.meta.glob", asset: "src/assets/icons/sword.png", file: "src/main.ts", code: 'const icons = import.meta.glob("./assets/icons/*.png");\n' },
+      { label: "ResourceLoader.load", asset: "assets/icons/sword.png", file: "scripts/load.gd", code: 'var r = ResourceLoader.load("res://assets/icons/%s.png" % id)\n' },
+      { label: "dir constant", asset: "assets/icons/sword.png", file: "scripts/const.gd", code: 'const ICON_DIR = "res://assets/icons/"\n' },
+      { label: "membership check then load", asset: "assets/icons/sword.png", file: "scripts/both.gd", code: 'if "res://assets/" in path: return load("res://assets/icons/" + id + ".png")\n' },
+    ];
+    for (const c of loadCases) {
+      const cwdLoad = mkdtempSync(join(temp, `real-load-${engineMode.label}-`));
+      put(join(cwdLoad, "project.godot"), "[application]\n");
+      put(join(cwdLoad, c.asset));
+      put(join(cwdLoad, c.file), c.code);
+      const rLoad = await scanDarkroomUsage(cwdLoad, c.asset, { rg: engineMode.rg });
+      assert.equal(rLoad.ok, true);
+      assert.equal(rLoad.state, "maybe", `${engineMode.label} [${c.label}]: ${JSON.stringify(rLoad)}`);
+      assert.equal(rLoad.inGame, "unsure", `${engineMode.label} [${c.label}]`);
+      assert.equal(rLoad.unused, false, `${engineMode.label} [${c.label}]`);
+      assert.equal(rLoad.incomplete, false, `${engineMode.label} [${c.label}]`);
+      assert.ok(rLoad.possibleUses.length >= 1, `${engineMode.label} [${c.label}]`);
+    }
+  }
+});
