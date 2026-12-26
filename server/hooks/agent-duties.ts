@@ -169,6 +169,7 @@ import {
 } from "../provider-registry.mjs";
 import { pairReviewWriters } from "../review-rule.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
+import { reviewWaiverAction } from "../owner-action-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
@@ -2730,6 +2731,24 @@ function log(message: string) {
 
 const loggedLegacyWaiverFiles = new Set<string>();
 
+const shellSingleQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+
+function formatTierAWaiverHint({ team, lane, branch }: { team?: string; lane?: string; branch?: string }): string {
+  const t = String(team ?? "").trim();
+  const l = String(lane ?? "").trim();
+  const b = String(branch ?? "").trim();
+  if (!t || !l || !b) return "";
+  let args: { team: string; lane: string; branch: string; reason: string };
+  try {
+    const validated = reviewWaiverAction.validateArgs({ team: t, lane: l, branch: b, reason: "<why>" });
+    args = { team: validated.team, lane: validated.lane, branch: validated.branch, reason: validated.reason };
+  } catch {
+    return "";
+  }
+  const ask = `Waive Tier A cross-family review for ${b}`;
+  return `To ask the owner from chat, run: vs log needs-you ${shellSingleQuote(ask)} --kind action --verb review-waiver --args ${shellSingleQuote(JSON.stringify(args))}`;
+}
+
 export function createPlugin(overrides: Partial<Deps> = {}) {
   const deps: Deps = { ...DEFAULT_DEPS, ...overrides };
   // idea-2821: the daemon compare-and-clear pairs with the daemon setLabels only. A host that brings its own label writer
@@ -3712,6 +3731,28 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
+        const tierAWaiverHint = () => {
+          if (!needsIndependent || waiver || !risk?.elevated || !risk.tip || !risk.base || !risk.branch) return "";
+          if (reqLabels["vs.scheduler-attempt"]) return "";
+          const team = String(reqLabels.team ?? "").trim();
+          const lane = String(reqLabels.lane ?? "").trim();
+          if (!team || !lane) return "";
+          if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return "";
+          if (env?.VS_PROMISE_REF && reqLabels["vs.promise-ref"] !== undefined && reqLabels["vs.promise-ref"] !== env.VS_PROMISE_REF) return "";
+          const uxReviewForHint = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
+            [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
+              .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
+          if (!uxReviewForHint && !isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) return "";
+          if ([reqLabels.branch, reqLabels.unit].some(name => name && String(name).replace(/^origin\//, "") !== risk.branch)) return "";
+          for (const key of REVIEW_RANGE_LABEL_KEYS) {
+            if (!reqLabels[key]) continue;
+            const [, end, ...extra] = String(reqLabels[key]).split("..");
+            if (extra.length) return "";
+            if (end !== undefined && end !== "HEAD" && end !== risk.branch &&
+                !(/^[0-9a-f]{7,64}$/.test(end) && risk.tip.startsWith(end))) return "";
+          }
+          return formatTierAWaiverHint({ team, lane, branch: risk.branch });
+        };
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
@@ -4024,7 +4065,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               for (const pm of formatPromiseScopeMetrics(promiseContext, waits.writer)) {
                 logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
               }
-              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+              const waiverHint = waits.kind !== "unknown" && Array.isArray(waits.writer) && waits.writer.length > 0 ? tierAWaiverHint() : "";
+              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
@@ -4379,7 +4421,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
-            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            const waiverHint = onWriter && !legacyReviewHardCapped && !ownOver ? tierAWaiverHint() : "";
+            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
         }
 
@@ -5333,8 +5376,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
+            const waiverHint = finalFam && !finalMaybeWriter.length && onWriter && !waiver ? tierAWaiverHint() : "";
             throw Object.assign(
-              new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}`),
+              new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}${waiverHint ? `\n${waiverHint}` : ""}`),
               { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
             );
           }

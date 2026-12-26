@@ -3260,3 +3260,139 @@ test("3427: a Claude run corroborated by its own credit is cross-resolved; credi
   evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>\nCo-Authored-By: Gemini <bot@x>"], EV_T0 + 30 * EV_MIN);
   assert.equal((await run(claudeRun)).crossUnresolved, true, "a credit naming another family is not corroborated");
 }));
+
+test("idea-3606 step 4: Tier A writer-family refusal prints a shell-safe review-waiver card hint accepted by the real card route, and omits it when a waiver cannot help", withEnv(async env => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const http = await import("node:http");
+  const { fileURLToPath } = await import("node:url");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+  const { getLocalToken } = await import("../server/auth.mjs");
+  const { createReviewWaivers } = await import("../server/review-waiver.mjs");
+  const { repo, agents } = evFixture(env);
+  const oddBranch = "feat/odd.name-1_2";
+  evGit(repo, ["checkout", "-q", "-b", oddBranch]);
+  // Give the writer fixture a run stamped on oddBranch so writer families resolve cleanly.
+  const oddAgents = agents.map(a => a.labels?.branch === EV_UNIT ? { ...a, labels: { ...a.labels, branch: oddBranch } } : a);
+  const scope = { team: "vibesquad", lane: "vibesquad" };
+  writeFileSync(
+    join(env.vsHome, "teams.json"),
+    JSON.stringify({ teams: [{ id: scope.team, name: "VibeSquad", lanes: [{ id: scope.lane, paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+    "utf8",
+  );
+  const caller = { ...scope, kind: "agent", role: "lead", id: "rn-lead-hint" };
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  const hintLineRe = /To ask the owner from chat, run: (vs log needs-you .+)$/;
+  try {
+    await h.attachPaseo(oddAgents);
+    const spawn = (extra = {}, envExtra = {}, title = "Review") => waiverDispatch(
+      ctx => h.before({ ...ctx, reviewCaller: async () => caller }),
+      {
+        config: { title, cwd: repo, provider: "claude" },
+        prompt: "review this diff",
+        labels: LABELS(title, { stakes: "tierA-security", stakesReason: "Auth check", "vs.profile-derived": "provider", ...extra }),
+        env: envExtra,
+      },
+    );
+
+    let err;
+    try {
+      await spawn();
+      assert.fail("expected Tier A refusal");
+    } catch (e) {
+      err = e;
+    }
+    assert.equal(err.code, "REVIEW_WAITS_WRITER_FAMILY");
+    const m = hintLineRe.exec(err.message);
+    assert.ok(m, `expected one-line waiver hint in refusal, got:\n${err.message}`);
+    assert.equal(err.message.split("\n").at(-1), m[0], "hint must be the last line of the refusal");
+    const cmd = m[1];
+    assert.match(cmd, /--kind action --verb review-waiver --args '/);
+
+    // Execute the exact printed command against a real middleware server and verify preview accepts it.
+    const waiverBook = createReviewWaivers({
+      laneExists: (t, l) => t === scope.team && l === scope.lane,
+      appendLog: (teamId, { lane: laneId, ...entry }) => appendVsLogEntry({ teamId, laneId, ...entry }, { homeDir: env.vsHome }),
+    });
+    const api = createVibesquadMiddleware(env.vsHome, {
+      backend: {
+        listAgents: async () => [{ id: caller.id, labels: { team: scope.team, lane: scope.lane, role: caller.role } }],
+        hookHost: async () => ({
+          listReviewWaivers: waiverBook.list,
+          grantReviewWaiver: waiverBook.grant,
+          revokeReviewWaivers: waiverBook.revoke,
+        }),
+      },
+      verifyAgent: async ({ id, token }) => (id === caller.id && token === "good" ? caller : null),
+    });
+    const server = http.createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = server.address().port;
+      const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+      const { stdout } = await promisify(execFile)(
+        "bash",
+        ["-c", cmd.replace(/^vs /, `node "${cli}" `)],
+        {
+          cwd: repo,
+          env: {
+            ...process.env,
+            VIBESQUAD_HOME: env.vsHome,
+            VIBESQUAD_PORT: String(port),
+            VS_AGENT_ID: caller.id,
+            VS_AGENT_TOKEN: "good",
+            VS_TEAM: scope.team,
+            VS_LANE: scope.lane,
+            VS_ROLE: caller.role,
+          },
+        },
+      );
+      const logged = JSON.parse(stdout);
+      assert.match(logged.decisionId, /^ny-/);
+      assert.equal(logged.kind, "action");
+      assert.deepEqual(logged.action, {
+        verb: "review-waiver",
+        args: { team: scope.team, lane: scope.lane, branch: oddBranch, reason: "<why>", expiresInMs: 24 * 3_600_000 },
+      });
+      const previewRes = await fetch(`http://127.0.0.1:${port}/__vibesquad/owner-actions/preview?cardId=${logged.decisionId}`, {
+        headers: { "x-vibesquad-token": getLocalToken() },
+      });
+      assert.equal(previewRes.status, 200);
+      const { preview } = await previewRes.json();
+      assert.equal(preview.verb, "review-waiver");
+      assert.equal(preview.maxUses, 1);
+      assert.equal(preview.expiresAfterMs, 24 * 3_600_000);
+      assert.deepEqual(preview.targets, [{
+        team: scope.team, lane: scope.lane, branch: oddBranch, reason: "<why>",
+        expiresInMs: 24 * 3_600_000, scope: "branch", maxUses: 1,
+      }]);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+
+    // No hint when a waiver could not help.
+    for (const [label, extra, envExtra] of [
+      ["mismatched unit", { unit: "other" }, {}],
+      ["mismatched reviewRange", { reviewRange: "master..other" }, {}],
+      ["mismatched env.VS_LANE", {}, { VS_LANE: "other" }],
+      ["scheduler attempt", { "vs.scheduler-attempt": "1" }, {}],
+      ["unknown writer family", { "vs.writer-family": "mistral" }, {}],
+    ]) {
+      await assert.rejects(
+        () => spawn(extra, envExtra),
+        (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && !hintLineRe.test(e.message),
+        `${label}: expected no waiver hint`,
+      );
+    }
+
+    // No hint when the branch name is too long for review-waiver's 240-char decision line.
+    const longBranch = "feat/" + "x".repeat(230);
+    evGit(repo, ["checkout", "-q", "-b", longBranch]);
+    await h.attachPaseo(agents.map(a => a.labels?.branch === EV_UNIT ? { ...a, labels: { ...a.labels, branch: longBranch } } : a));
+    await assert.rejects(
+      () => spawn(),
+      (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && !hintLineRe.test(e.message),
+      "overlong branch: expected no waiver hint",
+    );
+  } finally { h.stop?.(); }
+}));
