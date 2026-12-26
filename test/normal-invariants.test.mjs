@@ -15,7 +15,6 @@ import os from "node:os";
 import * as E from "../scripts/ui-overlap/env.mjs";
 
 const OUT = path.join(os.tmpdir(), "normal-invariants");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tid = (id) => `[data-testid="${id}"]`;
 
 // The demo cast has one registered project (VibeSquad); register a second so cross-project invariants (2, 4, 5) mean something.
@@ -194,6 +193,12 @@ const titleCount = () => page.evaluate(() => Number(/^\((\d+)\+?\)/.exec(documen
 const decideTotal = () => readCount(page.getByTestId("one-decide-count"));
 const stationCount = () => readCount(station().getByTestId("boring-decisions-nav-count"));
 const waitingCount = async () => (await waitingSection().count()) ? readCount(page.getByTestId("decide-waiting-in-chat-count")) : 0;
+const waitForWaitingAbove = (prev) => page.waitForFunction((n) => {
+  const el = document.querySelector('[data-testid="decide-waiting-in-chat-count"]');
+  const m = el && /\d+/.exec(el.textContent || "");
+  return !!m && Number(m[0]) > n;
+}, prev);
+const settleFrames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 const stoppedCount = async () => {
   if (!(await stoppedFold().count())) return 0;
   return readCount(stoppedFold().locator(".boring-decision-stopped-summary"));
@@ -339,7 +344,7 @@ test("1b. Decide total, top tab and title stay equal across the stall threshold 
   assert.ok(t0.waiting > 0);
   assert.equal(t0.waitingRows, t0.waiting);
   await page.clock.fastForward(66 * 60_000);
-  await sleep(600);
+  await waitForWaitingAbove(t0.waiting);
   const t1 = await read();
   assert.equal(t1.decide, t0.decide, `stalls never change Decide total: ${JSON.stringify([t0, t1])}`);
   assert.equal(t1.station, t1.decide);
@@ -363,7 +368,7 @@ test("1c. Counts stay synced at off-tick offsets across the stall line (one shar
   };
   for (const ms of [9 * 60_000 + 45_000, 30_000, 10_000 + 15_000]) {
     await page.clock.fastForward(ms);
-    await sleep(400);
+    await settleFrames();
     const t = await read();
     assert.equal(t.station, t.decide, `after +${ms}ms: ${JSON.stringify(t)}`);
     assert.equal(t.title, t.decide, `after +${ms}ms: ${JSON.stringify(t)}`);
@@ -421,8 +426,10 @@ test("2b. Trinity, Desk workers and lane badges sum to each project's Waiting in
 test("2c. Project badge breakdown still holds after the stall threshold (R8-6)", { timeout: TEST_MS }, guard("inv2c", async () => {
   await loadClocked();
   const before = await checkProjectBadgeBreakdown();
+  await openDecide();
+  const beforeWaiting = await waitingCount();
   await page.clock.fastForward(66 * 60_000);
-  await sleep(600);
+  await waitForWaitingAbove(beforeWaiting);
   const after = await checkProjectBadgeBreakdown();
   assert.ok(after[PROJECT_NAME.vibesquad] > before[PROJECT_NAME.vibesquad],
     `vibesquad stalled agents join both project badges and Decide Waiting in chat: ${JSON.stringify([before, after])}`);
@@ -578,8 +585,9 @@ test("9. Decide and Waiting in chat counts stay stable when opening and closing 
   assert.ok(titles.some(title => title.startsWith("Mechanical - rename sweep")), JSON.stringify(titles));
   assert.ok(!titles.some(title => title.startsWith("Art Director")), JSON.stringify(titles));
   await pass("t0");
+  const t0Waiting = await waitingCount();
   await page.clock.fastForward(66 * 60_000);
-  await sleep(600);
+  await waitForWaitingAbove(t0Waiting);
   await pass("+66m");
 }));
 
