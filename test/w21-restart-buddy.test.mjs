@@ -512,3 +512,56 @@ test("L1: free-text reason containing cause= or role=lead cannot spoof buddyRest
   assert.equal(spikeNew.causes.cli_restart, 1);
   assert.equal(spikeNew.causes.restart_drain, undefined);
 });
+
+test("L3: holdoff leads and withdrawn auto-drains respect per-wave cap, update autoDrainWaveAt, and drain on later waves", () => {
+  const leads = Array.from({ length: 12 }, (_, i) => makeLead(i + 1));
+  const heldBusy = {
+    byLead: Object.fromEntries(leads.map((l) => [l.leadId, [{ agentId: `w-${l.leadId}`, work: [{ pid: 200, cmd: "npm test" }] }]])),
+    unresolved: [],
+    gone: [],
+  };
+  const verdictsBusy = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: false }]));
+
+  // Case A: 12 leads start in holdoff (unprobedOnly), then probe reports real work on tick 2.
+  const reqHold = makeReq();
+  const verdictsUnprobed = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: true }]));
+  const h1 = stepRequest(reqHold, { now: T0, leads, held: heldBusy, verdicts: verdictsUnprobed, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h1.filter((a) => a.kind === "ask").length, 0);
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.holdoff).length, 12);
+  assert.equal(reqHold.autoDrainWaveAt, undefined);
+
+  const h2 = stepRequest(reqHold, { now: T0 + 1_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h2.filter((a) => a.kind === "ask").length, 5, "holdoff leads must respect wave cap");
+  assert.equal(reqHold.autoDrainWaveAt, iso(T0 + 1_000), "holdoff asks must update autoDrainWaveAt");
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.askDeferred).length, 7);
+
+  // Inside stagger window -> 0 asks.
+  const h3 = stepRequest(reqHold, { now: T0 + 5_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h3.filter((a) => a.kind === "ask").length, 0);
+
+  // Next two open waves ask the remaining 5 + 2 leads (no lead delayed for good).
+  const h4 = stepRequest(reqHold, { now: T0 + 16_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h4.filter((a) => a.kind === "ask").length, 5);
+  const h5 = stepRequest(reqHold, { now: T0 + 31_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h5.filter((a) => a.kind === "ask").length, 2);
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.askDeferred || a.holdoff).length, 0);
+
+  // Case B: 12 quiet auto-drained leads withdraw when their lanes gain real work (while another lead kept the request draining).
+  const reqWith = makeReq({
+    state: "draining",
+    drainingAt: iso(T0),
+    asked: Object.fromEntries(leads.map((l) => [l.leadId, { team: l.team, lane: l.lane, title: l.title, askedAt: iso(T0), quiet: true, auto: iso(T0) }])),
+    drained: Object.fromEntries(leads.map((l) => [l.leadId, iso(T0)])),
+  });
+  const w1 = stepRequest(reqWith, { now: T0 + 2_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w1.filter((a) => a.kind === "ask").length, 5, "withdrawn auto-drains must respect wave cap");
+  assert.equal(reqWith.autoDrainWaveAt, iso(T0 + 2_000), "withdrawn auto-drain asks must update autoDrainWaveAt");
+  assert.equal(Object.values(reqWith.asked).filter((a) => a.askDeferred).length, 7);
+
+  // Subsequent waves ask all remaining withdrawn leads.
+  const w2 = stepRequest(reqWith, { now: T0 + 17_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w2.filter((a) => a.kind === "ask").length, 5);
+  const w3 = stepRequest(reqWith, { now: T0 + 32_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w3.filter((a) => a.kind === "ask").length, 2);
+  assert.equal(Object.values(reqWith.asked).filter((a) => a.askDeferred).length, 0);
+});

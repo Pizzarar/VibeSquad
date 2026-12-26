@@ -880,6 +880,16 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         a.promptedAt = at;
         actions.push({ kind: "ask", leadId: l.leadId, text: requestAskText(req, l, req.held?.byLead?.[l.leadId], now) });
       };
+      const askOrDefer = (l, a) => {
+        if (waveOpen && waveAsks < cap) {
+          ask(l, a);
+          waveAsks++;
+        } else {
+          delete a.holdoff;
+          a.quiet = true;
+          a.askDeferred = at;
+        }
+      };
       const autoDrain = (l, a) => {
         delete a.holdoff;
         delete a.askDeferred;
@@ -901,12 +911,8 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           } else if (verdict?.unprobedOnly) {
             a.quiet = true;
             a.holdoff = at;
-          } else if (waveOpen && waveAsks < cap) {
-            ask(l, a);
-            waveAsks++;
           } else {
-            a.quiet = true;
-            a.askDeferred = at;
+            askOrDefer(l, a);
           }
           continue;
         }
@@ -919,8 +925,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
             delete req.drained[l.leadId];
             delete a.auto;
             event(req, at, `${leadName({ leadId: l.leadId, ...a })}: auto-drain withdrawn, the runner holds ${verdict.ids.join(", ")}`);
-            ask(l, a);
-            waveAsks++;
+            askOrDefer(l, a);
           }
           continue;
         }
@@ -940,8 +945,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         if (verdict?.ok) { autoDrain(l, a); continue; } // a prompted lead whose work finished is drained without a turn
         if (a.holdoff) {
           if (verdict?.unprobedOnly && now - Date.parse(a.holdoff) < UNPROBED_ASK_GRACE_MS) continue;
-          ask(l, a);
-          waveAsks++;
+          askOrDefer(l, a);
         }
       }
       if (waveOpen && waveAsks > 0) req.autoDrainWaveAt = at;
