@@ -2736,7 +2736,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           progress={liveProgress} rowStatusBucket={rowStatusBucket}
           onFocusChromeFoldChange={setReviewChromeFolded}
           suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
-          header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
+          header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} focusFolded={reviewChromeFolded} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
           renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
         {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} breaks={questBreaks} onSendToLane={sendBreakToLane} />}
         {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}

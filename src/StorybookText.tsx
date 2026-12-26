@@ -797,9 +797,10 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
         </div>
       )}
 
+      {header}
+
       {(!focusChromeFolded) && (
         <>
-          {header}
           <div className="sb-search">
             <input type="search" className="sb-search-input" data-testid="sb-text-search" placeholder="Search lines and entities: text, speaker, key, file" aria-label="Search text" value={query} onChange={(e) => setQuery(e.target.value)} />
             <span className="sb-search-n" data-testid="sb-text-n" role="status">{countSummary}</span>

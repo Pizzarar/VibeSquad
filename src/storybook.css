@@ -215,6 +215,7 @@ html[data-theme="light"] .sb-readonly-tag {
   .sb-refresh-icon { display: inline-block; }
   .sb-checked-row { display: block; margin: 6px 10px 0; }
   .sb-body { padding: 10px 10px 40px; }
+  .sb-body:has(.sb-focus) { padding-bottom: 10px; }
   .sb-notice, .sb-warn { margin-left: 10px; margin-right: 10px; }
   .sb-graph .mermaid-diagram-container { overflow: auto; -webkit-overflow-scrolling: touch; }
   .sb-graph .mermaid-diagram-container svg { max-width: none !important; } /* natural size, pan instead of shrink */

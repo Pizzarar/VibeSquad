@@ -552,7 +552,7 @@ export function AuthorAddLineForm({ defaultSpeaker = "", lockSpeaker = false, bu
 }
 
 /** Session bar: branch, pending count, Save this review, Put edits into the game files, optional Mark seen, last error. */
-export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean }) {
+export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = false }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean; focusFolded?: boolean }) {
   const [applyOpen, setApplyOpen] = useState(false);
   const [addLineOpen, setAddLineOpen] = useState(false);
   const applyOpenBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -609,8 +609,23 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
     return () => window.removeEventListener("keydown", onKey);
   }, [applyOpen, m.applyBusy, m.clearApplyPreview]);
 
+  const hasActivity = Boolean(
+    m.starting ||
+    m.state.exists ||
+    m.lastAuthor ||
+    m.authorError ||
+    m.authorStale ||
+    m.lastCommit ||
+    m.lastApply ||
+    m.error ||
+    m.state.autoCommitError ||
+    applyOpen ||
+    addLineOpen,
+  );
+  if (focusFolded && !hasActivity) return null;
+
   return (
-    <div className="sb-marksbar" data-testid="sb-marksbar" role="status">
+    <div className={`sb-marksbar${focusFolded ? " sb-marksbar-compact" : ""}`} data-testid="sb-marksbar" role="status">
       <span className="sb-marksbar-txt">
         {m.starting ? (
           <span className="sb-marksbar-starting" data-testid="sb-marksbar-starting" aria-busy="true">
@@ -620,7 +635,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
         ) : m.state.exists ? (
           <>
             <span className="sb-marksbar-full" title={m.state.branch ? `Kept in ${m.state.branch}` : undefined}>{n || m.state.pending ? `${n} line${n === 1 ? "" : "s"} marked, ${saved}` : "No lines marked yet. Press OK, Redo or Edit on a line to mark it."}</span>
-            <span className="sb-marksbar-short">{n || m.state.pending ? `${n} marked, ${saved}` : "No lines marked yet"}</span>
+            <span className="sb-marksbar-short" title={m.state.branch ? `Kept in ${m.state.branch}` : undefined}>{n || m.state.pending ? `${n} marked, ${saved}` : "Review copy active"}</span>
           </>
         ) : (
           <>
@@ -629,7 +644,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
           </>
         )}
       </span>
-      {m.state.exists && <button type="button" className="sb-btn sb-mbtn-commit" data-testid="sb-end-session" disabled={m.busy || m.applyBusy || !m.state.pending} title="Saves your marks together in the review copy (not sent anywhere)" onClick={() => void m.commit()}>Save this review</button>}
+      {m.state.exists && (!focusFolded || m.state.pending > 0) && <button type="button" className="sb-btn sb-mbtn-commit" data-testid="sb-end-session" disabled={m.busy || m.applyBusy || !m.state.pending} title="Saves your marks together in the review copy (not sent anywhere)" onClick={() => void m.commit()}>Save this review</button>}
       {m.state.exists && (
         <button
           ref={applyOpenBtnRef}
@@ -668,7 +683,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
           />
         </div>
       )}
-      <AuthorResultBanner m={m} match={(s) => !s || s === "marksbar"} />
+      <AuthorResultBanner m={m} match={(s) => focusFolded || !s || s === "marksbar"} />
       {m.lastCommit && <span className="sb-marksbar-ok" data-testid="sb-last-commit">{m.lastCommit}</span>}
       {m.lastCommit && canMarkSeen && onMarkSeen && (
         <button type="button" className="sb-mbtn sb-marksbar-seen" data-testid="sb-marksbar-seen" disabled={seenBusy} title="Record this snapshot as seen so future sessions show only what changed in the game" onClick={onMarkSeen}>

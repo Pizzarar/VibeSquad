@@ -573,15 +573,51 @@ test("phone 390px: C1-C10, 44px targets, live row refresh, focus, derived ID, sw
       return ids[0] === "broker_1" && ids[1] === "broker_2";
     });
 
-    // Review tab: add line + mark -> undo-unavailable note still works.
+    // Review tab opens in focus mode, yet the compact session bar stays visible without hunting behind "Filters & tabs".
     await page.getByRole("tab", { name: /^Review/ }).click();
-    await page.getByTestId("sb-marksbar").getByTestId("sb-author-add-line-toggle").click();
-    const revForm = page.getByTestId("sb-marksbar").getByTestId("sb-author-add-line-form");
+    await page.getByTestId("sb-focus-view").waitFor();
+    const phoneMarksBar = page.getByTestId("sb-marksbar");
+    await phoneMarksBar.waitFor();
+    assert.equal(await page.getByTestId("sb-focus-chrome-toggle").getAttribute("aria-expanded"), "false", "focus chrome stays folded");
+    assert.equal(await phoneMarksBar.getByTestId("sb-apply-open").isVisible(), true, "apply action stays visible in focus mode on phone");
+    await assertInViewport(phoneMarksBar.getByTestId("sb-apply-open"), "phone focus apply button");
+    const phoneFocusMetrics = await page.evaluate(() => {
+      const sc = document.querySelector(".sb-mock-tabs-scroll") ?? document.querySelector(".sb-root") ?? document.documentElement;
+      const body = document.querySelector(".sb-body") ?? sc;
+      const bar = document.querySelector('[data-testid="sb-marksbar"]');
+      const focusView = document.querySelector('[data-testid="sb-focus-view"]');
+      const el = document.querySelector('[data-testid="sb-focus-actions"]');
+      const r = el?.getBoundingClientRect();
+      return {
+        bodyScrollWidth: body.scrollWidth,
+        bodyClientWidth: body.clientWidth,
+        barRight: Math.round(bar?.getBoundingClientRect().right ?? 0),
+        focusRight: Math.round(focusView?.getBoundingClientRect().right ?? 0),
+        scrollHeight: sc.scrollHeight,
+        clientHeight: sc.clientHeight,
+        docScrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        cardVisible: Boolean(r && r.top >= 0 && r.bottom <= window.innerHeight),
+      };
+    });
+    assert.ok(phoneFocusMetrics.docScrollWidth <= phoneFocusMetrics.innerWidth, `phone focus doc overflow: ${phoneFocusMetrics.docScrollWidth} > ${phoneFocusMetrics.innerWidth}`);
+    assert.ok(phoneFocusMetrics.bodyScrollWidth <= phoneFocusMetrics.bodyClientWidth, `phone focus body overflow: ${phoneFocusMetrics.bodyScrollWidth} > ${phoneFocusMetrics.bodyClientWidth}`);
+    assert.ok(phoneFocusMetrics.barRight <= phoneFocusMetrics.innerWidth + 1, `phone marksbar overflows right: ${phoneFocusMetrics.barRight} > ${phoneFocusMetrics.innerWidth}`);
+    assert.ok(phoneFocusMetrics.focusRight <= phoneFocusMetrics.innerWidth + 1, `phone focus view overflows right: ${phoneFocusMetrics.focusRight} > ${phoneFocusMetrics.innerWidth}`);
+    assert.equal(phoneFocusMetrics.cardVisible, true, "phone focus mark actions remain in viewport");
+    assert.ok(phoneFocusMetrics.scrollHeight <= phoneFocusMetrics.clientHeight, `phone focus scrollHeight ${phoneFocusMetrics.scrollHeight} > clientHeight ${phoneFocusMetrics.clientHeight}`);
+
+    await phoneMarksBar.getByTestId("sb-author-add-line-toggle").click();
+    const revForm = phoneMarksBar.getByTestId("sb-author-add-line-form");
     await revForm.getByLabel("Speaker id").fill("broker");
     await revForm.getByLabel("Line key").fill("review_note");
     await revForm.getByLabel("Dialogue line text").fill("Tide table is posted.");
     await revForm.getByRole("button", { name: "Save line" }).click();
-    await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo").waitFor();
+    await phoneMarksBar.getByTestId("sb-author-undo").waitFor();
+    await assertInViewport(phoneMarksBar.getByTestId("sb-author-undo"), "phone focus add-line Undo");
+
+    // Switch to List mode to mark broker_2 row and confirm undo-unavailable note persists across mode switch.
+    await page.getByTestId("sb-mode-list").click();
     const broker2Row = page.locator('[data-testid="sb-row"]').filter({ hasText: "Clear the fog bell before tide turns." });
     if (!(await broker2Row.isVisible().catch(() => false))) {
       const groups = page.locator(".sb-tgroup-head");
@@ -592,8 +628,8 @@ test("phone 390px: C1-C10, 44px targets, live row refresh, focus, derived ID, sw
       }
     }
     await broker2Row.locator('[data-testid="sb-mark"] .sb-mbtn-ok').click();
-    await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo-note").waitFor();
-    assert.match(await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo-note").innerText(), /mark was saved/i);
+    await phoneMarksBar.getByTestId("sb-author-undo-note").waitFor();
+    assert.match(await phoneMarksBar.getByTestId("sb-author-undo-note").innerText(), /mark was saved/i);
   } finally {
     await ctx.close();
   }
@@ -719,6 +755,31 @@ test("desktop 1280px: C1-C10, compact controls, scroll-margin-top, focus, derive
       return ids[0] === "broker_1" && ids[1] === "broker_2";
     });
     assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), false, "desktop Add step re-enabled after banner Refresh");
+
+    // Review tab at 1280px opens in focus mode with pending changes + apply action visible and no scrolling added.
+    await page.getByRole("tab", { name: /^Review/ }).click();
+    await page.getByTestId("sb-focus-view").waitFor();
+    const deskMarksBar = page.getByTestId("sb-marksbar");
+    await deskMarksBar.waitFor();
+    assert.equal(await page.getByTestId("sb-focus-chrome-toggle").getAttribute("aria-expanded"), "false", "desktop focus chrome stays folded");
+    assert.equal(await deskMarksBar.getByTestId("sb-apply-open").isVisible(), true, "desktop apply action visible in focus mode");
+    await assertInViewport(deskMarksBar.getByTestId("sb-apply-open"), "desktop focus apply button");
+    assert.equal(await deskMarksBar.getByTestId("sb-author-undo").isVisible(), true, "desktop author Undo visible in focus mode");
+    await assertInViewport(deskMarksBar.getByTestId("sb-author-undo"), "desktop focus author Undo");
+    const deskFocusMetrics = await page.evaluate(() => {
+      const sc = document.querySelector(".sb-mock-tabs-scroll") ?? document.querySelector(".sb-root") ?? document.documentElement;
+      return {
+        scrollWidth: sc.scrollWidth,
+        clientWidth: sc.clientWidth,
+        scrollHeight: sc.scrollHeight,
+        clientHeight: sc.clientHeight,
+        docScrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    });
+    assert.ok(deskFocusMetrics.docScrollWidth <= deskFocusMetrics.innerWidth, `desktop focus doc overflow: ${deskFocusMetrics.docScrollWidth} > ${deskFocusMetrics.innerWidth}`);
+    assert.ok(deskFocusMetrics.scrollWidth <= deskFocusMetrics.clientWidth, `desktop focus horizontal overflow: ${deskFocusMetrics.scrollWidth} > ${deskFocusMetrics.clientWidth}`);
+    assert.ok(deskFocusMetrics.scrollHeight <= deskFocusMetrics.clientHeight, `desktop focus scrollHeight ${deskFocusMetrics.scrollHeight} > clientHeight ${deskFocusMetrics.clientHeight}`);
   } finally {
     refetchDelayMs = 0;
     failNextRefetch = false;

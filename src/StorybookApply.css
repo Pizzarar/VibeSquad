@@ -11,6 +11,49 @@
   color: var(--sb-text2, #a8b0c0);
 }
 
+.sb-root .sb-marksbar.sb-marksbar-compact {
+  position: static;
+  padding: 4px 8px;
+  gap: 4px 6px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-marksbar-full {
+  display: none;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-marksbar-short {
+  display: inline;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-marksbar-txt {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-mbtn-apply,
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-mbtn-commit {
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-apply-why {
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-author-result,
+.sb-root .sb-marksbar.sb-marksbar-compact .sb-author-result-err {
+  margin-top: 2px;
+  padding: 4px 8px;
+  gap: 6px;
+}
+
 .sb-root .sb-apply-result {
   flex: 1 0 100%;
   width: 100%;
@@ -290,6 +333,31 @@
     padding: 0 10px;
     font-size: 13px;
     flex-shrink: 0;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar-compact {
+    padding: 4px 6px;
+    gap: 4px 6px;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar-compact .sb-mbtn-commit,
+  .sb-root .sb-marksbar.sb-marksbar-compact .sb-author-btn {
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar-compact .sb-marksbar-txt {
+    white-space: normal;
+    line-height: 1.2;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar-compact .sb-author-result,
+  .sb-root .sb-marksbar.sb-marksbar-compact .sb-author-result-err {
+    padding: 3px 6px;
+    gap: 4px;
+    line-height: 1.25;
   }
 
   .sb-apply-backdrop {
