@@ -11,6 +11,8 @@ import { join } from "node:path";
 export const LOCAL_TOKEN_HEADER = "x-vibesquad-token";
 export const LOCAL_TOKEN_FILE = "local-token";
 export const SERVER_DISCOVERY_FILE = "server.json";
+/** Pre-connect ECONNREFUSED retry delays (~1.75 s total) to ride out a ~0.8 s server-only restart. */
+export const SERVER_RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000]);
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 
 export const localTokenPath = (home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad")) => join(home, LOCAL_TOKEN_FILE);
@@ -63,15 +65,83 @@ export function localTokenHeaders(file = localTokenPath()) {
 }
 
 /**
+ * Build a per-attempt port resolver that re-reads VIBESQUAD_PORT and `<home>/server.json` on each call.
+ * If server.json vanishes momentarily during a restart after being read once, keeps the last seen port
+ * instead of falling back to `fallbackPort` (:4180).
+ */
+export function makeServerPortResolver({ port, env = process.env, home, fallbackPort = 4180, allowEnvPort = true, readDiscovery = true } = {}) {
+  let lastPort = null;
+  return () => {
+    if (port !== undefined) return port;
+    if (allowEnvPort) {
+      const explicit = String(env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || "").trim();
+      if (explicit) return Number(explicit);
+    }
+    const targetHome = typeof home === "function" ? home() : home;
+    if (readDiscovery && targetHome) {
+      const discPort = readServerPort(targetHome);
+      if (discPort) {
+        lastPort = discPort;
+        return discPort;
+      }
+    }
+    return lastPort ?? fallbackPort;
+  };
+}
+
+const errorCode = (e) => {
+  const code = e?.cause?.code ?? e?.code;
+  if (typeof code === "string" && code) return code;
+  const errs = Array.isArray(e?.cause?.errors) ? e.cause.errors : Array.isArray(e?.errors) ? e.errors : null;
+  if (errs && errs.length > 0 && errs.every((sub) => sub?.code === "ECONNREFUSED")) return "ECONNREFUSED";
+  return undefined;
+};
+
+/**
+ * True only when the TCP connection was refused before anything was sent (ECONNREFUSED).
+ * Never true for 4xx/5xx, proof failures, timeouts, aborts, resets, or post-connect errors.
+ */
+export function isConnRefusedError(e) {
+  if (!e || e.proofFailed || e.timedOut || e.mayHaveBeenSent) return false;
+  if (e.name === "TimeoutError" || e.name === "AbortError") return false;
+  if (typeof e.status === "number") return false;
+  return errorCode(e) === "ECONNREFUSED";
+}
+
+/**
+ * Retry `fn(attempt)` ONLY on pre-connect ECONNREFUSED, waiting `delaysMs` between tries (default: 250, 500, 1000 ms).
+ * Callers must re-read the port / server.json and re-run any local-token proof inside `fn`.
+ * When the server stays down, rethrows the last error unchanged.
+ */
+export async function retryOnConnRefused(
+  fn,
+  { delaysMs = SERVER_RECONNECT_DELAYS_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {},
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (e) {
+      if (attempt >= delaysMs.length || !isConnRefusedError(e)) throw e;
+      await sleep(delaysMs[attempt]);
+    }
+  }
+}
+
+/**
  * Asks a running local server for a single-use login URL (POST /__vibesquad/local-login/nonce with the header
  * token). The URL carries a ~60 s nonce, never the master token, so it is safe on a browser command line.
  */
-export async function requestLocalLoginUrl({ port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(), fetchImpl, timeoutMs = 5000 } = {}) {
-  const res = await fetchWithLocalToken("/__vibesquad/local-login/nonce", { method: "POST", port, file, fetchImpl, timeoutMs });
-  if (!res.ok) throw new Error(`VibeSquad server on port ${port} refused a login nonce (${res.status}); is it running this version?`);
+export async function requestLocalLoginUrl({ port, resolvePort, file = localTokenPath(), fetchImpl, timeoutMs = 5000, retry = false } = {}) {
+  const portFn = typeof resolvePort === "function"
+    ? resolvePort
+    : makeServerPortResolver({ port, readDiscovery: false });
+  let usedPort = portFn();
+  const trackPort = () => (usedPort = portFn());
+  const res = await fetchWithLocalToken("/__vibesquad/local-login/nonce", { method: "POST", port: usedPort, resolvePort: trackPort, file, fetchImpl, timeoutMs, retry });
+  if (!res.ok) throw new Error(`VibeSquad server on port ${usedPort} refused a login nonce (${res.status}); is it running this version?`);
   const { path } = await res.json();
   if (typeof path !== "string" || !path.startsWith("/__vibesquad/local-login?t=")) throw new Error("unexpected nonce response");
-  return `http://localhost:${port}${path}`;
+  return `http://localhost:${usedPort}${path}`;
 }
 
 /**
@@ -98,8 +168,18 @@ export async function proveLocalServer({ port = Number(process.env.VIBESQUAD_POR
 }
 
 /** Nothing answered (or the socket broke): `unreachable` lets a caller fall back to an in-process path. */
-const unreachableError = (port, e) =>
-  Object.assign(new Error(`no VibeSquad server on 127.0.0.1:${port} (${e?.cause?.code ?? e?.name ?? e}); start it first (or set VIBESQUAD_PORT)`), { unreachable: true });
+const unreachableError = (port, e) => {
+  const code = errorCode(e);
+  const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+  return Object.assign(
+    new Error(`no VibeSquad server on 127.0.0.1:${port} (${e?.cause?.code ?? e?.name ?? e}); start it first (or set VIBESQUAD_PORT)`),
+    {
+      unreachable: true,
+      ...(code ? { code } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+    },
+  );
+};
 /** Something answered but is not this install's server: `proofFailed` must never be mistaken for "server down". */
 const proofError = (message) => Object.assign(new Error(message), { proofFailed: true });
 
@@ -165,36 +245,53 @@ export function singleConnectionClient(port, host = "127.0.0.1") {
  */
 export async function fetchWithLocalToken(
   path,
-  { method = "GET", headers = {}, body, port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(), fetchImpl, timeoutMs = 5000, proofTimeoutMs = 5000, tokenOptional = false } = {},
+  {
+    method = "GET",
+    headers = {},
+    body,
+    port = Number(process.env.VIBESQUAD_PORT || 4180),
+    resolvePort,
+    file = localTokenPath(),
+    fetchImpl,
+    timeoutMs = 5000,
+    proofTimeoutMs = 5000,
+    tokenOptional = false,
+    retry = false,
+    retryDelaysMs = SERVER_RECONNECT_DELAYS_MS,
+  } = {},
 ) {
   if (typeof path !== "string" || !path.startsWith("/")) throw new Error("fetchWithLocalToken: path must start with /");
-  const token = readLocalToken(file);
-  if (!token && !tokenOptional) throw new Error(`no local token at ${file}; start the VibeSquad server once to create it`);
-  const client = fetchImpl ? null : singleConnectionClient(port);
-  const doFetch = fetchImpl ?? client.fetch;
-  try {
-    if (token) await proveLocalServer({ port, token, fetchImpl: doFetch, timeoutMs: proofTimeoutMs });
+  const once = async () => {
+    const targetPort = typeof resolvePort === "function" ? resolvePort() : port;
+    const token = readLocalToken(file);
+    if (!token && !tokenOptional) throw new Error(`no local token at ${file}; start the VibeSquad server once to create it`);
+    const client = fetchImpl ? null : singleConnectionClient(targetPort);
+    const doFetch = fetchImpl ?? client.fetch;
     try {
-      return await doFetch(`http://127.0.0.1:${port}${path}`, {
-        method,
-        headers: token ? { ...headers, [LOCAL_TOKEN_HEADER]: token } : { ...headers },
-        ...(body === undefined ? {} : { body }),
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (e) {
-      if (e?.proofFailed) throw e;
-      const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
-      const code = e?.cause?.code ?? e?.code;
-      const preConnect = !timedOut && (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH");
-      throw Object.assign(unreachableError(port, e), {
-        ...(timedOut ? { timedOut: true } : {}),
-        ...(preConnect ? {} : { mayHaveBeenSent: true }),
-      });
+      if (token) await proveLocalServer({ port: targetPort, token, fetchImpl: doFetch, timeoutMs: proofTimeoutMs });
+      try {
+        return await doFetch(`http://127.0.0.1:${targetPort}${path}`, {
+          method,
+          headers: token ? { ...headers, [LOCAL_TOKEN_HEADER]: token } : { ...headers },
+          ...(body === undefined ? {} : { body }),
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (e) {
+        if (e?.proofFailed) throw e;
+        const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+        const code = errorCode(e);
+        const preConnect = !timedOut && (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH");
+        throw Object.assign(unreachableError(targetPort, e), {
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(preConnect ? {} : { mayHaveBeenSent: true }),
+        });
+      }
+    } finally {
+      client?.close();
     }
-  } finally {
-    client?.close();
-  }
+  };
+  return retry ? retryOnConnRefused(once, { delaysMs: retryDelaysMs }) : once();
 }
 
 /** Reads the token, creating it (32 random bytes, hex, mode 0o600) when missing or malformed. */
