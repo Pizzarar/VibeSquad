@@ -759,6 +759,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const keepRules = typeof resendRules === 'boolean' ? resendRules : afterCompact;
           if (s) { if (!keepRules) pendingSystem = ''; } // the restored session already has its system prompt unless compaction dropped it
           else {
+            postCompact = false; // the fallback starts a fresh session, which has no cached pre-compaction usage
             emit('resume_fallback', { sessionId: resume, reason });
             const primer = (await history?.()) ?? ''; // async: the runner reads the log in yielding slices (idea-307)
             if (primer) pendingSystem = `${pendingSystem ? `${pendingSystem}\n\n` : ''}${primer}`;
