@@ -1421,7 +1421,7 @@ function skipStatus(grant: WaiverGrant, now = Date.now()) {
   return `${grant.status === "reserved" ? "Being used now · " : ""}${left} of ${max} ${max === 1 ? "use" : "uses"} left · Ends ${skipEnds(grant.expires, now)}`;
 }
 
-function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: WaiverPreview }) {
+function SkipPreviewDetails({ preview, views, omitSummary = false }: { views: TeamView[]; preview: WaiverPreview; omitSummary?: boolean }) {
   const [target] = preview.targets;
   return (
     <>
@@ -1429,8 +1429,12 @@ function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: Wa
         <dt>Where</dt><dd>{skipPlace(target, views)}</dd>
         <dt>Covers</dt><dd>{skipCovers(target)}</dd>
         <dt>Why</dt><dd>{target.reason}</dd>
-        <dt>What is skipped</dt><dd>{preview.reviewerGate === "Tier A reviewer independence" ? "The check by a different AI" : preview.reviewerGate}</dd>
-        <dt>Limits</dt><dd>{skipLimits(preview)}</dd>
+        {!omitSummary && (
+          <>
+            <dt>What is skipped</dt><dd>{preview.reviewerGate === "Tier A reviewer independence" ? "The check by a different AI" : preview.reviewerGate}</dd>
+            <dt>Limits</dt><dd>{skipLimits(preview)}</dd>
+          </>
+        )}
       </dl>
       {!hasKnownSkipLimits(preview) && (
         <div className="boring-owner-alert" role="alert">
@@ -1566,9 +1570,9 @@ const decideActionListeners = new Set<() => void>();
 let decideActionIds: ReadonlySet<string> = new Set();
 let decideObserver: MutationObserver | null = null;
 
-function isOwnerCardVisible(el: HTMLElement | null): boolean {
+export function isOwnerCardVisible(el: HTMLElement | null): boolean {
   if (!el || !el.isConnected) return false;
-  if (el.closest("[hidden]")) return false;
+  if (el.closest("[hidden], [inert]")) return false;
   if (typeof getComputedStyle === "function") {
     let cur: HTMLElement | null = el;
     while (cur) {
@@ -1750,7 +1754,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
             : `The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
         } else if (data.code === "OWNER_ACTION_WAIVER_EXISTS") {
           setUnconfirmed(false);
-          setMessage(plain ? "You already allowed a skip for this. Check again to see it." : "This target already has a waiver. Refresh the preview to see its status.");
+          setMessage(plain ? "You already allowed a skip for this. Check again to see it." : "This target already has a waiver. Check again to see its status.");
         } else if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN") {
           setState("unknown");
         } else if (data.code === "OWNER_ACTION_FAILED") {
@@ -1785,8 +1789,10 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
           focusNext.current = false;
           if (data.result?.grant) {
             const confirmedUses = typeof data.result.grant.maxUses === "number"
+              && Number.isSafeInteger(data.result.grant.maxUses)
+              && data.result.grant.maxUses >= 1
               ? data.result.grant.maxUses
-              : (hasKnownSkipLimits(preview) ? preview.maxUses : undefined);
+              : undefined;
             onWaiver({
               target: preview.targets[0],
               expires: data.result.grant.expires,
@@ -1857,9 +1863,14 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   );
   const phoneConfirm = slideConfirm && confirm && ready;
   const confirmLabel = plain && isWaiver ? "Yes, allow it" : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion";
+  const safeAsk = (item.ask ?? "").replace(/\bny-[0-9a-f]{20}\b/gi, "").trim();
+  const branchArg = typeof item.action?.args?.branch === "string" ? item.action.args.branch : "";
+  const cardLabel = plain && isWaiver
+    ? (branchArg ? `Review skip request for ${branchArg}` : "Review skip request")
+    : (safeAsk || `${actionName} request`);
 
   return (
-    <div ref={cardRootRef} className="boring-owner-action" tabIndex={-1} data-owner-action-card={item.id} data-surface={slotSurface}>
+    <div ref={cardRootRef} className="boring-owner-action" tabIndex={-1} role="group" aria-label={cardLabel} data-owner-action-card={item.id} data-surface={slotSurface}>
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
       {effectiveState === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
@@ -1910,7 +1921,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
                 <>
                   <p><strong>Before</strong> · A check by a different AI is required</p>
                   <p><strong>After</strong> · This check is skipped. {skipLimits(waiver)}.</p>
-                  <SkipPreviewDetails views={views} preview={waiver} />
+                  <SkipPreviewDetails views={views} preview={waiver} omitSummary />
                 </>
               ) : (
                 <>
@@ -1935,8 +1946,8 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
-            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} {...grantKeyGuard} onClick={() => submit("run")}>{plain ? (isWaiver ? "Yes, allow it" : targets.length === 1 ? "Yes, delete it" : "Yes, delete them") : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
+            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} {...grantKeyGuard} onClick={() => submit("run")}>{plain ? (isWaiver ? "Yes, allow it" : targets.length === 1 ? "Yes, delete it" : "Yes, delete them") : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
           </div>
         </div>
       ) : effectiveState !== "done" && effectiveState !== "gone" && (
@@ -1949,7 +1960,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
             ) : canReview && (ready
               ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{plain ? (busy === "run" ? (isWaiver ? "Allowing…" : "Deleting…") : isWaiver ? "Allow this skip" : `Delete ${folderCount(targets.length)}`) : busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>
               : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
-                  {busy === "preview" ? "Checking…" : plain ? (preview ? "Check again" : isWaiver ? "See the details" : "See what would be deleted") : preview ? "Refresh preview" : `Review ${actionName.toLowerCase()}`}
+                  {busy === "preview" ? "Checking…" : plain ? (preview ? "Check again" : isWaiver ? "See the details" : "See what would be deleted") : preview ? "Check again" : `Review ${actionName.toLowerCase()}`}
                 </button>
             )}
             {!unconfirmed && <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>}
