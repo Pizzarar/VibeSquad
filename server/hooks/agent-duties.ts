@@ -130,6 +130,7 @@ import {
   invalidWriterTokensOf,
   splitReviewWaits,
   parseWriterFamilies,
+  reservedPeerCountsAsUnavailable,
   resolveWriterFamilies,
   REVIEW_RANGE_LABEL_KEYS,
   REVIEWABLE_ROLES,
@@ -3534,7 +3535,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
           }
         }
-        const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
+        const bareLeadAlias = /^lead$/i.test(requestedProfileName);
+        const bareBrainstormAlias = /^brainstorm$/i.test(requestedProfileName);
+        // idea-3109 r16 H1: only trusted callers (owner or Overlord) may pin a bare Lead alias via route override.
+        const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model) && (
+          bareBrainstormAlias || (bareLeadAlias && await leadPinTrustedNow())
+        );
+        const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
         if (normalizeStakes(stakesRaw) === "mechanical" && (
@@ -3703,10 +3710,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let paired = false;
         // idea-2990: UX Review checks UI/UX and cannot attest a code verdict (isReviewerAgent === false).
         // Skip path-risk Tier A elevation only for unambiguous live role-routed UX Review spawns
-        // (spawnRoles present, i.e. not an explicitly stored profile that skips role routing and can
-        // fall into the legacy fallback, with roleNameHit === "ux-review") so post-merge FF-landed
-        // tips (where historicalFork has no merge boundary) are not falsely refused as unverifiable
-        // Tier A. Explicit Tier A stakes still require a base.
+        // (spawnRoles present and !profileMatch?.explicit — spawnRoles is also loaded for bare
+        // Lead/Brainstorm aliases with an override — so explicitly stored profiles that skip role
+        // routing and can fall into the legacy fallback are still excluded; with roleNameHit === "ux-review")
+        // so post-merge FF-landed tips (where historicalFork has no merge boundary) are not falsely
+        // refused as unverifiable Tier A. Explicit Tier A stakes still require a base.
         const uxReviewHints = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey, reqLabels.profile, env?.VS_PROFILE].filter(Boolean);
         const uxReviewSpawn = Boolean(
           reviewSpawn &&
@@ -3842,12 +3850,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossRole = crossRoleHit && isReviewRole(crossRoleHit.key) ? crossRoleHit.key : "review";
         const crossChain = ((crossRoleHit && crossRoleHit.key === crossRole ? crossRoleHit.role.providers : null) ?? [])
           .map((p: string) => routeProviderFamily(p)).filter(Boolean);
+        const crossQuota = reviewWriter ? quotaSnapshot(usageList, [provider], { role: crossRole, stakes: stakesRaw }) : null;
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], { role: crossRole }) : [];
+        const crossWriterRoute = new Set((reviewWriter?.families ?? []).flatMap(routeFamiliesOf));
         const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw, undefined, crossRole) : undefined;
         const crossDisabled = reviewAvailability?.unavailable ?? new Set<string>();
         const crossScope = reviewWriter
           ? { role: crossRole, ...(crossChain.length ? { chain: crossChain } : {}), ladder: loadTierLadder(), routingModes: reviewAvailability?.routingModes }
           : {};
+        const crossReservedNow = (stakes = stakesRaw): { reservedOn: string[]; reservedReasons: Record<string, string> } => {
+          const reservedOn: string[] = [];
+          const reservedReasons: Record<string, string> = {};
+          if (!reviewWriter || !slots) return { reservedOn, reservedReasons };
+          slots.refresh?.();
+          const pools = crossChain.length ? crossChain : Object.keys(crossQuota?.quota ?? {});
+          for (const p of pools) {
+            if (crossWriterRoute.has(p) || crossCaps.includes(p) || crossDisabled.has(p)) continue;
+            const q = (crossQuota?.quota as Record<string, any> | undefined)?.[p] ?? poolQuota(p, usageList, { ignoreDiskCaps: true, role: crossRole, stakes });
+            const known = Number.isFinite(q.usedPct);
+            const slot = slots.state(p, crossRole, known && !q.overQuota);
+            const count = slot?.count ?? 0;
+            const noHeadroom = known && (!Number.isFinite(q.hard) || q.usedPct + count >= q.hard);
+            const reason = slot?.blocked || (noHeadroom ? "reserved" : "");
+            if (isTemporaryExclusion(reason)) {
+              reservedOn.push(p);
+              reservedReasons[p] = reason;
+            }
+          }
+          return { reservedOn, reservedReasons };
+        };
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
           const capMap = readCappedProviderMap();
@@ -3868,8 +3899,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3427: Tier A keeps the strict flag; below it a credit-corroborated scope may take the same-family line.
         const crossUnresolvedNow = () => normalizeStakes(stakesRaw).startsWith("tierA")
           ? reviewWriter?.unresolved === true : reviewWriter?.crossUnresolved === true;
-        const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
+        const crossJudge = (family: string, model: string, stakes = stakesRaw, { allowReserved = false } = {}) => {
           const d = crossData(family);
+          const reserved = allowReserved && reservedPeerCountsAsUnavailable(stakes)
+            ? crossReservedNow(stakes).reservedOn
+            : [];
           return crossLineVerdict({
             family, waived: Boolean(waiver),
             writers: reviewWriter!.families,
@@ -3879,6 +3913,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
             disabled: crossDisabled,
+            reserved,
             ...crossScope,
             stakes,
             reviewerModel: model,
@@ -3898,7 +3933,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string, opts?: { allowReserved?: boolean }) =>
+          (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model, stakesRaw, opts).ok;
         // Only evidenced writers (never caller-supplied labels) can establish pair eligibility.
         const pairAllowedNow = (stakes = stakesRaw) => {
           if (needsIndependent || !reviewWriter || reviewWriter.unresolved === true) return false;
@@ -3931,8 +3967,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
-          const found = roleNameHit(requestedProfileName, roles);
+          const effectiveRoleOverride = bareLeadAlias && !await leadPinTrustedNow() ? null : routeOverride;
+          const found = roleNameHit(requestedProfileName, roles, { override: effectiveRoleOverride });
           if (found) {
+            const leadRolePinAllowed = found.key !== "lead" || await leadPinTrustedNow();
             const args = {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
@@ -3947,12 +3985,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               usageList,
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
-              explicitModel: rawCallerModel,
+              explicitModel: leadRolePinAllowed ? rawCallerModel : "",
               authorizedReviewPins,
-              callerModel: rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
+              callerModel: leadRolePinAllowed && rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
                 ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
                 : undefined,
-              override: routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null),
+              override: leadRolePinAllowed
+                ? (routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null))
+                : null,
               disallowOverrideHop: isContextResume,
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
@@ -4100,10 +4140,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // when it equals the saved model; admit it here (owner / Overlord caller only, as the final guard) so failover
           // judges it by explicit eligibility (manual-only allowed, off refused) instead of dropping it for another family.
           const overridePm = routeOverride?.model ? splitProviderModel(routeOverride.provider || callerPm.provider, routeOverride.model) : null;
-          const overrideOnMatched = matchedProfile.role === "lead" && !reviewSpawn && overridePm?.model &&
-            (!overridePm.provider || overridePm.provider === matchedPm.provider) && await leadPinTrustedNow()
+          const trustedLeadPin = matchedProfile.role === "lead" && !reviewSpawn && await leadPinTrustedNow();
+          const overrideOnMatched = trustedLeadPin && overridePm?.model &&
+            (!overridePm.provider || overridePm.provider === matchedPm.provider)
             ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
-          const leadPinModel = ownerCallerModel || overrideOnMatched;
+          const leadPinModel = trustedLeadPin ? (ownerCallerModel || overrideOnMatched) : "";
           const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
             spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
             !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
@@ -4265,7 +4306,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
             const pairHit = hit?.route?.pairReview;
             if (hit && !hit.reviewWaits && pairHit && pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)) legacyCross = hit;
-            else if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""))) legacyCross = hit;
+            else if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""), { allowReserved: true })) legacyCross = hit;
           }
           // idea-2951: an ordinary Review under an explicitly named old profile that would park takes the
           // unpinned `Review` role route (an independent family, else its cross-line / self-review line).
@@ -4280,7 +4321,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const hitFam = reviewFamilyOf(hit?.route?.provider, hit?.route?.model);
             if (hit?.profile && !hit.reviewWaits && !hit.refusal && !hit.route?.capped &&
                 (pairHit ? pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)
-                  : lineFam ? crossOk(lineFam, String(hit.route.model ?? "")) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
+                  : lineFam ? crossOk(lineFam, String(hit.route.model ?? ""), { allowReserved: true }) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
               legacyCross = hit;
               legacyFallback = true;
             }
@@ -4602,7 +4643,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
           // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
           // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
-          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : ownerCallerModel;
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute || (leadGuardOn && !leadPinTrusted) ? "" : ownerCallerModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
@@ -5285,6 +5326,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
             );
           }
+          const callerPinnedReview = Boolean(
+            keepCaller ||
+            legacyReviewPinned ||
+            (roleRoute ? Boolean(roleRoute.override && !roleRoute.override.hopped) : (Boolean(rawPin) || !wasExplicit)),
+          );
           const pairVerdict = onWriter && !waiver && pairAllowedNow(admission.stakes) &&
             admission.possibleFamilies.every((f: string) => reviewWriter!.families.includes(f))
             ? pairJudge(finalFam, finalModel, admission.stakes)
@@ -5292,7 +5338,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const verdict = pairVerdict?.ok
             ? pairVerdict
             : onWriter
-              ? crossJudge(finalFam, finalModel, admission.stakes)
+              ? crossJudge(finalFam, finalModel, admission.stakes, { allowReserved: !callerPinnedReview })
               : null;
           if (verdict?.ok) {
             // idea-1798 claude-cross (B3: cross-line, any family) / idea-3583 pair cross-review: allowed.
@@ -5333,7 +5379,38 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const promiseContext = await resolvePromiseContext(reviewWriter.families);
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext });
+            let text: string;
+            if (callerPinnedReview) {
+              text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext });
+            } else {
+              const { reservedOn, reservedReasons } = crossReservedNow(admission.stakes);
+              const cappedPeers = crossCaps.filter((f) => !ROUTE_POOLS[f] && !crossWriterRoute.has(f));
+              const disabledPeers = [...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !crossWriterRoute.has(f));
+              const waits = splitReviewWaits(
+                [...cappedPeers, ...disabledPeers, ...reservedOn],
+                reservedReasons,
+                reviewAvailability,
+              );
+              const uncapped = /^uncapped:(.+)$/.exec(String(verdict.reason ?? ""))?.[1]?.split("+").filter(Boolean) ?? [];
+              const cleared = uncapped.filter((f) => !waits.reservedOn?.includes(f));
+              const structuralReasons = cleared.length
+                ? {
+                    ...(waits.structuralReasons ?? {}),
+                    ...Object.fromEntries(cleared.map((f) => [f, "independent peer now available (dispatch lease cleared)"])),
+                  }
+                : waits.structuralReasons;
+              text = formatReviewWaits({
+                ...waits,
+                ...(structuralReasons ? { structuralReasons } : {}),
+                ...reviewCapInfo(waits.waitingOn ?? []),
+                independent: needsIndependent,
+                writer: reviewWriter.families,
+                pinned: "",
+                crossReason: verdict.reason,
+                family: finalFam,
+                promiseContext,
+              });
+            }
             const promiseTag = reviewWriter.scope === "promise" ? " scope=promise" : "";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source}${promiseTag} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
@@ -5386,7 +5463,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Check the canonical launch target again after every override and
         // stakes rewrite. Profile-derived fields and failover hops are automatic.
         const routingMode = effectiveModelMode(admission.provider, finalModel);
-        const directPick = !wasExplicit && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
+        const directPick = !wasExplicit && !(leadGuardOn && !leadPinTrusted) && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
         // idea-3109 r7 M1: the explicit model pin failover judged by explicit eligibility is explicit here too.
         const pinnedModel = !legacyFailedOver && Boolean(explicitModelPin) &&
           migrateProviderModelId(admission.provider, finalModel) === explicitModelPin;
