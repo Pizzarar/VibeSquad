@@ -1246,8 +1246,13 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
   const line = extractVerdictLine(scanText);
   if (line) return head + line;
   const snippetSource = opts?.finalMessage !== undefined && reviewer ? opts.finalMessage : last;
+  if (reviewer) {
+    const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(last);
+    if (continueStep) return head + `NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`;
+    const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
+    return head + `NO-VERDICT: ${first}`;
+  }
   const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
-  if (reviewer) return head + `NO-VERDICT: ${first}`;
   // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
   return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
@@ -1766,7 +1771,11 @@ function inlineDigestText(
     const displayLines = opts?.finalMessage !== undefined
       ? String(opts.finalMessage ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
       : lines;
-    const verdictLine = extractVerdictLine(raw);
+    const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(raw);
+    const rawVerdictLine = extractVerdictLine(raw);
+    const verdictLine = continueStep && rawVerdictLine && parseVerdictLine(rawVerdictLine)?.verdict === "PASS"
+      ? null
+      : rawVerdictLine;
     if (verdictLine) {
       const stamp = reviewerStampOf(worker);
       const stamped = digestVerdictText({
@@ -1802,6 +1811,9 @@ function inlineDigestText(
     if (failLine) {
       const tag = contradictoryPass(stripUnverifiedPrefix(failLine)) ? CONTRADICTORY_PASS_TAG : UNTYPED_FAIL_TAG;
       return capDigestLine(`NO-VERDICT: ${tag} ${failLine}`);
+    }
+    if (continueStep) {
+      return capDigestLine(`NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`);
     }
     const firstRev = displayLines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? displayLines[0] ?? "no final message";
     return capDigestLine(`NO-VERDICT: ${firstRev}`);
@@ -8029,8 +8041,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return;
         }
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
-        if (verdict) {
+        const continueStep = isRev ? (parseContinueSignal(parts?.final ?? "") || parseContinueSignal(last)) : null;
+        const rawVerdict = attestedVerdict({ worker: workerDesc, workerText: last });
+        const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
+          ? rawVerdict
+          : null;
+        if (verdict && !continueStep) {
           const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
           await queueReviewMediumsCard({
             teamId,
@@ -10143,7 +10159,12 @@ ${detail}` : text, refs: [d.setId] };
               if (isInterruptedMessage(parts.full)) return { kind: "interrupted", raw: parts.full };
               const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final, includeFindings: true });
               if (!digest) return { kind: "no-work", raw: parts.full };
-              return { kind: "completed", raw: parts.full, digest, verdict: attestedVerdict({ worker, workerText: parts.full }) ?? undefined };
+              const continueStep = parseContinueSignal(parts.final) || parseContinueSignal(parts.full);
+              const rawVerdict = attestedVerdict({ worker, workerText: parts.full });
+              const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
+                ? rawVerdict
+                : undefined;
+              return { kind: "completed", raw: parts.full, digest, verdict };
             }
             const page = await timeline.refetch({ direction: "tail", limit: 20 });
             const entries = page?.entries;
