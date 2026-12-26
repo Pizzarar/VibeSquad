@@ -536,7 +536,6 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   }
   const vsAsked =
     lead.labels["handoff-nudged"] === "1" ||
-    lead.labels["handoff-flagged"] === "1" ||
     lead.labels["handoff-write-prompted"] === "1" ||
     lead.labels["handoff-auto-250"] === "1" ||
     lead.labels["handoff-hard-300"] === "1" ||
@@ -4211,9 +4210,27 @@ export function createLeadHandoffCoordinator(deps = {}) {
   };
 }
 
-/** opts.agentsForTest: DI-only roster for the callerId re-check (never read from an HTTP body; X1c). */
-export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest } = {}) {
-  const trigger = String(body.trigger || "self").trim();
+/** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3870). */
+export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
+
+/** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3870). */
+export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
+  const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+  const hasCallerId = body.callerId !== undefined && body.callerId !== null && String(body.callerId).trim() !== "";
+  const isConfirm = body.action === "confirm" || Boolean(body.confirmSuccessorId);
+  const isRetire = body.action === "retire";
+  const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
+  // idea-3870: refuse any non-manual or missing trigger from an agent caller before reading or changing any lead state.
+  if (hasCallerId && !isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+    throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+  }
+  if (hasCallerId && isConfirm) {
+    const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
+    if (succ !== String(body.callerId)) {
+      throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${body.callerId}`);
+    }
+  }
+  const trigger = rawTrigger || "self";
   const injectedClient = body.agentClient || null;
   const client = injectedClient || (body.skipBackend ? null : createAgentClient(rootDir));
   const backend = getBackend(client);
@@ -4232,7 +4249,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     const deps = {
       connectMs,
       rootDir,
-      baseHome: body.baseHome,
+      baseHome,
       profilesPath: body.profilesPath,
       sharedSlots: body.sharedSlots ?? true,
       async listAgents() {
@@ -4403,7 +4420,6 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     }
     // Defence in depth: the handoff_lead tool sends callerId, so re-check it from the caller's own record. Local-token holders
     // are the owner by design and stay trusted; legacy calls without callerId (auto/soft triggers) are unchanged.
-    const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
     if (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string") {
       throw Object.assign(new Error("lead-handoff: reason must be a string"), { status: 400 });
     }
@@ -4420,8 +4436,8 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
           reason: body.reason,
           force: body.force === true,
           rootDir,
-          baseHome: body.baseHome,
-          readCompactOutcome: body.readCompactOutcome,
+          baseHome,
+          readCompactOutcome,
         });
         if (selfVerdict.refuse) throw Object.assign(new Error(`lead-handoff: ${selfVerdict.message}`), { status: 409 });
         if (selfVerdict.allowReason === "state-unreadable") {
@@ -4508,7 +4524,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
             return r;
           })
         : coordinator.evaluateLead(lead, {
-            usedTokens: body.usedTokens,
+            usedTokens: hasCallerId ? undefined : body.usedTokens,
             forceSynthesize: Boolean(body.forceSynthesize),
           });
 

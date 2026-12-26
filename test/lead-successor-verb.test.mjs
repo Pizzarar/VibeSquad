@@ -55,11 +55,11 @@ function setup({ callerRole, callerId, lane = "site-polish" }) {
   const identity = { agentId: callerId, team: "site", lane, role: callerRole };
   const makeCtx = (opts) => {
     const c = createContext({ teams: TEAMS, withBackend: async (_o, fn) => fn(backend), ...opts, ...(opts.identity ? verifiedIdentity(opts.identity, { backend, teams: TEAMS }) : {}) });
-    c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, baseHome: vsHome, profilesPath }, dir);
+    c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, profilesPath }, dir, { baseHome: vsHome });
     return c;
   };
   const ctx = makeCtx({ identity });
-  const deps = { agentClient: backend, baseHome: vsHome, profilesPath };
+  const deps = { agentClient: backend, profilesPath };
   return { ctx, makeCtx, behavior, agents, calls, deps, dir, vsHome, cleanup() { if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome; rmSync(dir, { recursive: true, force: true }); } };
 }
 
@@ -302,7 +302,7 @@ test("fetch rejects with ECONNREFUSED: in-process fallback runs on the injected 
   try {
     const c = t.makeCtx({ identity: t.ctx.identity });
     delete c.performHandoff;
-    c.inProcessDeps = t.deps;
+    c.inProcessDeps = { ...t.deps, baseHome: t.vsHome };
     c.fetch = async () => { throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } }); };
     const r = await callTool(c, "handoff_lead", {});
     assert.equal(r.id, "rn-succ-1");
@@ -339,7 +339,7 @@ test("env spoof: a runner record with role=worker plus VS_ROLE=brainstorm is ref
 test("server re-check: buddy from another lane and a mismatched self callerId both get 403", async () => {
   const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
   try {
-    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead", retireImmediately: true, ...t.deps, ...extra }, t.dir);
+    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead", retireImmediately: true, ...t.deps, ...extra }, t.dir, { baseHome: t.vsHome });
     await assert.rejects(run({ trigger: "buddy", callerId: "rn-buddy-b" }), (e) => e.status === 403);
     await assert.rejects(run({ trigger: "buddy", callerId: "rn-worker" }), (e) => e.status === 403);
     await assert.rejects(run({ trigger: "self", callerId: "rn-buddy" }), (e) => e.status === 403);
@@ -421,7 +421,7 @@ test("Overlord env spoof: a worker record claiming role=lead on the hub lane is 
 test("server re-check: overlord trigger needs a callerId that is a live hub lead of the lead's Squad", async () => {
   const t = overlord();
   try {
-    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", ...t.deps, ...extra }, t.dir);
+    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", ...t.deps, ...extra }, t.dir, { baseHome: t.vsHome });
     await assert.rejects(run({}), (e) => e.status === 403);
     await assert.rejects(run({ callerId: "rn-lead" }), (e) => e.status === 403); // non-hub lead
     await assert.rejects(run({ callerId: "rn-buddy" }), (e) => e.status === 403);
@@ -487,7 +487,7 @@ test("overlord trigger refuses itself and its own lane (tool and server), and a 
   const t = overlord();
   try {
     await assert.rejects(callTool(t.ctx, "handoff_lead", { lane: "site-hub", id: "rn-lead" }), /not the live lead|other lanes/);
-    const run = (extra) => performLeadHandoffHttp({ retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...t.deps, ...extra }, t.dir);
+    const run = (extra) => performLeadHandoffHttp({ retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...t.deps, ...extra }, t.dir, { baseHome: t.vsHome });
     await assert.rejects(run({ agentId: "rn-hub-lead" }), (e) => e.status === 403);
     await assert.rejects(run({ agentId: "rn-oth-lead" }), (e) => e.status === 403);
     assert.equal(t.calls.createAgent.length, 0);
@@ -572,7 +572,7 @@ test("O6: the server re-check enforces the floor on a direct HTTP call", async (
   const t = overlord();
   try {
     setTokens(t, "rn-lead-b", 10_000);
-    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...t.deps, ...extra }, t.dir);
+    const run = (extra) => performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...t.deps, ...extra }, t.dir, { baseHome: t.vsHome });
     await assert.rejects(run({}), /steer first \(ladder 1-2\)/);
     await assert.rejects(run({ force: true }), /steer first/);
     await assert.rejects(run({ steer: "go" }), /steer first/);
@@ -595,7 +595,7 @@ test("O6 review: wedged lead under 100k is allowed when the list strips lastProm
     try {
       setTokens(s, "rn-lead-b", 5_000, { status: "initializing", lastPromptAt: "2026-11-01T00:00:00.000Z" });
       const stripped = { ...s.deps.agentClient, async fetchAgents() { return { entries: [...s.agents.values()].map((a) => ({ agent: { ...a, lastPromptAt: undefined, lastProgressAt: undefined } })), pageInfo: { hasMore: false } }; } };
-      const r = await performLeadHandoffHttp({ lane: "other", team: "site", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...s.deps, agentClient: stripped, agents: undefined }, s.dir);
+      const r = await performLeadHandoffHttp({ lane: "other", team: "site", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", ...s.deps, agentClient: stripped, agents: undefined }, s.dir, { baseHome: s.vsHome });
       assert.equal(r.ok !== false, true);
     } finally { s.cleanup(); }
     assert.ok(full);
@@ -624,7 +624,7 @@ test("O6 review: the forced-handoff decision log is written once, and not when t
     await callTool(t.ctx, "handoff_lead", { lane: "other", force: true, steer: "go" });
     const count = () => readLog(t).split("\n").filter((l) => l.includes('"type":"decision"')).length;
     assert.equal(count(), 1);
-    await performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", force: true, steer: "go", ...t.deps }, t.dir).catch(() => {});
+    await performLeadHandoffHttp({ agentId: "rn-lead-b", retireImmediately: true, trigger: "overlord", callerId: "rn-hub-lead", force: true, steer: "go", ...t.deps }, t.dir, { baseHome: t.vsHome }).catch(() => {});
     assert.equal(count(), 1);
   } finally { t.cleanup(); }
 });
@@ -663,8 +663,8 @@ test("idea-359: unknown and non-lead profiles are refused before any spawn; the 
     assert.equal(t.calls.createAgent.length, 0);
     assert.equal(t.agents.get("rn-lead").labels.role, "lead");
     // Server re-check on a direct call, and the auto triggers never take a profile.
-    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "buddy", callerId: "rn-buddy", profile: "Implement - Sonnet", ...t.deps }, t.dir), (e) => e.status === 400 && /not lead/.test(e.message));
-    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "auto-250", profile: "Lead", usedTokens: 260_000, ...t.deps }, t.dir), (e) => e.status === 400 && /only applies to a self, buddy or overlord/.test(e.message));
+    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "buddy", callerId: "rn-buddy", profile: "Implement - Sonnet", ...t.deps }, t.dir, { baseHome: t.vsHome }), (e) => e.status === 400 && /not lead/.test(e.message));
+    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "auto-250", profile: "Lead", usedTokens: 260_000, ...t.deps }, t.dir, { baseHome: t.vsHome }), (e) => e.status === 400 && /only applies to a self, buddy or overlord/.test(e.message));
     assert.equal(t.calls.createAgent.length, 0);
     // CLI: a bare --profile and --profile on retire are usage errors.
     await assert.rejects(commandAgentVerb("lead", { _: ["handoff"], profile: true }, () => t.ctx, () => {}), /--profile needs a lead profile name/);
@@ -735,7 +735,7 @@ test("idea-360: --force is refused for a Buddy, a non-hub lead, the Overlord's o
     await assert.rejects(callTool(othHub, "handoff_lead", { action: "retire", lane: "site-polish", force: true }), /not in the caller's Squad/);
     // Server re-check on direct calls (the HTTP route binds callerId to the verified agent).
     const agentsForTest = [...t.agents.values()];
-    const direct = (callerId, laneId) => performLeadHandoffHttp({ action: "retire", force: true, callerId, teamId: "site", laneId, ...t.deps }, t.dir, { agentsForTest });
+    const direct = (callerId, laneId) => performLeadHandoffHttp({ action: "retire", force: true, callerId, teamId: "site", laneId, ...t.deps }, t.dir, { agentsForTest, baseHome: t.vsHome });
     await assert.rejects(direct("rn-buddy", "site-polish"), (e) => e.status === 403 && /Overlord/.test(e.message));
     await assert.rejects(direct("rn-lead", "site-polish"), (e) => e.status === 403 && /Overlord/.test(e.message));
     await assert.rejects(direct("rn-hub-lead", "site-hub"), (e) => e.status === 403 && /own lane/.test(e.message));
@@ -792,7 +792,7 @@ test("idea-360 review: settleDeduped evicts a slot entry from another old lead o
     // The successor is retired some other way (not through --force), and a new ord1 lead appears in the lane.
     t.agents.get(first.id).labels.role = "former-lead";
     t.agents.set("rn-rep", { id: "rn-rep", title: "rn-rep", provider: "claude", model: "claude-opus-5-5", cwd: t.dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "site", lane: "other", role: "lead", ord: "1", profile: "Lead" } });
-    const r = await performLeadHandoffHttp({ agentId: "rn-rep", trigger: "overlord", callerId: "rn-hub-lead", retireImmediately: true, ...t.deps }, t.dir);
+    const r = await performLeadHandoffHttp({ agentId: "rn-rep", trigger: "overlord", callerId: "rn-hub-lead", retireImmediately: true, ...t.deps }, t.dir, { baseHome: t.vsHome });
     assert.notEqual(r.deduped, true);
     assert.equal(r.oldLeadId, "rn-rep");
     assert.equal(t.agents.get("rn-rep").labels.role, "former-lead");

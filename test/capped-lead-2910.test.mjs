@@ -502,7 +502,7 @@ for (const [what, rosterFails, withSucc, expectCreated] of [
       async deleteHeartbeat() {},
     };
     const res = await performLeadHandoffHttp({ trigger: "auto", agentId: "rn-http-lead", usedTokens: AT_FLAG, agentClient: backend,
-      baseHome: vsHome, profilesPath: join(vsHome, "profiles.json") }, h.dir);
+      profilesPath: join(vsHome, "profiles.json") }, h.dir, { baseHome: vsHome });
     assert.equal(res.stage, "capped");
     assert.equal(created.length, expectCreated, rosterFails ? "an unread roster is unknown, never 'no successor'" : "orphaned stamp recovered");
     assert.equal(h.agents.get("rn-http-lead").labels[STAMP], "1");
