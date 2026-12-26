@@ -1695,3 +1695,96 @@ test("M1/M2/L5: vault keeps stale marks after Apply/Undo, skips squash-merged br
   assert.equal(committed.includes("unrelated-staged.txt"), false, "unrelated staged file excluded from Apply commit");
   assert.equal(git(todayWt, "show", ":unrelated-staged.txt").trim(), "keep out", "unrelated staged file stays staged");
 });
+
+test("baseline-advance: Apply -> Undo keeps baseline; Apply -> unmerged keeps baseline; Apply -> squash merge -> main change clears false conflict; new owner edit stays real conflict; older state file works", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "ba-base");
+  const liveDir = path.join(tmp, "ba-live");
+  const home = path.join(tmp, "ba-home");
+  const wtRoot = path.join(tmp, "ba-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "ba-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Bring twenty coils at dawn.";
+  const C = "Bring forty coils to the north pier.";
+  const D = "Bring ten dry coils to Bram himself.";
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const vaultWith = (line) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, line),
+  });
+  writeVault(liveDir, vaultWith(B));
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const baseOpts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const readBramBase = () => JSON.parse(fs.readFileSync(statePath, "utf8")).files["Characters/Traders/Bram.md"].blocks.bram_1.text;
+
+  // Verify older state file (no pendingApplied key) works without migration.
+  assert.equal("pendingApplied" in JSON.parse(fs.readFileSync(statePath, "utf8")), false);
+  const stOld = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:00:00Z") });
+  assert.equal(stOld.ready.length, 1);
+  assert.equal(stOld.conflicts.length, 0);
+
+  // 1. Apply A -> B, then Undo -> baseline must NOT move!
+  const appUndo = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: stOld.ready[0].beforeHash, afterHash: stOld.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:05:00Z") });
+  assert.equal(appUndo.ok, true);
+  assert.equal(readBramBase(), A, "Apply on review branch does NOT move baseline before merge");
+  await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: new Date("2026-12-26T10:06:00Z") });
+  assert.equal(readBramBase(), A, "Undo does NOT move baseline");
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).pendingApplied.length, 0, "Undo removes pendingApplied entry");
+
+  // 2. Apply A -> B again (stays unmerged on review branch) -> baseline must stay A!
+  const stBefore = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:10:00Z") });
+  const app1 = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: stBefore.ready[0].beforeHash, afterHash: stBefore.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:11:00Z") });
+  assert.equal(app1.ok, true);
+  await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:12:00Z") });
+  assert.equal(readBramBase(), A, "unmerged review branch does NOT move baseline");
+
+  // 3. Squash-merge review branch into main (B lands in main), then main changes B -> C BEFORE owner refreshes!
+  //    Also verify the owner's vault file is NEVER modified by VS.
+  git(work, "merge", "--squash", app1.branch);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash apply B");
+  const qlC = JSON.parse(fs.readFileSync(path.join(work, "data/questlines.json"), "utf8"));
+  qlC.questlines.bram.steps[0].story = C;
+  fs.writeFileSync(path.join(work, "data/questlines.json"), JSON.stringify(qlC, null, 2) + "\n", "utf8");
+  const csvC = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8").replace(B, C);
+  fs.writeFileSync(path.join(work, "docs/review/text_review.csv"), csvC, "utf8");
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main replaces B with C");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const stAfterMainC = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:20:00Z") });
+  assert.equal(readBramBase(), B, "landed text B becomes the line's baseline even when C followed before refresh");
+  assert.equal(stAfterMainC.conflicts.length, 0, "untouched vault note after landed B + later main C is NOT a conflict");
+  assert.equal(stAfterMainC.ready.length, 0);
+  assert.ok(
+    fs.readFileSync(path.join(liveDir, "Characters/Traders/Bram.md"), "utf8").includes(B),
+    "owner's vault file was never written to",
+  );
+
+  // 4. Owner edits the line again to D after B landed -> REAL three_way conflict against main's C!
+  writeVault(liveDir, vaultWith(D));
+  const stRealConflict = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:25:00Z") });
+  assert.equal(stRealConflict.conflicts.length, 1, "new owner edit after landing is still a real conflict");
+  assert.equal(stRealConflict.conflicts[0].kind, "three_way");
+  assert.equal(stRealConflict.conflicts[0].baseText, B);
+  assert.equal(stRealConflict.conflicts[0].liveText, C);
+  assert.equal(stRealConflict.conflicts[0].text, D);
+});

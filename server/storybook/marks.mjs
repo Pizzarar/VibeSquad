@@ -556,6 +556,7 @@ export function locked(repo, fn) {
 
 async function reviewBranches(repo) {
   const r = await runGit(repo, ["for-each-ref", "--sort=-refname", "--format=%(refname:short)", "refs/heads/storybook/review-*"]);
+  if (!r.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
   return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 }
 const samePath = (a, b) => {
@@ -741,6 +742,7 @@ async function addWorktree(repo, args, branch) {
  */
 async function worktreeMap(repo) {
   const r = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  if (!r.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
   const map = new Map();
   let p = null, first = true, isMain = false;
   for (const line of r.out.split("\n")) {
@@ -800,25 +802,46 @@ function nextTodayBranchName(base, existing) {
   return `${base}-r${String(next).padStart(2, "0")}`;
 }
 
-async function readSheetAtRef(repo, ref) {
-  if (!ref) return null;
-  const r = await runGit(repo, ["show", `${ref}:${SHEET}`]);
-  return r.ok ? r.out : null;
+const UNKNOWN_BRANCH_MSG = "Could not check your review branch right now. Nothing was changed; try again.";
+
+function isMissingPathGitError(res) {
+  return Boolean(res && !res.ok && res.code === 128 && /does not exist in|exists on disk, but not in/i.test(res.err || ""));
 }
 
-function staleMarkContentHash(m, { branchBlob = "", mergeBaseBlob = "" } = {}) {
+async function readSheetAtRefChecked(repo, ref) {
+  if (!ref) return { ok: true, text: null };
+  const r = await runGit(repo, ["show", `${ref}:${SHEET}`]);
+  if (r.ok) return { ok: true, text: r.out };
+  if (isMissingPathGitError(r)) return { ok: true, text: null };
+  return { ok: false, err: r.err || `git show failed (${r.code ?? "error"})` };
+}
+
+async function readBlobShaChecked(repo, ref, file) {
+  const r = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${ref}:${file}`]);
+  if (r.ok) return { ok: true, sha: r.out.trim() };
+  if (r.code === 1) return { ok: true, sha: "" };
+  return { ok: false, sha: "", err: r.err || `git rev-parse failed (${r.code ?? "error"})` };
+}
+
+async function readSheetAtRef(repo, ref) {
+  const r = await readSheetAtRefChecked(repo, ref);
+  return r.ok ? r.text : null;
+}
+
+function staleMarkContentHash(m, { branchBlob = "", mergeBaseBlob = "", mainBlob = "" } = {}) {
   const h = createHash("sha256");
   if (m?.reason === "edit-needs-look") {
     h.update(JSON.stringify({
-      v: 1,
+      v: 2,
       reason: "edit-needs-look",
       file: String(m?.file ?? ""),
       branchBlob: String(branchBlob ?? ""),
       mergeBaseBlob: String(mergeBaseBlob ?? ""),
+      mainBlob: String(mainBlob ?? ""),
     }));
   } else {
     h.update(JSON.stringify({
-      v: 1,
+      v: 2,
       reason: String(m?.reason ?? ""),
       status: String(m?.status ?? ""),
       note: String(m?.note ?? ""),
@@ -827,6 +850,7 @@ function staleMarkContentHash(m, { branchBlob = "", mergeBaseBlob = "" } = {}) {
         Object.entries(m?.contracts ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
       ),
       oldText: m?.oldText ?? null,
+      newText: m?.newText ?? null,
     }));
   }
   return h.digest("hex");
@@ -1086,30 +1110,41 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
   const unmerged = [];
   const undecided = [];
   const undecidedMeta = {};
-  if (!candidates.length) return { unmerged, undecided, undecidedMeta };
-  if (!mergeBase) return { unmerged: [], undecided: [...candidates], undecidedMeta };
+  let incomplete = false;
+  if (!candidates.length) return { unmerged, undecided, undecidedMeta, incomplete };
+  if (!mergeBase) return { unmerged: [], undecided: [...candidates], undecidedMeta, incomplete: true };
 
   const differing = [];
   const blobInfo = new Map(); // f -> { bSha, mSha, mbSha }
   for (const f of candidates) {
     const [bObj, mObj, mbObj] = await Promise.all([
-      runGit(repo, ["rev-parse", "--verify", "--quiet", `${branch}:${f}`]),
-      runGit(repo, ["rev-parse", "--verify", "--quiet", `${main}:${f}`]),
-      runGit(repo, ["rev-parse", "--verify", "--quiet", `${mergeBase}:${f}`]),
+      readBlobShaChecked(repo, branch, f),
+      readBlobShaChecked(repo, main, f),
+      readBlobShaChecked(repo, mergeBase, f),
     ]);
-    const bSha = bObj.ok ? bObj.out.trim() : "";
-    const mSha = mObj.ok ? mObj.out.trim() : "";
-    const mbSha = mbObj.ok ? mbObj.out.trim() : "";
+    if (!bObj.ok || !mObj.ok || !mbObj.ok) {
+      incomplete = true;
+      undecided.push(f);
+      undecidedMeta[f] = { branchBlob: bObj.sha, mergeBaseBlob: mbObj.sha, mainBlob: mObj.sha };
+      continue;
+    }
+    const bSha = bObj.sha;
+    const mSha = mObj.sha;
+    const mbSha = mbObj.sha;
     if (bSha === mSha) continue; // identical on main today -> landed
     differing.push(f);
     blobInfo.set(f, { bSha, mSha, mbSha });
   }
-  if (!differing.length) return { unmerged, undecided, undecidedMeta };
+  if (!differing.length) return { unmerged, undecided, undecidedMeta, incomplete };
 
   const markUndecided = (f) => {
     const info = blobInfo.get(f);
     undecided.push(f);
-    undecidedMeta[f] = { branchBlob: info?.bSha ?? "", mergeBaseBlob: info?.mbSha ?? "" };
+    undecidedMeta[f] = {
+      branchBlob: info?.bSha ?? "",
+      mergeBaseBlob: info?.mbSha ?? "",
+      mainBlob: info?.mSha ?? "",
+    };
   };
 
   // Check exact blob history across mergeBase..main in one git log call.
@@ -1117,6 +1152,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     "log", "--no-merges", "--no-renames", `--max-count=${MAX_APPLIED_LOG_COMMITS}`,
     "--format=%x1e%H", "--raw", "--no-abbrev", "-z", `${mergeBase}..${main}`, "--", ...differing,
   ], { literalPathspecs: true });
+  if (!rawRes.ok) incomplete = true;
   const rawParsed = rawRes.ok ? parseRawLogBlobs(rawRes.out, differing) : null;
 
   for (const f of differing) {
@@ -1128,6 +1164,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
 
     // Check if ANY commit (including merge commits) touched this file on main since mergeBase.
     const anyTouch = await runGit(repo, ["log", "-n", "1", "--format=%H", `${mergeBase}..${main}`, "--", f], { literalPathspecs: true });
+    if (!anyTouch.ok) incomplete = true;
     if (anyTouch.ok && !anyTouch.out.trim() && mSha === mbSha) {
       unmerged.push(f); // definitely unmerged: main never touched this file
       continue;
@@ -1135,7 +1172,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
 
     // Main touched this file. Compare unified diff hunks (handles squash merges where main edited other lines).
     const branchDiff = await runGit(repo, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U3", mergeBase, branch, "--", f], { literalPathspecs: true });
-    if (!branchDiff.ok) { markUndecided(f); continue; }
+    if (!branchDiff.ok) { incomplete = true; markUndecided(f); continue; }
     const branchHunks = parseFileDiffHunks(branchDiff.out);
     if (!branchHunks || !branchHunks.length) {
       markUndecided(f);
@@ -1146,7 +1183,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
       "log", "--no-merges", "--no-color", "--no-ext-diff", "--no-renames",
       `--max-count=${MAX_APPLIED_PATCH_COMMITS}`, "-U3", "-p", "--format=%x1e%H", `${mergeBase}..${main}`, "--", f,
     ], { literalPathspecs: true });
-    if (!mainLog.ok) { markUndecided(f); continue; }
+    if (!mainLog.ok) { incomplete = true; markUndecided(f); continue; }
 
     const mainChunks = mainLog.out.split("\x1e").filter(Boolean);
     const mainHunksBySig = new Map();
@@ -1170,7 +1207,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
       mbLinesLoaded = true;
       if (!mbSha) return null;
       const mbRes = await runGit(repo, ["show", `${mergeBase}:${f}`]);
-      if (!mbRes.ok) return null;
+      if (!mbRes.ok) { incomplete = true; return null; }
       mbLinesCache = mbRes.out.replace(/\r\n?/g, "\n").split("\n");
       return mbLinesCache;
     };
@@ -1185,7 +1222,9 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
       "log", "--no-merges", "--no-color", "--no-ext-diff", "--no-renames",
       `--max-count=${MAX_APPLIED_PATCH_COMMITS}`, "-U3", "-p", "--format=%x1e%H", `${mergeBase}..${branch}`, "--", f,
     ], { literalPathspecs: true });
-    if (branchLog.ok) {
+    if (!branchLog.ok) {
+      incomplete = true;
+    } else {
       const branchChunks = branchLog.out.split("\x1e").filter(Boolean);
       const branchTruncated = branchChunks.length >= MAX_APPLIED_PATCH_COMMITS;
       if (!branchTruncated && branchChunks.length > 0 && mainParseOk) {
@@ -1207,7 +1246,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     markUndecided(f);
   }
 
-  return { unmerged, undecided, undecidedMeta };
+  return { unmerged, undecided, undecidedMeta, incomplete };
 }
 
 function isStaleDealtWith(m, todayIdx, mainIdx) {
@@ -1238,20 +1277,52 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     mainSha ? Promise.resolve(mainSha) : resolveCommitSha(repo, main),
     live ? pendingRows(live) : Promise.resolve(0),
   ]);
-  const cacheKey = branchSha && resolvedMainSha ? `${lockKey(repo)}\0${branchSha}\0${resolvedMainSha}` : null;
-  let cached = cacheKey ? getCachedInspect(cacheKey) : null;
+  const makeUnknown = (reason = UNKNOWN_BRANCH_MSG) => ({
+    branch,
+    path: live,
+    isAncestor: false,
+    behindCount: 0,
+    pending,
+    mergeBase: null,
+    appliedFiles: [],
+    undecidedAppliedFiles: [],
+    hasAppliedEdits: false,
+    openMarks: 0,
+    carryMarks: [],
+    staleMarks: [],
+    alreadyInMain: 0,
+    isOpen: true,
+    statusUnknown: true,
+    unknownReason: reason,
+  });
+
+  if (!branchSha || !resolvedMainSha) {
+    return makeUnknown();
+  }
+
+  const cacheKey = `${lockKey(repo)}\0${branchSha}\0${resolvedMainSha}`;
+  let cached = getCachedInspect(cacheKey);
 
   if (!cached) {
-    const isAncestor = (await runGit(repo, ["merge-base", "--is-ancestor", branch, main])).ok;
+    let incomplete = false;
+    const isAncRes = await runGit(repo, ["merge-base", "--is-ancestor", branch, main]);
+    if (!isAncRes.ok && isAncRes.code !== 1) {
+      return makeUnknown();
+    }
+    const isAncestor = isAncRes.ok;
     // L3: Always count commits behind main, even when branch is already an ancestor (merged while main moved on).
     const revCnt = await runGit(repo, ["rev-list", "--count", `${branch}..${main}`]);
-    const behindCount = revCnt.ok ? Number(revCnt.out.trim()) || 0 : 0;
+    const behindRaw = revCnt.ok ? revCnt.out.trim() : "";
+    if (!revCnt.ok || !/^\d+$/.test(behindRaw)) {
+      return makeUnknown();
+    }
+    const behindCount = Number(behindRaw);
 
     if (isAncestor) {
       cached = {
         isAncestor: true,
         behindCount,
-        mergeBase: branchSha || branch,
+        mergeBase: branchSha,
         appliedFiles: [],
         undecidedAppliedFiles: [],
         undecidedMeta: {},
@@ -1260,32 +1331,54 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
       };
     } else {
       const mbRes = await runGit(repo, ["merge-base", branch, main]);
-      const mergeBase = mbRes.ok ? mbRes.out.trim() : null;
+      if (!mbRes.ok || !mbRes.out.trim()) {
+        return makeUnknown();
+      }
+      const mergeBase = mbRes.out.trim();
       let appliedFiles = [];
       let undecidedAppliedFiles = [];
       let undecidedMeta = {};
-      if (mergeBase) {
-        const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
-        if (diffRes.ok) {
-          const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
-          const classified = await classifyAppliedFiles(repo, branch, main, mergeBase, candidates);
-          appliedFiles = classified.unmerged;
-          undecidedAppliedFiles = classified.undecided;
-          undecidedMeta = classified.undecidedMeta;
-        }
+      const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
+      if (!diffRes.ok) {
+        return makeUnknown();
       }
-      const committedSheet = await readSheetAtRef(repo, branch);
+      const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
+      const classified = await classifyAppliedFiles(repo, branch, main, mergeBase, candidates);
+      if (classified.incomplete) {
+        incomplete = true;
+      }
+      appliedFiles = classified.unmerged;
+      undecidedAppliedFiles = classified.undecided;
+      undecidedMeta = classified.undecidedMeta;
+
+      const committedRes = await readSheetAtRefChecked(repo, branch);
+      if (!committedRes.ok) {
+        return makeUnknown();
+      }
+      const committedSheet = committedRes.text;
       let analysis;
       if (committedSheet == null) {
         analysis = { openCount: 1, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
       } else {
-        const baseSheet = mergeBase ? await readSheetAtRef(repo, mergeBase) : null;
+        const baseRes = await readSheetAtRefChecked(repo, mergeBase);
+        if (!baseRes.ok) {
+          return makeUnknown();
+        }
+        const baseSheet = baseRes.text;
         if (baseSheet != null && committedSheet === baseSheet) {
           analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
         } else {
-          const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+          let resolvedMainSheet = mainSheet;
+          if (resolvedMainSheet === undefined) {
+            const msRes = await readSheetAtRefChecked(repo, main);
+            if (!msRes.ok) return makeUnknown();
+            resolvedMainSheet = msRes.text;
+          }
           analysis = analyzeReviewMarks(baseSheet, committedSheet, resolvedMainSheet);
         }
+      }
+      if (incomplete) {
+        return makeUnknown();
       }
       cached = {
         isAncestor: false,
@@ -1298,14 +1391,14 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
         hasRevSheet: committedSheet != null,
       };
     }
-    if (cacheKey) setCachedInspect(cacheKey, cached);
+    setCachedInspect(cacheKey, cached);
   }
 
   if (cached.isAncestor && pending === 0) {
     return {
       branch, path: live, isAncestor: true, behindCount: cached.behindCount, pending: 0, mergeBase: branch,
       appliedFiles: [], undecidedAppliedFiles: [], hasAppliedEdits: false, openMarks: 0, carryMarks: [], staleMarks: [],
-      alreadyInMain: 0, isOpen: false,
+      alreadyInMain: 0, isOpen: false, statusUnknown: false,
     };
   }
 
@@ -1321,11 +1414,18 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     if (revSheet == null) {
       analysis = { openCount: pending, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
     } else {
-      const baseSheet = cached.mergeBase ? await readSheetAtRef(repo, cached.mergeBase) : null;
+      const baseRes = cached.mergeBase ? await readSheetAtRefChecked(repo, cached.mergeBase) : { ok: true, text: null };
+      if (!baseRes.ok) return makeUnknown();
+      const baseSheet = baseRes.text;
       if (baseSheet != null && revSheet === baseSheet) {
         analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
       } else {
-        const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+        let resolvedMainSheet = mainSheet;
+        if (resolvedMainSheet === undefined) {
+          const msRes = await readSheetAtRefChecked(repo, main);
+          if (!msRes.ok) return makeUnknown();
+          resolvedMainSheet = msRes.text;
+        }
         analysis = analyzeReviewMarks(baseSheet, revSheet, resolvedMainSheet);
       }
     }
@@ -1353,6 +1453,7 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     staleMarks,
     alreadyInMain: analysis.alreadyInMain,
     isOpen,
+    statusUnknown: false,
   };
 }
 
@@ -1371,11 +1472,14 @@ async function collectCarryoverStaleMarks(
     (Array.isArray(excludeBranches) ? excludeBranches : (excludeBranches ? [excludeBranches] : [])).filter(Boolean),
   );
   const ancTargets = (ancestorOfBranches ?? [...skipSet]).filter(Boolean);
+  const todayIdx = todaySheet != null ? indexSheetRows(todaySheet) : null;
+  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
   const collected = [];
   const seenKeys = new Set();
 
   for (const m of filterDismissedStale(seedStale, dismissed)) {
     if (seenKeys.has(m.key)) continue;
+    if (isStaleDealtWith(m, todayIdx, mainIdx)) continue;
     seenKeys.add(m.key);
     collected.push(m);
   }
@@ -1384,8 +1488,6 @@ async function collectCarryoverStaleMarks(
   const older = all.filter((b) => !skipSet.has(b));
   if (!older.length) return collected;
 
-  const todayIdx = todaySheet != null ? indexSheetRows(todaySheet) : null;
-  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
   const resolvedWtMap = wtMap ?? await worktreeMap(repo);
   let scanned = 0;
   let openChecked = 0;
@@ -1394,12 +1496,15 @@ async function collectCarryoverStaleMarks(
     scanned++;
     let isAnc = false;
     for (const target of ancTargets) {
-      if ((await runGit(repo, ["merge-base", "--is-ancestor", b, target])).ok) { isAnc = true; break; }
+      const ancRes = await runGit(repo, ["merge-base", "--is-ancestor", b, target]);
+      if (!ancRes.ok && ancRes.code !== 1) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+      if (ancRes.ok) { isAnc = true; break; }
     }
     if (isAnc) continue;
     const wt = lookupWorktree(resolvedWtMap, b);
     const live = wt && fs.existsSync(wt) ? wt : null;
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet, expectedCommonDir });
+    if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
     if (!info.isOpen) continue;
     openChecked++;
     for (const m of info.staleMarks) {
@@ -1499,14 +1604,18 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   const wtMap = await worktreeMap(repo);
   const { base, existing } = await todayReviewBranches(repo, now, allBranches);
   const mainSha = await resolveCommitSha(repo, main);
-  const mainSheet = await readSheetAtRef(repo, main);
+  const mainSheetRes = await readSheetAtRefChecked(repo, main);
+  if (!mainSheetRes.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+  const mainSheet = mainSheetRes.text;
   const { resolveManagedWorktreePath } = create ? await import("../team-worktrees.mjs") : { resolveManagedWorktreePath: null };
   const makeDest = (b) => wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, b);
   const readBranchSheet = async (branch, p) => {
     if (p) {
       try { return readSheet(p); } catch (err) { if (err?.code !== "ENOENT") throw err; }
     }
-    return readSheetAtRef(repo, branch);
+    const r = await readSheetAtRefChecked(repo, branch);
+    if (!r.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+    return r.text;
   };
 
   // 1. Existing branch(es) from today
@@ -1515,6 +1624,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     const wt = lookupWorktree(wtMap, todayB);
     const live = wt && fs.existsSync(wt) ? wt : null;
     const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, mainSha, mainSheet, expectedCommonDir: repoInfo.commonDirReal });
+    if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
 
     // Up to date with main, OR holds genuinely unmerged applied edits that must not vanish or be overwritten.
     if (info.behindCount === 0 || info.hasAppliedEdits) {
@@ -1854,12 +1964,18 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
  * Branches whose marks are all cleared or already in main (and with no applied edits) count as finished.
  */
 async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined } = {}) {
-  const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+  let resolvedMainSheet = mainSheet;
+  if (resolvedMainSheet === undefined) {
+    const msRes = await readSheetAtRefChecked(repo, main);
+    if (!msRes.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+    resolvedMainSheet = msRes.text;
+  }
   const resolvedWtMap = wtMap ?? await worktreeMap(repo);
   for (const b of (allBranches ?? await reviewBranches(repo))) {
     const p = lookupWorktree(resolvedWtMap, b);
     const live = p && fs.existsSync(p) ? p : null;
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet: resolvedMainSheet, expectedCommonDir });
+    if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
     if (info.isOpen) return info;
   }
   return null;
@@ -3087,7 +3203,8 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       const currentStale = ses.staleMarks ?? [];
       const currentMap = new Map(currentStale.map((m) => [`${m.sourceBranch ?? ""}\u0000${m.key}`, m]));
       const dismissed = readDismissedStale(repoInfo.commonDirReal);
-      let wrote = false;
+      const toAdd = [];
+      const missing = [];
       for (const item of rawItems) {
         const sb = typeof item?.sourceBranch === "string" ? item.sourceBranch.trim() : "";
         const key = typeof item?.key === "string" ? item.key : "";
@@ -3103,13 +3220,24 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
           contentHash = item.contentHash;
         } else {
           const found = currentMap.get(`${sb}\u0000${key}`);
-          if (!found?.contentHash) continue; // never store a contentless dismissal that could hide future content
+          if (!found?.contentHash) {
+            missing.push({ sourceBranch: sb, key });
+            continue;
+          }
           contentHash = found.contentHash;
         }
-        dismissed.add(staleDismissKey(sb, key, contentHash));
-        wrote = true;
+        toAdd.push(staleDismissKey(sb, key, contentHash));
       }
-      if (wrote) writeDismissedStale(repoInfo.commonDirReal, dismissed);
+      if (missing.length > 0) {
+        throw new MarkError(
+          missing.length === 1
+            ? "That item is no longer in the list. Refresh to see the latest list."
+            : "Some items are no longer in the list. Refresh to see the latest list.",
+          409,
+        );
+      }
+      for (const dk of toAdd) dismissed.add(dk);
+      if (toAdd.length) writeDismissedStale(repoInfo.commonDirReal, dismissed);
       return { ok: true, staleMarks: filterDismissedStale(currentStale, dismissed) };
     }),
     previewApply: () => locked(repo, async () => {

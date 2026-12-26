@@ -2597,3 +2597,183 @@ test("L4 round 3: Review page preview on main-plus-carry runs tool dry run and c
     fake.cleanup();
   }
 }));
+
+test("M1 round 4: failed git diff in inspectReviewBranch is never cached, treated as unknown (503), does not drop applied edits, and recovers next read", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  const binDir = path.join(fake.root, "fake-bin");
+  const flagFile = path.join(fake.root, "fail-diff.flag");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const origPath = process.env.PATH;
+  try {
+    clearBranchInspectCache();
+    // Create today's review branch with an applied edit that is behind main.
+    const wtOld = path.join(wtRoot, "storybook-review-2026-12-26");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-26", wtOld, "origin/main");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Applied edit to keep."),
+      "utf8",
+    );
+    git(wtOld, "add", "data/squad.json");
+    git(wtOld, "commit", "-q", "-m", "applied edit");
+
+    // Advance main on an unrelated file so behindCount > 0.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "main moved\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "main moved");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // Real wrapper script earlier in PATH that fails `git diff --name-only` while flag file exists.
+    fs.mkdirSync(binDir, { recursive: true });
+    const wrapper = path.join(binDir, "git");
+    fs.writeFileSync(
+      wrapper,
+      `#!/bin/sh\nif [ -f "${flagFile}" ]; then\n  case " $* " in\n    *" diff --name-only "*) echo "simulated diff failure" >&2; exit 2 ;;\n  esac\nfi\nPATH="${origPath}"\nexport PATH\nexec "${realGit}" "$@"\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    fs.writeFileSync(flagFile, "1", "utf8");
+    process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await assert.rejects(
+      () => api.get(),
+      (err) => err?.status === 503 && /could not check your review branch/i.test(err.message),
+      "GET fails safely with 503 when git diff fails",
+    );
+    await assert.rejects(
+      () => api.set([{ target: BIO, action: "ok" }]),
+      (err) => err?.status === 503 && /could not check your review branch/i.test(err.message),
+      "set() refuses with 503 instead of creating a new branch from main",
+    );
+    assert.equal(branchInspectCacheStats().size, 0, "failed git diff must NOT populate inspect cache");
+    assert.equal(
+      git(fake.clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/storybook/review-2026-12-26*"),
+      "storybook/review-2026-12-26",
+      "no fresh -r02 branch created when inspection failed",
+    );
+
+    // Clear the failure flag -> next read tries again and sees the real applied edit!
+    fs.rmSync(flagFile);
+    const recovered = await api.get();
+    assert.equal(recovered.branch, "storybook/review-2026-12-26");
+    assert.equal(recovered.compareKind, "open-review-behind");
+    assert.equal(branchInspectCacheStats().size, 1, "successful inspection is cached");
+  } finally {
+    process.env.PATH = origPath;
+    fake.cleanup();
+  }
+}));
+
+test("M2 round 4: dismissal hash covers main's current text (newText for sheet marks, mainBlob for edit-needs-look)", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    const wtOld = path.join(wtRoot, "storybook-review-2026-12-01");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-01", wtOld, "origin/main");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Old branch draft."),
+      "utf8",
+    );
+    git(wtOld, "add", "data/squad.json");
+    git(wtOld, "commit", "-q", "-m", "old squad edit");
+
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-12-01T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: WARY, action: "redo", note: "tighten line" }]);
+    await apiOld.commit();
+
+    // Main changes both files to version B.
+    fs.writeFileSync(path.join(fake.origin, "data/squad.json"), FILES["data/squad.json"].replace("A former paramedic.", "Main squad B."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc text B."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, SHEET), FILES[SHEET].replace("Doc frowns.", "Doc text B."), "utf8");
+    git(fake.origin, "add", "data/squad.json", "data/trader_relations.json", SHEET);
+    git(fake.origin, "commit", "-q", "-m", "main version B");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const gB = await api.get();
+    assert.equal(gB.staleMarks?.length, 2);
+    const sheetB = gB.staleMarks.find((m) => m.reason === "text-changed");
+    const editB = gB.staleMarks.find((m) => m.reason === "edit-needs-look");
+    assert.ok(sheetB && editB);
+
+    await api.dismissStale({
+      items: [
+        { sourceBranch: sheetB.sourceBranch, key: sheetB.key, contentHash: sheetB.contentHash },
+        { sourceBranch: editB.sourceBranch, key: editB.key, contentHash: editB.contentHash },
+      ],
+    });
+    assert.equal((await api.get()).staleMarks?.length ?? 0, 0, "both dismissed at main version B");
+
+    // Main changes ONLY the sheet mark line to version C -> sheet mark comes back, edit-needs-look stays dismissed.
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc text C."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, SHEET), FILES[SHEET].replace("Doc frowns.", "Doc text C."), "utf8");
+    git(fake.origin, "add", "data/trader_relations.json", SHEET);
+    git(fake.origin, "commit", "-q", "-m", "main sheet version C");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const gC1 = await api.get();
+    assert.equal(gC1.staleMarks?.length, 1, "changed sheet newText brings back dismissed sheet mark");
+    assert.equal(gC1.staleMarks[0].reason, "text-changed");
+    assert.equal(gC1.staleMarks[0].newText, "Doc text C.");
+    assert.notEqual(gC1.staleMarks[0].contentHash, sheetB.contentHash);
+
+    // Main changes the edit-needs-look file to version C -> edit-needs-look comes back too!
+    fs.writeFileSync(path.join(fake.origin, "data/squad.json"), FILES["data/squad.json"].replace("A former paramedic.", "Main squad C."), "utf8");
+    git(fake.origin, "add", "data/squad.json");
+    git(fake.origin, "commit", "-q", "-m", "main squad version C");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const gC2 = await api.get();
+    assert.equal(gC2.staleMarks?.length, 2, "changed main blob brings back dismissed edit-needs-look");
+    const editC = gC2.staleMarks.find((m) => m.reason === "edit-needs-look");
+    assert.notEqual(editC.contentHash, editB.contentHash);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("L1/L2 round 4: set() and reload return the same staleMarks, and dismissing a missing item without hash returns 409", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    // Old branch with a mark on WARY that becomes stale when main changes WARY.
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-12-20T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: WARY, action: "redo", note: "old wary note" }]);
+    await apiOld.commit();
+
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc smiles."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, SHEET), FILES[SHEET].replace("Doc frowns.", "Doc smiles."), "utf8");
+    git(fake.origin, "add", "data/trader_relations.json", SHEET);
+    git(fake.origin, "commit", "-q", "-m", "main updates wary");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const g0 = await api.get();
+    assert.equal(g0.staleMarks?.length, 1);
+
+    // L2: dismissing a key that isn't in the list (without contentHash) fails with 409 instead of silently returning ok:true.
+    await assert.rejects(
+      () => api.dismissStale({ sourceBranch: "storybook/review-2026-12-20", key: "missing\u0000key" }),
+      (err) => err?.status === 409 && /no longer in the list/i.test(err.message),
+      "dismissStale without hash on missing item returns 409 plain error",
+    );
+
+    // L1: marking the stale row on today's sheet returns the same staleMarks as a subsequent GET.
+    const waryNow = { ...WARY, seen: "Doc smiles." };
+    const saved = await api.set([{ target: waryNow, action: "redo", note: "reviewed updated line" }]);
+    const reloaded = await api.get();
+    assert.deepEqual(saved.staleMarks ?? [], reloaded.staleMarks ?? [], "set() response and reload return the exact same staleMarks");
+    assert.equal(reloaded.staleMarks?.length ?? 0, 0);
+  } finally {
+    fake.cleanup();
+  }
+}));

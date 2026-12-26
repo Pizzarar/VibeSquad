@@ -47,6 +47,9 @@ const STATE_FILE = "vault-state.json";
 const CACHE_DIR = "vault-cache";
 const HISTORY_DIR = "vault-history";
 const STORY_TODO_RE = /^STORY-TODO:\s*/;
+const MAX_PENDING_APPLIED = 500;
+const MAX_LANDED_LOG_COMMITS = 50;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 
 const stripStoryTodo = (s) => normalizeBlockText(s).replace(STORY_TODO_RE, "");
 
@@ -510,6 +513,140 @@ function indexSheetById(sheetText) {
     if (id) map.set(id, r);
   }
   return map;
+}
+
+async function resolveMainCommitSha(repoPath) {
+  if (!repoPath) return null;
+  const def = await defaultBranch(repoPath);
+  const remoteRef = `origin/${def}`;
+  try {
+    return { ref: remoteRef, sha: await resolveRef(repoPath, remoteRef) };
+  } catch {
+    try {
+      return { ref: def, sha: await resolveRef(repoPath, def) };
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function readJsonFieldAtRef(repoPath, sha, file, segs, jsonCache) {
+  const key = `${sha}\0${file}`;
+  let parsed = jsonCache.get(key);
+  if (parsed === undefined) {
+    const raw = await gitReadFile(repoPath, sha, file);
+    if (raw == null) {
+      parsed = null;
+    } else {
+      try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    }
+    jsonCache.set(key, parsed);
+  }
+  if (!parsed) return { ok: false, value: null };
+  const found = getAtPath(parsed, segs);
+  if (!found.ok || typeof found.value !== "string") return { ok: false, value: null };
+  return { ok: true, value: stripStoryTodo(found.value) };
+}
+
+async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, blobLogCache }) {
+  if (!entry || typeof entry.file !== "string" || !entry.file) return false;
+  if (!Array.isArray(entry.dataPath) || !entry.dataPath.length) return false;
+  if (typeof entry.text !== "string") return false;
+  if (entry.baseHash && entry.hash === entry.baseHash) return false;
+
+  const headField = await readJsonFieldAtRef(repoPath, mainSha, entry.file, entry.dataPath, jsonCache);
+  if (headField.ok && headField.value === entry.text) return true;
+
+  const baseSha = typeof entry.appliedMainSha === "string" && COMMIT_SHA_RE.test(entry.appliedMainSha)
+    ? entry.appliedMainSha
+    : null;
+  if (!baseSha || baseSha === mainSha) return false;
+
+  const logKey = `${baseSha}\0${mainSha}\0${entry.file}`;
+  let commits = blobLogCache.get(logKey);
+  if (commits === undefined) {
+    const r = await runGit(repoPath, [
+      "log", `--max-count=${MAX_LANDED_LOG_COMMITS}`, "--format=%H", `${baseSha}..${mainSha}`, "--", entry.file,
+    ], { literalPathspecs: true });
+    commits = r.ok ? r.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s) && s !== mainSha) : [];
+    blobLogCache.set(logKey, commits);
+  }
+  for (const cSha of commits) {
+    const f = await readJsonFieldAtRef(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
+    if (f.ok && f.value === entry.text) return true;
+  }
+  return false;
+}
+
+/**
+ * Advance baseline text in VS's vault state for any previously applied line that has now landed in main.
+ * Only ever inspects main (`origin/<default>`, falling back to `<default>`), never a review branch,
+ * and never writes to the owner's vault. Older state files without `pendingApplied` keep working as-is.
+ */
+async function advanceLandedBaselines(state, repoPath, mainSha) {
+  const pending = Array.isArray(state?.pendingApplied) ? state.pendingApplied : [];
+  if (!pending.length || !mainSha || !state?.files) {
+    return { state, changed: false, landedCount: 0 };
+  }
+  const jsonCache = new Map();
+  const blobLogCache = new Map();
+  const landedIndices = new Set();
+  const maxLandedIdxById = new Map();
+  let files = null;
+  let landedCount = 0;
+
+  for (let i = 0; i < pending.length; i++) {
+    const entry = pending[i];
+    if (!entry || typeof entry.id !== "string" || !entry.id) continue;
+    const landed = await didTextLandInMain(repoPath, mainSha, entry, { jsonCache, blobLogCache });
+    if (!landed) continue;
+
+    if (!files) {
+      files = structuredClone(state.files);
+    }
+    const text = normalizeBlockText(entry.text);
+    const hash = typeof entry.hash === "string" && entry.hash ? entry.hash : hashBlockText(text);
+    const baseEntry = getBaselineBlock(files, entry.id);
+    if (baseEntry) {
+      files[baseEntry.rel].blocks[entry.id] = {
+        ...baseEntry.block,
+        text,
+        hash,
+      };
+      // Clear whole-file fast-path hash so computeVaultDiff always checks blocks for this file.
+      files[baseEntry.rel].fileHash = null;
+    }
+    if (entry.relPath && entry.relPath !== baseEntry?.rel && files[entry.relPath]?.blocks?.[entry.id]) {
+      files[entry.relPath].blocks[entry.id] = {
+        ...files[entry.relPath].blocks[entry.id],
+        text,
+        hash,
+      };
+      files[entry.relPath].fileHash = null;
+    }
+    landedIndices.add(i);
+    maxLandedIdxById.set(entry.id, i);
+    landedCount++;
+  }
+
+  if (!landedCount) {
+    return { state, changed: false, landedCount: 0 };
+  }
+  // Drop landed entries and any older unlanded entries for the same line superseded by a newer landed apply.
+  const remaining = pending.filter((entry, idx) => {
+    if (landedIndices.has(idx)) return false;
+    const maxIdx = entry?.id ? maxLandedIdxById.get(entry.id) : undefined;
+    return maxIdx === undefined || idx > maxIdx;
+  });
+  return {
+    state: {
+      ...state,
+      files,
+      pendingApplied: remaining,
+    },
+    changed: true,
+    landedCount,
+  };
 }
 
 function getBaselineBlock(baselineFiles, id) {
@@ -1029,8 +1166,16 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     };
   }
 
+  const mainInfo = Array.isArray(state.pendingApplied) && state.pendingApplied.length > 0
+    ? await resolveMainCommitSha(repoPath)
+    : null;
+  const landed = mainInfo
+    ? await advanceLandedBaselines(state, repoPath, mainInfo.sha)
+    : { state, changed: false, landedCount: 0 };
+  const activeState = landed.state;
+
   const diff = computeVaultDiff({
-    baselineFiles: state.files,
+    baselineFiles: activeState.files,
     parsedFiles: parsed.files,
     rowsById: sheetInfo.rowsById,
     skippedInfo,
@@ -1042,7 +1187,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
   const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
 
-  let nextState = { ...state, lastReadAt: nowIso };
+  let nextState = { ...activeState, lastReadAt: nowIso };
   if (reachable) {
     nextState.lastReachableAt = nowIso;
     try {
@@ -1143,7 +1288,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
       changedItems.push({ id: item.id, label: item.label, reason: "changed since you looked" });
       continue;
     }
-    toApply.push({ id: item.id, targetId: item.targetId, text: item.text, label: item.label });
+    toApply.push({
+      id: item.id,
+      targetId: item.targetId,
+      relPath: item.relPath,
+      baseHash: hashBlockText(normalizeBlockText(item.baseText ?? "")),
+      text: item.text,
+      label: item.label,
+    });
   }
 
   for (const [pickId, pick] of Object.entries(picks)) {
@@ -1175,7 +1327,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
         changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
         continue;
       }
-      toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(opt.text), label: c.label });
+      toApply.push({
+        id: c.id,
+        targetId: c.targetId,
+        relPath: opt.relPath,
+        baseHash: c.baseHash,
+        text: normalizeBlockText(opt.text),
+        label: c.label,
+      });
     } else if (c.kind === "three_way") {
       if (pick.action === "keep-mine") {
         const hasBaseHash = typeof pick.baseHash === "string" && pick.baseHash.length > 0;
@@ -1189,7 +1348,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
           changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
           continue;
         }
-        toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(c.text), label: c.label });
+        toApply.push({
+          id: c.id,
+          targetId: c.targetId,
+          relPath: c.relPath,
+          baseHash: c.baseHash,
+          text: normalizeBlockText(c.text),
+          label: c.label,
+        });
       }
       // keep-game / skip -> intentionally do not apply
     }
@@ -1223,6 +1389,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
 
   const jsonCache = new Map();
   const marksToWrite = [];
+  const appliedMeta = [];
   for (const item of toApply) {
     if (item.text.length > MAX_TEXT) {
       throw new MarkError(`"${item.label}" is too long to apply (${item.text.length} characters; max ${MAX_TEXT}). Nothing was recorded.`, 400);
@@ -1297,8 +1464,19 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
       action: "edit",
       text: item.text,
     });
+    appliedMeta.push({
+      id: item.id,
+      targetId: item.targetId,
+      relPath: item.relPath ?? null,
+      file: row.file,
+      dataPath: segs,
+      text: item.text,
+      hash: hashBlockText(item.text),
+      baseHash: item.baseHash ?? hashBlockText(stripStoryTodo(sheetText)),
+    });
   }
 
+  const mainAtApply = await resolveMainCommitSha(repoPath);
   const api = marksFor(repoPath, { allowedGitRoots, now: () => now, autoCommitMs: 0, ...marksOpts });
   const applied = await api.applyAtomic(marksToWrite);
   const beforeHead = applied.beforeHead;
@@ -1322,7 +1500,16 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     undoneAt: null,
   };
   if (state) {
-    writeState(key, { ...state, lastApply }, home);
+    const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+    const newEntries = appliedMeta.map((meta) => ({
+      ...meta,
+      branch: applied.branch,
+      commit: afterHead,
+      appliedMainSha: mainAtApply?.sha ?? null,
+      appliedAt: at,
+    }));
+    const pendingApplied = [...prevPending, ...newEntries].slice(-MAX_PENDING_APPLIED);
+    writeState(key, { ...state, lastApply, pendingApplied }, home);
   }
   return {
     ok: true,
@@ -1400,7 +1587,13 @@ export async function undoVaultApply(projectKey, { repoPath, home, allowedGitRoo
       clearStagedTx(txGitDir);
       txGitDir = null;
       const undoneAt = new Date(now).toISOString();
-      writeState(key, { ...state, lastApply: { ...la, undoneAt, undoCommit: committed } }, home);
+      const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+      const pendingApplied = prevPending.filter((entry) => entry?.commit !== la.afterHead);
+      writeState(key, {
+        ...state,
+        lastApply: { ...la, undoneAt, undoCommit: committed },
+        ...(prevPending.length ? { pendingApplied } : {}),
+      }, home);
       return {
         ok: true,
         branch: la.branch,

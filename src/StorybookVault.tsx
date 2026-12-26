@@ -1169,7 +1169,7 @@ export function StorybookVault({
                     >
                       <div className="sb-vault-row-label">
                         <span>{c.label}</span>
-                        <span className="sb-vault-row-tag">also changed in game</span>
+                        <span className="sb-vault-row-tag">Both changed</span>
                         {changedMark && (
                           <span
                             className="sb-vault-row-tag sb-vault-row-tag-warn"
@@ -1179,6 +1179,7 @@ export function StorybookVault({
                           </span>
                         )}
                       </div>
+                      <div className="sb-vault-file">You and the game both changed this line. Pick which version to use.</div>
                       <div className="sb-vault-options">
                         <label className={`sb-vault-option${mineSelected ? " sb-vault-option-selected" : ""}`}>
                           <input
@@ -1196,7 +1197,8 @@ export function StorybookVault({
                             }
                           />
                           <span className="sb-vault-option-body">
-                            <span className="sb-vault-option-head">Keep yours ({c.relPath})</span>
+                            <span className="sb-vault-option-head">Use your note ({c.relPath})</span>
+                            <span className="sb-vault-file">Replaces the game&apos;s line with your note.</span>
                             <span className="sb-vault-new">{c.text}</span>
                           </span>
                         </label>
@@ -1216,7 +1218,8 @@ export function StorybookVault({
                             }
                           />
                           <span className="sb-vault-option-body">
-                            <span className="sb-vault-option-head">Keep game text</span>
+                            <span className="sb-vault-option-head">Keep what the game says now</span>
+                            <span className="sb-vault-file">Leaves the game as it is. Your note isn&apos;t applied.</span>
                             <span className="sb-vault-new">{c.liveText}</span>
                           </span>
                         </label>
