@@ -1363,6 +1363,110 @@ export class Runner {
     return false;
   }
 
+  /**
+   * idea-3581: allow a lane's live lead to archive ONLY its own direct predecessor (former-lead / old-lead on the
+   * same Squad & lane) when all strict safety preconditions hold (fail closed on any violation):
+   *   a. caller is a live lead of that Squad & lane.
+   *   b. target is caller's direct predecessor (retired lead on same Squad & lane, with both
+   *      caller.labels['vs.handoff-from'] === targetId and target.labels['handoff-successor'] === caller.id).
+   *   c. target is idle (not running/starting/queued, no active turn or pending permissions).
+   *   d. target has no unfinished workers still parented to it and no active background shells.
+   *   e. target has no undelivered messages waiting for it (queued jobs or folded pending inputs).
+   * Returns null if target is not a direct-predecessor candidate (normal scope refusal applies),
+   * { allowed: true } when all preconditions hold, or { allowed: false, reason } when blocked.
+   */
+  canArchiveDirectPredecessor(caller, targetId) {
+    if (!caller || caller.role !== 'lead' || !caller.team || !caller.lane) return null;
+    if (!targetId || targetId === caller.id) return null;
+    let callerSt = null;
+    let target = null;
+    try {
+      callerSt = this.status(caller.id);
+      target = this.status(targetId);
+    } catch {
+      return null;
+    }
+    if (!callerSt || callerSt.exit || callerSt.archivedAt || isRetiredMeta(callerSt.meta)) return null;
+    const c = identityOf(callerSt.meta);
+    if (c.role !== 'lead' || c.team !== caller.team || c.lane !== caller.lane) return null;
+    if (!target?.meta || !isRetiredLeadMeta(target.meta)) return null;
+    const t = identityOf(target.meta);
+    if (t.team !== caller.team || t.lane !== caller.lane) return null;
+    const callerFrom = String(c.labels['vs.handoff-from'] ?? '').trim();
+    const targetSucc = String(t.labels['handoff-successor'] ?? '').trim();
+    if (callerFrom !== targetId || targetSucc !== caller.id) return null;
+
+    // (c) Target must be idle: no active/starting/queued turn and no pending permissions.
+    const liveEntry = this.live.get(targetId);
+    const IDLE_STATUSES = new Set(['idle', 'parked', 'lost', 'exited', 'closed', 'error']);
+    if (!IDLE_STATUSES.has(target.status)) {
+      return { allowed: false, reason: `target ${targetId} is ${target.status} (must be idle)` };
+    }
+    if (liveEntry && (liveEntry.inflight > 0 || liveEntry.status === 'running' || liveEntry.status === 'starting' || liveEntry.status === 'queued')) {
+      return { allowed: false, reason: `target ${targetId} has an active turn` };
+    }
+    if ((target.pendingPermissions?.length ?? 0) > 0 || (liveEntry?.perms?.size ?? 0) > 0) {
+      return { allowed: false, reason: `target ${targetId} has pending permissions` };
+    }
+
+    // (e) Target must have no undelivered messages waiting for it.
+    if (this.queue.some((j) => j.id === targetId)) {
+      return { allowed: false, reason: `target ${targetId} has queued undelivered messages` };
+    }
+    let fold = null;
+    try { fold = this._fold(targetId); } catch {
+      return { allowed: false, reason: `target ${targetId} log is unreadable` };
+    }
+    if (!fold) return { allowed: false, reason: `target ${targetId} state is unreadable` };
+    if ((fold.pending?.length ?? 0) > 0) {
+      return { allowed: false, reason: `target ${targetId} has ${fold.pending.length} undelivered message(s)` };
+    }
+
+    // (d1) Target must have no active background shells or pending background wake.
+    if (liveEntry) {
+      this._reconcileHeld();
+      if (liveEntry.heldSince !== null && liveEntry.heldSince !== undefined) {
+        return { allowed: false, reason: `target ${targetId} has active background work` };
+      }
+      if (this._wakeOwed(liveEntry)) {
+        return { allowed: false, reason: `target ${targetId} has pending background wake` };
+      }
+      const aliveWork = (arr) => Array.isArray(arr) && arr.some((w) => !this.pidAlive || this.pidAlive(w.pid));
+      if (aliveWork(liveEntry.heldNow) || aliveWork(liveEntry.heldWork)) {
+        return { allowed: false, reason: `target ${targetId} has active background shells` };
+      }
+      if (this._bgHeldNow(targetId)) {
+        return { allowed: false, reason: `target ${targetId} may still hold background work` };
+      }
+    }
+
+    // (d2) Target must have no unfinished workers still parented to it.
+    const unfinished = [];
+    for (const otherId of this.store.ids()) {
+      if (otherId === targetId || otherId === caller.id) continue;
+      let otherFold = null;
+      try { otherFold = this._foldScan(otherId); } catch {
+        return { allowed: false, reason: `cannot verify workers of ${targetId} (unreadable agent ${otherId})` };
+      }
+      if (!otherFold?.created || otherFold.archivedAt || otherFold.archived || otherFold.exit) continue;
+      const om = otherFold.meta ?? {};
+      const ol = om.labels ?? {};
+      const parentId = String(ol['vs.parent'] ?? ol['paseo.parent-agent-id'] ?? ol.lead ?? '').trim();
+      if (parentId !== targetId) continue;
+      let otherSt = null;
+      try { otherSt = this.status(otherId, { scan: true }); } catch {
+        return { allowed: false, reason: `cannot verify worker ${otherId} of ${targetId}` };
+      }
+      if (!otherSt || otherSt.archivedAt || otherSt.status === 'exited' || otherSt.status === 'closed') continue;
+      unfinished.push(otherId);
+    }
+    if (unfinished.length > 0) {
+      return { allowed: false, reason: `target ${targetId} has unfinished worker(s): ${unfinished.join(', ')}` };
+    }
+
+    return { allowed: true };
+  }
+
   // Where a request landed: { queued: false } or { queued: true, ahead } (jobs of the same family ahead of it).
   queuePosition(id) {
     const job = this.queue.find((j) => j.id === id);

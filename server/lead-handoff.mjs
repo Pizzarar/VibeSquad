@@ -76,6 +76,12 @@ export const CAPPED_RETRY_MS = 10 * 60 * 1000;
 // process, or this one before a restart): it is never un-stamped as orphaned inside that window.
 export const CAPPED_HANDOFF_AT_LABEL = "handoff-capped-at";
 export const CAPPED_CLAIM_TTL_MS = CAPPED_RETRY_MS;
+// U8 M2: claim timestamps for stage handoff stamps (hard-300, auto-250, turn-rotation) so a stale stamp left behind by a
+// crash (no in-flight spawn and no live successor) can be CAS-cleared and retried without racing an active handoff.
+export const HARD_300_AT_LABEL = "handoff-hard-300-at";
+export const AUTO_250_AT_LABEL = "handoff-auto-250-at";
+export const TURN_ROTATION_AT_LABEL = "handoff-turn-rotation-at";
+export const HANDOFF_CLAIM_TTL_MS = CAPPED_CLAIM_TTL_MS;
 
 // A predecessor lead that has sat in "initializing"/"queued" (never got a turn going) beyond this bound is stale:
 // the handoff must not block on it — spawn+retire immediately instead of steering/waiting for its reply.
@@ -1896,6 +1902,9 @@ const sharedHttpEvictedSuccessors = new Set();
 // longer create here). Lead ids are runner ids, unique across lanes and roots.
 const sharedCappedClaims = new Map();
 const sharedCappedSettled = new Map();
+// U8 M2: process-wide active/settled claim tracking for hard-300, auto-250, and turn-rotation stamps.
+const sharedStageClaims = new Map();
+const sharedStageSettled = new Map();
 // One Chat H1/L1: shared across coordinators in the same process (token-watch, HTTP route, tests) like compactPending.
 // Keyed by `${getBaseHome(baseHome)}\0${leadId}` so separate test homes never leak shared state into each other.
 const sharedCompactNoteInFlight = new Map(); // key -> { count, promise, resolve }
@@ -1913,6 +1922,8 @@ export function resetLeadHandoffState() {
   sharedHttpCompletedBySlot.clear();
   sharedCappedClaims.clear();
   sharedCappedSettled.clear();
+  sharedStageClaims.clear();
+  sharedStageSettled.clear();
   sharedCompactNoteInFlight.clear();
   sharedCompactNoteLatestCount.clear();
   sharedCompactNoteHashCache.clear();
@@ -1934,6 +1945,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const compactNoteUnknownWaitMs = Number.isFinite(deps.compactNoteUnknownWaitMs) && deps.compactNoteUnknownWaitMs >= 0
     ? deps.compactNoteUnknownWaitMs
     : COMPACT_NOTE_UNKNOWN_WAIT_MS;
+  const handoffClaimTtlMs = Number.isFinite(deps.handoffClaimTtlMs) && deps.handoffClaimTtlMs >= 0
+    ? deps.handoffClaimTtlMs
+    : HANDOFF_CLAIM_TTL_MS;
   const compactNoteKey = (leadId) => `${getBaseHome(getBase())}\0${leadId}`;
   const dropNoteHashCache = (leadId) => {
     if (leadId) compactNoteHashCache.delete(compactNoteKey(leadId));
@@ -2074,6 +2088,19 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const cappedSuccessorOf = async (lead, slotKey) => {
     if (sharedCappedClaims.has(lead.id) || inFlightBySlot.has(slotKey)) return { inFlight: true };
     // This coordinator's own finished handoff first: a successor created a moment ago can still be missing from a lagging roster.
+    const done = completedBySlot.get(slotKey);
+    if (done?.oldLeadId === lead.id && done.successorId) {
+      let succ;
+      try { succ = await getAgent(done.successorId); } catch { return undefined; }
+      if (isLiveSuccessorOf(lead)({ ...succ, labels: { ...(succ?.labels ?? {}), "vs.handoff-from": lead.id } })) return { successor: succ };
+    }
+    let successor;
+    try { successor = await rosterSuccessorOf(lead); } catch { return undefined; }
+    return successor ? { successor } : null;
+  };
+  // U8 M2: same successor/in-flight check for stage handoff stamps (hard-300, auto-250, turn-rotation).
+  const stageSuccessorOf = async (lead, slotKey, claimKey) => {
+    if (sharedStageClaims.has(claimKey) || sharedCappedClaims.has(lead.id) || inFlightBySlot.has(slotKey)) return { inFlight: true };
     const done = completedBySlot.get(slotKey);
     if (done?.oldLeadId === lead.id && done.successorId) {
       let succ;
@@ -3638,52 +3665,122 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Stage 4: >= 300k Hard Ceiling Forced Handoff (fires at most once per lead).
-    if (rawUsed >= hardCapTokens) {
-      if (forced300.has(lead.id) || labels["handoff-hard-300"] === "1") {
-        return { stage: "hard-300", triggered: false, usedTokens: rawUsed };
+    // U8 M2: detect a stale handoff stamp (stamped "1" with no in-flight spawn and no live successor, e.g. server crash
+    // between stamp write and spawnSuccessor) and CAS-clear it so the stage can retry cleanly. A stamp with a live
+    // successor, an in-flight spawn in this process, an unreadable roster, or an unexpired claim timestamp stays blocked.
+    const recoverStaleStageStamp = async ({ stage, stampKey, atKey, memSet, extraResult = {} }) => {
+      if (!memSet.has(lead.id) && labels[stampKey] !== "1") return null;
+      const claimKey = `${lead.id}:${stampKey}`;
+      const found = await stageSuccessorOf(lead, slotKey, claimKey);
+      if (found !== null) {
+        return {
+          stage,
+          triggered: false,
+          ...extraResult,
+          ...(found?.successor ? { successorId: found.successor.id } : {}),
+          ...(found?.inFlight ? { inFlight: true } : {}),
+        };
       }
+      const stampAt = String(labels[atKey] ?? "").trim();
+      const age = nowMs() - Date.parse(stampAt);
+      const claimOpen = labels[stampKey] === "1" && Number.isFinite(age) && Math.abs(age) < handoffClaimTtlMs &&
+        sharedStageSettled.get(claimKey) !== stampAt;
+      if (claimOpen) {
+        return {
+          stage,
+          triggered: false,
+          ...extraResult,
+          claimPending: true,
+          recheckInMs: Math.min(handoffClaimTtlMs, handoffClaimTtlMs - age) + 1000,
+        };
+      }
+      memSet.delete(lead.id);
+      if (labels[stampKey] === "1") {
+        const cleared = await patchLeadLabels(lead, { [stampKey]: "", [atKey]: "" }, {
+          pin: { [stampKey]: ["1"], [atKey]: [stampAt] },
+          what: `${stage} stale stamp clear`,
+        }).catch((e) => { console.warn(`[vibesquad] ${stage} stale stamp clear ${lead.id}: ${e?.message ?? e}`); return false; });
+        if (!cleared) return { stage: "changed", triggered: false, ...extraResult };
+        labels = { ...labels, [stampKey]: "", [atKey]: "" };
+      }
+      try {
+        appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-handoff-stale-stamp agent=${lead.id} stage=${stage} -> ${stampKey} cleared, no live successor` });
+      } catch { /* logging never blocks recovery */ }
+      return null;
+    };
+
+    // Stage 4: >= 300k Hard Ceiling Forced Handoff (fires at most once per lead; stale stamp with no successor retries).
+    if (rawUsed >= hardCapTokens) {
+      const blocked = await recoverStaleStageStamp({
+        stage: "hard-300",
+        stampKey: "handoff-hard-300",
+        atKey: HARD_300_AT_LABEL,
+        memSet: forced300,
+        extraResult: { usedTokens: rawUsed },
+      });
+      if (blocked) return blocked;
+      const claimKey = `${lead.id}:handoff-hard-300`;
+      if (sharedStageClaims.has(claimKey)) return { stage: "hard-300", triggered: false, inFlight: true, usedTokens: rawUsed };
+      const claim = {};
+      sharedStageClaims.set(claimKey, claim);
+      const claimAt = new Date(nowMs()).toISOString();
+      let stamped = false;
       forced300.add(lead.id);
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       const needsSynthesis =
         !existsSync(packetPath) ||
         Boolean(options.forceSynthesize) ||
         autoHandedOff250.has(lead.id);
-      let claimed = false;
-      await rollbackOnThrow(forced300, lead.id, async () => {
-        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-hard-300": "1" }, { pin: stampPin(labels, "handoff-hard-300"), what: "hard-300 stamp" });
-      });
-      if (!claimed) {
-        forced300.delete(lead.id);
-        return { stage: "changed", triggered: false, usedTokens: rawUsed };
-      }
       try {
-        const spawned = await spawnSuccessor({
-          oldLead: {
-            ...lead,
-            labels: { ...labels, "handoff-flagged": "1", "handoff-hard-300": "1" },
-          },
-          trigger: "hard-300",
-          retireImmediately: false,
-          forceSynthesize: needsSynthesis,
+        let claimed = false;
+        await rollbackOnThrow(forced300, lead.id, async () => {
+          claimed = await patchLeadLabels(
+            lead,
+            { "handoff-flagged": "1", "handoff-hard-300": "1", [HARD_300_AT_LABEL]: claimAt },
+            { pin: stampPin(labels, "handoff-hard-300"), what: "hard-300 stamp" },
+          );
         });
-        return { stage: "hard-300", triggered: true, usedTokens: rawUsed, ...spawned };
-      } catch (err) {
-        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
-        try {
-          await patchLeadLabels(lead, { "handoff-hard-300": "" }, { pin: { "handoff-hard-300": ["1"] }, what: "hard-300 rollback" }).catch(() => {});
-        } finally {
+        stamped = claimed;
+        if (!claimed) {
           forced300.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: rawUsed };
         }
-        throw err;
+        try {
+          const spawned = await spawnSuccessor({
+            oldLead: {
+              ...lead,
+              labels: { ...labels, "handoff-flagged": "1", "handoff-hard-300": "1", [HARD_300_AT_LABEL]: claimAt },
+            },
+            trigger: "hard-300",
+            retireImmediately: false,
+            forceSynthesize: needsSynthesis,
+          });
+          return { stage: "hard-300", triggered: true, usedTokens: rawUsed, ...spawned };
+        } catch (err) {
+          // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+          try {
+            await patchLeadLabels(lead, { "handoff-hard-300": "", [HARD_300_AT_LABEL]: "" }, { pin: { "handoff-hard-300": ["1"], [HARD_300_AT_LABEL]: [claimAt] }, what: "hard-300 rollback" }).catch(() => {});
+          } finally {
+            forced300.delete(lead.id);
+          }
+          throw err;
+        }
+      } finally {
+        if (stamped) sharedStageSettled.set(claimKey, claimAt);
+        if (sharedStageClaims.get(claimKey) === claim) sharedStageClaims.delete(claimKey);
       }
     }
 
     // Stage 3: >= 250k and < 300k VS Auto-Handoff.
     if (used >= autoHandoffTokens) {
-      if (autoHandedOff250.has(lead.id) || labels["handoff-auto-250"] === "1") {
-        return { stage: "auto-250", triggered: false, usedTokens: used };
-      }
+      const blocked = await recoverStaleStageStamp({
+        stage: "auto-250",
+        stampKey: "handoff-auto-250",
+        atKey: AUTO_250_AT_LABEL,
+        memSet: autoHandedOff250,
+        extraResult: { usedTokens: used },
+      });
+      if (blocked) return blocked;
       // A stale predecessor (stuck initializing/queued, or silent too long) can't be steered: hand it off now.
       const stalePred = isStalePredecessor(lead);
       const isRunning = lead.status === "running";
@@ -3718,34 +3815,50 @@ export function createLeadHandoffCoordinator(deps = {}) {
         };
       }
 
+      const claimKey = `${lead.id}:handoff-auto-250`;
+      if (sharedStageClaims.has(claimKey)) return { stage: "auto-250", triggered: false, inFlight: true, usedTokens: used };
+      const claim = {};
+      sharedStageClaims.set(claimKey, claim);
+      const claimAt = new Date(nowMs()).toISOString();
+      let stamped = false;
       autoHandedOff250.add(lead.id);
-      let claimed = false;
-      await rollbackOnThrow(autoHandedOff250, lead.id, async () => {
-        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-auto-250": "1" }, { pin: stampPin(labels, "handoff-auto-250"), what: "auto-250 stamp" });
-      });
-      if (!claimed) {
-        autoHandedOff250.delete(lead.id);
-        return { stage: "changed", triggered: false, usedTokens: used };
-      }
       try {
-        const spawned = await spawnSuccessor({
-          oldLead: {
-            ...lead,
-            labels: { ...labels, "handoff-flagged": "1", "handoff-auto-250": "1" },
-          },
-          trigger: "auto-250",
-          retireImmediately: false,
-          forceSynthesize: false,
+        let claimed = false;
+        await rollbackOnThrow(autoHandedOff250, lead.id, async () => {
+          claimed = await patchLeadLabels(
+            lead,
+            { "handoff-flagged": "1", "handoff-auto-250": "1", [AUTO_250_AT_LABEL]: claimAt },
+            { pin: stampPin(labels, "handoff-auto-250"), what: "auto-250 stamp" },
+          );
         });
-        return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
-      } catch (err) {
-        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
-        try {
-          await patchLeadLabels(lead, { "handoff-auto-250": "" }, { pin: { "handoff-auto-250": ["1"] }, what: "auto-250 rollback" }).catch(() => {});
-        } finally {
+        stamped = claimed;
+        if (!claimed) {
           autoHandedOff250.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: used };
         }
-        throw err;
+        try {
+          const spawned = await spawnSuccessor({
+            oldLead: {
+              ...lead,
+              labels: { ...labels, "handoff-flagged": "1", "handoff-auto-250": "1", [AUTO_250_AT_LABEL]: claimAt },
+            },
+            trigger: "auto-250",
+            retireImmediately: false,
+            forceSynthesize: false,
+          });
+          return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
+        } catch (err) {
+          // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+          try {
+            await patchLeadLabels(lead, { "handoff-auto-250": "", [AUTO_250_AT_LABEL]: "" }, { pin: { "handoff-auto-250": ["1"], [AUTO_250_AT_LABEL]: [claimAt] }, what: "auto-250 rollback" }).catch(() => {});
+          } finally {
+            autoHandedOff250.delete(lead.id);
+          }
+          throw err;
+        }
+      } finally {
+        if (stamped) sharedStageSettled.set(claimKey, claimAt);
+        if (sharedStageClaims.get(claimKey) === claim) sharedStageClaims.delete(claimKey);
       }
     }
 
@@ -3753,6 +3866,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // Respects in-flight / already-handed-off guards and never interrupts a running turn.
     // One Chat M3: turnRotationDue is always false for one-chat leads (never swapped for length).
     if (!pilotLane && turnRotationDue) {
+      const blocked = await recoverStaleStageStamp({
+        stage: "turn-rotation",
+        stampKey: TURN_ROTATION_LABEL,
+        atKey: TURN_ROTATION_AT_LABEL,
+        memSet: turnRotated,
+        extraResult: { usedTokens: used, turns },
+      });
+      if (blocked) return blocked;
       const turnHandoffDone =
         turnRotated.has(lead.id) || labels[TURN_ROTATION_LABEL] === "1" ||
         selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) ||
@@ -3807,34 +3928,50 @@ export function createLeadHandoffCoordinator(deps = {}) {
         };
       }
 
+      const claimKey = `${lead.id}:${TURN_ROTATION_LABEL}`;
+      if (sharedStageClaims.has(claimKey)) return { stage: "turn-rotation", triggered: false, inFlight: true, usedTokens: used, turns };
+      const claim = {};
+      sharedStageClaims.set(claimKey, claim);
+      const claimAt = new Date(nowMs()).toISOString();
+      let stamped = false;
       turnRotated.add(lead.id);
-      let claimed = false;
-      await rollbackOnThrow(turnRotated, lead.id, async () => {
-        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" }, { pin: stampPin(labels, TURN_ROTATION_LABEL), what: "turn-rotation stamp" });
-      });
-      if (!claimed) {
-        turnRotated.delete(lead.id);
-        return { stage: "changed", triggered: false, usedTokens: used, turns };
-      }
       try {
-        const spawned = await spawnSuccessor({
-          oldLead: {
-            ...lead,
-            labels: { ...labels, "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" },
-          },
-          trigger: "turn-rotation",
-          retireImmediately: false,
-          forceSynthesize: false,
+        let claimed = false;
+        await rollbackOnThrow(turnRotated, lead.id, async () => {
+          claimed = await patchLeadLabels(
+            lead,
+            { "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1", [TURN_ROTATION_AT_LABEL]: claimAt },
+            { pin: stampPin(labels, TURN_ROTATION_LABEL), what: "turn-rotation stamp" },
+          );
         });
-        return { stage: "turn-rotation", triggered: true, usedTokens: used, turns, ...spawned };
-      } catch (err) {
-        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
-        try {
-          await patchLeadLabels(lead, { [TURN_ROTATION_LABEL]: "" }, { pin: { [TURN_ROTATION_LABEL]: ["1"] }, what: "turn-rotation rollback" }).catch(() => {});
-        } finally {
+        stamped = claimed;
+        if (!claimed) {
           turnRotated.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: used, turns };
         }
-        throw err;
+        try {
+          const spawned = await spawnSuccessor({
+            oldLead: {
+              ...lead,
+              labels: { ...labels, "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1", [TURN_ROTATION_AT_LABEL]: claimAt },
+            },
+            trigger: "turn-rotation",
+            retireImmediately: false,
+            forceSynthesize: false,
+          });
+          return { stage: "turn-rotation", triggered: true, usedTokens: used, turns, ...spawned };
+        } catch (err) {
+          // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+          try {
+            await patchLeadLabels(lead, { [TURN_ROTATION_LABEL]: "", [TURN_ROTATION_AT_LABEL]: "" }, { pin: { [TURN_ROTATION_LABEL]: ["1"], [TURN_ROTATION_AT_LABEL]: [claimAt] }, what: "turn-rotation rollback" }).catch(() => {});
+          } finally {
+            turnRotated.delete(lead.id);
+          }
+          throw err;
+        }
+      } finally {
+        if (stamped) sharedStageSettled.set(claimKey, claimAt);
+        if (sharedStageClaims.get(claimKey) === claim) sharedStageClaims.delete(claimKey);
       }
     }
 
