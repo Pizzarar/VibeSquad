@@ -511,7 +511,7 @@ export function ShellV2PhoneTry({
       ? { versionId: openBuildVersionId, label: openLabel, href: openSafeHref }
       : null
   ), [openBuildVersionId, openLabel, openSafeHref]);
-  const openFrameTarget = useTryFrameHref(project ?? "", openBuild, Boolean(viewerOpen && project && openBuild));
+  const openFrameTarget = useTryFrameHref(project ?? "", openBuild, Boolean(viewerOpen && project && openBuild), frameVisit);
   const openOption = openItem && openItem.kind === "version"
     ? options.find(opt => (openItem.branch && opt.ref === openItem.branch) || opt.versionId === openItem.versionId) ?? null
     : null;

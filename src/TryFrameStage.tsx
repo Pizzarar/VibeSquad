@@ -1,36 +1,69 @@
 import { useCallback, useEffect, useMemo, useState, type ReactEventHandler, type RefObject } from "react";
 import { isRelaySessionActive } from "./relayFetchShim";
-import { isLoopbackHref, resolveTryFrameUrl, type TryBuild } from "./shellV2TryMonitorLogic";
+import {
+  isLoopbackHref,
+  isTryFrameEntryValid,
+  nextTryFrameCacheState,
+  resolveTryFrameLink,
+  shouldFetchTryFrame,
+  type TryBuild,
+  type TryFrameCacheEntry,
+} from "./shellV2TryMonitorLogic";
 import { createIndexedDbTrySaveStore, createTrySaveHandler } from "./trySaveVault";
 
 /** Fixed opaque-origin iframe sandbox for all Try builds (never add allow-same-origin). */
 export const TRY_FRAME_SANDBOX = "allow-scripts allow-forms allow-pointer-lock";
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
-export function useTryFrameHref(projectId: string, build: TryBuild | null | undefined, enabled = true): { href: string | null; pending: boolean; relay: boolean } {
+export function useTryFrameHref(
+  projectId: string,
+  build: TryBuild | null | undefined,
+  enabled = true,
+  refreshKey = 0,
+): { href: string | null; pending: boolean; relay: boolean; retry: () => void } {
   const versionId = build?.versionId ?? "";
   const rawHref = build?.href ?? "";
   const relay = Boolean(enabled && build && isLoopbackHref(rawHref) && isRelaySessionActive());
   const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref) && !relay);
-  const [resolved, setResolved] = useState<{ key: string; href: string | null } | null>(null);
+  const [resolved, setResolved] = useState<TryFrameCacheEntry | null>(null);
+  const [failed, setFailed] = useState<{ attemptKey: string } | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const key = `${projectId}:${versionId}:${rawHref}`;
+  const attemptKey = `${key}:${refreshKey}:${retryCount}`;
+
+  const retry = useCallback(() => {
+    setFailed(null);
+    setResolved(current => (current?.key === key ? null : current));
+    setRetryCount(count => count + 1);
+  }, [key]);
 
   useEffect(() => {
-    if (!needsFrame) return;
-    if (resolved?.key === key) return;
+    if (!needsFrame) {
+      setFailed(null);
+      return;
+    }
+    if (!shouldFetchTryFrame(resolved, failed?.attemptKey, key, attemptKey, Date.now())) return;
     const abort = new AbortController();
-    void resolveTryFrameUrl(projectId, { versionId, label: "", href: rawHref }, window.location.hostname, abort.signal).then(result => {
+    void resolveTryFrameLink(projectId, { versionId, label: "", href: rawHref }, window.location.hostname, abort.signal).then(result => {
       if (abort.signal.aborted) return;
-      setResolved({ key, href: result.href });
+      const next = nextTryFrameCacheState(key, attemptKey, result, Date.now());
+      if (next.resolved) {
+        setResolved(next.resolved);
+        setFailed(null);
+      } else {
+        setResolved(current => (current?.key === key ? null : current));
+        setFailed(next.failedAttemptKey ? { attemptKey: next.failedAttemptKey } : null);
+      }
     });
     return () => abort.abort();
-  }, [needsFrame, projectId, versionId, rawHref, key, resolved?.key]);
+  }, [needsFrame, projectId, versionId, rawHref, key, attemptKey, resolved, failed?.attemptKey]);
 
-  if (!enabled || !build) return { href: null, pending: false, relay: false };
-  if (relay) return { href: null, pending: false, relay: true };
-  if (!needsFrame) return { href: rawHref, pending: false, relay: false };
-  if (resolved?.key === key) return { href: resolved.href, pending: false, relay: false };
-  return { href: null, pending: true, relay: false };
+  if (!enabled || !build) return { href: null, pending: false, relay: false, retry };
+  if (relay) return { href: null, pending: false, relay: true, retry };
+  if (!needsFrame) return { href: rawHref, pending: false, relay: false, retry };
+  if (isTryFrameEntryValid(resolved, key)) return { href: resolved.href, pending: false, relay: false, retry };
+  if (failed?.attemptKey === attemptKey) return { href: null, pending: false, relay: false, retry };
+  return { href: null, pending: true, relay: false, retry };
 }
 
 /** Wires the parent-mediated per-project save vault (`vsTrySave: 1`) for one Try stage. */

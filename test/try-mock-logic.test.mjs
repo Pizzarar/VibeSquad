@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
-  reopenTryMark, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
+  buildKeepRef, defaultMarkText, fetchTryFrameLink, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, formatPlayed, isLoopbackHref, isTryFrameEntryValid, keepTry, landedInBuild, listTryBuilds, markKeepRef, nextTryFrameCacheState, readTryMarks,
+  reopenTryMark, resolveTryFrameLink, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, shouldFetchTryFrame, stillCrop, stopTryOption, tagTryPoint, TRY_FRAME_EXPIRY_MARGIN_MS, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -279,4 +279,67 @@ test("resolveTryFrameUrl does not mint in relay mode and returns relay status fo
     await resolveTryFrameUrl("Studio", loopbackBuild, "phone.example", signal, { relay: false, request: async () => new Response(null, { status: 404 }) }),
     { href: null, reason: "unavailable" },
   );
+});
+
+test("try-frame cache helpers reuse valid links, avoid caching failures, and refresh expired links", async () => {
+  const { signal } = new AbortController();
+  const t0 = Date.parse("2026-12-26T03:00:00Z");
+  const expiresIso = new Date(t0 + 2 * 60 * 60_000).toISOString();
+  const expiresMs = Date.parse(expiresIso);
+  const key = "studio:pv_aaaaaa:http://127.0.0.1:4199/";
+
+  // fetchTryFrameLink and resolveTryFrameLink preserve expiresAt.
+  const link = await fetchTryFrameLink("Studio", "pv_aaaaaa", signal, async () => Response.json({
+    ok: true,
+    url: "/__vibesquad/try-frame/tok123/",
+    expiresAt: expiresIso,
+  }));
+  assert.deepEqual(link, { url: "/__vibesquad/try-frame/tok123/", expiresAt: expiresMs });
+
+  const resolvedLink = await resolveTryFrameLink(
+    "Studio",
+    { versionId: "pv_aaaaaa", label: "A", href: "http://127.0.0.1:4199/" },
+    "phone.example",
+    signal,
+    {
+      relay: false,
+      request: async () => Response.json({ ok: true, url: "/__vibesquad/try-frame/tok123/", expiresAt: expiresIso }),
+    },
+  );
+  assert.deepEqual(resolvedLink, { href: "/__vibesquad/try-frame/tok123/", reason: "ok", expiresAt: expiresMs });
+
+  // 1. Valid unexpired link is cached and reused (no refetch loop).
+  const okState = nextTryFrameCacheState(key, `${key}:0:0`, resolvedLink, t0);
+  assert.deepEqual(okState, {
+    resolved: { key, href: "/__vibesquad/try-frame/tok123/", expiresAt: expiresMs },
+    failedAttemptKey: null,
+  });
+  assert.equal(isTryFrameEntryValid(okState.resolved, key, t0 + 60_000), true);
+  assert.equal(shouldFetchTryFrame(okState.resolved, okState.failedAttemptKey, key, `${key}:1:0`, t0 + 60_000), false);
+
+  // 2. Failed request is NOT cached as resolved; suppresses same-attempt loop, retries on refresh/new attempt.
+  const failState = nextTryFrameCacheState(key, `${key}:0:0`, { href: null, expiresAt: null }, t0);
+  assert.deepEqual(failState, { resolved: null, failedAttemptKey: `${key}:0:0` });
+  assert.equal(shouldFetchTryFrame(failState.resolved, failState.failedAttemptKey, key, `${key}:0:0`, t0), false);
+  assert.equal(shouldFetchTryFrame(failState.resolved, failState.failedAttemptKey, key, `${key}:0:1`, t0), true);
+  assert.equal(shouldFetchTryFrame(failState.resolved, null, key, `${key}:0:0`, t0), true);
+
+  // 3. Expired link (or inside safety margin) triggers a fresh fetch; already-expired server response does not loop.
+  const insideMargin = expiresMs - TRY_FRAME_EXPIRY_MARGIN_MS;
+  assert.equal(isTryFrameEntryValid(okState.resolved, key, insideMargin - 1), true);
+  assert.equal(isTryFrameEntryValid(okState.resolved, key, insideMargin), false);
+  assert.equal(shouldFetchTryFrame(okState.resolved, null, key, `${key}:1:0`, insideMargin), true);
+
+  const serverExpired = nextTryFrameCacheState(
+    key,
+    `${key}:1:0`,
+    { href: "/__vibesquad/try-frame/stale/", expiresAt: t0 + TRY_FRAME_EXPIRY_MARGIN_MS - 1 },
+    t0,
+  );
+  assert.deepEqual(serverExpired, { resolved: null, failedAttemptKey: `${key}:1:0` });
+  assert.equal(shouldFetchTryFrame(serverExpired.resolved, serverExpired.failedAttemptKey, key, `${key}:1:0`, t0), false);
+
+  // 4. Missing expiresAt (legacy / local fallback) stays valid until explicit retry.
+  const noExpiry = nextTryFrameCacheState(key, `${key}:0:0`, { href: "http://127.0.0.1:4199/", expiresAt: null }, t0);
+  assert.equal(isTryFrameEntryValid(noExpiry.resolved, key, t0 + 24 * 60 * 60_000), true);
 });

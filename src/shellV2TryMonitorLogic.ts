@@ -372,8 +372,64 @@ export async function stopTryOption(projectId: string, ref: string, request = fe
 export const TRY_RELAY_UNAVAILABLE_MESSAGE =
   "This build can't be shown over the relay yet. Open VibeSquad on your home network or the desktop app to play it.";
 
-/** Mint a short-lived VibeSquad-served URL for a running preview build so it opens on any device. */
-export async function fetchTryFrameUrl(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<string | null> {
+/** Refresh try-frame links slightly before the server's TTL (2h) expires. */
+export const TRY_FRAME_EXPIRY_MARGIN_MS = 45_000;
+
+export type TryFrameLink = { url: string; expiresAt: number | null };
+export type TryFrameResolved = { href: string | null; reason: "ok" | "relay" | "unavailable"; expiresAt: number | null };
+export type TryFrameCacheEntry = { key: string; href: string; expiresAt: number | null };
+
+export function parseTryFrameExpiresAt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function isTryFrameEntryValid(
+  entry: TryFrameCacheEntry | null | undefined,
+  key: string,
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): entry is TryFrameCacheEntry {
+  if (!entry || entry.key !== key) return false;
+  if (entry.expiresAt === null) return true;
+  return entry.expiresAt - marginMs > now;
+}
+
+export function shouldFetchTryFrame(
+  cached: TryFrameCacheEntry | null | undefined,
+  failedAttemptKey: string | null | undefined,
+  key: string,
+  attemptKey: string,
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): boolean {
+  if (isTryFrameEntryValid(cached, key, now, marginMs)) return false;
+  if (failedAttemptKey === attemptKey) return false;
+  return true;
+}
+
+export function nextTryFrameCacheState(
+  key: string,
+  attemptKey: string,
+  result: { href: string | null; expiresAt: number | null },
+  now = Date.now(),
+  marginMs = TRY_FRAME_EXPIRY_MARGIN_MS,
+): { resolved: TryFrameCacheEntry | null; failedAttemptKey: string | null } {
+  if (result.href && (result.expiresAt === null || result.expiresAt - marginMs > now)) {
+    return {
+      resolved: { key, href: result.href, expiresAt: result.expiresAt },
+      failedAttemptKey: null,
+    };
+  }
+  return { resolved: null, failedAttemptKey: attemptKey };
+}
+
+/** Mint a short-lived VibeSquad-served URL (plus expiry timestamp) for a running preview build so it opens on any device. */
+export async function fetchTryFrameLink(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<TryFrameLink | null> {
   try {
     const response = await request("/__vibesquad/try-frame", {
       method: "POST",
@@ -383,12 +439,35 @@ export async function fetchTryFrameUrl(projectId: string, versionId: string, sig
     });
     if (!response.ok) return null;
     const result = await response.json().catch(() => null);
-    return result?.ok === true && typeof result.url === "string" && result.url.startsWith("/__vibesquad/try-frame/")
-      ? result.url
-      : null;
+    if (result?.ok !== true || typeof result.url !== "string" || !result.url.startsWith("/__vibesquad/try-frame/")) {
+      return null;
+    }
+    return { url: result.url, expiresAt: parseTryFrameExpiresAt(result.expiresAt) };
   } catch {
     return null;
   }
+}
+
+/** Mint a short-lived VibeSquad-served URL for a running preview build so it opens on any device. */
+export async function fetchTryFrameUrl(projectId: string, versionId: string, signal: AbortSignal, request = fetch): Promise<string | null> {
+  const link = await fetchTryFrameLink(projectId, versionId, signal, request);
+  return link?.url ?? null;
+}
+
+/** Resolve the frame URL and its expiry timestamp (pure helper for relay gating + local fallback + cache expiry). */
+export async function resolveTryFrameLink(
+  projectId: string,
+  build: TryBuild,
+  pageHost: string,
+  signal: AbortSignal,
+  { relay = false, request = fetch }: { relay?: boolean; request?: typeof fetch } = {},
+): Promise<TryFrameResolved> {
+  if (!isLoopbackHref(build.href)) return { href: build.href, reason: "ok", expiresAt: null };
+  if (relay) return { href: null, reason: "relay", expiresAt: null };
+  const link = await fetchTryFrameLink(projectId, build.versionId, signal, request);
+  if (link) return { href: link.url, reason: "ok", expiresAt: link.expiresAt };
+  const fallback = opensHere(build.href, pageHost) ? build.href : null;
+  return { href: fallback, reason: fallback ? "ok" : "unavailable", expiresAt: null };
 }
 
 /**
@@ -402,10 +481,6 @@ export async function resolveTryFrameUrl(
   signal: AbortSignal,
   { relay = false, request = fetch }: { relay?: boolean; request?: typeof fetch } = {},
 ): Promise<{ href: string | null; reason: "ok" | "relay" | "unavailable" }> {
-  if (!isLoopbackHref(build.href)) return { href: build.href, reason: "ok" };
-  if (relay) return { href: null, reason: "relay" };
-  const url = await fetchTryFrameUrl(projectId, build.versionId, signal, request);
-  const fallback = opensHere(build.href, pageHost) ? build.href : null;
-  const href = url ?? fallback;
-  return { href, reason: href ? "ok" : "unavailable" };
+  const { href, reason } = await resolveTryFrameLink(projectId, build, pageHost, signal, { relay, request });
+  return { href, reason };
 }

@@ -234,7 +234,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
         <h2>Try</h2>
         <span className="shell-v2-try-meta" title={build.label}>{build.label}</span>
         {!frameTarget.relay && <a href={frameHref ?? build.href} target="_blank" rel="noopener noreferrer">Open build</a>}
-        <button type="button" disabled={loading || sending} onClick={() => { setTagging(false); setTag(null); refresh(); }}>Refresh</button>
+        <button type="button" disabled={loading || sending} onClick={() => { setTagging(false); setTag(null); frameTarget.retry(); refresh(); }}>Refresh</button>
         <div className="shell-v2-try-size" role="group" aria-label="Preview size">
           <button type="button" aria-pressed={!phone} disabled={sending} onClick={() => { if (phone) setTag(null); setPhone(false); }}>Desktop</button>
           <button type="button" aria-pressed={phone} disabled={sending} onClick={() => { if (!phone) setTag(null); setPhone(true); }}>Phone</button>
@@ -684,8 +684,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const rebuilding = option?.state === "building" || (starting !== null && starting === option?.ref);
   const nextFixes = (option?.nextFixes ?? []).filter(id => !build.fixes.includes(id));
   const offer = !newBuild && option && (rebuilding || nextFixes.some(id => marks?.some(item => item.cardId === id)) && putOff !== nextFixes.join()) ? option : null;
-  const frameTarget = useTryFrameHref(projectId, build);
-  const previousTarget = useTryFrameHref(projectId, previous, compare);
+  const frameTarget = useTryFrameHref(projectId, build, true, sent.visit);
+  const previousTarget = useTryFrameHref(projectId, previous, compare, sent.visit);
   const loads = frameTarget.pending || Boolean(frameTarget.href);
   const shiftOf = (mark: NonNullable<TryMark["mark"]>): [number, number] | undefined => here && mark.scroll ? [mark.scroll[0] - here.scroll[0], mark.scroll[1] - here.scroll[1]] : undefined;
   const onThisPage = (mark: TryMark["mark"]) => Boolean(mark) && (!here || !mark!.place || mark!.place === here.place);
@@ -979,7 +979,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
           </div>}
           {!loads && <div className="try-mock-elsewhere" role="status">
             <p>{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
-            {!frameTarget.relay && <button type="button" className="mock-b2" onClick={refresh}>Try again</button>}
+            {!frameTarget.relay && <button type="button" className="mock-b2" onClick={() => { frameTarget.retry(); refresh(); }}>Try again</button>}
           </div>}
           {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} search={branchSearch} onSearch={onBranchSearch} onStart={item => void onStart(item)} onStop={item => void onStop(item)}
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}

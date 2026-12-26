@@ -259,6 +259,25 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-m
   font-weight: 600;
   text-overflow: ellipsis;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.try-mock-build) .shell-v2-station-subbar-slot {
+  gap: 6px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.try-mock-build) :is(button.mock-t, a.mock-t) {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.try-mock-build) :is(button.mock-t, a.mock-t):hover:not(:disabled),
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.try-mock-build) :is(button.mock-t, a.mock-t):focus-visible:not(:disabled) {
+  border-color: var(--cyan);
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.try-mock-build) button.mock-t[aria-pressed="true"] {
+  border-color: var(--cyan);
+  background: var(--bg);
+  color: var(--text);
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar a.mock-t { text-decoration: none; }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar :is(.try-mock-build, a.mock-t):focus-visible {
   outline: 2px solid var(--focus);
@@ -276,7 +295,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-m
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-mock-confirm {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-mock-danger {
   color: var(--hot-pink);
@@ -284,7 +303,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-m
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tools {
-  flex: 0 0 52px;
+  flex: 0 0 56px;
   padding-top: 4px;
   overflow-y: auto;
   background: var(--bg-future);
@@ -299,7 +318,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tools butto
   border-radius: 0;
   background: none;
   color: var(--mock-body);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.2;
   text-align: center;
@@ -929,7 +948,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock-empty > header {
     left: 6px;
     bottom: 6px;
     padding: 2px 8px;
-    font-size: 11px;
+    font-size: 12px;
   }
   html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks {
     padding: 12px;
