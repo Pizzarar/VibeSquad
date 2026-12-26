@@ -632,7 +632,109 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   }
 }
 
-export const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
+
+function readRegularFd(full, label) {
+  let fd;
+  try {
+    fd = fs.openSync(full, fs.constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (err) {
+    if (err?.code === "ELOOP") {
+      throw new MarkError(`${label} is a symlink and cannot be accessed safely.`, 403);
+    }
+    if (err?.code === "ENOENT") {
+      const missing = new Error(`ENOENT: ${label} not found`);
+      missing.code = "ENOENT";
+      throw missing;
+    }
+    throw err;
+  }
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new MarkError(`${label} is not a regular file and cannot be accessed safely.`, 403);
+    }
+    return { buf: fs.readFileSync(fd), mode: fst.mode & 0o777 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function assertSafeWorktreeFile(wt, rel) {
+  const target = resolveWorktreeEntryNoFollow(wt, rel);
+  if (!target) {
+    if (typeof wt === "string" && isSafeTxRelPath(String(rel ?? "")) && !fs.lstatSync(wt, { throwIfNoEntry: false })) {
+      const missing = new Error(`ENOENT: ${rel} not found`);
+      missing.code = "ENOENT";
+      throw missing;
+    }
+    throw new MarkError(`${rel} contains a symlink or escapes the project root and cannot be accessed safely.`, 403);
+  }
+  if (target.parentMissing) return { ...target, st: null };
+  const st = fs.lstatSync(target.full, { throwIfNoEntry: false });
+  if (!st) return { ...target, st: null };
+  if (st.isSymbolicLink()) {
+    throw new MarkError(`${rel} is a symlink and cannot be accessed safely.`, 403);
+  }
+  if (!st.isFile()) {
+    throw new MarkError(`${rel} is not a regular file and cannot be accessed safely.`, 403);
+  }
+  let realFull;
+  try {
+    realFull = fs.realpathSync.native(target.full);
+  } catch {
+    throw new MarkError(`${rel} escapes the project root and cannot be accessed safely.`, 403);
+  }
+  if (!sameReal(realFull, target.full) || (realFull !== target.realRoot && !realFull.startsWith(target.realRoot + path.sep))) {
+    throw new MarkError(`${rel} escapes the project root and cannot be accessed safely.`, 403);
+  }
+  return { ...target, st };
+}
+
+function readSheetBufferWithStat(wt) {
+  const safe = assertSafeWorktreeFile(wt, SHEET);
+  if (!safe.st) {
+    const missing = new Error(`ENOENT: ${SHEET} not found`);
+    missing.code = "ENOENT";
+    throw missing;
+  }
+  return readRegularFd(safe.full, SHEET);
+}
+
+export const readSheet = (wt) => readSheetBufferWithStat(wt).buf.toString("utf8");
+
+function writeSheet(wt, content, mode) {
+  const safe = assertSafeWorktreeFile(wt, SHEET);
+  if (safe.parentMissing) {
+    const missing = new Error(`ENOENT: ${SHEET} parent directory not found`);
+    missing.code = "ENOENT";
+    throw missing;
+  }
+  // Never pass O_TRUNC at open time: refuse symlinks/special files before truncating anything.
+  const openMode = mode !== undefined && Number.isInteger(mode) ? (mode & 0o777) : 0o644;
+  let fd;
+  try {
+    fd = fs.openSync(safe.full, fs.constants.O_WRONLY | fs.constants.O_CREAT | O_NOFOLLOW | O_NONBLOCK, openMode);
+  } catch (err) {
+    if (err?.code === "ELOOP") {
+      throw new MarkError(`${SHEET} is a symlink and cannot be accessed safely.`, 403);
+    }
+    throw err;
+  }
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new MarkError(`${SHEET} is not a regular file and cannot be accessed safely.`, 403);
+    }
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, content, "utf8");
+    if (mode !== undefined && Number.isInteger(mode)) fs.fchmodSync(fd, mode & 0o777);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
 
 /** Split NUL-delimited git output (`-z`) into path entries without trimming spaces or C-unescaping. */
@@ -655,18 +757,18 @@ export async function commitIn(wt, branch, { reason = "", expectedCommonDir = nu
   await recoverStagedTx(wt, wtInfo.gitDirReal);
   const pending = await pendingRows(wt);
   if (!pending) return { committed: null, pending: 0 };
-  const sheetPath = path.join(wt, SHEET);
-  const sheetBefore = readSheet(wt);
-  const sheetBeforeMode = fs.lstatSync(sheetPath, { throwIfNoEntry: false })?.mode & 0o777;
+  const sheetBeforeInfo = readSheetBufferWithStat(wt);
+  const sheetBefore = sheetBeforeInfo.buf.toString("utf8");
+  const sheetBeforeMode = sheetBeforeInfo.mode;
   const before = listMarks(sheetBefore);
   const w = await reviewPack(wt, "--write");
   if (!w.ok && !w.missing) {
     // A failed regeneration is never committed: put the owner's marked sheet back, drop the half-written pack files.
+    assertSafeWorktreeFile(wt, SHEET);
     const dirtyRes = await runGit(wt, ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", REVIEW_DIR]);
     const dirty = dirtyRes.ok ? parseNulPaths(dirtyRes.out).filter((x) => x && x !== SHEET) : [];
     if (dirty.length) await runGit(wt, ["checkout", "HEAD", "--", ...dirty], { literalPathspecs: true });
-    fs.writeFileSync(sheetPath, sheetBefore, "utf8");
-    if (sheetBeforeMode !== undefined) fs.chmodSync(sheetPath, sheetBeforeMode);
+    writeSheet(wt, sheetBefore, sheetBeforeMode);
     throw new MarkError(`review_pack --write failed (exit ${w.code ?? "?"}): ${tail(w.out) || "no output"}. Nothing committed; your marks are kept in the review worktree.`, 409);
   }
   const after = listMarks(readSheet(wt));
@@ -879,8 +981,7 @@ async function previewIn(wt, branch, toolOpts = {}) {
       counts: { files: 0, changes: 0, skipped: 0 },
     };
   }
-  const sheetPath = path.join(wt, SHEET);
-  const sheetBuf = fs.readFileSync(sheetPath);
+  const sheetBuf = readSheetBufferWithStat(wt).buf;
   const sheetText = sheetBuf.toString("utf8");
   const { header, records } = splitRecords(sheetText);
   const changes = [];
@@ -921,15 +1022,30 @@ async function previewIn(wt, branch, toolOpts = {}) {
     }
     let parsed = jsonCache.get(r.file);
     if (!parsed) {
-      const full = resolveInsideWorktree(wt, r.file);
-      if (!full) {
-        parsed = { ok: false, reason: "Target file not found in the review worktree" };
-      } else {
-        try {
-          const buf = fs.readFileSync(full);
-          parsed = { ok: true, value: JSON.parse(buf.toString("utf8")), buf };
-        } catch {
-          parsed = { ok: false, reason: "Target file is not valid JSON" };
+      let safe;
+      try {
+        safe = assertSafeWorktreeFile(wt, r.file);
+      } catch (err) {
+        if (err instanceof MarkError) {
+          parsed = { ok: false, reason: "Target file is a symlink or escapes the review worktree" };
+        } else {
+          throw err;
+        }
+      }
+      if (!parsed) {
+        if (!safe?.st) {
+          parsed = { ok: false, reason: "Target file not found in the review worktree" };
+        } else {
+          try {
+            const buf = readRegularFd(safe.full, r.file).buf;
+            parsed = { ok: true, value: JSON.parse(buf.toString("utf8")), buf };
+          } catch (err) {
+            if (err instanceof MarkError) {
+              parsed = { ok: false, reason: "Target file is a symlink or escapes the review worktree" };
+            } else {
+              parsed = { ok: false, reason: "Target file is not valid JSON" };
+            }
+          }
         }
       }
       jsonCache.set(r.file, parsed);
@@ -1016,7 +1132,7 @@ export async function statusEntries(wt) {
 
 function resolveWorktreeEntryNoFollow(wt, rel) {
   const relStr = String(rel ?? "");
-  if (!relStr || path.isAbsolute(relStr) || relStr.includes("\0")) return null;
+  if (!isSafeTxRelPath(relStr)) return null;
   let realRoot;
   try { realRoot = fs.realpathSync.native(wt); } catch { return null; }
   const full = path.resolve(realRoot, relStr);
@@ -1122,11 +1238,28 @@ function restoreWorktreeFileNoFollow(wt, rel, buf, mode) {
   const target = resolveWorktreeEntryNoFollow(wt, rel);
   if (!target) return;
   fs.mkdirSync(path.dirname(target.full), { recursive: true });
-  const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
-  if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
+  const verified = resolveWorktreeEntryNoFollow(wt, rel);
+  if (!verified || verified.parentMissing) return;
+  const lst = fs.lstatSync(verified.full, { throwIfNoEntry: false });
+  if (lst?.isSymbolicLink()) fs.unlinkSync(verified.full);
   else if (lst && !lst.isFile()) return;
-  fs.writeFileSync(target.full, buf);
-  if (mode !== undefined && Number.isInteger(mode)) fs.chmodSync(target.full, mode & 0o777);
+  const openMode = mode !== undefined && Number.isInteger(mode) ? (mode & 0o777) : 0o644;
+  let fd;
+  try {
+    fd = fs.openSync(verified.full, fs.constants.O_WRONLY | fs.constants.O_CREAT | O_NOFOLLOW | O_NONBLOCK, openMode);
+  } catch (err) {
+    if (err?.code === "ELOOP") return;
+    throw err;
+  }
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) return;
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, buf);
+    if (mode !== undefined && Number.isInteger(mode)) fs.fchmodSync(fd, mode & 0o777);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -1145,8 +1278,9 @@ export function snapshotWorktreeFiles(wt, preStatus, { includeReviewUntracked = 
     if (xy === "??") {
       preUntracked.add(file);
       if (includeReviewUntracked && file.startsWith(`${REVIEW_DIR}/`) && isReg) {
-        savedBuffers.set(file, fs.readFileSync(target.full));
-        savedModes.set(file, lst.mode & 0o777);
+        const snap = readRegularFd(target.full, file);
+        savedBuffers.set(file, snap.buf);
+        savedModes.set(file, snap.mode);
       }
       continue;
     }
@@ -1154,8 +1288,9 @@ export function snapshotWorktreeFiles(wt, preStatus, { includeReviewUntracked = 
     if (!lst && (xy[0] === "D" || xy[1] === "D")) {
       preDeleted.add(file);
     } else if (isReg) {
-      savedBuffers.set(file, fs.readFileSync(target.full));
-      savedModes.set(file, lst.mode & 0o777);
+      const snap = readRegularFd(target.full, file);
+      savedBuffers.set(file, snap.buf);
+      savedModes.set(file, snap.mode);
     }
   }
   for (const rel of extraFiles) {
@@ -1163,8 +1298,9 @@ export function snapshotWorktreeFiles(wt, preStatus, { includeReviewUntracked = 
     const target = resolveWorktreeEntryNoFollow(wt, rel);
     const lst = target && !target.parentMissing ? fs.lstatSync(target.full, { throwIfNoEntry: false }) : null;
     if (lst && !lst.isSymbolicLink() && lst.isFile()) {
-      savedBuffers.set(rel, fs.readFileSync(target.full));
-      savedModes.set(rel, lst.mode & 0o777);
+      const snap = readRegularFd(target.full, rel);
+      savedBuffers.set(rel, snap.buf);
+      savedModes.set(rel, snap.mode);
     }
   }
   return { preUntracked, preDeleted, preDirty, savedBuffers, savedModes };
@@ -1183,8 +1319,9 @@ export async function recoverStagedTx(wt, gitDirReal) {
   }
   let tx;
   try {
-    tx = JSON.parse(fs.readFileSync(txPath, "utf8"));
-  } catch {
+    tx = JSON.parse(readRegularFd(txPath, STAGED_TX_FILE).buf.toString("utf8"));
+  } catch (err) {
+    if (err instanceof MarkError) throw err;
     throw new MarkError("Storybook recovery journal is corrupt; inspect and remove vs-storybook-tx.json", 409);
   }
   if (!tx || typeof tx !== "object" || tx.version !== 1 || !TX_KINDS.has(tx.kind) || !SHA40_RE.test(tx.headBefore) || !Array.isArray(tx.files) || !tx.files.every(isSafeTxRelPath)) {
@@ -1425,8 +1562,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       if (marks.length > MAX_BATCH) return Promise.reject(new MarkError(`at most ${MAX_BATCH} marks per request`));
       return locked(repo, async () => {
         const ses = await ensureSession(repo, { ...o, now: now() });
-        const file = path.join(ses.path, SHEET);
-        const text = fs.readFileSync(file, "utf8");
+        const text = readSheet(ses.path);
         const needBase = marks.some((m) => m?.action === "clear");
         // clear = back to the row's pre-review state: the sheet where this review chain left main
         let baseText = null;
@@ -1436,7 +1572,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
           baseText = shown.ok ? shown.out : null;
         }
         const res = applyMarks(text, marks, { baseText });
-        if (res.changed) fs.writeFileSync(file, res.text, "utf8");
+        if (res.changed) writeSheet(ses.path, res.text);
         const s = session();
         if (s) s.autoError = null;
         schedule();
