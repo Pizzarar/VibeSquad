@@ -489,3 +489,44 @@ test("formatAccountFuelLine formats account-wide fuel cleanly", () => {
     { label: "Account-wide fuel", summary: "Claude 64% · Gemini 72%" },
   );
 });
+
+test("permission request(s) text is pluralized on Floor", () => {
+  const a1 = makeAgent("a1", {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    pendingPermissions: [{ id: "p1", toolName: "Bash", input: { command: "ls" } }],
+    updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+    labels: { job: "One ask", unit: "u1", feature: "Harbor Toll" },
+  });
+  const a2 = makeAgent("a2", {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    pendingPermissions: [
+      { id: "p2", toolName: "Bash", input: { command: "ls" } },
+      { id: "p3", toolName: "Read", input: { path: "a" } },
+    ],
+    updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    labels: { job: "Two asks", unit: "u2", feature: "Night Flare" },
+  });
+  const m = build({
+    status: makeStatus({}),
+    views: [
+      makeView([
+        {
+          id: "core",
+          members: [
+            makeMember(a1, { attention: { tone: "permission", reason: "1 permission request(s)" } }),
+            makeMember(a2, { attention: { tone: "permission", reason: "2 permission request(s)" } }),
+          ],
+        },
+      ]),
+    ],
+  });
+  const ubText = m.unblock.map((u) => u.reason ?? "").join(" | ");
+  const tileText = m.mapTiles.map((t) => `${t.stepText ?? ""} ${t.statusText}`).join(" | ");
+  assert.doesNotMatch(`${m.tickerText} ${ubText} ${tileText}`, /request\(s\)/i);
+  assert.match(ubText, /1 permission request\b/);
+  assert.match(ubText, /2 permission requests\b/);
+});

@@ -383,6 +383,7 @@ export function FloorView({
       : model.finished.length >= 6 || (model.isQuiet && model.finished.length >= 4)
         ? 2
         : 1;
+  const doneTimeOnSecondLine = doneCols >= 3;
 
   const nextDensity = densityClass(model.nextUp.length, nextCols);
   const doneDensity = densityClass(model.finished.length, doneCols);
@@ -428,8 +429,8 @@ export function FloorView({
     ? Math.max(1, Math.min(4, doneRows / Math.max(1, rightTotalRows) * 4))
     : 1;
 
-  // Quiet-day band weighting: Approved shares vertical height sensibly with Next/Finished.
-  const approvedGrow = model.approved.length > 0 ? Math.min(0.85, 0.34 + model.approved.length * 0.08) : 0;
+  // Quiet-day band weighting: give Approved more height than Next up since Approved carries detail/chips.
+  const approvedGrow = model.approved.length > 0 ? Math.min(1.25, 0.72 + model.approved.length * 0.14) : 0;
 
   const lampClass = disconnected
     ? "is-disconnected"
@@ -653,10 +654,12 @@ export function FloorView({
                       ))}
                     </span>
                   )}
-                  <span className="floor-approved-meta">
-                    <span className="floor-approved-foot-left" title={card.unlocksText ?? card.waitsOnText ?? undefined}>
-                      {card.unlocksText ?? card.waitsOnText ?? (card.laneLabel ? `Lane: ${card.laneLabel}` : "Ready to start")}
-                    </span>
+                  <span className={`floor-approved-meta${card.unlocksText || card.waitsOnText ? "" : " is-bare"}`}>
+                    {(card.unlocksText || card.waitsOnText) && (
+                      <span className="floor-approved-foot-left" title={card.unlocksText ?? card.waitsOnText ?? undefined}>
+                        {card.unlocksText ?? card.waitsOnText}
+                      </span>
+                    )}
                     <span className="floor-wait-tag kind-lead">{card.waitTag}</span>
                   </span>
                 </button>
@@ -971,9 +974,9 @@ export function FloorView({
                               )}
                             </span>
                             {item.detail && <span className="floor-next-detail" title={item.detail}>{item.detail}</span>}
-                            {(item.unlocksText || item.waitsOnText || item.laneLabel) && (
+                            {(item.unlocksText || item.waitsOnText) && (
                               <span className="floor-next-foot">
-                                {item.unlocksText ?? item.waitsOnText ?? `Lane: ${item.laneLabel}`}
+                                {item.unlocksText ?? item.waitsOnText}
                               </span>
                             )}
                           </button>
@@ -1024,13 +1027,26 @@ export function FloorView({
                                 <span className={`floor-fin-pip${fn.isLive ? "" : " is-built-only"}`} aria-hidden="true" />
                                 <span className="floor-fin-name" title={fn.title}>{fn.title}</span>
                               </span>
-                              {fn.timeLabel && <span className="floor-fin-time">{fn.timeLabel}</span>}
+                              {!doneTimeOnSecondLine && fn.timeLabel && (
+                                <span className="floor-fin-time">{fn.timeLabel}</span>
+                              )}
                             </span>
-                            <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
-                              <strong>{fn.subLabel}</strong>
-                              {fn.detailText ? ` · ${fn.detailText}` : ""}
-                              {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
-                            </span>
+                            {doneTimeOnSecondLine ? (
+                              <span className="floor-fin-sub-row">
+                                <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
+                                  <strong>{fn.subLabel}</strong>
+                                  {fn.detailText ? ` · ${fn.detailText}` : ""}
+                                  {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
+                                </span>
+                                {fn.timeLabel && <span className="floor-fin-time">{fn.timeLabel}</span>}
+                              </span>
+                            ) : (
+                              <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
+                                <strong>{fn.subLabel}</strong>
+                                {fn.detailText ? ` · ${fn.detailText}` : ""}
+                                {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
+                              </span>
+                            )}
                           </button>
                         ))}
                         {hiddenDoneCount > 0 && (
@@ -1092,9 +1108,11 @@ export function FloorView({
                                 ))}
                               </span>
                             )}
-                            <span className="floor-next-foot">
-                              {item.unlocksText ?? item.waitsOnText ?? (item.laneLabel ? `Lane: ${item.laneLabel}` : "Queued")}
-                            </span>
+                            {(item.unlocksText || item.waitsOnText) && (
+                              <span className="floor-next-foot">
+                                {item.unlocksText ?? item.waitsOnText}
+                              </span>
+                            )}
                           </button>
                         ))}
                         {hiddenNextCount > 0 && (
@@ -1145,13 +1163,26 @@ export function FloorView({
                                 <span className={`floor-fin-pip${fn.isLive ? "" : " is-built-only"}`} aria-hidden="true" />
                                 <span className="floor-fin-name" title={fn.title}>{fn.title}</span>
                               </span>
-                              {fn.timeLabel && <span className="floor-fin-time">{fn.timeLabel}</span>}
+                              {!doneTimeOnSecondLine && fn.timeLabel && (
+                                <span className="floor-fin-time">{fn.timeLabel}</span>
+                              )}
                             </span>
-                            <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
-                              <strong>{fn.subLabel}</strong>
-                              {fn.detailText ? ` · ${fn.detailText}` : ""}
-                              {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
-                            </span>
+                            {doneTimeOnSecondLine ? (
+                              <span className="floor-fin-sub-row">
+                                <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
+                                  <strong>{fn.subLabel}</strong>
+                                  {fn.detailText ? ` · ${fn.detailText}` : ""}
+                                  {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
+                                </span>
+                                {fn.timeLabel && <span className="floor-fin-time">{fn.timeLabel}</span>}
+                              </span>
+                            ) : (
+                              <span className="floor-fin-sub" title={[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}>
+                                <strong>{fn.subLabel}</strong>
+                                {fn.detailText ? ` · ${fn.detailText}` : ""}
+                                {fn.partCount >= 2 ? ` · ${fn.partCount} parts` : ""}
+                              </span>
+                            )}
                           </button>
                         ))}
                         {hiddenDoneCount > 0 && (
@@ -1395,8 +1426,8 @@ export function FloorView({
                   <span title={item.title}>{item.title}</span>
                   <span className="floor-feed-time">{item.waitLabel ?? ""}</span>
                 </span>
-                {(item.detail || item.laneLabel) && (
-                  <span className="floor-feed-detail">{item.detail ?? `Lane: ${item.laneLabel}`}</span>
+                {item.detail && (
+                  <span className="floor-feed-detail">{item.detail}</span>
                 )}
               </button>
             ))}

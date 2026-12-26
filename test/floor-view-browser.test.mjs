@@ -697,13 +697,19 @@ async function checkFloorLayout(page, label) {
       if (gap > 160) voids.push({ area: "work-to-strip", gap });
     }
 
-    return { sh, ih, sw, iw, clipped, voids };
+    const floorText = document.querySelector(".floor-win")?.textContent ?? "";
+    const hasLanePrefix = /\bLane:/i.test(floorText);
+    const hasRawPerm = /permission request\(s\)/i.test(floorText);
+
+    return { sh, ih, sw, iw, clipped, voids, hasLanePrefix, hasRawPerm };
   });
 
   assert.ok(report.sh <= report.ih + 2, `${label} vertical scroll: ${JSON.stringify(report)}`);
   assert.ok(report.sw <= report.iw + 2, `${label} horizontal scroll: ${JSON.stringify(report)}`);
   assert.deepEqual(report.clipped, [], `${label} clipped cards: ${JSON.stringify(report.clipped)}`);
   assert.deepEqual(report.voids, [], `${label} empty region > 160px: ${JSON.stringify(report.voids)}`);
+  assert.equal(report.hasLanePrefix, false, `${label} must not show "Lane:" text`);
+  assert.equal(report.hasRawPerm, false, `${label} must not show raw "permission request(s)" text`);
 }
 
 function routeListOnly(routes) {
@@ -717,6 +723,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
 
     // 1. Default unchanged, switch to Floor, clear active switch, inspector ~320px, highlight flash clears & re-fires, reload & switch back
+    let normal1080Metrics = null;
     {
       const fx = makeFixtures("normal");
       const { page, context } = await openPage({
@@ -765,6 +772,14 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
 
       // Layout check & screenshot 1920x1080 normal
       await checkFloorLayout(page, "1920x1080 normal");
+      const ticker1080Text = await page.locator(".floor-ticker-text").textContent();
+      assert.match(ticker1080Text ?? "", /\b1 permission request$/, "Singular permission request wording");
+      normal1080Metrics = await page.evaluate(() => ({
+        stName: parseFloat(getComputedStyle(document.querySelector(".floor-st-name")).fontSize),
+        nextName: parseFloat(getComputedStyle(document.querySelector(".floor-next-name")).fontSize),
+        finName: parseFloat(getComputedStyle(document.querySelector(".floor-fin-name")).fontSize),
+        chunksH: document.querySelector(".floor-chunks").getBoundingClientRect().height,
+      }));
       await maybeShot(page, "1920x1080_normal.png");
 
       // Highlight flash test (Item 5): clean on first load, flashes on change, clears past 1s tick, flashes again on 2nd change
@@ -849,6 +864,25 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         await page.waitForTimeout(550);
         await checkFloorLayout(page, `${vp.width}x${vp.height} ${mode}`);
 
+        if (mode === "normal" && vp.width === 3200) {
+          const metrics4k = await page.evaluate(() => ({
+            stName: parseFloat(getComputedStyle(document.querySelector(".floor-st-name")).fontSize),
+            nextName: parseFloat(getComputedStyle(document.querySelector(".floor-next-name")).fontSize),
+            finName: parseFloat(getComputedStyle(document.querySelector(".floor-fin-name")).fontSize),
+            chunksH: document.querySelector(".floor-chunks").getBoundingClientRect().height,
+          }));
+          assert.ok(metrics4k.stName > normal1080Metrics.stName + 6, `4K moving title scales up (${metrics4k.stName} vs ${normal1080Metrics.stName})`);
+          assert.ok(metrics4k.nextName > normal1080Metrics.nextName + 6, `4K next title scales up (${metrics4k.nextName} vs ${normal1080Metrics.nextName})`);
+          assert.ok(metrics4k.finName > normal1080Metrics.finName + 6, `4K finished title scales up (${metrics4k.finName} vs ${normal1080Metrics.finName})`);
+          assert.ok(metrics4k.chunksH > normal1080Metrics.chunksH + 8, `4K progress bar scales up (${metrics4k.chunksH} vs ${normal1080Metrics.chunksH})`);
+        }
+
+        if (mode === "quiet" && vp.width === 3200) {
+          const apBox = await page.getByTestId("floor-approved").boundingBox();
+          const nxBox = await page.getByTestId("floor-next").boundingBox();
+          assert.ok(apBox && nxBox && apBox.height > nxBox.height, `Quiet 4K Approved (${apBox?.height}) must be taller than Next up (${nxBox?.height})`);
+        }
+
         if (mode === "busy") {
           const ubRows = await page.locator('[data-testid^="floor-ub-"]').count();
           const hasMore = await page.getByTestId("floor-unblock-more").count();
@@ -856,6 +890,19 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
           if (vp.width === 1920) {
             const compactStations = await page.locator('.floor-station[data-compact="true"]').count();
             assert.ok(compactStations >= 1, `1920x1080 busy day must collapse overflowing moving cards to 1-row compact (got ${compactStations})`);
+            const busyDoneCheck = await page.evaluate(() => {
+              const box = document.querySelector(".floor-done-box");
+              const items = Array.from(box?.querySelectorAll(".floor-fin-item") ?? []);
+              const inSecondLine = items.every((el) => !!el.querySelector(".floor-fin-sub-row .floor-fin-time"));
+              const truncated = items
+                .map((el) => el.querySelector(".floor-fin-name"))
+                .filter((n) => n && n.scrollWidth > n.clientWidth + 2)
+                .map((n) => n.textContent);
+              return { count: items.length, isCols3: !!box?.classList.contains("cols-3"), inSecondLine, truncated };
+            });
+            assert.ok(busyDoneCheck.isCols3 && busyDoneCheck.count > 0, `1920x1080 busy uses 3 cols (${JSON.stringify(busyDoneCheck)})`);
+            assert.equal(busyDoneCheck.inSecondLine, true, "3-col busy finished cards put time on second line beside Live");
+            assert.deepEqual(busyDoneCheck.truncated, [], `3-col busy finished names must fit without truncation: ${JSON.stringify(busyDoneCheck.truncated)}`);
           }
         }
 

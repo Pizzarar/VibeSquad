@@ -272,10 +272,24 @@ export function formatSyncAge(lastSyncedMs: number | null, now: number, disconne
   return disconnected ? `Last synced ${label}` : `Synced ${label}`;
 }
 
+function pluralizePermissionRequests(text: string): string {
+  return text.replace(/\b(\d+)\s+permission request\(s\)/gi, (_m, n) =>
+    `${n} permission request${Number(n) === 1 ? "" : "s"}`,
+  );
+}
+
+function floorOwnerReason(
+  reason: unknown,
+  reasonCode: unknown,
+  opts?: { askOpen?: boolean },
+): string {
+  return pluralizePermissionRequests(plainOwnerReason(reason as string | null | undefined, reasonCode as string | null | undefined, opts));
+}
+
 function isHumanText(raw: unknown): string | null {
   const cleaned = ownerText(raw);
   if (!cleaned) return null;
-  const flat = cleaned.replace(/\s+/g, " ").trim();
+  const flat = pluralizePermissionRequests(cleaned.replace(/\s+/g, " ").trim());
   if (!flat) return null;
   // Reject bare machine-like tokens or raw status words.
   if (/^(?:ok|done|hold|park|idle|running|error|attention|finished|permission|failed|todo|queued)$/i.test(flat)) {
@@ -722,7 +736,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       stepText = isHumanText(actionableItems[0]?.text) ?? null;
     } else if (tone === "blocked") {
       const bRow = rowKeys.map(rk => rowByKey.get(rk)).find(r => r && (r.state === "errored" || r.stopped));
-      stepText = bRow ? plainOwnerReason(bRow.reason, bRow.reasonCode) || null : null;
+      stepText = bRow ? floorOwnerReason(bRow.reason, bRow.reasonCode) || null : null;
     } else if (isUnmapped) {
       stepText = `${total} ${total === 1 ? "item" : "items"} with no recorded feature`;
     }
@@ -785,7 +799,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       startedAt,
       elapsedText,
       lastLine,
-      reason: firstRow ? (plainOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
+      reason: firstRow ? (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
       pieces: g.pieces,
@@ -814,7 +828,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const firstAction = items[0] ?? null;
       const reason = isHumanText(firstAction?.text)
         ?? isHumanText(row.ask?.text)
-        ?? (plainOwnerReason(row.reason, row.reasonCode, { askOpen: true }) || null);
+        ?? (floorOwnerReason(row.reason, row.reasonCode, { askOpen: true }) || null);
       const ageSinceAt = rt?.lastSignAt ?? null;
       const ageMs = ageSinceAt !== null ? Math.max(0, activityNow - ageSinceAt) : null;
       const key = `ub:${row.key}`;
@@ -871,7 +885,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (isStalled || isFailed) {
       const kind: FloorUnblockKind = isStalled ? "stalled" : "failed";
       const tag = isStalled ? "STALLED" : "FAILED";
-      const reason = plainOwnerReason(row.reason, row.reasonCode) || null;
+      const reason = floorOwnerReason(row.reason, row.reasonCode) || null;
       const ageSinceAt = isStalled ? null : (rt?.lastSignAt ?? null);
       const ageMs = isStalled
         ? rt!.frozenMs!
@@ -1066,7 +1080,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       startedAt,
       elapsedText,
       lastLine,
-      reason: stalled ? (plainOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
+      reason: stalled ? (floorOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
       detail: null,
       chunks,
       pieces: group?.pieces ?? [],
