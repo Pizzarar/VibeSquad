@@ -1887,7 +1887,7 @@ function resolveLanCertAction({
 } = {}) {
   if (lanOff) return "lan-off";
   if (starting && !tlsRefused && !caMismatch) return "starting";
-  if (!tlsRefused && !meshnetUncovered && !lanNotListening && !meshnetNotListening && !caMismatch && (covered || meshnetIp)) return null;
+  if (!tlsRefused && !meshnetUncovered && !lanNotListening && !meshnetNotListening && !caMismatch && (covered || (meshnetIp && !lanIp))) return null;
   const mode = readStoredCaMode({ lanIp, tlsRefused });
   // When the served cert is still valid and covers every detected address and only the listener needs a restart,
   // advise the restart ahead of a damaged ca.key warning.
@@ -1906,6 +1906,7 @@ function resolveLanCertAction({
     return "meshnet-uncovered";
   }
   if (lanNotListening || meshnetNotListening) return "restart-listener";
+  if (meshnetIp && lanIp && !covered) return "lan-uncovered";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
   return "unverified";
@@ -1917,6 +1918,7 @@ const RE_PAIR_AFTER_RESTART = "Phones already paired will need to pair again aft
 const TLS_CMD_LEAD = "Run this command in a terminal on this PC, then restart VibeSquad:";
 const BACKUP_KEY_NOTE = "Only if you kept a backup of this PC's phone security key file (ca.key), restore that instead.";
 const FIX_MESHNET_LATER = "To fix Meshnet later:";
+const FIX_HOME_WIFI_LATER = "To fix Home Wi-Fi later:";
 
 /** Owner-only next-step guidance for an uncovered, disabled, non-listening, or refused direct pairing address. */
 export function buildLanCertNextStep({
@@ -1971,6 +1973,14 @@ export function buildLanCertNextStep({
       .filter(Boolean)
       .join(" ");
   }
+  if (action === "lan-uncovered") {
+    if (hasMeshnet && !hasLan) {
+      return ["Pairing works now.", "This PC's certificate doesn't cover its Home Wi-Fi address, so the Home Wi-Fi link won't work.", meshOnlyAlt, `${FIX_HOME_WIFI_LATER} ${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, RE_PAIR_AFTER_RESTART].join(" ");
+    }
+    return [`${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, "This PC's certificate doesn't cover its Home Wi-Fi address, so the Home Wi-Fi link won't work.", RE_PAIR_AFTER_RESTART, relayAlt]
+      .filter(Boolean)
+      .join(" ");
+  }
   if (action === "meshnet-new") {
     if (hasLan && !hasMeshnet) {
       return ["Pairing works now.", "Meshnet pairing starts after VibeSquad is restarted on this PC.", RE_PAIR_AFTER_RESTART, lanAlt].join(" ");
@@ -1985,7 +1995,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC. Use the relay link below for now."
-      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.";
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.";
   }
   if (action === "restart") {
     if (hasMeshnet && !hasLan) {
@@ -2001,7 +2011,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? ["Home Wi-Fi pairing needs a VibeSquad restart on this PC.", RE_PAIR_AFTER_RESTART, "Use the relay link below for now."].join(" ")
-      : ["Restart VibeSquad on this PC, then reopen this window.", RE_PAIR_AFTER_RESTART].join(" ");
+      : ["Restart VibeSquad on this PC.", RE_PAIR_AFTER_RESTART].join(" ");
   }
   if (action === "restart-listener") {
     const rePair = caMismatch ? RE_PAIR_AFTER_RESTART : null;
@@ -2025,7 +2035,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? ["Restart VibeSquad on this PC to start direct pairing again.", rePair, "Use the relay link below for now."].filter(Boolean).join(" ")
-      : ["Restart VibeSquad on this PC to start direct pairing again, then reopen this window.", rePair].filter(Boolean).join(" ");
+      : ["Restart VibeSquad on this PC to start direct pairing again.", rePair].filter(Boolean).join(" ");
   }
   if (action === "ca-key-problem") {
     if (hasLan && !hasMeshnet) {
@@ -3423,7 +3433,7 @@ export async function handlePairStart(req, res, readBody) {
   const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
   const ownerAction =
-    scope.role === "owner" && (lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp))
+    scope.role === "owner" && (lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && (Boolean(lanIp) || !directMeshnetIp)))
       ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction
@@ -3768,7 +3778,7 @@ export function handleDevices(req, res) {
   const lanUsableIp = lanCoveredAndListening && lanIp ? lanIp : null;
   const effectiveLanReason = caMismatch ? caState.reason : lanStarting ? STARTING_REASON : lanNotListening ? NOT_LISTENING_REASON : lanCert.reason;
   const ownerAction =
-    lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp)
+    lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && (Boolean(lanIp) || !directMeshnetIp))
       ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused, caMismatch: caChanged }) : null;

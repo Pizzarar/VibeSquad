@@ -402,6 +402,8 @@ export const PINNED_RELEASE_REPO = "Pizzarar/VibeSquad";
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_SVG_TAGS = new Set(["svg", "path", "rect", "g", "title", "desc"]);
 
+// Refuses any `%2e` or `%25` on purpose (fail closed): GitHub release URLs never use encoded dots or percent
+// signs, so dot-encoded or double-encoded tags like `v1%2e0` are refused too.
 function hasUnsafeEncodedSegment(value: string): boolean {
   let cur = value;
   for (let i = 0; i < 6; i++) {
@@ -1027,6 +1029,7 @@ export function PairDeviceModal({
     lanCertAction === "meshnet-ip-changed" ||
     lanCertAction === "meshnet-new" ||
     lanCertAction === "meshnet-uncovered" ||
+    lanCertAction === "lan-uncovered" ||
     lanCertAction === "lan-off" ||
     lanCertAction === "restart-listener" ||
     (lanCertAction === "unverified" && lanCertDirectRefused);
@@ -1053,6 +1056,14 @@ export function PairDeviceModal({
   };
   const lanCertParts = lanCertNoticeParts(lanCertInput);
   const lanCertMessage = formatLanCertNotice(lanCertInput);
+  const lanBannerHeading = lanCertHeading({
+    lanCertAction: showCertNotice ? lanCertAction : null,
+    lanCertBlocked,
+    hasLan: Boolean(lanIp),
+    hasMeshnet,
+    hasRelay: hasRelayOffer,
+    directRefused: lanCertDirectRefused,
+  });
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
   const networkSummaryLabel = !pairChecked
     ? "Checking…"
@@ -1204,7 +1215,12 @@ export function PairDeviceModal({
       }
     >
       <div className="pair-modal">
-        {/* When only the relay works, surface its card first so it sits above the fold at 390px */}
+        {/* When only the relay works, surface a one-line heading + the relay card first so both sit above the fold at 390px */}
+        {pairChecked && !isPlaytestRole && relayOnly && showLanBanner && (
+          <div className="pair-relay-only-heading small" data-testid="pair-relay-only-heading">
+            <b>{lanBannerHeading}</b>
+          </div>
+        )}
         {pairChecked && !isPlaytestRole && relayOnly && relayCardNode}
 
         {/* Compact single-line summary bar showing current network & role, with Change toggle */}
@@ -1245,14 +1261,7 @@ export function PairDeviceModal({
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
                 <div className="field-label" data-testid="pair-lan-unavailable-heading">
-                  {lanCertHeading({
-                    lanCertAction: showCertNotice ? lanCertAction : null,
-                    lanCertBlocked,
-                    hasLan: Boolean(lanIp),
-                    hasMeshnet,
-                    hasRelay: hasRelayOffer,
-                    directRefused: lanCertDirectRefused,
-                  })}
+                  {lanBannerHeading}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice ? (
@@ -1397,7 +1406,7 @@ export function PairDeviceModal({
               {!hasAnyNetwork && (
                 <button
                   type="button"
-                  className="btn ok small"
+                  className="btn ok small pair-lan-unavailable-retry"
                   data-testid="pair-lan-unavailable-retry"
                   disabled={busy}
                   onClick={() => {

@@ -190,13 +190,14 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "starting" | "lan-off" | "turn-on-meshnet" | "meshnet-ip-changed" | "meshnet-new" | "meshnet-uncovered" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
+export type LanCertAction = "starting" | "lan-off" | "turn-on-meshnet" | "meshnet-ip-changed" | "meshnet-new" | "meshnet-uncovered" | "lan-uncovered" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 export const TLS_RENEW_COMMAND = "vs tls renew";
 export const TLS_SHOW_COMMAND = "vs tls show";
 export const RE_PAIR_AFTER_RESTART = "Phones already paired will need to pair again after the restart.";
 export const FIX_MESHNET_LATER = "To fix Meshnet later:";
+export const FIX_HOME_WIFI_LATER = "To fix Home Wi-Fi later:";
 
 export type LanCertNoticeParts = {
   /** Single next step — shown first and in bold on command notices. */
@@ -240,6 +241,7 @@ function normalizeLanCertAction(lanCertAction: LanCertAction | string | null | u
     lanCertAction === "meshnet-ip-changed" ||
     lanCertAction === "meshnet-new" ||
     lanCertAction === "meshnet-uncovered" ||
+    lanCertAction === "lan-uncovered" ||
     lanCertAction === "restart" ||
     lanCertAction === "restart-listener" ||
     lanCertAction === "ca-key-problem" ||
@@ -358,6 +360,23 @@ export function lanCertNoticeParts({
     return { ...none, lead: cmdLead, command: TLS_RENEW_COMMAND, detail, rePairNote: RE_PAIR_AFTER_RESTART, alt: relayAlt };
   }
 
+  if (action === "lan-uncovered") {
+    const detail = `${pcPoss[0].toUpperCase()}${pcPoss.slice(1)} certificate doesn't cover its Home Wi-Fi address, so the Home Wi-Fi link won't work.`;
+    if (hasMeshnet && !hasLan) {
+      return {
+        ...none,
+        lead: "Pairing works now.",
+        detail,
+        alt: meshOnlyAlt,
+        commandLabel: FIX_HOME_WIFI_LATER,
+        commandLead: cmdLead,
+        command: TLS_RENEW_COMMAND,
+        rePairNote: RE_PAIR_AFTER_RESTART,
+      };
+    }
+    return { ...none, lead: cmdLead, command: TLS_RENEW_COMMAND, detail, rePairNote: RE_PAIR_AFTER_RESTART, alt: relayAlt };
+  }
+
   if (action === "meshnet-new") {
     if (hasLan && !hasMeshnet) {
       return {
@@ -401,7 +420,7 @@ export function lanCertNoticeParts({
       detail:
         surface === "phone"
           ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, restart VibeSquad, then tap ${btn} here.`
-          : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.",
+          : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.",
     };
   }
 
@@ -448,7 +467,7 @@ export function lanCertNoticeParts({
       detail:
         surface === "phone"
           ? `On your PC: restart VibeSquad, then tap ${btn} here.`
-          : "Restart VibeSquad on this PC, then reopen this window.",
+          : "Restart VibeSquad on this PC.",
       rePairNote: RE_PAIR_AFTER_RESTART,
     };
   }
@@ -500,7 +519,7 @@ export function lanCertNoticeParts({
       detail:
         surface === "phone"
           ? `Direct pairing is waiting for a restart. On your PC, restart VibeSquad, then tap ${btn} here.`
-          : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.",
+          : "Restart VibeSquad on this PC to start direct pairing again.",
       rePairNote: rePair,
     };
   }
@@ -640,6 +659,7 @@ export function lanCertRetryLabel(action: LanCertAction | string | null | undefi
     action === "meshnet-new" ||
     action === "meshnet-ip-changed" ||
     action === "meshnet-uncovered" ||
+    action === "lan-uncovered" ||
     action === "restart" ||
     action === "turn-on-meshnet" ||
     action === "ca-key-problem"
@@ -667,6 +687,9 @@ export function lanCertHeading({
 }): string {
   const action = normalizeLanCertAction(lanCertAction);
   if (action === "starting") {
+    if (hasLan && hasMeshnet) return "Starting up · Pairing works";
+    if (hasLan) return "Starting up · Home Wi-Fi works";
+    if (hasMeshnet) return "Starting up · Meshnet works";
     return hasRelay ? "Starting up · Relay works" : "STARTING UP";
   }
   if (action === "unverified" && directRefused) {
@@ -703,6 +726,13 @@ export function lanCertHeading({
         ? "Meshnet needs renewal · Relay works"
         : "PHONE PAIRING UNAVAILABLE";
   }
+  if (action === "lan-uncovered") {
+    return hasMeshnet
+      ? "Home Wi-Fi needs renewal · Meshnet works"
+      : hasRelay
+        ? "Home Wi-Fi needs renewal · Relay works"
+        : "PHONE PAIRING UNAVAILABLE";
+  }
   if (action === "restart") {
     if (hasLan && hasMeshnet) return "Pairing needs a restart · Pairing works";
     if (hasMeshnet && !hasLan) return "Home Wi-Fi needs a restart · Meshnet works";
@@ -718,11 +748,9 @@ export function lanCertHeading({
     return "PHONE PAIRING UNAVAILABLE";
   }
   if (action === "turn-on-meshnet") {
-    if (hasLan && !hasMeshnet) return "Meshnet is off · Home Wi-Fi works";
     return hasMeshnet || hasRelay ? "HOME WI-FI UNAVAILABLE" : "PHONE PAIRING UNAVAILABLE";
   }
   if (action === "unverified" && !directRefused) {
-    if (hasLan && !hasMeshnet) return "MESHNET UNAVAILABLE";
     return hasMeshnet || hasRelay ? "HOME WI-FI UNAVAILABLE" : "PHONE PAIRING UNAVAILABLE";
   }
   if (lanCertBlocked) {

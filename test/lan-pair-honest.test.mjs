@@ -223,11 +223,14 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
     assert.match(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /pair-lan-unavailable is-info/, "Meshnet working uses neutral info style");
-    assert.match(html, /HOME WI-FI UNAVAILABLE/);
+    assert.match(html, /Home Wi-Fi needs renewal · Meshnet works/);
     assert.doesNotMatch(html, /HOME LAN UNAVAILABLE/, "use Home Wi-Fi consistently");
-    assert.doesNotMatch(html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1], /192\.0\.2\.(10|20)/, "no raw IP in banner");
+    const bannerBlock = html.match(/id="pair-lan-unavailable-text"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/)[1];
+    assert.doesNotMatch(bannerBlock, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.match(html, /NordVPN Meshnet/);
-    assert.doesNotMatch(html, /Restart VibeSquad/i, "never suggest restart when Meshnet exists");
+    assert.match(html, /To fix Home Wi-Fi later:/, "idea-3798: shows why and vs tls renew fix when Wi-Fi is uncovered and Meshnet works");
+    assert.match(html, /vs tls renew/);
+    assert.doesNotMatch(html, /data-testid="pair-restart-btn"/, "never offer plain host restart button for lan-uncovered");
     assert.doesNotMatch(html, /certificate phones trust/i, "plain wording in modal banner");
     assert.doesNotMatch(html, /href="https?:\/\/192\.0\.2\.20/);
     assert.match(html, new RegExp(`href="http://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
@@ -350,7 +353,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanCertOldIp, LAN_OLD);
     assert.equal(p.lanIp, LAN_NEW);
     assert.equal(p.lanCertAction, "turn-on-meshnet");
-    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
     assert.doesNotMatch(p.lanCertNextStep, /back on on/i);
     assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "turn-on-meshnet requires a restart too (idea-3784)");
     assert.match(p.error, /Phone pairing isn't available right now/i);
@@ -377,7 +380,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(dev.lanHttpsUrl, null);
     assert.equal(dev.lanAndroidApkUrl, null);
     assert.equal(dev.lanCertAction, "turn-on-meshnet");
-    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
 
     // Non-owner scopes (bug-tester / owner-playtest) must NOT receive lanCertNextStep or lanCertAction from pair/start.
     for (const nonOwnerScope of [{ role: "owner-playtest", allowedTeams: null }, { role: "bug-tester", allowedTeams: ["alpha"] }]) {
@@ -418,7 +421,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const bannerText = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(bannerText, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.doesNotMatch(bannerText, /back on on/i);
-    assert.match(bannerText, /Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window/);
+    assert.match(bannerText, /Turn NordVPN Meshnet back on and restart VibeSquad on this PC\./);
+    assert.doesNotMatch(bannerText, /then reopen this window/i);
     assert.match(html, /restart VibeSquad on this PC/i, "turn-on-meshnet also requires a restart (idea-3784)");
     assert.doesNotMatch(html, /certificate phones trust/i);
     assert.doesNotMatch(html, /data-testid="pair-phone-card"/, "steps 1-3 replaced by single message");
@@ -468,7 +472,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const meshDown = await callPairStart();
     assert.equal(meshDown.status, 503);
     assert.equal(meshDown.body.lanCertAction, "turn-on-meshnet");
-    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.");
     assert.match(meshDown.body.lanCertNextStep, /restart VibeSquad on this PC/i);
 
     // Case B: Metadata missing -> unverified, NEVER restart.
@@ -517,7 +521,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(lanOnly.body.lanCertAction, "restart");
     assert.equal(
       lanOnly.body.lanCertNextStep,
-      "Restart VibeSquad on this PC, then reopen this window. Phones already paired will need to pair again after the restart.",
+      "Restart VibeSquad on this PC. Phones already paired will need to pair again after the restart.",
     );
 
     const lanOnlyHtml = renderModal({
@@ -539,7 +543,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     });
     const lanOnlyBanner = lanOnlyHtml.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(lanOnlyBanner, /192\.0\.2\.(10|20)/, "no raw IP in banner");
-    assert.match(lanOnlyBanner, /Restart VibeSquad on this PC, then reopen this window/);
+    assert.match(lanOnlyBanner, /Restart VibeSquad on this PC\./);
+    assert.doesNotMatch(lanOnlyBanner, /then reopen this window/i);
     assert.match(lanOnlyBanner, /Phones already paired will need to pair again after the restart\./);
 
     // Case C with relay running -> short relay line mentioning restart.

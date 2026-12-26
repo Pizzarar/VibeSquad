@@ -715,6 +715,7 @@ describe("idea-3784: actually listening direct addresses", () => {
       "meshnet-ip-changed",
       "meshnet-new",
       "meshnet-uncovered",
+      "lan-uncovered",
       "restart",
       "restart-listener",
       "ca-key-problem",
@@ -755,6 +756,7 @@ describe("idea-3784: actually listening direct addresses", () => {
       "meshnet-ip-changed",
       "meshnet-new",
       "meshnet-uncovered",
+      "lan-uncovered",
       "restart",
       "restart-listener",
       "ca-key-problem",
@@ -765,12 +767,14 @@ describe("idea-3784: actually listening direct addresses", () => {
     // - starting: listeners have not finished binding yet so neither LAN nor Meshnet works.
     // - tlsRefused=true on ca-key-problem / unverified: TLS setup failed so no direct listener works.
     // - turn-on-meshnet / meshnet-ip-changed / meshnet-new / meshnet-uncovered: Meshnet is off or uncovered.
+    // - turn-on-meshnet / unverified / lan-uncovered: Home Wi-Fi is not covered/usable.
     // - caMismatch=true on restart-listener: server suppresses all direct links when CA changed on disk.
     const isReachable = (action, hasMeshnet, hasLan, tlsRefused, caMismatch) => {
       if (action === "lan-off" && (hasMeshnet || hasLan)) return false;
       if (action === "starting" && (hasMeshnet || hasLan)) return false;
       if ((action === "ca-key-problem" || action === "unverified") && tlsRefused && (hasMeshnet || hasLan)) return false;
       if (["turn-on-meshnet", "meshnet-ip-changed", "meshnet-new", "meshnet-uncovered"].includes(action) && hasMeshnet) return false;
+      if (["turn-on-meshnet", "unverified", "lan-uncovered"].includes(action) && hasLan) return false;
       if (caMismatch && (hasMeshnet || hasLan || tlsRefused)) return false;
       return true;
     };
@@ -815,11 +819,15 @@ describe("idea-3784: actually listening direct addresses", () => {
                 } else {
                   assert.match(msg, /relay/i, `${label}: must mention working relay: ${msg}`);
                 }
-                if (["restart", "restart-listener", "meshnet-new", "meshnet-ip-changed", "meshnet-uncovered", "turn-on-meshnet", "ca-key-problem"].includes(action)) {
+                if (["restart", "restart-listener", "meshnet-new", "meshnet-ip-changed", "meshnet-uncovered", "lan-uncovered", "turn-on-meshnet", "ca-key-problem"].includes(action)) {
                   assert.match(msg, /restart/i, `${label}: must mention needed restart: ${msg}`);
                 }
-                if (["meshnet-ip-changed", "meshnet-uncovered", "ca-key-problem"].includes(action)) {
+                if (["meshnet-ip-changed", "meshnet-uncovered", "lan-uncovered", "ca-key-problem"].includes(action)) {
                   assert.match(msg, /vs tls renew/, `${label}: must show vs tls renew: ${msg}`);
+                }
+                if (hasMeshnet && !hasLan && action === "lan-uncovered") {
+                  assert.ok(msg.startsWith("Pairing works now."), `${label}: must start with 'Pairing works now.': ${msg}`);
+                  assert.match(msg, /To fix Home Wi-Fi later:/, `${label}: must put command under 'To fix Home Wi-Fi later:': ${msg}`);
                 }
                 if (action === "unverified" && tlsRefused) {
                   assert.match(msg, /vs tls show/, `${label}: must show vs tls show: ${msg}`);
@@ -1591,9 +1599,101 @@ describe("idea-3792: pairing UX leftovers (restart button, folded relay, phone b
 
   test("(d) shared Modal traps Tab and Shift+Tab within dialog focusables", () => {
     const modalHostSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "TeamActions.tsx"), "utf8");
+    const cssSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
     assert.match(modalHostSrc, /if \(e\.key === "Tab"\)/);
     assert.match(modalHostSrc, /e\.shiftKey/);
     assert.match(modalHostSrc, /last\.focus\(\)/);
     assert.match(modalHostSrc, /first\.focus\(\)/);
+    assert.match(cssSrc, /\.modal:focus\s*\{\s*outline:\s*none;/, "removes unwanted cosmetic focus ring on modal dialog container");
+  });
+});
+
+describe("idea-3798: pairing UX minors and And8 PairDeviceModal edits", () => {
+  test("1. lanCertHeading starting includes Home Wi-Fi / Meshnet / Pairing works variants", () => {
+    assert.equal(lanCertHeading({ lanCertAction: "starting", hasLan: true, hasMeshnet: true }), "Starting up · Pairing works");
+    assert.equal(lanCertHeading({ lanCertAction: "starting", hasLan: true, hasMeshnet: false }), "Starting up · Home Wi-Fi works");
+    assert.equal(lanCertHeading({ lanCertAction: "starting", hasLan: false, hasMeshnet: true }), "Starting up · Meshnet works");
+    assert.equal(lanCertHeading({ lanCertAction: "starting", hasLan: false, hasMeshnet: false, hasRelay: true }), "Starting up · Relay works");
+    assert.equal(lanCertHeading({ lanCertAction: "starting", hasLan: false, hasMeshnet: false, hasRelay: false }), "STARTING UP");
+  });
+
+  test("2. Wi-Fi uncovered with Meshnet working returns lan-uncovered with 'To fix Home Wi-Fi later:' and vs tls renew", async () => {
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: "192.0.2.88" });
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 200);
+    assert.equal(ps.body.lanCertCovered, false);
+    assert.equal(ps.body.lanCertAction, "lan-uncovered");
+    assert.match(ps.body.lanCertNextStep, /Pairing works now\./);
+    assert.match(ps.body.lanCertNextStep, /To fix Home Wi-Fi later:/);
+    assert.match(ps.body.lanCertNextStep, /vs tls renew/);
+
+    const dev = callDevices();
+    assert.equal(dev.body.lanCertAction, "lan-uncovered");
+
+    const html = renderModal(ps.body);
+    assert.match(html, /Home Wi-Fi needs renewal · Meshnet works/);
+    assert.match(html, /To fix Home Wi-Fi later:/);
+    assert.match(html, /data-testid="pair-lan-command"[^>]*>vs tls renew</);
+    assert.match(html, /data-testid="pair-lan-command-copy"/);
+  });
+
+  test("3. relay-only renders a one-line heading above the relay card", () => {
+    const relay = {
+      link: "vibesquad://pair-relay#v=1&r=wss%3A%2F%2Frelay.example%2Fws&c=123456",
+      endpoint: "wss://relay.example/ws",
+      connected: true,
+      qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+    };
+    const html = renderModal({
+      code: "123456",
+      pairUrl: null,
+      lanPairUrl: null,
+      meshnetIp: null,
+      lanIp: LAN_IP,
+      lanCertCovered: false,
+      lanCertAction: "restart-listener",
+      relay,
+      expiresAt: Date.now() + 300_000,
+    });
+    const headingIdx = html.indexOf('data-testid="pair-relay-only-heading"');
+    const cardIdx = html.indexOf('data-testid="relay-pair-card"');
+    assert.ok(headingIdx > 0 && cardIdx > headingIdx, "one-line heading sits above the relay card");
+    assert.match(html, /data-testid="pair-relay-only-heading"[^>]*><b>Direct pairing needs a restart · Relay works<\/b>/);
+  });
+
+  test("4. drops 'then reopen this window' where the check-again button shows (CA mismatch, restart, turn-on-meshnet)", () => {
+    for (const input of [
+      { lanCertAction: "restart-listener", hasMeshnet: false, hasLan: false, hasRelay: false, caMismatch: true, surface: "modal" },
+      { lanCertAction: "restart", hasMeshnet: false, hasLan: false, hasRelay: false, surface: "modal" },
+      { lanCertAction: "turn-on-meshnet", hasMeshnet: false, hasLan: false, hasRelay: false, surface: "modal" },
+    ]) {
+      const msg = formatLanCertNotice(input);
+      assert.doesNotMatch(msg, /then reopen this window/i, `${input.lanCertAction}: must not give a second next step`);
+    }
+  });
+
+  test("6. PhonePairSheet reuses lanCertNoticeParts with Copy buttons and collapsible commandLabel", () => {
+    const sheetSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "PhonePairSheet.tsx"), "utf8");
+    assert.match(sheetSrc, /lanCertNoticeParts/);
+    assert.match(sheetSrc, /data-testid="phone-pair-lan-fix"/);
+    assert.match(sheetSrc, /data-testid="phone-pair-lan-command"/);
+    assert.match(sheetSrc, /data-testid="phone-pair-lan-command-copy"/);
+  });
+
+  test("7. dead lanCertHeading branches removed", () => {
+    const logicSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "phonePairLogic.ts"), "utf8");
+    assert.doesNotMatch(logicSrc, /Meshnet is off · Home Wi-Fi works/);
+    assert.doesNotMatch(logicSrc, /MESHNET UNAVAILABLE/);
+  });
+
+  test("And8 edits: hasUnsafeEncodedSegment fail-closed comment and 44px Retry button tap target", () => {
+    const modalSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "PairDeviceModal.tsx"), "utf8");
+    const tsCss = readFileSync(resolve(import.meta.dirname, "..", "src", "teamSettings.css"), "utf8");
+    assert.match(modalSrc, /fail closed.*v1%2e0/s);
+    assert.match(modalSrc, /className="btn ok small pair-lan-unavailable-retry"/);
+    assert.match(tsCss, /\.pair-lan-unavailable-retry\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
   });
 });
