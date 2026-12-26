@@ -2476,7 +2476,8 @@ test("W3: swept sanctuary writers still count, and a live foreign repo refuses r
       mkdirSync(swept, { recursive: true });
       evGit(swept, ["init", "-q"]);
       assert.equal(await sameRepoAsRuns(repo, [writer], defaultGit), false);
-      await assert.rejects(spawn, /Cannot verify Tier A writer repositories/);
+      // idea-2983: a live foreign repo run is partitioned as otherRepo and never explains this repo's commits -> refused.
+      await assert.rejects(spawn, /Unexplained Tier A commit/);
     } finally {
       if (previousRoot === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
       else process.env.VIBESQUAD_WORKTREES_DIR = previousRoot;

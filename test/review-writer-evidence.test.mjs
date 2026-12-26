@@ -1329,12 +1329,13 @@ test("idea-2834/2817: Tier A verdict finds writers from the reviewed unit in any
         await assert.rejects(verifyReview(cwd, tip, reviewer, async () => tooEarly), error =>
           error.message.startsWith("Unexplained Tier A") && error.message.includes(tip.slice(0, 8)));
       }
-      // A writer run in another repository with the same worktree name never counts.
+      // A writer run in another repository with the same worktree name never counts (idea-2983: partitioned as otherRepo,
+      // never explains this repo's commits -> Unexplained Tier A commit).
       const otherRepo = join(dir, "other", "worktrees", "unit-lost-verdict");
       mkdirSync(otherRepo, { recursive: true });
       git(otherRepo, ["init", "-q"]);
       await assert.rejects(verifyReview(mergeWt, tip, reviewer, async () => [{ ...writer, cwd: otherRepo }]),
-        /Cannot verify Tier A writer repositories/);
+        /Unexplained Tier A commit/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
