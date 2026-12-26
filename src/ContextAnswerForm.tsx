@@ -183,7 +183,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     setBusy(true);
     try {
       await answer.send(reply);
-      if (getMemoryDraft(answer).trim() === reply.trim()) clearMemoryDraft(answer);
+      clearMemoryDraft(answer);
       closeContextAnswer(answer);
       return `${CHIP_LABEL} · sent: ${preview(reply)}`;
     } catch (failure) {

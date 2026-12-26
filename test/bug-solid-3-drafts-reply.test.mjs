@@ -136,8 +136,8 @@ test("idea-2605: ContextAnswerForm preserves typed text on failure after form un
   const stub = (name, body) => writeFileSync(join(sub, name), body);
   stub("chatContext.mjs", `export const closeContextAnswer = () => {}; export const useContextAnswer = () => null;`);
   stub("IdeaInbox.mjs", `export const isImeComposing = () => false; export const shouldComposerSubmit = () => false;`);
-  stub("oneChatFoldReady.mjs", `export const foldTarget = () => null; export const useFoldReady = () => false;`);
-  stub("oneChatPrefill.mjs", `export const getOneChatArmed = () => ({ chip: null }); export const setOneChatChip = () => {};`);
+  stub("oneChatFoldReady.mjs", `export const foldTarget = () => null; export const useFoldReady = () => Boolean(globalThis.__foldReady);`);
+  stub("oneChatPrefill.mjs", `export const getOneChatArmed = () => ({ chip: globalThis.__armedChip ?? null }); export const setOneChatChip = (c) => { globalThis.__armedChip = c; };`);
   stub("oneChatReceipts.mjs", `export const addOneChatReceipt = (...a) => globalThis.__receipts.push(a);`);
   stub("PinIdeas.mjs", `export const showPinToast = (msg) => globalThis.__toasts.push(msg);`);
   stub("prefillOverlordChat.mjs", `export const focusOneChat = () => {}; export const prefillOverlordChat = (...a) => globalThis.__prefilled.push(a);`);
@@ -236,8 +236,8 @@ async function loadContextFormWithChat(storage) {
   const stub = (name, body) => writeFileSync(join(sub, name), body);
   stub("panes.mjs", `export const openAgent = () => {};`);
   stub("IdeaInbox.mjs", `export const isImeComposing = () => false; export const shouldComposerSubmit = () => false;`);
-  stub("oneChatFoldReady.mjs", `export const foldTarget = () => null; export const useFoldReady = () => false;`);
-  stub("oneChatPrefill.mjs", `export const getOneChatArmed = () => ({ chip: null }); export const setOneChatChip = () => {};`);
+  stub("oneChatFoldReady.mjs", `export const foldTarget = () => null; export const useFoldReady = () => Boolean(globalThis.__foldReady);`);
+  stub("oneChatPrefill.mjs", `export const getOneChatArmed = () => ({ chip: globalThis.__armedChip ?? null }); export const setOneChatChip = (c) => { globalThis.__armedChip = c; };`);
   stub("oneChatReceipts.mjs", `export const addOneChatReceipt = () => {};`);
   stub("PinIdeas.mjs", `export const showPinToast = (msg) => globalThis.__toasts?.push(msg);`);
   stub("prefillOverlordChat.mjs", `export const focusOneChat = () => {}; export const prefillOverlordChat = () => {};`);
@@ -322,6 +322,52 @@ test("ContextAnswerForm: never leaks across reload counter reset, agent/question
   globalThis.__h = h2Inner;
   const t2 = (() => { h2Inner.begin(); const t = page2.form.AnswerForm({ answer: inner2.props.answer }); h2Inner.flushEffects(); return t; })();
   assert.equal(walk(t2, (n) => n.type === "textarea")[0].props.value, "", "agent B must never see agent A's draft after reload");
+});
+
+test("ContextAnswerForm: fromChat success clears an older draft held for that request", async () => {
+  const storage = makeStorage();
+  const page = await loadContextFormWithChat(storage);
+  const sent = [];
+  const answer = {
+    requestId: 7,
+    agentId: "agent-chat",
+    question: "Which target?",
+    send: async (text) => { sent.push(text); },
+  };
+
+  globalThis.__foldReady = true;
+  globalThis.__armedChip = null;
+  const h = makeHookHarness();
+  globalThis.__h = h;
+  const render = () => { h.begin(); const t = page.form.AnswerForm({ answer }); h.flushEffects(); return t; };
+
+  // Mount folded so One Chat chip is armed.
+  let tree = render();
+  const chip = globalThis.__armedChip;
+  assert.ok(chip, "expected One Chat chip armed");
+
+  // Click "Answer in One Chat" / type an older draft in the form box (simulating older draft held for this request).
+  const ansBtn = walk(tree, (n) => n.type === "button" && n.props.children === "Answer in One Chat")[0];
+  assert.ok(ansBtn);
+  // Simulate box holding an older draft by switching via textarea onChange after revealing it via send failure or direct memory draft:
+  // If we unmount after typing, wait — to type into the box while chip is already armed, temporarily turn off fold and re-render.
+  globalThis.__foldReady = false;
+  tree = render();
+  walk(tree, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "Older draft in box" } });
+  tree = render();
+  assert.equal(walk(tree, (n) => n.type === "textarea")[0].props.value, "Older draft in box");
+
+  // Send a DIFFERENT reply via One Chat's chip.
+  const receipt = await chip.payload.send("Newer reply from One Chat");
+  assert.deepEqual(sent, ["Newer reply from One Chat"]);
+  assert.match(receipt, /sent: Newer reply from One Chat/);
+
+  // Reopen the same request: older draft must have been cleared.
+  h.unmount();
+  const h2 = makeHookHarness();
+  globalThis.__h = h2;
+  const reopened = (() => { h2.begin(); const t = page.form.AnswerForm({ answer }); h2.flushEffects(); return t; })();
+  assert.equal(walk(reopened, (n) => n.type === "textarea")[0].props.value, "", "older draft must be cleared after fromChat success");
 });
 
 test("idea-2605: PinGrid QuickReply sends once on same-tick double submit and keeps text on failure after unmount", async () => {
