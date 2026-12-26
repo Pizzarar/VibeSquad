@@ -781,3 +781,45 @@ test("compact -> park -> failed resume (primer path) sends rules plus primer onc
   assert.equal(prompts[0], `${RULES}\n\n${PRIMER}\n\ncontinue`);
   assert.equal(prompts[1], "later");
 });
+
+test("repeated auto compaction without start marker -> park -> resume sends rules once", async () => {
+  const { runner, prompts } = makeHarness("opencode", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    // First compaction with started + completed (sets compactReArmed = true).
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } });
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Second automatic compaction with no started marker while compactReArmed is true.
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "auto" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+  const id = runner.create({ provider: "opencode", cwd: ".", prompt: "t1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "after first compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  runner.send(id, "after resume");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nt1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter first compact`);
+  assert.equal(prompts[3], `${RULES}\n\nafter resume`);
+  assert.equal(prompts[4], "later turn");
+  const timeline = runner.timeline(id);
+  const compEvents = timeline.filter((e) => e.type === "compacted");
+  assert.deepEqual(compEvents.map((e) => e.trigger), ["manual"]);
+  const parked = timeline.filter((e) => e.type === "parked");
+  assert.equal(parked.at(-1)?.resendRules, true);
+});

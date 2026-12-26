@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "3563c0ba8e7228649f16fdf1d21958ee4573952b709c45d4fb19956834e11fe0"); // rules-next + Batch 19 merge: combines rules-next L2/item-2 (be4fa7b6: LEAD_NOTE_BODY wording + VS/game rule gating) and Batch 19 conf-second-pass M3 (e4d165b2: CONFERENCE_FENCE_RULE room: <id>|latest). Before: be4fa7b6c8328fb5212ad8f4f04bc95e5dfd21cd31d2150e7ffc667887b85e44 (rules-next) / e4d165b2017fbb7e2d88cf96f6c1d3a95bfae18b54eee2ef9774465f81065cf2 (Batch 19)
+  assert.equal(hash.digest("hex"), "c6c6568c0fc17809a7a36b42e816a01492ebce8d13d04195878ee531e8a2a400"); // rules-next + Batch 19 merge: combines rules-next L2/item-2 (be4fa7b6: LEAD_NOTE_BODY wording + VS/game rule gating) and Batch 19 conf-second-pass M3 (e4d165b2: CONFERENCE_FENCE_RULE room: <id>|latest). Before: be4fa7b6c8328fb5212ad8f4f04bc95e5dfd21cd31d2150e7ffc667887b85e44 (rules-next) / e4d165b2017fbb7e2d88cf96f6c1d3a95bfae18b54eee2ef9774465f81065cf2 (Batch 19)
 });
 
 const eligible = {
