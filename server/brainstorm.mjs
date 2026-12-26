@@ -17,7 +17,7 @@ import { defangPromptFences } from "./write-guards.mjs";
 import { detachLiveChildrenViaClient, listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync, sharedRunnerBackend } from "./backend/index.mjs";
 import { SPAWN_TIMING, isWorktreeCleanupBusy } from "./backend/runner-backend.mjs";
-import { BRIEF_HISTORY_KEEP, BRIEF_SHRINK_FROM, BRIEF_SHRINK_TO, backupBrief, writeBriefFile } from "./brief-write.mjs";
+import { BRIEF_HISTORY_KEEP, BRIEF_SHRINK_FROM, BRIEF_SHRINK_TO, backupBrief, writeBriefFile, writeFileAtomic } from "./brief-write.mjs";
 import { liveInFlightBlock } from "./in-flight.mjs";
 import { BOOT_CONTEXT_BUDGET, MORE_WORKERS_HINT, bootRoster, fitRows } from "./boot-roster.mjs";
 import { refreshWhosHere } from "./whos-here.mjs";
@@ -512,28 +512,36 @@ function dedupeFileOf(baseHome) {
   return join(dir, DEDUPE_FILE);
 }
 
-function loadDedupeMap(baseHome) {
+function isValidDedupeEntry(v, now) {
+  return Boolean(v && typeof v === "object" && typeof v.ts === "number" && Number.isFinite(v.ts) && v.ts <= now && now - v.ts < DEDUPE_KEEP_MS);
+}
+
+function loadDedupeMap(baseHome, now = Date.now()) {
   const file = dedupeFileOf(baseHome);
   if (!file) return {};
   try {
     const raw = JSON.parse(readFileSync(file, "utf8"));
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const valid = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (isValidDedupeEntry(v, now)) valid[k] = v;
+    }
+    return valid;
   } catch {
     return {};
   }
 }
 
-function saveDedupeMap(baseHome, map) {
+function saveDedupeMap(baseHome, map, now = Date.now()) {
   const file = dedupeFileOf(baseHome);
   if (!file) return;
   try {
-    const now = Date.now();
     const pruned = {};
     for (const [k, v] of Object.entries(map)) {
-      if (v && Number.isFinite(v.ts) && now - v.ts < DEDUPE_KEEP_MS) pruned[k] = v;
+      if (isValidDedupeEntry(v, now)) pruned[k] = v;
     }
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(pruned, null, 2));
+    writeFileAtomic(file, JSON.stringify(pruned, null, 2));
   } catch { /* best-effort persistence */ }
 }
 
@@ -893,13 +901,15 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     let liveForBoot; // live agent list for the boot prompt's In-flight block (undefined = not read yet)
     const laneCooldownKey = `${teamId}:${laneId}:${topic.toLowerCase()}`;
     if (reason.startsWith("auto")) {
+      const now = Date.now();
       const cooldownMs = typeof body.cooldownMs === "number" ? body.cooldownMs : BUDDY_RESTART_DEDUPE_COOLDOWN_MS;
-      const disk = loadDedupeMap(body.baseHome);
-      const memEntry = lastAutoRestartByLane.get(laneCooldownKey);
-      const diskEntry = disk[laneCooldownKey];
+      const disk = loadDedupeMap(body.baseHome, now);
+      const rawMem = lastAutoRestartByLane.get(laneCooldownKey);
+      const memEntry = isValidDedupeEntry(rawMem, now) ? rawMem : null;
+      const diskEntry = disk[laneCooldownKey] ?? null;
       const lastEntry = !memEntry ? diskEntry : !diskEntry ? memEntry : (diskEntry.ts > memEntry.ts ? diskEntry : memEntry);
-      if (lastEntry && Date.now() - lastEntry.ts < cooldownMs) {
-        const ageMs = Date.now() - lastEntry.ts;
+      if (lastEntry && now - lastEntry.ts < cooldownMs) {
+        const ageMs = now - lastEntry.ts;
         try {
           appendVsLogEntry({
             teamId,
@@ -914,6 +924,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           skipped: true,
           reason: "cooldown-active",
           cause,
+          retryAfterMs: Math.max(0, cooldownMs - ageMs),
           oldAgentId: agentId,
           newAgentId: lastEntry.newAgentId,
           laneId,
@@ -1397,7 +1408,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       laneId,
       agent: agentId,
       type: "metric",
-      text: `brainstorm-restart (${reason}) cause=${cause} reason=${safeReasonToken}: ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
+      text: `brainstorm-restart cause=${cause} reason=${safeReasonToken} (${reason}): ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
       refs: [summary.path, latestPlan],
     });
     maybeWarnBuddyRestartSpike({ teamId, laneId, agentId: created.id, baseHome: body.baseHome });

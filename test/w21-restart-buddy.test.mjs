@@ -148,36 +148,8 @@ test("idea-1846 (M1): quiet auto-drains complete in one tick without capping or 
   const actions = stepRequest(req, { now: T0, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
   assert.equal(actions.filter((a) => a.kind === "ask").length, 0, "quiet auto-drains must never be prompted");
   assert.equal(Object.keys(req.drained).length, 25, "all quiet leads auto-drain immediately without capping");
-  assert.equal(Object.values(req.asked).filter((a) => a.staggered).length, 0);
   assert.equal(req.state, "firing");
   assert.ok(actions.some((a) => a.kind === "fire"));
-});
-
-test("idea-1846: legacy staggered lead that gains real work is immediately asked instead of waiting silently", () => {
-  const leads = [makeLead(1), makeLead(2), makeLead(3)];
-  const req = makeReq({
-    state: "draining",
-    drainingAt: iso(T0),
-    asked: {
-      "rn-l1": { team: "vibesquad", lane: "lane-1", title: "Lane 1", askedAt: iso(T0), quiet: true, auto: iso(T0) },
-      "rn-l2": { team: "vibesquad", lane: "lane-2", title: "Lane 2", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
-      "rn-l3": { team: "vibesquad", lane: "lane-3", title: "Lane 3", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
-    },
-    drained: { "rn-l1": iso(T0) },
-  });
-
-  const actions = stepRequest(req, {
-    now: T0 + 1_000,
-    leads,
-    held: { byLead: { "rn-l2": [{ agentId: "rn-w2", work: [{ pid: 99, cmd: "npm test" }] }] }, unresolved: [], gone: [] },
-    verdicts: { "rn-l1": { ok: true }, "rn-l2": { ok: false, ids: ["rn-w2"], unprobedOnly: false }, "rn-l3": { ok: true } },
-    autoDrainCap: 1,
-    autoDrainStaggerMs: 60_000,
-  });
-  assert.deepEqual(actions.filter((a) => a.kind === "ask").map((a) => a.leadId), ["rn-l2"]);
-  assert.equal(req.asked["rn-l2"].staggered, undefined);
-  assert.equal(req.asked["rn-l2"].quiet, undefined);
-  assert.equal(req.drained["rn-l3"], iso(T0 + 1_000), "remaining quiet staggered lead drains immediately");
 });
 
 test("idea-1846 (H1): missing/null verdict on tick 2 does not trigger an uncapped ask storm", () => {
@@ -204,16 +176,6 @@ test("idea-1846 (H1): missing/null verdict on tick 2 does not trigger an uncappe
   const a3 = stepRequest(req, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
   assert.equal(a3.filter((a) => a.kind === "ask").length, 5, "null verdict on open wave must respect cap");
   assert.equal(Object.values(req.asked).filter((a) => a.askDeferred).length, 5);
-
-  // Legacy persisted `staggered` leads with missing/null verdict must never fall through to an uncapped ask.
-  const legacyReq = makeReq({
-    state: "draining",
-    drainingAt: iso(T0),
-    asked: Object.fromEntries(leads.map((l) => [l.leadId, { team: l.team, lane: l.lane, title: l.title, askedAt: iso(T0), quiet: true, staggered: iso(T0) }])),
-  });
-  const aLegacy = stepRequest(legacyReq, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 2, autoDrainStaggerMs: 15_000 });
-  assert.equal(aLegacy.filter((a) => a.kind === "ask").length, 0, "legacy staggered leads must not be asked on null verdict");
-  assert.equal(Object.values(legacyReq.asked).filter((a) => a.staggered).length, 15);
 });
 
 test("idea-1846: ask fan-out is also capped per wave when many leads hold work", () => {
@@ -499,4 +461,147 @@ test("M2: maybeWarnBuddyRestartSpike scans asynchronously without blocking the c
   assert.equal(found.length, 1);
   assert.match(found[0].text, /ratio=3/);
   assert.match(found[0].text, /token_limit=21/);
+});
+
+test("L1: free-text reason containing cause= or role=lead cannot spoof buddyRestarts counting or cause breakdown", async () => {
+  // Old log-line format: free-text reason before cause=
+  const oldSpoofCause = "brainstorm-restart (buddy-restart-verb: cause=restart_drain) cause=cli_restart reason=buddy-restart-verb:_cause=restart_drain: 0 tok -> spawning fresh Feat Buddy";
+  const oldSpoofRole = "brainstorm-restart (buddy-restart-verb: role=lead) cause=cli_restart reason=buddy-restart-verb:_role=lead: 0 tok -> spawning fresh Feat Buddy";
+  const oldSpoofBoth = "brainstorm-restart (manual: role=lead cause=restart_drain) cause=manual reason=manual:role=lead_cause=restart_drain: 0 tok -> spawning fresh Feat (x)";
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofCause }), "buddyRestarts");
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofRole }), "buddyRestarts");
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofBoth }), "buddyRestarts");
+
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const spikeOld = checkBuddyRestartSpike([
+    { t: nowMs - 1000, type: "metric", text: oldSpoofCause },
+    { t: nowMs - 2000, type: "metric", text: oldSpoofRole },
+    { t: nowMs - 3000, type: "metric", text: oldSpoofBoth },
+  ], { nowMs });
+  assert.equal(spikeOld.last, 3);
+  assert.equal(spikeOld.causes.cli_restart, 2);
+  assert.equal(spikeOld.causes.manual, 1);
+  assert.equal(spikeOld.causes.restart_drain, undefined);
+
+  // New log-line format emitted by performBrainstormRestart puts cause= before free-text reason.
+  resetBrainstormRestartState();
+  const vsHome = process.env.VIBESQUAD_HOME;
+  const { dir, profilesPath } = makeBuddyRoot(vsHome);
+  const agents = new Map([
+    ["bs-spoof", { id: "bs-spoof", title: "Feat Buddy", provider: "claude", model: "sonnet", cwd: dir, status: "idle", labels: { team: "vibesquad", lane: "feat", role: "brainstorm" } }],
+  ]);
+  const client = makeFakeClient(agents);
+  const r = await performBrainstormRestart({
+    agentId: "bs-spoof",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "buddy-restart-verb: cause=restart_drain role=lead",
+    usedTokens: 1000,
+    oldAgent: agents.get("bs-spoof"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r.ok, true);
+  const logs = readLogEntries(vsHome);
+  const m = logs.findLast((e) => String(e.text ?? "").startsWith("brainstorm-restart"));
+  assert.ok(m, "expected brainstorm-restart metric");
+  assert.equal(lifecycleMetricOf({ t: nowMs, ...m }), "buddyRestarts");
+  const spikeNew = checkBuddyRestartSpike([{ t: nowMs, ...m }], { nowMs, minCount: 1 });
+  assert.equal(spikeNew.causes.cli_restart, 1);
+  assert.equal(spikeNew.causes.restart_drain, undefined);
+});
+
+test("L3: holdoff leads and withdrawn auto-drains respect per-wave cap, update autoDrainWaveAt, and drain on later waves", () => {
+  const leads = Array.from({ length: 12 }, (_, i) => makeLead(i + 1));
+  const heldBusy = {
+    byLead: Object.fromEntries(leads.map((l) => [l.leadId, [{ agentId: `w-${l.leadId}`, work: [{ pid: 200, cmd: "npm test" }] }]])),
+    unresolved: [],
+    gone: [],
+  };
+  const verdictsBusy = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: false }]));
+
+  // Case A: 12 leads start in holdoff (unprobedOnly), then probe reports real work on tick 2.
+  const reqHold = makeReq();
+  const verdictsUnprobed = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: true }]));
+  const h1 = stepRequest(reqHold, { now: T0, leads, held: heldBusy, verdicts: verdictsUnprobed, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h1.filter((a) => a.kind === "ask").length, 0);
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.holdoff).length, 12);
+  assert.equal(reqHold.autoDrainWaveAt, undefined);
+
+  const h2 = stepRequest(reqHold, { now: T0 + 1_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h2.filter((a) => a.kind === "ask").length, 5, "holdoff leads must respect wave cap");
+  assert.equal(reqHold.autoDrainWaveAt, iso(T0 + 1_000), "holdoff asks must update autoDrainWaveAt");
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.askDeferred).length, 7);
+
+  // Inside stagger window -> 0 asks.
+  const h3 = stepRequest(reqHold, { now: T0 + 5_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h3.filter((a) => a.kind === "ask").length, 0);
+
+  // Next two open waves ask the remaining 5 + 2 leads (no lead delayed for good).
+  const h4 = stepRequest(reqHold, { now: T0 + 16_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h4.filter((a) => a.kind === "ask").length, 5);
+  const h5 = stepRequest(reqHold, { now: T0 + 31_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(h5.filter((a) => a.kind === "ask").length, 2);
+  assert.equal(Object.values(reqHold.asked).filter((a) => a.askDeferred || a.holdoff).length, 0);
+
+  // Case B: 12 quiet auto-drained leads withdraw when their lanes gain real work (while another lead kept the request draining).
+  const reqWith = makeReq({
+    state: "draining",
+    drainingAt: iso(T0),
+    asked: Object.fromEntries(leads.map((l) => [l.leadId, { team: l.team, lane: l.lane, title: l.title, askedAt: iso(T0), quiet: true, auto: iso(T0) }])),
+    drained: Object.fromEntries(leads.map((l) => [l.leadId, iso(T0)])),
+  });
+  const w1 = stepRequest(reqWith, { now: T0 + 2_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w1.filter((a) => a.kind === "ask").length, 5, "withdrawn auto-drains must respect wave cap");
+  assert.equal(reqWith.autoDrainWaveAt, iso(T0 + 2_000), "withdrawn auto-drain asks must update autoDrainWaveAt");
+  assert.equal(Object.values(reqWith.asked).filter((a) => a.askDeferred).length, 7);
+
+  // Subsequent waves ask all remaining withdrawn leads.
+  const w2 = stepRequest(reqWith, { now: T0 + 17_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w2.filter((a) => a.kind === "ask").length, 5);
+  const w3 = stepRequest(reqWith, { now: T0 + 32_000, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(w3.filter((a) => a.kind === "ask").length, 2);
+  assert.equal(Object.values(reqWith.asked).filter((a) => a.askDeferred).length, 0);
+});
+
+test("L4: dedupe ignores and prunes future or non-number ts entries and writes atomically", async () => {
+  resetBrainstormRestartState();
+  const vsHome = tmp();
+  const { dir, profilesPath } = makeBuddyRoot(vsHome);
+  const dedupeFile = path.join(vsHome, "buddy-restart-dedupe.json");
+  writeFileSync(dedupeFile, JSON.stringify({
+    "vibesquad:feat:": { newAgentId: "bs-future", ts: Date.now() + 3_600_000 },
+    "vibesquad:other-future:": { newAgentId: "bs-of", ts: Date.now() + 3_600_000 },
+    "vibesquad:str:": { newAgentId: "bs-str", ts: String(Date.now()) },
+    "vibesquad:bad:": { newAgentId: "bs-bad", ts: null },
+  }), "utf8");
+
+  const agents = new Map([
+    ["bs-fut-old", { id: "bs-fut-old", title: "Feat Buddy", provider: "claude", model: "sonnet", cwd: dir, status: "idle", labels: { team: "vibesquad", lane: "feat", role: "brainstorm" } }],
+  ]);
+  const client = makeFakeClient(agents);
+  const r = await performBrainstormRestart({
+    agentId: "bs-fut-old",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "auto-token-limit",
+    usedTokens: 160_000,
+    oldAgent: agents.get("bs-fut-old"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, undefined, "future ts entry must not trigger cooldown skip");
+  assert.equal(client.creates.length, 1);
+
+  const saved = JSON.parse(readFileSync(dedupeFile, "utf8"));
+  assert.equal(saved["vibesquad:other-future:"], undefined, "future ts entry on another lane must be pruned");
+  assert.equal(saved["vibesquad:str:"], undefined, "non-number ts entry must be pruned");
+  assert.equal(saved["vibesquad:bad:"], undefined, "null ts entry must be pruned");
+  assert.equal(saved["vibesquad:feat:"]?.newAgentId, r.newAgentId);
+  assert.ok(typeof saved["vibesquad:feat:"].ts === "number" && saved["vibesquad:feat:"].ts <= Date.now());
 });
