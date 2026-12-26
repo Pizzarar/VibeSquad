@@ -374,7 +374,7 @@ function VaultTextDiff({ oldText, newText, testId }: { oldText: string; newText:
 
   const showToggle = expanded || overflows || maybeTall;
   return (
-    <span className="sb-vault-diff sb-vault-diff-word" data-testid={testId}>
+    <span className="sb-vault-diff" data-testid={testId}>
       <span
         ref={boxRef}
         className={`sb-vault-word-body${expanded ? "" : " sb-vault-word-clamped"}`}
