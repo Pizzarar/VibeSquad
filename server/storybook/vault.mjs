@@ -30,6 +30,7 @@ import {
 } from "./marks.mjs";
 import { normalizeVaultConfig, readLocalVault, readVault } from "./vault-dropoff.mjs";
 import {
+  hashBlockText,
   normalizeBlockText,
   normalizeVaultText,
   parseVaultFiles,
@@ -45,6 +46,94 @@ const STORY_TODO_RE = /^STORY-TODO:\s*/;
 const stripStoryTodo = (s) => normalizeBlockText(s).replace(STORY_TODO_RE, "");
 
 const hashJson = (v) => createHash("sha256").update(JSON.stringify(v), "utf8").digest("hex");
+
+class VaultMismatchError extends MarkError {
+  constructor(message, changedItems = []) {
+    super(message, 409);
+    this.code = "vault_mismatch";
+    this.changedItems = changedItems;
+    this.changedIds = changedItems.map((c) => c.id);
+  }
+}
+
+function sanitizeSkippedRelPath(rel) {
+  if (typeof rel !== "string") return null;
+  const trimmed = rel.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  if (trimmed === ".") return ".";
+  const norm = trimmed.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!norm || /^[A-Za-z]:/.test(norm)) return null;
+  const parts = norm.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return null;
+  if (parts[0] === ".obsidian" || parts.some((p) => p === ".obsidian")) return null;
+  return parts.join("/");
+}
+
+function skipReasonText(reason) {
+  switch (reason) {
+    case "file-too-large": return "file is too large";
+    case "file-cap": return "file limit reached";
+    case "total-size-cap": return "total size limit reached";
+    case "symlink": return "symbolic link skipped";
+    case "reparse-point": return "reparse point or junction skipped";
+    case "outside-root": return "points outside the vault folder";
+    case "unsafe-path": return "unsafe path skipped";
+    case "unreadable": return "locked or unreadable";
+    case "cap": return "read limit reached";
+    default: return reason ? `skipped (${reason})` : "could not be read";
+  }
+}
+
+function matchSkippedPath(rel, skippedInfo) {
+  if (!skippedInfo || skippedInfo.size === 0) return null;
+  if (skippedInfo.has(rel)) return { skipRel: rel, ...skippedInfo.get(rel) };
+  for (const [skipRel, info] of skippedInfo.entries()) {
+    const dir = skipRel.replace(/\/+$/, "");
+    if (dir === ".") return { skipRel: dir, ...info };
+    if (dir && !dir.toLowerCase().endsWith(".md") && rel.startsWith(`${dir}/`)) {
+      return { skipRel: dir, ...info };
+    }
+  }
+  return null;
+}
+
+function listDirRelFiles(dir, { skipGit = false } = {}) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  const walk = (cur, prefix = "") => {
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (skipGit && !prefix && e.name === ".git") continue;
+      const full = path.join(cur, e.name);
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(full, rel);
+      else if (e.isFile()) out.push({ rel, full });
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+function normalizeSkippedInfo(skippedInfo, unreadableRels) {
+  const map = new Map();
+  if (skippedInfo instanceof Map) {
+    for (const [rawRel, info] of skippedInfo.entries()) {
+      const safe = sanitizeSkippedRelPath(rawRel);
+      if (!safe) continue;
+      map.set(safe, {
+        reason: typeof info?.reason === "string" && info.reason ? info.reason : "unreadable",
+        ...(Number.isFinite(info?.size) ? { size: info.size } : {}),
+      });
+    }
+  }
+  for (const r of unreadableRels ?? []) {
+    const safe = sanitizeSkippedRelPath(r);
+    if (!safe || map.has(safe)) continue;
+    map.set(safe, { reason: "unreadable" });
+  }
+  return map;
+}
 
 function stateDirFor(projectKey, home) {
   const safe = String(projectKey ?? "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_");
@@ -124,17 +213,20 @@ function writeState(projectKey, state, home) {
   writeJsonAtomic(path.join(stateDirFor(projectKey, home), STATE_FILE), state);
 }
 
-function replaceCacheDir(cacheDir, filesMap, preserveRels = new Set()) {
+function replaceCacheDir(cacheDir, filesMap, preserveSkipped = new Map(), { preserveAllMissing = false } = {}) {
+  const skippedMap = preserveSkipped instanceof Map
+    ? normalizeSkippedInfo(preserveSkipped, null)
+    : normalizeSkippedInfo(null, preserveSkipped);
   const preserved = new Map();
-  for (const rawRel of preserveRels) {
-    const safe = sanitizeVaultRelPath(rawRel);
-    if (!safe || safe in filesMap) continue;
-    const prevFull = path.join(cacheDir, ...safe.split("/"));
-    try {
-      if (fs.existsSync(prevFull) && fs.statSync(prevFull).isFile()) {
-        preserved.set(safe, fs.readFileSync(prevFull, "utf8"));
-      }
-    } catch { /* ignore */ }
+  if (skippedMap.size > 0 || preserveAllMissing) {
+    for (const { rel, full } of listDirRelFiles(cacheDir)) {
+      const safe = sanitizeVaultRelPath(rel);
+      if (!safe || safe in filesMap) continue;
+      if (!preserveAllMissing && !matchSkippedPath(safe, skippedMap)) continue;
+      try {
+        preserved.set(safe, fs.readFileSync(full, "utf8"));
+      } catch { /* ignore */ }
+    }
   }
   fs.rmSync(cacheDir, { recursive: true, force: true });
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -165,7 +257,10 @@ function readCacheDir(cacheDir) {
  * Snapshot the vault `.md` files into a local git repo at `<stateDir>/vault-history/`.
  * Never touches the owner's vault or the game repo.
  */
-function commitHistorySnapshot(historyDir, filesMap, message) {
+function commitHistorySnapshot(historyDir, filesMap, message, { preserveSkipped = new Map(), preserveAllMissing = false } = {}) {
+  const skippedMap = preserveSkipped instanceof Map
+    ? normalizeSkippedInfo(preserveSkipped, null)
+    : normalizeSkippedInfo(null, preserveSkipped);
   fs.mkdirSync(historyDir, { recursive: true });
   if (!fs.existsSync(path.join(historyDir, ".git"))) {
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: historyDir, stdio: "ignore" });
@@ -173,7 +268,18 @@ function commitHistorySnapshot(historyDir, filesMap, message) {
     execFileSync("git", ["config", "user.email", "vault@local"], { cwd: historyDir, stdio: "ignore" });
     execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: historyDir, stdio: "ignore" });
   }
-  // Remove previously tracked files outside `.git` so deletions are captured cleanly in history.
+  const preserved = new Map();
+  if (skippedMap.size > 0 || preserveAllMissing) {
+    for (const { rel, full } of listDirRelFiles(historyDir, { skipGit: true })) {
+      const safe = sanitizeVaultRelPath(rel);
+      if (!safe || safe in filesMap) continue;
+      if (!preserveAllMissing && !matchSkippedPath(safe, skippedMap)) continue;
+      try {
+        preserved.set(safe, fs.readFileSync(full, "utf8"));
+      } catch { /* ignore */ }
+    }
+  }
+  // Remove previously tracked files outside `.git` so real deletions are captured cleanly in history.
   for (const entry of fs.readdirSync(historyDir)) {
     if (entry === ".git") continue;
     fs.rmSync(path.join(historyDir, entry), { recursive: true, force: true });
@@ -181,6 +287,11 @@ function commitHistorySnapshot(historyDir, filesMap, message) {
   for (const [rel, content] of Object.entries(filesMap)) {
     const safe = sanitizeVaultRelPath(rel);
     if (!safe) continue;
+    const full = path.join(historyDir, ...safe.split("/"));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, normalizeVaultText(content), "utf8");
+  }
+  for (const [safe, content] of preserved.entries()) {
     const full = path.join(historyDir, ...safe.split("/"));
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, normalizeVaultText(content), "utf8");
@@ -353,45 +464,76 @@ function shortDiffLabel(kind) {
  * Pure diff between baseline state, parsed live vault files, and live game `text_review.csv` rows.
  * Exported for direct unit testing.
  */
-export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Map(), unreadableRels = new Set() }) {
+export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Map(), unreadableRels = new Set(), skippedInfo = null, truncatedReason = null }) {
   const ready = [];
   const conflicts = [];
   const seen = [];
 
   const baseRels = new Set(Object.keys(baselineFiles ?? {}));
   const liveRels = new Set(Object.keys(parsedFiles ?? {}));
-  const unreadableSet = new Set();
-  for (const r of unreadableRels ?? []) {
-    const safe = sanitizeVaultRelPath(r);
-    if (safe) unreadableSet.add(safe);
-    else if (typeof r === "string" && r.trim()) unreadableSet.add(r.trim());
-  }
+  const skippedMap = normalizeSkippedInfo(skippedInfo, unreadableRels);
 
   // Track all edits to game-backed IDs across every file so duplicates are caught reliably.
   const idOccurrences = new Map(); // id -> Array<{ rel, block, baseBlock, changed }>
+  const emittedUnreadable = new Set();
 
-  const unreadableDirs = [...unreadableSet].map((p) => p.replace(/\/+$/, "")).filter((p) => p && !p.toLowerCase().endsWith(".md"));
-  const isUnderUnreadable = (rel) =>
-    unreadableSet.has(rel) || unreadableDirs.some((d) => d === "." || rel.startsWith(`${d}/`));
-
-  // 0. Files that could not be read (locked/unreadable) — never treat them as deleted
-  for (const rel of [...unreadableSet].sort()) {
+  // 0. Skipped paths (unreadable, too large, cap, symlink, reparse point, etc.) — never treat them as deleted
+  for (const rel of [...skippedMap.keys()].sort()) {
     if (liveRels.has(rel)) continue;
+    const info = skippedMap.get(rel);
+    const reasonText = skipReasonText(info.reason);
+    emittedUnreadable.add(rel);
     seen.push({
       key: `unreadable:${rel}`,
       kind: "unreadable",
       label: shortDiffLabel("unreadable"),
       relPath: rel,
-      detail: "File was locked or unreadable during this read; not treated as deleted.",
+      reason: info.reason,
+      detail: `Could not be read (${reasonText}); not treated as deleted.`,
       before: "",
       after: "",
     });
   }
 
-  // 1. Deleted & new pages
+  // 1. Deleted & new pages (baseline pages under a skipped path/folder or missed due to truncation are unreadable, never deleted)
   for (const rel of [...baseRels].sort()) {
     if (!liveRels.has(rel)) {
-      if (isUnderUnreadable(rel)) continue;
+      const skippedMatch = matchSkippedPath(rel, skippedMap);
+      if (skippedMatch) {
+        if (!emittedUnreadable.has(rel)) {
+          emittedUnreadable.add(rel);
+          const reasonText = skipReasonText(skippedMatch.reason);
+          const folderNote = skippedMatch.skipRel !== rel
+            ? `Inside skipped folder ${skippedMatch.skipRel} (${reasonText}); not treated as deleted.`
+            : `Could not be read (${reasonText}); not treated as deleted.`;
+          seen.push({
+            key: `unreadable:${rel}`,
+            kind: "unreadable",
+            label: shortDiffLabel("unreadable"),
+            relPath: rel,
+            reason: skippedMatch.reason,
+            detail: folderNote,
+            before: "",
+            after: "",
+          });
+        }
+        continue;
+      }
+      if (truncatedReason) {
+        emittedUnreadable.add(rel);
+        const reasonText = skipReasonText(truncatedReason);
+        seen.push({
+          key: `unreadable:${rel}`,
+          kind: "unreadable",
+          label: shortDiffLabel("unreadable"),
+          relPath: rel,
+          reason: truncatedReason,
+          detail: `Could not be read (${reasonText}); listing stopped early so this page was not reached and not treated as deleted.`,
+          before: "",
+          after: "",
+        });
+        continue;
+      }
       const bf = baselineFiles[rel];
       seen.push({
         key: `deleted_page:${rel}`,
@@ -589,6 +731,9 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
     const liveRaw = row ? csvUnsafe(row.current_text) : null;
     const liveText = liveRaw != null ? stripStoryTodo(liveRaw) : null;
 
+    const baseHash = hashBlockText(baseText);
+    const liveHash = liveText != null ? hashBlockText(liveText) : null;
+
     // Duplicate ID edited differently on two pages (or twice in one file)
     if (uniqueChangedTexts.size > 1) {
       conflicts.push({
@@ -597,13 +742,16 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
         kind: "duplicate",
         label: baseEntry.block.label || id,
         baseText,
+        baseHash,
         liveText,
+        liveHash,
         options: changedOccs.map((o) => ({
           source: `${o.rel}:${o.block.line}`,
           relPath: o.rel,
           line: o.block.line,
           canonical: o.block.canonical,
           text: o.block.text,
+          hash: hashBlockText(o.block.text),
         })),
       });
       continue;
@@ -640,8 +788,11 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
         line: winner.block.line,
         file: row.file,
         baseText,
+        baseHash,
         liveText,
+        liveHash,
         text: vaultText,
+        textHash: hashBlockText(vaultText),
       });
       continue;
     }
@@ -659,6 +810,8 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
       baseText,
       liveText,
       text: vaultText,
+      beforeHash: hashBlockText(liveText ?? baseText),
+      afterHash: hashBlockText(vaultText),
     });
   }
 
@@ -700,22 +853,36 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   let error = null;
   let readRes = null;
 
-  const unreadableRels = new Set();
+  const skippedInfo = new Map();
+  let truncatedReason = null;
   try {
     readRes = await readVaultFn(cfg, execFileFn ? { execFileFn } : undefined);
-    if (readRes.truncated) warnings.push(`Vault capped at ${readRes.fileCount} markdown files; some files were skipped.`);
     const skippedList = Array.isArray(readRes.skipped) ? readRes.skipped : [];
     for (const s of skippedList) {
-      if (s?.reason === "unreadable" && s?.rel) {
-        const safe = sanitizeVaultRelPath(s.rel);
-        unreadableRels.add(safe ?? String(s.rel));
+      const rawRel = s?.rel === "" ? "." : s?.rel;
+      const safe = sanitizeSkippedRelPath(rawRel);
+      if (!safe) continue;
+      skippedInfo.set(safe, {
+        reason: typeof s?.reason === "string" && s.reason ? s.reason : "unreadable",
+        ...(Number.isFinite(s?.size) ? { size: s.size } : {}),
+      });
+    }
+    if (readRes.truncated) {
+      truncatedReason = (typeof readRes.truncatedReason === "string" && readRes.truncatedReason)
+        ? readRes.truncatedReason
+        : (skippedList.find((s) => s?.reason === "file-cap" || s?.reason === "total-size-cap")?.reason ?? "cap");
+      warnings.push(`Vault read stopped early (${skipReasonText(truncatedReason)}) at ${readRes.fileCount} markdown files; unreached pages are marked could not be read and kept cached.`);
+    }
+    if (skippedInfo.size > 0) {
+      const byReason = new Map();
+      for (const info of skippedInfo.values()) {
+        byReason.set(info.reason, (byReason.get(info.reason) ?? 0) + 1);
       }
+      const allFiles = [...skippedInfo.keys()].every((p) => p.toLowerCase().endsWith(".md"));
+      const noun = allFiles ? "file" : "item";
+      const parts = [...byReason.entries()].map(([r, n]) => (skippedInfo.size === 1 ? skipReasonText(r) : `${n} ${skipReasonText(r)}`));
+      warnings.push(`Could not read ${skippedInfo.size} ${noun}${skippedInfo.size === 1 ? "" : "s"} (${parts.join(", ")}); kept cached copies and did not treat as deleted.`);
     }
-    const otherSkipped = skippedList.filter((s) => s?.reason !== "unreadable");
-    if (unreadableRels.size > 0) {
-      warnings.push(`Could not read ${unreadableRels.size} file${unreadableRels.size === 1 ? "" : "s"} (locked or unreadable); the rest of the vault was still read.`);
-    }
-    if (otherSkipped.length) warnings.push(`Skipped ${otherSkipped.length} file${otherSkipped.length === 1 ? "" : "s"} (non-allowed, oversized, or symlink).`);
   } catch (e) {
     reachable = false;
     error = e?.message ? String(e.message) : "Vault unreachable.";
@@ -779,25 +946,32 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     baselineFiles: state.files,
     parsedFiles: parsed.files,
     rowsById: sheetInfo.rowsById,
-    unreadableRels,
+    skippedInfo,
+    truncatedReason,
   });
 
   const nowIso = new Date(now).toISOString();
   const contentHash = hashJson(Object.fromEntries(Object.entries(parsed.files).map(([k, v]) => [k, v.fileHash])));
   const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
+  const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
 
   let nextState = { ...state, lastReadAt: nowIso };
   if (reachable) {
     nextState.lastReachableAt = nowIso;
-    try { replaceCacheDir(cacheDir, readRes.files, unreadableRels); } catch { warnings.push("Could not update local vault cache."); }
-    if (hasChanges && contentHash !== state.lastSnapshotHash && unreadableRels.size === 0) {
+    try {
+      replaceCacheDir(cacheDir, readRes.files, skippedInfo, { preserveAllMissing: Boolean(truncatedReason) });
+    } catch {
+      warnings.push("Could not update local vault cache.");
+    }
+    if (hasChanges && contentHash !== state.lastSnapshotHash) {
       try {
         const snap = commitHistorySnapshot(
           historyDir,
           readRes.files,
           `vault read ${nowIso}: ${diff.ready.length} ready, ${diff.conflicts.length} conflict, ${diff.seen.length} seen`,
+          { preserveSkipped: skippedInfo, preserveAllMissing: Boolean(truncatedReason) },
         );
-        if (snap.committed) {
+        if (snap.committed && !partialRead) {
           nextState.lastSnapshotHash = contentHash;
           nextState.lastSnapshotAt = nowIso;
         }
@@ -849,29 +1023,91 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
   if (!status.seeded) throw new MarkError("No baseline export imported yet.", 409);
   if (!status.reachable) throw new MarkError(status.error || "Vault is unreachable right now.", 503);
 
-  const selectedIds = Array.isArray(body?.ids) ? new Set(body.ids.map(String)) : null;
+  const selectedIds = Array.isArray(body?.ids) ? [...new Set(body.ids.map(String))] : [];
+  const expected = body?.expected && typeof body.expected === "object" && !Array.isArray(body.expected) ? body.expected : {};
   const picks = body?.picks && typeof body.picks === "object" && !Array.isArray(body.picks) ? body.picks : {};
 
-  // Build final list of items to apply: ready items (filtered by selectedIds if given) + explicitly picked conflicts
+  const readyById = new Map(status.ready.map((item) => [item.id, item]));
+  const conflictsById = new Map(status.conflicts.map((c) => [c.id, c]));
+  const changedItems = [];
   const toApply = [];
-  for (const item of status.ready) {
-    if (selectedIds && !selectedIds.has(item.id)) continue;
+
+  for (const id of selectedIds) {
+    const item = readyById.get(id);
+    if (!item) {
+      changedItems.push({ id, label: id, reason: "no longer ready" });
+      continue;
+    }
+    const exp = expected[id];
+    const hasBefore = exp && typeof exp.beforeHash === "string" && exp.beforeHash.length > 0;
+    const hasAfter = exp && typeof exp.afterHash === "string" && exp.afterHash.length > 0;
+    if (!hasBefore || !hasAfter) {
+      changedItems.push({ id: item.id, label: item.label, reason: "missing text hash" });
+      continue;
+    }
+    if (exp.beforeHash !== item.beforeHash || exp.afterHash !== item.afterHash) {
+      changedItems.push({ id: item.id, label: item.label, reason: "changed since you looked" });
+      continue;
+    }
     toApply.push({ id: item.id, targetId: item.targetId, text: item.text, label: item.label });
   }
-  for (const c of status.conflicts) {
-    const pick = picks[c.id];
-    if (!pick) continue;
+
+  for (const [pickId, pick] of Object.entries(picks)) {
+    if (!pick || typeof pick !== "object") {
+      changedItems.push({ id: pickId, label: pickId, reason: "invalid pick" });
+      continue;
+    }
+    const c = conflictsById.get(pickId);
+    if (!c) {
+      if (pick.action === "skip" || pick.action === "keep-game") continue;
+      changedItems.push({ id: pickId, label: pickId, reason: "no longer a conflict" });
+      continue;
+    }
     if (c.kind === "duplicate") {
       if (pick.action === "skip") continue;
-      const opt = c.options.find((o) => o.source === pick.source);
-      if (!opt) throw new MarkError(`Invalid pick for "${c.label}".`, 400);
+      const opt = typeof pick.source === "string" ? c.options.find((o) => o.source === pick.source) : null;
+      if (!opt) {
+        changedItems.push({ id: c.id, label: c.label, reason: "option changed or removed" });
+        continue;
+      }
+      const hasOptHash = typeof pick.hash === "string" && pick.hash.length > 0;
+      const hasBaseHash = typeof pick.baseHash === "string" && pick.baseHash.length > 0;
+      if (!hasOptHash || !hasBaseHash) {
+        changedItems.push({ id: c.id, label: c.label, reason: "missing option hash" });
+        continue;
+      }
+      const liveMatches = pick.liveHash === undefined || pick.liveHash === c.liveHash;
+      if (pick.hash !== opt.hash || pick.baseHash !== c.baseHash || !liveMatches) {
+        changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
+        continue;
+      }
       toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(opt.text), label: c.label });
     } else if (c.kind === "three_way") {
       if (pick.action === "keep-mine") {
+        const hasBaseHash = typeof pick.baseHash === "string" && pick.baseHash.length > 0;
+        const hasLiveHash = typeof pick.liveHash === "string" && pick.liveHash.length > 0;
+        const hasTextHash = typeof pick.textHash === "string" && pick.textHash.length > 0;
+        if (!hasBaseHash || !hasLiveHash || !hasTextHash) {
+          changedItems.push({ id: c.id, label: c.label, reason: "missing text hash" });
+          continue;
+        }
+        if (pick.baseHash !== c.baseHash || pick.liveHash !== c.liveHash || pick.textHash !== c.textHash) {
+          changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
+          continue;
+        }
         toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(c.text), label: c.label });
       }
       // keep-game / skip -> intentionally do not apply
     }
+  }
+
+  if (changedItems.length > 0) {
+    const names = changedItems.map((x) => x.label).join(", ");
+    const onlyMissing = changedItems.every((x) => x.reason.startsWith("missing "));
+    const msg = onlyMissing
+      ? `Could not verify what you saw for: ${names}. Refresh and try again; nothing was applied.`
+      : `The page changed while you were looking (${names}). Nothing was applied.`;
+    throw new VaultMismatchError(msg, changedItems);
   }
 
   if (!toApply.length) {

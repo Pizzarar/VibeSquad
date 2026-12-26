@@ -353,6 +353,16 @@
   padding: 1px 7px;
 }
 
+.sb-vault-row-tag-warn {
+  color: var(--sv-warn);
+  background: color-mix(in srgb, var(--sv-warn) 14%, var(--sv-surface-2));
+  border-color: color-mix(in srgb, var(--sv-warn) 48%, var(--sv-border));
+}
+
+.sb-vault-row-changed {
+  background: color-mix(in srgb, var(--sv-warn) 7%, transparent);
+}
+
 .sb-vault-diff {
   font-size: 13px;
   line-height: 1.5;

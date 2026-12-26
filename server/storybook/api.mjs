@@ -626,7 +626,17 @@ export function handleStorybookVaultRoute(req, res, deps = {}) {
   })().then((out) => send(200, out), (e) => {
     const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
     if (status >= 500) console.warn(`[storybook] vault ${m[1]}: ${e?.message ?? e}`);
-    send(status, { error: scrubPaths(e?.message ?? e, repoPath) });
+    const payload = { error: scrubPaths(e?.message ?? e, repoPath) };
+    if (typeof e?.code === "string" && e.code) payload.code = e.code;
+    if (Array.isArray(e?.changedIds)) payload.changedIds = e.changedIds;
+    if (Array.isArray(e?.changedItems)) {
+      payload.changedItems = e.changedItems.map((it) => ({
+        id: String(it.id ?? ""),
+        label: scrubPaths(it.label ?? "", repoPath),
+        reason: scrubPaths(it.reason ?? "", repoPath),
+      }));
+    }
+    send(status, payload);
   });
   return true;
 }

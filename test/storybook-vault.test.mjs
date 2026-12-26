@@ -8,7 +8,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-const BASE_TMP = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "hub875");
+const BASE_TMP = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "sb-vault");
 fs.mkdirSync(BASE_TMP, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(BASE_TMP, "sb-vault-"));
 const origHome = process.env.VIBESQUAD_HOME;
@@ -371,9 +371,18 @@ test("duplicate ID edited differently on two pages triggers picker and refuses a
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
   }), /Nothing selected/);
 
-  // Picking one option applies ONLY that text
+  // Picking one option applies ONLY that text (with hashes of what the owner saw)
   const chosen = st.conflicts[0].options.find((o) => o.relPath === "Quests - all in order.md");
-  const res = await applyVaultChanges("harbor", { picks: { bram_1: { source: chosen.source } } }, {
+  const res = await applyVaultChanges("harbor", {
+    picks: {
+      bram_1: {
+        source: chosen.source,
+        hash: chosen.hash,
+        baseHash: st.conflicts[0].baseHash,
+        liveHash: st.conflicts[0].liveHash,
+      },
+    },
+  }, {
     repoPath: work, home, allowedGitRoots: [tmp],
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
   });
@@ -423,8 +432,18 @@ test("three-way conflict blocks automatic apply when game text also changed", as
     repoPath: work, home, allowedGitRoots: [tmp],
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
   }), /Nothing selected/);
-  // keep-mine applies owner wording intentionally
-  const res = await applyVaultChanges("harbor", { picks: { bram_1: { action: "keep-mine" } } }, {
+  // keep-mine applies owner wording intentionally (with hashes of what the owner saw)
+  const c0 = st.conflicts[0];
+  const res = await applyVaultChanges("harbor", {
+    picks: {
+      bram_1: {
+        action: "keep-mine",
+        baseHash: c0.baseHash,
+        liveHash: c0.liveHash,
+        textHash: c0.textHash,
+      },
+    },
+  }, {
     repoPath: work, home, allowedGitRoots: [tmp],
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
   });
@@ -548,7 +567,8 @@ test("Apply then Undo round-trip on a temp repo updates only the edited line and
   const before = await getVaultStatus("harbor", { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
   assert.equal(before.ready.length, 1);
 
-  const applied = await applyVaultChanges("harbor", {}, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  const expected = Object.fromEntries(before.ready.map((r) => [r.id, { beforeHash: r.beforeHash, afterHash: r.afterHash }]));
+  const applied = await applyVaultChanges("harbor", { ids: before.ready.map((r) => r.id), expected }, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
   assert.equal(applied.ok, true);
   assert.equal(applied.appliedCount, 1);
   assert.equal(applied.canUndo, true);
@@ -687,7 +707,11 @@ test("L2: after another commit on review branch, status explains why Undo is una
   seedVaultBaseline("harbor", baseDir, { home });
 
   const cfg = { transport: "local", path: liveDir, format: "export-v1" };
-  const applied = await applyVaultChanges("harbor", {}, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  const pre = await getVaultStatus("harbor", { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  const applied = await applyVaultChanges("harbor", {
+    ids: pre.ready.map((r) => r.id),
+    expected: Object.fromEntries(pre.ready.map((r) => [r.id, { beforeHash: r.beforeHash, afterHash: r.afterHash }])),
+  }, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
   assert.equal(applied.canUndo, true);
 
   // Simulate someone else committing on the review branch worktree
@@ -792,4 +816,263 @@ test("L4: unreadable/locked file never fails whole read and is never treated as 
       fs.chmodSync(target, 0o644);
     }
   }
+});
+
+test("E1: stale ready text or missing/unmatched hashes return 409 and apply nothing", async () => {
+  const baseDir = path.join(tmp, "e1-base");
+  const liveDir = path.join(tmp, "e1-live");
+  const home = path.join(tmp, "e1-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "e1-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const ed = (t) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", t),
+  });
+  writeVault(liveDir, ed("Text A seen by owner."));
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+
+  const st = await getVaultStatus("harbor", o);
+  assert.equal(st.ready[0].text, "Text A seen by owner.");
+
+  // Missing hash refused
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { ids: [st.ready[0].id] }, o),
+    (err) => err.status === 409 && Array.isArray(err.changedIds) && err.changedIds.includes("bram_1"),
+  );
+
+  // Stale hash after vault changed to B -> 409 naming changed item, nothing applied
+  writeVault(liveDir, ed("Text B never seen."));
+  await assert.rejects(
+    () => applyVaultChanges("harbor", {
+      ids: [st.ready[0].id],
+      expected: { [st.ready[0].id]: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+    }, o),
+    (err) => err.status === 409 && /Bram · Salt Rope/.test(err.message) && err.changedIds.includes("bram_1"),
+  );
+
+  // Unmatched id refused
+  await assert.rejects(
+    () => applyVaultChanges("harbor", {
+      ids: ["does_not_exist"],
+      expected: { does_not_exist: { beforeHash: "aa", afterHash: "bb" } },
+    }, o),
+    (err) => err.status === 409 && err.changedIds.includes("does_not_exist"),
+  );
+
+  // Verify no review branch was created / nothing was applied
+  const branches = execFileSync("git", ["branch", "--list", "storybook/review-*"], { cwd: work, encoding: "utf8" }).trim();
+  assert.equal(branches, "", "no review branch should be created on 409");
+});
+
+test("E2: stale duplicate pick or missing option hash returns 409 and applies nothing", async () => {
+  const baseDir = path.join(tmp, "e2-base");
+  const liveDir = path.join(tmp, "e2-live");
+  const home = path.join(tmp, "e2-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "e2-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const ed = (t) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Bram page version."),
+    "Quests - all in order.md": FIXTURE_FILES["Quests - all in order.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", t),
+  });
+  writeVault(liveDir, ed("Overview version one."));
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+
+  const st = await getVaultStatus("harbor", o);
+  const c = st.conflicts[0];
+  const opt = c.options.find((q) => q.relPath.startsWith("Quests"));
+
+  // Missing option hash refused
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { picks: { bram_1: { source: opt.source } } }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
+
+  // Changed option text -> 409 naming the changed item, nothing applied
+  writeVault(liveDir, ed("Overview version TWO unseen."));
+  await assert.rejects(
+    () => applyVaultChanges("harbor", {
+      picks: {
+        bram_1: { source: opt.source, hash: opt.hash, baseHash: c.baseHash, liveHash: c.liveHash },
+      },
+    }, o),
+    (err) => err.status === 409 && /Bram · Salt Rope/.test(err.message) && err.changedIds.includes("bram_1"),
+  );
+
+  // Changed baseHash refused too
+  const st2 = await getVaultStatus("harbor", o);
+  const c2 = st2.conflicts[0];
+  const opt2 = c2.options.find((q) => q.relPath.startsWith("Quests"));
+  await assert.rejects(
+    () => applyVaultChanges("harbor", {
+      picks: {
+        bram_1: { source: opt2.source, hash: opt2.hash, baseHash: "deadbeef", liveHash: c2.liveHash },
+      },
+    }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
+
+  const branches = execFileSync("git", ["branch", "--list", "storybook/review-*"], { cwd: work, encoding: "utf8" }).trim();
+  assert.equal(branches, "", "no review branch should be created on 409");
+});
+
+test("E3: unreadable folder keeps cached copies and history so later offline read shows zero false deletions", async () => {
+  const baseDir = path.join(tmp, "e3-base");
+  const home = path.join(tmp, "e3-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const noChars = Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([k]) => !k.startsWith("Characters/")));
+  noChars["Start here.md"] = "# Harbor Watch: Storybook\n\nUpdated intro.\n";
+  const o = { repoPath: null, home, vaultConfig: { transport: "local", path: baseDir, format: "export-v1" } };
+
+  const st1 = await getVaultStatus("harbor", {
+    ...o,
+    readVaultFn: async () => ({
+      files: noChars,
+      skipped: [{ rel: "Characters", reason: "unreadable" }],
+      truncated: false,
+      fileCount: Object.keys(noChars).length,
+    }),
+  });
+  assert.equal(st1.seen.filter((s) => s.kind === "deleted_page").length, 0, "no false deletions on skipped folder");
+  assert.ok(st1.seen.some((s) => s.kind === "unreadable" && s.relPath === "Characters"));
+  assert.ok(st1.seen.some((s) => s.kind === "unreadable" && s.relPath === "Characters/Traders/Bram.md"));
+  assert.ok(st1.seen.some((s) => s.kind === "unreadable" && s.relPath === "Characters/Squad/Nora.md"));
+
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+  const cacheFiles = walk(path.join(home, "storybook", "harbor", "vault-cache"));
+  assert.equal(cacheFiles.length, Object.keys(FIXTURE_FILES).length, "all cached files under skipped folder must survive");
+
+  // History snapshot also keeps the skipped folder's files
+  const histDir = path.join(home, "storybook", "harbor", "vault-history");
+  const trackedInHist = execFileSync("git", ["ls-files"], { cwd: histDir, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+  assert.ok(trackedInHist.includes("Characters/Traders/Bram.md"), "history must keep Bram.md");
+  assert.ok(trackedInHist.includes("Characters/Squad/Nora.md"), "history must keep Nora.md");
+
+  // Later offline read falls back to cache with zero false deletions
+  const st2 = await getVaultStatus("harbor", {
+    ...o,
+    readVaultFn: async () => { throw new Error("down"); },
+  });
+  assert.equal(st2.cached, true);
+  assert.equal(st2.seen.filter((s) => s.kind === "deleted_page").length, 0, "offline cache must show no false deletions");
+
+  // Once readable again, returns cleanly to 0 changes
+  const st3 = await getVaultStatus("harbor", o);
+  assert.equal(st3.seen.length, 0);
+  assert.equal(st3.ready.length, 0);
+});
+
+test("E4: copy under a new file name shows its changed text and Apply uses only the original", async () => {
+  const baseDir = path.join(tmp, "e4-base");
+  const liveDir = path.join(tmp, "e4-live");
+  const home = path.join(tmp, "e4-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "e4-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const bramTxt = FIXTURE_FILES["Characters/Traders/Bram.md"];
+  const slipTxt = FIXTURE_FILES["Locations/Slipway.md"];
+  const live = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": bramTxt.replace("Bring thirty coils of dry salt rope to the slipway.", "Original page edit."),
+    "Copy of Bram.md": bramTxt.replace("Bring thirty coils of dry salt rope to the slipway.", "Copy page edit."),
+    "Copy of Slipway.md": slipTxt.replace("A timber barge drifted onto the slipway. The crew secured the hatch.", "Copy slipway edit."),
+  };
+  writeVault(liveDir, live);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+
+  const st = await getVaultStatus("harbor", o);
+  const copyBram = st.seen.find((s) => s.kind === "new_page" && s.relPath === "Copy of Bram.md");
+  assert.ok(copyBram, "expected new_page entry for Copy of Bram.md");
+  assert.equal(copyBram.edits?.length, 1);
+  assert.equal(copyBram.edits[0].before, "Bring thirty coils of dry salt rope to the slipway.");
+  assert.equal(copyBram.edits[0].after, "Copy page edit.");
+
+  const copySlip = st.seen.find((s) => s.kind === "new_page" && s.relPath === "Copy of Slipway.md");
+  assert.ok(copySlip, "expected new_page entry for Copy of Slipway.md");
+  assert.equal(copySlip.edits?.length, 1);
+  assert.equal(copySlip.edits[0].after, "Copy slipway edit.");
+
+  assert.equal(st.ready.length, 1);
+  assert.equal(st.ready[0].text, "Original page edit.");
+  const r = await applyVaultChanges("harbor", {
+    ids: st.ready.map((q) => q.id),
+    expected: Object.fromEntries(st.ready.map((q) => [q.id, { beforeHash: q.beforeHash, afterHash: q.afterHash }])),
+  }, o);
+  const rev = JSON.parse(execFileSync("git", ["show", `${r.branch}:data/questlines.json`], { cwd: work, encoding: "utf8" }));
+  assert.equal(rev.questlines.bram.steps[0].story, "Original page edit.");
+});
+
+test("E6: every skip reason and early cap truncation mark pages could not be read, never deleted, and keep cache & history", async () => {
+  const skipCases = [
+    ["file-too-large", /too large/i],
+    ["file-cap", /file limit/i],
+    ["total-size-cap", /total size limit/i],
+    ["symlink", /symbolic link/i],
+    ["reparse-point", /reparse point/i],
+    ["unreadable", /locked or unreadable/i],
+  ];
+  for (const [reason, pattern] of skipCases) {
+    const baseDir = path.join(tmp, `e6-${reason}-base`);
+    const home = path.join(tmp, `e6-${reason}-home`);
+    writeVault(baseDir, FIXTURE_FILES);
+    seedVaultBaseline("harbor", baseDir, { home });
+
+    const dropped = "Locations/Slipway.md";
+    const f2 = { ...FIXTURE_FILES };
+    delete f2[dropped];
+    f2["Start here.md"] = `# Harbor Watch\n\nEdit during ${reason}.\n`;
+
+    const st = await getVaultStatus("harbor", {
+      repoPath: null,
+      home,
+      vaultConfig: { transport: "local", path: baseDir, format: "export-v1" },
+      readVaultFn: async () => ({
+        files: f2,
+        skipped: [{ rel: dropped, reason, ...(reason === "file-too-large" ? { size: 99_999_999 } : {}) }],
+        truncated: false,
+        fileCount: Object.keys(f2).length,
+      }),
+    });
+    assert.equal(st.seen.filter((s) => s.kind === "deleted_page").length, 0, `${reason}: must never report deleted_page`);
+    const unread = st.seen.find((s) => s.kind === "unreadable" && s.relPath === dropped);
+    assert.ok(unread, `${reason}: expected unreadable entry`);
+    assert.equal(unread.reason, reason);
+    assert.match(unread.detail, pattern);
+    assert.ok(st.warnings.some((w) => pattern.test(w)), `${reason}: warning should state reason`);
+
+    const cached = path.join(home, "storybook", "harbor", "vault-cache", "Locations", "Slipway.md");
+    assert.ok(fs.existsSync(cached), `${reason}: cache copy must survive`);
+    const histDir = path.join(home, "storybook", "harbor", "vault-history");
+    const tracked = execFileSync("git", ["ls-files"], { cwd: histDir, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+    assert.ok(tracked.includes(dropped), `${reason}: history must keep skipped file`);
+  }
+
+  // Cap truncation stopping listing early: unreached pages count as unreadable too
+  const baseDir = path.join(tmp, "e6-trunc-base");
+  const home = path.join(tmp, "e6-trunc-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const partial = { "Start here.md": FIXTURE_FILES["Start here.md"] };
+  const stTrunc = await getVaultStatus("harbor", {
+    repoPath: null,
+    home,
+    vaultConfig: { transport: "local", path: baseDir, format: "export-v1" },
+    readVaultFn: async () => ({
+      files: partial,
+      skipped: [{ rel: "Quests - all in order.md", reason: "file-cap" }],
+      truncated: true,
+      truncatedReason: "file-cap",
+      fileCount: 1,
+    }),
+  });
+  assert.equal(stTrunc.seen.filter((s) => s.kind === "deleted_page").length, 0, "truncated read must never report deleted_page");
+  assert.ok(stTrunc.seen.some((s) => s.kind === "unreadable" && s.relPath === "Locations/Slipway.md" && s.reason === "file-cap"));
+  assert.ok(fs.existsSync(path.join(home, "storybook", "harbor", "vault-cache", "Locations", "Slipway.md")));
 });

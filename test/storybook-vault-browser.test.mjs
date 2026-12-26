@@ -2,11 +2,40 @@
 // Uses invented fictional data only; saves screenshots under the scratch shots_b1 folder.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const h = (s) => createHash("sha256").update(String(s ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim(), "utf8").digest("hex");
+
+function withHashes(payload) {
+  return {
+    ...payload,
+    ready: (payload.ready ?? []).map((item) => ({
+      ...item,
+      beforeHash: item.beforeHash ?? h(item.liveText ?? item.baseText),
+      afterHash: item.afterHash ?? h(item.text),
+    })),
+    conflicts: (payload.conflicts ?? []).map((c) =>
+      c.kind === "duplicate"
+        ? {
+            ...c,
+            baseHash: c.baseHash ?? h(c.baseText),
+            liveHash: c.liveHash !== undefined ? c.liveHash : (c.liveText != null ? h(c.liveText) : null),
+            options: c.options.map((o) => ({ ...o, hash: o.hash ?? h(o.text) })),
+          }
+        : {
+            ...c,
+            baseHash: c.baseHash ?? h(c.baseText),
+            liveHash: c.liveHash ?? h(c.liveText),
+            textHash: c.textHash ?? h(c.text),
+          },
+    ),
+  };
+}
 
 const SHOTS = process.env.VS_TEST_VAULT_SHOTS || path.join(process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp"), "sb-vault-shots");
 const pw = resolvePlaywright({ npx: false });
@@ -115,13 +144,14 @@ function makeRouteHandlers(stateRef) {
     ["**/api/storybook/harbor/suggestions*", (route) => json(route, { exists: false, suggestions: [], dismissed: [] })],
     ["**/api/storybook/harbor/changes*", (route) => json(route, { first: true, from: null, to: { sha: MINI_SNAP.sha, at: MINI_SNAP.generatedAt, total: 2 }, counts: { new: 0, changed: 0, gone: 0 }, new: [], changed: [], gone: [] })],
     ["**/api/storybook/harbor/marks*", (route) => json(route, { branch: "storybook/review-2026-12-26", exists: false, head: null, pending: 0, marks: [], hasApplyTool: true, applyableCount: 0 })],
-    ["**/api/storybook/harbor/vault", (route) => json(route, stateRef.current)],
+    ["**/api/storybook/harbor/vault", (route) => json(route, withHashes(stateRef.current))],
     ["**/api/storybook/harbor/vault/undo", (route) => {
       stateRef.undone = true;
       stateRef.current = CHANGES_PAYLOAD;
       return json(route, { ok: true, undoneCount: 2, message: "Undid 2 changes on storybook/review-2026-12-26." });
     }],
     ["**/api/storybook/harbor/vault/apply", (route) => {
+      if (typeof stateRef.onApply === "function") return stateRef.onApply(route, json);
       stateRef.applied = true;
       stateRef.current = {
         ...EMPTY_PAYLOAD,
@@ -280,15 +310,21 @@ test("StorybookVault look fixes 1-7 & L2-L4: sticky Apply, preserved state, word
       await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
       assert.equal(await page.getByText("1 of 1 selected").count(), 0, "redundant 1 of 1 selected should be hidden");
       const footText = await page.getByTestId("sb-vault-foot").innerText();
-      assert.match(footText, /Saved for review, not in the main game yet/);
+      assert.match(footText, /Goes to a review copy, not the main game yet/);
       assert.ok(!footText.includes("storybook/review-2026-12-26"), "raw branch name must not show inline");
       assert.match(await page.locator(".sb-vault-foot-note").getAttribute("title") ?? "", /storybook\/review-2026-12-26/);
       await page.screenshot({ path: path.join(SHOTS, "vault-1-change-dark-1920x1080.png") });
 
-      // Switch to 40-change payload
+      // Switch to 40-change payload (bram_1 text changed since ONE_CHANGE_PAYLOAD, so M1 unticks and marks it)
       stateRef.current = FORTY_PAYLOAD;
       await page.getByTestId("sb-vault-refresh").click();
       await page.getByTestId("sb-vault-ready-bram_40").waitFor({ state: "visible" });
+
+      // M1: bram_1 changed text on refresh -> unticked and marked "changed since you looked"; brand-new bram_2..40 stay ticked
+      assert.equal(await page.getByTestId("sb-vault-ready-bram_1").locator("input[type=checkbox]").isChecked(), false);
+      assert.match(await page.getByTestId("sb-vault-changed-bram_1").innerText(), /changed since you looked/i);
+      assert.equal(await page.getByTestId("sb-vault-apply").innerText(), "Apply 39 of 40");
+      await page.getByTestId("sb-vault-ready-bram_1").locator("input[type=checkbox]").check();
 
       // Look 1: Sticky Apply bar visible at bottom of 1920x1080 viewport
       const applyBox = await page.getByTestId("sb-vault-apply").boundingBox();
@@ -392,6 +428,92 @@ test("StorybookVault look fixes 1-7 & L2-L4: sticky Apply, preserved state, word
       await page.getByTestId("sb-vault-refresh").click();
       await page.getByTestId("sb-vault-undo-unavailable").waitFor({ state: "visible" });
       assert.match(await page.getByTestId("sb-vault-undo-unavailable").innerText(), /someone else committed/i);
+    },
+  );
+  assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);
+});
+
+test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and marks changed items, drops stale picks, keeps new ticked", { skip }, async (t) => {
+  const errors = [];
+  let applyBody = null;
+  const stateRef = {
+    current: {
+      ...CHANGES_PAYLOAD,
+      conflicts: CONFLICT_PAYLOAD.conflicts,
+    },
+    onApply(route, json) {
+      applyBody = JSON.parse(route.request().postData() || "{}");
+      // Vault moved while owner was looking: bram_1 changed, bram_new appeared, dup conflict option changed
+      stateRef.current = {
+        ...CHANGES_PAYLOAD,
+        ready: [
+          { ...CHANGES_PAYLOAD.ready[0], text: "Bring FIFTEEN coils of dry salt rope after dusk." },
+          CHANGES_PAYLOAD.ready[1],
+          { id: "bram_new", targetId: "bram_new.story", kind: "quest_story", label: "Bram · Brand New Line", file: "data/questlines.json", relPath: "Characters/Traders/Bram.md", line: 50, canonical: true, source: "Characters/Traders/Bram.md:50", baseText: "Old new line.", liveText: "Old new line.", text: "Brand new vault edit." },
+        ],
+        conflicts: [
+          {
+            ...CONFLICT_PAYLOAD.conflicts[0],
+            options: [
+              { ...CONFLICT_PAYLOAD.conflicts[0].options[0], text: "Changed option text unseen." },
+              CONFLICT_PAYLOAD.conflicts[0].options[1],
+            ],
+          },
+          CONFLICT_PAYLOAD.conflicts[1],
+        ],
+      };
+      return json(route, {
+        error: "The page changed while you were looking (Bram · Salt Rope). Nothing was applied.",
+        code: "vault_mismatch",
+        changedIds: ["bram_1"],
+        changedItems: [{ id: "bram_1", label: "Bram · Salt Rope", reason: "changed since you looked" }],
+      }, 409);
+    },
+  };
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        url: `${baseUrl}/?sb=harbor`,
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark", reducedMotion: "reduce" },
+        initScript: makeInitScript("dark"),
+        routeHandlers: makeRouteHandlers(stateRef),
+        defaultTimeout: 10_000,
+      });
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error" && !/favicon|404|409/i.test(m.text())) errors.push(`console.error: ${m.text()}`); });
+
+      await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
+      await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]").first().check();
+      await page.getByTestId("sb-vault-apply").click();
+
+      // Plain-words banner explaining nothing was applied
+      await page.getByTestId("sb-vault-message").waitFor({ state: "visible" });
+      assert.match(await page.getByTestId("sb-vault-message").innerText(), /changed while you were looking/i);
+
+      // Client sent beforeHash + afterHash for ready items and hash + baseHash for duplicate pick
+      assert.ok(applyBody?.expected?.bram_1?.beforeHash, "expected beforeHash sent for bram_1");
+      assert.ok(applyBody?.expected?.bram_1?.afterHash, "expected afterHash sent for bram_1");
+      assert.ok(applyBody?.picks?.bram_1?.hash, "expected option hash sent for duplicate pick");
+      assert.ok(applyBody?.picks?.bram_1?.baseHash, "expected baseHash sent for duplicate pick");
+
+      // After refresh: bram_1 is unticked and marked "changed since you looked"
+      await page.getByTestId("sb-vault-changed-bram_1").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("sb-vault-ready-bram_1").locator("input[type=checkbox]").isChecked(), false);
+      assert.match(await page.getByTestId("sb-vault-changed-bram_1").innerText(), /changed since you looked/i);
+
+      // Unchanged bram.wary stays ticked and unmarked
+      assert.equal(await page.getByTestId("sb-vault-ready-bram.wary").locator("input[type=checkbox]").isChecked(), true);
+      assert.equal(await page.getByTestId("sb-vault-changed-bram.wary").count(), 0);
+
+      // Brand-new bram_new stays ticked by default
+      await page.getByTestId("sb-vault-ready-bram_new").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("sb-vault-ready-bram_new").locator("input[type=checkbox]").isChecked(), true);
+
+      // Duplicate pick on bram_1 was dropped because its option text changed
+      assert.equal(await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]:checked").count(), 0);
+      assert.match(await page.getByTestId("sb-vault-conflict-changed-bram_1").innerText(), /changed since you looked/i);
     },
   );
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);

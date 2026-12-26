@@ -16,6 +16,8 @@ export type VaultReadyItem = {
   baseText: string;
   liveText: string;
   text: string;
+  beforeHash: string;
+  afterHash: string;
 };
 
 export type VaultConflictOption = {
@@ -24,6 +26,7 @@ export type VaultConflictOption = {
   line: number;
   canonical: boolean;
   text: string;
+  hash: string;
 };
 
 export type VaultConflictItem =
@@ -33,7 +36,9 @@ export type VaultConflictItem =
       kind: "duplicate";
       label: string;
       baseText: string;
+      baseHash: string;
       liveText: string | null;
+      liveHash: string | null;
       options: VaultConflictOption[];
     }
   | {
@@ -45,8 +50,11 @@ export type VaultConflictItem =
       line: number;
       file: string;
       baseText: string;
+      baseHash: string;
       liveText: string;
+      liveHash: string;
       text: string;
+      textHash: string;
     };
 
 export type VaultSeenEdit = {
@@ -105,15 +113,21 @@ export type VaultStatus = {
   lastApply?: VaultLastApply | null;
 };
 
+export type VaultShownReadyHash = { beforeHash: string; afterHash: string };
+
 export type VaultPick =
-  | { source: string }
-  | { action: "keep-mine" | "keep-game" | "skip" };
+  | { source: string; hash: string; baseHash: string; liveHash: string | null }
+  | { action: "keep-mine"; baseHash: string; liveHash: string; textHash: string }
+  | { action: "keep-game" | "skip"; baseHash: string; liveHash: string | null; textHash?: string };
 
 export type VaultOpenGroups = { ready: boolean; conflicts: boolean; seen: boolean };
 
 export type VaultUiState = {
   unchecked: Set<string>;
   picks: Record<string, VaultPick>;
+  lastShownReady: Record<string, VaultShownReadyHash>;
+  lastShownConflicts: Record<string, string>;
+  changedSinceLooked: Set<string>;
   openGroups: VaultOpenGroups;
   scrollTop: number;
 };
@@ -122,8 +136,124 @@ export function createDefaultVaultUiState(): VaultUiState {
   return {
     unchecked: new Set(),
     picks: {},
+    lastShownReady: {},
+    lastShownConflicts: {},
+    changedSinceLooked: new Set(),
     openGroups: { ready: true, conflicts: true, seen: true },
     scrollTop: 0,
+  };
+}
+
+function conflictSignature(c: VaultConflictItem): string {
+  if (c.kind === "duplicate") {
+    const opts = c.options.map((o) => `${o.source}:${o.hash ?? ""}`).sort().join("|");
+    return `dup:${c.baseHash ?? ""}:${c.liveHash ?? ""}:${opts}`;
+  }
+  return `3w:${c.baseHash ?? ""}:${c.liveHash ?? ""}:${c.textHash ?? ""}`;
+}
+
+function sameSets(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
+}
+
+function sameStringRecord(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) if (a[k] !== b[k]) return false;
+  return true;
+}
+
+function sameReadyHashes(a: Record<string, VaultShownReadyHash>, b: Record<string, VaultShownReadyHash>): boolean {
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) {
+    const av = a[k];
+    const bv = b[k];
+    if (!bv || av.beforeHash !== bv.beforeHash || av.afterHash !== bv.afterHash) return false;
+  }
+  return true;
+}
+
+function reconcileVaultUiState(prev: VaultUiState, next: VaultStatus, forcedChangedIds: string[] = []): VaultUiState {
+  const nextReady = next.ready ?? [];
+  const nextConflicts = next.conflicts ?? [];
+  const readyById = new Map(nextReady.map((x) => [x.id, x]));
+  const conflictById = new Map(nextConflicts.map((x) => [x.id, x]));
+  const forced = new Set(forcedChangedIds);
+
+  const nextUnchecked = new Set([...prev.unchecked].filter((id) => readyById.has(id)));
+  const nextChanged = new Set(
+    [...prev.changedSinceLooked].filter((id) => readyById.has(id) || conflictById.has(id)),
+  );
+
+  const nextLastShownReady: Record<string, VaultShownReadyHash> = {};
+  for (const item of nextReady) {
+    const beforeHash = item.beforeHash ?? "";
+    const afterHash = item.afterHash ?? "";
+    nextLastShownReady[item.id] = { beforeHash, afterHash };
+    const seen = prev.lastShownReady[item.id];
+    const changed = Boolean(seen && (seen.beforeHash !== beforeHash || seen.afterHash !== afterHash));
+    if (changed || forced.has(item.id)) {
+      nextUnchecked.add(item.id);
+      nextChanged.add(item.id);
+    }
+  }
+
+  const nextLastShownConflicts: Record<string, string> = {};
+  for (const c of nextConflicts) {
+    nextLastShownConflicts[c.id] = conflictSignature(c);
+  }
+
+  const nextPicks: Record<string, VaultPick> = {};
+  let picksChanged = false;
+  for (const [k, v] of Object.entries(prev.picks)) {
+    const c = conflictById.get(k);
+    if (!c) {
+      picksChanged = true;
+      continue;
+    }
+    const prevSig = prev.lastShownConflicts[k];
+    const nextSig = nextLastShownConflicts[k];
+    const baseDiffers = v.baseHash !== (c.baseHash ?? "");
+    const sigDiffers = prevSig !== undefined && prevSig !== nextSig;
+    const optionMissing =
+      c.kind === "duplicate" &&
+      (!("source" in v) || !c.options.some((o) => o.source === v.source && (o.hash ?? "") === v.hash));
+    const threeWayChanged =
+      c.kind === "three_way" &&
+      ("action" in v && v.action === "keep-mine" && (v.liveHash !== (c.liveHash ?? "") || v.textHash !== (c.textHash ?? "")));
+    if (forced.has(k) || baseDiffers || sigDiffers || optionMissing || threeWayChanged) {
+      picksChanged = true;
+      nextChanged.add(k);
+      continue;
+    }
+    nextPicks[k] = v;
+  }
+  for (const id of forced) {
+    if (conflictById.has(id)) nextChanged.add(id);
+  }
+
+  if (
+    !picksChanged &&
+    sameSets(prev.unchecked, nextUnchecked) &&
+    sameSets(prev.changedSinceLooked, nextChanged) &&
+    sameReadyHashes(prev.lastShownReady, nextLastShownReady) &&
+    sameStringRecord(prev.lastShownConflicts, nextLastShownConflicts)
+  ) {
+    return prev;
+  }
+
+  return {
+    ...prev,
+    unchecked: nextUnchecked,
+    picks: picksChanged ? nextPicks : prev.picks,
+    lastShownReady: nextLastShownReady,
+    lastShownConflicts: nextLastShownConflicts,
+    changedSinceLooked: nextChanged,
   };
 }
 
@@ -288,10 +418,30 @@ function vaultApi(projectId: string, suffix = ""): string {
   return `/api/storybook/${encodeURIComponent(projectId)}/vault${suffix}`;
 }
 
-async function fetchJson(url: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> {
-  const res = await fetch(url, { cache: "no-store", ...init });
-  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  return { status: res.status, body };
+const VAULT_READ_TIMEOUT_MS = 10_000;
+const VAULT_WRITE_TIMEOUT_MS = 30_000;
+
+async function fetchJson(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = VAULT_READ_TIMEOUT_MS,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", ...init, signal: ctrl.signal });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: res.status, body };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function errorMessage(e: unknown, fallback: string): string {
+  if (e instanceof DOMException && e.name === "AbortError") {
+    return "Timed out reaching your vault.";
+  }
+  return e instanceof Error ? e.message : fallback;
 }
 
 type Props = {
@@ -335,14 +485,15 @@ export function StorybookVault({
     [onUiStateChange],
   );
 
-  const { unchecked, picks, openGroups } = ui;
+  const { unchecked, picks, openGroups, changedSinceLooked } = ui;
 
   useEffect(() => {
     if (initialStatus) {
       setStatus(initialStatus);
       setLoading(false);
+      updateUi((prev) => reconcileVaultUiState(prev, initialStatus));
     }
-  }, [initialStatus]);
+  }, [initialStatus, updateUi]);
 
   // Restore scroll position when returning from Checks & browse (retry briefly until layout settles).
   useEffect(() => {
@@ -388,11 +539,11 @@ export function StorybookVault({
     onBrowse();
   };
 
-  const load = useCallback(async (isRefresh = false) => {
+  const load = useCallback(async (isRefresh = false, opts?: { changedIds?: string[]; keepMessage?: boolean }) => {
     if (isRefresh) setBusy("refresh");
-    else setLoading(true);
+    else if (!opts?.keepMessage) setLoading(true);
     try {
-      const r = await fetchJson(vaultApi(projectId));
+      const r = await fetchJson(vaultApi(projectId), undefined, VAULT_READ_TIMEOUT_MS);
       if (r.status >= 400) {
         setMessage({ kind: "err", text: String(r.body?.error ?? "Could not read vault.") });
         return;
@@ -400,22 +551,13 @@ export function StorybookVault({
       const next = r.body as unknown as VaultStatus;
       setStatus(next);
       onStatusChange?.(next);
-      if (isRefresh) {
+      if (isRefresh && !opts?.keepMessage) {
         setMessage(null);
         setShowErrorDetails(false);
       }
-      const readyIds = new Set((next.ready ?? []).map((x) => x.id));
-      const conflictIds = new Set((next.conflicts ?? []).map((x) => x.id));
-      updateUi((prev) => {
-        const nextUnchecked = new Set([...prev.unchecked].filter((id) => readyIds.has(id)));
-        const nextPicks: Record<string, VaultPick> = {};
-        for (const [k, v] of Object.entries(prev.picks)) {
-          if (conflictIds.has(k)) nextPicks[k] = v;
-        }
-        return { ...prev, unchecked: nextUnchecked, picks: nextPicks };
-      });
+      updateUi((prev) => reconcileVaultUiState(prev, next, opts?.changedIds ?? []));
     } catch (e) {
-      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not read vault." });
+      setMessage({ kind: "err", text: errorMessage(e, "Could not read vault.") });
     } finally {
       setLoading(false);
       setBusy(null);
@@ -458,14 +600,23 @@ export function StorybookVault({
   const toggleReady = (id: string) => {
     updateUi((prev) => {
       const next = new Set(prev.unchecked);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return { ...prev, unchecked: next };
+      const nextChanged = new Set(prev.changedSinceLooked);
+      if (next.has(id)) {
+        next.delete(id);
+        nextChanged.delete(id);
+      } else {
+        next.add(id);
+      }
+      return { ...prev, unchecked: next, changedSinceLooked: nextChanged };
     });
   };
 
   const selectAllReady = () => {
-    updateUi((prev) => ({ ...prev, unchecked: new Set() }));
+    updateUi((prev) => {
+      const nextChanged = new Set(prev.changedSinceLooked);
+      for (const r of ready) nextChanged.delete(r.id);
+      return { ...prev, unchecked: new Set(), changedSinceLooked: nextChanged };
+    });
   };
 
   const selectNoneReady = () => {
@@ -473,7 +624,11 @@ export function StorybookVault({
   };
 
   const setPick = (id: string, pick: VaultPick) => {
-    updateUi((prev) => ({ ...prev, picks: { ...prev.picks, [id]: pick } }));
+    updateUi((prev) => {
+      const nextChanged = new Set(prev.changedSinceLooked);
+      nextChanged.delete(id);
+      return { ...prev, picks: { ...prev.picks, [id]: pick }, changedSinceLooked: nextChanged };
+    });
   };
 
   const toggleGroup = (key: keyof VaultOpenGroups) => {
@@ -488,16 +643,50 @@ export function StorybookVault({
     setBusy("apply");
     setMessage(null);
     try {
-      const r = await fetchJson(vaultApi(projectId, "/apply"), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ids: selectedReadyIds, picks }),
-      });
+      const expected: Record<string, VaultShownReadyHash> = {};
+      for (const item of ready) {
+        if (unchecked.has(item.id)) continue;
+        expected[item.id] = { beforeHash: item.beforeHash ?? "", afterHash: item.afterHash ?? "" };
+      }
+      const r = await fetchJson(
+        vaultApi(projectId, "/apply"),
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ids: selectedReadyIds, expected, picks }),
+        },
+        VAULT_WRITE_TIMEOUT_MS,
+      );
+      if (r.status === 409) {
+        const changedIds = Array.isArray(r.body?.changedIds) ? r.body.changedIds.map(String) : [];
+        const changedLabels = Array.isArray(r.body?.changedItems)
+          ? r.body.changedItems
+              .map((it) => (it && typeof it === "object" && "label" in it ? String((it as { label: unknown }).label ?? "") : ""))
+              .filter(Boolean)
+          : [];
+        const fallback = changedLabels.length
+          ? `The page changed while you were looking (${changedLabels.join(", ")}). Nothing was applied — check the marked items and try again.`
+          : "The page changed while you were looking, so nothing was applied. Check the marked items and try again.";
+        const serverErr = typeof r.body?.error === "string" && r.body.error.trim() ? r.body.error : "";
+        setMessage({
+          kind: "err",
+          text: r.body?.code === "vault_mismatch" ? (changedLabels.length ? fallback : (serverErr || fallback)) : (serverErr || fallback),
+        });
+        await load(false, { changedIds, keepMessage: true });
+        return;
+      }
       if (r.status >= 400) {
         setMessage({ kind: "err", text: String(r.body?.error ?? "Could not apply changes.") });
         return;
       }
-      updateUi((prev) => ({ ...prev, unchecked: new Set(), picks: {} }));
+      updateUi((prev) => ({
+        ...prev,
+        unchecked: new Set(),
+        picks: {},
+        changedSinceLooked: new Set(),
+        lastShownReady: {},
+        lastShownConflicts: {},
+      }));
       const count = Number(r.body?.appliedCount ?? totalToApply);
       const branch = typeof r.body?.branch === "string" ? r.body.branch : null;
       setMessage({
@@ -506,9 +695,9 @@ export function StorybookVault({
         branch,
       });
       onAfterMutate?.();
-      await load(false);
+      await load(false, { keepMessage: true });
     } catch (e) {
-      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not apply changes." });
+      setMessage({ kind: "err", text: errorMessage(e, "Could not apply changes.") });
     } finally {
       setBusy(null);
     }
@@ -519,11 +708,15 @@ export function StorybookVault({
     setBusy("undo");
     setMessage(null);
     try {
-      const r = await fetchJson(vaultApi(projectId, "/undo"), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      });
+      const r = await fetchJson(
+        vaultApi(projectId, "/undo"),
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        },
+        VAULT_WRITE_TIMEOUT_MS,
+      );
       if (r.status >= 400) {
         setMessage({ kind: "err", text: String(r.body?.error ?? "Could not undo the last apply.") });
         return;
@@ -536,9 +729,9 @@ export function StorybookVault({
         branch,
       });
       onAfterMutate?.();
-      await load(false);
+      await load(false, { keepMessage: true });
     } catch (e) {
-      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not undo the last apply." });
+      setMessage({ kind: "err", text: errorMessage(e, "Could not undo the last apply.") });
     } finally {
       setBusy(null);
     }
@@ -773,8 +966,13 @@ export function StorybookVault({
               <ul className="sb-vault-list">
                 {ready.map((item) => {
                   const checked = !unchecked.has(item.id);
+                  const changedMark = changedSinceLooked.has(item.id);
                   return (
-                    <li key={item.id} className="sb-vault-row" data-testid={`sb-vault-ready-${item.id}`}>
+                    <li
+                      key={item.id}
+                      className={`sb-vault-row${changedMark ? " sb-vault-row-changed" : ""}`}
+                      data-testid={`sb-vault-ready-${item.id}`}
+                    >
                       <label className="sb-vault-row-top">
                         <input
                           type="checkbox"
@@ -787,6 +985,14 @@ export function StorybookVault({
                           <span className="sb-vault-row-label">
                             <span>{item.label}</span>
                             {!item.canonical && <span className="sb-vault-row-tag">overview page</span>}
+                            {changedMark && (
+                              <span
+                                className="sb-vault-row-tag sb-vault-row-tag-warn"
+                                data-testid={`sb-vault-changed-${item.id}`}
+                              >
+                                changed since you looked
+                              </span>
+                            )}
                           </span>
                           <VaultTextDiff
                             oldText={item.liveText || item.baseText}
@@ -821,12 +1027,25 @@ export function StorybookVault({
               <ul className="sb-vault-list">
                 {conflicts.map((c) => {
                   const pick = picks[c.id];
+                  const changedMark = changedSinceLooked.has(c.id);
                   if (c.kind === "duplicate") {
                     return (
-                      <li key={c.id} className="sb-vault-row" data-testid={`sb-vault-conflict-${c.id}`}>
+                      <li
+                        key={c.id}
+                        className={`sb-vault-row${changedMark ? " sb-vault-row-changed" : ""}`}
+                        data-testid={`sb-vault-conflict-${c.id}`}
+                      >
                         <div className="sb-vault-row-label">
                           <span>{c.label}</span>
                           <span className="sb-vault-row-tag">edited on two pages</span>
+                          {changedMark && (
+                            <span
+                              className="sb-vault-row-tag sb-vault-row-tag-warn"
+                              data-testid={`sb-vault-conflict-changed-${c.id}`}
+                            >
+                              changed since you looked
+                            </span>
+                          )}
                         </div>
                         <div className="sb-vault-options">
                           {c.options.map((opt) => {
@@ -838,7 +1057,14 @@ export function StorybookVault({
                                   name={`pick-${c.id}`}
                                   checked={selected}
                                   disabled={unreachable}
-                                  onChange={() => setPick(c.id, { source: opt.source })}
+                                  onChange={() =>
+                                    setPick(c.id, {
+                                      source: opt.source,
+                                      hash: opt.hash ?? "",
+                                      baseHash: c.baseHash ?? "",
+                                      liveHash: c.liveHash ?? null,
+                                    })
+                                  }
                                 />
                                 <span className="sb-vault-option-body">
                                   <span className="sb-vault-option-head">{opt.relPath}</span>
@@ -854,10 +1080,22 @@ export function StorybookVault({
                   const mineSelected = Boolean(pick && "action" in pick && pick.action === "keep-mine");
                   const gameSelected = Boolean(pick && "action" in pick && pick.action === "keep-game");
                   return (
-                    <li key={c.id} className="sb-vault-row" data-testid={`sb-vault-conflict-${c.id}`}>
+                    <li
+                      key={c.id}
+                      className={`sb-vault-row${changedMark ? " sb-vault-row-changed" : ""}`}
+                      data-testid={`sb-vault-conflict-${c.id}`}
+                    >
                       <div className="sb-vault-row-label">
                         <span>{c.label}</span>
                         <span className="sb-vault-row-tag">also changed in game</span>
+                        {changedMark && (
+                          <span
+                            className="sb-vault-row-tag sb-vault-row-tag-warn"
+                            data-testid={`sb-vault-conflict-changed-${c.id}`}
+                          >
+                            changed since you looked
+                          </span>
+                        )}
                       </div>
                       <div className="sb-vault-options">
                         <label className={`sb-vault-option${mineSelected ? " sb-vault-option-selected" : ""}`}>
@@ -866,7 +1104,14 @@ export function StorybookVault({
                             name={`pick-${c.id}`}
                             checked={mineSelected}
                             disabled={unreachable}
-                            onChange={() => setPick(c.id, { action: "keep-mine" })}
+                            onChange={() =>
+                              setPick(c.id, {
+                                action: "keep-mine",
+                                baseHash: c.baseHash ?? "",
+                                liveHash: c.liveHash ?? "",
+                                textHash: c.textHash ?? "",
+                              })
+                            }
                           />
                           <span className="sb-vault-option-body">
                             <span className="sb-vault-option-head">Keep yours ({c.relPath})</span>
@@ -879,7 +1124,14 @@ export function StorybookVault({
                             name={`pick-${c.id}`}
                             checked={gameSelected}
                             disabled={unreachable}
-                            onChange={() => setPick(c.id, { action: "keep-game" })}
+                            onChange={() =>
+                              setPick(c.id, {
+                                action: "keep-game",
+                                baseHash: c.baseHash ?? "",
+                                liveHash: c.liveHash ?? null,
+                                textHash: c.textHash ?? "",
+                              })
+                            }
                           />
                           <span className="sb-vault-option-body">
                             <span className="sb-vault-option-head">Keep game text</span>
@@ -948,7 +1200,7 @@ export function StorybookVault({
               className="sb-vault-foot-note"
               title={reviewBranch ? `Review branch: ${reviewBranch}` : undefined}
             >
-              Saved for review, not in the main game yet
+              Goes to a review copy, not the main game yet
             </p>
             <div className="sb-vault-foot-actions">
               {unpickedConflictCount > 0 && (

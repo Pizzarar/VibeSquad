@@ -43,6 +43,19 @@ export function normalizeVaultConfig(raw) {
   return { transport: "local", host: null, path: vaultPath, baselinePath, format, maxFiles, maxFileBytes, maxTotalBytes };
 }
 
+function sanitizeAnyRelPath(rel) {
+  if (typeof rel !== "string") return null;
+  const trimmed = rel.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  if (trimmed === ".") return ".";
+  const norm = trimmed.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!norm || /^[A-Za-z]:/.test(norm)) return null;
+  const parts = norm.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return null;
+  if (parts[0] === ".obsidian" || parts.some((p) => p === ".obsidian")) return null;
+  return parts.join("/");
+}
+
 /**
  * Read all `.md` files inside a local directory (read-only).
  * Ignores non-`.md` files, `.obsidian`, dotfiles inside subpaths if skipped, and symlinks.
@@ -64,14 +77,15 @@ export function readLocalVault(rootDir, opts = {}) {
   let totalBytes = 0;
   let fileCount = 0;
   let truncated = false;
+  let truncatedReason = null;
 
   const walk = (dir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
-      const relDir = path.relative(realRoot, dir).replace(/\\/g, "/");
-      skipped.push({ rel: relDir || ".", reason: "unreadable" });
+      const relDir = sanitizeAnyRelPath(path.relative(realRoot, dir) || ".");
+      if (relDir) skipped.push({ rel: relDir, reason: "unreadable" });
       return;
     }
     for (const entry of entries) {
@@ -83,12 +97,13 @@ export function readLocalVault(rootDir, opts = {}) {
       try {
         lst = fs.lstatSync(full);
       } catch {
-        const relUn = sanitizeVaultRelPath(path.relative(realRoot, full));
+        const relUn = sanitizeAnyRelPath(path.relative(realRoot, full));
         if (relUn) skipped.push({ rel: relUn, reason: "unreadable" });
         continue;
       }
       if (lst.isSymbolicLink()) {
-        skipped.push({ rel: path.relative(realRoot, full).replace(/\\/g, "/"), reason: "symlink" });
+        const relSym = sanitizeAnyRelPath(path.relative(realRoot, full));
+        if (relSym) skipped.push({ rel: relSym, reason: "symlink" });
         continue;
       }
       if (lst.isDirectory()) {
@@ -101,6 +116,7 @@ export function readLocalVault(rootDir, opts = {}) {
       if (!rel) continue;
       if (fileCount >= maxFiles) {
         truncated = true;
+        truncatedReason = "file-cap";
         skipped.push({ rel, reason: "file-cap" });
         break;
       }
@@ -110,6 +126,7 @@ export function readLocalVault(rootDir, opts = {}) {
       }
       if (totalBytes + lst.size > maxTotalBytes) {
         truncated = true;
+        truncatedReason = "total-size-cap";
         skipped.push({ rel, reason: "total-size-cap" });
         break;
       }
@@ -142,7 +159,7 @@ export function readLocalVault(rootDir, opts = {}) {
   };
 
   walk(realRoot);
-  return { files, skipped, truncated, totalBytes, fileCount };
+  return { files, skipped, truncated, truncatedReason, totalBytes, fileCount };
 }
 
 /**
@@ -170,6 +187,7 @@ export function buildWindowsReadCommand(remotePath, { maxFiles = DEFAULT_MAX_FIL
     "$skipped = @()",
     "$totalBytes = 0",
     "$truncated = $false",
+    "$truncatedReason = $null",
     "$queue = New-Object System.Collections.Generic.Queue[string]",
     "$queue.Enqueue($rootFull)",
     "while ($queue.Count -gt 0 -and -not $truncated) {",
@@ -198,9 +216,9 @@ export function buildWindowsReadCommand(remotePath, { maxFiles = DEFAULT_MAX_FIL
     "      continue",
     "    }",
     "    if (-not $rel.ToLowerInvariant().EndsWith('.md')) { continue }",
-    "    if ($files.Count -ge $maxFiles) { $truncated = $true; break }",
+    "    if ($files.Count -ge $maxFiles) { $truncated = $true; $truncatedReason = 'file-cap'; $skipped += [PSCustomObject]@{ relB64 = $relB64; reason = 'file-cap' }; break }",
     "    if ($item.Length -gt $maxFileBytes) { $skipped += [PSCustomObject]@{ relB64 = $relB64; reason = 'file-too-large'; size = $item.Length }; continue }",
-    "    if (($totalBytes + $item.Length) -gt $maxTotalBytes) { $truncated = $true; break }",
+    "    if (($totalBytes + $item.Length) -gt $maxTotalBytes) { $truncated = $true; $truncatedReason = 'total-size-cap'; $skipped += [PSCustomObject]@{ relB64 = $relB64; reason = 'total-size-cap' }; break }",
     "    try {",
     "      $bytes = [System.IO.File]::ReadAllBytes($full)",
     "    } catch {",
@@ -212,7 +230,7 @@ export function buildWindowsReadCommand(remotePath, { maxFiles = DEFAULT_MAX_FIL
     "    $files += [PSCustomObject]@{ relB64 = $relB64; contentB64 = $contentB64; size = $bytes.Length }",
     "  }",
     "}",
-    "@{ ok = $true; files = @($files); skipped = @($skipped); truncated = $truncated; totalBytes = $totalBytes } | ConvertTo-Json -Compress -Depth 4",
+    "@{ ok = $true; files = @($files); skipped = @($skipped); truncated = $truncated; truncatedReason = $truncatedReason; totalBytes = $totalBytes } | ConvertTo-Json -Compress -Depth 4",
   ].join("\n");
   return Buffer.from(script, "utf16le").toString("base64");
 }
@@ -235,6 +253,7 @@ export function parseRemoteReadPayload(stdout, { maxFiles = DEFAULT_MAX_FILES, m
   let totalBytes = 0;
   let fileCount = 0;
   let truncated = Boolean(data.truncated);
+  let truncatedReason = typeof data.truncatedReason === "string" && data.truncatedReason ? data.truncatedReason : null;
   for (const s of Array.isArray(data.skipped) ? data.skipped : []) {
     try {
       const rel = Buffer.from(String(s.relB64 ?? ""), "base64").toString("utf8");
@@ -242,7 +261,15 @@ export function parseRemoteReadPayload(stdout, { maxFiles = DEFAULT_MAX_FILES, m
     } catch { /* ignore malformed skip entry */ }
   }
   for (const f of Array.isArray(data.files) ? data.files : []) {
-    if (fileCount >= maxFiles) { truncated = true; break; }
+    if (fileCount >= maxFiles) {
+      truncated = true;
+      truncatedReason ??= "file-cap";
+      try {
+        const capRel = Buffer.from(String(f.relB64 ?? ""), "base64").toString("utf8");
+        skipped.push({ rel: capRel, reason: "file-cap" });
+      } catch { /* ignore */ }
+      break;
+    }
     let rel;
     let buf;
     try {
@@ -262,6 +289,7 @@ export function parseRemoteReadPayload(stdout, { maxFiles = DEFAULT_MAX_FILES, m
     }
     if (totalBytes + buf.length > maxTotalBytes) {
       truncated = true;
+      truncatedReason ??= "total-size-cap";
       skipped.push({ rel: safeRel, reason: "total-size-cap" });
       break;
     }
@@ -269,7 +297,10 @@ export function parseRemoteReadPayload(stdout, { maxFiles = DEFAULT_MAX_FILES, m
     fileCount++;
     files[safeRel] = buf.toString("utf8");
   }
-  return { files, skipped, truncated, totalBytes, fileCount };
+  if (truncated && !truncatedReason) {
+    truncatedReason = skipped.find((s) => s.reason === "file-cap" || s.reason === "total-size-cap")?.reason ?? "cap";
+  }
+  return { files, skipped, truncated, truncatedReason, totalBytes, fileCount };
 }
 
 /**

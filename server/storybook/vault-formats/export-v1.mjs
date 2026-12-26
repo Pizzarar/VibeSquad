@@ -53,6 +53,7 @@ function parseTraderOrOverviewFile(relPath, lines, role, title) {
   let seenUnkeyedIdx = 0;
 
   const isOverview = role === "overview";
+  const isCanonical = role === "canonical";
 
   const flushNotesBlock = (startIdx, inlineText) => {
     const parts = [];
@@ -137,7 +138,7 @@ function parseTraderOrOverviewFile(relPath, lines, role, title) {
         label: `${title} · ${currentQuest.title}`,
         text,
         hash: hashBlockText(text),
-        canonical: !isOverview,
+        canonical: isCanonical,
         line: bqStart + 1,
         targetKind: "quest_story",
         targetId: `${currentQuest.id}.story`,
@@ -176,7 +177,7 @@ function parseTraderOrOverviewFile(relPath, lines, role, title) {
           label: `${title} · ${rm[1].trim()}`,
           text,
           hash: hashBlockText(text),
-          canonical: !isOverview,
+          canonical: isCanonical,
           line: i + 1,
           targetKind: "reaction_line",
           targetId: `traders.${rm[2].split(".")[0]}.lines.${rm[2].split(".").slice(1).join(".")}`,
@@ -238,7 +239,7 @@ function parseTraderOrOverviewFile(relPath, lines, role, title) {
   };
 }
 
-function parseLocationFile(relPath, lines, title) {
+function parseLocationFile(relPath, lines, title, { canonical = true } = {}) {
   const blocks = [];
   const tracked = [];
   const residualLines = [];
@@ -273,7 +274,7 @@ function parseLocationFile(relPath, lines, title) {
         label: `${title} · Long-raid event`,
         text,
         hash: hashBlockText(text),
-        canonical: true,
+        canonical,
         line: i + 1,
         targetKind: "location_long_haul",
         targetId: `${locId}.text`,
@@ -421,6 +422,38 @@ function parseGenericFile(relPath, lines, title) {
   };
 }
 
+function detectCopiedPageKind(lines) {
+  let hasQuestlineSection = false;
+  let hasReactionSection = false;
+  let hasQuestHeading = false;
+  let hasBacktickId = false;
+  let hasBlockquote = false;
+  let hasLocHeader = false;
+  let hasLongHaul = false;
+  let hasDataLocBullet = false;
+
+  for (const raw of lines) {
+    const trim = raw.trim();
+    if (/^##\s+questline\s*$/i.test(trim)) hasQuestlineSection = true;
+    else if (/^##\s+reaction lines\s*$/i.test(trim)) hasReactionSection = true;
+    else if (QUEST_HEADING_RE.test(trim)) hasQuestHeading = true;
+    else if (BACKTICK_ID_RE.test(trim)) hasBacktickId = true;
+    else if (/^>\s?/.test(trim)) hasBlockquote = true;
+    else if (/^`[A-Za-z0-9_-]+`\s*\|/.test(trim)) hasLocHeader = true;
+    else if (LONG_HAUL_RE.test(trim)) hasLongHaul = true;
+    else {
+      const cm = CODE_OR_DATA_BULLET_RE.exec(trim);
+      if (cm && DATA_LOC_REF_RE.test(cm[2])) hasDataLocBullet = true;
+    }
+  }
+
+  if (hasQuestlineSection || hasReactionSection) return "trader-copy";
+  if (hasQuestHeading && hasBacktickId && hasBlockquote) return "overview-copy";
+  if ((hasLocHeader || hasBacktickId) && hasLongHaul) return "location-copy";
+  if (hasDataLocBullet) return "lines-copy";
+  return null;
+}
+
 export function parseExportV1File(relPath, rawContent) {
   const normalized = normalizeVaultText(rawContent);
   const lines = normalized.split("\n");
@@ -432,11 +465,22 @@ export function parseExportV1File(relPath, rawContent) {
   if (role === "overview" || relPath.startsWith("Characters/Traders/")) {
     body = parseTraderOrOverviewFile(relPath, lines, role, title);
   } else if (relPath.startsWith("Locations/")) {
-    body = parseLocationFile(relPath, lines, title);
+    body = parseLocationFile(relPath, lines, title, { canonical: true });
   } else if (role === "lines") {
     body = parseLinesFile(relPath, lines, title);
   } else {
-    body = parseGenericFile(relPath, lines, title);
+    const copyKind = role === "other" ? detectCopiedPageKind(lines) : null;
+    if (copyKind === "trader-copy") {
+      body = parseTraderOrOverviewFile(relPath, lines, "other", title);
+    } else if (copyKind === "overview-copy") {
+      body = parseTraderOrOverviewFile(relPath, lines, "overview", title);
+    } else if (copyKind === "location-copy") {
+      body = parseLocationFile(relPath, lines, title, { canonical: false });
+    } else if (copyKind === "lines-copy") {
+      body = parseLinesFile(relPath, lines, title);
+    } else {
+      body = parseGenericFile(relPath, lines, title);
+    }
   }
 
   return {

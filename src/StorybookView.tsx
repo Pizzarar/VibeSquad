@@ -2088,27 +2088,27 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // Vault landing state: when a project has an Obsidian vault configured, land on StorybookVault first
   // and keep the existing views one click behind "Checks & browse".
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
-  const [vaultResolved, setVaultResolved] = useState(false);
   const [showBrowse, setShowBrowse] = useState(false);
   const [vaultUi, setVaultUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   useEffect(() => {
     setVaultStatus(null);
-    setVaultResolved(Boolean(initial));
     setShowBrowse(false);
     setVaultUi(createDefaultVaultUiState());
     if (initial) return;
     let cancelled = false;
-    fetch(`${api(projectId)}/vault`, { cache: "no-store" })
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 10_000);
+    fetch(`${api(projectId)}/vault`, { cache: "no-store", signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((body) => {
         if (cancelled) return;
         if (body && typeof body === "object" && body.configured === true) {
           setVaultStatus(body as VaultStatus);
         }
-        setVaultResolved(true);
       })
-      .catch(() => { if (!cancelled) setVaultResolved(true); });
-    return () => { cancelled = true; };
+      .catch(() => { /* ignore network errors or timeout; vault check is non-blocking */ })
+      .finally(() => { window.clearTimeout(timer); });
+    return () => { cancelled = true; window.clearTimeout(timer); ctrl.abort(); };
   }, [projectId, initial]);
   const vaultConfigured = Boolean(vaultStatus?.configured);
   const showVaultLanding = vaultConfigured && !showBrowse;
@@ -2644,10 +2644,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     if (vaultConfigured) setGuideOpen(false);
   }, [vaultConfigured]);
   useEffect(() => {
-    if (!snap || !vaultResolved || guideCheckedFor.current === projectId) return;
+    if (!snap || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
     if (!finalMock && !vaultConfigured && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, vaultResolved, vaultConfigured, projectId, finalMock]);
+  }, [snap, vaultConfigured, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
