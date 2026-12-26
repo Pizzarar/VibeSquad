@@ -582,13 +582,13 @@ describe("idea-3784: actually listening direct addresses", () => {
   });
 
   test("Meshnet turned on after start: offers listening Home Wi-Fi only and tells owner to restart VibeSquad", async () => {
-    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const tls = auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
     setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
     auth.resetTlsCacheForTest();
 
     const gen = auth.setLanListeningState({ enabled: true });
     // Only Home Wi-Fi was listening at startup; Meshnet came up afterwards.
-    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen);
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen, tls.ca);
 
     const ps = await callPairStart();
     assert.equal(ps.status, 200);
@@ -727,9 +727,10 @@ describe("handleDesktopUpdateJson gating (idea-3787 + idea-3784)", () => {
 
   test("refuses https installer URL on uncovered Meshnet IP and falls back to covered listening LAN IP", () => {
     setupMeshnetChanged({ lanIp: LAN_IP });
+    const ca = auth.caCrtPem();
     const gen = auth.setLanListeningState({ enabled: true });
-    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen);
-    auth.recordLanIpListening(MESH_NEW, { id: "mux-mesh" }, gen);
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen, ca);
+    auth.recordLanIpListening(MESH_NEW, { id: "mux-mesh" }, gen, ca);
 
     const r = callUpdate(MESH_NEW);
     assert.equal(r.status, 200);
@@ -830,5 +831,249 @@ describe("idea-3786: pairing UI wording and real-start env isolation", () => {
     assert.match(testSrc, /VS_AGENT_/);
     assert.match(testSrc, /VS_RUNNER_/);
     assert.match(testSrc, /PASEO_/);
+  });
+});
+
+describe("idea-3787: served vs disk CA mismatch checks", () => {
+  const callCaCrt = (method = "GET") => {
+    const res = fakeRes();
+    auth.handleCaCrt({ method }, res);
+    return { status: res.statusCode, headers: res.headers, body: res.body };
+  };
+
+  const callUpdate = (host, remoteAddress = "192.0.2.55") => {
+    const req = {
+      url: "/__vibesquad/desktop/update.json",
+      method: "GET",
+      headers: { host: `${host}:4180` },
+      socket: { remoteAddress, localAddress: host, localPort: 4180 },
+    };
+    const res = fakeRes();
+    api.handleDesktopUpdateJson(req, res, resolve(import.meta.dirname, ".."));
+    return { status: res.statusCode, body: res.json() };
+  };
+
+  const assertNoDirectLinks = (body, { hasApk = true } = {}) => {
+    assert.equal(body.lanCertCovered, false);
+    assert.equal(body.lanHttpsUrl, null);
+    assert.equal(body.lanCaUrl, null);
+    assert.equal(body.lanDesktopInstallerUrl, null);
+    if (hasApk) assert.equal(body.lanAndroidApkUrl, null);
+    assert.equal(body.caHttpUrl, null);
+    assert.equal(body.desktopSetupHttpUrl, null);
+    if (hasApk) assert.equal(body.androidApkHttpUrl, null);
+  };
+
+  const setupHealthyListening = () => {
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const tls = auth.getTls();
+    const gen = auth.setLanListeningState({ enabled: true });
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen, tls.ca);
+    auth.recordLanIpListening(MESH_OLD, { id: "mux-mesh" }, gen, tls.ca);
+    return { tls, gen };
+  };
+
+  test("CA replaced on disk while old CA is served: blocks direct links, /ca.crt, fp, update.json, keeps relay", async () => {
+    const { tls: oldTls } = setupHealthyListening();
+    // Simulate `vs tls renew` writing a new CA on disk while listeners keep serving oldTls.
+    auth.renewTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const newCa = auth.caCrtPem();
+    assert.notEqual(newCa.toString("utf8"), oldTls.ca.toString("utf8"), "fixture must generate a distinct CA");
+
+    const state = auth.checkServedCa();
+    assert.equal(state.status, "mismatch");
+    assert.equal(auth.isServedCaCurrent(), false);
+    assert.equal(auth.pairFpQuery(), "");
+    assert.deepEqual(auth.caFingerprint(), { full: null, short: null });
+
+    const caGet = callCaCrt("GET");
+    assert.equal(caGet.status, 503);
+    assert.match(JSON.parse(caGet.body).error, /changed/i);
+    assert.equal(callCaCrt("HEAD").status, 503);
+
+    const st = auth.getAuthStatus();
+    assertNoDirectLinks(st, { hasApk: false });
+    assert.equal(st.meshnetHttpsUrl, null);
+    assert.deepEqual(st.caFingerprint, { full: null, short: null });
+    assert.match(st.lanCertReason ?? "", /changed/i);
+
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assertNoDirectLinks(dev.body);
+    assert.equal(dev.body.meshnetIp, null);
+    assert.equal(dev.body.meshnetHost, "");
+    assert.deepEqual(dev.body.caFingerprint, { full: null, short: null });
+    assert.equal(dev.body.lanCertAction, "restart-listener");
+    assert.match(dev.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+
+    // Without relay: 503, no code minted, restart-listener next step.
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.code, undefined);
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+    assert.match(ps.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+
+    // With relay: relay link is still offered, direct links/QRs/fp are suppressed.
+    setupRelay();
+    const psRelay = await callPairStart();
+    assert.equal(psRelay.status, 200);
+    assert.ok(psRelay.body.relay?.link);
+    assert.ok(psRelay.body.relay?.qrSvg);
+    assertNoDirectLinks(psRelay.body);
+    assert.equal(psRelay.body.pairUrl, null);
+    assert.equal(psRelay.body.pairIpUrl, null);
+    assert.equal(psRelay.body.lanPairUrl, null);
+    assert.equal(psRelay.body.qrSvg, null);
+    assert.equal(psRelay.body.qrSvgIp, null);
+    assert.equal(psRelay.body.lanQrSvg, null);
+    assert.equal(psRelay.body.meshnetIp, null);
+    assert.equal(psRelay.body.meshnetHost, "");
+    assert.deepEqual(psRelay.body.caFingerprint, { full: null, short: null });
+    assert.equal(psRelay.body.lanCertAction, "restart-listener");
+    assert.match(psRelay.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+    assert.match(psRelay.body.lanCertNextStep ?? "", /relay/i);
+
+    const upd = callUpdate(MESH_OLD);
+    assert.equal(upd.status, 200);
+    assert.equal(upd.body.available, false);
+    assert.equal(upd.body.url, null);
+    assert.deepEqual(upd.body.platforms, {});
+  });
+
+  test("ensureTls swap updates tlsCache but servedTlsCa still detects mismatch", async () => {
+    // Boot LAN-only so a subsequent ensureTls with Meshnet replaces the CA on disk and updates tlsCache.
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_IP });
+    const oldTls = auth.getTls();
+    const gen = auth.setLanListeningState({ enabled: true });
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen, oldTls.ca);
+
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const newTls = auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    assert.notEqual(newTls.ca.toString("utf8"), oldTls.ca.toString("utf8"));
+    // Even though getTls() now returns the new CA from updated tlsCache, listeners still serve oldTls.ca.
+    assert.equal(auth.getTls().ca.toString("utf8"), newTls.ca.toString("utf8"));
+    assert.equal(auth.checkServedCa().status, "mismatch");
+    assert.equal(auth.isServedCaCurrent(), false);
+    assert.equal(callCaCrt("GET").status, 503);
+    assert.equal(auth.pairFpQuery(), "");
+    const upd = callUpdate(LAN_IP);
+    assert.equal(upd.body.url, null);
+    assert.deepEqual(upd.body.platforms, {});
+  });
+
+  test("disk CA missing while old CA is served: fails closed with mismatch, 503, empty fp, no direct links", async () => {
+    setupHealthyListening();
+    rmSync(join(home, "tls", "ca.crt"));
+
+    assert.equal(auth.checkServedCa().status, "mismatch");
+    assert.equal(auth.isServedCaCurrent(), false);
+    assert.equal(callCaCrt("GET").status, 503);
+    assert.equal(auth.pairFpQuery(), "");
+    assert.deepEqual(auth.caFingerprint(), { full: null, short: null });
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.code, undefined);
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+
+    const upd = callUpdate(LAN_IP);
+    assert.equal(upd.body.available, false);
+    assert.equal(upd.body.url, null);
+    assert.deepEqual(upd.body.platforms, {});
+  });
+
+  test("served CA missing or corrupt: fails closed with unknown, 503, empty fp, no direct links", async () => {
+    for (const [label, caPem, resetCache] of [
+      ["explicit null", null, false],
+      ["omitted with empty tlsCache", undefined, true],
+      ["corrupt bytes", Buffer.from("not a valid x509 cert"), false],
+    ]) {
+      setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+      auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+      if (resetCache) auth.resetTlsCacheForTest();
+      const gen = auth.setLanListeningState({ enabled: true });
+      auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen, caPem);
+
+      const state = auth.checkServedCa();
+      assert.equal(state.status, "unknown", label);
+      assert.equal(auth.isServedCaCurrent(), false, label);
+      assert.equal(auth.pairFpQuery(), "", label);
+      assert.deepEqual(auth.caFingerprint(), { full: null, short: null }, label);
+
+      const caRes = callCaCrt("GET");
+      assert.equal(caRes.status, 503, label);
+      assert.equal(JSON.parse(caRes.body).error, "Phone security certificate is temporarily unreadable on this PC.", label);
+      assert.equal(caRes.body.includes(home), false, `${label}: no path leak`);
+
+      const ps = await callPairStart();
+      assert.equal(ps.status, 503, label);
+      assert.equal(ps.body.code, undefined, label);
+      assert.equal(ps.body.lanCertAction, "restart-listener", label);
+
+      const upd = callUpdate(LAN_IP);
+      assert.equal(upd.body.available, false, label);
+      assert.equal(upd.body.url, null, label);
+      assert.deepEqual(upd.body.platforms, {}, label);
+    }
+  });
+
+  test("no direct listener active yet or LAN off (tlsCache unloaded): status is unloaded, not unknown", async () => {
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const tls = auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    for (const enabled of [true, false]) {
+      auth.resetTlsCacheForTest();
+      auth.setLanListeningState({ enabled });
+      assert.equal(auth.checkServedCa().status, "unloaded");
+      assert.equal(auth.isServedCaCurrent(), true);
+      const caRes = callCaCrt("GET");
+      assert.equal(caRes.status, 200);
+      assert.equal(caRes.body, tls.ca.toString("utf8"));
+      assert.match(auth.pairFpQuery(), /^&fp=[0-9a-f]{64}$/);
+
+      const ps = await callPairStart();
+      assert.equal(ps.status, 503);
+      assert.equal(ps.body.code, undefined);
+      assert.equal(ps.body.lanCertAction, enabled ? "restart-listener" : "lan-off");
+    }
+  });
+
+  test("normal healthy server with matching served CA keeps direct links, /ca.crt, fp, and update.json", async () => {
+    const { tls } = setupHealthyListening();
+
+    const state = auth.checkServedCa();
+    assert.equal(state.status, "match");
+    assert.equal(auth.isServedCaCurrent(), true);
+    assert.match(auth.pairFpQuery(), /^&fp=[0-9a-f]{64}$/);
+
+    const caRes = callCaCrt("GET");
+    assert.equal(caRes.status, 200);
+    assert.equal(caRes.body, tls.ca.toString("utf8"));
+
+    const st = auth.getAuthStatus();
+    assert.equal(st.lanCertCovered, true);
+    assert.equal(st.lanHttpsUrl, `https://${LAN_IP}:4180`);
+    assert.equal(st.meshnetHttpsUrl, `https://${MESH_HOST}:4180`);
+    assert.match(st.caFingerprint.full ?? "", /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assert.equal(dev.body.lanCertCovered, true);
+    assert.equal(dev.body.lanHttpsUrl, `https://${LAN_IP}:4180`);
+    assert.equal(dev.body.meshnetIp, MESH_OLD);
+    assert.equal("lanCertAction" in dev.body, false);
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 200);
+    assert.ok(ps.body.code);
+    assert.ok(ps.body.pairUrl?.includes(auth.pairFpQuery()));
+    assert.ok(ps.body.lanPairUrl?.includes(auth.pairFpQuery()));
+    assert.equal(ps.body.meshnetIp, MESH_OLD);
+    assert.equal("lanCertAction" in ps.body, false);
+
+    const upd = callUpdate(MESH_OLD);
+    assert.equal(upd.status, 200);
+    assert.equal(upd.body.url, `https://${MESH_OLD}:4180/__vibesquad/desktop/VibeSquad-setup.exe`);
   });
 });
