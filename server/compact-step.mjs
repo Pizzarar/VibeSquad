@@ -280,7 +280,7 @@ export function createCompactor({
   /**
    * opts: focus, cap (soft: still-over at or above it), kind, teamId, laneId, plus (K2c) armed: the caller's crossing tracker is
    * the loop guard, so the once-per-life guards (vs.compacted-at label, `tried`) are not checked; labels: the label PATCH written
-   * with vs.compacted-at (default: the agent's labels, pre-K2c); hardCap: the raw meter at which a running /compact turn stops
+   * with vs.compacted-at (default: only vs.compacted-at, never first-class keys); hardCap: the raw meter at which a running /compact turn stops
    * (reason=hard-cap) so the caller's forced handoff is not held behind the compaction.
    */
   async function run(agent, opts = {}) {
@@ -355,7 +355,7 @@ export function createCompactor({
       return { applied: r?.applied === true };
     };
     try {
-      const wrote = await writeLabels({ ...(patch ?? labels), [COMPACTED_AT_LABEL]: new Date().toISOString() });
+      const wrote = await writeLabels({ ...(patch ?? {}), [COMPACTED_AT_LABEL]: new Date().toISOString() });
       if (!wrote.applied) {
         tried.delete(id);
         return { outcome: "skipped", reason: "role-changed" };
