@@ -903,3 +903,50 @@ test('idea-3584: only bare unadorned typed FAIL H/M/L <sha-or-range> body audit 
   assert.equal(formatInlineDigest('FAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
   assert.equal(formatInlineDigest('PASS: tried fix\nNotes\nFAIL 0/0/0 deadbeef', impl), 'FAIL 0/0/0 deadbeef');
 });
+
+test('no-verdict-label: quoted/historical prose failure counts never trigger FAIL:, contradictory PASS uses its own tag', async () => {
+  const { CONTRADICTORY_PASS_TAG, reportsFailure } = await import('../server/verdict.mjs');
+  const { itemVerdict, verdictBlock } = await import('../server/watch-sets.mjs');
+  const ux = { id: 'rn-7590ee9e58b8', title: 'UX Review', labels: { role: 'worker', profile: 'UX Review' } };
+  const impl = { id: 'rn-b1', title: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
+  const rev = { id: 'rn-r1', title: 'Review', labels: { role: 'worker', profile: 'Review' } };
+
+  const b66Like = [
+    'Verdict for be3972f0e: PASS. I found no critical or major issues.',
+    '| Send error did not say the text was kept | Partly fixed | The bottom bar says "Not sent: 1 failed (kept open below)". |',
+    'Verdict: PASS (be3972f0e): no critical or major findings open; 6 minor findings carded.',
+  ].join('\n');
+  const uxDigest = formatInlineDigest(b66Like, ux);
+  assert.ok(uxDigest && !uxDigest.startsWith('FAIL:'), `got: ${uxDigest}`);
+  assert.equal(reportsFailure(uxDigest), false);
+  const uxItem = { kind: 'agent', ref: ux.id, state: 'done', labels: ux.labels, report: uxDigest, final: b66Like };
+  assert.equal(itemVerdict(uxItem), null);
+  assert.match(verdictBlock({ items: [uxItem] }), /agent rn-7590ee9e58b8: NO VERDICT/);
+
+  // Historical failure count in a builder progress report does not produce FAIL:.
+  for (const msg of [
+    'Updated banner copy (was showing "Not sent: 1 failed").',
+    'Finished step 1. Previously 2 failing tests in old fixture.',
+    'Progress: 1 failed before the fix, all green now.',
+    'Before the fix: fail 2. Verified after patch.',
+  ]) {
+    const d = formatInlineDigest(msg, impl);
+    assert.ok(d && !d.startsWith('FAIL:'), `${msg} -> ${d}`);
+  }
+  // Actual failure / blocked / unquoted test-runner failure counts still produce FAIL:.
+  for (const msg of [
+    'FAIL: 2 tests red',
+    'BLOCKED: missing fixture',
+    'Failed to compile server/foo.ts',
+    'TypeError: boom\n1 failed, 11 passed.',
+    'Mocha suite finished: 3 failing',
+  ]) {
+    const d = formatInlineDigest(msg, impl);
+    assert.ok(d && d.startsWith('FAIL:'), `${msg} -> ${d}`);
+  }
+
+  // Contradictory PASS in reviewer inlineDigestText uses CONTRADICTORY_PASS_TAG (matching digestVerdictText).
+  const contra = formatInlineDigest('PASS 0/3/3/0 abc1234', rev);
+  assert.ok(contra && contra.startsWith(`NO-VERDICT: ${CONTRADICTORY_PASS_TAG}`), `got: ${contra}`);
+  assert.equal(reportsFailure(contra), true);
+});

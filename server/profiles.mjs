@@ -149,7 +149,7 @@ export const UX_REVIEWER_NOTE_BODY = [
   "4. Only after you see a symptom, read code to name the cause (file:line).",
   "5. Report: status table vs the previous round, then findings ranked critical/major/minor, each with job hurt, evidence, fix, files, effort. Question the spec when the spec is the problem. Put owner decisions in an \"Owner decisions\" section with a recommendation; never decide them.",
   GATE_JUSTIFICATION_NOTE,
-  "Verdict line: PASS only if no critical or major finding is open for the area under review. Findings go to the owning lane as inbox cards. Art Director stays for pixel art and art-heavy screens; you judge UX flows.",
+  "Verdict line: PASS only if no critical or major finding is open for the area under review. End the message with one typed line on its own: `PASS|FAIL H/M/L <full tip sha>`, counting critical as high. Findings go to the owning lane as inbox cards. Art Director stays for pixel art and art-heavy screens; you judge UX flows.",
 ].join("\n");
 
 const REVIEW_CONTEXT_BUDGET_NOTE =

@@ -32,6 +32,7 @@ import {
   roleProfileLabel,
   roleSpawnConfig,
   roleSpawnProfile,
+  reviewPinCovers,
   roleMcpExtras,
   routeMetricText,
 } from "../server/spawn-route.mjs";
@@ -2417,3 +2418,12 @@ test("idea-3109 r5 H1: resolveLeadProfile re-resolves an effort-edited legacy Le
     { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "custom" },
   ]) assert.equal(currentShippedLeadModel(p), "", p.name);
 }));
+
+test("Solid91 L1: reviewPinCovers never treats two unknown-line models of one family as the same line", () => {
+  assert.equal(reviewPinCovers(["claude-foo-99"], "claude-bar-99"), false);
+  assert.equal(reviewPinCovers(["gemini-foo-99"], "gemini-bar-99"), false);
+  assert.equal(reviewPinCovers(["grok-foo-99"], "grok-bar-99"), false);
+  assert.equal(reviewPinCovers(["claude-foo-99"], "claude-foo-99"), true);
+  assert.equal(reviewPinCovers(["claude-opus-5-5"], "claude-opus-5-5-high"), true);
+  assert.equal(reviewPinCovers(["anthropic/claude-opus-5-5"], "claude-opus-5-5-high"), true);
+});

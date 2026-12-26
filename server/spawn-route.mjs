@@ -202,7 +202,7 @@ export function routingModeRefusal(role, target, reason, mode = "off") {
  */
 export function reviewPinCovers(pins, model) {
   const id = (m) => { const raw = String(m ?? "").trim(); return raw.slice(raw.lastIndexOf("/") + 1); };
-  const line = (m) => { const fam = lineageOfModel(m); return fam ? `${fam}:${modelLineOf(fam, m)}` : ""; };
+  const line = (m) => { const fam = lineageOfModel(m); const ml = fam ? modelLineOf(fam, m) : ""; return ml ? `${fam}:${ml}` : ""; };
   const want = id(model);
   if (!want || !Array.isArray(pins)) return false;
   return pins.some((p) => { const pin = id(p); return Boolean(pin) && (pin === want || (Boolean(line(pin)) && line(pin) === line(want))); });

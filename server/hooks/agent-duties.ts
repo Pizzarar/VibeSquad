@@ -176,7 +176,7 @@ import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1270,8 +1270,9 @@ const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
-const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired)\s+(?:the\s+)?$/i;
-const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w./-])/i;
+const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired|previously|earlier|formerly|was|had|before(?:\s+the)?\s+(?:fix|rebase|merge|patch|change|edit|refactor|update))\s+(?:the\s+|a\s+|showing\s+|seeing\s+|with\s+)?[:—\-]?\s*$/i;
+const INLINE_HISTORICAL_SUFFIX_RE = /^\s+(?:tests?\s+)?(?:before(?:\s+(?:the\s+)?(?:fix|rebase|merge|patch|change|edit|refactor|update|my\s+change))?|previously|earlier|prior\s+to)\b/i;
+const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w./-])/gi;
 
 /**
  * idea-2856: the verdict word of a line that leads with it inside markdown, and the line's plain `WORD: rest` form, or null.
@@ -1303,11 +1304,23 @@ function reviewerStampOf(worker?: InlineDigestWorker | null): string | null {
   return profile && actualModel ? `${profile} · ${actualModel}` : profile;
 }
 
+function stripProseQuotes(text: string): string {
+  // Ignore quoted UI copy such as `The bottom bar says "Not sent: 1 failed (kept open below)"` (b66.txt).
+  return text
+    .replace(/"[^"\n]*"/g, " ")
+    .replace(/\u201c[^\u201d\n]*\u201d/g, " ")
+    .replace(/(?<![\w])'[^'\n]+'(?![\w])/g, " ");
+}
+
 function hasExplicitFailureCount(text: string): boolean {
-  if (INLINE_FAIL_BEFORE_COUNT_RE.test(text)) return true;
-  for (const m of text.matchAll(INLINE_COUNT_BEFORE_FAIL_RE)) {
-    const before = text.slice(Math.max(0, (m.index ?? 0) - 24), m.index ?? 0);
-    if (!INLINE_FIXED_PREFIX_RE.test(before)) return true;
+  const cleaned = stripProseQuotes(text);
+  for (const re of [INLINE_FAIL_BEFORE_COUNT_RE, INLINE_COUNT_BEFORE_FAIL_RE]) {
+    for (const m of cleaned.matchAll(re)) {
+      const idx = m.index ?? 0;
+      const before = cleaned.slice(Math.max(0, idx - 32), idx);
+      const after = cleaned.slice(idx + m[0].length, idx + m[0].length + 32);
+      if (!INLINE_FIXED_PREFIX_RE.test(before) && !INLINE_HISTORICAL_SUFFIX_RE.test(after)) return true;
+    }
   }
   return false;
 }
@@ -1374,8 +1387,12 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
     }
     // idea-3401: an untyped reviewer FAIL (`VERDICT: FAIL 4/3/0`, no target) carries the same UNTYPED_FAIL_TAG as
     // digestVerdictText, so untypedFailLine (watch/display only) reads FAIL from the digest. Still NO-VERDICT for the gate.
+    // idea-3556: a self-contradicting PASS is named CONTRADICTORY_PASS_TAG, matching digestVerdictText.
     const failLine = failureVerdictLine(raw);
-    if (failLine) return capDigestLine(`NO-VERDICT: ${UNTYPED_FAIL_TAG} ${failLine}`);
+    if (failLine) {
+      const tag = contradictoryPass(stripUnverifiedPrefix(failLine)) ? CONTRADICTORY_PASS_TAG : UNTYPED_FAIL_TAG;
+      return capDigestLine(`NO-VERDICT: ${tag} ${failLine}`);
+    }
     const firstRev = displayLines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? displayLines[0] ?? "no final message";
     return capDigestLine(`NO-VERDICT: ${firstRev}`);
   }

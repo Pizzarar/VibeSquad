@@ -629,6 +629,7 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   assert.ok(ux.notes.includes(UX_REVIEWER_NOTE_BODY));
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("Never edit source; write only docs/UX_REVIEW_<lane>_R<n>.md and its screenshots"));
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("PASS only if no critical or major finding is open"));
+  assert.ok(UX_REVIEWER_NOTE_BODY.includes("End the message with one typed line on its own: `PASS|FAIL H/M/L <full tip sha>`, counting critical as high."));
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("n counts per lane") && UX_REVIEWER_NOTE_BODY.includes("two lanes never pick the same file")); // idea-984
   assert.equal(new Set(DEFAULT_PACK_PROFILES.map((p) => p.id)).size, DEFAULT_PACK_PROFILES.length, "profile ids unique");
   assert.ok(LEAD_NOTE_BODY.includes("Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases"));
