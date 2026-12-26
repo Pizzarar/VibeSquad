@@ -330,7 +330,7 @@ function evidence(unit, repository, attest) {
   if (!labels["vs.review-branch"] || !hash(labels["vs.review-tip"]) || !hash(labels["vs.review-base"]) ||
       !/^[a-z0-9-]+(?:\+[a-z0-9-]+)*$/.test(labels["vs.review-writers"] ?? ""))
     reasons.push("missing-review-stamp");
-  if (REVIEW_RANGE_LABEL_KEYS.some(k => labels[k])) reasons.push("partial-review");
+  if (REVIEW_RANGE_LABEL_KEYS.some(k => labels[k]) || labels["vs.review-evidence"] === "delta") reasons.push("partial-review");
 
   const paths = [];
   const stakesSeen = new Set();

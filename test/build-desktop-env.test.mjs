@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
 import { TRACKED_ENTRIES } from "../server/sync-runtime.mjs";
 import {
+  desktopBuildPaths,
   displayBuildPath,
   formatCopiedInstallerLog,
   formatPinnedCaLog,
@@ -15,7 +16,9 @@ import {
   isMainModule,
   killTargetVibeSquadProcesses,
   listTargetVibeSquadPids,
+  resolveCargoTargetDir,
   selectTargetVibeSquadPids,
+  stageBuiltinSkills,
   stageRuntimeScripts,
 } from "../server/build-desktop.mjs";
 
@@ -313,5 +316,58 @@ describe("build-desktop.mjs runtime scripts staging (idea-3760)", () => {
     }
     const src = readFileSync(join(repoRoot, "server", "build-desktop.mjs"), "utf8");
     assert.match(src, /\bstageRuntimeScripts\(rootDir,\s*runtimeDir\)/);
+  });
+});
+
+describe("build-desktop.mjs CARGO_TARGET_DIR support (idea-3755)", () => {
+  test("resolveCargoTargetDir and desktopBuildPaths honor CARGO_TARGET_DIR (win32 case-insensitive, relative to src-tauri)", () => {
+    const winRoot = "C:\\Users\\tester\\vs-cache\\proj\\clone";
+    const winDefault = desktopBuildPaths(winRoot, {}, { platform: "win32" });
+    assert.equal(winDefault.targetDir, "C:\\Users\\tester\\vs-cache\\proj\\clone\\src-tauri\\target");
+    assert.equal(winDefault.appExe, "C:\\Users\\tester\\vs-cache\\proj\\clone\\src-tauri\\target\\release\\VibeSquad.exe");
+    assert.equal(winDefault.nsisDir, "C:\\Users\\tester\\vs-cache\\proj\\clone\\src-tauri\\target\\release\\bundle\\nsis");
+
+    const winCustom = desktopBuildPaths(winRoot, { cargo_target_dir: "C:\\Users\\tester\\vs-cache\\proj\\cargo-target" }, { platform: "win32" });
+    assert.equal(winCustom.targetDir, "C:\\Users\\tester\\vs-cache\\proj\\cargo-target");
+    assert.equal(winCustom.appExe, "C:\\Users\\tester\\vs-cache\\proj\\cargo-target\\release\\VibeSquad.exe");
+    assert.equal(winCustom.nsisDir, "C:\\Users\\tester\\vs-cache\\proj\\cargo-target\\release\\bundle\\nsis");
+
+    const posixRoot = "/home/tester/vs-cache/proj/clone";
+    assert.equal(resolveCargoTargetDir(posixRoot, { CARGO_TARGET_DIR: "/home/tester/shared-target" }, { platform: "linux" }), "/home/tester/shared-target");
+    assert.equal(resolveCargoTargetDir(posixRoot, { CARGO_TARGET_DIR: "custom-target" }, { platform: "linux" }), "/home/tester/vs-cache/proj/clone/src-tauri/custom-target");
+    assert.equal(resolveCargoTargetDir(posixRoot, { cargo_target_dir: "/ignored-on-posix" }, { platform: "linux" }), "/home/tester/vs-cache/proj/clone/src-tauri/target");
+    assert.equal(resolveCargoTargetDir(posixRoot, { CARGO_TARGET_DIR: "   " }, { platform: "linux" }), "/home/tester/vs-cache/proj/clone/src-tauri/target");
+  });
+
+  test("build-desktop.mjs derives targetDirs, appExe, and nsisDir from resolveCargoTargetDir / desktopBuildPaths", () => {
+    const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
+    assert.match(src, /const cargoTargetDir = resolveCargoTargetDir\(rootDir, baseEnv\);/);
+    assert.match(src, /const \{ appExe, nsisDir \} = desktopBuildPaths\(rootDir, env\);/);
+    assert.doesNotMatch(src, /join\(rootDir,\s*"src-tauri",\s*"target",\s*"release"/);
+  });
+});
+
+describe("build-desktop.mjs stageBuiltinSkills non-git / git-failure fallback (idea-3099)", () => {
+  test("falls back to confined .md files without throwing when .git exists but git ls-files fails", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "vs-skills-gitfail-"));
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warns.push(args.join(" "));
+    try {
+      const srcRoot = join(tmp, "src");
+      const destRuntime = join(tmp, "runtime");
+      mkdirSync(join(srcRoot, "docs", "skills"), { recursive: true });
+      writeFileSync(join(srcRoot, ".git"), "gitdir: /nonexistent/broken-gitdir\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "fallback.md"), "# Fallback\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "ignore.txt"), "not md\n");
+      const staged = stageBuiltinSkills(srcRoot, destRuntime);
+      assert.deepEqual(staged, ["fallback.md"]);
+      assert.equal(existsSync(join(destRuntime, "docs", "skills", "fallback.md")), true);
+      assert.equal(existsSync(join(destRuntime, "docs", "skills", "ignore.txt")), false);
+      assert.ok(warns.some((w) => /git ls-files failed/i.test(w)), `expected fallback warning, got: ${JSON.stringify(warns)}`);
+    } finally {
+      console.warn = origWarn;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

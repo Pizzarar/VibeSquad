@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { findBuiltApk } from "./android-apk-paths.mjs";
 import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
@@ -148,16 +148,30 @@ export function ensureAndroidTrustKotlin(mainActivityDir, src = TRUST_KOTLIN_SRC
  * `args = listOf("tauri", "android", "android-studio-script")` into the generated `BuildTask.kt`, which fails under Gradle
  * with MODULE_NOT_FOUND (`src-tauri/tauri`). Replaces the bare `"tauri"` arg with the resolved `tauri.js` path when
  * `executable` is a node binary. Idempotent: returns false when missing, not node, or already patched.
+ * Throws an actionable error if `BuildTask.kt` exists but no longer matches the expected Tauri CLI template.
  */
 export function ensureAndroidBuildTaskCli(buildTaskPath, tauriCliJs) {
   if (!existsSync(buildTaskPath) || !tauriCliJs) return false;
   const src = readFileSync(buildTaskPath, "utf8");
   const exeMatch = /val executable = """([^"]+)"""/.exec(src);
-  if (!exeMatch || !/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
-  const needle = 'val args = listOf("tauri", "android", "android-studio-script")';
-  if (!src.includes(needle)) return false;
+  if (!exeMatch) {
+    throw new Error(
+      `build-android: cannot patch ${buildTaskPath}: expected 'val executable = """..."""' in Tauri's generated BuildTask.kt. ` +
+        "Update ensureAndroidBuildTaskCli in server/build-android.mjs for this Tauri CLI version.",
+    );
+  }
+  if (!/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
   const cliArg = JSON.stringify(tauriCliJs).replace(/\$/g, "\\$");
-  writeFileSync(buildTaskPath, src.replace(needle, `val args = listOf(${cliArg}, "android", "android-studio-script")`), "utf8");
+  const patched = `val args = listOf(${cliArg}, "android", "android-studio-script")`;
+  if (src.includes(patched)) return false;
+  const needle = 'val args = listOf("tauri", "android", "android-studio-script")';
+  if (!src.includes(needle)) {
+    throw new Error(
+      `build-android: cannot patch ${buildTaskPath}: Tauri's generated BuildTask.kt uses executable=${exeMatch[1]} ` +
+        `but no longer matches expected ${needle}. Update ensureAndroidBuildTaskCli in server/build-android.mjs for this Tauri CLI version.`,
+    );
+  }
+  writeFileSync(buildTaskPath, src.replace(needle, patched), "utf8");
   return true;
 }
 
@@ -452,14 +466,15 @@ export function planBuild(argv = [], { rootDir = resolve(import.meta.dirname, ".
 }
 
 /** Windows symlink-failure recovery for a preview ABI: where the built .so goes and which Gradle task assembles it (debug flavor). */
-export function previewFallback(abi, rootDir) {
+export function previewFallback(abi, rootDir, { env = {}, platform = process.platform } = {}) {
   const f = {
     aarch64: { triple: ANDROID_TARGETS.aarch64, jni: "arm64-v8a", flavor: "Arm64" },
     x86_64: { triple: ANDROID_TARGETS.x86_64, jni: "x86_64", flavor: "X86_64" },
   }[abi];
   if (!f) throw new Error(`no preview fallback for ABI ${abi}`);
+  const [builtSo] = builtSoCandidates(rootDir, f.triple, env, { profile: "debug", platform });
   return {
-    builtSo: join(rootDir, "src-tauri", "target", f.triple, "debug", "libvibesquad_desktop_lib.so"),
+    builtSo,
     jniDir: join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs", f.jni),
     task: `assemble${f.flavor}Debug -x rustBuild${f.flavor}Debug`,
   };
@@ -822,7 +837,9 @@ function builtSoCandidates(rootDir, targetTriple, env = process.env, { profile =
   const targetDirKey = findEnvKey(env, "CARGO_TARGET_DIR", win);
   const customTarget = targetDirKey ? String(env[targetDirKey] ?? "").trim() : "";
   if (customTarget) {
-    const resolved = isAbsolute(customTarget) ? customTarget : resolve(rootDir, "src-tauri", customTarget);
+    const resolved = isAbsolute(customTarget) || (win && win32Path.isAbsolute(customTarget))
+      ? customTarget
+      : resolve(rootDir, "src-tauri", customTarget);
     candidates.unshift(join(resolved, targetTriple, profile, "libvibesquad_desktop_lib.so"));
   }
   return [...new Set(candidates)];
@@ -1064,11 +1081,12 @@ export function buildAndroidApk({
       try {
         runNode([...step.args, ...remap.cargoArgs], { env: remap.env });
       } catch (err) {
-        const fb = previewFallback(step.abi, rootDir);
-        if (platform !== "win32" || !existsSync(fb.builtSo)) throw err;
+        const fb = previewFallback(step.abi, rootDir, { env: androidEnv, platform });
+        const builtSo = builtSoCandidates(rootDir, ANDROID_TARGETS[step.abi], androidEnv, { profile: "debug", platform }).find((p) => existsSync(p));
+        if (platform !== "win32" || !builtSo) throw err;
         console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs and running Gradle (debug, ${step.abi})...`);
         mkdirSync(fb.jniDir, { recursive: true });
-        copyFileSync(fb.builtSo, join(fb.jniDir, "libvibesquad_desktop_lib.so"));
+        copyFileSync(builtSo, join(fb.jniDir, "libvibesquad_desktop_lib.so"));
         run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${fb.task}`], { cwd: genAndroidDir, env: gradleEnv });
       }
       const built = findDebugApk(rootDir);

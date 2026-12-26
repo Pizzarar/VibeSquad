@@ -112,6 +112,13 @@ describe("previewFallback", () => {
     assert.equal(x.builtSo, "/r/src-tauri/target/x86_64-linux-android/debug/libvibesquad_desktop_lib.so");
     assert.throws(() => previewFallback("arm", "/r"), /no preview fallback/);
   });
+
+  test("honors CARGO_TARGET_DIR when passed via opts.env (idea-3755)", () => {
+    const x = previewFallback("x86_64", "/r", { env: { CARGO_TARGET_DIR: "/shared-target" }, platform: "linux" });
+    assert.equal(x.builtSo, "/shared-target/x86_64-linux-android/debug/libvibesquad_desktop_lib.so");
+    const w = previewFallback("aarch64", "C:\\r", { env: { cargo_target_dir: "C:\\cache\\target" }, platform: "win32" });
+    assert.equal(w.builtSo, join("C:\\cache\\target", "aarch64-linux-android", "debug", "libvibesquad_desktop_lib.so"));
+  });
 });
 
 const apkRootOf = (root) => join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk");
@@ -221,6 +228,33 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     assert.equal(readSoPayload(res.apkPaths[0]), "gradle");
     assert.equal(existsSync(join(r, "dist-desktop")), false);
   });
+  test("Windows preview symlink fallback finds debug .so in CARGO_TARGET_DIR (idea-3755)", () => {
+    const r = fakeRoot("fd3-cargo-target");
+    const customTarget = join(work, "preview-cargo-target");
+    const out = join(OUT, "cc-cargo-target");
+    put(join(customTarget, "x86_64-linux-android", "debug", "libvibesquad_desktop_lib.so"), "so-from-cache");
+    const calls = [];
+    const exec = (cmd, args) => {
+      calls.push([cmd, args]);
+      if (args.includes("--target")) throw new Error("symlink");
+      if (cmd === "cmd.exe") put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"), makePreviewApk("x86_64", "gradle-cache"));
+    };
+    const fb = previewFallback("x86_64", r);
+    const res = buildAndroidApk({
+      rootDir: r,
+      exec,
+      preview: true,
+      target: "x86_64",
+      outDir: out,
+      scratchRoot,
+      env: { CARGO_TARGET_DIR: customTarget },
+      home: "C:\\Users\\faketestuser",
+      platform: "win32",
+    });
+    assert.equal(readFileSync(join(fb.jniDir, "libvibesquad_desktop_lib.so"), "utf8"), "so-from-cache");
+    assert.ok(calls.some(([c, a]) => c === "cmd.exe" && a[3].includes("assembleX86_64Debug")));
+    assert.equal(readSoPayload(res.apkPaths[0]), "gradle-cache");
+  });
   test("per-ABI stub dirs: the stale debug dir of every flavor is deleted before each ABI; release dirs survive", () => {
     const r = fakeRoot("fd5");
     const flavorOf = { x86_64: "x86_64", aarch64: "arm64" };
@@ -317,5 +351,24 @@ describe("ensureAndroidBuildTaskCli", () => {
     assert.equal(readFileSync(p2, "utf8"), sample("npx"));
 
     assert.equal(ensureAndroidBuildTaskCli(join(work, "missing", "BuildTask.kt"), "/repo/tauri.js"), false);
+  });
+
+  test("fails fast with an actionable error when Tauri changes BuildTask.kt format (idea-3744)", () => {
+    const pArgs = join(work, "bt-drift-args", "BuildTask.kt");
+    put(pArgs, [
+      `        val executable = """/usr/bin/node""";`,
+      `        val args = listOf("tauri", "android", "new-script-name");`,
+    ].join("\n"));
+    assert.throws(
+      () => ensureAndroidBuildTaskCli(pArgs, "/repo/node_modules/@tauri-apps/cli/tauri.js"),
+      /cannot patch .*BuildTask\.kt.*ensureAndroidBuildTaskCli/i,
+    );
+
+    const pExe = join(work, "bt-drift-exe", "BuildTask.kt");
+    put(pExe, `        val exe = "/usr/bin/node"\n        val args = listOf("tauri", "android", "android-studio-script")\n`);
+    assert.throws(
+      () => ensureAndroidBuildTaskCli(pExe, "/repo/node_modules/@tauri-apps/cli/tauri.js"),
+      /cannot patch .*BuildTask\.kt.*ensureAndroidBuildTaskCli/i,
+    );
   });
 });
