@@ -265,7 +265,7 @@ after(() => new Promise(resolve => srv.close(resolve)));
 const owner = { "x-vibesquad-token": getLocalToken() };
 async function call(method, path, body, headers = owner) {
   const res = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/conference/${path}`, {
-    method, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
+    method, headers: { connection: "close", ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
   });
   return { status: res.status, ...await res.json() };
 }
