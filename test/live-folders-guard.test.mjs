@@ -970,3 +970,48 @@ test("idea-3793 L3: autosweep remote phase reads the complete roster (fails clos
   assert.deepEqual([row?.action, row?.reason], ["kept", "live-cwd-unknown"]);
 });
 
+test("idea-3793 H1: trimUsedBy keeps idle finished workers so waking them later still protects the scratch folder", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const creatorId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-h1-trim-idle", agentId: creatorId });
+
+  // One worker idle for 10h (> 6h sweep idle threshold) reuses the scratch dir.
+  const idleId = writeRunnerAgent(t, { cwd: elsewhere, status: "idle", ageMs: 10 * HOUR_MS });
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: idleId, now: NOW });
+
+  // 20 running holders reuse the scratch dir, then another reuse triggers trimUsedBy (> 20).
+  const runningIds = [];
+  for (let i = 0; i < 20; i++) {
+    const id = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+    runningIds.push(id);
+    createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: id, now: NOW });
+  }
+  const extraId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  runningIds.push(extraId);
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-h1-trim-idle", branch: "u-h1-trim-idle", repoRoot: repo, agentId: extraId, now: NOW });
+
+  const recPath = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-h1-trim-idle.json");
+  const rec = JSON.parse(readFileSync(recPath, "utf8"));
+  assert.ok(rec.usedBy.includes(idleId), `idle finished worker ${idleId} must not be dropped by trimUsedBy`);
+
+  // Archive the other running holders; the idle worker wakes up and becomes running again.
+  for (const id of runningIds) {
+    writeRunnerAgent(t, { id, cwd: elsewhere, status: "parked", archived: true, ageMs: 2 * DAY_MS });
+  }
+  writeRunnerAgent(t, { id: idleId, cwd: elsewhere, status: "running" });
+
+  // A scratch sweep must keep the folder because idleId is running again and still in usedBy.
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  const row = res.results.find((r) => r.unit === "u-h1-trim-idle");
+  assert.deepEqual([row?.action, row?.reason], ["kept", "live-creator"], `woken worker must still protect scratch folder: ${JSON.stringify(row)}`);
+  assert.equal(existsSync(sc.path), true);
+});
+

@@ -29,6 +29,7 @@ import {
   detectDefaultBranch,
   listRepoWorktrees,
   liveAgentCwds,
+  liveAgentIds,
   lockUnusedWorktree,
   mergedStatus,
   normPath,
@@ -1036,7 +1037,7 @@ function trimUsedBy(ids, { now = Date.now(), max = SCRATCH_USED_BY_MAX } = {}) {
   try {
     const home = runnerHome();
     if (!isForbiddenRealHome(home)) {
-      live = new Set(sweepLiveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+      live = new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
     }
   } catch {
     live = null;
