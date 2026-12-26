@@ -93,8 +93,11 @@ async function loadUseTryFrameHref(runtime) {
     export const useCallback = (...a) => rt.hooks.useCallback(...a);
     export const useMemo = (...a) => rt.hooks.useMemo(...a);
     export const useEffect = (...a) => rt.hooks.useEffect(...a);
+    export const useRef = (v) => ({ current: v });
   `;
   const relayStub = `export const isRelaySessionActive = () => Boolean(globalThis.__vsTryFrameRelay);`;
+  const bridgeStub = `export const createTryRelayBridge = () => ({ destroy: () => {}, getStats: () => ({}) });`;
+  const fetchStub = `export const createTryRelayFetch = () => async () => ({ status: 200, headers: {}, body: null });`;
   const vaultStub = `
     export const createIndexedDbTrySaveStore = () => ({ delete: async () => {} });
     export const createTrySaveHandler = () => ({ handleMessage: async () => {}, resetRateLimit: () => {} });
@@ -103,13 +106,17 @@ async function loadUseTryFrameHref(runtime) {
   globalThis.__vsTryFrameHookRuntime = runtime;
   globalThis.__vsTryFrameRelay = false;
 
-  const moduleCode = code.replace(/from "([^"]+)"/g, (_, specifier) => {
-    if (specifier === "react") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(reactStub))}`;
-    if (specifier === "./relayFetchShim") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(relayStub))}`;
-    if (specifier === "./trySaveVault") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(vaultStub))}`;
-    if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify(logicHref)}`;
-    return `from ${JSON.stringify(import.meta.resolve(specifier))}`;
-  });
+  const moduleCode = code
+    .replace(/^\s*import\s+["']\.\/tryFrameStage\.css["'];?\s*$/m, "")
+    .replace(/from "([^"]+)"/g, (_, specifier) => {
+      if (specifier === "react") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(reactStub))}`;
+      if (specifier === "./relayFetchShim") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(relayStub))}`;
+      if (specifier === "./tryRelayBridge") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(bridgeStub))}`;
+      if (specifier === "./tryRelayFetch") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(fetchStub))}`;
+      if (specifier === "./trySaveVault") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent(vaultStub))}`;
+      if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify(logicHref)}`;
+      return `from ${JSON.stringify(import.meta.resolve(specifier))}`;
+    });
   const mod = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}#${Math.random()}`);
   return mod.useTryFrameHref;
 }
@@ -263,4 +270,35 @@ test("useTryFrameHref keeps playing href mounted past expiry, refreshes on refre
   out = render();
   assert.equal(out.href, "/__vibesquad/try-frame/tok-4/");
   assert.equal(out.pending, false);
+
+  // 7. In relay mode, mints a try-frame link and never falls back to loopback on error.
+  globalThis.__vsTryFrameRelay = true;
+  now += ttlMs;
+  queue.push(() => Response.json({
+    ok: true,
+    url: "/__vibesquad/try-frame/tok-relay/",
+    expiresAt: new Date(now + ttlMs).toISOString(),
+  }));
+  props = { enabled: true, refreshKey: 5 };
+  out = render();
+  assert.equal(out.pending, true);
+  assert.equal(out.relay, true);
+  await settle();
+  out = render();
+  assert.equal(out.href, "/__vibesquad/try-frame/tok-relay/");
+  assert.equal(out.pending, false);
+  assert.equal(out.relay, true);
+  assert.equal(out.expiresAt, now + ttlMs);
+
+  now += ttlMs;
+  globalThis.window = { location: { hostname: "127.0.0.1" } };
+  queue.push(() => new Response(null, { status: 502 }));
+  props = { enabled: true, refreshKey: 6 };
+  out = render();
+  assert.equal(out.pending, true);
+  await settle();
+  out = render();
+  assert.equal(out.href, null);
+  assert.equal(out.pending, false);
+  assert.equal(out.relay, true);
 });

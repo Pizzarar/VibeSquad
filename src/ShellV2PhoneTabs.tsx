@@ -7,7 +7,7 @@ import { isPhoneBackPop } from "./phoneBack";
 import { fetchReturnDigest, type ReturnDigest, type ReturnPlayable, type ReturnProject } from "./returnDigest";
 import { railInitials } from "./shellV2RailInitials";
 import {
-  buildKeepRef, fetchTryOptions, keepTry, startTryOption, stopTryOption, TRY_RELAY_UNAVAILABLE_MESSAGE,
+  buildKeepRef, fetchTryOptions, keepTry, startTryOption, stopTryOption,
   type TryBuild, type TryOption,
 } from "./shellV2TryMonitorLogic";
 import { TrySandboxedFrame, useTryFrameHref, useTrySaveVault } from "./TryFrameStage";
@@ -939,20 +939,21 @@ export function ShellV2PhoneTry({
             ? <div className="phone-try-elsewhere" role="alert">
                 <p>This link can't be opened here.</p>
               </div>
-            : openFrameTarget.relay
-              ? <div className="phone-try-elsewhere" role="status">
-                  <p>{TRY_RELAY_UNAVAILABLE_MESSAGE}</p>
-                </div>
-              : openFrameTarget.pending
+            : openFrameTarget.pending
                 ? <div className="phone-try-elsewhere" role="status">
                     <p>Opening build…</p>
                   </div>
                 : openFrameTarget.href
-                  ? <TrySandboxedFrame frameRef={viewerFrameRef} key={`${openKey}:${frameVisit}`} src={openFrameTarget.href} title={openLabel} />
-                  : <div className="phone-try-elsewhere" role="status">
-                      <p>This build opens only on the computer that runs VibeSquad.</p>
-                      <a className="mock-b2" href={openSafeHref} target="_blank" rel="noopener noreferrer">Open link</a>
-                    </div>}
+                  ? <TrySandboxedFrame frameRef={viewerFrameRef} key={`${openKey}:${frameVisit}`} src={openFrameTarget.href} title={openLabel} expiresAt={openFrameTarget.expiresAt} onRetry={openFrameTarget.retry} />
+                  : openFrameTarget.relay
+                    ? <div className="phone-try-elsewhere" role="status">
+                        <p>Couldn't open this build over the relay. Check your connection and try again.</p>
+                        <button type="button" className="mock-b2" onClick={openFrameTarget.retry}>Try again</button>
+                      </div>
+                    : <div className="phone-try-elsewhere" role="status">
+                        <p>This build opens only on the computer that runs VibeSquad.</p>
+                        <a className="mock-b2" href={openSafeHref} target="_blank" rel="noopener noreferrer">Open link</a>
+                      </div>}
         </div>
         <div className="phone-try-viewer-footer">
           {renderVerdictControls(openItem, "viewer")}
