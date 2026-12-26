@@ -123,97 +123,182 @@ export function scrubSample(text) {
   return trimSample(redactSample(text));
 }
 
+export function createCommsCollector({ includeOutputs = false, includePreferenceContext = false, compactEvidence = false } = {}) {
+  const inputs = [];
+  const evidence = [];
+  const evidenceGroups = compactEvidence ? new Map() : null;
+  const versions = [];
+  const roles = new Map();
+  const identities = new Map();
+  return {
+    addRun(run, extra, window) {
+      const identity = {
+        squad: run.labels.team || run.team || UNKNOWN,
+        lane: run.labels.lane || run.lane || UNKNOWN,
+        role: run.labels.role || run.role || UNKNOWN,
+        agent: run.id,
+      };
+      roles.set(run.id, identity.role);
+      if (includeOutputs) identities.set(run.id, identity);
+      const evTimes = compactEvidence ? (() => {
+        const k = JSON.stringify([identity.squad, identity.lane]);
+        let g = evidenceGroups.get(k);
+        if (!g) { g = { squad: identity.squad, lane: identity.lane, times: [] }; evidenceGroups.set(k, g); }
+        return g.times;
+      })() : null;
+      const pushEvidence = (ts) => { if (evTimes) evTimes.push(ts); else evidence.push({ ...identity, ts }); };
+      const own = run.inputs.filter(actualOwnerInput);
+      const hasOwnInWindow = own.some((e) => inWindow(tsOf(e.ts), window));
+      if (!hasOwnInWindow && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) return;
+      // Fast path: when a run has no owner inputs in the window, we only extract evidence and versionId
+      // (skipping sorting and cloning millions of output events, and keeping only the 80-char overlap tail).
+      if (!hasOwnInWindow) {
+        let tail = '';
+        let continuingReply = false;
+        let prevTs = -Infinity;
+        let needSort = false;
+        for (const e of extra) {
+          const ts = typeof e.ts === 'number' ? e.ts : tsOf(e.ts);
+          if (!Number.isFinite(ts)) continue;
+          if (ts < prevTs) { needSort = true; break; }
+          prevTs = ts;
+        }
+        const seq = needSort ? extra.slice().sort((a, b) => byTime({ ts: tsOf(a.ts) }, { ts: tsOf(b.ts) }) || (a.seq ?? 0) - (b.seq ?? 0)) : extra;
+        // Track input timestamps so splitEvidence never bridges across a non-owner input.
+        const inputTs = !includeOutputs && run.inputs.length
+          ? run.inputs.map((e) => (typeof e.ts === 'number' ? e.ts : tsOf(e.ts))).filter(Number.isFinite).sort((a, b) => a - b)
+          : null;
+        let inIdx = 0;
+        for (const e of seq) {
+          if (!includeOutputs && (e.type === 'tool_call' || e.type === 'turn_done' || e.type === 'tool')) continue;
+          const ts = typeof e.ts === 'number' ? e.ts : tsOf(e.ts);
+          if (!Number.isFinite(ts) || ts >= window.until) continue;
+          if (inputTs) {
+            while (inIdx < inputTs.length && inputTs[inIdx] <= ts) {
+              continuingReply = false;
+              tail = '';
+              inIdx++;
+            }
+          }
+          if (e.type === 'output' && typeof e.text === 'string' && e.text && !isSystemNotice(e.text)) {
+            const isEvidence = includeOutputs ? ts >= window.since - 120 * MINUTE
+              : inWindow(ts, window) && (reportText(e.text) || (tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80))));
+            if (isEvidence) pushEvidence(ts);
+            if (!includeOutputs) {
+              tail = (continuingReply ? tail + e.text : e.text).slice(-80);
+              continuingReply = true;
+            }
+          }
+          if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts, versionId: e.versionId });
+        }
+        return;
+      }
+      const events = [];
+      for (const e of run.inputs) {
+        const ts = typeof e.ts === 'number' ? e.ts : tsOf(e.ts);
+        if (Number.isFinite(ts) && ts < window.until) events.push(typeof e.ts === 'number' ? e : { ...e, ts });
+      }
+      for (const e of extra) {
+        if (!includeOutputs && (e.type === 'tool_call' || e.type === 'turn_done' || e.type === 'tool')) continue;
+        const ts = typeof e.ts === 'number' ? e.ts : tsOf(e.ts);
+        if (Number.isFinite(ts) && ts < window.until) events.push(typeof e.ts === 'number' ? e : { ...e, ts });
+      }
+      events.sort((a, b) => byTime(a, b) || (a.seq ?? 0) - (b.seq ?? 0));
+      let provider = UNKNOWN;
+      let model = UNKNOWN;
+      let prev = null;
+      let continuingReply = false;
+      let priorQuestion = '';
+      let lastInputTs = -Infinity;
+      let nextReply;
+      let preferenceReply;
+      for (const e of events) {
+        if (!includeOutputs && (e.type === 'tool_call' || e.type === 'turn_done' || e.type === 'tool')) continue;
+        if (['created', 'session', 'model'].includes(e.type)) {
+          provider = e.provider || e.meta?.provider || provider;
+          model = e.model || e.meta?.model || model;
+        }
+        if (e.type === 'turn_done') nextReply = undefined;
+        if (nextReply && ((e.type === 'tool' && e.phase === 'call') || e.type === 'tool_call')) {
+          nextReply.calls.push(e);
+        }
+        if (e.type === 'output' && typeof e.text === 'string' && e.text && !isSystemNotice(e.text)) {
+          if (nextReply) nextReply.text += e.text;
+          const prefix = continuingReply ? prev.text : '';
+          const tail = prefix.slice(-80);
+          prev = { ts: e.ts, text: prefix + e.text };
+          continuingReply = true;
+          if (includePreferenceContext) preferenceReply = prev;
+          const splitEvidence = tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80));
+          const isEvidence = includeOutputs ? e.ts >= window.since - 120 * MINUTE
+            : inWindow(e.ts, window) && (reportText(e.text) || splitEvidence);
+          if (isEvidence) pushEvidence(e.ts);
+        }
+        if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
+        if (e.type !== 'input') continue;
+        continuingReply = false;
+        nextReply = undefined;
+        if (!actualOwnerInput(e)) {
+          priorQuestion = '';
+          continue;
+        }
+        const question = /\?\s*$/.test(e.text) ? normalize(e.text) : '';
+        if (inWindow(e.ts, window)) {
+          const context = {
+            ts: e.ts,
+            prevAgentText: prev?.text,
+            prevAgentTs: prev?.ts ?? e.ts - 31 * MINUTE,
+            prevHadOptions: prev ? detectPriorOptions(prev.text) : undefined,
+          };
+          let result = classifyComms(e.text, context);
+          // A verbatim question after an intervening declarative reply is the
+          // available proxy for a repeated question that received an answer.
+          if (result.bucket === 'other' && result.sub === null && question && question === priorQuestion && prev
+            && prev.ts >= lastInputTs && e.ts - prev.ts <= 30 * MINUTE && !/\?\s*$/.test(prev.text)) {
+            result = classifyComms(e.text, { ...context, prevAgentAnsweredSame: true });
+          }
+          if (includeOutputs) nextReply = { text: '', calls: [] };
+          inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
+            text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result,
+            ...(preferenceReply && { preferenceReply }), ...(nextReply && { nextReply }) });
+        }
+        preferenceReply = undefined;
+        priorQuestion = question;
+        lastInputTs = e.ts;
+      }
+    },
+    finish() {
+      return {
+        inputs: inputs.sort(byTime),
+        evidence,
+        ...(evidenceGroups && { evidenceGroups: [...evidenceGroups.values()] }),
+        versions,
+        roles,
+        identities,
+      };
+    },
+  };
+}
+
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
 export function readComms(dir, window, {
   includeOutputs = false, includePreferenceContext = false, runs = fs.existsSync(dir) ? loadRuns(dir) : [],
 } = {}) {
-  const inputs = [];
-  const evidence = [];
-  const versions = [];
-  const roles = new Map();
-  const identities = new Map();
+  const collector = createCommsCollector({ includeOutputs, includePreferenceContext });
+  const eventPattern = includeOutputs
+    ? /"type"\s*:\s*"(?:created|output|session|model|tool_call|turn_done)"|"versionId"\s*:/
+    : /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/;
   for (const run of runs) {
-    const identity = {
-      squad: run.labels.team || run.team || UNKNOWN,
-      lane: run.labels.lane || run.lane || UNKNOWN,
-      role: run.labels.role || run.role || UNKNOWN,
-      agent: run.id,
-    };
-    roles.set(run.id, identity.role);
-    if (includeOutputs) identities.set(run.id, identity);
     const own = run.inputs.filter(actualOwnerInput);
-    if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) continue;
-    const eventPattern = includeOutputs
-      ? /"type"\s*:\s*"(?:created|output|session|model|tool_call|turn_done)"|"versionId"\s*:/
-      : /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/;
+    if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) {
+      collector.addRun(run, [], window);
+      continue;
+    }
     const extra = [...jsonLines(path.join(dir, run.id + '.jsonl'),
       (line) => eventPattern.test(line) || (includeOutputs && /"type"\s*:\s*"tool"/.test(line) && /"phase"\s*:\s*"call"/.test(line)))].filter((e) => e.type !== 'input');
-    const events = [...run.inputs, ...extra].map((e) => ({ ...e, ts: tsOf(e.ts) }))
-      .filter((e) => Number.isFinite(e.ts) && e.ts < window.until)
-      .sort((a, b) => byTime(a, b) || (a.seq ?? 0) - (b.seq ?? 0));
-    let provider = UNKNOWN;
-    let model = UNKNOWN;
-    let prev = null;
-    let continuingReply = false;
-    let priorQuestion = '';
-    let lastInputTs = -Infinity;
-    let nextReply;
-    let preferenceReply;
-    for (const e of events) {
-      if (['created', 'session', 'model'].includes(e.type)) {
-        provider = e.provider || e.meta?.provider || provider;
-        model = e.model || e.meta?.model || model;
-      }
-      if (e.type === 'turn_done') nextReply = undefined;
-      if (nextReply && ((e.type === 'tool' && e.phase === 'call') || e.type === 'tool_call')) {
-        nextReply.calls.push(e);
-      }
-      if (e.type === 'output' && typeof e.text === 'string' && e.text && !isSystemNotice(e.text)) {
-        if (nextReply) nextReply.text += e.text;
-        const prefix = continuingReply ? prev.text : '';
-        const tail = prefix.slice(-80);
-        prev = { ts: e.ts, text: prefix + e.text };
-        continuingReply = true;
-        if (includePreferenceContext) preferenceReply = prev;
-        const splitEvidence = tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80));
-        const isEvidence = includeOutputs ? e.ts >= window.since - 120 * MINUTE
-          : inWindow(e.ts, window) && (reportText(e.text) || splitEvidence);
-        if (isEvidence) evidence.push({ ...identity, ts: e.ts });
-      }
-      if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
-      if (e.type !== 'input') continue;
-      continuingReply = false;
-      nextReply = undefined;
-      if (!actualOwnerInput(e)) {
-        priorQuestion = '';
-        continue;
-      }
-      const question = /\?\s*$/.test(e.text) ? normalize(e.text) : '';
-      if (inWindow(e.ts, window)) {
-        const context = {
-          ts: e.ts,
-          prevAgentText: prev?.text,
-          prevAgentTs: prev?.ts ?? e.ts - 31 * MINUTE,
-          prevHadOptions: prev ? detectPriorOptions(prev.text) : undefined,
-        };
-        let result = classifyComms(e.text, context);
-        // A verbatim question after an intervening declarative reply is the
-        // available proxy for a repeated question that received an answer.
-        if (result.bucket === 'other' && result.sub === null && question && question === priorQuestion && prev
-          && prev.ts >= lastInputTs && e.ts - prev.ts <= 30 * MINUTE && !/\?\s*$/.test(prev.text)) {
-          result = classifyComms(e.text, { ...context, prevAgentAnsweredSame: true });
-        }
-        if (includeOutputs) nextReply = { text: '', calls: [] };
-        inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
-          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result,
-          ...(preferenceReply && { preferenceReply }), ...(nextReply && { nextReply }) });
-      }
-      preferenceReply = undefined;
-      priorQuestion = question;
-      lastInputTs = e.ts;
-    }
+    collector.addRun(run, extra, window);
   }
-  return { inputs: inputs.sort(byTime), evidence, versions, roles, identities };
+  return collector.finish();
 }
 
 export function summarizeTimings(samples) {
@@ -437,12 +522,12 @@ function uniqueVersions(events) {
 
 export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
   since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, cachedOnly = false, backfill = false,
-  deadline, maxBudgetUsd, reviewRun, runs,
+  deadline, maxBudgetUsd, reviewRun, runs, logs, comms,
   labelerFn = createCommsLabeler({ home, noLlm: noLlm || cachedOnly, useCacheWithoutModel: cachedOnly,
     backfill, deadline, maxBudgetUsd, reviewRun }) } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
-  const logs = readLogs(home);
-  const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window, { runs });
+  logs ??= readLogs(home);
+  const { inputs: rawInputs, evidence, versions, roles } = comms ?? readComms(path.join(home, 'runner', 'agents'), window, { runs });
   const labels = await labelComms(rawInputs, labelerFn);
   const inputs = rawInputs.map(({ text, prevAgentText, regex, ...input }, i) => {
     const { bucket, sub } = labels[i];

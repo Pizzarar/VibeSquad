@@ -252,19 +252,31 @@ export const FIX_WINDOW_MS = 24 * 3600 * 1000;
 export const isReviewer = (profile, firstInput) => /review/i.test(profile || '') || /ROLE:\s*review|^Review|read-only/i.test((firstInput || '').slice(0, 200));
 export function unitOf(text) { const m = (text || '').match(/\b(unit-[a-z0-9][a-z0-9-]*)/); return m ? m[1] : null; }
 
+const FAST_LOAD_RUN_TYPE_RE = /"type"\s*:\s*"(?:created|output|status|usage|input)"/;
+const FAST_TS_RE = /"ts"\s*:\s*(\d+(?:\.\d+)?)/;
+
+export function applyRunEvent(run, e) {
+  if (e.type === 'created') { run.ts = e.ts; run.cwd = e.cwd || ''; Object.assign(run, { role: e.meta?.role, lane: e.meta?.lane, team: e.meta?.team, profile: e.meta?.profile, title: e.meta?.title, labels: e.meta?.labels || {} }); }
+  else if (e.type === 'output') run.outputs++;
+  else if (e.type === 'status') { run.lastStatus = e.status || e.state || run.lastStatus; run.endTs = e.ts; }
+  else if (e.type === 'usage') run.maxCtx = Math.max(run.maxCtx, e.contextTokens || 0);
+  else if (e.type === 'input') run.inputs.push(e);
+  if (e.ts) run.endTs = Math.max(run.endTs || 0, e.ts);
+}
+
 export function loadRuns(dir) {
   const runs = [];
   for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
     const run = { id: f.replace(/\.jsonl$/, ''), outputs: 0, maxCtx: 0, inputs: [] };
     for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
       if (!line) continue;
+      if (!FAST_LOAD_RUN_TYPE_RE.test(line)) {
+        const tm = FAST_TS_RE.exec(line);
+        if (tm) run.endTs = Math.max(run.endTs || 0, Number(tm[1]));
+        continue;
+      }
       let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e.type === 'created') { run.ts = e.ts; run.cwd = e.cwd || ''; Object.assign(run, { role: e.meta?.role, lane: e.meta?.lane, team: e.meta?.team, profile: e.meta?.profile, title: e.meta?.title, labels: e.meta?.labels || {} }); }
-      else if (e.type === 'output') run.outputs++;
-      else if (e.type === 'status') { run.lastStatus = e.status || e.state || run.lastStatus; run.endTs = e.ts; }
-      else if (e.type === 'usage') run.maxCtx = Math.max(run.maxCtx, e.contextTokens || 0);
-      else if (e.type === 'input') run.inputs.push(e);
-      if (e.ts) run.endTs = Math.max(run.endTs || 0, e.ts);
+      applyRunEvent(run, e);
     }
     if (run.ts) runs.push(run);
   }
@@ -474,10 +486,10 @@ export const LEAN_ASK_PATTERNS = [
 export const BLOCKED_MARK = /\b403\b|only (answers|accepts)[^.]{0,50}(app|desktop) window|no archive command/i;
 export const BLOCKED_ASK = /\b(please|can you) (archive|close|triage|accept|reject)\b|\bneeds? your call\b/i;
 export const LEAN_SKIP = /\b(scope|public|publicly|push(ing)? to|money|budget|spend|paid|cost|delet\w*|remove all)\b|\$\d/i;
-export function leanAsk(text) {
+export function leanAsk(text, skipOffersFix = false) {
   if (typeof text !== 'string') return false;
   const t = text.trim();
-  if (t.length < 40 || offersFix(t)) return false;
+  if (t.length < 40 || (!skipOffersFix && offersFix(t))) return false;
   const tail = t.slice(-900), close = t.slice(-450).split(/\n\s*\n/).slice(-2).join('\n');
   if (RISKY_STEP.test(close) || LEAN_SKIP.test(close)) return false;
   const ask = LEAN_ASK_PATTERNS.some((p) => p.test(close));
@@ -514,41 +526,55 @@ export function lowDays(perDay) {
   return days.filter((d) => perDay[d] < med * 0.25);
 }
 
-// Headline total counts a repeated ask once per (lane, agent, normalized text, UTC day); `raw` keeps every hit.
-export function fixOfferBucket(dir, { since, until } = {}) {
+const FAST_FIX_OFFER_TYPE_RE = /"type"\s*:\s*"(?:created|output)"/;
+
+export function createFixOfferAccumulator({ since, until } = {}) {
   const r = { total: 0, raw: 0, collapsed: 0, topRepeater: null, leanAsks: 0, outputs: 0, perDay: {}, byLane: {}, byRole: {}, byLaneRole: {}, examples: [] };
   const seen = new Set(), rawByAgent = {}, repeatsByAgent = {};
-  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
-    let meta = {};
-    for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
-      if (!line) continue;
-      let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e.type === 'created') { meta = e.meta || {}; continue; }
-      if (e.type !== 'output' || typeof e.text !== 'string') continue;
-      if ((since !== undefined && e.ts < since) || (until !== undefined && e.ts > until)) continue;
+  return {
+    addOutput(agent, meta, e) {
+      if (e.type !== 'output' || typeof e.text !== 'string') return;
+      if ((since !== undefined && e.ts < since) || (until !== undefined && e.ts > until)) return;
       r.outputs++;
       const day = utcDay(e.ts);
       r.perDay[day] = (r.perDay[day] || 0) + 1;
-      const kind = offersFix(e.text) ? 'fix-offer' : leanAsk(e.text) ? 'lean-ask' : null;
-      if (!kind) continue;
+      const kind = offersFix(e.text) ? 'fix-offer' : leanAsk(e.text, true) ? 'lean-ask' : null;
+      if (!kind) return;
       const lane = meta.lane || '(none)', role = meta.role || '(none)', lr = `${lane}/${role}`;
-      const agent = f.replace(/\.jsonl$/, '');
       r.raw++;
       rawByAgent[agent] = (rawByAgent[agent] || 0) + 1;
       const key = `${lane}|${agent}|${day}|${normalizeAsk(e.text)}`;
-      if (seen.has(key)) { r.collapsed++; repeatsByAgent[agent] = (repeatsByAgent[agent] || 0) + 1; continue; }
+      if (seen.has(key)) { r.collapsed++; repeatsByAgent[agent] = (repeatsByAgent[agent] || 0) + 1; return; }
       seen.add(key);
       if (kind === 'lean-ask') r.leanAsks++;
       r.total++;
       r.byLane[lane] = (r.byLane[lane] || 0) + 1;
       r.byRole[role] = (r.byRole[role] || 0) + 1;
       r.byLaneRole[lr] = (r.byLaneRole[lr] || 0) + 1;
-      r.examples.push({ kind, run: f.replace(/\.jsonl$/, ''), lane, role, ts: e.ts, tail: e.text.trim().slice(-200) });
+      r.examples.push({ kind, run: agent, lane, role, ts: e.ts, tail: e.text.trim().slice(-200) });
+    },
+    finish() {
+      const top = Object.entries(repeatsByAgent).sort((a, b) => b[1] - a[1])[0];
+      if (top) r.topRepeater = { agent: top[0], repeats: top[1], raw: rawByAgent[top[0]] };
+      return r;
+    },
+  };
+}
+
+// Headline total counts a repeated ask once per (lane, agent, normalized text, UTC day); `raw` keeps every hit.
+export function fixOfferBucket(dir, { since, until } = {}) {
+  const acc = createFixOfferAccumulator({ since, until });
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
+    const agent = f.replace(/\.jsonl$/, '');
+    let meta = {};
+    for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
+      if (!line || !FAST_FIX_OFFER_TYPE_RE.test(line)) continue;
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      if (e.type === 'created') { meta = e.meta || {}; continue; }
+      acc.addOutput(agent, meta, e);
     }
   }
-  const top = Object.entries(repeatsByAgent).sort((a, b) => b[1] - a[1])[0];
-  if (top) r.topRepeater = { agent: top[0], repeats: top[1], raw: rawByAgent[top[0]] };
-  return r;
+  return acc.finish();
 }
 
 // ================= O7 bucket 6: unrouted ops =================

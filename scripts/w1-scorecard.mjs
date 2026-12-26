@@ -397,28 +397,57 @@ function readDeskHistory(logs, cards, until, teams, agents, ownerNames) {
   const agentIds = new Set(agents.map(({ id }) => id));
   const isOwner = (entry) => isOwnerYouEntry(entry, { ownerNames, agentIds });
   const grouped = groupBy(logs.filter((entry) => entry.ts < until &&
-    (isNeedsYouType(entry.type) || isOwner(entry) || entry.closes?.length)).sort(byTime), (entry) => entry.squad);
+    (isNeedsYouType(entry.type) || isOwner(entry) || entry.closes?.length)).sort(byTime)
+    .map((entry) => ({ ...entry, _deskEntry: { ...entry, ts: deskTimestamp(entry) } })), (entry) => entry.squad);
   function lowerBound(entries, time) {
     let start = 0;
     let end = entries.length;
     while (start < end) {
-      const mid = Math.floor((start + end) / 2);
+      const mid = (start + end) >>> 1;
       if (entries[mid].ts < time) start = mid + 1;
       else end = mid;
     }
     return start;
   }
-  const snapshots = (now) => openDecisions({
-    squads: [...grouped].map(([id, entries]) => ({
-      id, entries: entries.slice(lowerBound(entries, now - DECISIONS_LOOKBACK_MS), lowerBound(entries, now))
-        .map((entry) => ({ ...entry, ts: deskTimestamp(entry) })),
-    })),
-    agents: agents.flatMap(({ snapshots: states, ...current }) => {
-      if (now === until) return [current];
-      const state = states?.findLast(({ ts }) => ts < now);
-      return state ? [{ ...current, ...state }] : [{ ...current, labels: { ...current.labels, 'needs-you': '', [LEGACY_NEEDS_LABEL]: '' } }];
-    }), teams, now, ownerNames,
-  });
+  const squadEntries = [...grouped].map(([id, entries]) => ({
+    id,
+    entries,
+    deskEntries: entries.map((entry) => entry._deskEntry),
+  }));
+  // Keep every agent that has/had a needs-you label or is referenced by a grouped log entry (for owner/close checks in openDecisions).
+  const referencedAgentIds = new Set();
+  for (const { entries } of squadEntries) {
+    for (const e of entries) {
+      if (e.agent) referencedAgentIds.add(e.agent);
+      if (e.senderId) referencedAgentIds.add(e.senderId);
+      if (e.askerId) referencedAgentIds.add(e.askerId);
+    }
+  }
+  const deskRelevantAgents = agents.filter((agent) =>
+    agent.snapshots?.length || Boolean(needsYouValue(agent.labels ?? {})) || referencedAgentIds.has(agent.id));
+  const snapCache = new Map();
+  const snapshots = (now) => {
+    const cached = snapCache.get(now);
+    if (cached) return cached;
+    const res = openDecisions({
+      squads: squadEntries.map(({ id, entries, deskEntries }) => ({
+        id,
+        entries: deskEntries.slice(lowerBound(entries, now - DECISIONS_LOOKBACK_MS), lowerBound(entries, now)),
+      })),
+      agents: deskRelevantAgents.flatMap(({ snapshots: states, ...current }) => {
+        if (now === until) return [current];
+        let lo = 0, hi = (states?.length ?? 0) - 1, found = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (states[mid].ts < now) { found = mid; lo = mid + 1; }
+          else hi = mid - 1;
+        }
+        return found >= 0 ? [{ ...current, ...states[found] }] : [{ ...current, labels: { ...current.labels, 'needs-you': '', [LEGACY_NEEDS_LABEL]: '' } }];
+      }), teams, now, ownerNames,
+    });
+    snapCache.set(now, res);
+    return res;
+  };
   const logged = cards.map((card) => ({
     ...card, id: card.id ?? logItemId(card.squad, { ...card, ts: deskTimestamp(card) }),
   }));
@@ -673,7 +702,7 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
 
 /** Pure scorecard over normalized trust events, epoch-ms timestamps, and boot metric events. */
 export function computeW1Scorecard({
-  window, logs = [], inputs = [], evidence = [], cards = [], merges = [], bootEvents = readBootEvents(logs),
+  window, logs = [], inputs = [], evidence = [], evidenceGroups = null, cards = [], merges = [], bootEvents = readBootEvents(logs),
   resolveLane = (_squad, lane) => lane.toLowerCase(), isRoot = isRootLane, identities = new Map(),
   classifyAvoidableNeedsYou = () => false, needsYouLabels = new Map(), frictionSources = {},
   teams = [], deskAgents = [], ownerNames = ['you'], ownerTimelineInputs = inputs,
@@ -699,9 +728,29 @@ export function computeW1Scorecard({
   }
   ownerInputs.sort(byTime);
   const attributed = attributeInputs(ownerInputs, plans, { until: window.until, resolveLane, isRoot, identities });
-  const reports = groupBy([...evidence, ...orderedLogs.filter((entry) =>
-    !isSystemNotice(entry.text ?? '') && (['commit', 'report', 'output', 'done'].includes(entry.type) ||
-      (entry.type === 'decision' && REPORT_EVIDENCE.test(entry.text ?? ''))))].map(canonical).sort(byTime), laneKey);
+  // Collect report timestamps as plain numbers per canonical (squad, lane) so large output logs never allocate/sort millions of objects.
+  const reports = new Map();
+  const addReportTs = (key, ts) => {
+    let arr = reports.get(key);
+    if (!arr) { arr = []; reports.set(key, arr); }
+    arr.push(ts);
+  };
+  if (evidenceGroups) {
+    for (const g of evidenceGroups) {
+      const key = JSON.stringify([g.squad, resolveLane(g.squad, g.lane ?? '')]);
+      let arr = reports.get(key);
+      if (!arr) { arr = []; reports.set(key, arr); }
+      for (let i = 0; i < g.times.length; i++) arr.push(g.times[i]);
+    }
+  }
+  for (const e of evidence) addReportTs(laneKey(canonical(e)), e.ts);
+  for (const entry of orderedLogs) {
+    if (!isSystemNotice(entry.text ?? '') && (['commit', 'report', 'output', 'done'].includes(entry.type) ||
+      (entry.type === 'decision' && REPORT_EVIDENCE.test(entry.text ?? '')))) {
+      addReportTs(laneKey(entry), entry.ts);
+    }
+  }
+  for (const arr of reports.values()) arr.sort((a, b) => a - b);
   const mergeGroups = groupBy(merges.filter((row) => row.mergedAtMs < window.until)
     .map(canonical).sort((a, b) => a.mergedAtMs - b.mergedAtMs), (row) => row.squad);
   const stalls = groupBy([...groupBy(orderedLogs, (row) => row.squad)].flatMap(([squad, rows]) =>
@@ -714,8 +763,8 @@ export function computeW1Scorecard({
     const rescues = [];
     let steeringCount = 0;
     for (const input of rows) {
-      while (laneReports[reportIndex]?.ts <= input.ts) {
-        lastReport = Math.max(lastReport, laneReports[reportIndex++].ts);
+      while (laneReports[reportIndex] <= input.ts) {
+        lastReport = Math.max(lastReport, laneReports[reportIndex++]);
       }
       const { ts, bucket, sub, text = '', agentId } = input;
       const stalled = (stalls.get(lane) ?? []).some(({ stalledAt, unblockedAt }) =>
@@ -883,14 +932,89 @@ function readJsonLines(file, filter = () => true) {
   });
 }
 
-function readFrictionAgents(home, window) {
+export const FRICTION_EVENT_TYPES = new Set(['created', 'meta', 'archive', 'unarchive', 'cancel', 'exit', 'error', 'status', 'session', 'turn_done']);
+
+export function foldFrictionAgent(id, events, archivedInit, window) {
+  let lastOwnerBeforeWindow = -Infinity;
+  const created = events.find((event) => event.type === 'created');
+  if (!created || tsOf(created.ts) >= window.until) return { lastOwnerBeforeWindow };
+  const ts = tsOf(created.ts);
+  let meta = created.meta ?? {};
+  let archived = archivedInit;
+  let exited = false;
+  let status;
+  let hasSession = false;
+  let wasOnDesk = false;
+  let changedAt = ts;
+  const snapshots = [];
+  const agentSnapshot = (at) => {
+    const labels = { ...meta.labels };
+    for (const key of ['team', 'lane', 'role']) if (meta[key]) labels[key] = meta[key];
+    return { ts: at, labels, archived, updatedAt: changedAt,
+      resumable: status === 'lost' && hasSession && !exited, status: exited ? 'closed' : status };
+  };
+  let stoppedAt;
+  let completedTurns = 0;
+  let prevCost = 0;
+  const turnCosts = [];
+  for (const event of events.sort((a, b) => tsOf(a.ts) - tsOf(b.ts))) {
+    const at = tsOf(event.ts);
+    if (at >= window.until) continue;
+    if (event.type === 'input' && event.owner === true && at < window.since &&
+        typeof event.text === 'string' && event.text.trim() && !isSystemNotice(event.text)) {
+      lastOwnerBeforeWindow = Math.max(lastOwnerBeforeWindow, at);
+    }
+    if (event.type === 'meta') {
+      meta = { ...meta, ...event.patch, labels: { ...meta.labels, ...event.patch?.labels } };
+      if (event.patch?.labels && ('needs-you' in event.patch.labels || LEGACY_NEEDS_LABEL in event.patch.labels)) changedAt = at;
+    }
+    if (event.type === 'session' && event.sessionId) hasSession = true;
+    if (event.type === 'status') status = event.status ?? event.state;
+    if (event.type === 'archive' || event.type === 'unarchive') archived = event.type === 'archive';
+    if (event.type === 'exit') exited = true;
+    if (['archive', 'cancel', 'error'].includes(event.type) || event.aborted || event.stoppedReason ||
+        (event.type === 'status' && /^(?:cancelled|canceled|aborted|archived|error|failed)$/.test(status)) ||
+        (event.type === 'exit' && event.code)) stoppedAt ??= at;
+    if (event.type === 'turn_done') {
+      if (/^(?:cancelled|canceled|aborted|error.*)$/.test(event.stopReason)) stoppedAt ??= at;
+      else completedTurns++;
+      const cost = event.costUsd;
+      if (Number.isFinite(cost) && cost >= 0) {
+        const delta = cost >= prevCost ? cost - prevCost : cost;
+        prevCost = cost;
+        if (inWindow(at, window)) turnCosts.push({ ts: at, costUsd: delta });
+      }
+    }
+    const onDesk = Boolean(needsYouValue(meta.labels ?? {}));
+    if ((onDesk || wasOnDesk) && ['created', 'meta', 'archive', 'unarchive', 'exit', 'status', 'session'].includes(event.type)) {
+      snapshots.push(agentSnapshot(at));
+    }
+    wasOnDesk = onDesk;
+  }
+  const labels = meta.labels ?? {};
+  const lane = created.meta?.labels?.lane ?? created.meta?.lane ?? labels.lane ?? meta.lane;
+  const squad = created.meta?.labels?.team ?? created.meta?.team ?? labels.team ?? meta.team;
+  const plan = labels.plan ?? labels['vs.plan'] ?? created.meta?.plan ?? meta.plan ?? labels.job?.match(PLAN_PATH)?.[0];
+  const explore = /\b(?:conference(?:-room)?|research)\b/i.test([lane, labels.role, labels.job, meta.role, meta.profile].join(' '));
+  // Keep the spawn-time plan association if a live agent's labels have since moved.
+  const agent = { id, ts, squad, lane, plan: created.meta?.labels?.plan ?? created.meta?.labels?.['vs.plan'] ?? plan,
+    explore, turnCosts, stoppedAt, completedTurns };
+  const current = agentSnapshot(window.until);
+  const deskAgent = (snapshots.length || ['lead', 'brainstorm', 'former-lead', 'former-brainstorm'].includes(current.labels.role))
+    ? { id, ...current, cwd: meta.cwd ?? created.cwd, snapshots }
+    : null;
+  return { agent, deskAgent, lastOwnerBeforeWindow };
+}
+
+export function readFrictionAgents(home, window, { archivedOnly = false, skipFiles = null } = {}) {
   const agents = [];
   const deskAgents = [];
   let lastOwnerBeforeWindow = -Infinity;
   const dir = path.join(home, 'runner', 'agents');
   const archivedDir = path.join(home, 'runner', 'agents-archive');
-  const seen = new Set();
-  for (const folder of [dir, archivedDir]) {
+  const seen = skipFiles ? new Set(skipFiles) : new Set();
+  const folders = archivedOnly ? [archivedDir] : [dir, archivedDir];
+  for (const folder of folders) {
     if (!fs.existsSync(folder)) continue;
     for (const file of fs.readdirSync(folder)) {
       if (!file.endsWith('.jsonl') || seen.has(file)) continue;
@@ -900,74 +1024,10 @@ function readFrictionAgents(home, window) {
       const events = readJsonLines(location, (line) =>
         /"type"\s*:\s*"(?:created|meta|archive|unarchive|cancel|exit|error|status|session|turn_done)"/.test(line) ||
         (/"type"\s*:\s*"input"/.test(line) && /"owner"\s*:\s*true/.test(line))) ?? [];
-      const created = events.find((event) => event.type === 'created');
-      if (!created || tsOf(created.ts) >= window.until) continue;
-      const ts = tsOf(created.ts);
-      let meta = created.meta ?? {};
-      let archived = folder === archivedDir;
-      let exited = false;
-      let status;
-      let hasSession = false;
-      let wasOnDesk = false;
-      let changedAt = ts;
-      const snapshots = [];
-      const agentSnapshot = (at) => {
-        const labels = { ...meta.labels };
-        for (const key of ['team', 'lane', 'role']) if (meta[key]) labels[key] = meta[key];
-        return { ts: at, labels, archived, updatedAt: changedAt,
-          resumable: status === 'lost' && hasSession && !exited, status: exited ? 'closed' : status };
-      };
-      let stoppedAt;
-      let completedTurns = 0;
-      let prevCost = 0;
-      const turnCosts = [];
-      for (const event of events.sort((a, b) => tsOf(a.ts) - tsOf(b.ts))) {
-        const at = tsOf(event.ts);
-        if (at >= window.until) continue;
-        if (event.type === 'input' && event.owner === true && at < window.since &&
-            typeof event.text === 'string' && event.text.trim() && !isSystemNotice(event.text)) {
-          lastOwnerBeforeWindow = Math.max(lastOwnerBeforeWindow, at);
-        }
-        if (event.type === 'meta') {
-          meta = { ...meta, ...event.patch, labels: { ...meta.labels, ...event.patch?.labels } };
-          if (event.patch?.labels && ('needs-you' in event.patch.labels || LEGACY_NEEDS_LABEL in event.patch.labels)) changedAt = at;
-        }
-        if (event.type === 'session' && event.sessionId) hasSession = true;
-        if (event.type === 'status') status = event.status ?? event.state;
-        if (event.type === 'archive' || event.type === 'unarchive') archived = event.type === 'archive';
-        if (event.type === 'exit') exited = true;
-        if (['archive', 'cancel', 'error'].includes(event.type) || event.aborted || event.stoppedReason ||
-            (event.type === 'status' && /^(?:cancelled|canceled|aborted|archived|error|failed)$/.test(status)) ||
-            (event.type === 'exit' && event.code)) stoppedAt ??= at;
-        if (event.type === 'turn_done') {
-          if (/^(?:cancelled|canceled|aborted|error.*)$/.test(event.stopReason)) stoppedAt ??= at;
-          else completedTurns++;
-          const cost = event.costUsd;
-          if (Number.isFinite(cost) && cost >= 0) {
-            const delta = cost >= prevCost ? cost - prevCost : cost;
-            prevCost = cost;
-            if (inWindow(at, window)) turnCosts.push({ ts: at, costUsd: delta });
-          }
-        }
-        const onDesk = Boolean(needsYouValue(meta.labels ?? {}));
-        if ((onDesk || wasOnDesk) && ['created', 'meta', 'archive', 'unarchive', 'exit', 'status', 'session'].includes(event.type)) {
-          snapshots.push(agentSnapshot(at));
-        }
-        wasOnDesk = onDesk;
-      }
-      const labels = meta.labels ?? {};
-      const id = file.slice(0, -6);
-      const lane = created.meta?.labels?.lane ?? created.meta?.lane ?? labels.lane ?? meta.lane;
-      const squad = created.meta?.labels?.team ?? created.meta?.team ?? labels.team ?? meta.team;
-      const plan = labels.plan ?? labels['vs.plan'] ?? created.meta?.plan ?? meta.plan ?? labels.job?.match(PLAN_PATH)?.[0];
-      const explore = /\b(?:conference(?:-room)?|research)\b/i.test([lane, labels.role, labels.job, meta.role, meta.profile].join(' '));
-      // Keep the spawn-time plan association if a live agent's labels have since moved.
-      agents.push({ id, ts, squad, lane, plan: created.meta?.labels?.plan ?? created.meta?.labels?.['vs.plan'] ?? plan,
-        explore, turnCosts, stoppedAt, completedTurns });
-      const current = agentSnapshot(window.until);
-      if (snapshots.length || ['lead', 'brainstorm', 'former-lead', 'former-brainstorm'].includes(current.labels.role)) {
-        deskAgents.push({ id, ...current, cwd: meta.cwd ?? created.cwd, snapshots });
-      }
+      const res = foldFrictionAgent(file.slice(0, -6), events, folder === archivedDir, window);
+      if (res.lastOwnerBeforeWindow > lastOwnerBeforeWindow) lastOwnerBeforeWindow = res.lastOwnerBeforeWindow;
+      if (res.agent) agents.push(res.agent);
+      if (res.deskAgent) deskAgents.push(res.deskAgent);
     }
   }
   return { agents: fs.existsSync(dir) || fs.existsSync(archivedDir) ? agents : undefined, deskAgents, lastOwnerBeforeWindow };
@@ -994,14 +1054,15 @@ function countExploreGo(logs, inbox, rooms, window) {
 export async function auditW1Scorecard({
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
   since, until = Date.now() + 1, now = Date.now(), noLlm = false, cachedOnly = false, backfill = false, reviewRun, runs,
+  logs, comms, friction, fixOffers,
 } = {}) {
-  const logs = readLogs(home);
+  logs ??= readLogs(home);
   const bootEvents = readBootEvents([...logs, ...readGlobalBootLogs(home)]);
   const window = { since: since ?? -Infinity, until };
   const agentDir = path.join(home, 'runner', 'agents');
   const hasAgentDir = fs.existsSync(agentDir);
   runs ??= hasAgentDir ? loadRuns(agentDir) : [];
-  const { inputs: observedInputs, evidence, identities, roles } = readComms(agentDir,
+  const { inputs: observedInputs, evidence, evidenceGroups, identities, roles } = comms ?? readComms(agentDir,
     { ...window, since: since === undefined ? -Infinity : since - 60 * MINUTE }, { includeOutputs: true, runs });
   const inputs = observedInputs.filter(({ ts }) => inWindow(ts, window));
   window.since = since ?? Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, bootEvents.reduce((min, event) => Math.min(min, event.ts), now), until - 1);
@@ -1036,7 +1097,7 @@ export async function auditW1Scorecard({
   const settings = readJsonFileWithBom(path.join(home, 'settings.json'), { rewriteBom: false, recordWarning: false }).data;
   const ownerNames = ['you', settings?.userName].filter(Boolean);
   const inbox = readInboxCards(home, { rewriteBom: false });
-  const { agents, deskAgents, lastOwnerBeforeWindow } = readFrictionAgents(home, window);
+  const { agents, deskAgents, lastOwnerBeforeWindow } = friction ?? readFrictionAgents(home, window);
   const cards = decisionCards(logs, until);
   const desk = readDeskHistory(logs, cards, until, teams, deskAgents, ownerNames);
   const answeredIds = new Set(desk.decisions.filter(({ ts }) => inWindow(ts, window)).flatMap(({ decisionIds }) => decisionIds));
@@ -1063,7 +1124,7 @@ export async function auditW1Scorecard({
     agents,
     archives: readJsonLines(archiveFile),
     fixers: hasAgentDir ? fixerBucket(runs.filter((run) => inWindow(tsOf(run.ts), window)), mergeBranches) : undefined,
-    fixOffers: hasAgentDir ? fixOfferBucket(agentDir, { ...window, until: until - 1 }).total : undefined,
+    fixOffers: fixOffers ?? (hasAgentDir ? fixOfferBucket(agentDir, { ...window, until: until - 1 }).total : undefined),
     goCards: countExploreGo(logs, inbox, rooms, window),
     ship: shipTimings(logs, inbox, roles, window, new Map([...laneCodes.byTeam].flatMap(([squad, lanes]) =>
       [...lanes].map(([code, lane]) => [JSON.stringify([squad, code]), lane])))),
@@ -1071,7 +1132,7 @@ export async function auditW1Scorecard({
   };
   const scorecard = computeW1Scorecard({
     window, logs, bootEvents, identities, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
-    evidence, cards, merges, resolveLane, isRoot, needsYouLabels, frictionSources, teams, deskAgents, ownerNames, desk,
+    evidence, evidenceGroups, cards, merges, resolveLane, isRoot, needsYouLabels, frictionSources, teams, deskAgents, ownerNames, desk,
     ownerTimelineInputs: [
       ...(Number.isFinite(lastOwnerBeforeWindow) ? [{ ts: lastOwnerBeforeWindow }] : []),
       ...inputs.map((input, i) => ({ ...input, sub: labels[i].sub }))],
