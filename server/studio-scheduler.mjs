@@ -1302,7 +1302,7 @@ export async function mutate(op, input, opts, change, studio = false) {
     if (op === "dispatch" && pending.length) refuseDispatch("RELEASE_PENDING");
     // The owner scheduler API manages slots. Only its lane-scoped Desk writes
     // are fenced here, never WF1's internal checkpoint or allocation path.
-    if (opts.manageSlots && op !== "hold" && target.lane &&
+    if (opts.manageSlots && op !== "hold" && op !== "close" && target.lane &&
         laneControllerOf(project, target.lane, cfg) === "one-chat") {
       fail("Classic Desk is read-only for this lane except for holds", 409);
     }
@@ -1556,6 +1556,100 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
     emit(state, "retire", ts, w.project, w);
     return w;
   });
+}
+
+function workHasRunningAgent(w, state, agents) {
+  if (!w || w.state === "done") return false;
+  const { unit } = resolveWaveUnit(state, w);
+  if (unit?.spawnClaim?.workId === w.workId) return true;
+  const openAttempts = Array.isArray(w.dispatch?.attempts)
+    ? w.dispatch.attempts.filter(a => a?.agentId && !a.outcome)
+    : [];
+  if (Array.isArray(agents)) {
+    const openIds = new Set(openAttempts.map(a => a.agentId));
+    return agents.some(a => a && !a.archivedAt && (a.status === "running" || a.status === "queued") &&
+      (a.labels?.["vs.work-id"] === w.workId || openIds.has(a.id)));
+  }
+  return openAttempts.length > 0;
+}
+
+function applyWorkClose(state, w, ts, { reason, actor = "owner" }) {
+  if (w.state === "done") return false;
+  checkpoint(w, { actor, summary: `work closed (${reason})` }, ts);
+  w.state = "done";
+  w.closedAt = ts;
+  if (reason === "superseded") {
+    w.superseded = true;
+    w.supersededAt ??= ts;
+    w.supersededReason ??= reason;
+  }
+  const reasonCode = RETIRE_REASON_CODE_RE.exec(reason)?.[1] ?? null;
+  w.retired = { outcome: "retired", reason, ...(reasonCode ? { reasonCode } : {}), ts };
+  if (w.dispatch?.status === "needs-owner") w.dispatch.status = "retired";
+  if (Array.isArray(state.slots)) state.slots = state.slots.filter(id => id !== w.workId);
+  emit(state, "close", ts, w.project, w);
+  return true;
+}
+
+/**
+ * Owner-only (via API/CLI): closes a superseded or finished-needing-cleanup work row so it stops
+ * holding slots or showing up as needs-owner. Refuses rows with a running agent; closing twice is harmless.
+ */
+export async function closeWork(workId, { reason = "superseded", idempotencyKey } = {}, opts = {}) {
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  if (!cleanReason || cleanReason.length > 200) fail("invalid close reason");
+  let agents = null;
+  if (opts.backend && typeof opts.backend.listAgents === "function") {
+    try {
+      agents = await opts.backend.listAgents();
+    } catch (e) {
+      fail(`cannot verify running agents before closing work: ${e?.message ?? e}`, 503, "WORK_RUNNING_CHECK_FAILED");
+    }
+  }
+  return mutate("close", { workId, reason: cleanReason, ...(idempotencyKey != null ? { idempotencyKey } : {}) }, opts, (state, _cfg, ts) => {
+    const w = findWork(state, workId);
+    if (w.state === "done") return w;
+    if (workHasRunningAgent(w, state, agents)) {
+      fail("work has a running agent; stop or wait for it before closing", 409, "WORK_RUNNING");
+    }
+    applyWorkClose(state, w, ts, { reason: cleanReason, actor: "owner" });
+    return w;
+  });
+}
+
+export function assertWaveWorkNotRunning(state, wave, agents = null) {
+  if (!state || !wave) return;
+  const unitWorkIds = new Set((wave.units ?? []).map(u => u?.workId).filter(Boolean));
+  const prefix = `wave:${wave.wave}/`;
+  for (const w of Object.values(state.work ?? {})) {
+    if (!w || w.state === "done") continue;
+    const belongs = unitWorkIds.has(w.workId) ||
+      (same(w.project, wave.project) && typeof w.waveRef === "string" && w.waveRef.startsWith(prefix));
+    if (belongs && workHasRunningAgent(w, state, agents)) {
+      fail(`wave work ${w.workId} has a running agent; stop or wait for it before removing the wave`, 409, "WORK_RUNNING");
+    }
+  }
+}
+
+/**
+ * Retires every live (non-done) work row belonging to `wave` inside an active scheduler state transaction.
+ * Used by `removeWave` so removing a wave does not leave orphaned parked/needs-owner work rows behind.
+ */
+export function retireWaveWorkInState(state, wave, ts, { reason = "wave-removed", agents = null } = {}) {
+  if (!state || !wave) return [];
+  assertWaveWorkNotRunning(state, wave, agents);
+  const unitWorkIds = new Set((wave.units ?? []).map(u => u?.workId).filter(Boolean));
+  const prefix = `wave:${wave.wave}/`;
+  const matching = Object.values(state.work ?? {}).filter(w => {
+    if (!w || w.state === "done") return false;
+    if (unitWorkIds.has(w.workId)) return true;
+    return same(w.project, wave.project) && typeof w.waveRef === "string" && w.waveRef.startsWith(prefix);
+  });
+  const retiredIds = [];
+  for (const w of matching) {
+    if (applyWorkClose(state, w, ts, { reason, actor: "wave-loop" })) retiredIds.push(w.workId);
+  }
+  return retiredIds;
 }
 
 // Records Release Desk progress only. A hold or a correction cannot undo an

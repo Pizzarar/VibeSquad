@@ -13,9 +13,9 @@ import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, processStart, withFi
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { recordWorkSpend, requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, assertWaveStoreReady, assertWaveWorkPromise, checkWaveStoreReady, createWork, dispatchUnit,
+  assertRunId, assertWaveStoreReady, assertWaveWorkNotRunning, assertWaveWorkPromise, checkWaveStoreReady, createWork, dispatchUnit,
   getWaveMigrationStatus, getWork, listWork, mutateWave, mutateWaveUnitOk, ownerOkValid, privateTeamsFile, projectPause,
-  readSchedulerState, registryNames, resetWaveUnitEpoch, retireWork, retryPendingSpawnCancel, setControllerRun,
+  readSchedulerState, registryNames, resetWaveUnitEpoch, retireWaveWorkInState, retireWork, retryPendingSpawnCancel, setControllerRun,
   signWaveOwnerOk, storedRunId, teams, WAVE_OWNER_OK_REFUSAL,
 } from "./studio-scheduler.mjs";
 import { draftWavePromise } from "./proposals.mjs";
@@ -117,9 +117,9 @@ export function withWaveMutex(projectKey, fn) {
 
 function updateWaveState(project, op, opts, fn) {
   const key = keyOf(project);
-  return mutateWave(op, project, opts, state => {
+  return mutateWave(op, project, opts, (state, _cfg, ts) => {
     const cur = Object.hasOwn(state.waves, key) ? state.waves[key] : null;
-    const next = fn(cur, state);
+    const next = fn(cur, state, ts);
     if (next === null) delete state.waves[key];
     else state.waves[key] = next;
     return next;
@@ -515,8 +515,8 @@ async function withTickLock(project, opts, fn) {
 
 /**
  * Owner-only: removes the project's wave (finished or not). Closes the lane the wave opened first (restore/retire, as
- * at wave end), then moves the wave file aside to `<project>.removed-<ts>.json` (kept, never deleted). Work records and
- * branches are left as they are.
+ * at wave end), retires live work rows of the wave, then moves the wave file aside to `<project>.removed-<ts>.json`
+ * (kept, never deleted). Branches are left as they are.
  */
 export async function removeWave(project, opts = {}) {
   assertOwner("removing a wave", opts);
@@ -524,13 +524,23 @@ export async function removeWave(project, opts = {}) {
     assertWaveStoreReady(project, readSchedulerState(opts), opts);
     const wave = readWave(project, opts);
     if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
+    let agents = null;
+    if (opts.backend && typeof opts.backend.listAgents === "function") {
+      try { agents = await opts.backend.listAgents(); }
+      catch (e) { waveFail(`cannot verify running agents before removing wave: ${e?.message ?? e}`, "WORK_RUNNING_CHECK_FAILED", 503); }
+    }
+    assertWaveWorkNotRunning(readSchedulerState(opts), wave, agents);
     const closed = await closeWaveLane(project, "wave-removed", opts);
     const latest = readWave(project, opts) ?? wave;
     const kept = wavePath(project, opts).replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
     mkdirSync(dirname(kept), { recursive: true });
     writeFileAtomic(kept, JSON.stringify(latest, null, 2) + "\n");
-    await withWaveMutex(project, () => updateWaveState(project, "wave-remove", opts, () => null));
-    return { ok: true, project, wave: wave.wave, laneClosed: closed, kept };
+    let retiredWorkIds = [];
+    await withWaveMutex(project, () => updateWaveState(project, "wave-remove", opts, (cur, state, ts) => {
+      retiredWorkIds = retireWaveWorkInState(state, cur ?? latest, ts, { reason: "wave-removed", agents });
+      return null;
+    }));
+    return { ok: true, project, wave: wave.wave, laneClosed: closed, kept, retiredWorkIds };
   });
 }
 

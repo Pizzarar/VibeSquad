@@ -229,6 +229,11 @@ export function reconcileSlots(state, cfg, ts, opts, boundary = null, scope = nu
   const now = Date.parse(ts);
   for (const w of Object.values(state.work)) {
     if (!["active", "queued"].includes(w.state)) continue;
+    if (w.superseded === true) {
+      w.state = "parked";
+      w.parkedAt ??= ts;
+      continue;
+    }
     const outside = scope != null && !same(w.project, scope);
     if (outside && w.state === "active") {
       active.push(w);
@@ -443,6 +448,61 @@ export const recordWorkSpend = (id, input, opts) => changeWork("spend", id, inpu
 
 const allow = Object.freeze({ ok: true, allowed: true });
 const refuse = code => ({ ok: false, allowed: false, code });
+const isClosedWork = w => Boolean(w && (w.state === "done" || w.state === "parked" || w.superseded === true));
+const workHolder = w => ({
+  workId: w.workId,
+  title: String(w.title || w.nextAction || w.waveRef || w.lane || w.workId).trim(),
+  project: w.project,
+  lane: w.lane,
+  kind: w.kind,
+  state: w.state,
+});
+
+function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId }) {
+  const poolKind = kind ?? "deliver";
+  const sameKind = active.filter(a => a.kind === poolKind);
+  const projectHolders = poolKind === "deliver" ? sameKind.filter(a => same(a.project, team)) : [];
+  const capFull = !fits(active, { project: team, kind: poolKind }, config);
+  const blockedOwn = blocked && blocked.state !== "queued";
+  let holders = [];
+  let hint;
+  if (blockedOwn) {
+    holders = [workHolder(blocked)];
+    if (capFull) {
+      const raw = poolKind === "deliver" && projectHolders.length >= config.maxDeliverPerProject ? projectHolders : sameKind;
+      for (const h of raw) if (h.workId !== blocked.workId) holders.push(workHolder(h));
+    }
+    if (blocked.state === "held") {
+      hint = `resume with vs scheduler unhold ${blocked.project} --work-id ${blocked.workId} or close with vs scheduler work close ${blocked.workId} --reason superseded`;
+    } else if (blocked.state === "blocked") {
+      hint = `unblock with vs scheduler work unblock ${blocked.workId} or close with vs scheduler work close ${blocked.workId} --reason superseded`;
+    } else if (isClosedWork(blocked)) {
+      hint = `work ${blocked.workId} is ${blocked.state}; start a fresh work row or omit the closed workId`;
+    } else {
+      hint = `inspect with vs scheduler slots`;
+    }
+  } else if (capFull) {
+    const raw = poolKind === "deliver" && projectHolders.length >= config.maxDeliverPerProject ? projectHolders : sameKind;
+    holders = raw.map(workHolder);
+    const ids = holders.map(h => h.workId).join(", ");
+    hint = holders.length
+      ? `free slot by finishing, holding (vs scheduler hold ${holders[0].project} --work-id ${holders[0].workId}), or closing superseded work (vs scheduler work close ${holders[0].workId} --reason superseded); inspect with vs scheduler slots`
+      : `capacity ${poolKind} is 0; raise caps or inspect with vs scheduler slots`;
+    if (ids && holders.length > 1) hint = `free one of ${ids} via vs scheduler hold / vs scheduler work close --reason superseded; inspect with vs scheduler slots`;
+  } else if (blocked) {
+    holders = [workHolder(blocked)];
+    hint = `run vs scheduler allocate to grant a slot (or inspect with vs scheduler slots)`;
+  } else {
+    holders = (projectHolders.length ? projectHolders : sameKind).map(workHolder);
+    hint = workId
+      ? `work ${workId} is not active; run vs scheduler allocate or inspect with vs scheduler slots`
+      : `no active allocated work row for ${team}/${lane}; run vs scheduler allocate or inspect with vs scheduler slots`;
+  }
+  const detail = holders.length
+    ? `held by ${holders.map(h => `${h.workId} (${h.title}, ${h.state})`).join(", ")}; ${hint}`
+    : hint;
+  return { ok: false, allowed: false, code: "NO_STUDIO_SLOT", holders, hint, detail };
+}
 
 // Use the caller's registry seat, even when the requested work is in another lane.
 export function studioHubCaller(opts) {
@@ -617,7 +677,8 @@ export function checkStudioSpawnGate(opts = {}) {
     if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");
     if (!candidates.length) {
       // Unmanaged S1 lanes may still wake before the first allocation.
-      const blocked = all.find(matches);
+      // idea-2873/2977: finished, parked or superseded work rows never block a fresh spawn unless explicitly targeted by workId.
+      const blocked = workId ? all.find(matches) : all.find(w => !isClosedWork(w) && matches(w));
       // Before allocation, only a verified proposal can establish the kind
       // of unregistered work. TASKS and inbox items can identify work,
       // but cannot grant maintenance status unavailable to the spawn.
@@ -645,12 +706,16 @@ export function checkStudioSpawnGate(opts = {}) {
       }
       if (state.slots || workId || (promiseRef && !proposal) ||
           (blocked && !(role === "kick" && blocked.state === "queued")) ||
-          !fits(active, { project: team, kind: capacityKind }, config)) return refuse("NO_STUDIO_SLOT");
+          !fits(active, { project: team, kind: capacityKind }, config)) {
+        return refuseNoStudioSlot({ active, blocked, team, lane, kind: capacityKind, config, workId });
+      }
       return grant(undefined, authorizedPromise);
     }
     let code;
     for (const w of candidates) {
-      if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) return refuse("NO_STUDIO_SLOT");
+      if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) {
+        return refuseNoStudioSlot({ active: active.filter(a => a !== w), blocked: w.state !== "active" ? w : null, team, lane, kind: w.kind, config, workId: w.workId });
+      }
       const job = state.pending[w.project.toLowerCase()];
       if (job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId)) return refuse("RELEASE_PENDING");
       const decision = eligible(state, w, cfg, config, opts, { readOnly });

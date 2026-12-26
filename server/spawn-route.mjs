@@ -2,15 +2,23 @@ import { studioTierExceeded } from "./credit-guard.mjs";
 import { checkStudioSpawnGate, checkStudioSpawnGateLocked, promiseRefSupplied } from "./studio-allocator.mjs";
 export { studioHubCaller, promiseRefSupplied, WORK_ID_INFERRED_LABEL, WORK_ID_INFERRED_ENV } from "./studio-allocator.mjs";
 
-function refuseStudioSpawn(code) {
-  throw Object.assign(new Error("studio spawn refused: " + code), { code, spawnRefused: true, status: 409 });
+function refuseStudioSpawn(gate) {
+  const code = typeof gate === "string" ? gate : gate.code;
+  const detail = typeof gate === "object" && gate?.detail ? ` (${gate.detail})` : "";
+  throw Object.assign(new Error("studio spawn refused: " + code + detail), {
+    code,
+    spawnRefused: true,
+    status: 409,
+    ...(typeof gate === "object" && gate?.holders ? { holders: gate.holders } : {}),
+    ...(typeof gate === "object" && gate?.hint ? { hint: gate.hint } : {}),
+  });
 }
 
 function requireStudioGrant(opts) {
   // A caller-supplied idea label cannot exempt a worker launch. Idea
   // capture itself runs through brainstorm or the non-compute gate.
   const gate = checkStudioSpawnGate(opts.kind === "idea" ? { ...opts, kind: undefined } : opts);
-  if (!gate.allowed) refuseStudioSpawn(gate.code);
+  if (!gate.allowed) refuseStudioSpawn(gate);
   return gate;
 }
 
@@ -21,7 +29,7 @@ export function assertStudioSpawn(opts) {
 export async function assertStudioSpawnLocked(opts) {
   if (!opts?.dispatchAttempt && !opts?.workId) return assertStudioSpawn(opts);
   const gate = await checkStudioSpawnGateLocked(opts.kind === "idea" ? { ...opts, kind: undefined } : opts);
-  if (!gate.allowed) refuseStudioSpawn(gate.code);
+  if (!gate.allowed) refuseStudioSpawn(gate);
   return gate.workId;
 }
 
