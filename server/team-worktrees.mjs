@@ -297,7 +297,7 @@ export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSy
       } catch {}
       r.branch = branch || null;
     }
-    const guard = lockUnusedWorktree(path, { env });
+    const guard = lockUnusedWorktree(path, { env, explainArchiveHold: true });
     if (guard.reason) {
       r.reason = guard.reason;
       continue;
@@ -568,7 +568,7 @@ function nodeModulesRetryNote(cleanBranch, status) {
 function prepareManagedWorktreeCheckout(
   repoRoot,
   branch,
-  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -579,11 +579,16 @@ function prepareManagedWorktreeCheckout(
   if (hasExplicitBase && (!explicitBase || explicitBase.startsWith("-"))) {
     throw new Error(`invalid worktree baseRef: ${JSON.stringify(baseRef)}`);
   }
+  if (orphan && hasExplicitBase) {
+    throw new Error("worktree create: cannot pass both --orphan and a base ref");
+  }
   let explicitBaseCommit = null;
   if (explicitBase) {
     explicitBaseCommit = tryGit(git, ["rev-parse", "--verify", "--quiet", `${explicitBase}^{commit}`], repoRoot)?.trim() || null;
     if (!explicitBaseCommit) {
-      throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}`);
+      const unborn = !tryGit(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repoRoot)?.trim();
+      const hint = unborn ? " (repository has no commits yet; omit baseRef or pass --orphan to create an orphan worktree)" : "";
+      throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}${hint}`);
     }
   }
   const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
@@ -591,7 +596,13 @@ function prepareManagedWorktreeCheckout(
   let useSparse = false;
   let reused = false;
   let sparse = false;
+  let useOrphan = false;
   if (existingTip) {
+    if (orphan) {
+      throw new Error(
+        `worktree branch ${JSON.stringify(cleanBranch)} already exists at ${existingTip.slice(0, 8)}; --orphan requires a new branch name`,
+      );
+    }
     if (explicitBaseCommit && existingTip !== explicitBaseCommit) {
       throw new Error(
         `worktree branch ${JSON.stringify(cleanBranch)} already exists at ${existingTip.slice(0, 8)}, which differs from baseRef ${JSON.stringify(explicitBase)} (${explicitBaseCommit.slice(0, 8)}); omit baseRef to check out the existing branch as-is`,
@@ -607,11 +618,40 @@ function prepareManagedWorktreeCheckout(
       mkdirSync(dirname(dest), { recursive: true });
       git(["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], repoRoot);
     }
+  } else if (orphan) {
+    useOrphan = true;
+    mkdirSync(dirname(dest), { recursive: true });
+    try {
+      git(["worktree", "add", "--orphan", "-b", cleanBranch, dest], repoRoot);
+    } catch (e) {
+      const msg = String(e?.stderr ?? e?.message ?? e);
+      if (/unknown option.*orphan/i.test(msg)) {
+        throw new Error("worktree create --orphan requires git >= 2.42 (or create an initial commit on the repository first)");
+      }
+      throw e;
+    }
   } else {
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
-    useSparse = !full && hasSparseExcludeDirs(git, repoRoot, resolvedBase);
-    mkdirSync(dirname(dest), { recursive: true });
-    git(["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], repoRoot);
+    const baseCommit = explicitBaseCommit || tryGit(git, ["rev-parse", "--verify", "--quiet", `${resolvedBase}^{commit}`], repoRoot)?.trim() || null;
+    if (!baseCommit) {
+      // idea-561: unborn repo / empty origin has no commit to branch from; create an orphan worktree cleanly.
+      useOrphan = true;
+      warn?.(`worktree ${cleanBranch}: repository has no commits yet (unborn ${resolvedBase}); creating orphan worktree`);
+      mkdirSync(dirname(dest), { recursive: true });
+      try {
+        git(["worktree", "add", "--orphan", "-b", cleanBranch, dest], repoRoot);
+      } catch (e) {
+        const msg = String(e?.stderr ?? e?.message ?? e);
+        if (/unknown option.*orphan/i.test(msg)) {
+          throw new Error(`worktree ${cleanBranch}: repository has no commits yet and git does not support \`git worktree add --orphan\` (requires git >= 2.42 or an initial commit)`);
+        }
+        throw e;
+      }
+    } else {
+      useSparse = !full && hasSparseExcludeDirs(git, repoRoot, resolvedBase);
+      mkdirSync(dirname(dest), { recursive: true });
+      git(["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], repoRoot);
+    }
   }
   if (useSparse) {
     try {
@@ -641,10 +681,10 @@ function prepareManagedWorktreeCheckout(
       }
     }
   }
-  return { cleanBranch, dest, sparse, reused };
+  return { cleanBranch, dest, sparse, reused, orphan: useOrphan };
 }
 
-function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused }, { git, nodeModules, nodeModulesNote }) {
+function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
   const retryNote = nodeModulesNote ?? nodeModulesRetryNote(cleanBranch, nodeModules);
   let venv = "none";
   try {
@@ -657,6 +697,7 @@ function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused }
     branch: cleanBranch,
     repoRoot: resolve(repoRoot),
     sparse,
+    ...(orphan ? { orphan: true } : {}),
     ...(reused ? { reused: true } : {}),
     ...(sparse ? { sparseNote: SPARSE_WIDEN_HINT } : {}),
     nodeModules,
@@ -692,9 +733,9 @@ function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, git, env, warn, fetchTimeoutMs });
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -717,9 +758,9 @@ export function createManagedWorktree(
 export async function createManagedWorktreeAsync(
   repoRoot,
   branch,
-  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, git, env, warn, fetchTimeoutMs });
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -1946,7 +1987,10 @@ function reflogLastEntryMs(file) {
  * unreadable, or a cwd read failing with anything but "gone" / "not allowed". A process that exits mid-scan is skipped, and
  * so is one we may not inspect (EACCES/EPERM): another user's process, or a non-dumpable one of ours (ssh-agent, systemd
  * --user). Agents and their shells are ordinary dumpable processes of this user, so they are always readable.
- * Other platforms: [] (no cheap process-cwd table; the git-op and git-activity signals still hold trees there).
+ * Other platforms (incl. Windows, idea-3478): [] — Node/PowerShell expose no safe, privilege-free API to read arbitrary
+ * other processes' cwds (Win32_Process omits cwd; reading the remote PEB requires NtQueryInformationProcess / SeDebug).
+ * On Windows the OS enforces mandatory directory-cwd locking (rename/remove fails closed with EBUSY/EPERM when a process
+ * sits inside the tree), alongside the git-op and 6h git-activity holds.
  */
 export function readProcessCwds({ procRoot = "/proc", platform = process.platform } = {}) {
   if (platform !== "linux") return [];
@@ -2030,15 +2074,47 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
   return null;
 }
 
+function archiveHoldReason(paths, agents, { now, holdMs = ZERO_COMMIT_HOLD_MS }) {
+  const holders = (Array.isArray(agents) ? agents : []).filter((a) => {
+    if (!isLiveAgent(a, { now, holdMs })) return false;
+    const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
+    return cwd && paths.some((p) => cwdHoldsWorktree(p, [cwd]));
+  });
+  if (!holders.length) return "live-cwd";
+  if (!holders.every((a) => (a.archivedAt || a.archived) && isAutoArchivedAgent(a))) return "live-cwd";
+  let until = -Infinity;
+  for (const a of holders) {
+    const at = typeof a.archivedAt === "number" ? a.archivedAt : Date.parse(String(a.archivedAt ?? ""));
+    if (Number.isFinite(at)) until = Math.max(until, at + holdMs);
+  }
+  return Number.isFinite(until) ? `auto-archive follow-up hold until ${new Date(until).toISOString()}` : "live-cwd";
+}
+
+function holdingAgentIdsFor(paths, agents, { now, holdMs = ZERO_COMMIT_HOLD_MS }) {
+  const ids = [];
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!isLiveAgent(a, { now, holdMs })) continue;
+    const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
+    if (cwd && paths.some((p) => cwdHoldsWorktree(p, [cwd]))) {
+      const id = String(a.id ?? "").trim();
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
+}
+
 /**
- * Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock.
- * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
- * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
+ * Call before the first destructive step and hold through removal (or atomic move-to-trash). Runner create/unarchive take
+ * the same lock. `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch
+ * and R1 retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
+ * `explainArchiveHold` (idea-2785 L3): when every holding agent is an auto-archived worker in its follow-up window, return
+ * `auto-archive follow-up hold until <ISO>` instead of the generic `live-cwd`.
  */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds, pickIds = sweepLiveAgentIds } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds, pickIds = sweepLiveAgentIds, explainArchiveHold = false } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
+  let holdingAgentIds = [];
   try {
     if (isForbiddenRealHome(home)) throw new Error("runner home unavailable to tests");
     release = acquireWorktreeRunLock(join(home, "agents"));
@@ -2052,12 +2128,17 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], a
       const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && pick([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
-    if ([wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) {
-      reason = "live-cwd";
+    const targets = [wtPath, ...alsoHold];
+    if (targets.some((path) => cwdHoldsWorktree(path, cwds))) {
+      holdingAgentIds = holdingAgentIdsFor(targets, agents, { now });
+      reason = explainArchiveHold ? archiveHoldReason(targets, agents, { now }) : "live-cwd";
     } else if (alsoHoldAgentIds.length) {
       const liveIds = new Set(pickIds(agents, { now }));
-      if (alsoHoldAgentIds.some((id) => liveIds.has(id))) reason = "live-creator";
-      else return { release };
+      const hitIds = alsoHoldAgentIds.filter((id) => liveIds.has(id));
+      if (hitIds.length) {
+        holdingAgentIds = hitIds;
+        reason = "live-creator";
+      } else return { release };
     } else {
       return { release };
     }
@@ -2070,7 +2151,25 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], a
     console.warn(`[vibesquad] worktree cleanup kept checkout: ${reason}`);
   }
   release?.();
-  return { reason };
+  return holdingAgentIds.length ? { reason, holdingAgentIds } : { reason };
+}
+
+/**
+ * idea-3232: guard scratch worktree teardown (`branch-preview`, `device-deploy`, `preview-hits`) so a live lead/agent
+ * whose cwd sits inside `scratchPath` never gets a `"worktree removed"` error. When `<runnerHome>/agents` exists, takes
+ * `lockUnusedWorktree` and refuses removal while any live/resumable agent holds the path, returning its IDs.
+ * When no runner agents directory exists yet, no runner agent can hold the scratch checkout.
+ */
+export function guardScratchWorktreeRemoval(scratchPath, { env = process.env, warn = defaultStderrWarn } = {}) {
+  const home = runnerHome(env);
+  if (!existsSync(join(home, "agents"))) return { ok: true, release: () => {} };
+  const guard = lockUnusedWorktree(scratchPath, { env, explainArchiveHold: true });
+  if (guard.reason) {
+    const who = guard.holdingAgentIds?.length ? `: ${guard.holdingAgentIds.join(", ")}` : "";
+    warn?.(`scratch worktree kept (${guard.reason}${who}): ${scratchPath}`);
+    return { ok: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds ?? [] };
+  }
+  return { ok: true, release: guard.release };
 }
 
 /**
@@ -2278,8 +2377,11 @@ function buildOutputTarget(wtPath, rel) {
 }
 
 /**
- * Remove one swept worktree and keep its branch. Untracked build output is deleted first (links unlinked, never followed),
- * then plain `git worktree remove` (no --force), which refuses anything that turned dirty since the check.
+ * Remove one swept worktree and keep its branch. Under the runner lock, checks live cwds, `inUseProbe`, and
+ * `approveRemoval`, then atomically moves the checkout to a sibling trash path (`git worktree move`) and releases the lock
+ * right away so slow build-output deletes and `git worktree remove` never block unrelated spawns past the 10s retry window
+ * (idea-2785 M1). On failure or leftover orphan dir, moves the checkout back to `wtPath` if nothing replaced it.
+ * Falls back to in-place removal under the lock when `git worktree move` refuses submodules.
  * Returns { removed: true } or { removed: false, reason }.
  */
 export function removeSweptWorktree(
@@ -2289,54 +2391,98 @@ export function removeSweptWorktree(
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
-  const probeInUse = () => {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    guard.release();
+  };
+  const probeInUse = (target = wtPath) => {
     if (typeof inUseProbe !== "function") return null;
     try {
-      return inUseProbe(wtPath) || null;
+      return inUseProbe(target) || null;
     } catch {
       return "in-use-unknown";
     }
   };
+  const wtAbs = resolve(wtPath);
+  const longPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+  let workPath = wtPath;
+  let moved = false;
+  const restoreIfMoved = () => {
+    if (!moved) return;
+    try {
+      if (!existsSync(toLongPath(wtPath))) {
+        git([...longPaths, "worktree", "move", workPath, wtPath], repoRoot);
+      }
+    } catch {
+      // Leave at trash path for diagnostics rather than clobbering anything at wtPath.
+    }
+    moved = false;
+  };
   try {
     // U9 L1: check in-use before unlinking node_modules / build output so an active worktree never loses its deps.
-    const busyBefore = probeInUse();
+    const busyBefore = probeInUse(wtPath);
     if (busyBefore) return { removed: false, reason: busyBefore };
+    if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
+    // idea-2785 M1: move the worktree out of its live path while holding the lock, then release before the slow delete.
+    const trashPath = join(dirname(wtAbs), `.vs-trash-${basename(wtAbs)}-${process.pid}-${Date.now()}`);
     try {
-      if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
-      const wtRoot = normPath(wtPath);
+      git([...longPaths, "worktree", "move", wtPath, trashPath], repoRoot);
+      workPath = trashPath;
+      moved = true;
+      release();
+    } catch (e) {
+      const msg = String(e?.stderr ?? e?.message ?? e);
+      if (!/submodules/i.test(msg)) {
+        return { removed: false, reason: gitError(e) };
+      }
+      // Submodule worktrees cannot be moved by git: fall back to removing in-place under the lock.
+    }
+    try {
+      const workRoot = normPath(workPath);
       // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
-      detachDependencyLinks(resolve(wtPath), { unlinkLink });
+      detachDependencyLinks(resolve(workPath), { unlinkLink });
       for (const rel of buildOutput) {
         // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
         // before `git worktree remove` could walk it.
-        const abs = buildOutputTarget(wtPath, rel);
-        if (abs) removeTreeNoFollow(abs, wtRoot, onListed, deadline); // `onListed`: test seam only
+        const abs = buildOutputTarget(workPath, rel);
+        if (abs) removeTreeNoFollow(abs, workRoot, onListed, deadline); // `onListed`: test seam only
       }
-      detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
+      detachUntrackedLinks(resolve(workPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
     } catch (e) {
+      restoreIfMoved();
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
     }
-    // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
-    // deleting build output above. A throw fails closed ("in-use-unknown").
-    const busyAfter = probeInUse();
-    if (busyAfter) return { removed: false, reason: busyAfter };
+    // idea-3482 L1: re-probe right before `git worktree remove` (on the moved trash path too, since a process cwd
+    // follows the directory inode across rename(2)). A throw fails closed ("in-use-unknown").
+    const busyAfter = probeInUse(workPath);
+    if (busyAfter) {
+      restoreIfMoved();
+      return { removed: false, reason: busyAfter };
+    }
     try {
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
       // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
       // >260-char paths (idea-514, "Filename too long").
       git(
-        [...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "worktree", "remove", ...(force ? ["--force"] : []), wtPath],
+        [...longPaths, "worktree", "remove", ...(force ? ["--force"] : []), workPath],
         repoRoot,
       );
     } catch (e) {
+      restoreIfMoved();
       return { removed: false, reason: gitError(e) };
     }
     // git may drop the worktree's metadata but leave the folder behind (a partial removal). Claim success
-    // only when the directory is actually gone; otherwise report an orphan for the next sweep.
-    if (existsSync(toLongPath(wtPath))) return { removed: false, reason: "orphan" };
+    // only when the directory is actually gone; otherwise restore (if moved) and report an orphan for the next sweep.
+    if (existsSync(toLongPath(workPath))) {
+      restoreIfMoved();
+      return { removed: false, reason: "orphan" };
+    }
+    moved = false;
     return { removed: true };
   } finally {
-    guard.release();
+    release();
   }
 }
 

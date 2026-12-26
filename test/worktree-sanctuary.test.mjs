@@ -1387,3 +1387,55 @@ test("w27-rework M3: linkNodeModules and linkNodeModulesAsync refuse pnpm repos 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("idea-561: createManagedWorktree supports unborn repos automatically and explicit --orphan", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-orphan-"));
+  const wtDir = resolve(root, "sanctuary");
+  const env = { VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    // 1. Unborn repo (no commits yet): auto-creates orphan worktree with warning and orphan:true.
+    const unborn = join(root, "unborn-repo");
+    execFileSync("git", ["init", "-q", "-b", "main", unborn], { windowsHide: true });
+    const warns = [];
+    const r1 = createManagedWorktree(unborn, "unit-first", { env, warn: (l) => warns.push(l) });
+    assert.equal(r1.orphan, true);
+    assert.equal(r1.branch, "unit-first");
+    assert.ok(existsSync(r1.path));
+    assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], r1.path), "unit-first");
+    assert.ok(warns.some((w) => /no commits yet.*orphan/i.test(w)), JSON.stringify(warns));
+
+    // Explicit baseRef missing on unborn repo gives a hint mentioning --orphan.
+    assert.throws(
+      () => createManagedWorktree(unborn, "unit-bad-base", { env, baseRef: "origin/main" }),
+      /--orphan/,
+    );
+
+    // 2. Repo with commits: explicit orphan:true creates an orphan branch; baseRef+orphan is rejected.
+    const repo = join(root, "normal-repo");
+    initRepo(repo);
+    assert.throws(
+      () => createManagedWorktree(repo, "unit-conflict", { env, orphan: true, baseRef: "master" }),
+      /cannot pass both --orphan and a base ref/,
+    );
+    const r2 = createManagedWorktree(repo, "unit-orphan", { env, orphan: true });
+    assert.equal(r2.orphan, true);
+    assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], r2.path), "unit-orphan");
+    assert.equal(existsSync(r2.path), true);
+
+    // CLI `--orphan --json` works cleanly on an unborn repo.
+    const cli = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const out = execFileSync(process.execPath, [cli, "worktree", "create", "unit-cli-orphan", "--orphan", "--json"], {
+      cwd: unborn,
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.orphan, true);
+    assert.equal(parsed.branch, "unit-cli-orphan");
+    assert.ok(existsSync(parsed.path));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

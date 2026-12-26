@@ -75,8 +75,8 @@ test("send mid-removal: refused 409 (no spawn), tree removed, then 410 worktree 
   const id = parkedWorker(t, wt);
   let midErr = null;
   const git = (args, cwd) => {
-    if (args.includes("worktree") && args.includes("remove")) {
-      // A send fires while the sweep holds the worktree-run lock, between its roster re-read and `git worktree remove`.
+    if (args.includes("worktree") && args.includes("move")) {
+      // A send fires while the sweep holds the worktree-run lock, between its roster re-read and the atomic move-to-trash.
       try { runner.send(id, "wake up"); } catch (err) { midErr = err; }
     }
     return realGit(args, cwd);
@@ -102,7 +102,7 @@ test("resume mid-removal: refused 409 (no spawn), then 410", async (t) => {
   const id = parkedWorker(t, wt);
   let midErr = null;
   const git = (args, cwd) => {
-    if (args.includes("worktree") && args.includes("remove")) {
+    if (args.includes("worktree") && args.includes("move")) {
       try { runner._resumeAgent(id); } catch (err) { midErr = err; } // resume() = budget check + this, synchronously
     }
     return realGit(args, cwd);
@@ -190,7 +190,7 @@ test("unwedge retry mid-removal: refused 409 busy, closed lost with the reason, 
   const { repo, wt, runner, starts, id } = await wedged(t, "u-race-unwedge409");
   let res = null;
   const git = (args, cwd) => {
-    if (args.includes("worktree") && args.includes("remove")) res = runner._unwedge(id, true, "stuck"); // unwedge() = budget check + this
+    if (args.includes("worktree") && args.includes("move")) res = runner._unwedge(id, true, "stuck"); // unwedge() = budget check + this
     return realGit(args, cwd);
   };
   assert.deepEqual(removeSweptWorktree(repo, wt, { git, livePick: () => [] }), { removed: true });

@@ -104,3 +104,22 @@ test("a worktree lock is recoverable after PID reuse and keeps a matching or unk
   release();
   assert.equal(existsSync(file), false);
 });
+
+test("idea-2785 L1: stale same-PID orphan and long-unverifiable worktree locks are reclaimed", (t) => {
+  const dir = tmp(t);
+  const file = path.join(dir, ".worktree-run.lock");
+  const now = Date.now();
+  // Crashed predecessor at the same PID started before this process booted.
+  writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: now - 60_000 }));
+  const release1 = acquireWorktreeRunLock(dir, { alive: () => true, processStartMs: now });
+  assert.equal(typeof release1, "function");
+  release1();
+  assert.equal(existsSync(file), false);
+
+  // Unverifiable owner (inspect returns null) past unverifiableStaleMs is stolen instead of wedging forever.
+  writeFileSync(file, JSON.stringify({ pid: process.pid + 2, startedAt: now - 10 * 60_000 }));
+  const release2 = acquireWorktreeRunLock(dir, { alive: () => true, inspect: () => null, unverifiableStaleMs: 5 * 60_000 });
+  assert.equal(typeof release2, "function");
+  release2();
+  assert.equal(existsSync(file), false);
+});

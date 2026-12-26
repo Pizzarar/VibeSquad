@@ -154,18 +154,60 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
 }
 
 export const WORKTREE_CLEANUP_BUSY = 'worktree cleanup is in progress; retry shortly';
+export const WORKTREE_RUN_LOCK_UNVERIFIABLE_MS = 5 * 60_000;
+const INSPECT_CACHE_TTL_MS = 5_000;
+const PROCESS_START_MS = Date.now() - Math.floor(process.uptime() * 1000);
+const heldWorktreeRunLocks = new Map();
+const inspectCache = new Map();
 
-// A recycled PID must not keep a stale lock alive. A matching or unverifiable owner still holds it.
-export function acquireWorktreeRunLock(agentsDir, { alive = pidAlive, inspect = inspectProcess } = {}) {
-  const file = path.join(agentsDir, '.worktree-run.lock');
-  const ownerAlive = (pid, { startedAt }) => {
+function cachedInspectProcess(pid, startedAt, inspect, now = Date.now()) {
+  if (inspect !== inspectProcess) return inspect(pid);
+  const key = `${pid}:${startedAt}`;
+  const hit = inspectCache.get(key);
+  if (hit && now - hit.at < INSPECT_CACHE_TTL_MS) return hit.value;
+  const value = inspect(pid);
+  if (inspectCache.size > 64) inspectCache.clear();
+  inspectCache.set(key, { at: now, value });
+  return value;
+}
+
+// A recycled PID must not keep a stale lock alive. A matching owner still holds it; an unverifiable owner holds it only up
+// to unverifiableStaleMs so a crashed holder whose PID was reused cannot wedge spawns forever (idea-2785 L1).
+// Default inspect calls are briefly cached to avoid synchronous PowerShell storms on Windows retry loops (idea-2785 L2).
+export function acquireWorktreeRunLock(
+  agentsDir,
+  {
+    alive = pidAlive,
+    inspect = inspectProcess,
+    unverifiableStaleMs = WORKTREE_RUN_LOCK_UNVERIFIABLE_MS,
+    processStartMs = PROCESS_START_MS,
+  } = {},
+) {
+  const file = path.resolve(agentsDir, '.worktree-run.lock');
+  const ownerAlive = (pid, { startedAt } = {}) => {
     if (!alive(pid)) return false;
-    // Skip process inspection for normal short contention and for sibling threads of this process.
-    if (pid === process.pid || Date.now() - startedAt < START_TOLERANCE_MS) return true;
-    const createdMs = inspect(pid)?.createdMs;
-    return !Number.isFinite(createdMs) || createdMs <= startedAt + START_TOLERANCE_MS;
+    const now = Date.now();
+    // Same PID: only live if this process actually holds the lock, or a sibling thread started after this process booted.
+    if (pid === process.pid) {
+      const held = heldWorktreeRunLocks.get(file);
+      if (held && held.startedAt === startedAt) return true;
+      return Number.isFinite(startedAt) && startedAt >= processStartMs - START_TOLERANCE_MS;
+    }
+    // Skip process inspection for normal short contention.
+    if (Number.isFinite(startedAt) && now - startedAt < START_TOLERANCE_MS) return true;
+    const createdMs = cachedInspectProcess(pid, startedAt, inspect, now)?.createdMs;
+    if (!Number.isFinite(createdMs)) {
+      return Number.isFinite(startedAt) && now - startedAt < unverifiableStaleMs;
+    }
+    return createdMs <= startedAt + START_TOLERANCE_MS;
   };
-  return acquireStartLock(file, { staleMs: Infinity, alive: ownerAlive }) ? () => releaseLock(file) : null;
+  if (!acquireStartLock(file, { staleMs: Infinity, alive: ownerAlive })) return null;
+  const acquired = readLock(file);
+  if (acquired) heldWorktreeRunLocks.set(file, acquired);
+  return () => {
+    heldWorktreeRunLocks.delete(file);
+    releaseLock(file);
+  };
 }
 
 const WORKTREE_LOG_DIRS_FILE = '.worktree-log-dirs.json';

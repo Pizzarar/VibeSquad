@@ -121,11 +121,32 @@ export function checkTestTmp(dir = os.tmpdir(), { minFreeBytes = TEST_TMP_MIN_FR
   return { ok: true, freeBytes, freeInodes };
 }
 
+/**
+ * idea-3478: resolve ONE shared NODE_COMPILE_CACHE directory for test processes so vite/rolldown
+ * (`module.enableCompileCache()`) do not write a separate cache copy inside every per-run `vs-t-*` TMPDIR.
+ * Returns null if a caller already supplied a valid NODE_COMPILE_CACHE outside ~/.vibesquad.
+ */
+export function sharedCompileCacheDir(env = process.env, { platform = process.platform, home = realHomeDir(), current = tmpdirOf(env, platform) } = {}) {
+  const existing = env.NODE_COMPILE_CACHE && String(env.NODE_COMPILE_CACHE).trim();
+  if (existing && !insideRealVibesquad(existing, home)) return null;
+  const ov = testTmpdirOverride(env, { home });
+  if (ov.dir) return path.join(ov.dir, "node-compile-cache");
+  const base = path.basename(current).startsWith(TEST_SCRATCH_PREFIX)
+    ? path.dirname(current)
+    : (() => {
+        const tmp = testTmpdirEnv(env, { platform, home, current });
+        return tmp.TMPDIR || tmp.TMP || tmp.TEMP || current;
+      })();
+  return path.join(path.resolve(base), "node-compile-cache");
+}
+
 /** In place: drops inherited live/identity env and points the temp dir outside ~/.vibesquad. Returns `env`. */
 export function hermeticizeEnv(env = process.env, opts = {}) {
   const tmp = testTmpdirEnv(env, opts);
+  const compileCache = sharedCompileCacheDir(env, opts);
   for (const k of Object.keys(env)) if (LIVE_ENV.test(k) && !KEEP_ENV.test(k)) delete env[k];
   Object.assign(env, tmp);
+  if (compileCache) env.NODE_COMPILE_CACHE = compileCache;
   // The override is resolved into TMPDIR/TMP/TEMP above; keeping it would let every child re-apply it (and re-resolve a relative
   // value against its own cwd), undoing the shared vs-t-* scratch.
   delete env.VS_TEST_TMPDIR;

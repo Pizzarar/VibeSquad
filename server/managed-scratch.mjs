@@ -1446,7 +1446,11 @@ export function sweepScratch({
           pick: (agents) => liveAgentCwds(agents, { now }),
           pickIds: (agents) => sweepLiveAgentIds(agents, { now, idleMs }),
         });
-        if (guard.reason) return { action: "kept", reason: guard.reason };
+        if (guard.reason) {
+          return guard.holdingAgentIds?.length
+            ? { action: "kept", reason: guard.reason, holders: guard.holdingAgentIds }
+            : { action: "kept", reason: guard.reason };
+        }
         try {
           if (!unregistered && rec.file) {
             const recReason = recheckScratchRecordForRemoval(rec, {
