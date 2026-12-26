@@ -1,11 +1,14 @@
 import { spawn, execFile } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstat as lstatAsync, open as openAsync, readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { extname, join, posix, sep } from "node:path";
 import { confineReq, findRg, gitGrepArgs, SEARCH_MAX_LINE, SEARCH_MAX_MATCHES, SEARCH_TIMEOUT_MS } from "./file-search.mjs";
 
 const MAX_IMPORT_BYTES = 256 * 1024;
 // Full hit lines are verified up to MAX_LINE_CHARS before giving up as incomplete (never silently sliced).
 const MAX_LINE_CHARS = 512 * 1024;
+// Per-line match/scan cap to bound crafted lines with thousands of repeated tokens.
+export const MAX_LINE_MATCHES = 2048;
 const MAX_STDOUT_BUF = 2 * 1024 * 1024;
 // Separate total-output byte budget for streaming searches (keeps busy-folder scans bounded).
 const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
@@ -362,47 +365,49 @@ function parseGitmodulesPaths(text) {
 }
 
 /** Read the first 4 bytes of a confined non-symlink file to check for compressed RSCC header. */
-function isCompressedResourceHeader(realCwd, absPath) {
+async function isCompressedResourceHeader(realCwd, absPath) {
   let st;
   try {
-    st = lstatSync(absPath, { throwIfNoEntry: false });
+    st = await lstatAsync(absPath);
   } catch {
     return "unreadable-resource";
   }
   if (!st || st.isSymbolicLink() || !st.isFile()) return "unreadable-resource";
   let real;
   try {
-    real = realpathSync(absPath);
+    real = await realpathAsync(absPath);
   } catch {
     return "unreadable-resource";
   }
   if (!insideDir(real, realCwd) || normPath(real) !== normPath(absPath)) return "unreadable-resource";
-  let fd;
+  let fh;
   try {
-    fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const opened = fstatSync(fd);
+    fh = await openAsync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = await fh.stat();
     if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino) return "unreadable-resource";
     const buf = Buffer.alloc(4);
-    const n = readSync(fd, buf, 0, 4, 0);
-    if (n === 4 && buf.equals(RSCC_MAGIC)) return "compressed-resource";
+    const { bytesRead } = await fh.read(buf, 0, 4, 0);
+    if (bytesRead === 4 && buf.equals(RSCC_MAGIC)) return "compressed-resource";
     return null;
   } catch {
     return "unreadable-resource";
   } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch {}
+    if (fh !== undefined) {
+      await fh.close().catch(() => {});
     }
   }
 }
 
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
 /**
- * Walk `realCwd` (skipping only regenerated SKIP_MATCH_DIRS) to detect:
+ * Walk `realCwd` asynchronously (skipping only regenerated SKIP_MATCH_DIRS) to detect:
  * - compressed (.scn/.res with RSCC header) or unreadable binary resources
  * - nested .gitmodules files
  * - unreadable dirs, unreadable/special entries, and symlinked dirs or files
  * - skipped node_modules folders (recorded via `recordSkipped` without marking incomplete)
  */
-export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infinity, signal, recordSkipped } = {}) {
+export async function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infinity, signal, recordSkipped } = {}) {
   const checkBudget = () => {
     if (signal?.aborted) {
       markIncomplete("aborted");
@@ -414,7 +419,7 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
     }
     return true;
   };
-  const checkSymlinkEntry = (childAbs, rel, lower) => {
+  const checkSymlinkEntry = async (childAbs, rel, lower) => {
     if (rel !== "" && lower === ".gitmodules") {
       markIncomplete("submodule");
       return;
@@ -426,7 +431,7 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
     // Symlinked directories and files cannot be safely followed; record each distinctly.
     let targetStat = null;
     try {
-      targetStat = statSync(childAbs);
+      targetStat = await statAsync(childAbs);
     } catch {
       targetStat = null;
     }
@@ -434,19 +439,35 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
   };
 
   const stack = [""];
+  let dirsVisited = 0;
+  let entriesVisited = 0;
   while (stack.length > 0) {
     if (!checkBudget()) return;
+    if (dirsVisited > 0 && (dirsVisited & 15) === 0) {
+      await yieldEventLoop();
+      if (!checkBudget()) return;
+    }
+    dirsVisited++;
     const rel = stack.pop();
     const absDir = rel ? join(realCwd, ...rel.split("/")) : realCwd;
     let entries;
     try {
-      entries = readdirSync(absDir, { withFileTypes: true });
+      entries = await readdirAsync(absDir, { withFileTypes: true });
     } catch {
       markIncomplete("unreadable-dir");
       continue;
     }
     for (let i = 0; i < entries.length; i++) {
-      if (i > 0 && (i & 63) === 0 && !checkBudget()) return;
+      if (i > 0 && (i & 63) === 0) {
+        if (!checkBudget()) return;
+        await yieldEventLoop();
+        if (!checkBudget()) return;
+      }
+      entriesVisited++;
+      if ((entriesVisited & 255) === 0) {
+        await yieldEventLoop();
+        if (!checkBudget()) return;
+      }
       const entry = entries[i];
       const name = entry.name;
       const lower = name.toLowerCase();
@@ -461,7 +482,7 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
       }
       const childAbs = join(absDir, name);
       if (entry.isSymbolicLink()) {
-        checkSymlinkEntry(childAbs, rel, lower);
+        await checkSymlinkEntry(childAbs, rel, lower);
         continue;
       }
       if (entry.isDirectory()) {
@@ -472,13 +493,13 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
         // Resolve DT_UNKNOWN / special filesystem entries explicitly instead of skipping silently.
         let lst;
         try {
-          lst = lstatSync(childAbs);
+          lst = await lstatAsync(childAbs);
         } catch {
           markIncomplete("unreadable-entry");
           continue;
         }
         if (lst.isSymbolicLink()) {
-          checkSymlinkEntry(childAbs, rel, lower);
+          await checkSymlinkEntry(childAbs, rel, lower);
           continue;
         }
         if (lst.isDirectory()) {
@@ -496,7 +517,7 @@ export function inspectProjectGuards(realCwd, markIncomplete, { deadline = Infin
       }
       const ext = posix.extname(lower);
       if (BINARY_RESOURCE_EXTS.has(ext)) {
-        const issue = isCompressedResourceHeader(realCwd, childAbs);
+        const issue = await isCompressedResourceHeader(realCwd, childAbs);
         if (issue) markIncomplete(issue);
       }
     }
@@ -627,13 +648,14 @@ const isGitRepo = (cwd, env = safeGitEnv(), timeoutMs = 5000) => new Promise((ok
   }
 });
 
-function usageRgArgs(literal) {
+function usageRgArgs(literal, { caseSensitive = true } = {}) {
   // Omit --max-columns so long lines are verified in full; include --hidden, --no-ignore, and --text
   // (minus the explicit short regenerated SKIP_MATCH_DIRS list) so ignored, hidden, and binary files
   // (.scn, .res, .env) are still scanned.
   const args = [
     "--json", "--no-config", "--line-number", "--column",
-    "--case-sensitive", "--fixed-strings", "--hidden", "--no-ignore", "--text",
+    caseSensitive ? "--case-sensitive" : "--ignore-case",
+    "--fixed-strings", "--hidden", "--no-ignore", "--text",
   ];
   for (const dir of SKIP_MATCH_DIRS) {
     args.push("--glob", `!${dir}`, "--glob", `!${dir}/**`);
@@ -723,6 +745,7 @@ async function runLiteralSearch(cwd, literal, {
   max,
   rg,
   gitEnv,
+  caseSensitive = true,
   maxLineChars = MAX_LINE_CHARS,
   maxStdoutBuf = MAX_STDOUT_BUF,
   maxStdoutBytes = MAX_STDOUT_BYTES,
@@ -742,9 +765,9 @@ async function runLiteralSearch(cwd, literal, {
     };
   }
   const cmd = rg ?? "git";
-  const opts = { q: literal, regex: false, caseSensitive: true };
+  const opts = { q: literal, regex: false, caseSensitive };
   const args = rg
-    ? usageRgArgs(literal)
+    ? usageRgArgs(literal, { caseSensitive })
     : [
         ...SAFE_GIT_CONFIG_ARGS,
         ...gitGrepArgs(opts, {
@@ -952,11 +975,21 @@ const isBoundaryAfter = (ch) =>
 const isBoundaryBeforeFileName = (ch) =>
   ch === undefined || /[\s"'`()[\]{},;=<>:/\\+$%\x00-\x1f\ufffd]/u.test(ch);
 
-function hasBoundedFileName(text, fileName) {
+function hasBoundedFileName(text, fileName, { deadline = Infinity, maxLineMatches = MAX_LINE_MATCHES, onIncomplete = null } = {}) {
   let pos = 0;
+  let seen = 0;
   while (pos <= text.length - fileName.length) {
     const idx = text.indexOf(fileName, pos);
     if (idx < 0) return false;
+    seen++;
+    if (seen > maxLineMatches) {
+      onIncomplete?.("line-too-complex");
+      return false;
+    }
+    if ((seen & 127) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return false;
+    }
     if (isBoundaryBeforeFileName(text[idx - 1]) && isBoundaryAfter(text[idx + fileName.length])) {
       return true;
     }
@@ -1040,46 +1073,104 @@ function isSafeMatchFile(realCwd, file, cache) {
   }
 }
 
+function toAsciiLower(str) {
+  let out = null;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      if (out === null) out = str.slice(0, i);
+      out += String.fromCharCode(c + 32);
+    } else if (out !== null) {
+      out += str[i];
+    }
+  }
+  return out ?? str;
+}
+
+const isCandidateDelim = (ch) => /[\s"'`()[\]{},;=<>]/u.test(ch);
+const isCandidateEndStop = (ch) => /[\s"'`)\]}\x00-\x1f\ufffd]/u.test(ch);
+const isUnquotedRestStop = (ch) => ch === undefined || /[\s"'`)\],;><\x00-\x1f\ufffd]/u.test(ch);
+
 /**
- * Extract candidate path tokens ending in `base` from `lineText` using indexOf (no regex on user input).
+ * Extract candidate path tokens ending in `base` from `lineText` using linear rolling cursors
+ * (no regex on user input, no quadratic backward scans).
  */
-function extractPathCandidates(lineText, base) {
+function extractPathCandidates(lineText, base, {
+  caseInsensitive = false,
+  deadline = Infinity,
+  maxLineMatches = MAX_LINE_MATCHES,
+  onIncomplete = null,
+} = {}) {
   const out = [];
+  if (!base) return out;
+  const haystack = caseInsensitive ? toAsciiLower(lineText) : lineText;
+  const needle = caseInsensitive ? toAsciiLower(base) : base;
+  const checksumPrefix = /^\s*[0-9a-f]{32,128}[ \t]+/i.exec(lineText);
+  const checksumEnd = checksumPrefix ? checksumPrefix[0].length : -1;
+
   let pos = 0;
-  while (pos <= lineText.length - base.length) {
-    const idx = lineText.indexOf(base, pos);
+  let scannedTo = 0;
+  let lastDelim = -1;
+  const lastQuote = { '"': -1, "'": -1, "`": -1 };
+  let lastScanEnd = -1;
+  let lastScanQuote = null;
+  let matchesSeen = 0;
+
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
     if (idx < 0) break;
-    pos = idx + base.length;
-    const after = lineText[idx + base.length];
+    pos = idx + needle.length;
+    matchesSeen++;
+    if (matchesSeen > maxLineMatches) {
+      onIncomplete?.("line-too-complex");
+      break;
+    }
+    if ((matchesSeen & 127) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      break;
+    }
+    const endIdx = idx + needle.length;
+    const after = lineText[endIdx];
     if (!isBoundaryAfter(after)) continue;
 
-    // If closed by a quote (possibly after ?query or #hash), scan back to the matching quote.
-    let endIdx = idx + base.length;
-    let quote = null;
-    let scan = endIdx;
-    while (scan < lineText.length && !/[\s"'`)\]}\x00-\x1f\ufffd]/u.test(lineText[scan])) scan++;
-    if (scan < lineText.length && (lineText[scan] === '"' || lineText[scan] === "'" || lineText[scan] === "`")) {
-      quote = lineText[scan];
+    // Advance rolling backward-delimiter state monotonically up to idx.
+    while (scannedTo < idx) {
+      const ch = lineText[scannedTo];
+      if (isQuote(ch)) {
+        lastQuote[ch] = scannedTo;
+        lastDelim = scannedTo;
+      } else if (isCandidateDelim(ch)) {
+        lastDelim = scannedTo;
+      }
+      scannedTo++;
     }
 
-    let start = idx;
-    if (quote) {
-      while (start > 0 && lineText[start - 1] !== quote) start--;
-      if (start === 0 || lineText[start - 1] !== quote) {
-        // Unmatched quote: fall back to delimiter scan.
-        start = idx;
-        while (start > 0 && !/[\s"'`()[\]{},;=<>]/u.test(lineText[start - 1])) start--;
-      }
+    // If closed by a quote (possibly after ?query or #hash), find the matching opening quote in O(1).
+    let quote = null;
+    if (endIdx <= lastScanEnd) {
+      quote = lastScanQuote;
     } else {
-      while (start > 0 && !/[\s"'`()[\]{},;=<>]/u.test(lineText[start - 1])) start--;
+      let scan = endIdx;
+      while (scan < lineText.length && !isCandidateEndStop(lineText[scan])) {
+        if ((scan & 4095) === 0 && Date.now() >= deadline) {
+          onIncomplete?.("timeout");
+          return out;
+        }
+        scan++;
+      }
+      lastScanEnd = scan;
+      lastScanQuote = scan < lineText.length && isQuote(lineText[scan]) ? lineText[scan] : null;
+      quote = lastScanQuote;
     }
+
+    const start = quote && lastQuote[quote] >= 0 ? lastQuote[quote] + 1 : lastDelim + 1;
 
     let token = lineText.slice(start, endIdx).trim();
     if (token.startsWith("url(")) token = token.slice(4).trim();
     token = token.replace(/^["'`]+/, "");
     // In checksum lines ("<hex> *path/to/file.png"), treat "*" as a binary-mode delimiter
     // without stripping "*" from unrelated globs like "*hero.png".
-    if (token.startsWith("*") && /^[0-9a-f]{32,128}[ \t]+$/i.test(lineText.slice(0, start).trimStart())) {
+    if (token.startsWith("*") && checksumEnd === start) {
       token = token.slice(1);
     }
     if (token) out.push(token);
@@ -1148,6 +1239,7 @@ function safeDecodePathToken(token) {
     try {
       const dec = decodeURIComponent(seg);
       if (dec.includes("/") || dec.includes("\\")) return null;
+      if (dec !== seg && (dec === "." || dec === "..")) return null;
       out.push(dec);
     } catch {
       return null;
@@ -1156,22 +1248,56 @@ function safeDecodePathToken(token) {
   return out.join("/");
 }
 
-function verifyLineForTarget(matchFile, lineText, relPath, base, resPath, { decodeToken = false } = {}) {
-  const candidates = extractPathCandidates(lineText, base);
+function verifyLineForTarget(matchFile, lineText, relPath, base, resPath, {
+  decodeToken = false,
+  tryDecode = false,
+  caseInsensitive = false,
+  deadline = Infinity,
+  maxLineMatches = MAX_LINE_MATCHES,
+  onIncomplete = null,
+} = {}) {
+  const candidates = extractPathCandidates(lineText, base, {
+    caseInsensitive,
+    deadline,
+    maxLineMatches,
+    onIncomplete,
+  });
   for (const cand of candidates) {
-    const token = decodeToken ? safeDecodePathToken(cand) : cand;
-    if (!token) continue;
-    const resolvedType = candidateMatchesTarget(token, matchFile, relPath, resPath);
-    if (resolvedType) return classifyMatchKind(matchFile, lineText, resolvedType);
+    if (!decodeToken) {
+      const resolvedType = candidateMatchesTarget(cand, matchFile, relPath, resPath);
+      if (resolvedType) return classifyMatchKind(matchFile, lineText, resolvedType);
+      if (tryDecode && cand.includes("%")) {
+        const decoded = safeDecodePathToken(cand);
+        if (decoded) {
+          const decodedType = candidateMatchesTarget(decoded, matchFile, relPath, resPath);
+          if (decodedType) return classifyMatchKind(matchFile, lineText, decodedType);
+        }
+      }
+    } else {
+      const token = safeDecodePathToken(cand);
+      if (!token) continue;
+      const resolvedType = candidateMatchesTarget(token, matchFile, relPath, resPath);
+      if (resolvedType) return classifyMatchKind(matchFile, lineText, resolvedType);
+    }
   }
   return null;
 }
 
-function hasBoundedLiteral(text, literal) {
+function hasBoundedLiteral(text, literal, { deadline = Infinity, maxLineMatches = MAX_LINE_MATCHES, onIncomplete = null } = {}) {
   let pos = 0;
+  let seen = 0;
   while (pos <= text.length - literal.length) {
     const idx = text.indexOf(literal, pos);
     if (idx < 0) return false;
+    seen++;
+    if (seen > maxLineMatches) {
+      onIncomplete?.("line-too-complex");
+      return false;
+    }
+    if ((seen & 127) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return false;
+    }
     if (isBoundaryAfter(text[idx + literal.length])) return true;
     pos = idx + literal.length;
   }
@@ -1186,49 +1312,81 @@ const isQuote = (ch) => ch === '"' || ch === "'" || ch === "`";
 const isFolderAfterSlash = (ch) =>
   ch === undefined || /[\s"'`()[\]{},;>*<$%+\x00-\x1f\ufffd]/u.test(ch);
 
+const endsWithAt = (text, suffix, endIdx) =>
+  endIdx >= suffix.length && text.startsWith(suffix, endIdx - suffix.length);
+
+function skipParentDirsBack(lineText, endIdx) {
+  let p = endIdx;
+  while (p >= 3 && lineText.startsWith("../", p - 3)) p -= 3;
+  return p;
+}
+
 function hasValidQuotedPathStart(lineText, idx) {
-  const before = lineText.slice(0, idx);
-  if (isQuote(before[before.length - 1])) return true;
-  if (before.endsWith("res://") && isQuote(before[before.length - 7])) return true;
-  if ((before.endsWith("@/") || before.endsWith("~/") || before.endsWith("./")) && isQuote(before[before.length - 3])) {
+  if (idx > 0 && isQuote(lineText[idx - 1])) return true;
+  if (endsWithAt(lineText, "res://", idx) && isQuote(lineText[idx - 7])) return true;
+  if ((endsWithAt(lineText, "@/", idx) || endsWithAt(lineText, "~/", idx) || endsWithAt(lineText, "./", idx)) && isQuote(lineText[idx - 3])) {
     return true;
   }
-  if (before.endsWith("../")) {
-    let p = before.length;
-    while (p >= 3 && before.slice(p - 3, p) === "../") p -= 3;
-    return isQuote(before[p - 1]);
+  if (endsWithAt(lineText, "../", idx)) {
+    const p = skipParentDirsBack(lineText, idx);
+    return p > 0 && isQuote(lineText[p - 1]);
   }
-  if (before.endsWith("/") && isQuote(before[before.length - 2])) return true;
+  if (endsWithAt(lineText, "/", idx) && idx >= 2 && isQuote(lineText[idx - 2])) return true;
   return false;
 }
 
 function hasValidFolderPrefix(lineText, idx, isResPath) {
-  const before = lineText.slice(0, idx);
   if (isResPath) {
-    if (!before.endsWith("res://")) return false;
-    return isFolderPrefixBoundary(before[before.length - 7]);
+    if (!endsWithAt(lineText, "res://", idx)) return false;
+    return isFolderPrefixBoundary(lineText[idx - 7]);
   }
   if (isFolderPrefixBoundary(lineText[idx - 1])) return true;
-  if (before.endsWith("res://")) return isFolderPrefixBoundary(before[before.length - 7]);
-  if (before.endsWith("@/") || before.endsWith("~/") || before.endsWith("./")) {
-    return isFolderPrefixBoundary(before[before.length - 3]);
+  if (endsWithAt(lineText, "res://", idx)) return isFolderPrefixBoundary(lineText[idx - 7]);
+  if (endsWithAt(lineText, "@/", idx) || endsWithAt(lineText, "~/", idx) || endsWithAt(lineText, "./", idx)) {
+    return isFolderPrefixBoundary(lineText[idx - 3]);
   }
-  if (before.endsWith("../")) {
-    let p = before.length;
-    while (p >= 3 && before.slice(p - 3, p) === "../") p -= 3;
-    return isFolderPrefixBoundary(before[p - 1]);
+  if (endsWithAt(lineText, "../", idx)) {
+    const p = skipParentDirsBack(lineText, idx);
+    return isFolderPrefixBoundary(lineText[p - 1]);
   }
-  if (before.endsWith("/")) {
-    return isFolderPrefixBoundary(before[before.length - 2]);
+  if (endsWithAt(lineText, "/", idx)) {
+    return isFolderPrefixBoundary(lineText[idx - 2]);
   }
   return false;
 }
 
-function findOpeningQuote(lineText, idx) {
-  for (let i = idx - 1; i >= 0; i--) {
-    const ch = lineText[i];
-    if (isQuote(ch)) return { quote: ch, index: i };
-    if (/[\s()[\]{},;=<>]/u.test(ch)) return null;
+function createLineScanState() {
+  return {
+    openScannedTo: 0,
+    lastOpenBreak: -1,
+    closeByOpen: new Map(),
+    noQuoteAfter: {},
+    nextCharByOpen: new Map(),
+    lastUnquotedEnd: -1,
+    unquotedNextSlash: -1,
+    unquotedNextPercent: -1,
+    unquotedNextBrace: -1,
+  };
+}
+
+function findOpeningQuote(lineText, idx, scanState) {
+  if (!scanState) {
+    for (let i = idx - 1; i >= 0; i--) {
+      const ch = lineText[i];
+      if (isQuote(ch)) return { quote: ch, index: i };
+      if (/[\s()[\]{},;=<>]/u.test(ch)) return null;
+    }
+    return null;
+  }
+  while (scanState.openScannedTo < idx) {
+    const ch = lineText[scanState.openScannedTo];
+    if (isQuote(ch) || /[\s()[\]{},;=<>]/u.test(ch)) {
+      scanState.lastOpenBreak = scanState.openScannedTo;
+    }
+    scanState.openScannedTo++;
+  }
+  if (scanState.lastOpenBreak >= 0 && isQuote(lineText[scanState.lastOpenBreak])) {
+    return { quote: lineText[scanState.lastOpenBreak], index: scanState.lastOpenBreak };
   }
   return null;
 }
@@ -1237,22 +1395,73 @@ const PREFIX_CHECK_BEFORE_RE = /(?:\?\.|\.)(?:begins_with|starts_with|startsWith
 const EQUALITY_CHECK_BEFORE_RE = /(?:===?|!==?)\s*$/;
 const GUARD_CHECK_AFTER_RE = /^\s*(?:(?:not\s+)?in\b|===?|!==?)/;
 
-function findClosingQuote(lineText, open, startIdx) {
+function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infinity, onIncomplete = null } = {}) {
+  const cached = scanState?.closeByOpen.get(open.index);
+  if (cached !== undefined) return cached;
+  const noAfter = scanState?.noQuoteAfter[open.quote];
+  if (noAfter !== undefined && startIdx >= noAfter) return -1;
+
   const openEscaped = open.index > 0 && lineText[open.index - 1] === "\\";
+  let result = -1;
+  let sawQuote = false;
+  let hitNewline = false;
   for (let j = startIdx; j < lineText.length; j++) {
+    if ((j & 4095) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return -1;
+    }
     const ch = lineText[j];
-    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\n" || ch === "\r") {
+      hitNewline = true;
+      break;
+    }
+    if (ch === open.quote) sawQuote = true;
     if (openEscaped) {
-      if (ch === open.quote && lineText[j - 1] === "\\") return j;
+      if (ch === open.quote && lineText[j - 1] === "\\") {
+        result = j;
+        break;
+      }
       continue;
     }
     if (ch === "\\") {
+      if (lineText[j + 1] === open.quote) sawQuote = true;
       j++;
       continue;
     }
-    if (ch === open.quote) return j;
+    if (ch === open.quote) {
+      result = j;
+      break;
+    }
   }
-  return -1;
+  if (scanState) {
+    scanState.closeByOpen.set(open.index, result);
+    if (result === -1 && !sawQuote && !hitNewline) {
+      const prev = scanState.noQuoteAfter[open.quote];
+      if (prev === undefined || startIdx < prev) scanState.noQuoteAfter[open.quote] = startIdx;
+    }
+  }
+  return result;
+}
+
+function isFollowedByPlusOrPercent(lineText, fromIdx) {
+  let j = fromIdx;
+  while (j < lineText.length && /\s/.test(lineText[j])) j++;
+  return lineText[j] === "+" || lineText[j] === "%";
+}
+
+function nextCharInRange(lineText, ch, fromIdx, endIdx, cache, key) {
+  let entry = cache?.get(key);
+  if (!entry) {
+    entry = {};
+    cache?.set(key, entry);
+  }
+  let pos = entry[ch];
+  if (pos === undefined || (pos !== -1 && pos < fromIdx)) {
+    const found = lineText.indexOf(ch, fromIdx);
+    pos = found >= 0 && found < endIdx ? found : -1;
+    entry[ch] = pos;
+  }
+  return pos >= fromIdx && pos < endIdx ? pos : -1;
 }
 
 /**
@@ -1261,14 +1470,14 @@ function findClosingQuote(lineText, open, startIdx) {
  * `path.startsWith("assets/")`, `path.trim_prefix("res://assets/")`, `"res://assets/" in path`,
  * `path === "assets/"`) rather than a dynamic load or directory traversal.
  */
-function isPrefixOrGuardCheck(lineText, idx, afterFolderIdx) {
-  const open = findOpeningQuote(lineText, idx);
+function isPrefixOrGuardCheck(lineText, idx, afterFolderIdx, scanState, opts) {
+  const open = findOpeningQuote(lineText, idx, scanState);
   if (!open) return false;
   const beforeOpen = lineText.slice(Math.max(0, open.index - 64), open.index);
   if (PREFIX_CHECK_BEFORE_RE.test(beforeOpen) || EQUALITY_CHECK_BEFORE_RE.test(beforeOpen)) {
     return true;
   }
-  const closeIdx = findClosingQuote(lineText, open, afterFolderIdx);
+  const closeIdx = findClosingQuote(lineText, open, afterFolderIdx, scanState, opts);
   if (closeIdx < 0) return false;
   const afterClose = lineText.slice(closeIdx + 1, closeIdx + 24);
   return GUARD_CHECK_AFTER_RE.test(afterClose);
@@ -1276,46 +1485,110 @@ function isPrefixOrGuardCheck(lineText, idx, afterFolderIdx) {
 
 /**
  * True when text after `folder/` on the same line represents a dynamic/partial filename load:
- * immediately a delimiter/template/wildcard marker, OR up to the closing quote contains `%`/`{`,
- * OR the closing quote is followed by `+`/`%` (allowing whitespace), OR it is a strict prefix
- * of `targetBase` (e.g. `"hero_"` for `hero_1.png`). Subfolder literals like `"art/sub/"` only
- * count when the immediate child segment itself contains `%` or `{`.
+ * immediately a delimiter/template/wildcard marker, OR up to the closing quote (or unquoted
+ * token end, e.g. `path=res://art/chars/hero_` in `.cfg`/`.ini`) contains `%`/`{`, OR the closing
+ * quote is followed by `+`/`%` (allowing whitespace), OR it is a strict prefix of `targetBase`
+ * (e.g. `"hero_"` or `hero_` for `hero_1.png`). Subfolder literals like `"art/sub/"` only count
+ * when the immediate child segment itself contains `%` or `{`.
  */
-function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase) {
+function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase, scanState, opts) {
   if (isFolderAfterSlash(lineText[afterSlashIdx])) return true;
 
-  const open = findOpeningQuote(lineText, idx);
-  if (!open) return false;
+  const open = findOpeningQuote(lineText, idx, scanState);
+  if (!open) {
+    // Unquoted partial prefix / dynamic token (e.g. `path=res://art/chars/hero_` in .cfg/.ini).
+    let endIdx;
+    if (scanState && afterSlashIdx <= scanState.lastUnquotedEnd) {
+      endIdx = scanState.lastUnquotedEnd;
+    } else {
+      endIdx = afterSlashIdx;
+      while (endIdx < lineText.length && !isUnquotedRestStop(lineText[endIdx])) {
+        if ((endIdx & 4095) === 0 && opts?.deadline && Date.now() >= opts.deadline) {
+          opts.onIncomplete?.("timeout");
+          return false;
+        }
+        endIdx++;
+      }
+      if (scanState) {
+        scanState.lastUnquotedEnd = endIdx;
+        scanState.unquotedNextSlash = -1;
+        scanState.unquotedNextPercent = -1;
+        scanState.unquotedNextBrace = -1;
+      }
+    }
+    const restLen = endIdx - afterSlashIdx;
+    if (restLen <= 0) return true;
 
-  const closeIdx = findClosingQuote(lineText, open, afterSlashIdx);
-  if (closeIdx < 0) return false;
+    let slashPos = -1;
+    let pctPos = -1;
+    let bracePos = -1;
+    if (scanState) {
+      if (scanState.unquotedNextSlash < afterSlashIdx) {
+        const f = lineText.indexOf("/", afterSlashIdx);
+        scanState.unquotedNextSlash = f >= 0 && f < endIdx ? f : endIdx;
+      }
+      if (scanState.unquotedNextPercent < afterSlashIdx) {
+        const f = lineText.indexOf("%", afterSlashIdx);
+        scanState.unquotedNextPercent = f >= 0 && f < endIdx ? f : endIdx;
+      }
+      if (scanState.unquotedNextBrace < afterSlashIdx) {
+        const f = lineText.indexOf("{", afterSlashIdx);
+        scanState.unquotedNextBrace = f >= 0 && f < endIdx ? f : endIdx;
+      }
+      slashPos = scanState.unquotedNextSlash < endIdx ? scanState.unquotedNextSlash : -1;
+      pctPos = scanState.unquotedNextPercent < endIdx ? scanState.unquotedNextPercent : -1;
+      bracePos = scanState.unquotedNextBrace < endIdx ? scanState.unquotedNextBrace : -1;
+    } else {
+      const fS = lineText.indexOf("/", afterSlashIdx);
+      const fP = lineText.indexOf("%", afterSlashIdx);
+      const fB = lineText.indexOf("{", afterSlashIdx);
+      slashPos = fS >= 0 && fS < endIdx ? fS : -1;
+      pctPos = fP >= 0 && fP < endIdx ? fP : -1;
+      bracePos = fB >= 0 && fB < endIdx ? fB : -1;
+    }
 
-  const rest = lineText.slice(afterSlashIdx, closeIdx);
-  if (!rest) return true;
-
-  const slashPos = rest.indexOf("/");
-  if (slashPos >= 0) {
-    const firstSeg = rest.slice(0, slashPos);
-    return firstSeg.includes("%") || firstSeg.includes("{");
+    if (slashPos >= 0) {
+      return (pctPos >= 0 && pctPos < slashPos) || (bracePos >= 0 && bracePos < slashPos);
+    }
+    if (pctPos >= 0 || bracePos >= 0) return true;
+    if (targetBase && restLen < targetBase.length && targetBase.startsWith(lineText.slice(afterSlashIdx, endIdx))) {
+      return true;
+    }
+    return false;
   }
 
-  if (rest.includes("%") || rest.includes("{")) return true;
-  if (/^\s*[+%]/.test(lineText.slice(closeIdx + 1))) return true;
-  if (targetBase && rest.length < targetBase.length && targetBase.startsWith(rest)) return true;
+  const closeIdx = findClosingQuote(lineText, open, afterSlashIdx, scanState, opts);
+  if (closeIdx < 0) return false;
+
+  const restLen = closeIdx - afterSlashIdx;
+  if (restLen <= 0) return true;
+
+  const cache = scanState?.nextCharByOpen;
+  const slashPos = nextCharInRange(lineText, "/", afterSlashIdx, closeIdx, cache, open.index);
+  const pctPos = nextCharInRange(lineText, "%", afterSlashIdx, closeIdx, cache, open.index);
+  const bracePos = nextCharInRange(lineText, "{", afterSlashIdx, closeIdx, cache, open.index);
+
+  if (slashPos >= 0) {
+    return (pctPos >= 0 && pctPos < slashPos) || (bracePos >= 0 && bracePos < slashPos);
+  }
+
+  if (pctPos >= 0 || bracePos >= 0) return true;
+  if (isFollowedByPlusOrPercent(lineText, closeIdx + 1)) return true;
+  if (targetBase && restLen < targetBase.length && targetBase.startsWith(lineText.slice(afterSlashIdx, closeIdx))) {
+    return true;
+  }
 
   return false;
 }
 
 function extractRelativePrefix(lineText, idx) {
-  const before = lineText.slice(0, idx);
-  let p = before.length;
-  if (before.endsWith("./") && !before.endsWith("../")) {
-    p -= 2;
-    return isQuote(before[p - 1]) ? "./" : null;
+  if (endsWithAt(lineText, "./", idx) && !endsWithAt(lineText, "../", idx)) {
+    const p = idx - 2;
+    return p > 0 && isQuote(lineText[p - 1]) ? "./" : null;
   }
-  if (before.endsWith("../")) {
-    while (p >= 3 && before.slice(p - 3, p) === "../") p -= 3;
-    return isQuote(before[p - 1]) ? before.slice(p) : null;
+  if (endsWithAt(lineText, "../", idx)) {
+    const p = skipParentDirsBack(lineText, idx);
+    return p > 0 && isQuote(lineText[p - 1]) ? lineText.slice(p, idx) : null;
   }
   return null;
 }
@@ -1324,19 +1597,35 @@ function extractRelativePrefix(lineText, idx) {
  * Find the resolved repo-relative ancestor folder when `lineText` references `folder`
  * via a quote-anchored `./` or `../` relative path resolved against `matchFile`.
  */
-function findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors) {
+function findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors, {
+  deadline = Infinity,
+  maxLineMatches = MAX_LINE_MATCHES,
+  onIncomplete = null,
+} = {}) {
   const matchDir = matchFile ? posix.dirname(matchFile) : ".";
   const dirPrefix = matchDir === "." ? "" : matchDir;
+  const scanState = createLineScanState();
+  const scanOpts = { deadline, onIncomplete };
   let pos = 0;
+  let seen = 0;
   while (pos <= lineText.length - folder.length) {
     const idx = lineText.indexOf(folder, pos);
     if (idx < 0) return null;
     pos = idx + folder.length;
+    seen++;
+    if (seen > maxLineMatches) {
+      onIncomplete?.("line-too-complex");
+      return null;
+    }
+    if ((seen & 127) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return null;
+    }
     const prefix = extractRelativePrefix(lineText, idx);
     if (!prefix) continue;
     if (lineText[idx + folder.length] !== "/") continue;
-    if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1)) continue;
-    if (!isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) continue;
+    if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1, scanState, scanOpts)) continue;
+    if (!isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase, scanState, scanOpts)) continue;
     const resolved = posix.normalize(dirPrefix ? posix.join(dirPrefix, `${prefix}${folder}`) : `${prefix}${folder}`);
     if (matchFile && targetAncestors && !targetAncestors.has(resolved)) continue;
     return resolved;
@@ -1357,23 +1646,48 @@ function lineMentionsFolder(
   lineText,
   folder,
   isResPath,
-  { quotedPathStart = false, targetBase = null, matchFile = null, targetAncestors = null, relativePrefix = null } = {},
+  {
+    quotedPathStart = false,
+    targetBase = null,
+    matchFile = null,
+    targetAncestors = null,
+    relativePrefix = null,
+    deadline = Infinity,
+    maxLineMatches = MAX_LINE_MATCHES,
+    onIncomplete = null,
+  } = {},
 ) {
   if (relativePrefix) {
-    return findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors) !== null;
+    return findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors, {
+      deadline,
+      maxLineMatches,
+      onIncomplete,
+    }) !== null;
   }
+  const scanState = createLineScanState();
+  const scanOpts = { deadline, onIncomplete };
   let pos = 0;
+  let seen = 0;
   while (pos <= lineText.length - folder.length) {
     const idx = lineText.indexOf(folder, pos);
     if (idx < 0) return false;
     pos = idx + folder.length;
+    seen++;
+    if (seen > maxLineMatches) {
+      onIncomplete?.("line-too-complex");
+      return false;
+    }
+    if ((seen & 127) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return false;
+    }
     const after = lineText[idx + folder.length];
     if (quotedPathStart) {
       if (!hasValidQuotedPathStart(lineText, idx)) continue;
       if (
         after === "/" &&
-        !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1) &&
-        isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)
+        !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1, scanState, scanOpts) &&
+        isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase, scanState, scanOpts)
       ) {
         return true;
       }
@@ -1381,13 +1695,13 @@ function lineMentionsFolder(
     }
     if (!hasValidFolderPrefix(lineText, idx, isResPath)) continue;
     if (isBoundaryAfter(after)) {
-      if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length)) continue;
+      if (isPrefixOrGuardCheck(lineText, idx, idx + folder.length, scanState, scanOpts)) continue;
       return true;
     }
     if (
       after === "/" &&
-      !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1) &&
-      isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)
+      !isPrefixOrGuardCheck(lineText, idx, idx + folder.length + 1, scanState, scanOpts) &&
+      isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase, scanState, scanOpts)
     ) {
       return true;
     }
@@ -1406,7 +1720,7 @@ function lineMentionsFolder(
  * without matching ordinary prose words. Also check `public/` and `static/` stripped folders
  * (matching direct-reference rules) and `./<subpath>/` or `../<subpath>/` relative folder literals.
  */
-function getSearchableParentFolders(relPath, resRelPath) {
+function getSearchableParentFolders(relPath, resRelPath, { onTruncated = null } = {}) {
   const seen = new Set();
   const out = [];
   const addAncestors = (p, isResPath, minDepth) => {
@@ -1466,12 +1780,15 @@ function getSearchableParentFolders(relPath, resRelPath) {
       let added = 0;
       outer: for (let end = parts.length; end >= 2; end--) {
         for (let start = 1; start < end; start++) {
-          if (added >= MAX_REL_SUBPATHS) break outer;
           const folder = parts.slice(start, end).join("/");
-          for (const relativePrefix of ["./", "../"]) {
-            const key = `relpfx:${relativePrefix}${folder}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
+          const missingPrefixes = ["./", "../"].filter((p) => !seen.has(`relpfx:${p}${folder}`));
+          if (missingPrefixes.length === 0) continue;
+          if (added >= MAX_REL_SUBPATHS) {
+            onTruncated?.("deep-folder-subpaths");
+            break outer;
+          }
+          for (const relativePrefix of missingPrefixes) {
+            seen.add(`relpfx:${relativePrefix}${folder}`);
             out.push({ folder, isResPath: false, quotedPathStart: false, relativePrefix });
           }
           added++;
@@ -1510,6 +1827,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
   max = SEARCH_MAX_MATCHES,
   rg = findRg(),
   maxLineChars = MAX_LINE_CHARS,
+  maxLineMatches = MAX_LINE_MATCHES,
   maxStdoutBuf = MAX_STDOUT_BUF,
   maxStdoutBytes = MAX_STDOUT_BYTES,
   onBeforeFinalCheck,
@@ -1605,7 +1923,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         markIncomplete(remaining() <= 0 ? "timeout" : "submodule");
       }
     }
-    inspectProjectGuards(realCwd, markIncomplete, {
+    await inspectProjectGuards(realCwd, markIncomplete, {
       deadline,
       signal,
       recordSkipped: (dir) => skippedSet.add(dir),
@@ -1664,7 +1982,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       possibleByKey.set(key, formatEntry(file, line, "folder", text, { folder, binary }));
     };
 
-    const runSearch = async (literal, { filter } = {}) => {
+    const runSearch = async (literal, { filter, caseSensitive = true } = {}) => {
       if (signal?.aborted) {
         markIncomplete("aborted");
         return [];
@@ -1680,6 +1998,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         max,
         rg,
         gitEnv,
+        caseSensitive,
         maxLineChars,
         maxStdoutBuf,
         maxStdoutBytes,
@@ -1697,7 +2016,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       }
       const matches = await runSearch(targetUid);
       for (const m of matches) {
-        if (hasBoundedLiteral(m.text, targetUid)) {
+        if (hasBoundedLiteral(m.text, targetUid, { deadline, maxLineMatches, onIncomplete: markIncomplete })) {
           addMatch(m.file, m.line, "godot-uid", m.text, m.binary);
         }
       }
@@ -1707,7 +2026,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     if (relPath.includes("/") && !signal?.aborted) {
       const matches = await runSearch(resPath);
       for (const m of matches) {
-        if (hasBoundedLiteral(m.text, resPath)) {
+        if (hasBoundedLiteral(m.text, resPath, { deadline, maxLineMatches, onIncomplete: markIncomplete })) {
           addMatch(m.file, m.line, "godot-res", m.text, m.binary);
         }
       }
@@ -1715,25 +2034,38 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       markIncomplete("aborted");
     }
 
-    // 3. Basename search + path resolution against relPath (catches relative, root-relative, alias, CSS, HTML, JSON, Godot)
+    // 3. Basename search + path resolution against relPath (catches relative, root-relative, alias, CSS, HTML, JSON, Godot,
+    // and percent-encoded parent folder names such as `my%20art/hero.png`).
     if (!signal?.aborted) {
       const matches = await runSearch(base);
       for (const m of matches) {
         if (isSkippedMatchFile(m.file, relPath)) continue;
-        const kind = verifyLineForTarget(m.file, m.text, relPath, base, resPath);
+        const kind = verifyLineForTarget(m.file, m.text, relPath, base, resPath, {
+          tryDecode: true,
+          deadline,
+          maxLineMatches,
+          onIncomplete: markIncomplete,
+        });
         if (kind) addMatch(m.file, m.line, kind, m.text, m.binary);
       }
     } else {
       markIncomplete("aborted");
     }
 
-    // 3b. URL-encoded basename search (e.g. "my%20hero.png" for "my hero.png")
+    // 3b. URL-encoded basename search (case-insensitive to catch lowercase/mixed-case %c3%a9 escapes;
+    // decoded strings are compared strictly case-sensitively and never opened).
     const encodedBase = encodeURIComponent(base);
     if (encodedBase !== base && !signal?.aborted) {
-      const matches = await runSearch(encodedBase);
+      const matches = await runSearch(encodedBase, { caseSensitive: false });
       for (const m of matches) {
         if (isSkippedMatchFile(m.file, relPath)) continue;
-        const kind = verifyLineForTarget(m.file, m.text, relPath, encodedBase, resPath, { decodeToken: true });
+        const kind = verifyLineForTarget(m.file, m.text, relPath, encodedBase, resPath, {
+          decodeToken: true,
+          caseInsensitive: true,
+          deadline,
+          maxLineMatches,
+          onIncomplete: markIncomplete,
+        });
         if (kind) addMatch(m.file, m.line, kind, m.text, m.binary);
       }
     }
@@ -1750,7 +2082,9 @@ export async function scanDarkroomUsage(cwd, rawPath, {
           targetAncestors.add(dirParts.slice(0, d).join("/"));
         }
       }
-      const parentFolders = getSearchableParentFolders(relPath, resRelPath);
+      const parentFolders = getSearchableParentFolders(relPath, resRelPath, {
+        onTruncated: (reason) => markIncomplete(reason),
+      });
       for (const { folder, isResPath, quotedPathStart, relativePrefix = null } of parentFolders) {
         if (signal?.aborted) {
           markIncomplete("aborted");
@@ -1772,13 +2106,20 @@ export async function scanDarkroomUsage(cwd, rawPath, {
               matchFile: m.file,
               targetAncestors,
               relativePrefix,
+              deadline,
+              maxLineMatches,
+              onIncomplete: markIncomplete,
             }),
         });
         for (const m of matches) {
           const folderLabel = isResPath
             ? `res://${folder}`
             : relativePrefix
-              ? findRelativeFolderMatch(m.text, folder, base, m.file, targetAncestors) ?? folder
+              ? findRelativeFolderMatch(m.text, folder, base, m.file, targetAncestors, {
+                  deadline,
+                  maxLineMatches,
+                  onIncomplete: markIncomplete,
+                }) ?? folder
               : folder;
           addPossible(m.file, m.line, folderLabel, m.text, m.binary);
         }
@@ -1831,7 +2172,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
           m.file !== dataFile &&
           !isSkippedMatchFile(m.file, dataFile) &&
           classifyFileRole(m.file) === "game" &&
-          hasBoundedFileName(m.text, dataBase),
+          hasBoundedFileName(m.text, dataBase, { deadline, maxLineMatches, onIncomplete: markIncomplete }),
       });
       if (r.matches.length > 0) {
         const res = { kind: "game", confirmed: true, incomplete: false };

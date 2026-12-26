@@ -11,6 +11,7 @@ import {
   inspectProjectGuards,
   isCredentialFile,
   MAX_ACTIVE_SCANS,
+  MAX_LINE_MATCHES,
   MAX_QUEUED_SCANS,
   parseGodotUidSidecar,
   SAFE_GIT_CONFIG_ARGS,
@@ -1307,13 +1308,13 @@ test("Round 3 L2: deadline starts before the guard walk and stops guard walk on 
   put(join(cwd, "scripts", "a.gd"), "extends Node\n");
 
   const reasons = [];
-  inspectProjectGuards(cwd, (r) => reasons.push(r), { deadline: Date.now() - 1 });
+  await inspectProjectGuards(cwd, (r) => reasons.push(r), { deadline: Date.now() - 1 });
   assert.deepEqual(reasons, ["timeout"]);
 
   const ac = new AbortController();
   ac.abort();
   const abortReasons = [];
-  inspectProjectGuards(cwd, (r) => abortReasons.push(r), { signal: ac.signal });
+  await inspectProjectGuards(cwd, (r) => abortReasons.push(r), { signal: ac.signal });
   assert.deepEqual(abortReasons, ["aborted"]);
 
   // Guard walk must expire before spawning the search engine when timeoutMs is 0.
@@ -1692,4 +1693,242 @@ test("prefix and guard checks do not mark folders unsure, while real dynamic fol
       assert.ok(rLoad.possibleUses.length >= 1, `${engineMode.label} [${c.label}]`);
     }
   }
+});
+
+test("rn-d33b5c01b4cb M1: crafted 64K lines stay linear (<200ms) and mark line-too-complex instead of unused", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Repeated unmatched-quote basename tokens (> MAX_LINE_MATCHES) in a 64K+ line
+    const cwdBase = mkdtempSync(join(temp, `r5-m1-base-${engineMode.label}-`));
+    put(join(cwdBase, "art", "hero.png"));
+    const manyBases = ('hero.png "').repeat(6500);
+    assert.ok(manyBases.length >= 64_000);
+    put(join(cwdBase, "src", "crafted.txt"), `${manyBases}\n`);
+
+    const t0 = performance.now();
+    const rBase = await scanDarkroomUsage(cwdBase, "art/hero.png", { rg: engineMode.rg });
+    const dtBase = performance.now() - t0;
+    assert.ok(dtBase < 500, `${engineMode.label} base 64K took ${dtBase.toFixed(1)}ms`);
+    assert.equal(rBase.ok, true);
+    assert.equal(rBase.state, "incomplete", `${engineMode.label}: ${JSON.stringify(rBase)}`);
+    assert.equal(rBase.unused, false, engineMode.label);
+    assert.equal(rBase.inGame, "unsure", engineMode.label);
+    assert.ok(rBase.incompleteReasons.includes("line-too-complex"), `${engineMode.label}: ${JSON.stringify(rBase.incompleteReasons)}`);
+
+    // 2. Repeated folder/subfolder tokens (> MAX_LINE_MATCHES) in a 64K+ line hitting lineMentionsFolder/isDynamicAfterSlash
+    const cwdFolder = mkdtempSync(join(temp, `r5-m1-dir-${engineMode.label}-`));
+    put(join(cwdFolder, "project.godot"), "[application]\n");
+    put(join(cwdFolder, "art", "chars", "hero.png"));
+    const manyFolders = 'res://art/chars/sub/ '.repeat(3500);
+    assert.ok(manyFolders.length >= 64_000);
+    put(join(cwdFolder, "src", "crafted.txt"), `${manyFolders}\n`);
+
+    const t1 = performance.now();
+    const rFolder = await scanDarkroomUsage(cwdFolder, "art/chars/hero.png", { rg: engineMode.rg });
+    const dtFolder = performance.now() - t1;
+    assert.ok(dtFolder < 500, `${engineMode.label} folder 64K took ${dtFolder.toFixed(1)}ms`);
+    assert.equal(rFolder.ok, true);
+    assert.equal(rFolder.state, "incomplete", `${engineMode.label}: ${JSON.stringify(rFolder)}`);
+    assert.equal(rFolder.unused, false, engineMode.label);
+    assert.ok(rFolder.incompleteReasons.includes("line-too-complex"), `${engineMode.label}: ${JSON.stringify(rFolder.incompleteReasons)}`);
+
+    // 3. Unclosed quote followed by 64K of non-quote chars + repeated tokens stays fast with linear scanState
+    const cwdUnclosed = mkdtempSync(join(temp, `r5-m1-unclosed-${engineMode.label}-`));
+    put(join(cwdUnclosed, "project.godot"), "[application]\n");
+    put(join(cwdUnclosed, "art", "chars", "hero.png"));
+    const unclosedLine = '"' + "x".repeat(60_000) + ' "art/chars/sub/'.repeat(200);
+    put(join(cwdUnclosed, "src", "unclosed.txt"), `${unclosedLine}\n`);
+
+    const t2 = performance.now();
+    const rUnclosed = await scanDarkroomUsage(cwdUnclosed, "art/chars/hero.png", { rg: engineMode.rg });
+    const dtUnclosed = performance.now() - t2;
+    assert.ok(dtUnclosed < 500, `${engineMode.label} unclosed 64K took ${dtUnclosed.toFixed(1)}ms`);
+    assert.equal(rUnclosed.ok, true);
+    assert.equal(rUnclosed.state, "none-found", engineMode.label);
+    assert.equal(rUnclosed.unused, true, engineMode.label);
+    assert.equal(rUnclosed.incomplete, false, engineMode.label);
+
+    // 4. Lower custom maxLineMatches cap triggers line-too-complex cleanly
+    const cwdCap = mkdtempSync(join(temp, `r5-m1-cap-${engineMode.label}-`));
+    put(join(cwdCap, "art", "hero.png"));
+    put(join(cwdCap, "src", "small.txt"), "hero.pngx ".repeat(10) + "\n");
+    const rCap = await scanDarkroomUsage(cwdCap, "art/hero.png", { rg: engineMode.rg, maxLineMatches: 5 });
+    assert.equal(rCap.state, "incomplete");
+    assert.equal(rCap.unused, false);
+    assert.ok(rCap.incompleteReasons.includes("line-too-complex"));
+  }
+
+  // Tight benchmark directly on a crafted 64K line (single rg run, excluding engine spawn overhead)
+  const benchCwd = mkdtempSync(join(temp, "r5-m1-bench-"));
+  put(join(benchCwd, "art", "hero.png"));
+  const crafted = `${'"art/sub/ '.repeat(4000)}${"z".repeat(24_000)}${'hero.pngx '.repeat(300)}`;
+  put(join(benchCwd, "src", "bench.txt"), `${crafted}\n`);
+  assert.ok(MAX_LINE_MATCHES >= 1024);
+  const start = performance.now();
+  const benchRes = await scanDarkroomUsage(benchCwd, "art/hero.png");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 200, `crafted 64K scan must complete under 200ms, took ${elapsed.toFixed(1)}ms`);
+  assert.equal(benchRes.ok, true);
+  assert.equal(benchRes.state, "incomplete");
+  assert.equal(benchRes.unused, false);
+  assert.ok(benchRes.incompleteReasons.includes("line-too-complex"));
+});
+
+test("rn-d33b5c01b4cb L1: deep folders exceeding MAX_REL_SUBPATHS mark deep-folder-subpaths instead of unused", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 6 directory segments => 15 relative subpath pairs > MAX_REL_SUBPATHS (12)
+    const cwdDeep = mkdtempSync(join(temp, `r5-l1-deep-${engineMode.label}-`));
+    put(join(cwdDeep, "a", "b", "c", "d", "e", "f", "hero.png"));
+    const rDeep = await scanDarkroomUsage(cwdDeep, "a/b/c/d/e/f/hero.png", { rg: engineMode.rg });
+    assert.equal(rDeep.ok, true);
+    assert.equal(rDeep.state, "incomplete", `${engineMode.label}: ${JSON.stringify(rDeep)}`);
+    assert.equal(rDeep.unused, false, engineMode.label);
+    assert.equal(rDeep.inGame, "unsure", engineMode.label);
+    assert.equal(rDeep.incomplete, true, engineMode.label);
+    assert.ok(rDeep.incompleteReasons.includes("deep-folder-subpaths"), `${engineMode.label}: ${JSON.stringify(rDeep.incompleteReasons)}`);
+
+    // 5 directory segments => 10 relative subpath pairs <= MAX_REL_SUBPATHS (12)
+    const cwdOk = mkdtempSync(join(temp, `r5-l1-ok-${engineMode.label}-`));
+    put(join(cwdOk, "a", "b", "c", "d", "e", "hero.png"));
+    const rOk = await scanDarkroomUsage(cwdOk, "a/b/c/d/e/hero.png", { rg: engineMode.rg });
+    assert.equal(rOk.ok, true);
+    assert.equal(rOk.state, "none-found", `${engineMode.label}: ${JSON.stringify(rOk)}`);
+    assert.equal(rOk.unused, true, engineMode.label);
+    assert.equal(rOk.incomplete, false, engineMode.label);
+    assert.deepEqual(rOk.incompleteReasons, [], engineMode.label);
+  }
+});
+
+test("rn-d33b5c01b4cb L2: lowercase/mixed-case percent-encoding and percent-encoded folder names match safely", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Lowercase & mixed-case percent-encoded basename + percent-encoded folder name
+    const cwd = mkdtempSync(join(temp, `r5-l2-${engineMode.label}-`));
+    put(join(cwd, "my art", "héro.png"));
+    put(join(cwd, "lower.html"), '<img src="my art/h%c3%a9ro.png" />\n');
+    put(join(cwd, "mixed.html"), '<img src="my%20art/h%c3%A9ro.png" />\n');
+    put(join(cwd, "bad-traversal.html"), '<img src="my%20art/%2e%2e/my%20art/h%c3%a9ro.png" />\n');
+    put(join(cwd, "bad-slash.html"), '<img src="my%20art/..%2fh%c3%a9ro.png" />\n');
+    put(join(cwd, "wrong-dir.html"), '<img src="other%20art/h%c3%a9ro.png" />\n');
+
+    const res = await scanDarkroomUsage(cwd, "my art/héro.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "used", `${engineMode.label}: ${JSON.stringify(res)}`);
+    assert.equal(res.inGame, "yes", engineMode.label);
+    assert.equal(res.unused, false, engineMode.label);
+    assert.equal(res.incomplete, false, engineMode.label);
+    assert.deepEqual(
+      res.usedBy.map((u) => [u.file, u.line, u.matchKind]),
+      [
+        ["lower.html", 1, "html-attr"],
+        ["mixed.html", 1, "html-attr"],
+      ],
+      engineMode.label,
+    );
+
+    // 2. Percent-encoded folder name with plain ASCII basename
+    const cwdFolder = mkdtempSync(join(temp, `r5-l2-folder-${engineMode.label}-`));
+    put(join(cwdFolder, "my art", "hero.png"));
+    put(join(cwdFolder, "index.html"), '<img src="my%20art/hero.png" />\n');
+    put(join(cwdFolder, "other.html"), '<img src="other%20art/hero.png" />\n');
+    put(join(cwdFolder, "traversal.html"), '<img src="my%20art/%2e%2e/my%20art/hero.png" />\n');
+
+    const rFolder = await scanDarkroomUsage(cwdFolder, "my art/hero.png", { rg: engineMode.rg });
+    assert.equal(rFolder.ok, true);
+    assert.equal(rFolder.state, "used", `${engineMode.label}: ${JSON.stringify(rFolder)}`);
+    assert.deepEqual(rFolder.usedBy.map((u) => u.file), ["index.html"], engineMode.label);
+
+    // 3. Wrong-case decoded basename must NOT be reported as a direct match (usedBy empty).
+    // (Note: the folder pass may still conservatively flag `maybe` because `%c` resembles a format specifier.)
+    const cwdCase = mkdtempSync(join(temp, `r5-l2-case-${engineMode.label}-`));
+    put(join(cwdCase, "art", "Héro.png"));
+    put(join(cwdCase, "wrong.html"), '<img src="art/h%c3%a9ro.png" />\n');
+    const rCase = await scanDarkroomUsage(cwdCase, "art/Héro.png", { rg: engineMode.rg });
+    assert.equal(rCase.ok, true);
+    assert.deepEqual(rCase.usedBy, [], `${engineMode.label}: ${JSON.stringify(rCase)}`);
+    assert.notEqual(rCase.state, "used", `${engineMode.label}: ${JSON.stringify(rCase)}`);
+  }
+});
+
+test("rn-d33b5c01b4cb L4: unquoted partial prefixes in .cfg/.ini trigger maybe without matching static siblings", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cases = [
+      { label: "res:// partial prefix", file: "config/chars.cfg", code: "path=res://art/chars/hero_\n" },
+      { label: "rel partial prefix", file: "config/chars.ini", code: "path=art/chars/hero_\n" },
+      { label: "partial prefix with comment", file: "config/chars.ini", code: "path=res://art/chars/hero_ ; prefix\n" },
+      { label: "unquoted format placeholder", file: "config/chars.cfg", code: "path=res://art/chars/hero_%02d.png\n" },
+      { label: "unquoted brace placeholder", file: "config/chars.cfg", code: "path=res://art/chars/hero_{id}.png\n" },
+    ];
+    for (const c of cases) {
+      const cwd = mkdtempSync(join(temp, `r5-l4-hit-${engineMode.label}-`));
+      put(join(cwd, "project.godot"), "[application]\n");
+      put(join(cwd, "art", "chars", "hero_1.png"));
+      put(join(cwd, c.file), c.code);
+      put(join(cwd, "scripts", "loader.gd"), 'const CFG = "res://config/chars.cfg"\n');
+      const res = await scanDarkroomUsage(cwd, "art/chars/hero_1.png", { rg: engineMode.rg });
+      assert.equal(res.ok, true);
+      assert.equal(res.state, "maybe", `${engineMode.label} [${c.label}]: ${JSON.stringify(res)}`);
+      assert.equal(res.unused, false, `${engineMode.label} [${c.label}]`);
+      assert.equal(res.incomplete, false, `${engineMode.label} [${c.label}]`);
+      assert.deepEqual(res.possibleUses.map((u) => [u.file, u.line]), [[c.file, 1]], `${engineMode.label} [${c.label}]`);
+    }
+
+    // Negative: unquoted static siblings and subfolders must NOT trigger maybe
+    const cwdNeg = mkdtempSync(join(temp, `r5-l4-neg-${engineMode.label}-`));
+    put(join(cwdNeg, "project.godot"), "[application]\n");
+    put(join(cwdNeg, "art", "chars", "hero_1.png"));
+    put(join(cwdNeg, "config", "chars.cfg"), [
+      "other=res://art/chars/other.png",
+      "sibling=res://art/chars/hero_2.png",
+      "sub=res://art/chars/sub/hero_",
+      "note=check art/chars/hero_other.png",
+    ].join("\n") + "\n");
+    const rNeg = await scanDarkroomUsage(cwdNeg, "art/chars/hero_1.png", { rg: engineMode.rg });
+    assert.equal(rNeg.ok, true);
+    assert.equal(rNeg.state, "none-found", `${engineMode.label}: ${JSON.stringify(rNeg.possibleUses)}`);
+    assert.equal(rNeg.unused, true, engineMode.label);
+    assert.equal(rNeg.inGame, "no", engineMode.label);
+  }
+});
+
+test("rn-d33b5c01b4cb L5: inspectProjectGuards is async, yields to event loop, and still catches compressed resources & symlinks", async () => {
+  const cwd = mkdtempSync(join(temp, "r5-l5-async-"));
+  for (let d = 0; d < 24; d++) {
+    for (let f = 0; f < 5; f++) {
+      put(join(cwd, `dir_${d}`, `file_${f}.txt`), "ok\n");
+    }
+  }
+  put(join(cwd, "packed.scn"), Buffer.concat([Buffer.from("RSCC"), Buffer.from([0x00, 0x01, 0x02])]));
+  const outside = mkdtempSync(join(temp, "r5-l5-out-"));
+  const outFile = put(join(outside, "ext.gd"), "extends Node\n");
+  symlinkSync(outFile, join(cwd, "link.gd"));
+
+  const reasons = [];
+  let timerFiredDuringWalk = false;
+  const walkPromise = inspectProjectGuards(cwd, (r) => reasons.push(r));
+  assert.ok(walkPromise && typeof walkPromise.then === "function", "inspectProjectGuards must return a Promise");
+  const timerPromise = new Promise((resolve) => {
+    setImmediate(() => {
+      timerFiredDuringWalk = true;
+      resolve();
+    });
+  });
+  await Promise.all([walkPromise, timerPromise]);
+  assert.equal(timerFiredDuringWalk, true);
+  assert.ok(reasons.includes("compressed-resource"), JSON.stringify(reasons));
+  assert.ok(reasons.includes("symlink-file"), JSON.stringify(reasons));
 });
