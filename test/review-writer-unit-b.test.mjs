@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters } from "../server/review-risk.mjs";
-import { loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, defaultGit } from "../server/review-writer-evidence.mjs";
+import { loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, runLogShowsGitCommit, defaultGit } from "../server/review-writer-evidence.mjs";
 import { createManagedWorktree } from "../server/team-worktrees.mjs";
 import { cumulativeWriters, pathOutsideCwd, runActivityFromLog, shellMayWrite, toolCallWriteEffect } from "../server/review-writer.mjs";
 
@@ -117,6 +117,57 @@ test("idea-2983 good case: other-repo run outside all in-scope commit windows is
   const labels = { branch, stakes: "tierA-security" };
   const review = await inspectReview(wt.path, labels);
   assert.deepEqual(await promiseWriters(wt.path, labels, review, agents), ["gemini"]);
+}));
+
+test("idea-2983 L1: other-repo run outside commit windows is kept if its logged writes touch this repo's folders", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "mod-modes-l1";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const clone = initRepoWithOrigin(dir, "VibeSquad-bakeoff");
+  const wt = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wt.path, "auth.ts", T0);
+  writeRunnerLog(runnerHome, "rn-l1-gem", wt.path, T0 - 5 * MIN, T0 + 5 * MIN);
+  const gem = makeAgent("rn-l1-gem", "antigravity-cli", "gemini-4-neon", wt.path, {
+    startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch,
+  });
+  git(clone, ["checkout", "-q", "-b", branch]);
+
+  // Write tool targeting this repo's worktree 3 hours before commit -> MUST stay as extra writer.
+  writeRunnerLog(runnerHome, "rn-l1-cl-write", clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [
+    { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Write", input: { file_path: join(wt.path, "auth.ts") } },
+  ]);
+  const clWrite = makeAgent("rn-l1-cl-write", "claude", "claude-opus-5-5", clone, {
+    startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+  });
+  const labels = { branch, stakes: "tierA-security" };
+  const review = await inspectReview(wt.path, labels);
+  assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, clWrite]), ["claude", "gemini"], "other-repo Write into this repo kept");
+
+  // Shell redirect targeting this repo's worktree 3 hours before commit -> MUST stay as extra writer.
+  writeRunnerLog(runnerHome, "rn-l1-cl-redir", clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [
+    { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `echo hi > ${join(wt.path, "auth.ts")}` } },
+  ]);
+  const clRedir = makeAgent("rn-l1-cl-redir", "claude", "claude-opus-5-5", clone, {
+    startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+  });
+  assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, clRedir]), ["claude", "gemini"], "other-repo redirect into this repo kept");
+
+  // cd into this repo's worktree + relative redirect 3 hours before commit -> MUST stay as extra writer.
+  writeRunnerLog(runnerHome, "rn-l1-cl-cd", clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [
+    { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Bash", input: { command: `cd ${wt.path} && echo hi > auth.ts` } },
+  ]);
+  const clCd = makeAgent("rn-l1-cl-cd", "claude", "claude-opus-5-5", clone, {
+    startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+  });
+  assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, clCd]), ["claude", "gemini"], "other-repo cd+redirect into this repo kept");
+
+  // Write tool staying inside its own clone repo 3 hours before commit -> still dropped.
+  writeRunnerLog(runnerHome, "rn-l1-cl-own", clone, T0 - 3 * HOUR, T0 - 3 * HOUR + 5 * MIN, [
+    { type: "tool", phase: "call", ts: T0 - 3 * HOUR + MIN, name: "Write", input: { file_path: join(clone, "notes.md") } },
+  ]);
+  const clOwn = makeAgent("rn-l1-cl-own", "claude", "claude-opus-5-5", clone, {
+    startMs: T0 - 3 * HOUR, endMs: T0 - 3 * HOUR + 5 * MIN, branch,
+  });
+  assert.deepEqual(await promiseWriters(wt.path, labels, review, [gem, clOwn]), ["gemini"], "other-repo write inside clone still dropped");
 }));
 
 test("idea-2983 H1: other-repo Claude run overlapping an in-scope commit stays as an extra writer", withTempEnv(async ({ dir, runnerHome, env }) => {
@@ -342,7 +393,7 @@ test("idea-3677 integration: no-commit Planner with external redirect excluded; 
 // Idea 3269: Non-code-profile runs committing in their own worktree + H3 (lifetime alone never explains a commit)
 // =====================================================================================================================
 
-test("idea-3269 good case: UX Review committing in its own worktree explains that commit and counts as a writer", withTempEnv(async ({ dir, runnerHome, env }) => {
+test("idea-3269 (H1 decision): non-code UX Review alone cannot explain a commit (refused as on bb3bef189)", withTempEnv(async ({ dir, runnerHome, env }) => {
   const branch = "desk-quiet-q1-ux";
   const repo = initRepoWithOrigin(dir, "VibeSquad");
   const wtBuilder = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
@@ -352,6 +403,7 @@ test("idea-3269 good case: UX Review committing in its own worktree explains tha
   writeRunnerLog(runnerHome, "rn-3269-gem", wtBuilder.path, T0 - 5 * MIN, T0 + 5 * MIN);
 
   // Haiku UX Review commits a docs report in its own linked worktree at T0 + 30m (when Gemini is no longer alive).
+  // Per lead H1 decision, non-code runs never explain commits, so this is refused as Unexplained Tier A commit.
   const wtUx = createManagedWorktree(repo, "desk-quiet-q1-ux-report", { env, baseRef: branch, full: true, warn: () => {} });
   commitFile(wtUx.path, "docs-report.md", T0 + 30 * MIN);
   const uxTip = git(wtUx.path, ["rev-parse", "HEAD"]);
@@ -364,8 +416,7 @@ test("idea-3269 good case: UX Review committing in its own worktree explains tha
   ];
   const labels = { branch, stakes: "tierA-security" };
   const review = await inspectReview(wtBuilder.path, labels);
-  // Explained AND Claude (UX Review's family) counts as a writer so Claude cannot review its own commit.
-  assert.deepEqual(await promiseWriters(wtBuilder.path, labels, review, agents), ["claude", "gemini"]);
+  await assert.rejects(() => promiseWriters(wtBuilder.path, labels, review, agents), /Unexplained Tier A commit/);
 }));
 
 test("idea-3269 H3: UX Review lifetime alone NEVER explains an unrecorded lead commit not in its st.made", withTempEnv(async ({ dir, runnerHome, env }) => {
@@ -435,10 +486,10 @@ test("idea-3269 edge cases: rebased/amended commit in UX worktree, stale UX life
   const labels = { branch, stakes: "tierA-security" };
   const review = await inspectReview(wtBuilder.path, labels);
 
-  // Rebased/amended commit with commitMs inside UX Review's window + in st.made -> explained and counts as writer.
+  // Unexplained rebased/amended commit with only UX Review covering it -> refused (H1 decision).
   const gem = makeAgent("rn-3269e-gem", "antigravity-cli", "gemini-4-neon", wtBuilder.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch });
   const ux = makeAgent("rn-3269e-ux", "claude", "claude-haiku-4-5", wtUx.path, { startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review" });
-  assert.deepEqual(await promiseWriters(wtBuilder.path, labels, review, [gem, ux]), ["claude", "gemini"]);
+  await assert.rejects(() => promiseWriters(wtBuilder.path, labels, review, [gem, ux]), /Unexplained Tier A commit/);
 
   // Stale UX Review (lifetime hours earlier, neither authorMs nor commitMs inside its window) -> cannot explain -> throws.
   writeRunnerLog(runnerHome, "rn-3269e-old-ux", wtUx.path, T0 - 5 * HOUR, T0 - 5 * HOUR + 5 * MIN);
@@ -474,66 +525,114 @@ test("Solid277 H1 / P1: UX Review sharing builder worktree must NOT explain an u
   await assert.rejects(() => promiseWriters(wtB.path, labels, review, agents), /Unexplained Tier A commit/);
 }));
 
-test("Solid277 H1 variants: symlinked review worktree disqualifies non-code run", withTempEnv(async ({ dir, runnerHome, env }) => {
-  const branch = "h1-sym-review";
-  const repo = initRepoWithOrigin(dir, "VibeSquad");
-  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
-  commitFile(wtB.path, "auth.ts", T0);
-  writeRunnerLog(runnerHome, "rn-h1v-gem", wtB.path, T0 - 5 * MIN, T0 + 5 * MIN);
-  const gem = makeAgent("rn-h1v-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch });
+test("Solid287 M2: runLogShowsGitCommit detects merge/rebase/pull, fails closed on missing/unreadable/corrupt logs, ignores npm/build", withTempEnv(async ({ runnerHome }) => {
+  const commits = [{ authorMs: T0 + 30 * MIN, commitMs: T0 + 30 * MIN }];
+  const writeCmd = (id, call) => writeRunnerLog(runnerHome, id, "/x", T0 + 25 * MIN, T0 + 35 * MIN, [call]);
 
-  // Place the symlink inside the managed worktrees dir so loadRunWorktrees indexes it with st.made.
-  const wtBSym = join(path.dirname(wtB.path), "wtb-symlink");
-  symlinkSync(wtB.path, wtBSym);
-  commitFile(wtB.path, "lead-a.ts", T0 + 30 * MIN);
-  writeRunnerLog(runnerHome, "rn-h1v-ux-sym", wtBSym, T0 + 25 * MIN, T0 + 35 * MIN);
-  const uxSym = makeAgent("rn-h1v-ux-sym", "claude", "claude-haiku-4-5", wtBSym, { startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review" });
-  const labels = { branch, stakes: "tierA-security" };
-  const reviewA = await inspectReview(wtB.path, labels);
-  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewA, [gem, uxSym]), /Unexplained Tier A commit/, "symlink to review worktree");
+  // merge, rebase, pull (Bash + ACP execute) -> true
+  for (const [idx, call] of [
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git merge --no-ff side" } },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git rebase master" } },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git pull --no-rebase" } },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git pull" } },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, kind: "execute", command: "git merge --no-ff topic" },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, kind: "execute", command: "git rebase origin/master" },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, kind: "execute", command: "git pull --ff-only" },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git -c alias.c=commit c -m x" } },
+    // Missing timestamp on a matching commit call -> fail closed (true)
+    { type: "tool", phase: "call", name: "Bash", input: { command: "git commit -m no-ts" } },
+  ].entries()) {
+    const id = `rn-m2-hit-${idx}`;
+    writeCmd(id, call);
+    assert.equal(await runLogShowsGitCommit(id, commits, { home: runnerHome }), true, `expected true for case ${idx}: ${JSON.stringify(call)}`);
+  }
+
+  // Ordinary UX Review commands (npm, build, scripts, read-only git merge-base/log) -> false
+  for (const [idx, command] of [
+    "npm test",
+    "npm run build",
+    "npm run typecheck && node scripts/check.mjs",
+    "git merge-base master HEAD",
+    "git merge-base master HEAD && npm run build",
+    "git log --grep=merge -n 5",
+    "git log --grep=pull -n 5",
+    "git status",
+  ].entries()) {
+    const id = `rn-m2-ok-${idx}`;
+    writeCmd(id, { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command } });
+    assert.equal(await runLogShowsGitCommit(id, commits, { home: runnerHome }), false, `expected false for: ${command}`);
+  }
+
+  // Missing log -> true (fail closed)
+  assert.equal(await runLogShowsGitCommit("rn-m2-missing", commits, { home: runnerHome }), true, "missing log fails closed");
+
+  // Invalid id -> true (fail closed)
+  assert.equal(await runLogShowsGitCommit("../bad", commits, { home: runnerHome }), true, "invalid id fails closed");
+
+  // Corrupt JSON line -> true (fail closed)
+  mkdirSync(join(runnerHome, "agents"), { recursive: true });
+  writeFileSync(join(runnerHome, "agents", "rn-m2-corrupt.jsonl"), `{"type":"created","ts":${T0}}\n{not-json\n`);
+  assert.equal(await runLogShowsGitCommit("rn-m2-corrupt", commits, { home: runnerHome }), true, "corrupt log fails closed");
+
+  // Non-object JSON line -> true (fail closed)
+  writeFileSync(join(runnerHome, "agents", "rn-m2-nonobj.jsonl"), `{"type":"created","ts":${T0}}\n"oops"\n`);
+  assert.equal(await runLogShowsGitCommit("rn-m2-nonobj", commits, { home: runnerHome }), true, "non-object log fails closed");
+
+  // Directory instead of file -> true (fail closed)
+  mkdirSync(join(runnerHome, "agents", "rn-m2-dir.jsonl"), { recursive: true });
+  assert.equal(await runLogShowsGitCommit("rn-m2-dir", commits, { home: runnerHome }), true, "directory log fails closed");
+
+  // Oversized log -> true (fail closed)
+  writeCmd("rn-m2-big", { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git status" } });
+  assert.equal(await runLogShowsGitCommit("rn-m2-big", commits, { home: runnerHome, maxBytes: 10 }), true, "oversized log fails closed");
+
+  // Empty commits list -> false
+  assert.equal(await runLogShowsGitCommit("rn-m2-missing", [], { home: runnerHome }), false, "no commits returns false");
 }));
 
-test("Solid277 H1 variants: archived symlink co-tenant, subdir agent, and unknown cwd disqualify non-code run", withTempEnv(async ({ dir, runnerHome, env }) => {
-  const branch = "h1-variants";
+test("Solid287 M2 integration: ordinary UX Review with npm/build is not counted; missing/corrupt log IS counted", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "m2-shared-ux";
   const repo = initRepoWithOrigin(dir, "VibeSquad");
   const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
   commitFile(wtB.path, "auth.ts", T0);
-  writeRunnerLog(runnerHome, "rn-h1v-gem", wtB.path, T0 - 5 * MIN, T0 + 5 * MIN);
-  const gem = makeAgent("rn-h1v-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch });
-
-  // UX Review in its own wtUx, with a commit in wtUx's st.made.
-  const wtUx = createManagedWorktree(repo, "h1-variants-ux", { env, baseRef: branch, full: true, warn: () => {} });
-  const subDir = join(wtUx.path, "sub");
-  mkdirSync(subDir, { recursive: true });
-  commitFile(wtUx.path, "ux-or-lead.ts", T0 + 40 * MIN);
-  git(wtB.path, ["merge", "--ff-only", "-q", git(wtUx.path, ["rev-parse", "HEAD"])]);
-  writeRunnerLog(runnerHome, "rn-h1v-ux-own", wtUx.path, T0 + 36 * MIN, T0 + 45 * MIN);
-  const uxOwn = makeAgent("rn-h1v-ux-own", "claude", "claude-haiku-4-5", wtUx.path, { startMs: T0 + 36 * MIN, endMs: T0 + 45 * MIN, branch, profile: "UX Review" });
+  commitFile(wtB.path, "ux-fix.ts", T0 + 30 * MIN);
+  writeRunnerLog(runnerHome, "rn-m2i-gem", wtB.path, T0 - 5 * MIN, T0 + 60 * MIN);
+  const gem = makeAgent("rn-m2i-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 60 * MIN, branch });
   const labels = { branch, stakes: "tierA-security" };
-  const reviewB = await inspectReview(wtB.path, labels);
+  const review = await inspectReview(wtB.path, labels);
 
-  // Control: exclusive wtUx succeeds (explains commit and counts claude).
-  assert.deepEqual(await promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn]), ["claude", "gemini"], "exclusive wtUx control");
-
-  // Variant B: archived earlier agent used wtUx (via a symlink!) -> disqualified.
-  const wtUxSym = join(dir, "wtux-symlink");
-  symlinkSync(wtUx.path, wtUxSym);
-  const archivedCotenant = makeAgent("rn-h1v-old", "codex", "gpt-5.4", wtUxSym, {
-    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed", labels: { archived: "true" },
+  // Ordinary UX Review running npm test & npm run build in shared worktree -> NOT counted.
+  writeRunnerLog(runnerHome, "rn-m2i-ux-npm", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN, [
+    { type: "tool", phase: "call", ts: T0 + 28 * MIN, name: "Bash", input: { command: "npm run build" } },
+    { type: "tool", phase: "call", ts: T0 + 29 * MIN, name: "Bash", input: { command: "npm test" } },
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "node scripts/check.mjs" } },
+  ]);
+  const uxNpm = makeAgent("rn-m2i-ux-npm", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
   });
-  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, archivedCotenant]), /Unexplained Tier A commit/, "archived symlink co-tenant");
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxNpm]), ["gemini"], "npm/build UX Review not counted");
 
-  // Variant C: another agent record with unknown/missing cwd -> unknown = shared -> disqualified.
-  const unknownCwdAgent = makeAgent("rn-h1v-unk", "codex", "gpt-5.4", "", {
-    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed",
+  // Missing log in shared worktree with overlapping commit -> COUNTED.
+  const uxMissing = makeAgent("rn-m2i-ux-missing", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
   });
-  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, unknownCwdAgent]), /Unexplained Tier A commit/, "unknown cwd agent");
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxMissing]), ["claude", "gemini"], "missing log counted");
 
-  // Variant D: another agent ran inside a subdirectory of wtUx -> disqualified.
-  const subdirAgent = makeAgent("rn-h1v-sub", "codex", "gpt-5.4", subDir, {
-    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed",
+  // Corrupt log in shared worktree with overlapping commit -> COUNTED.
+  writeFileSync(join(runnerHome, "agents", "rn-m2i-ux-corrupt.jsonl"), "{corrupt\n");
+  const uxCorrupt = makeAgent("rn-m2i-ux-corrupt", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
   });
-  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, subdirAgent]), /Unexplained Tier A commit/, "subdir co-tenant");
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxCorrupt]), ["claude", "gemini"], "corrupt log counted");
+
+  // git merge in shared worktree with overlapping commit -> COUNTED.
+  writeRunnerLog(runnerHome, "rn-m2i-ux-merge", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN, [
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git merge --no-ff side" } },
+  ]);
+  const uxMerge = makeAgent("rn-m2i-ux-merge", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
+  });
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxMerge]), ["claude", "gemini"], "git merge counted");
 }));
 
 test("Solid277 L4: non-code run committing in shared builder worktree counts when its log shows a git commit", withTempEnv(async ({ dir, runnerHome, env }) => {
@@ -841,7 +940,7 @@ test("Solid277 M1 unit: file edit tools enforce redirect roots, real paths, /pro
       assert.equal(toolCallWriteEffect(claude(tool, "/sys/kernel/x"), wtA, opts), "write", `${tool} /sys`);
       assert.equal(toolCallWriteEffect(claude(tool, "/dev/fd/9"), wtA, opts), "write", `${tool} /dev`);
       assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/hard.ts"), wtA, opts), "write", `${tool} hardlink`);
-      assert.equal(toolCallWriteEffect(claude(tool, "../wt-b/auth.ts"), wtA, opts), "write", `${tool} relative ..`);
+      assert.equal(toolCallWriteEffect(claude(tool, "../vs-m1-wt-b/auth.ts"), wtA, opts), "write", `${tool} relative ..`);
       assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/../vs-m1-wt-b/auth.ts"), wtA, opts), "write", `${tool} abs ..`);
     }
     assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", name: "NotebookEdit", input: { notebook_path: `${wtB}/n.ipynb` } }, wtA, opts), "write", "NotebookEdit other wt");
@@ -931,3 +1030,83 @@ test("Solid277 M1 integration: Write/Edit into sibling worktree stays writer; pl
   assert.deepEqual(await runCheck("rn-m1i-scratch", { name: "Write", input: { file_path: `${V_EXT}/.vibesquad/scratch/VibeSquad/u/note.md` } }), ["gemini"], "VS scratch outside repo excluded");
   void wtRoot;
 }));
+
+test("Solid287 M1: relative Gemini (agy) and Claude tool-edit paths resolve against run folder", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-m1-rel-"));
+  try {
+    const realDir = realpathSync(dir);
+    const V = "/vs-m1r";
+    const toReal = (p) => (typeof p === "string" && (p === V || p.startsWith(V + "/")) ? realDir + p.slice(V.length) : p);
+    const fromReal = (p) => (typeof p === "string" && (p === realDir || p.startsWith(realDir + "/")) ? V + p.slice(realDir.length) : p);
+    const fsOps = {
+      lstatSync: (p, o) => fs.lstatSync(toReal(p), o),
+      readlinkSync: (p, o) => {
+        const out = fs.readlinkSync(toReal(p), o);
+        return typeof out === "string" ? fromReal(out) : out;
+      },
+      realpathSync: (p, o) => {
+        const out = fs.realpathSync(toReal(p), o);
+        return typeof out === "string" ? fromReal(out) : out;
+      },
+    };
+    const fakeHome = join(dir, "home");
+    const repo = join(dir, "repo");
+    const common = join(repo, ".git");
+    const wtRoot = join(fakeHome, ".vibesquad", "worktrees");
+    const wtA = join(wtRoot, "VibeSquad", "unit-a");
+    const wtB = join(wtRoot, "VibeSquad", "unit-b");
+    const scratch = join(fakeHome, ".vibesquad", "scratch", "VibeSquad", "u");
+    const brain = join(fakeHome, ".gemini", "antigravity-cli", "brain", "abc");
+    for (const d of [common, wtA, wtB, scratch, brain]) mkdirSync(d, { recursive: true });
+    symlinkSync(fromReal(wtB), join(scratch, "link-to-wtb"));
+    symlinkSync(fromReal(repo), join(scratch, "link-to-repo"));
+    const symCwd = join(dir, "cwd-link-to-wtb");
+    symlinkSync(fromReal(wtB), symCwd);
+
+    // Map into non-scratch virtual paths so TMPDIR (~/.cache) doesn't trigger SCRATCH_PATH_RE.
+    const vRepo = fromReal(repo);
+    const vCommon = fromReal(common);
+    const vWtRoot = fromReal(wtRoot);
+    const vWtA = fromReal(wtA);
+    const vWtB = fromReal(wtB);
+    const vSymCwd = fromReal(symCwd);
+
+    const opts = { redirectRoots: [vCommon, vRepo, vWtRoot, vWtA, vWtB], fsOps };
+    const agyEdit = (rel) => ({ type: "tool", phase: "call", kind: "edit", name: `File ${rel}` });
+    const claudeWrite = (rel) => ({ type: "tool", phase: "call", name: "Write", input: { file_path: rel } });
+
+    // Relative scratch & ~/.gemini brain edits from wtA -> "none".
+    const relScratch = "../../../scratch/VibeSquad/u/notes.md";
+    const relBrain = "../../../../.gemini/antigravity-cli/brain/abc/plan.md";
+    assert.equal(toolCallWriteEffect(agyEdit(relScratch), vWtA, opts), "none", "agy rel scratch");
+    assert.equal(toolCallWriteEffect(agyEdit(relBrain), vWtA, opts), "none", "agy rel brain");
+    assert.equal(toolCallWriteEffect(claudeWrite(relScratch), vWtA, opts), "none", "claude rel scratch");
+    assert.equal(toolCallWriteEffect(claudeWrite(relBrain), vWtA, opts), "none", "claude rel brain");
+
+    // Relative path landing in another worktree of the same repo or the reviewed repo -> "write".
+    const relOtherWt = "../unit-b/auth.ts";
+    const relOwnWt = "../unit-a/auth.ts";
+    const relRepo = path.relative(vWtA, join(vRepo, "auth.ts"));
+    assert.equal(toolCallWriteEffect(agyEdit(relOtherWt), vWtA, opts), "write", "agy rel other wt");
+    assert.equal(toolCallWriteEffect(agyEdit(relOwnWt), vWtA, opts), "write", "agy rel own wt");
+    assert.equal(toolCallWriteEffect(agyEdit(relRepo), vWtA, opts), "write", "agy rel reviewed repo");
+    assert.equal(toolCallWriteEffect(claudeWrite(relOtherWt), vWtA, opts), "write", "claude rel other wt");
+
+    // Relative path through a symlink into another worktree or the reviewed repo -> "write".
+    assert.equal(toolCallWriteEffect(agyEdit("../../../scratch/VibeSquad/u/link-to-wtb/auth.ts"), vWtA, opts), "write", "agy rel symlink->wtB");
+    assert.equal(toolCallWriteEffect(agyEdit("../../../scratch/VibeSquad/u/link-to-repo/auth.ts"), vWtA, opts), "write", "agy rel symlink->repo");
+
+    // Relative path with interior ".." -> "write".
+    assert.equal(toolCallWriteEffect(agyEdit("../../../scratch/../worktrees/VibeSquad/unit-b/auth.ts"), vWtA, opts), "write", "agy rel interior ..");
+
+    // Unknown / missing / relative / nonexistent run folder -> "write".
+    assert.equal(toolCallWriteEffect(agyEdit(relScratch), "", opts), "write", "empty cwd");
+    assert.equal(toolCallWriteEffect(agyEdit(relScratch), "rel/cwd", opts), "write", "relative cwd");
+    assert.equal(toolCallWriteEffect(agyEdit(relScratch), join(vWtRoot, "VibeSquad", "missing-wt"), opts), "write", "nonexistent cwd");
+
+    // Symlinked run cwd: relative path resolves against real cwd, still inside forbidden roots -> "write".
+    assert.equal(toolCallWriteEffect(agyEdit("../unit-a/auth.ts"), vSymCwd, opts), "write", "symlinked cwd rel into wtA");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

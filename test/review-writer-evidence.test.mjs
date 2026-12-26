@@ -1501,8 +1501,8 @@ test(
     writeFileSync(join(home, "agents-archive", "rn-old1.jsonl"), log(repo, T0 + MIN));
     const runs = [{ id: "rn-live1", cwd: repo }, { id: "rn-old1", cwd: repo }, { id: "rn-gone1", cwd: repo }, { id: "../etc/passwd", cwd: repo }, { id: "rn-live1", cwd: repo }];
     const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
-    assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000], effectMs: [T0 + 1000], cwd: repo });
-    assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000], effectMs: [T0 + MIN + 1000], cwd: repo });
+    assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000], effectMs: [T0 + 1000], cwd: repo, touchedRepoRoots: true });
+    assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000], effectMs: [T0 + MIN + 1000], cwd: repo, touchedRepoRoots: true });
     assert.equal(ev.activity["rn-gone1"], null);
     assert.equal(ev.activity["../etc/passwd"], null);
     assert.equal(await readRunActivity("rn-gone1", { home }), null);

@@ -248,48 +248,58 @@ function logMayHaveCommitted(text, times) {
   return times.some((c) => calls.some((t) => t >= c - COMMIT_CALL_LEAD_MS && t <= c + COMMIT_SLACK_AFTER_MS));
 }
 
-const GIT_COMMIT_CMD_RE = /\bgit\b[^;\n]*\b(?:commit|commit-tree|cherry-pick|revert|am)\b/;
+const GIT_COMMIT_CMD_RE = /\bgit\b[^;\n|&]*\b(?:commit|commit-tree|cherry-pick|revert|am|merge(?!-base)|rebase|pull)\b/;
 
 /**
- * Solid277 L4: true when a run's own runner log shows a non-read-only shell tool call executing a git commit
- * subcommand (commit, commit-tree, cherry-pick, revert, am) near any commit in `commits`. Additive check only:
- * returns false on missing/unreadable logs (never drops a writer).
+ * Solid277 L4 / Solid287 M2: true when a run's own runner log shows a non-read-only shell tool call executing a git
+ * history-writing subcommand (commit, commit-tree, cherry-pick, revert, am, merge, rebase, pull) near any commit in
+ * `commits`. Fails closed (returns true) when the log is missing, unreadable, too large, non-file, or corrupt, or when
+ * a matching git call lacks a valid timestamp.
+ *
+ * Known gap: git aliases (e.g. `git ci`), wrapper scripts (`./scripts/commit.sh`, `npm run ...`, `make`), subagents,
+ * and obfuscated shell commands (`git co$(echo mmit)`) are intentionally not detected here because ordinary UX Reviews
+ * routinely run npm and build scripts and counting those would wrongly lock their family out of reviewing.
  */
 export async function runLogShowsGitCommit(id, commits, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
-  if (!RUNNER_ID_RE.test(String(id ?? ""))) return false;
   const times = (Array.isArray(commits) ? commits : [])
     .flatMap((c) => [c?.authorMs, c?.commitMs])
     .filter(Number.isFinite);
   if (!times.length) return false;
+  if (!RUNNER_ID_RE.test(String(id ?? ""))) return true;
   for (const dir of LOG_DIRS) {
     const file = path.join(home, dir, `${id}.jsonl`);
     let text;
     try {
       const st = await fs.promises.stat(file);
-      if (!st.isFile() || st.size > maxBytes) return false;
+      if (!st.isFile() || st.size > maxBytes) return true;
       text = await fs.promises.readFile(file, "utf8");
-    } catch {
-      continue;
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+      return true;
     }
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
       let e;
-      try { e = JSON.parse(line); } catch { return false; }
-      if (!e || typeof e !== "object" || e.type !== "tool" || e.phase !== "call") continue;
-      const ts = Number(e.ts);
-      if (!Number.isFinite(ts)) continue;
-      if (!times.some((c) => ts >= c - COMMIT_CALL_LEAD_MS && ts <= c + COMMIT_SLACK_AFTER_MS)) continue;
+      try { e = JSON.parse(line); } catch { return true; }
+      if (!e || typeof e !== "object") return true;
+      if (e.type !== "tool" || e.phase !== "call") continue;
       const kind = String(e.kind ?? "").trim();
       const name = String(e.name ?? "").trim();
       const cmd = kind === "execute"
         ? e.command
         : (name === "Bash" || name === "bash" || name === "PowerShell") ? e.input?.command : null;
       if (typeof cmd !== "string" || !cmd.trim() || !GIT_COMMIT_CMD_RE.test(cmd)) continue;
+      const ts = Number(e.ts);
+      if (!Number.isFinite(ts)) {
+        if (shellMayWrite(cmd)) return true;
+        continue;
+      }
+      if (!times.some((c) => ts >= c - COMMIT_CALL_LEAD_MS && ts <= c + COMMIT_SLACK_AFTER_MS)) continue;
       if (shellMayWrite(cmd)) return true;
     }
     return false;
   }
-  return false;
+  return true;
 }
 
 /**

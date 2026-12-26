@@ -283,9 +283,9 @@ export function isCommitCapableNonWriter(a) {
   const role = clean(labels.role || a.role).toLowerCase();
   if (role && role !== "worker") return false;
   if (labels.digestFor) return false;
-  if (isReviewerAgent(a)) return false;
   const profile = clean(labels.profile || a.profile);
-  return NON_CODE_PROFILE_RE.test(profile);
+  if (!NON_CODE_PROFILE_RE.test(profile)) return false;
+  return !isReviewerAgent(a);
 }
 
 /**
@@ -754,17 +754,10 @@ function resolveRealTargetPath(target, fsOps = fs, { rejectSpecialFs = false, _h
   return rejectSpecialFs && isSpecialFsPath(resolved) ? null : resolved;
 }
 
-/**
- * Solid277 L2: resolve `cwd` and every forbidden root to real paths once per log (not once per redirect).
- * Returns null on any invalid/unresolvable root (fail closed).
- */
-function resolveForbiddenRoots(cwd, forbiddenRoots, fsOps = fs) {
-  const c = clean(cwd);
+function resolveRepoRoots(forbiddenRoots, fsOps = fs) {
   const roots = Array.isArray(forbiddenRoots) ? forbiddenRoots.filter(Boolean) : [];
-  if (!c || !path.isAbsolute(c) || !roots.length) return null;
-  const realCwd = resolveRealTargetPath(c, fsOps);
-  if (!realCwd) return null;
-  const out = new Set([realCwd]);
+  if (!roots.length) return null;
+  const out = new Set();
   for (const r of roots) {
     if (typeof r !== "string" || !path.isAbsolute(r)) return null;
     const realRoot = resolveRealTargetPath(r, fsOps);
@@ -772,6 +765,34 @@ function resolveForbiddenRoots(cwd, forbiddenRoots, fsOps = fs) {
     out.add(realRoot);
   }
   return [...out];
+}
+
+/**
+ * Solid277 L2: resolve `cwd` and every forbidden root to real paths once per log (not once per redirect).
+ * Returns null on any invalid/unresolvable root (fail closed).
+ */
+function resolveForbiddenRoots(cwd, forbiddenRoots, fsOps = fs) {
+  const c = clean(cwd);
+  if (!c || !path.isAbsolute(c)) return null;
+  const realCwd = resolveRealTargetPath(c, fsOps);
+  const repoRoots = resolveRepoRoots(forbiddenRoots, fsOps);
+  if (!realCwd || !repoRoots) return null;
+  return [...new Set([realCwd, ...repoRoots])];
+}
+
+function pathMatchesRootBoundary(str, root) {
+  const norm = root.replace(/\/+$/, "");
+  if (!norm) return false;
+  let idx = str.indexOf(norm);
+  while (idx >= 0) {
+    const before = idx === 0 ? "" : str[idx - 1];
+    const after = str[idx + norm.length] ?? "";
+    const leftOk = !before || /[\s'"=:;,|&<>()]/.test(before);
+    const rightOk = !after || /[/\s'";|&<>()]/.test(after);
+    if (leftOk && rightOk) return true;
+    idx = str.indexOf(norm, idx + 1);
+  }
+  return false;
 }
 
 function isUnderRoot(targetReal, rootReal) {
@@ -842,6 +863,14 @@ function isSafeExternalRedirect(target, redirectOpts) {
   const fsOps = redirectOpts.fsOps ?? fs;
   const realTarget = resolveRealTargetPath(t, fsOps, { rejectSpecialFs: !isWin });
   if (!realTarget) return false;
+  if (redirectOpts.repoRootTracker && Array.isArray(redirectOpts.repoRoots)) {
+    for (const r of redirectOpts.repoRoots) {
+      if (r && isUnderRoot(realTarget, r)) {
+        redirectOpts.repoRootTracker.touched = true;
+        break;
+      }
+    }
+  }
   if (isWin ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : (SCRATCH_PATH_RE.test(realTarget) || isSpecialFsPath(realTarget))) {
     return false;
   }
@@ -1023,25 +1052,56 @@ function win32PathOutsideCwd(t, c, p) {
  * path some writer would place inside) is not "outside".
  * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
+function hasUnsafeDotDot(t, isAbs) {
+  const parts = t.split(/[\\/]/);
+  if (isAbs) return parts.includes("..");
+  let seenNonLeading = false;
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (seenNonLeading) return true;
+    } else {
+      seenNonLeading = true;
+    }
+  }
+  return false;
+}
+
 export function pathOutsideCwd(target, cwd, pathApi = path, redirectOpts = null) {
   const p = pathApi;
   const t = clean(target);
   const c = clean(cwd);
   if (!t || !c || !p.isAbsolute(c)) return false;
-  if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
+  const isAbs = p.isAbsolute(t);
+  if (!isAbs && !t.startsWith("../") && !t.startsWith("..\\")) return false;
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
   if (p.sep === "\\") {
     if (!win32PathOutsideCwd(t, c, p)) return false;
-    return redirectOpts ? isSafeExternalRedirect(t, redirectOpts) : true;
+    if (!redirectOpts) return true;
+    if (hasUnsafeDotDot(t, isAbs)) return false;
+    return isSafeExternalRedirect(p.resolve(c, t), redirectOpts);
+  }
+  if (redirectOpts) {
+    // Solid277 M1 + Solid287 M1: when repo roots are supplied (or explicitly requested and failed to load), resolve
+    // relative tool-edit paths (e.g. agy's `File ../../../scratch/...`) against the real run cwd so only leading `..`
+    // is permitted and the resolved target goes through the same roots, real-path, symlink, /proc|/sys|/dev, and nlink>1
+    // checks as shell redirects. Unknown/nonexistent cwd or interior `..` fails closed (counts as a write).
+    if (hasUnsafeDotDot(t, isAbs)) return false;
+    const fsOps = redirectOpts.fsOps ?? fs;
+    const baseCwd = isAbs ? c : resolveRealTargetPath(c, fsOps, { rejectSpecialFs: true, _requireExist: true });
+    if (!baseCwd) return false;
+    const abs = p.resolve(baseCwd, t);
+    if (SCRATCH_PATH_RE.test(abs)) return false;
+    const rel = p.relative(p.resolve(baseCwd), abs);
+    if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
+    return isSafeExternalRedirect(abs, redirectOpts);
   }
   const abs = p.resolve(c, t);
   if (SCRATCH_PATH_RE.test(abs)) return false;
   const rel = p.relative(p.resolve(c), abs);
   if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
-  // Solid277 M1: when repo roots are supplied (or explicitly requested and failed to load), apply the same
-  // roots, real-path, symlink, /proc|/sys|/dev, no-.., and nlink>1 checks as shell redirects.
-  return redirectOpts ? isSafeExternalRedirect(t, redirectOpts) : true;
+  return true;
 }
 
 /**
@@ -1071,10 +1131,13 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
   const kind = clean(e.kind);
   const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
   const hasRedirectRoots = Boolean(opts && typeof opts === "object" && Object.hasOwn(opts, "redirectRoots"));
+  const repoMeta = opts?.repoRootTracker
+    ? { repoRoots: opts.repoRoots, repoRootTracker: opts.repoRootTracker }
+    : {};
   const redirectOpts = Array.isArray(opts?.resolvedRoots)
-    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
+    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
     : hasRedirectRoots
-      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
+      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
       : null;
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
@@ -1112,14 +1175,20 @@ export function runActivityFromLog(text, opts = null) {
   const writeMs = [];
   const effectMs = [];
   // Solid277 L2: resolve forbidden redirect roots at most once per log (lazily after `created` sets `cwd`).
+  const repoRootTracker = { touched: false };
   let cachedCallOpts = opts;
   let cachedForCwd = null;
   const callOptsFor = (curCwd) => {
     if (!opts || !Array.isArray(opts.redirectRoots) || !opts.redirectRoots.length) return opts;
     if (cachedForCwd === curCwd) return cachedCallOpts;
     cachedForCwd = curCwd;
-    const resolvedRoots = resolveForbiddenRoots(curCwd, opts.redirectRoots, opts.fsOps ?? fs);
-    cachedCallOpts = { ...opts, resolvedRoots: resolvedRoots ?? [] };
+    const fsOps = opts.fsOps ?? fs;
+    const repoRoots = resolveRepoRoots(opts.redirectRoots, fsOps);
+    const c = clean(curCwd);
+    const realCwd = c && path.isAbsolute(c) ? resolveRealTargetPath(c, fsOps) : null;
+    const resolvedRoots = repoRoots && realCwd ? [...new Set([realCwd, ...repoRoots])] : [];
+    const repoRootStrings = [...new Set([...opts.redirectRoots, ...(repoRoots ?? [])].filter((r) => typeof r === "string" && path.isAbsolute(r)))];
+    cachedCallOpts = { ...opts, resolvedRoots, repoRoots: repoRoots ?? [], repoRootStrings, repoRootTracker };
     return cachedCallOpts;
   };
   for (const line of String(text ?? "").split("\n")) {
@@ -1140,15 +1209,32 @@ export function runActivityFromLog(text, opts = null) {
     const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
     if (progress && (endMs === null || ts > endMs)) endMs = ts;
     if (e.type === "tool" && e.phase === "call") {
-      const effect = toolCallWriteEffect(e, cwd, callOptsFor(cwd));
-      if (effect !== "none") writeMs.push(ts);
+      const callOpts = callOptsFor(cwd);
+      const effect = toolCallWriteEffect(e, cwd, callOpts);
+      if (effect !== "none") {
+        writeMs.push(ts);
+        if (callOpts?.repoRootTracker && !callOpts.repoRootTracker.touched && callOpts.repoRootStrings?.length) {
+          const kind = clean(e.kind);
+          const name = clean(e.name);
+          const cmd = kind === "execute"
+            ? e.command
+            : (name === "Bash" || name === "bash" || name === "PowerShell") ? e.input?.command : null;
+          const target = kind === "edit" && /^File /.test(name)
+            ? name.slice(5)
+            : CLAUDE_FILE_TOOLS.has(name) ? (e.input?.file_path ?? e.input?.notebook_path) : null;
+          if ((typeof cmd === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(cmd, r))) ||
+              (typeof target === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(target, r)))) {
+            callOpts.repoRootTracker.touched = true;
+          }
+        }
+      }
       if (effect === "write") effectMs.push(ts);
     }
   }
   if (startMs === null) return null;
   writeMs.sort((a, b) => a - b);
   effectMs.sort((a, b) => a - b);
-  return { startMs, endMs: endMs ?? startMs, writeMs, effectMs, cwd };
+  return { startMs, endMs: endMs ?? startMs, writeMs, effectMs, cwd, ...(repoRootTracker.touched ? { touchedRepoRoots: true } : {}) };
 }
 
 const isoMs = (v) => {
@@ -1183,14 +1269,9 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
     return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS];
   });
   // Times of a commit that fall inside run i's lifetime ([] = not this run's commit).
-  const madeByRun = evidence?.madeByRun instanceof Map ? evidence.madeByRun : null;
   const hits = (c, i) => {
     const w = windows[i];
     if (!w) return [];
-    // idea-3269 / Solid223 H3: a non-code-profile run explains a commit ONLY if its own worktree history (`st.made`)
-    // contains that commit SHA. Lifetime alone never explains a commit for it.
-    const made = madeByRun?.get(list[i]);
-    if (made && !made.has(clean(c.sha).toLowerCase())) return [];
     // idea-1782: a reflog own-commit entry (review-writer-evidence.mjs reflogOwnCommits) is only a run's own when it was made
     // in that run's worktree: `cwds` lists the run cwds whose HEAD reflog made it.
     if (Array.isArray(c.cwds) && !c.cwds.includes(clean(list[i]?.cwd))) return [];
@@ -2239,35 +2320,6 @@ const realPathOrNull = (p) => {
   }
 };
 
-/**
- * idea-3269 / Solid277 H1: st.made is the HEAD reflog history of a whole worktree, not of one run. A non-code-profile
- * run may explain a commit ONLY when its worktree is not the reviewed branch's worktree and no other agent record
- * (any time, live or archived) used that worktree. All comparisons use real paths; any unknown/unresolvable path is
- * treated as shared (fail closed).
- */
-function isExclusiveNonCodeWorktree(run, reviewCwd, agents) {
-  const runReal = realPathOrNull(run?.cwd);
-  const reviewReal = realPathOrNull(reviewCwd);
-  if (!runReal || !reviewReal || runReal === reviewReal || isUnderRoot(reviewReal, runReal)) return false;
-  const runId = clean(run?.id);
-  for (const raw of Array.isArray(agents) ? agents : []) {
-    const other = raw?.agent ?? raw;
-    if (!other || other === run) continue;
-    const otherCwd = clean(other?.cwd);
-    if (!otherCwd || !path.isAbsolute(otherCwd)) return false;
-    let otherReal = realPathOrNull(otherCwd);
-    if (!otherReal) {
-      // Swept/deleted worktree under a readable parent is distinct only if its resolved path is not runReal.
-      // An unreadable or dangling path returns null (unknown = shared).
-      otherReal = resolveRealTargetPath(otherCwd);
-      if (!otherReal) return false;
-    }
-    if (runId && clean(other?.id) === runId && otherReal === runReal) continue;
-    if (otherReal === runReal || isUnderRoot(otherReal, runReal)) return false;
-  }
-  return true;
-}
-
 export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null, logCommitted = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
@@ -2281,68 +2333,71 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
   }
   const activity = await activityFor([...runs, ...otherRepo]);
   for (const run of otherRepo) {
-    if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits)) extras.push(run);
+    // idea-2983 + Solid287 L1: keep other-repo runs whose window overlaps an in-scope commit OR whose logged writes
+    // touch this repo's folders.
+    if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits) || activity[run.id]?.touchedRepoRoots === true) extras.push(run);
   }
   const unexplained = [];
-  let judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
-  // idea-3269 / Solid223 H3 / Solid277 H1: if in-scope commits remain unexplained, allow non-code-profile runs (UX Review,
-  // audit, check, scout) to explain ONLY commits explicitly present in their own exclusive worktree's HEAD reflog
-  // (`st.made`) — never when sharing the reviewed branch's worktree or any worktree used by another agent record.
-  if (judged.unexplained && worktrees?.get && Array.isArray(agents)) {
-    const unexplainedShas = new Set(unexplained.map(c => clean(c.sha).toLowerCase()).filter(Boolean));
-    const nonCodeCandidates = [];
-    for (const raw of agents) {
-      const a = raw?.agent ?? raw;
-      if (runs.includes(a) || !isCommitCapableNonWriter(a)) continue;
-      if (!isExclusiveNonCodeWorktree(a, cwd, agents)) continue;
-      const st = worktrees.get(clean(a.cwd));
-      if (!st || st.unreadable || !st.made?.size) continue;
-      if ([...st.made].some(sha => unexplainedShas.has(sha))) nonCodeCandidates.push(a);
-    }
-    if (nonCodeCandidates.length) {
-      let verified = nonCodeCandidates;
-      if (typeof partitionRuns === "function") {
-        const ncPart = await partitionRuns(nonCodeCandidates);
-        verified = ncPart.sameRepo;
-      }
-      if (verified.length) {
-        const ncActivity = await activityFor(verified);
-        Object.assign(activity, ncActivity);
-        const madeByRun = new Map(verified.map(a => [a, worktrees.get(clean(a.cwd)).made]));
-        unexplained.length = 0;
-        judged = writerRunsByEvidence([...runs, ...verified], { commits, activity, madeByRun }, unexplained);
-      }
-    }
-  }
+  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
   if (judged.fallback || !judged.runs.length) {
     const detail = await describeUnexplained(unexplained, runs);
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
   }
   // Also include as extra any non-code-profile run in its own distinct worktree whose st.made contains an in-scope commit
   // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time),
-  // and (Solid277 L4) any non-code-profile run in a shared builder worktree whose own log shows a git commit call.
+  // and (Solid277 L4 / Solid287 M2) any non-code-profile run in a shared builder worktree whose own log shows a git
+  // commit/merge/rebase/pull call or cannot be safely read.
+  // Check worktree and st.made overlap entirely in memory before resolving real paths or opening any runner log.
   if (worktrees?.get && Array.isArray(agents)) {
     const scopeCommits = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
-    const reviewReal = realPathOrNull(cwd);
-    const writerRealCwds = new Set(runs.map(r => realPathOrNull(r?.cwd)).filter(Boolean));
-    for (const raw of agents) {
-      const a = raw?.agent ?? raw;
-      if (judged.runs.includes(a) || extras.includes(a) || !isCommitCapableNonWriter(a)) continue;
-      const runCwd = clean(a.cwd);
-      if (!runCwd) continue;
-      const st = worktrees.get(runCwd);
-      if (!st || st.unreadable || !st.made?.size) continue;
-      const madeCommits = scopeCommits.filter(c => st.made.has(clean(c.sha).toLowerCase()));
-      if (!madeCommits.length) continue;
-      if (!otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) continue;
-      const runReal = realPathOrNull(runCwd);
-      const sharedWithWriter = !runReal || !reviewReal || runReal === reviewReal || writerRealCwds.has(runReal);
-      if (!sharedWithWriter) {
-        extras.push(a);
-        continue;
-      }
-      if (typeof logCommitted === "function" && await logCommitted(a, madeCommits)) {
-        extras.push(a);
+    const scopeBySha = new Map();
+    for (const c of scopeCommits) {
+      const sha = clean(c.sha).toLowerCase();
+      if (!sha) continue;
+      let list = scopeBySha.get(sha);
+      if (!list) { list = []; scopeBySha.set(sha, list); }
+      list.push(c);
+    }
+    if (scopeBySha.size) {
+      const judgedSet = new Set(judged.runs);
+      const extraSet = new Set(extras);
+      let reviewReal;
+      let writerRealCwds;
+      for (const raw of agents) {
+        const a = raw?.agent ?? raw;
+        if (judgedSet.has(a) || extraSet.has(a) || !isCommitCapableNonWriter(a)) continue;
+        const runCwd = clean(a.cwd);
+        if (!runCwd) continue;
+        const st = worktrees.get(runCwd);
+        if (!st || st.unreadable || !st.made?.size) continue;
+        const madeCommits = [];
+        if (st.made.size < scopeBySha.size) {
+          for (const sha of st.made) {
+            const matched = scopeBySha.get(sha);
+            if (matched) madeCommits.push(...matched);
+          }
+        } else {
+          for (const [sha, matched] of scopeBySha) {
+            if (st.made.has(sha)) madeCommits.push(...matched);
+          }
+        }
+        if (!madeCommits.length) continue;
+        if (!otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) continue;
+        if (reviewReal === undefined) {
+          reviewReal = realPathOrNull(cwd);
+          writerRealCwds = new Set(runs.map(r => realPathOrNull(r?.cwd)).filter(Boolean));
+        }
+        const runReal = realPathOrNull(runCwd);
+        const sharedWithWriter = !runReal || !reviewReal || runReal === reviewReal || writerRealCwds.has(runReal);
+        if (!sharedWithWriter) {
+          extras.push(a);
+          extraSet.add(a);
+          continue;
+        }
+        if (typeof logCommitted === "function" && await logCommitted(a, madeCommits)) {
+          extras.push(a);
+          extraSet.add(a);
+        }
       }
     }
   }
