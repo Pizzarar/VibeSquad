@@ -125,7 +125,22 @@ export async function finishLeadSuccessor({ plan, lead, title, packet, successor
   // A worker that joined while the packet loaded or the successor spawned is not in the plan's list: re-read the live agents.
   const known = new Set(workers.map((w) => w.agent.id));
   const late = resolve(getPaseoState().agents)
-    .filter((m) => !known.has(m.agent.id) && isLiveChildWorker(m, lead))
+    .filter((m) => {
+      if (known.has(m.agent.id)) return false;
+      const l = labelsOf(m);
+      const rawLane = String(l.lane ?? l.lead ?? "").trim();
+      // When a lead's team/lane isn't in TEAMS (e.g. dynamic or test lanes), a child worker carrying only vs.parent
+      // (or matching unregistered team/lane labels) resolves to laneId=null; preserve the same-lane check without dropping it.
+      const candidate =
+        m.laneId === null &&
+        l.orphan !== "1" &&
+        l.orphan !== "true" &&
+        (!l.team || l.team === teamId) &&
+        (!rawLane || rawLane === lead.laneId)
+          ? { ...m, laneId: lead.laneId }
+          : m;
+      return isLiveChildWorker(candidate, lead);
+    })
     .map((m) => ({ agent: m.agent }));
   const toMove = [...workers.map((w) => ({ agent: w.agent })), ...late];
   onStep?.(`Re-parenting ${toMove.length} worker(s)…`);
