@@ -104,3 +104,9 @@ test("idea-2949 M4: `..` after a symlink is resolved through the link, not colla
   assert.deepEqual(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`).length, 1);
   assert.equal(isManagedDir(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`)[0], { env }), false);
 });
+
+test("idea-2185: TMPDIR symlinked to / never re-admits / after realpath", { skip: process.platform === "win32" }, () => {
+  const rootLink = join(root, "tmp-to-root");
+  symlinkSync("/", rootLink);
+  assert.equal(isManagedDir("/vs-escape", { env: { ...env, TMPDIR: rootLink } }), false);
+});

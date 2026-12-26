@@ -157,6 +157,13 @@ test("M2 size: a 6-unit sweep batch (apply), the list and a create still fit the
   assert.ok(remoteScriptFits(buildRemoteScratchCreateScript("VibeSquad", "bug-unit-with-a-long-name-0")));
 });
 
+test("idea-2175: a single long non-repetitive unit name fits the 8100-char remote sweep limit", () => {
+  // Deterministic non-repetitive 72-char name (alphanumeric + hyphens).
+  const longName = "a9x2k7m4q8w1z5p3r6t0b2n8v4c6d1f3g5h7j9l0e2i4o6u8y1s3w5a7k9m2q4z6p8r0t2b4";
+  assert.equal(longName.length, 72);
+  assert.ok(remoteScriptFits(buildRemoteScratchSweepScript([{ project: "VibeSquad", unit: longName }], { apply: true })));
+});
+
 // ── pwsh runs ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** A fixture home: `<tmp>/home` is USERPROFILE (vs-scratch lives under it), `<tmp>/temp` is TEMP. */

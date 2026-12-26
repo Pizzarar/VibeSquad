@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { gitDirsFs, readHeadFs, resolveRefsFs } from "../server/git-refs-fs.mjs";
+import { gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../server/git-refs-fs.mjs";
 import { _resetGitHelperCaches, gitHelperStats, gitUnitBranchState, inspectGitSpawnState } from "../server/hooks/agent-duties.ts";
 import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
@@ -273,4 +273,39 @@ test("idea-3632: gitDirsFs ignores a stray empty .git dir (no HEAD) and respects
   fs.symlinkSync(ceil, linkCeil, process.platform === "win32" ? "junction" : "dir");
   assert.equal(await gitDirsFs(noRepoChild, { env: { GIT_CEILING_DIRECTORIES: linkCeil } }), null, "symlinked ceiling stops upward walk");
   assert.equal(await gitDirsFs(path.join(linkCeil, "plain"), { env: { GIT_CEILING_DIRECTORIES: ceil } }), null, "realpath ceiling stops walk from symlinked cwd");
+});
+
+test("idea-1423 M3: gitCheckoutKind classifies a submodule of a linked worktree as worktree; main checkout submodule stays main-checkout", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "vs-gck-sub-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const libSrc = path.join(base, "lib-src");
+  fs.mkdirSync(libSrc);
+  git(libSrc, "init", "-q", "-b", "main");
+  git(libSrc, "config", "user.email", "t@example.invalid");
+  git(libSrc, "config", "user.name", "t");
+  fs.writeFileSync(path.join(libSrc, "lib.txt"), "v1\n");
+  git(libSrc, "add", ".");
+  git(libSrc, "commit", "-q", "-m", "lib init");
+
+  const host = path.join(base, "host");
+  const hostWt = path.join(base, "wt");
+  fs.mkdirSync(host);
+  git(host, "init", "-q", "-b", "main");
+  git(host, "config", "user.email", "t@example.invalid");
+  git(host, "config", "user.name", "t");
+  fs.writeFileSync(path.join(host, "app.txt"), "app\n");
+  git(host, "add", ".");
+  git(host, "commit", "-q", "-m", "host init");
+  git(host, "-c", "protocol.file.allow=always", "submodule", "add", "-q", libSrc, "lib");
+  git(host, "commit", "-q", "-m", "add submodule");
+  git(host, "worktree", "add", "-q", "-b", "wt", hostWt);
+  git(hostWt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+
+  const mainSub = await gitCheckoutKind(path.join(host, "lib"));
+  assert.equal(mainSub.kind, "main-checkout");
+  const wtSub = await gitCheckoutKind(path.join(hostWt, "lib"));
+  assert.equal(wtSub.kind, "worktree");
+  assert.equal(wtSub.repoRoot, fs.realpathSync(host));
+  assert.equal(wtSub.worktreeRoot, fs.realpathSync(path.join(hostWt, "lib")));
+  assert.equal((await gitCheckoutKind(hostWt)).kind, "worktree");
 });

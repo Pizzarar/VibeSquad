@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, biggestDirectDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
+import { startWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
 const isAlarm = (l) => l.type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(l.text);
 const MIN = 60_000;
@@ -524,6 +525,121 @@ test("idea-3134: a throwing autosweep never breaks the alarm", async () => {
   });
   const r = await alarm.tick();
   assert.equal(r[0].raised, true);
+});
+
+test("idea-3137: skipped or throwing autosweep retries on the next tick instead of consuming the episode", async () => {
+  let kicks = 0, t = 1_000_000;
+  const responses = [{ skipped: "sweep-busy" }, { skipped: "agents-unreadable" }, { removed: 1 }, { removed: 1 }];
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"], platform: "win32", now: () => t,
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: 30 * G, partial: false }],
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "50" },
+    log: async () => {},
+    autosweep: async () => responses[kicks++] ?? { removed: 0 },
+  });
+  await alarm.tick(); // skipped: sweep-busy -> retries
+  assert.equal(kicks, 1);
+  t += 11 * MIN;
+  await alarm.tick(); // skipped: agents-unreadable -> retries
+  assert.equal(kicks, 2);
+  t += 11 * MIN;
+  await alarm.tick(); // succeeds -> consumes episode
+  assert.equal(kicks, 3);
+  t += 11 * MIN;
+  await alarm.tick(); // already alarmed -> does not kick again
+  assert.equal(kicks, 3);
+});
+
+test("idea-3137: real startWorktreeAutoSweep trigger propagates queued, skipped, and error statuses to disk-alarm retry", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vs-da-3137-"));
+  const sanct = join(root, "sanct");
+  const scratch = join(root, "scratch");
+  await mkdir(sanct, { recursive: true });
+  await mkdir(scratch, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let releaseBase;
+  const baseGate = new Promise((r) => { releaseBase = r; });
+  let mode = "block";
+  let listCalls = 0;
+  let sweepCalls = 0;
+  let clock = 1_000_000;
+  const sweepLogs = [];
+  let resolveQueued;
+  const queuedDone = new Promise((r) => { resolveQueued = r; });
+
+  const ws = startWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    tickMs: 3_600_000,
+    backlogEveryMs: Infinity,
+    log: (msg) => {
+      sweepLogs.push(msg);
+      if (msg.includes("agent roster unreadable")) resolveQueued();
+    },
+    runner: {
+      listAgents: async () => {
+        listCalls++;
+        if (mode === "empty") return [];
+        return [{ id: "w1", cwd: root, status: "idle" }];
+      },
+    },
+    runHeavy: async (name) => {
+      if (name === "repos") {
+        if (mode === "block") await baseGate;
+        return [];
+      }
+      sweepCalls++;
+      if (mode === "throw") throw new Error("sweep-boom");
+      return { results: [] };
+    },
+  });
+  t.after(() => ws.stop());
+
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"],
+    platform: "win32",
+    now: () => clock,
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    log: async () => {},
+    autosweep: () => ws.trigger({ forceScratch: true, backlog: true }),
+  });
+
+  // 1) Baseline tick is in flight -> trigger returns { queued: true }, disk-alarm keeps episode open.
+  assert.deepEqual(ws.trigger({ forceScratch: true, backlog: true }), { queued: true });
+  await alarm.tick();
+
+  // Release baseline; the queued forced tick runs with an empty roster and logs skipped.
+  mode = "empty";
+  releaseBase();
+  await queuedDone;
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 2) Real { skipped: "agents-unreadable" } -> episode stays open for retry.
+  const listBeforeSkip = listCalls;
+  clock += 11 * MIN;
+  await alarm.tick();
+  assert.equal(listCalls, listBeforeSkip + 1, "alarm retried after queued trigger");
+
+  // 3) Real rejected tick promise from runHeavy("sweep") -> caught and retried.
+  mode = "throw";
+  const sweepsBeforeThrow = sweepCalls;
+  clock += 11 * MIN;
+  await alarm.tick();
+  assert.equal(sweepCalls, sweepsBeforeThrow + 1, "alarm retried after skipped agents-unreadable");
+
+  // 4) Real successful tick -> consumes the episode; next tick does not kick again.
+  mode = "ok";
+  const sweepsBeforeOk = sweepCalls;
+  clock += 11 * MIN;
+  await alarm.tick();
+  assert.equal(sweepCalls, sweepsBeforeOk + 1, "alarm retried after throwing sweep");
+
+  clock += 11 * MIN;
+  await alarm.tick();
+  assert.equal(sweepCalls, sweepsBeforeOk + 1, "episode consumed after real sweep success");
+  assert.ok(sweepLogs.some((m) => m.includes("agent roster unreadable")));
 });
 
 test("idea-2467: /tmp alarm on its own volume skips managedRoots on another device and reports /tmp's own biggest dirs", async () => {

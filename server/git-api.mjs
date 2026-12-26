@@ -242,12 +242,9 @@ async function refExists(cwd, ref) {
 
 /** The branch changes are measured against: origin's default, else main/master (local or origin). Never user input. */
 export async function detectBaseRef(cwd) {
-  try {
-    const r = (await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd)).stdout.trim();
-    if (r && !badRefName(r) && (await refExists(cwd, r))) return r;
-  } catch {}
-  for (const c of ["origin/main", "origin/master", "main", "master"]) if (await refExists(cwd, c)) return c;
-  return null;
+  const ref = await releaseRef(cwd);
+  const short = ref?.replace(/^refs\/(?:heads|remotes)\//, "") ?? null;
+  return short && !badRefName(short) ? short : null;
 }
 
 /** detectBaseRef for releases, as a full ref name: a tag or an oddly named branch can never stand in for the release branch. */
@@ -308,7 +305,7 @@ async function loadDiff(cwd, mode) {
   let r;
   if (mode === "staged") r = await git(["diff", "--no-color", "--no-ext-diff", "-M", "--cached", "--"], cwd);
   else if (mode === "base") {
-    const base = await detectBaseRef(cwd);
+    const base = await releaseRef(cwd);
     if (!base) throw new GitError("no base branch found (looked for origin/HEAD, main, master)");
     r = await git(["diff", "--no-color", "--no-ext-diff", "-M", `${base}...HEAD`, "--"], cwd);
   } else r = await diffUncommitted(cwd);
@@ -473,14 +470,15 @@ async function runRead(action, q, cwd) {
       return loadDiff(cwd, mode);
     }
     case "commits": {
-      const [baseRef, up] = await Promise.all([detectBaseRef(cwd), hasUpstream(cwd)]);
+      const [fullBaseRef, up] = await Promise.all([releaseRef(cwd), hasUpstream(cwd)]);
+      const baseRef = fullBaseRef?.replace(/^refs\/(?:heads|remotes)\//, "") ?? null;
       const log = await git(["log", `-n${MAX_COMMITS}`, "--no-color", "--no-renames", "--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%aI", "--raw", "--numstat"], cwd).catch((e) => {
         if (/does not have any commits|unknown revision/i.test(e.message)) return { stdout: "" };
         throw e;
       });
       const set = async (range) => new Set((await git(["rev-list", range], cwd).catch(() => ({ stdout: "" }))).stdout.split("\n").filter(Boolean));
       const unpushed = up ? await set("@{u}..HEAD") : null;
-      const notOnBase = baseRef ? await set(`${baseRef}..HEAD`) : null;
+      const notOnBase = fullBaseRef ? await set(`${fullBaseRef}..HEAD`) : null;
       return { baseRef, commits: parseCommits(log.stdout, { unpushed, notOnBase }) };
     }
     case "release-tip":
@@ -556,7 +554,7 @@ async function runWrite(action, body, cwd) {
       await git(["pull", "--ff-only"], cwd, { timeout: WRITE_TIMEOUT });
       return { ok: true };
     case "merge-base": {
-      const base = await detectBaseRef(cwd);
+      const base = await releaseRef(cwd);
       if (!base) throw new GitError("no base branch found");
       await git(["merge", "--no-edit", base], cwd, { timeout: WRITE_TIMEOUT });
       return { ok: true };

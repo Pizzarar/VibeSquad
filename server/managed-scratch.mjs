@@ -1469,7 +1469,7 @@ export function sweepScratch({
 }
 
 // The PowerShell size walk (list + sweep): `Measure-VsSize <dir>` returns @(bytes, capped); links are never entered.
-const PS_MEASURE = `function Measure-VsSize([string]$SizeDir){$sizeCount=0;$sizeBytes=[long]0;$sizeQueue=New-Object 'Collections.Generic.Queue[string]';$sizeQueue.Enqueue($SizeDir);while($sizeQueue.Count -gt 0){$sizeCur=$sizeQueue.Dequeue();foreach($sizeFile in [IO.Directory]::GetFiles($sizeCur)){$sizeCount++;$sizeBytes+=(New-Object IO.FileInfo $sizeFile).Length;if($sizeCount -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return @($sizeBytes,$true)}};foreach($sizeSub in [IO.Directory]::GetDirectories($sizeCur)){if(-not(Test-VsLink $sizeSub)){$sizeQueue.Enqueue($sizeSub)}}};@($sizeBytes,$false)}`;
+const PS_MEASURE = `function Measure-VsSize([string]$Sd){$sc=0;$sb=[long]0;$sq=New-VsQ;$sq.Enqueue($Sd);while($sq.Count -gt 0){$sr=$sq.Dequeue();foreach($sf in [IO.Directory]::GetFiles($sr)){$sc++;$sb+=(New-Object IO.FileInfo $sf).Length;if($sc -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return @($sb,$true)}};foreach($ss in [IO.Directory]::GetDirectories($sr)){if(-not(Test-VsLink $ss)){$sq.Enqueue($ss)}}};@($sb,$false)}`;
 
 // The PowerShell dirt check, the same rules as scratchDirt on forge (H2/H3): every level of the unit dir (links never
 // entered; more than SCRATCH_DIRT_MAX_DIRS dirs = 'scan-capped', kept), and in each git checkout found: uncommitted or
@@ -1479,51 +1479,34 @@ const PS_MEASURE = `function Measure-VsSize([string]$SizeDir){$sizeCount=0;$size
 // Test-VsRepoDirt runs on every dir it reaches: no .git returns $null, unless the dir is a git dir (bare/mirror clone:
 // HEAD, objects and refs), which keeps the unit as 'bare-repo'.
 const PS_DIRT = [
-  "function Test-VsRepoDirt([string]$RepoDir){",
-  // review rn-7d380052aabd L2: no .git = not a checkout; HEAD, objects and refs there = a git dir (bare/mirror clone), kept
-  "if(-not(Test-Path -LiteralPath (Join-Path $RepoDir '.git'))){if((Test-Path -LiteralPath (Join-Path $RepoDir 'HEAD')) -and (Test-Path -LiteralPath (Join-Path $RepoDir 'objects')) -and (Test-Path -LiteralPath (Join-Path $RepoDir 'refs'))){return 'bare-repo'};return $null}",
+  "function Test-VsRepoDirt([string]$Rd){",
+  "if(-not(Test-VsAt $Rd '.git')){if((Test-VsAt $Rd 'HEAD') -and (Test-VsAt $Rd 'objects') -and (Test-VsAt $Rd 'refs')){return 'bare-repo'};return}",
   "if(-not(Get-Command git -ErrorAction SilentlyContinue)){return 'unreadable'}",
-  "$repoOut=& git -c core.longpaths=true -C $RepoDir status --porcelain 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($repoOut){return 'dirty'}",
-  "$repoRefs=@('--branches')",
-  "$null=& git -c core.longpaths=true -C $RepoDir rev-parse --verify --quiet HEAD 2>$null",
-  "if($LASTEXITCODE -eq 0){$repoRefs+='HEAD'}",
-  "$repoOut=& git -c core.longpaths=true -C $RepoDir log @repoRefs --not --remotes --max-count=1 '--format=%H' 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($repoOut){return 'unpushed'}",
-  "$repoOut=& git -c core.longpaths=true -C $RepoDir for-each-ref --count=1 '--format=%(objectname)' refs/stash 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($repoOut){return 'stashed'}",
-  "return $null",
+  "$ga=@('-c','core.longpaths=true','-C',$Rd)",
+  "$ro=& git @ga status --porcelain 2>$null;if($LASTEXITCODE -ne 0){return 'unreadable'};if($ro){return 'dirty'}",
+  "$rr=@('--branches');$null=& git @ga rev-parse --verify --quiet HEAD 2>$null;if($LASTEXITCODE -eq 0){$rr+='HEAD'}",
+  "$ro=& git @ga log @rr --not --remotes --max-count=1 '--format=%H' 2>$null;if($LASTEXITCODE -ne 0){return 'unreadable'};if($ro){return 'unpushed'}",
+  "$ro=& git @ga for-each-ref --count=1 '--format=%(objectname)' refs/stash 2>$null;if($LASTEXITCODE -ne 0){return 'unreadable'};if($ro){return 'stashed'}",
   "}",
-  "function Get-VsDirt([string]$DirtDir){",
+  "function Get-VsDirt([string]$Dd){",
   "$ErrorActionPreference='Continue'",
-  `$dirtShallow=@(${SCRATCH_DIRT_SHALLOW_DIRS.map((n) => `'${n}'`).join(",")})`,
-  "$dirtSeen=0",
-  "$dirtQueue=New-Object 'Collections.Generic.Queue[string]'",
-  "$dirtQueue.Enqueue($DirtDir)",
-  "while($dirtQueue.Count -gt 0){",
-  "$dirtCur=$dirtQueue.Dequeue()",
-  "$dirtSeen++",
+  `$dw=@(${SCRATCH_DIRT_SHALLOW_DIRS.map((n) => `'${n}'`).join(",")})`,
+  "$dirtSeen=0;$dq=New-VsQ;$dq.Enqueue($Dd)",
+  "while($dq.Count -gt 0){",
+  "$dc=$dq.Dequeue();$dirtSeen++",
   `if($dirtSeen -gt ${SCRATCH_DIRT_MAX_DIRS}){return 'scan-capped'}`,
-  "$dirtWhy=Test-VsRepoDirt $dirtCur;if($dirtWhy){return $dirtWhy}",
-  "try{$dirtSubs=[IO.Directory]::GetDirectories($dirtCur)}catch{return 'unreadable'}",
-  "foreach($dirtSub in $dirtSubs){",
-  "$dirtName=[IO.Path]::GetFileName($dirtSub)",
-  "if($dirtName -eq '.git'){continue}",
-  "if(Test-VsLink $dirtSub){continue}",
-  // a build-output dir: only a `.git` directly inside counts; it is never entered
-  "if($dirtShallow -contains $dirtName){try{$null=[IO.Directory]::GetFileSystemEntries($dirtSub,'.git')}catch{return 'unreadable'};$dirtWhy=Test-VsRepoDirt $dirtSub;if($dirtWhy){return $dirtWhy};continue}",
-  "$dirtQueue.Enqueue($dirtSub)",
-  "}",
-  "}",
-  "return $null",
-  "}",
+  "$dy=Test-VsRepoDirt $dc;if($dy){return $dy}",
+  "try{$ds=[IO.Directory]::GetDirectories($dc)}catch{return 'unreadable'}",
+  "foreach($db in $ds){",
+  "$dm=[IO.Path]::GetFileName($db)",
+  "if($dm -eq '.git' -or (Test-VsLink $db)){continue}",
+  "if($dw -contains $dm){try{$null=[IO.Directory]::GetFileSystemEntries($db,'.git')}catch{return 'unreadable'};$dy=Test-VsRepoDirt $db;if($dy){return $dy};continue}",
+  "$dq.Enqueue($db)",
+  "}}}",
 ].join("\n");
 
 /** `Format-VsError $_`: a row reason `remote-error: <message>` (whitespace folded, first 300 chars), so a failure shows why. */
-const PS_FORMAT_ERROR = "function Format-VsError($ErrRecord){$errText=(''+$ErrRecord.Exception.Message) -replace '\\s+',' ';if($errText.Length -gt 300){$errText=$errText.Substring(0,300)};'remote-error: '+$errText}";
+const PS_FORMAT_ERROR = "function Format-VsError($Er){$et=(''+$Er.Exception.Message) -replace '\\s+',' ';if($et.Length -gt 300){$et=$et.Substring(0,300)};'remote-error: '+$et}";
 const PS_ERROR_REASON = "(Format-VsError $_)";
 
 /**
@@ -1535,33 +1518,33 @@ export function buildRemoteScratchSweepScript(units, { apply = false } = {}) {
   // Write-VsRow reads $vsProject $vsUnit $vsBytes $vsCapped from the loop's scope (PowerShell dynamic scoping).
   return [
     ...PS_HEAD,
+    "function Test-VsAt($Pa,$Pb){Test-Path -LiteralPath (Join-Path $Pa $Pb)}",
+    "function New-VsQ{New-Object 'Collections.Generic.Queue[string]'}",
     `$vsApply=${apply ? "$true" : "$false"}`,
     `$vsUnits=@(${list})`,
-    "function Write-VsRow([string]$RowAction,$RowReason){'VS-SCRATCH '+(@{project=$vsProject;unit=$vsUnit;action=$RowAction;reason=$RowReason;bytes=$vsBytes;capped=$vsCapped}|ConvertTo-Json -Compress)}",
+    "function Write-VsRow([string]$Ra,$Re){'VS-SCRATCH '+(@{project=$vsProject;unit=$vsUnit;action=$Ra;reason=$Re;bytes=$vsBytes;capped=$vsCapped}|ConvertTo-Json -Compress)}",
     PS_FORMAT_ERROR,
     PS_MEASURE,
     PS_DIRT,
-    "foreach($vsPair in $vsUnits){",
-    "$vsProject,$vsUnit=$vsPair.Split('/');$vsBytes=0;$vsCapped=$false",
-    "$vsProjDir=Join-Path $vsRoot $vsProject;$vsUnitDir=Join-Path $vsProjDir $vsUnit",
+    "foreach($vp in $vsUnits){",
+    "$vsProject,$vsUnit=$vp.Split('/');$vsBytes=0;$vsCapped=$false",
+    "$pj=Join-Path $vsRoot $vsProject;$ud=Join-Path $pj $vsUnit",
     "try{",
-    "if(-not(Test-Path -LiteralPath $vsUnitDir)){Write-VsRow 'gone' $null;continue}",
-    "$vsFull=[IO.Path]::GetFullPath($vsUnitDir)",
-    "if((Test-VsLink $vsProjDir) -or (Test-VsLink $vsFull) -or -not $vsFull.StartsWith($vsRoot+$vsSep,[StringComparison]::OrdinalIgnoreCase)){Write-VsRow 'kept' 'escape';continue}",
-    `if(-not(Test-Path -LiteralPath (Join-Path $vsProjDir '${SCRATCH_MANAGED_MARKER}'))){Write-VsRow 'kept' 'unmanaged';continue}`,
-    "$vsBytes,$vsCapped=Measure-VsSize $vsFull",
-    `if(Test-Path -LiteralPath (Join-Path $vsFull '${SCRATCH_KEEP_MARKER}')){Write-VsRow 'kept' 'pinned';continue}`,
-    "$vsDirt=Get-VsDirt $vsFull",
-    "if($vsDirt){Write-VsRow 'kept' $vsDirt;continue}",
-    "if(-not $vsApply){Write-VsRow 'would-remove' $null;continue}",
-    `$vsTrash=Join-Path $vsRoot '${SCRATCH_TRASH_DIR}'`,
-    "if(-not(Test-Path -LiteralPath $vsTrash)){$null=[IO.Directory]::CreateDirectory($vsTrash)}",
-    "if(Test-VsLink $vsTrash){Write-VsRow 'kept' 'trash-unusable';continue}",
-    "$vsDest=Join-Path $vsTrash ($vsProject+'--'+$vsUnit+'--'+[guid]::NewGuid().ToString('N').Substring(0,8))",
-    "try{[IO.Directory]::Move($vsFull,$vsDest)}catch{Write-VsRow 'kept' 'open-handle';continue}",
-    "try{$delQueue=New-Object 'Collections.Generic.Queue[string]';$delQueue.Enqueue($vsDest);while($delQueue.Count -gt 0){$delCur=$delQueue.Dequeue();foreach($delFile in [IO.Directory]::GetFiles($delCur)){if(-not(Test-VsLink $delFile)){[IO.File]::SetAttributes($delFile,'Normal')}};foreach($delSub in [IO.Directory]::GetDirectories($delCur)){if(Test-VsLink $delSub){[IO.Directory]::Delete($delSub,$false)}else{$delQueue.Enqueue($delSub)}}};[IO.Directory]::Delete($vsDest,$true);Write-VsRow 'removed' $null}catch{Write-VsRow 'trashed' 'trash-partial'}",
-    `}catch{Write-VsRow 'kept' ${PS_ERROR_REASON}}`,
-    "}",
+    "if(-not(Test-Path -LiteralPath $ud)){Write-VsRow 'gone';continue}",
+    "$vf=[IO.Path]::GetFullPath($ud)",
+    "if((Test-VsLink $pj) -or (Test-VsLink $vf) -or -not $vf.StartsWith($vsRoot+$vsSep,[StringComparison]::OrdinalIgnoreCase)){Write-VsRow 'kept' 'escape';continue}",
+    `if(-not(Test-VsAt $pj '${SCRATCH_MANAGED_MARKER}')){Write-VsRow 'kept' 'unmanaged';continue}`,
+    "$vsBytes,$vsCapped=Measure-VsSize $vf",
+    `if(Test-VsAt $vf '${SCRATCH_KEEP_MARKER}'){Write-VsRow 'kept' 'pinned';continue}`,
+    "$vd=Get-VsDirt $vf;if($vd){Write-VsRow 'kept' $vd;continue}",
+    "if(-not $vsApply){Write-VsRow 'would-remove';continue}",
+    `$vt=Join-Path $vsRoot '${SCRATCH_TRASH_DIR}'`,
+    "if(-not(Test-Path -LiteralPath $vt)){$null=[IO.Directory]::CreateDirectory($vt)}",
+    "if(Test-VsLink $vt){Write-VsRow 'kept' 'trash-unusable';continue}",
+    "$vx=Join-Path $vt ($vsProject+'--'+$vsUnit+'--'+[guid]::NewGuid().ToString('N').Substring(0,8))",
+    "try{[IO.Directory]::Move($vf,$vx)}catch{Write-VsRow 'kept' 'open-handle';continue}",
+    "try{$lq=New-VsQ;$lq.Enqueue($vx);while($lq.Count -gt 0){$lc=$lq.Dequeue();foreach($lf in [IO.Directory]::GetFiles($lc)){if(-not(Test-VsLink $lf)){[IO.File]::SetAttributes($lf,'Normal')}};foreach($lb in [IO.Directory]::GetDirectories($lc)){if(Test-VsLink $lb){[IO.Directory]::Delete($lb,$false)}else{$lq.Enqueue($lb)}}};[IO.Directory]::Delete($vx,$true);Write-VsRow 'removed'}catch{Write-VsRow 'trashed' 'trash-partial'}",
+    `}catch{Write-VsRow 'kept' ${PS_ERROR_REASON}}}`,
   ].join("\n");
 }
 
@@ -1613,9 +1596,14 @@ export async function sweepRemoteScratch({ candidates = [], apply = false, runPs
         for (const rec of batch) results.push({ ...base(rec), action: "kept", reason: "sweep-lock-lost" });
         continue;
       }
+      const script = buildRemoteScratchSweepScript(batch, { apply });
+      if (!remoteScriptFits(script)) {
+        for (const rec of batch) results.push({ ...base(rec), action: "kept", reason: "remote-script-too-long" });
+        continue;
+      }
       let res;
       try {
-        res = await runPs(host, buildRemoteScratchSweepScript(batch, { apply }), { timeoutSec: REMOTE_SCRATCH_TIMEOUT_SEC });
+        res = await runPs(host, script, { timeoutSec: REMOTE_SCRATCH_TIMEOUT_SEC });
       } catch {
         res = { exitCode: 255, stdout: "" };
       }

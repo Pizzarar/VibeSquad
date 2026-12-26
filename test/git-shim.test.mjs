@@ -601,3 +601,12 @@ test('F5 (Low): reset --merge/--keep/--soft and a branch-moving reset are refuse
   // A soft reset in a shadow repo over the checkout writes only the shadow repo.
   assert.equal(gitArgvViolation(['reset', '--soft', 'HEAD~1'], opts1({ env: { GIT_DIR: path.join(root, 'shadow.git'), GIT_WORK_TREE: MAIN } })), null);
 });
+
+test('idea-2907: worker git shim skips */source-shim dirs when finding real git', { skip: !posix }, () => {
+  const env = { ...workerEnv, PATH: `${GIT_SHIM_DIR}:${SOURCE_SHIM_DIR}:${process.env.PATH}`, VS_SOURCE_NODE: '/nonexistent/node' };
+  const r = run(WT, ['commit', '--allow-empty', '-m', 'via-both-shims'], env);
+  assert.equal(r.status, 0, `expected real git (not source-shim/git exit 77): status=${r.status} stderr=${r.stderr}`);
+  const refusedMain = run(MAIN, ['reset', '--hard'], env);
+  assert.equal(refusedMain.status, 128, `expected worker git-guard exit 128 (not source-shim exit 77): ${refusedMain.stderr}`);
+  assert.match(refusedMain.stderr, /vs git-guard/);
+});

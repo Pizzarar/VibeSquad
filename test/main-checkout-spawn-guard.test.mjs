@@ -553,3 +553,46 @@ test("idea-2539: MCP advertises the opt-out and forwards it through the server s
   }
   assert.equal(runnerRequest.meta.labels["vs.spawn-configured"], "1");
 });
+
+test("idea-1423: caller ctx.env VS_ALLOW_MAIN_CHECKOUT is not inherited by spawn_worker, and symlink into main checkout is refused", async (t) => {
+  const fx = makeGitFixture();
+  t.after(fx.cleanup);
+  const vsHome = join(fx.root, "vs-1423-home");
+  mkdirSync(vsHome, { recursive: true });
+
+  // Caller env has VS_ALLOW_MAIN_CHECKOUT=1, spawn has no label -> refused (opt-out is per spawn only).
+  {
+    const { ctx, creates } = makeToolCtx({ vsHome, cwd: fx.repo });
+    ctx.env = { ...ctx.env, [ALLOW_MAIN_CHECKOUT_ENV]: "1" };
+    await assert.rejects(
+      callTool(ctx, "spawn_worker", {
+        title: "Worker",
+        profile: "Implement",
+        prompt: "go",
+        cwd: fx.repo,
+      }),
+      (err) => err?.code === "MAIN_CHECKOUT_WRITER",
+    );
+    assert.equal(creates.length, 0);
+  }
+
+  // Symlink pointing into main checkout subdir -> refused as main-checkout writer.
+  if (process.platform !== "win32") {
+    const sub = join(fx.repo, "src");
+    mkdirSync(sub, { recursive: true });
+    const link = join(fx.root, "repo-link");
+    symlinkSync(sub, link);
+    assert.equal((await gitCheckoutKind(link)).kind, "main-checkout");
+    const { ctx, creates } = makeToolCtx({ vsHome, cwd: link });
+    await assert.rejects(
+      callTool(ctx, "spawn_worker", {
+        title: "Worker",
+        profile: "Implement",
+        prompt: "go",
+        cwd: link,
+      }),
+      (err) => err?.code === "MAIN_CHECKOUT_WRITER",
+    );
+    assert.equal(creates.length, 0);
+  }
+});

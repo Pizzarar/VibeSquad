@@ -823,7 +823,8 @@ export class Runner {
     this.store = new LogStore(dir);
     this.worktreeRunLockDir = worktreeRunLockDir;
     this.bgWakeRetryMs = bgWakeRetryMs; // a forced park's wake retries a busy worktree-run lock this long (_forcedWake)
-    this._bgWakeTimers = new Set();
+    this._bgWakeTimers = new Map(); // id -> retry timer for a forced park's bg-wake (idea-3532)
+    this._bgWakeGen = new Map(); // id -> own generation counter for forced-park wakes so archive() never breaks _startGen/reap
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
     this._workerTmpById = new Map(); // id -> per-run worker temp dir (idea-1842), removed on exit/archive after reap
@@ -1651,6 +1652,8 @@ export class Runner {
     requireTextOnlySupport(this.adapters[provider], provider, meta); // fail closed: a resume never starts a text-only agent with tools
     // inflight: OPEN TURNS, not prompts (each adapter emits one idle per finished turn); > 0 means this agent holds a
     // turn slot. A steer into a turn already running merges into it (one idle), so it must not open a second slot.
+    this._clearBgWake(id);
+    this._bgWakeGen.set(id, (this._bgWakeGen.get(id) ?? 0) + 1);
     this._startGen.set(id, (this._startGen.get(id) ?? 0) + 1); // before the start: a reap armed by an earlier end sees it at once
     const entry = { status: 'starting', handle: null, provider, family: providerFamily(provider), systemPrompt, sessionId: resume ?? null, parked: false, lastActive: Date.now(), lastEvent: Date.now(), quiet: false, inflight: 0, turns: resume ? 1 : 0, perms: new Set(), criticalTools: new Map(), parkTimer: null, progress: 0, idleProgress: 0, turnGen: 0, work: null, heldSince: null, role: roleOf(meta), profile: (typeof meta?.profile === 'string' && meta.profile.trim()) ? meta.profile.trim() : ((typeof meta?.labels?.profile === 'string' && meta.labels.profile.trim()) ? meta.labels.profile.trim() : null), stopCause: null, stopKilling: false, team: meta?.team ?? meta?.labels?.team ?? null, lane: meta?.lane ?? meta?.labels?.lane ?? null };
     this.live.set(id, entry);
@@ -1942,27 +1945,34 @@ export class Runner {
     const heldMs = Date.now() - (entry.heldSince ?? Date.now());
     this.store.append(id, 'park-forced', { heldMs, work, reason });
     entry.heldWork = null;
+    const wakeGen = this._bgWakeGen.get(id) ?? 0;
     this.park(id);
-    setImmediate(() => this._forcedWake(id, work, heldMs, reason, null));
+    setImmediate(() => this._forcedWake(id, work, heldMs, reason, null, wakeGen));
+  }
+
+  _clearBgWake(id) {
+    const t = this._bgWakeTimers?.get(id);
+    if (t) { clearTimeout(t); this._bgWakeTimers.delete(id); }
   }
 
   // idea-3525 (Bug176 M2): the forced park's wake. A send refused 409 WORKTREE_CLEANUP_BUSY (the sweep holds the worktree-run
   // lock; nothing was written) is retried every 250ms for bgWakeRetryMs, as the server retries its own wakes. A swept tree
   // (410), an exhausted retry or any other refusal logs why the notice was not delivered, never drops it silently.
-  _forcedWake(id, work, heldMs, reason, deadline) {
-    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id)) return; // a send resumed it meanwhile: that turn sees its work's state itself
+  _forcedWake(id, work, heldMs, reason, deadline, wakeGen = this._bgWakeGen.get(id) ?? 0) {
+    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id) || (this._bgWakeGen.get(id) ?? 0) !== wakeGen || this._fold(id)?.archived) return; // a send, restart, or archive superseded this wake
     if (deadline === null) {
       this.store.append(id, 'bg-wake', { work, forced: reason });
-      deadline = Date.now() + this.bgWakeRetryMs;
+      deadline = performance.now() + this.bgWakeRetryMs;
     }
     const fail = (message, extra = {}) => { try { this.store.append(id, 'error', { message: `bg-wake: ${message}`, ...extra }); } catch { /* log gone */ } };
     try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
       if (err?.status === 409 && (err.message === WORKTREE_CLEANUP_BUSY || err.inSwap)) {
-        const remaining = deadline - Date.now();
+        const remaining = deadline - performance.now();
         if (remaining > 0) {
-          const t = setTimeout(() => { this._bgWakeTimers.delete(t); this._forcedWake(id, work, heldMs, reason, deadline); }, Math.min(250, remaining));
+          this._clearBgWake(id);
+          const t = setTimeout(() => { if (this._bgWakeTimers.get(id) === t) this._bgWakeTimers.delete(id); this._forcedWake(id, work, heldMs, reason, deadline, wakeGen); }, Math.min(250, remaining));
           t.unref?.();
-          this._bgWakeTimers.add(t);
+          this._bgWakeTimers.set(id, t);
           return;
         }
         return fail(`not delivered: ${err.message} (gave up after ${this.bgWakeRetryMs}ms)`, { status: 409, dropped: true });
@@ -3609,6 +3619,8 @@ export class Runner {
         e.archiveTimer.unref?.();
       }
     } else this._reapArchivedNotLive(id);
+    this._clearBgWake(id);
+    this._bgWakeGen.set(id, (this._bgWakeGen.get(id) ?? 0) + 1); // invalidate pending forced-park wakes even after unarchive (without touching _startGen used by _reapAfterEnd)
     this._revivedRetired?.delete(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
@@ -4178,7 +4190,7 @@ export class Runner {
   shutdown({ keepResumable = false, keepDrainFile = false } = {}) {
     if (this._shutDown) return;
     this._shutDown = true;
-    for (const t of this._bgWakeTimers ?? []) clearTimeout(t);
+    for (const t of this._bgWakeTimers?.values() ?? []) clearTimeout(t);
     this._bgWakeTimers?.clear();
     clearTimeout(this._resaveTimer);
     this._resaveTimer = null;

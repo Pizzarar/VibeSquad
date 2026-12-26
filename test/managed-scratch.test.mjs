@@ -441,6 +441,11 @@ test("remote sweep: busy / unreachable keep every unit; dry run never accepts a 
     assert.deepEqual(busy.results.map((r) => r.reason), ["remote-busy", "remote-busy"]);
     const down = await sweepRemoteScratch({ candidates: cands, apply: true, runPs: async () => { throw new Error("ssh"); } });
     assert.deepEqual(down.results.map((r) => r.reason), ["remote-unreachable", "remote-unreachable"]);
+    const huge = { host: "mediapp", project: "0A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z_-a9B8c7D6e5F4g3H2i1J0k9L8m7N6o5P4q3R2s1T0u9V8w7", unit: "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0F9e8D7c6B5a4_-q1W2e3R4t5Y6u7I8o9P0a1S2d3F4g5H6j7K8l9Z0x1C2v3", branch: "huge" };
+    let hugeCalls = 0;
+    const tooLong = await sweepRemoteScratch({ candidates: [huge], apply: true, runPs: async () => { hugeCalls++; return { exitCode: 0, stdout: "" }; } });
+    assert.equal(hugeCalls, 0);
+    assert.deepEqual(tooLong.results.map((r) => r.reason), ["remote-script-too-long"]);
     const line = (unit, action, reason = null) => `VS-SCRATCH ${JSON.stringify({ project: "P", unit, action, reason, bytes: 5, capped: false })}`;
     const lie = await sweepRemoteScratch({ candidates: cands, runPs: async () => ({ exitCode: 0, stdout: `${line("a", "removed")}\n${line("b", "would-remove")}` }) });
     assert.equal(lie.apply, false);
@@ -661,6 +666,24 @@ test("auto-sweep scheduler: an alarm trigger never overlaps a running tick and r
     } finally {
       ws.stop();
     }
+  }));
+
+test("idea-3137: a queued forced sweep does not start after stop()", () =>
+  withTmp(async (tmp) => {
+    let calls = 0;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const runner = { listAgents: async () => { calls++; await gate; return []; } };
+    const sanct = join(tmp, "sanct");
+    const ws = startWorktreeAutoSweep({ runner, tickMs: 3_600_000, root: sanct, scratchRoot: join(tmp, "scratch"), runHeavy: async (name) => (name === "repos" ? [] : { results: [] }), log: () => {} });
+    ws.trigger({ forceScratch: true });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(calls, 1);
+    ws.trigger({ forceScratch: true });
+    ws.stop();
+    release();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(calls, 1, "queued forced sweep must not run after stop()");
   }));
 
 test("auto-sweep retries merged scratch without a ref move and drops removed, gone, pinned and dry-run results", () =>

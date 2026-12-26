@@ -29,7 +29,6 @@ export const DISK_LOW_PCT = 20;
 export const DISK_REARM_PCT = 25;
 const GB = 1024 ** 3;
 const SCRATCH_REARM_RATIO = 0.8;
-// idea-2844: a project's scratch-budget card is refiled at most once per day, and never while its card is still open.
 export const SWEEP_KICK_MS = 10 * 60_000;
 const SCRATCH_LOG_DELTA_RATIO = 0.05;
 const SCRATCH_LOG_DELTA_BYTES = 100 * 1024 ** 2;
@@ -41,7 +40,6 @@ function budgetBytes(value, defaultGiB) {
 
 export const TOP_DIRS = 5;
 export const TOP_CAP_MS = 20_000;
-const SCRATCH_LOOKUP_MAX_FAILS = 3;
 export const NEEDS_YOU_MAX = 240; // appendVsLogEntry cuts longer text
 export const REMOTE_PROBE_EVERY_MS = 30 * 60_000;
 export const REMOTE_TIMEOUT_SEC = 60;
@@ -358,16 +356,25 @@ export function createDiskAlarm({
   autosweep = null, // () => Promise<unknown>
 } = {}) {
   let sweptAt = -Infinity;
+  let lastSweepRetry = false;
   async function kickSweep(reason) {
-    if (typeof autosweep !== "function") return;
+    if (typeof autosweep !== "function") return { retry: false };
     const t = now();
-    if (t - sweptAt < SWEEP_KICK_MS) return;
+    if (t - sweptAt < SWEEP_KICK_MS) return { retry: lastSweepRetry };
     sweptAt = t;
+    lastSweepRetry = false;
     try {
       await log("metric", `autosweep kicked: ${reason}`);
-      await autosweep();
+      const res = await autosweep();
+      if (res?.skipped || res?.queued) {
+        lastSweepRetry = true;
+        return { retry: true };
+      }
+      return { retry: false };
     } catch (e) {
       console.warn(`[vibesquad] disk-alarm: autosweep failed: ${e?.message ?? e}`);
+      lastSweepRetry = true;
+      return { retry: true };
     }
   }
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
@@ -420,9 +427,10 @@ export function createDiskAlarm({
       const sizes = exceeded.map((d) => `${d.name} bytes=${d.bytes}`).join(" ");
       await log("metric", `scratch-budget exceeded (${project}): ${sizes}`);
       if (!shouldRun()) return;
-      for (const d of exceeded) scratchState.get(d.name).alarmed = true;
-      await kickSweep(`scratch budget ${project}`);
+      const sweepRes = await kickSweep(`scratch budget ${project}`);
       if (!shouldRun()) return;
+      // idea-3137: only consume the episode when autosweep actually ran (not skipped/failed), so next tick retries.
+      if (!sweepRes?.retry) for (const d of exceeded) scratchState.get(d.name).alarmed = true;
     }
   }
 
@@ -456,9 +464,9 @@ export function createDiskAlarm({
       if (!shouldRun()) return null;
       await log("metric", formatTop(`${head} Biggest:`, dirs) ?? head); // idea-3134: metric only, never a card
       if (!shouldRun()) return null;
-      await kickSweep(`disk low ${drive}`);
+      const sweepRes = await kickSweep(`disk low ${drive}`);
       if (!shouldRun()) return null;
-      st.alarmed = true; // only after the write succeeded: a failed log retries next tick
+      if (!sweepRes?.retry) st.alarmed = true; // only after the log and sweep succeeded: a failed/skipped kick retries next tick
       raised = true;
     } else if (st.alarmed && worst > DISK_REARM_PCT) st.alarmed = false;
     return { drive, pct, ipct, logged, raised };

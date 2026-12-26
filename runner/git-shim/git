@@ -11,7 +11,10 @@ oldifs=$IFS
 IFS=:
 set -f
 for d in $PATH; do
-  case $d in ''|*/git-shim|*/git-shim/) continue ;; esac
+  case $d in
+    ''|*/git-shim|*/git-shim/) continue ;;
+    */source-shim|*/source-shim/) if [ -f "$d/../cmd-guard-check.mjs" ] || [ -f "$d/source-write" ]; then continue; fi ;;
+  esac
   if [ -x "$d/git" ] && [ ! -d "$d/git" ] && ! [ "$d/git" -ef "$0" ]; then real=$d/git; break; fi
 done
 set +f
