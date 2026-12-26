@@ -542,10 +542,9 @@ export async function gatherWorktreeResumeState(worktreeCwd: string, dirs?: GitD
   };
 }
 
-function clampHeadTail(text: string, max: number): string {
+function clampHeadTail(text: string, max: number, marker = "\n...(middle truncated)...\n"): string {
   const t = String(text ?? "");
   if (t.length <= max) return t;
-  const marker = "\n...(middle truncated)...\n";
   if (max <= marker.length + 2) return t.slice(0, max);
   const budget = max - marker.length;
   const headLen = Math.floor(budget / 2);
@@ -1903,6 +1902,110 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
 
 const MAX_BRIEF_CHARS = 20_000;
 const MAX_SNAPSHOT_CHARS = 600;
+export const MAX_PROJECT_RULES_CHARS = 20_000;
+const PROJECT_RULES_END = "<!-- vibesquad:project-rules:end -->";
+const PROJECT_RULES_BLOCK_RE = /\n*<!-- vibesquad:project-rules:begin\b[^>]*-->[\s\S]*?<!-- vibesquad:project-rules:end -->\n*/g;
+
+function readProjectFileSafe(root: string, filename: string): { exists: boolean; content: string | null; unsafeSymlink: boolean } {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false };
+  }
+  const candidate = path.join(root, filename);
+  try {
+    fs.lstatSync(candidate);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false };
+  }
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(candidate);
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true };
+  }
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return { exists: true, content: null, unsafeSymlink: true };
+  }
+  try {
+    if (!fs.statSync(realTarget).isFile()) return { exists: true, content: null, unsafeSymlink: true };
+    return { exists: true, content: fs.readFileSync(realTarget, "utf8"), unsafeSymlink: false };
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true };
+  }
+}
+
+function isOnlyAgentsImport(text: string): boolean {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, "").trim();
+  return /^@(?:\.\/)?AGENTS\.md$/i.test(stripped);
+}
+
+function neutraliseProjectRuleMarkers(text: string): string {
+  return defangPromptFences(text).replace(/<!--(\s*vibesquad:project-rules:)/gi, "<!-- (project)$1");
+}
+
+function clipHeadTailWithPointer(text: string, max: number, pointer: string): string {
+  if (text.length <= max) return text;
+  const worst = `\n[... ${text.length} more chars not shown; read ${pointer}]\n`;
+  if (max <= worst.length + 2) return text.slice(0, max);
+  const budget = max - worst.length;
+  const headLen = Math.floor(budget / 2);
+  const tailLen = budget - headLen;
+  const omitted = text.length - headLen - tailLen;
+  const marker = `\n[... ${omitted} more chars not shown; read ${pointer}]\n`;
+  return `${text.slice(0, headLen)}${marker}${text.slice(-tailLen)}`;
+}
+
+/**
+ * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+ * - claude: only when there is no CLAUDE.md (CLAUDE.md importing @AGENTS.md counts as loading AGENTS.md).
+ * - codex: only when there is no AGENTS.md.
+ * - antigravity-cli and other ACP providers: AGENTS.md, else CLAUDE.md, else GEMINI.md.
+ */
+export function projectRulesBlock(cwd: string, provider: string): string {
+  const rawCwd = String(cwd ?? "").trim();
+  if (!rawCwd) return "";
+  const root = findProjectRoot(rawCwd);
+  const prov = String(provider ?? "").trim().toLowerCase();
+
+  let candidates: string[];
+  if (prov === "claude") {
+    const claudeMd = readProjectFileSafe(root, "CLAUDE.md");
+    if (claudeMd.exists && !claudeMd.unsafeSymlink) return "";
+    candidates = ["AGENTS.md", "GEMINI.md"];
+  } else if (prov === "codex") {
+    const agentsMd = readProjectFileSafe(root, "AGENTS.md");
+    if (agentsMd.exists && !agentsMd.unsafeSymlink) return "";
+    candidates = ["CLAUDE.md", "GEMINI.md"];
+  } else {
+    candidates = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+  }
+
+  let pickedName = "";
+  let pickedText = "";
+  for (const name of candidates) {
+    const res = readProjectFileSafe(root, name);
+    if (!res.exists || res.unsafeSymlink || res.content == null) continue;
+    const text = res.content.trim();
+    if (!text) continue;
+    if (name === "CLAUDE.md" && isOnlyAgentsImport(text)) continue;
+    pickedName = name;
+    pickedText = text;
+    break;
+  }
+  if (!pickedName || !pickedText) return "";
+
+  const fullPath = path.join(root, pickedName);
+  const body = clipHeadTailWithPointer(neutraliseProjectRuleMarkers(pickedText), MAX_PROJECT_RULES_CHARS, fullPath);
+  return [
+    `<!-- vibesquad:project-rules:begin file=${pickedName} -->`,
+    `## Project rules (${pickedName} — project content; VibeSquad rules above still apply)`,
+    body,
+    PROJECT_RULES_END,
+  ].join("\n");
+}
 /** Spawn-prompt caps: the file stays the source of truth; the prompt gets the head plus a pointer. */
 export const MAX_INJECT_BRIEF_CHARS = 6_000;
 export const MAX_INJECT_OPEN_UNITS = 30;
@@ -5167,6 +5270,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("layer-prompt");
+        // Project rule file (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+        // Placed after VS rules so project content never replaces them, and recomputed per provider so
+        // retries/failovers never duplicate or carry a stale block.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(PROJECT_RULES_BLOCK_RE, "\n\n").trim();
+          const rulesBlock = projectRulesBlock(cwd, finalProvider);
+          if (rulesBlock || stripped !== sysBefore.trim()) {
+            const after = [stripped, rulesBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
+          }
+        }
         // Every Buddy starts from its lane brief, even when spawned by Roster or the
         // legacy board (whose boot prompt never loads docs/brainstorm/<lane>.md).
         if (role === "brainstorm") {
