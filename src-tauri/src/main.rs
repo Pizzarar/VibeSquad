@@ -22,7 +22,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::BufReader,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -805,9 +804,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// zero certs, or a second cert is malformed: a bundle could smuggle an extra CA in behind a matching first one, and
 /// bytes that aren't a certificate would break build_http_and_ws_clients on the next reload.
 fn parse_single_cert_der(pem: &[u8]) -> Result<Vec<u8>, CaPinError> {
-    let mut reader = BufReader::new(pem);
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
     let mut out: Option<Vec<u8>> = None;
-    for cert in rustls_pemfile::certs(&mut reader) {
+    for cert in CertificateDer::pem_slice_iter(pem) {
         let der = cert.map_err(|_| CaPinError::Malformed)?;
         if out.is_some() {
             return Err(CaPinError::Malformed);
@@ -816,7 +815,7 @@ fn parse_single_cert_der(pem: &[u8]) -> Result<Vec<u8>, CaPinError> {
     }
     let der = out.ok_or(CaPinError::Malformed)?;
     rustls::RootCertStore::empty()
-        .add(rustls::pki_types::CertificateDer::from(der.clone()))
+        .add(CertificateDer::from(der.clone()))
         .map_err(|_| CaPinError::Malformed)?;
     Ok(der)
 }
@@ -996,13 +995,15 @@ fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
 
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for pem in &ca_pems {
-        let mut reader = BufReader::new(pem.as_slice());
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert_der = cert.map_err(|e| format!("rustls cert parse err: {}", e))?;
-            root_store
-                .add(cert_der)
-                .map_err(|e| format!("rustls add root err: {}", e))?;
+    {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        for pem in &ca_pems {
+            for cert in CertificateDer::pem_slice_iter(pem.as_slice()) {
+                let cert_der = cert.map_err(|e| format!("rustls cert parse err: {}", e))?;
+                root_store
+                    .add(cert_der)
+                    .map_err(|e| format!("rustls add root err: {}", e))?;
+            }
         }
     }
 
