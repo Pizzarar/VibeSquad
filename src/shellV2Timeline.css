@@ -560,6 +560,7 @@ html[data-theme="light"] .shell-v2-timeline {
 .fx-approved-list li { border-left-color: var(--border-strong); background: transparent; color: var(--text-2); }
 .fx-approved-list .fx-cname { font-weight: 600; }
 .fx .fx-qstop { flex: none; padding: 0 6px; border: 1px solid var(--text-2); border-radius: 999px; color: var(--text-2); font-size: 10.5px; font-weight: 800; }
+.fx .fx-qhold { flex: none; padding: 0 6px; border: 1px dashed var(--border-strong); border-radius: 999px; color: var(--text-3); font-size: 10.5px; font-weight: 700; }
 .fx-qlist li[data-stopped] .fx-qi { color: var(--text-2); }
 /* Boring mode squares every corner (boring.css); the mock's state pills and their dots stay round, like other boring pills. */
 html[data-vibe="boring"] .fx-state, html[data-vibe="boring"] .fx-await, html[data-vibe="boring"] .fx .fx-qstop { border-radius: 999px; }

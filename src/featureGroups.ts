@@ -13,9 +13,9 @@
 // built, or live when history has its landing. Finished units, and units of a hidden lane, join a feature on the page and never add one.
 import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type ActionableItem, type ComingRow, type FeatureRow, type FeatureTimelineInput, type LandedRow } from "./featureTimelineLogic.ts";
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
-import type { SchedulerWork } from "./shellV2Logic.ts";
+import type { SchedulerLaneBlockedUnit, SchedulerWork } from "./shellV2Logic.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
-import { workWaitsOnOwner } from "./timelineBoardLogic.ts";
+import { isBlockedUnitHold, LANE_BLOCKED_CAP, workWaitsOnOwner } from "./timelineBoardLogic.ts";
 import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 
 export type PieceState = "built" | "checking" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "doneNoCode" | "live";
@@ -590,13 +590,30 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     d.openPromise ||= !!d.promise && openPromises.has(d.promise);
     if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
   }
+  const blockedByLaneUnit = new Map<string, SchedulerLaneBlockedUnit>();
+  const overflowIsHoldLanes = new Set<string>();
+  for (const [k, units] of Object.entries(status?.laneBlocked ?? {})) {
+    const lane = low(k).slice(project.length + 1);
+    if (!lane || !low(k).startsWith(`${project}/`)) continue;
+    const list = units ?? [];
+    for (const u of list) if (u?.id) blockedByLaneUnit.set(`${lane}/${low(u.id)}`, u);
+    // Server orders real blocked units ahead of planned holds before capping at 10; unlisted units in a capped slice with holds are holds.
+    if (list.length >= LANE_BLOCKED_CAP && list.some(u => !!u?.id && isBlockedUnitHold(u))) overflowIsHoldLanes.add(lane);
+  }
+  const isPlannedHold = (p: Planned): boolean => {
+    const lane = low(p.key.split(":")[1]);
+    const entry = blockedByLaneUnit.get(`${lane}/${p.id}`);
+    if (entry) return isBlockedUnitHold(entry);
+    return overflowIsHoldLanes.has(lane);
+  };
   const putPlanned = (p: Planned) => {
     const isLive = p.inRunningVersion !== undefined
       ? (p.inRunningVersion === true && landedUnit(p.id, p))
       : (landedUnit(p.id, p) || (p.branch ? landedUnit(canonical(p.branch), p) : false));
     const noCode = !isLive && p.codeState === "missing" && !unitHasRecordedCode(p.id, p.branch);
     const done: PieceState = isLive ? "live" : noCode ? "doneNoCode" : "built";
-    const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? "frozen" : p.status === "running" ? "idle" : "notStarted";
+    const blockedState: PieceState = isPlannedHold(p) ? "idle" : "frozen";
+    const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? blockedState : p.status === "running" ? "idle" : "notStarted";
     const l = linkOfUnit(byUnit.get(p.id) ?? []);
     const worked = p.status === "done" ? drafts.find(d => d.unit === p.id && !isPlanKey(d.key)) : undefined;
     if (worked) { // The record says finished: a parked worker does not undo that (unless no code is recorded), a working or stuck one does.

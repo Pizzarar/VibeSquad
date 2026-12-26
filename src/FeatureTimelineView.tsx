@@ -316,7 +316,9 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   });
 
   const stoppedN = quiet.filter(row => row.stopped).length;
+  const holdN = quiet.filter(row => row.hold).length;
   const quietWhy = !known ? "last known · status unknown" : [
+    holdN ? `${holdN} waiting` : "",
     stoppedN ? `${stoppedN} stopped` : "",
     "idle, done or errored with nothing to tap",
     !stoppedN && quiet.every(row => row.state !== "needs-owner") ? "nothing needs you" : "",
@@ -385,12 +387,13 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
             <span className="chev" aria-hidden="true">{quietOpen ? "▾ Hide" : "▸ Show"}</span>
           </button>
           {quietOpen && <>
-            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode || row.stopped ? true : undefined} data-stopped={row.stopped || undefined}>
-              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, row.stopped ? "Stopped" : STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
+            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode || row.stopped ? true : undefined} data-stopped={row.stopped || undefined} data-hold={row.hold || undefined}>
+              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, row.stopped ? "Stopped" : row.hold ? "Waiting" : STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
                 onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{row.stopped ? "■" : QUIET_GLYPH[row.state]}</i>{row.name}
                 {row.stopped && <span className="fx-qstop" data-testid="fx-stopped">Stopped</span>}
+                {row.hold && <span className="fx-qhold" data-testid="fx-hold">Waiting</span>}
                 {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}
-                {!row.reasonCode && row.stopped && row.reason && <span className="fx-qwhy">{row.reason}</span>}</button>
+                {!row.reasonCode && (row.stopped || row.hold) && row.reason && <span className="fx-qwhy">{row.reason}</span>}</button>
             </li>)}</ul>
           </>}
         </div>
@@ -424,7 +427,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       </div>
       {selected && <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
         <div><strong title={selected.fullName ?? selected.name}>{selected.fullName ?? selected.name}</strong>
-          <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
+          <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : selected.hold ? "Waiting" : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
           {selected.next && <p><b>Next:</b> {selected.next}</p>}
           {(selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}

@@ -647,12 +647,14 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
   const usage = board.lanes.find(l => l.laneId === "usage");
   assert.deepEqual(usage.blocked.map(i => i.title), ["Ledger repair", "Burn accuracy"]);
   assert.equal(usage.blocked[0].waitsOn, "owner");
-  assert.equal(usage.blocked[1].reason, "No reason recorded");
+  assert.equal(usage.blocked[1].hold, true);
+  assert.equal(usage.blocked[1].state, "waiting");
+  assert.equal(usage.blocked[1].reason, "Burn accuracy");
   assert.equal(usage.blockedMore, 3, "5 counted, 2 listed");
   assert.equal(board.lanes.find(l => l.laneId === "Desk").blockedMore, 0, "1 counted, 1 listed: nothing more");
   assert.equal(board.lanes.find(l => l.laneId === "ghost")?.blockedMore, 2, "a lane known only by its total still shows the count");
   assert.equal(board.lanes.some(l => l.items?.length || l.laneId === "bare" || l.laneId === "o1"), false);
-  assert.equal(board.totals.blocked, 2 + 3 + 1 + 2, "listed once plus the unlisted rest, never twice");
+  assert.equal(board.totals.blocked, 1 + 3 + 2, "real blocked items plus unlisted rest; planned holds do not raise blocked count");
   const runner = board.lanes.find(l => l.laneId === "runner-pilot");
   assert.equal(runner.active.length, 0, "marked running in a task file is not Active");
   assert.equal(runner.coming.find(i => i.title === "Agy split reply").state, "running");

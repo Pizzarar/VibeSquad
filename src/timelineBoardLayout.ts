@@ -46,13 +46,13 @@ export function agoText(ts: string | undefined | null, now: number): string | nu
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-/** Lower sorts first: every lane that waits on the owner (running ones first), then running lanes, then blocked-only, then coming-only, then quiet. */
+/** Lower sorts first: every lane that waits on the owner (running ones first), then running lanes, then blocked-only, then coming/hold-only, then quiet. */
 export function laneUrgency(l: BoardLane): number {
   const needsOwner = l.blocked.some(i => i.waitsOn === "owner");
   if (needsOwner) return l.active.length ? 0 : 1;
   if (l.active.length) return 2;
-  if (l.blocked.length || l.blockedMore) return 3;
-  if (l.coming.length) return 4;
+  if (l.blocked.some(i => !i.hold) || l.blockedMore) return 3;
+  if (l.coming.length || l.blocked.length || l.holdsMore) return 4;
   return 5;
 }
 
@@ -79,8 +79,9 @@ export function foldLabel(hidden: number, hiddenNoAgent: number, noun: string): 
   if (real === 0) return `+${hidden} more ${rows(hidden)}, no agent running`;
   return `+${hidden} more ${rows(hidden)}: ${real} ${noun}, ${hiddenNoAgent} no agent running`;
 }
-/** Owner waits lead the blocked list; the sort is stable so the feed's order holds inside each group. */
-export const sortBlocked = (items: BoardItem[]) => [...items].sort((a, b) => Number(needsOwner(b)) - Number(needsOwner(a)));
+/** Owner waits lead the blocked list, then real blocked items, then planned holds; the sort is stable so the feed's order holds inside each group. */
+export const sortBlocked = (items: BoardItem[]) =>
+  [...items].sort((a, b) => Number(needsOwner(b)) - Number(needsOwner(a)) || Number(Boolean(a.hold)) - Number(Boolean(b.hold)));
 
 /** Every item a lane list really draws, given the filter and which folded sides the owner opened ("<laneId>|<side>"). */
 export function visibleItems(lanes: readonly BoardLane[], filter: BoardFilter, open: ReadonlySet<string>): Map<string, { item: BoardItem; laneName: string }> {
@@ -109,7 +110,7 @@ export type BoardLayout = { lanes: BoardLane[]; quiet: BoardLane[]; hiddenByFilt
 export function layoutBoard(board: TimelineBoard, filter: BoardFilter): BoardLayout {
   const sorted = [...board.lanes].sort(laneOrder);
   if (!filter) return { lanes: sorted.filter(l => !l.quiet), quiet: sorted.filter(l => l.quiet), hiddenByFilter: 0 };
-  const lanes = sorted.filter(l => l[filter].length > 0 || (filter === "blocked" && l.blockedMore > 0));
+  const lanes = sorted.filter(l => filter === "blocked" ? l.blocked.some(i => !i.hold) || l.blockedMore > 0 : l[filter].length > 0);
   return { lanes, quiet: [], hiddenByFilter: sorted.length - lanes.length };
 }
 
@@ -158,20 +159,23 @@ export const BUCKET_LABEL: Record<BoardBucket, string> = { active: "Active", blo
 
 /** Facts under each count. Agent numbers come from the board's one distinct roster-id set, so the tile, the roles line and the folds agree. */
 export function countNotes(board: TimelineBoard) {
-  let noAgent = 0, needYou = 0, awaitingOk = 0, more = 0;
+  let noAgent = 0, needYou = 0, awaitingOk = 0, more = 0, holds = 0;
   for (const l of board.lanes) {
     more += l.blockedMore;
+    holds += l.blocked.filter(i => i.hold).length + (l.holdsMore ?? 0);
     noAgent += l.active.filter(i => i.noConfirmedAgent).length;
     needYou += l.blocked.filter(i => i.waitsOn === "owner").length;
     awaitingOk += l.coming.filter(i => i.awaitingOwnerOk).length;
   }
   const { building, review, working, total, visibleLanes, hiddenLanes } = board.agents;
-  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more };
+  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more, holds };
 }
 
 /** Plain-language context for the "Ask about this" prefill. */
 export function itemContext(item: BoardItem, laneName: string, project: string, now: number, live = true): string {
-  const kind = item.bucket === "active" ? (item.noConfirmedAgent && live ? "Active, no agent confirmed running" : live ? "Active" : "Active (last known)") : item.bucket === "blocked" ? (live ? "Blocked" : "Blocked (last known)") : live ? "Coming" : "Coming (last known)";
+  const kind = item.bucket === "active" ? (item.noConfirmedAgent && live ? "Active, no agent confirmed running" : live ? "Active" : "Active (last known)")
+    : item.bucket === "blocked" ? (item.hold ? (live ? "On hold (waiting)" : "On hold (last known)") : live ? "Blocked" : "Blocked (last known)")
+    : live ? "Coming" : "Coming (last known)";
   const parts = [`${item.title} (lane ${laneName}, project ${project})`, kind];
   if (item.bucket === "blocked" && item.reason) parts.push(`reason: ${item.reason}`);
   if (item.waitsOn === "owner") parts.push("waits on the owner");

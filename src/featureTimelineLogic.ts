@@ -49,6 +49,8 @@ export type FeatureRow = {
   onlyErrors: boolean;
   /** The unit stopped or retired with outcome needs-owner but no open ask backs it (e.g. PROMISE_UNAUTHORIZED): state "errored", ask null, in `quiet`. */
   stopped: boolean;
+  /** A blocked lane unit with no recorded error reason and not needsOwner: a planned hold shown as waiting in `quiet`. */
+  hold?: true;
   /** Recorded scheduler work ids grouped into this row (additive). */
   workIds?: string[];
   /** Recorded promise ids (lowercase) linked to this row at a compatible revision (additive). */
@@ -348,7 +350,7 @@ function pushCand(a: Acc, rank: Rank, raw: unknown, dedupe = false): void {
   a.cands.push(full && full !== text ? { rank, text, full } : { rank, text });
 }
 type Acc = {
-  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
+  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean; hold?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
   agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
   workIds: string[]; promiseIds: string[]; promiseGroups: string[];
@@ -660,11 +662,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       const a = acc(`unit:${low(id)}`, item.lane);
       a.ids.add(low(id));
       pushCand(a, "unit", item.title);
-      a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
-      a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
-      if (item.waitsOn === "owner") {
-        addActionable(a, { kind: "blocked-unit", id, text: item.reason ?? NO_REASON });
-        a.ask = { id: null, text: item.reason ?? NO_REASON };
+      if (item.hold) {
+        a.states.push({ state: "idle", hold: true });
+        a.reason = a.reason ?? (item.reason ?? item.title); a.reasonCode = null;
+      } else {
+        a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
+        a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
+        if (item.waitsOn === "owner") {
+          addActionable(a, { kind: "blocked-unit", id, text: item.reason ?? NO_REASON });
+          a.ask = { id: null, text: item.reason ?? NO_REASON };
+        }
       }
     }
   }
@@ -1006,6 +1013,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: resolvedAsk, tool: state === "running" ? a.tool : null,
       agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, errors, onlyErrors, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true),
+      ...(state === "idle" && a.states.some(x => x.state === "idle" && x.hold === true) ? { hold: true as const } : {}),
       ...(a.workIds.length ? { workIds: [...a.workIds] } : {}),
       ...(a.promiseIds.length ? { promiseIds: [...a.promiseIds] } : {}),
       ...(a.promiseGroups.length ? { promiseGroups: [...a.promiseGroups] } : {}),

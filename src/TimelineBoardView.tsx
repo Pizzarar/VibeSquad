@@ -24,10 +24,10 @@ function ItemBar({ item, lane, now, selected, onSelect, live }: { item: BoardIte
     tag = item.role === "lead" ? "LEAD" : item.role === "buddy" ? "BUDDY" : review ? "REVIEW" : "BUILD";
     note = !live ? `last known${ago ? ` · dispatched ${ago}` : ""}` : item.noConfirmedAgent ? "no agent running" : ago ? `dispatched ${ago}` : null;
   } else if (item.bucket === "blocked") {
-    kind = "blk";
-    tag = review ? "REVIEW" : null;
-    note = item.reasonRecorded ? item.reason ?? null : "No reason recorded";
-    if (!live) note = `last known: ${note}`;
+    kind = item.hold ? "hold" : "blk";
+    tag = item.hold ? "WAITING" : review ? "REVIEW" : null;
+    note = item.hold && item.reason === item.title ? null : item.reasonRecorded ? item.reason ?? null : "No reason recorded";
+    if (!live && note) note = `last known: ${note}`;
   } else {
     kind = "com";
     // A lane unit marked "running" in a task file does not prove an agent is working: it stays Coming and says so.
@@ -40,7 +40,7 @@ function ItemBar({ item, lane, now, selected, onSelect, live }: { item: BoardIte
     title={clip(`${full} (${lane.name})`)} onClick={onSelect}>
     <span className="tb-hd">
       {kind === "run" || kind === "rev" ? <WorkingSignal running={1} marker="dot" className="tb-dot" testId="board-row-working-signal" /> : null}
-      {item.bucket === "blocked" && <span className="tb-glyph" aria-hidden="true">⛔</span>}
+      {item.bucket === "blocked" && !item.hold && <span className="tb-glyph" aria-hidden="true">⛔</span>}
       {tag && <em>{tag}</em>}
       <b>{item.title}</b>
       {item.waitsOn === "owner" && <u>needs you</u>}
@@ -74,7 +74,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
   const control = (side: string, hidden: number, noAgent: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
   const laneUnknown = !live;
-  return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.length > 0 || lane.blockedMore > 0 || undefined}>
+  return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.some(i => !i.hold) || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
       <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
       {lane.hidden ? <small>hidden lane</small> : !lane.inRoster && lane.laneId !== NO_LANE_ID && <small>not in roster</small>}
@@ -93,6 +93,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
       {show("blocked") && blk.shown.map(pick)}
       {show("blocked") && control("blocked", blk.hidden, 0, "blocked", lane.blocked.length)}
       {show("blocked") && lane.blockedMore > 0 && <span className="tb-plain" title="The feed lists only the first blocked items for this lane">{lane.blockedMore} blocked {lane.blockedMore === 1 ? "item" : "items"} without details</span>}
+      {show("blocked") && lane.holdsMore ? <span className="tb-plain" title="Additional planned holds in this lane are not listed">{lane.holdsMore} more on hold</span> : null}
       {show("coming") && lane.coming.length > 0 && <div className="tb-coming">{com.shown.map(pick)}</div>}
       {show("coming") && control("coming", com.hidden, 0, "coming", lane.coming.length)}
     </div>
@@ -159,7 +160,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         : [...(activeParts.length ? activeParts : ["nothing running"]),
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
-        : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
+        : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(notes.holds ? [`${notes.holds} on hold`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
         : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
   ];
@@ -219,7 +220,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     </div>
     {shownSelection && <aside className="tb-detail" aria-label="Selected item">
       <div><strong title={shownSelection.item.title}>{shownSelection.item.title}</strong>
-        <span>{live ? "" : "last known, "}{shownSelection.laneName} · {BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
+        <span>{live ? "" : "last known, "}{shownSelection.laneName} · {shownSelection.item.hold ? "Waiting (on hold)" : BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
         {shownSelection.item.bucket === "blocked" && <p>{live ? "" : "last known, "}{shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
         {shownSelection.item.rawReason && <details><summary>Original error text</summary><p className="tb-raw">{clip(shownSelection.item.rawReason, 1200)}</p></details>}
         {agoText(shownSelection.item.dispatchedAt, now) && <p>Dispatched {agoText(shownSelection.item.dispatchedAt, now)}</p>}

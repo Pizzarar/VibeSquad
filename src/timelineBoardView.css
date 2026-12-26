@@ -80,6 +80,9 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-it[data-kind="noagent"] small { flex: 0 0 auto; max-width: none; color: var(--tl-amber); font-weight: 700; }
 .tb-it[data-bucket="blocked"] { max-width: 100%; flex-wrap: wrap; align-content: center; row-gap: 0; align-items: center; border-radius: 10px; font-size: 14px; border-color: var(--tl-coral); background: var(--tl-coral-bg); color: var(--text-1); }
 .tb-it[data-bucket="blocked"] b { color: var(--tl-coral); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] { border-style: dashed; border-color: var(--border-strong); background: var(--surface-2); color: var(--text-2); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] b { color: var(--text-1); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] em { background: var(--surface-3); color: var(--text-2); }
 .tb-it[data-bucket="blocked"][data-unknown] { border-color: var(--tl-amber); background: var(--tl-amber-bg); }
 .tb-it[data-bucket="blocked"][data-unknown] b { color: var(--tl-amber); }
 .tb-it[data-bucket="blocked"] b, .tb-it[data-needs] b { flex: 0 1 auto; overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
