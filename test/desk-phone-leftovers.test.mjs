@@ -464,6 +464,59 @@ test("idea-3668: ProposalApplyCard read-only cancel wording notes prior authoriz
   }));
   assert.match(plainHtml, /your earlier approval still stands/);
   assert.doesNotMatch(plainHtml, /Nothing was approved\./);
+
+  // Review L4: never say "not approved; rN is still authorized" when N is the current revision.
+  const sameRevStale = {
+    laneId: "solid",
+    authorizationState: "stale",
+    proposal: {
+      id: "prop-3668-same",
+      revision: 3,
+      title: "Add shortcut",
+      status: "ready",
+      buildAuthorization: { revision: 3 },
+      promise: { kind: "explore", direction: "Add one shortcut", caps: {} },
+    },
+  };
+  const sameRevHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: sameRevStale,
+    owner: true,
+    phase: "idle",
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(sameRevHtml, /r3 is still authorized/);
+  assert.match(sameRevHtml, /not approved; an earlier version is still authorized\./);
+
+  const authorizedItem = {
+    laneId: "solid",
+    authorizationState: "authorized",
+    proposal: {
+      id: "prop-3668-auth",
+      revision: 4,
+      title: "Add shortcut",
+      status: "ready",
+      buildAuthorization: { revision: 4 },
+      promise: { kind: "explore", direction: "Add one shortcut", caps: {} },
+    },
+  };
+  const authTechHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: authorizedItem,
+    owner: true,
+    phase: "idle",
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(authTechHtml, /not approved/i);
+  assert.match(authTechHtml, /already authorized\./);
+
+  const authPlainHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: authorizedItem,
+    owner: true,
+    phase: "idle",
+    plain: true,
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(authPlainHtml, /not approved/i);
+  assert.match(authPlainHtml, /already approved\./);
 });
 
 test("idea-3668: Retry projects focus handoff waits for props when callback returns true", async (t) => {
