@@ -9,7 +9,7 @@ import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { withFileLock } from "./file-lock.mjs";
 import { promisify } from "node:util";
-import { moveToTrashSync, restoreFromTrashEntrySync } from "./darkroom-trash.mjs";
+import { moveToTrashEntry, restoreFromTrashEntry } from "./darkroom-trash.mjs";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
 
 const readAsync = promisify(fsRead);
@@ -499,7 +499,7 @@ export async function withUnitManifestLock(root, dir, fn, { optional = false } =
   });
 }
 
-async function withUnitManifestLocks(unitTargets, fn, opts = {}) {
+export async function withUnitManifestLocks(unitTargets, fn, opts = {}) {
   const ordered = [...unitTargets].sort((a, b) => a.key.localeCompare(b.key));
   const unlockedKeys = new Set();
   const acquire = (idx) => idx >= ordered.length
@@ -871,7 +871,7 @@ async function pruneAssets(home, { project, items }) {
     prepared.push({ source, root, path });
   }
 
-  return withUnitManifestLocks(lockMap.values(), (unlockedKeys) => {
+  return withUnitManifestLocks(lockMap.values(), async (unlockedKeys) => {
     const files = new Map();
     const units = new Map();
     const budget = { remaining: MANIFEST_BUDGET };
@@ -908,15 +908,18 @@ async function pruneAssets(home, { project, items }) {
       }
       for (const { source, root, path, stat } of files.values()) {
         const current = mediaStat(root, path, true);
-        requireValid(current && current.ino === stat.ino && current.dev === stat.dev);
-        const entry = moveToTrashSync(root, path, { source });
+        requireValid(
+          current && current.ino === stat.ino && current.dev === stat.dev
+          && current.size === stat.size && current.mtimeMs === stat.mtimeMs,
+        );
+        const entry = await moveToTrashEntry(root, path, { source, expectedStat: stat });
         trashed.push({ root, id: entry.id, source });
         reclaimedBytes += entry.bytes;
       }
       while (staged.length) commitJson(staged.pop());
     } catch (error) {
       for (const entry of trashed.reverse()) {
-        try { restoreFromTrashEntrySync(entry.root, entry.id, { expectedSource: entry.source }); } catch { /* best effort */ }
+        try { await restoreFromTrashEntry(entry.root, entry.id, { expectedSource: entry.source }); } catch { /* best effort */ }
       }
       throw error;
     } finally {

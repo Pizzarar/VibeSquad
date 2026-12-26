@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync,
-  rmSync, symlinkSync, writeFileSync,
+  rmSync, symlinkSync, truncateSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -10,7 +11,8 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { resetDarkroomCache } from "../server/darkroom-assets.mjs";
 import {
-  emptyTrash, handleDarkroomTrash, listTrashEntries, moveToTrash, restoreFromTrash,
+  cleanupCreatedDirs, emptyTrash, handleDarkroomTrash, listTrashEntries, moveToTrash,
+  restoreFromTrash,
 } from "../server/darkroom-trash.mjs";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
@@ -392,7 +394,7 @@ test("restore refuses tampered payload (sha256 mismatch) and direct helper API w
   const data = Buffer.from("DIRECT-API-BYTES");
   put(join(cwd, "img.png"), data);
 
-  const meta = moveToTrash({ home, cwd, project, source: "project", path: "img.png" });
+  const meta = await moveToTrash({ home, cwd, project, source: "project", path: "img.png" });
   assert.equal(listTrashEntries({ home, cwd, project }).count, 1);
 
   // Corrupt the payload inside .trash.
@@ -405,8 +407,243 @@ test("restore refuses tampered payload (sha256 mismatch) and direct helper API w
   assert.equal(existsSync(join(cwd, "img.png")), false);
 
   // Empty trash still clears the corrupt entry? Only payload bytes match metadata; restore stays refused.
-  assert.equal(readdirSync(join(cwd, ".trash")).length, 1);
-  const res = emptyTrash({ home, cwd, project });
+  assert.equal(readdirSync(join(cwd, ".trash")).filter((n) => n !== ".gitignore").length, 1);
+  const res = await emptyTrash({ home, cwd, project });
   assert.equal(res.reclaimedCount, 1);
   assert.equal(listTrashEntries({ home, cwd, project }).count, 0);
+});
+
+test("F1: async streaming hash keeps event loop timers firing on large sparse files", async () => {
+  const cwd = mkdtempSync(join(temp, "large-"));
+  const home = mkdtempSync(join(temp, "large-home-"));
+  const largePath = join(cwd, "video.mp4");
+  const size = 128 * 1024 * 1024;
+  writeFileSync(largePath, Buffer.alloc(0));
+  truncateSync(largePath, size);
+
+  let ticks = 0;
+  const timer = setInterval(() => { ticks += 1; }, 1);
+  let meta;
+  try {
+    meta = await moveToTrash({ home, cwd, project, source: "project", path: "video.mp4" });
+  } finally {
+    clearInterval(timer);
+  }
+  assert.equal(meta.bytes, size);
+  assert.ok(ticks > 0, `expected event loop timer ticks during trash hash, got ${ticks}`);
+  assert.equal(existsSync(largePath), false);
+
+  ticks = 0;
+  const restoreTimer = setInterval(() => { ticks += 1; }, 1);
+  let restored;
+  try {
+    restored = await restoreFromTrash({ home, cwd, project, source: "project", id: meta.id });
+  } finally {
+    clearInterval(restoreTimer);
+  }
+  assert.equal(restored.bytes, size);
+  assert.ok(ticks > 0, `expected event loop timer ticks during restore hash, got ${ticks}`);
+  assert.equal(existsSync(largePath), true);
+});
+
+test("F1: concurrent trash of the same file serializes cleanly under the lock", async () => {
+  const cwd = mkdtempSync(join(temp, "race-"));
+  const home = mkdtempSync(join(temp, "race-home-"));
+  const filePath = join(cwd, "big.mp4");
+  writeFileSync(filePath, Buffer.alloc(0));
+  truncateSync(filePath, 32 * 1024 * 1024);
+
+  const results = await Promise.allSettled([
+    moveToTrash({ home, cwd, project, source: "project", path: "big.mp4" }),
+    moveToTrash({ home, cwd, project, source: "project", path: "big.mp4" }),
+  ]);
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason?.status, 404);
+  assert.equal(listTrashEntries({ home, cwd, project }).count, 1);
+});
+
+test("F2: list and empty-trash report missing meta, stray meta tmp, and unexpected files while processing valid entries", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  const validBytes = Buffer.from("VALID-IMAGE-BYTES");
+  const otherBytes = Buffer.from("OTHER-IMAGE-BYTES");
+  put(join(cwd, "valid.png"), validBytes);
+  put(join(cwd, "other.png"), otherBytes);
+
+  const mValid = (await (await post("trash", { source: "project", path: "valid.png" })).json()).item;
+  const mOther = (await (await post("trash", { source: "project", path: "other.png" })).json()).item;
+
+  // No stray .tmp files left after moveToTrash completes.
+  const validEntryFiles = readdirSync(join(cwd, ".trash", mValid.id)).sort();
+  assert.deepEqual(validEntryFiles, ["meta.json", "valid.png"]);
+
+  // Case 1: entry directory with missing meta.json.
+  const missingMetaDir = join(cwd, ".trash", "missing-meta-entry");
+  const missingMetaPayload = put(join(missingMetaDir, "orphan.png"), Buffer.from("ORPHAN"));
+
+  // Case 2: stray meta.json.<uuid>.tmp both directly in .trash/ and inside an entry directory.
+  const strayTopTmp = put(
+    join(cwd, ".trash", "meta.json.11111111-2222-3333-4444-555555555555.tmp"),
+    JSON.stringify({ id: "stray" }),
+  );
+  const strayEntryTmp = put(
+    join(cwd, ".trash", mOther.id, "meta.json.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp"),
+    JSON.stringify({ id: mOther.id }),
+  );
+
+  // Case 3: unexpected regular file directly in .trash/ and inside an entry directory.
+  const unexpectedTop = put(join(cwd, ".trash", "unexpected.txt"), "STRAY");
+  const unexpectedDir = join(cwd, ".trash", "unexpected-entry");
+  put(join(unexpectedDir, "extra.bin"), "EXTRA");
+
+  // List still returns the one valid entry and reports every unreadable entry.
+  const listed = await (await get("trash")).json();
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.items.map((x) => x.id), [mValid.id]);
+  assert.ok(Array.isArray(listed.unreadable) && listed.unreadable.length === 5);
+  const listedReasons = new Map(listed.unreadable.map((u) => [u.id, u.reason]));
+  assert.equal(listedReasons.get("missing-meta-entry"), "missing metadata");
+  assert.equal(listedReasons.get("meta.json.11111111-2222-3333-4444-555555555555.tmp"), "unexpected file");
+  assert.equal(listedReasons.get(mOther.id), "unexpected file in entry");
+  assert.equal(listedReasons.get("unexpected.txt"), "unexpected file");
+  assert.equal(listedReasons.get("unexpected-entry"), "missing metadata");
+
+  // Empty-trash deletes ONLY the valid entry, reports all unreadable entries, and leaves unverified files untouched.
+  const emptied = await (await post("empty-trash", { source: "project" })).json();
+  assert.equal(emptied.ok, true);
+  assert.equal(emptied.reclaimedCount, 1);
+  assert.equal(emptied.reclaimedBytes, validBytes.length);
+  assert.ok(Array.isArray(emptied.unreadable) && emptied.unreadable.length === 5);
+  assert.equal(existsSync(join(cwd, ".trash", mValid.id)), false);
+  assert.equal(existsSync(missingMetaPayload), true);
+  assert.equal(existsSync(strayTopTmp), true);
+  assert.equal(existsSync(strayEntryTmp), true);
+  assert.equal(existsSync(unexpectedTop), true);
+  assert.equal(existsSync(unexpectedDir), true);
+});
+
+test("F3: project .trash creates .gitignore ignoring itself so git add -A does not stage it", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  execFileSync("git", ["init"], { cwd, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd, stdio: "ignore" });
+
+  put(join(cwd, "art/hero.png"), Buffer.from("PROJECT-GIT-TEST"));
+  const res = await post("trash", { source: "project", path: "art/hero.png" });
+  assert.equal(res.status, 200);
+
+  const ignorePath = join(cwd, ".trash", ".gitignore");
+  assert.equal(existsSync(ignorePath), true);
+  assert.equal(readFileSync(ignorePath, "utf8"), "*\n");
+
+  const status = execFileSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8" });
+  assert.equal(status.includes(".trash"), false, `expected .trash ignored by git status, got: ${status}`);
+
+  execFileSync("git", ["add", "-A"], { cwd, stdio: "ignore" });
+  const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd, encoding: "utf8" });
+  assert.equal(staged.includes(".trash"), false, `expected .trash excluded by git add -A, got: ${staged}`);
+
+  // Listing and empty-trash accept .gitignore cleanly (not unreadable, not deleted).
+  const listed = await (await get("trash", { source: "project" })).json();
+  assert.equal(listed.count, 1);
+  assert.equal(listed.unreadable, undefined);
+
+  const emptied = await (await post("empty-trash", { source: "project" })).json();
+  assert.equal(emptied.reclaimedCount, 1);
+  assert.equal(emptied.unreadable, undefined);
+  assert.equal(existsSync(ignorePath), true);
+});
+
+test("F4: trashing generated files via trash route (single and batch) sets manifest pruned flag and restore clears it", async (t) => {
+  const { generated, scratch, post, get } = await middlewareFixture(t);
+  const b1 = Buffer.from("GEN-TRASH-SINGLE");
+  const b2 = Buffer.from("GEN-TRASH-BATCH");
+  const b3 = Buffer.from("SCRATCH-TRASH-BATCH");
+  put(join(generated, "lane/unit/r1/one.png"), b1);
+  put(join(generated, "lane/unit/r2/two.png"), b2);
+  put(join(scratch, "tmp/three.png"), b3);
+  const manifestPath = put(
+    join(generated, "lane/unit/manifest.json"),
+    JSON.stringify({
+      lane: "lane",
+      unit: "unit",
+      entries: [
+        { file: "r1/one.png", takeLabel: "One" },
+        { file: "r2/two.png", takeLabel: "Two" },
+      ],
+    }),
+  );
+
+  // Single trash sets pruned flag for r1/one.png.
+  const singleRes = await post("trash", { source: "generated", path: "lane/unit/r1/one.png" });
+  assert.equal(singleRes.status, 200);
+  const singleId = (await singleRes.json()).item.id;
+  let manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.entries.find((e) => e.file === "r1/one.png").pruned, true);
+  assert.equal(manifest.entries.find((e) => e.file === "r2/two.png").pruned, undefined);
+
+  // Restore clears pruned flag for r1/one.png.
+  const restoreSingle = await post("restore", { source: "generated", id: singleId });
+  assert.equal(restoreSingle.status, 200);
+  manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.entries.find((e) => e.file === "r1/one.png").pruned, undefined);
+
+  // Batch trash sets pruned flag for r2/two.png too.
+  const batchRes = await post("trash", {
+    items: [
+      { source: "generated", path: "lane/unit/r2/two.png" },
+      { source: "scratch", path: "tmp/three.png" },
+    ],
+  });
+  assert.equal(batchRes.status, 200);
+  const batchBody = await batchRes.json();
+  assert.equal(batchBody.count, 2);
+  const genItem = batchBody.items.find((x) => x.source === "generated");
+  manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.entries.find((e) => e.file === "r2/two.png").pruned, true);
+
+  // Index reports r2/two.png as pruned.
+  resetDarkroomCache();
+  const scan = await (await get("generated")).json();
+  const prunedItem = scan.items.find((i) => i.path === "lane/unit/r2/two.png");
+  assert.ok(prunedItem);
+  assert.equal(prunedItem.pruned, true);
+
+  // Restore clears pruned flag for r2/two.png.
+  const restoreBatch = await post("restore", { source: "generated", id: genItem.id });
+  assert.equal(restoreBatch.status, 200);
+  manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.entries.find((e) => e.file === "r2/two.png").pruned, undefined);
+});
+
+test("F4: cleanupCreatedDirs removes only empty parent folders created under root", () => {
+  const root = mkdtempSync(join(temp, "cleanup-"));
+  const existing = join(root, "existing");
+  const created1 = join(existing, "new1");
+  const created2 = join(created1, "new2");
+  mkdirSync(created2, { recursive: true });
+
+  // Empty created dirs are removed; pre-existing dir stays intact.
+  cleanupCreatedDirs(root, [created1, created2]);
+  assert.equal(existsSync(created2), false);
+  assert.equal(existsSync(created1), false);
+  assert.equal(existsSync(existing), true);
+
+  // Non-empty created dir (and its parent) are preserved.
+  mkdirSync(created2, { recursive: true });
+  put(join(created2, "keep.png"), Buffer.from("KEEP"));
+  cleanupCreatedDirs(root, [created1, created2]);
+  assert.equal(existsSync(created2), true);
+  assert.equal(existsSync(created1), true);
+  assert.equal(existsSync(join(created2, "keep.png")), true);
+
+  // Symlink or outside directory is never removed.
+  const outside = mkdtempSync(join(temp, "cleanup-out-"));
+  const linkDir = join(root, "link-dir");
+  symlinkSync(outside, linkDir, "dir");
+  cleanupCreatedDirs(root, [outside, linkDir]);
+  assert.equal(existsSync(outside), true);
+  assert.equal(existsSync(linkDir), true);
 });
