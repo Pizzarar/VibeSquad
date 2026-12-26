@@ -62,11 +62,20 @@ async function unsureToNull(run) {
 }
 
 /** { gitDir, commonDir } for the repo/worktree whose top level is `cwd` (or an ancestor within 8 levels), or null. */
-export async function gitDirsFs(cwd) {
+export async function gitDirsFs(cwd, { env = process.env } = {}) {
   if (!cwd) return null;
+  const norm = (p) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
+  const ceiling = new Set(
+    String(env?.GIT_CEILING_DIRECTORIES || "")
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((d) => norm(path.resolve(d))),
+  );
   return unsureToNull(async () => {
     let dir = path.resolve(cwd);
     for (let i = 0; i < 8; i++) {
+      // Stop at GIT_CEILING_DIRECTORIES so a stray/enclosing .git in a temp root never leaks into subdirs (idea-3632).
+      if (ceiling.has(norm(dir))) return null;
       const dotGit = path.join(dir, ".git");
       let st = null;
       try {
@@ -90,6 +99,8 @@ export async function gitDirsFs(cwd) {
   });
 
   async function finish(gitDir) {
+    // Match gitCheckoutKind: a stray empty .git directory (no HEAD) is not a git repo (idea-3632).
+    if (!(await present(path.join(gitDir, "HEAD")))) return null;
     const raw = await readIfPresent(path.join(gitDir, "commondir"));
     const common = raw?.trim();
     if (raw !== undefined && !common) return null; // commondir exists but is empty/half-written
