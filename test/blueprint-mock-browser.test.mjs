@@ -645,7 +645,7 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
       adapter: "react",
       nodes: [
         { id: "shop", kind: "screen", label: "Shop", status: "ok", adapter: "react", file: "src/Shop.tsx", line: 1 },
-        { id: "checkout", kind: "screen", label: "Checkout", status: "ok", adapter: "react", file: "src/Checkout.tsx", line: 1 },
+        { id: "checkout", kind: "screen", label: "Checkout", status: "ok", adapter: "react", file: "src/Checkout.tsx", line: 3 },
       ],
       edges: [{ id: "shop-checkout", from: "shop", to: "checkout", kind: "nav", file: "src/Shop.tsx", line: 5 }],
       issues: [],
@@ -710,6 +710,13 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
         if (url.pathname === "/__vibesquad/blueprint/graph") {
           return route.fulfill({ json: url.searchParams.get("project") === otherProject.id ? otherGraph : vsGraph });
         }
+        if (url.pathname === "/__vibesquad/fs/read") {
+          const p = url.searchParams.get("path") ?? "";
+          const body = p === "src/Checkout.tsx"
+            ? "line one\nline two\nexport function Checkout() { return <main />; }\nline four\n"
+            : "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nexport function Feature() { return <main />; }\n";
+          return route.fulfill({ contentType: "text/plain; charset=utf-8", body });
+        }
         if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
@@ -747,7 +754,16 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
 
     await node("Feature").click();
     await inspector.getByRole("heading", { name: "Feature" }).waitFor();
-    assert.equal(await inspector.getByRole("button", { name: "Open screen No preview yet" }).isDisabled(), true);
+    const featOpen = inspector.getByRole("button", { name: "Open screen", exact: true });
+    assert.equal(await featOpen.isDisabled(), false);
+    await featOpen.click();
+    const preview = page.getByTestId("bp-file-preview");
+    await preview.waitFor();
+    await preview.getByText(/src\/Feature\.tsx:10/).waitFor();
+    assert.match(await preview.getByTestId("files-highlighted-line").textContent(), /export function Feature/);
+    await page.keyboard.press("Escape");
+    await preview.waitFor({ state: "detached" });
+    assert.equal(await root.count(), 1);
 
     // 2. Enabled "Open screen" button opens Darkroom; Back returns to Blueprint with Darkroom selected
     await node("Darkroom").click();
@@ -824,12 +840,20 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
       await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     }
 
-    // 7. Non-VibeSquad project: screen in Wireframe opens in Wireframe; missing screen is disabled
+    // 7. Non-VibeSquad project: screen in Wireframe opens in Wireframe; screen without Wireframe opens its source file preview
     await page.goto(`${baseUrl}/?team=${otherProject.id}&agent=${encodeURIComponent("station:blueprint")}`);
     await node("Shop").waitFor();
     await node("Checkout").click();
     await inspector.getByRole("heading", { name: "Checkout" }).waitFor();
-    assert.equal(await inspector.getByRole("button", { name: "Open screen No preview yet" }).isDisabled(), true);
+    const checkoutOpen = inspector.getByRole("button", { name: "Open screen", exact: true });
+    assert.equal(await checkoutOpen.isDisabled(), false);
+    await checkoutOpen.click();
+    const checkoutPreview = page.getByTestId("bp-file-preview");
+    await checkoutPreview.waitFor();
+    await checkoutPreview.getByText("src/Checkout.tsx:3").waitFor();
+    assert.match(await checkoutPreview.getByTestId("files-highlighted-line").textContent(), /export function Checkout/);
+    await checkoutPreview.getByRole("button", { name: "Close" }).click();
+    await checkoutPreview.waitFor({ state: "detached" });
 
     await node("Shop").click();
     await inspector.getByRole("heading", { name: "Shop" }).waitFor();

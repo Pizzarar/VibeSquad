@@ -17,6 +17,7 @@ import {
 } from "./blueprintOpen";
 import { openDecideAt } from "./decideLink";
 import { DEMO } from "./demoFlag";
+import { FilePreview, inferMimeType } from "./FilePreview";
 import { listUiPackScreens } from "./mockApi";
 import { openAgent } from "./panes";
 import { navigateFromPhoneLayersToUrl } from "./phoneBack";
@@ -26,7 +27,7 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./Shel
 import { getStations } from "./stations";
 import { stationTabs } from "./stations/catalog";
 import { useStorybookPresent } from "./StorybookView";
-import { vsListProjectMedia } from "./vsFiles";
+import { vsListProjectMedia, vsReadFile } from "./vsFiles";
 import { loadLiveCaptures, madeScreenIds } from "./wireframeStationLogic";
 import type { TeamView } from "./teams";
 import "./blueprint.css";
@@ -90,6 +91,24 @@ function orthogonalEdgePath(
   }
   const midX = (sx + tx) / 2 + ((ordinal % 5) - 2) * 8;
   return `M ${sx} ${sy} H ${midX} V ${ty} H ${tx}`;
+}
+
+const MAX_SOURCE_PREVIEW_BYTES = 1024 * 1024;
+type SourcePreviewState = {
+  path: string;
+  line: number;
+  label: string;
+  loading: boolean;
+  text: string;
+  mime: string;
+  size: number;
+  error: string;
+};
+
+function isBinaryPreviewBytes(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 8192);
+  for (let i = 0; i < limit; i++) if (bytes[i] === 0) return true;
+  return false;
 }
 
 const noMapReason = (graph: BlueprintGraph) => graph.adapters?.length === 0
@@ -454,6 +473,9 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [error, setError] = useState("");
   const [uiPackScreens, setUiPackScreens] = useState<WireframeScreenRef[]>([]);
   const [wfLoading, setWfLoading] = useState(false);
+  const [filePreview, setFilePreview] = useState<SourcePreviewState | null>(null);
+  const previewAbort = useRef<AbortController | null>(null);
+  const previewCloseRef = useRef<HTMLButtonElement>(null);
   const cwd = useRef<string | undefined>(undefined);
   const [health, setHealth] = useState<HealthFilter>("all");
   const [search, setSearch] = useState("");
@@ -524,6 +546,25 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     void load();
     return () => abort.abort();
   }, [projectId, attempt]);
+
+  useEffect(() => () => { previewAbort.current?.abort(); }, []);
+  useLayoutEffect(() => {
+    if (filePreview) previewCloseRef.current?.focus();
+  }, [filePreview?.path, filePreview?.line]);
+
+  useEffect(() => {
+    if (!filePreview) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      previewAbort.current?.abort();
+      setFilePreview(null);
+      document.getElementById("bp-inspector")?.focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [filePreview]);
 
   useEffect(() => {
     if (!skinOn) return;
@@ -773,6 +814,40 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   function openScreenTarget(node: BlueprintNode, target: BlueprintOpenTarget) {
     saveBlueprintSelection(projectId, node.id);
     setSelected({ kind: "node", id: node.id });
+    if (target.kind === "file") {
+      previewAbort.current?.abort();
+      const abort = new AbortController();
+      previewAbort.current = abort;
+      setFilePreview({ path: target.path, line: target.line, label: target.label, loading: true, text: "", mime: inferMimeType(target.path), size: 0, error: "" });
+      const activeCwd = cwd.current;
+      if (!activeCwd) {
+        setFilePreview((prev) => prev ? { ...prev, loading: false, error: "No project folder is configured." } : null);
+        return;
+      }
+      if (DEMO) {
+        setFilePreview((prev) => prev ? { ...prev, loading: false, text: `// ${target.path}\n// Demo mode — live file preview unavailable.\n` } : null);
+        return;
+      }
+      vsReadFile(activeCwd, target.path, MAX_SOURCE_PREVIEW_BYTES, abort.signal)
+        .then((res) => {
+          if (abort.signal.aborted) return;
+          if (res.bytes.length > MAX_SOURCE_PREVIEW_BYTES) {
+            setFilePreview((prev) => prev ? { ...prev, loading: false, error: "File is too large to preview." } : null);
+            return;
+          }
+          if (isBinaryPreviewBytes(res.bytes)) {
+            setFilePreview((prev) => prev ? { ...prev, loading: false, error: "Binary file — preview not available." } : null);
+            return;
+          }
+          const text = new TextDecoder("utf-8").decode(res.bytes).replace(/\x1b\[[0-9;]*[mGKHF]/g, "");
+          setFilePreview((prev) => prev ? { ...prev, loading: false, text, mime: inferMimeType(target.path, res.mime), size: res.size ?? res.bytes.length } : null);
+        })
+        .catch((cause) => {
+          if (abort.signal.aborted) return;
+          setFilePreview((prev) => prev ? { ...prev, loading: false, error: cause instanceof Error ? cause.message : String(cause) } : null);
+        });
+      return;
+    }
     const pushUrl = (viewName?: "decisions" | "home" | "return", agent?: string) => {
       const params = new URLSearchParams(location.search);
       for (const key of ["bp", "team", "agent", "view", "room", "decisionProject", "slot", "lane", "role", "tab"]) {
@@ -904,7 +979,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }, stage, layout));
   }
 
-  const ownsEscape = (rewire.step !== "off" || toolsOpen || Boolean(search)) || undefined;
+  const ownsEscape = (rewire.step !== "off" || toolsOpen || Boolean(search) || Boolean(filePreview)) || undefined;
   // The station frame moves this toolbar outside .bp-root, so it needs its own Esc marker.
   const mockToolbar = skinOn ? (
     <div className="bp-toolbar bp-mock-toolbar" data-owns-escape={ownsEscape}>
@@ -1198,6 +1273,42 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               projectName: name, projectRoot: cwd.current ?? "", note,
             }))} />} />}
       </div>
+      {filePreview && (
+        <div className="bp-file-preview-back" onMouseDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          previewAbort.current?.abort();
+          setFilePreview(null);
+        }}>
+          <div className="bp-file-preview" role="dialog" aria-modal="true" aria-label={`Source preview: ${filePreview.path}`} data-testid="bp-file-preview">
+            <header className="bp-file-preview-head">
+              <div className="bp-file-preview-title">
+                <strong>{filePreview.label}</strong>
+                <code>{filePreview.path}:{filePreview.line}</code>
+              </div>
+              <button ref={previewCloseRef} type="button" className="bp-file-preview-close" onClick={() => {
+                previewAbort.current?.abort();
+                setFilePreview(null);
+                document.getElementById("bp-inspector")?.focus();
+              }}>Close</button>
+            </header>
+            <div className="bp-file-preview-body">
+              {filePreview.loading ? (
+                <p className="bp-file-preview-status" role="status">Loading file…</p>
+              ) : filePreview.error ? (
+                <p className="bp-file-preview-status bp-file-preview-error" role="alert">{filePreview.error}</p>
+              ) : (
+                <FilePreview
+                  filePath={filePreview.path}
+                  mime={filePreview.mime}
+                  text={filePreview.text}
+                  size={filePreview.size}
+                  highlightLine={filePreview.line}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
