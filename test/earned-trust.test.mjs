@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { getUsageExport, usageToMarkdown } from "../server/providers-catalog.mjs";
+import { clearAllConfigWarnings, getConfigWarnings } from "../server/user-settings.mjs";
 import { at, earnedTrustFixture as fixture, jsonl } from "./helpers/earned-trust.mjs";
 
 test("v1 replay, live/archive dedupe, 9→10→11 and Usage JSON share the original trigger", async t => {
@@ -421,4 +422,48 @@ test("narrowed normal review stamped vs.review-evidence=delta is excluded from e
   assert.equal(s.records[1].eligible, true);
   assert.equal(s.records[1].clean, true);
   assert.equal(s.groups[0].streak, 1);
+});
+
+test("earned-trust treats missing inbox.json as empty, reads {cards}, and fails closed on damaged or wrong-shape inbox.json (idea-3879)", async t => {
+  t.after(() => clearAllConfigWarnings());
+  const f = fixture(t);
+  f.unit(1);
+  const inboxPath = join(f.home, "inbox.json");
+  const unavailable = { version: 1, asOf: null, threshold: 10, records: [], groups: [] };
+
+  // Missing inbox.json -> clean empty read, no warning, no backup.
+  rmSync(inboxPath, { force: true });
+  const missing = await f.read();
+  assert.ok(missing.asOf);
+  assert.equal(missing.groups[0].streak, 1);
+  assert.equal(getConfigWarnings().filter(w => w.label === "inbox.json").length, 0);
+  assert.equal(readdirSync(f.home).filter(n => n.startsWith("inbox.json.corrupt-")).length, 0);
+
+  // Corrupt JSON -> unavailable snapshot, original bytes intact, backup saved, main-thread config warning recorded.
+  writeFileSync(inboxPath, "{damaged", "utf8");
+  assert.deepEqual(await f.read(), unavailable);
+  assert.equal(readFileSync(inboxPath, "utf8"), "{damaged");
+  const backups = readdirSync(f.home).filter(n => n.startsWith("inbox.json.corrupt-"));
+  assert.equal(backups.length, 1);
+  assert.equal(readFileSync(join(f.home, backups[0]), "utf8"), "{damaged");
+  assert.ok(getConfigWarnings().some(w => w.label === "inbox.json"));
+
+  // Wrong-shape JSON -> also fails closed instead of silently treating as empty.
+  for (const bad of ["{}", JSON.stringify({ cards: "not-an-array" })]) {
+    clearAllConfigWarnings();
+    writeFileSync(inboxPath, bad, "utf8");
+    assert.deepEqual(await f.read(), unavailable, `expected unavailable for ${bad}`);
+    assert.equal(readFileSync(inboxPath, "utf8"), bad);
+    assert.ok(getConfigWarnings().some(w => w.label === "inbox.json"));
+  }
+
+  // Valid object-shaped { cards: [...] } -> links bug properly and clears the config warning.
+  writeFileSync(inboxPath, JSON.stringify({
+    cards: [{ id: "idea-9", teamId: "squad", text: "bug-of: unit-1", createdAt: at(2) }],
+  }), "utf8");
+  const linked = await f.read();
+  assert.ok(linked.asOf);
+  assert.deepEqual(linked.records[0].bugIds, ["idea-9"]);
+  assert.equal(linked.groups[0].streak, 0);
+  assert.equal(getConfigWarnings().filter(w => w.label === "inbox.json").length, 0);
 });
