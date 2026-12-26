@@ -230,13 +230,13 @@ const makeHeld = (workId, reason, cpId, ts) => ({
   checkpoints: [{ id: cpId, ts, actor: "scheduler", summary: reason }],
 });
 
-test("H12 browser: confirming a stale Resume after hold changed refuses, shows new reason, keeps new hold, and refreshes", { skip, timeout: 120_000 }, async (t) => {
+test("H12 browser: confirming a stale Resume after hold changed refuses, shows new reason, keeps new hold, and refreshes", { skip }, async (t) => {
   const holdA = makeHeld("w-h12", "Hold A", "cp_a_111111", "2026-12-23T12:00:00.000Z");
   const holdB = makeHeld("w-h12", "New security issue", "cp_b_222222", "2026-12-23T12:00:00.000Z");
   let currentWork = [holdA];
   const unholdPayloads = [];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
@@ -297,11 +297,11 @@ test("H12 browser: confirming a stale Resume after hold changed refuses, shows n
   });
 });
 
-test("H12 browser: confirming Resume on a hold already lifted elsewhere counts as done", { skip, timeout: 120_000 }, async (t) => {
+test("H12 browser: confirming Resume on a hold already lifted elsewhere counts as done", { skip }, async (t) => {
   const holdA = makeHeld("w-h12", "Hold A", "cp_a_111111", "2026-12-23T12:00:00.000Z");
   let currentWork = [holdA];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
@@ -355,12 +355,12 @@ test("H12 browser: confirming Resume on a hold already lifted elsewhere counts a
   });
 });
 
-test("H12 browser: when a background status refresh sees a new hold while confirmation is open, stale dialog closes and shows new reason", { skip, timeout: 120_000 }, async (t) => {
+test("H12 browser: when a background status refresh sees a new hold while confirmation is open, stale dialog closes and shows new reason", { skip }, async (t) => {
   const holdA = makeHeld("w-h12-poll", "Hold A", "cp_pa_111111", "2026-12-23T12:00:00.000Z");
   const holdB = makeHeld("w-h12-poll", "Updated policy hold", "cp_pb_222222", "2026-12-23T12:00:00.000Z");
   let currentWork = [holdA];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
@@ -397,7 +397,7 @@ test("H12 browser: when a background status refresh sees a new hold while confir
   });
 });
 
-test("H10 browser: phone worker chat Open in Decide switches to Decide at the ask ID and Back returns to worker chat", { skip, timeout: 120_000 }, async (t) => {
+test("H10 browser: phone worker chat Open in Decide switches to Decide at the ask ID and Back returns to worker chat", { skip }, async (t) => {
   const workerAgent = {
     id: "rn-worker-h10",
     title: "Main · worker-h10",
@@ -419,7 +419,7 @@ test("H10 browser: phone worker chat Open in Decide switches to Decide at the as
     { item: { type: "assistant_message", text: offerText }, timestamp: new Date(Date.now() - 60_000).toISOString(), seqStart: 1 },
   ];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha&agent=${encodeURIComponent(workerAgent.id)}`,
       contextOptions: { viewport: { width: 390, height: 844 } },
