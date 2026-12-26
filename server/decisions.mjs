@@ -1948,6 +1948,11 @@ export async function handleDecisionsList(req, res, ctx) {
     if (agentsOk) {
       try {
         const homeDir = ctx.homeDir ?? vsHome();
+        const resolvePredecessor = typeof backend?.fetchAgent === "function"
+          ? async (id) => (await backend.fetchAgent(id))?.agent ?? null
+          : typeof backend?.getAgent === "function"
+            ? async (id) => (await backend.getAgent(id)) ?? null
+            : null;
         const collected = await collectOpenChatAsks({
           teams,
           agents,
@@ -1955,6 +1960,7 @@ export async function handleDecisionsList(req, res, ctx) {
           now,
           dismissedCards: loadUserSettings(homeDir).dismissedCards ?? [],
           openDecisions: items,
+          ...(resolvePredecessor ? { resolvePredecessor } : {}),
           ...(ctx.chatAskIndex ? { index: ctx.chatAskIndex } : {}),
         });
         chatAsks = collected.asks;

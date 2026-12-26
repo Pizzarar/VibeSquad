@@ -28,6 +28,10 @@ import {
 } from "../server/chat-asks.mjs";
 import { handleDecisionsList, resetDecisionStateForTest } from "../server/decisions.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { Runner } from "../runner/runner.mjs";
+import { createServer as createRunnerServer, writeDiscovery } from "../runner/server.mjs";
+import { RunnerClient } from "../server/backend/runner-client.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import {
   alternativeText as uiAltText,
   approvalText as uiApprovalText,
@@ -894,4 +898,268 @@ test("Solid249 L2: undated asks persist and the 500-per-agent cap evicts oldest 
   assert.ok(!res.asks.some((a) => a.offer.summary === "Undated ask #50?"), "50th ask evicted");
   assert.ok(res.asks.some((a) => a.offer.summary === "Undated ask #51?"), "51st ask retained");
   assert.ok(res.asks.some((a) => a.offer.summary === "Undated ask #550?"), "newest ask retained");
+});
+
+test("real RunnerBackend + handleDecisionsList carries open ask across archived Buddy restart without full archived scan", async (t) => {
+  const home = makeHome(t);
+  const workDir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "vs-chat-asks-cwd-"));
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const savedEnv = {};
+  for (const k of ["VS_AGENT_ID", "VS_AGENT_TOKEN", "VS_PORT", "VS_SERVER_URL", "VS_API_URL"]) {
+    savedEnv[k] = process.env[k];
+    delete process.env[k];
+  }
+  process.env.VIBESQUAD_HOME = home;
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
+
+  const parkableAdapter = {
+    canPark: true,
+    start({ emit, resume }) {
+      setImmediate(() => emit("session", { sessionId: resume ?? "sess-1" }));
+      return {
+        send(text) {
+          emit("status", { status: "running" });
+          if (text.includes("ASK_OLD")) {
+            emit("output", { text: fence({ summary: "Carried across real archive?", action: "Ship it" }) });
+          } else if (text.includes("ASK_UNREF")) {
+            emit("output", { text: fence({ summary: "Unreferenced archived ask?", action: "Never show" }) });
+          } else {
+            emit("output", { text: "ready" });
+          }
+          emit("turn_done", {});
+          emit("status", { status: "idle" });
+        },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+
+  const runner = new Runner({ dir: join(home, "runner", "agents"), adapters: { claude: parkableAdapter } });
+  const srv = createRunnerServer(runner, { token: "tok-real-restart" });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  writeDiscovery(join(home, "runner"), { port: srv.address().port, token: "tok-real-restart" });
+  const rc = new RunnerClient({ home: join(home, "runner"), env: {} });
+  const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "", hooks: false });
+
+  t.after(async () => {
+    backend.dispose?.();
+    await new Promise((r) => srv.close(r));
+    runner.shutdown?.();
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  // Create old Buddy with open ask + unreferenced archived Buddy with open ask.
+  const oldBuddy = await backend.createAgent({
+    config: { provider: "claude", model: "m", cwd: workDir, title: "Buddy Old" },
+    initialPrompt: "ASK_OLD",
+    labels: { team: "alpha", lane: "feat", role: "brainstorm" },
+    env: {},
+  });
+  const unrefOld = await backend.createAgent({
+    config: { provider: "claude", model: "m", cwd: workDir, title: "Buddy Unref" },
+    initialPrompt: "ASK_UNREF",
+    labels: { team: "alpha", lane: "feat", role: "brainstorm" },
+    env: {},
+  });
+  await backend.waitForFinish(oldBuddy.id, 3000);
+  await backend.waitForFinish(unrefOld.id, 3000);
+  runner.park(oldBuddy.id);
+  runner.park(unrefOld.id);
+  await backend.updateAgent(oldBuddy.id, { name: "(old) Buddy Old", labels: { team: "alpha", lane: "feat", role: "former-brainstorm" } });
+  await backend.updateAgent(unrefOld.id, { name: "(old) Buddy Unref", labels: { team: "alpha", lane: "feat", role: "former-brainstorm" } });
+  await backend.archiveAgent(oldBuddy.id);
+  await backend.archiveAgent(unrefOld.id);
+
+  // Create live successor pointing to oldBuddy via vs.restarted-from.
+  const newBuddy = await backend.createAgent({
+    config: { provider: "claude", model: "m", cwd: workDir, title: "Buddy New" },
+    initialPrompt: "hello",
+    labels: { team: "alpha", lane: "feat", role: "brainstorm", "vs.restarted-from": oldBuddy.id },
+    env: {},
+  });
+  await backend.waitForFinish(newBuddy.id, 3000);
+
+  const reqs = [];
+  const origRequest = rc.request.bind(rc);
+  rc.request = async (method, urlPath, ...rest) => {
+    reqs.push(`${method} ${urlPath}`);
+    return origRequest(method, urlPath, ...rest);
+  };
+
+  const callDecisions = async (idx) => {
+    let status = 0;
+    let body = null;
+    await handleDecisionsList(
+      { method: "GET", url: "/__vibesquad/decisions" },
+      { writeHead(c) { status = c; }, end(raw) { body = JSON.parse(raw); }, setHeader() {} },
+      {
+        owner: true,
+        sendJson: (_r, c, d) => { status = c; body = d; },
+        backend,
+        rootDir: home,
+        homeDir: home,
+        now: () => Date.now(),
+        chatAskIndex: idx,
+      },
+    );
+    return { status, body };
+  };
+
+  const idx = createChatAskIndex();
+  const first = await callDecisions(idx);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.chatAsksOk, true);
+  assert.equal(first.body.chatAsks.length, 1);
+  assert.equal(first.body.chatAsks[0].agentId, newBuddy.id);
+  assert.equal(first.body.chatAsks[0].offer.summary, "Carried across real archive?");
+  assert.ok(reqs.includes("GET /agents?full=1&archived=0"), "must list live agents only");
+  assert.ok(reqs.includes(`GET /agents/${oldBuddy.id}`), "must look up referenced archived predecessor by id");
+  assert.ok(!reqs.includes(`GET /agents/${unrefOld.id}`), "must never look up unreferenced archived agents");
+
+  // Second poll hits predecessor cache (0 per-agent HTTP requests).
+  reqs.length = 0;
+  const second = await callDecisions(idx);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.chatAsks.length, 1);
+  assert.equal(second.body.chatAsks[0].agentId, newBuddy.id);
+  assert.deepEqual(reqs, ["GET /agents?full=1&archived=0"]);
+});
+
+test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, safety guards, and error resilience", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+
+  // 1) Multi-hop archived chain: live -> arch2 -> arch1
+  const arch1 = makeAgent("rn-mp-1", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" });
+  const arch2 = makeAgent("rn-mp-2", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:02.000Z", labels: { "vs.restarted-from": "rn-mp-1" } });
+  const live = makeAgent("rn-mp-3", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-mp-2" } });
+  const archUnref = makeAgent("rn-mp-unref", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" });
+  writeAgentLog(home, arch1.id, [{ type: "output", text: fence({ summary: "Two hops back?", action: "Keep" }), ts: t0, seq: 1 }, { type: "turn_done", ts: t0 + 1, seq: 2 }]);
+  writeAgentLog(home, arch2.id, []);
+  writeAgentLog(home, live.id, []);
+  writeAgentLog(home, archUnref.id, [{ type: "output", text: fence({ summary: "Never list me?", action: "Drop" }), ts: t0, seq: 1 }, { type: "turn_done", ts: t0 + 1, seq: 2 }]);
+
+  const store = new Map([[arch1.id, arch1], [arch2.id, arch2], [archUnref.id, archUnref]]);
+  const lookups = [];
+  const resolvePredecessor = async (id) => {
+    lookups.push(id);
+    return store.get(id) ?? null;
+  };
+  const idx = createChatAskIndex({ maxChainHops: 2 });
+  const r1 = await idx.collect({ teams: TEAMS, agents: [live], homeDir: home, now: t0 + 1000, resolvePredecessor });
+  assert.deepEqual(r1.asks.map((a) => ({ agentId: a.agentId, summary: a.offer.summary })), [{ agentId: live.id, summary: "Two hops back?" }]);
+  assert.deepEqual(lookups, ["rn-mp-2", "rn-mp-1"]);
+
+  // Cached on second poll within TTL.
+  lookups.length = 0;
+  const r2 = await idx.collect({ teams: TEAMS, agents: [live], homeDir: home, now: t0 + 2000, resolvePredecessor });
+  assert.equal(r2.asks.length, 1);
+  assert.deepEqual(lookups, []);
+
+  // Evicted once live successor is gone.
+  const r3 = await idx.collect({ teams: TEAMS, agents: [], homeDir: home, now: t0 + 3000, resolvePredecessor });
+  assert.equal(r3.asks.length, 0);
+  assert.equal(idx.stats().agents, 0);
+
+  // 2) Hop limit stops traversal (maxChainHops=1 follows arch2 only, not arch1).
+  const limLookups = [];
+  const idxLim = createChatAskIndex({ maxChainHops: 1 });
+  const rLim = await idxLim.collect({
+    teams: TEAMS,
+    agents: [live],
+    homeDir: home,
+    now: t0 + 1000,
+    resolvePredecessor: async (id) => { limLookups.push(id); return store.get(id) ?? null; },
+  });
+  assert.deepEqual(rLim.asks, []);
+  assert.deepEqual(limLookups, ["rn-mp-2"]);
+
+  // 3) Loop protection across archived agents.
+  const loopA = makeAgent("rn-lp-a", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z", labels: { "vs.restarted-from": "rn-lp-b" } });
+  const loopB = makeAgent("rn-lp-b", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:02.000Z", labels: { "vs.restarted-from": "rn-lp-a" } });
+  const loopLive = makeAgent("rn-lp-live", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-lp-b" } });
+  writeAgentLog(home, loopA.id, [{ type: "output", text: fence({ summary: "Loop ask?", action: "Go" }), ts: t0, seq: 1 }, { type: "turn_done", ts: t0 + 1, seq: 2 }]);
+  writeAgentLog(home, loopB.id, []);
+  writeAgentLog(home, loopLive.id, []);
+  const loopStore = new Map([[loopA.id, loopA], [loopB.id, loopB]]);
+  const loopLookups = [];
+  const rLoop = await createChatAskIndex({ maxChainHops: 10 }).collect({
+    teams: TEAMS,
+    agents: [loopLive],
+    homeDir: home,
+    now: t0 + 1000,
+    resolvePredecessor: async (id) => { loopLookups.push(id); return loopStore.get(id) ?? null; },
+  });
+  assert.deepEqual(loopLookups, ["rn-lp-b", "rn-lp-a"]);
+  assert.deepEqual(rLoop.asks.map((a) => a.offer.summary), ["Loop ask?"]);
+
+  // 4) Safety guards on looked-up archived predecessors: cross-Squad, unknown Squad, mock seat, digest, live, mismatched id.
+  const badPreds = [
+    ["rn-bad-xsquad", makeAgent("rn-bad-xsquad", "beta", "ui", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" })],
+    ["rn-bad-unk", { id: "rn-bad-unk", title: "Unk", status: "idle", archivedAt: "2026-12-26T08:00:01.000Z", cwd: "/elsewhere", labels: { role: "former-brainstorm", backend: "runner" } }],
+    ["rn-bad-seat", makeAgent("rn-bad-seat", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z", labels: { mockSeat: "1" } })],
+    ["rn-bad-digest", makeAgent("rn-bad-digest", "alpha", "feat", "digest", { archivedAt: "2026-12-26T08:00:01.000Z" })],
+    ["rn-bad-live", makeAgent("rn-bad-live", "alpha", "feat", "brainstorm")],
+    ["rn-bad-mismatch", makeAgent("rn-other-id", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" })],
+  ];
+  const badStore = new Map(badPreds);
+  const badSuccs = badPreds.map(([id], i) => {
+    writeAgentLog(home, id, [{ type: "output", text: fence({ summary: `LEAK_${id}`, action: "No" }), ts: t0, seq: 1 }, { type: "turn_done", ts: t0 + 1, seq: 2 }]);
+    const s = makeAgent(`rn-bad-succ-${i}`, "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": id } });
+    writeAgentLog(home, s.id, []);
+    return s;
+  });
+  const rBad = await createChatAskIndex().collect({
+    teams: TEAMS,
+    agents: badSuccs,
+    homeDir: home,
+    now: t0 + 1000,
+    resolvePredecessor: async (id) => badStore.get(id) ?? null,
+  });
+  assert.deepEqual(rBad.asks, [], "every unsafe looked-up predecessor must be rejected");
+
+  // 5) Transient error is not cached (retried next poll); handleDecisionsList stays 200.
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  });
+  let flakyCalls = 0;
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
+  const idxFlaky = createChatAskIndex();
+  const callWithBackend = async (backend) => {
+    let status = 0;
+    let body = null;
+    await handleDecisionsList(
+      { method: "GET", url: "/__vibesquad/decisions" },
+      { writeHead(c) { status = c; }, end(raw) { body = JSON.parse(raw); }, setHeader() {} },
+      { owner: true, sendJson: (_r, c, d) => { status = c; body = d; }, backend, rootDir: home, homeDir: home, now: () => t0 + 5000, chatAskIndex: idxFlaky },
+    );
+    return { status, body };
+  };
+  const flakyBackend = {
+    listAgents: async () => [live],
+    fetchAgent: async (id) => {
+      flakyCalls++;
+      if (flakyCalls === 1) throw new Error("temporary 503");
+      return { agent: store.get(id) ?? null };
+    },
+  };
+  const f1 = await callWithBackend(flakyBackend);
+  assert.equal(f1.status, 200);
+  assert.equal(f1.body.chatAsksOk, true);
+  assert.deepEqual(f1.body.chatAsks, []);
+  const f2 = await callWithBackend(flakyBackend);
+  assert.equal(f2.status, 200);
+  assert.equal(f2.body.chatAsksOk, true);
+  assert.equal(f2.body.chatAsks.length, 1);
+  assert.equal(f2.body.chatAsks[0].offer.summary, "Two hops back?");
 });

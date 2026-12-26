@@ -31,6 +31,10 @@ const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_READ_BYTES_PER_AGENT = 32 * 1024 * 1024;
 const MAX_OFFERS_PER_AGENT = 500;
 const DEFAULT_LOOKBACK_MS = 14 * 24 * 3600 * 1000;
+const MAX_RESTART_CHAIN_HOPS = 16;
+const PRED_CACHE_TTL_MS = 60_000;
+const PRED_MISSING_TTL_MS = 30_000;
+const NOT_FOUND_RE = /not[ _-]?found|no such agent|unknown agent|\b404\b/i;
 
 const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
@@ -624,18 +628,38 @@ function buildAmbiguousBaseIds(entries) {
   return out;
 }
 
-function restartChainIds(agent, projectId, agentById, teams, claimedPredIds = null) {
+function isPredecessorNotFoundError(err) {
+  return err?.status === 404 || NOT_FOUND_RE.test(String(err?.message ?? err));
+}
+
+async function resolveRestartChainIds(agent, projectId, agentById, teams, {
+  claimedPredIds = null,
+  maxChainHops = MAX_RESTART_CHAIN_HOPS,
+  lookupPredecessor = null,
+} = {}) {
   const chain = [agent.id]; // newest -> oldest
   const visited = new Set([agent.id]);
   let cur = agent;
-  while (cur) {
-    const hit = resolveValidReplacementTarget(cur, "vs.restarted-from", agentById, teams, projectId);
+  let hops = 0;
+  while (cur && hops < maxChainHops) {
+    const raw = cur.labels?.["vs.restarted-from"];
+    const prevId = typeof raw === "string" ? raw.trim() : "";
+    if (!prevId || prevId === "start-brainstorm" || prevId === cur.id || !RUNNER_ID_RE.test(prevId)) break;
+    if (visited.has(prevId) || claimedPredIds?.has(prevId)) break;
+    let pred = agentById.get(prevId) ?? null;
+    if (!pred && lookupPredecessor) {
+      pred = await lookupPredecessor(prevId);
+    }
+    if (!pred || pred.id !== prevId) break;
+    // Reuse Solid258's exact guard (non-live, non-digest, non-seat, known labels, same known Squad).
+    const lookup = agentById.has(prevId) ? agentById : new Map([[prevId, pred]]);
+    const hit = resolveValidReplacementTarget(cur, "vs.restarted-from", lookup, teams, projectId);
     if (!hit) break;
-    if (visited.has(hit.prevId) || claimedPredIds?.has(hit.prevId)) break;
     visited.add(hit.prevId);
     claimedPredIds?.add(hit.prevId);
     chain.push(hit.prevId);
     cur = hit.pred;
+    hops++;
   }
   return chain.reverse(); // oldest -> newest
 }
@@ -712,8 +736,12 @@ export function createChatAskIndex({
   maxBytesPerAgent = MAX_READ_BYTES_PER_AGENT,
   maxLineBytes = MAX_LINE_BYTES,
   lookbackMs = DEFAULT_LOOKBACK_MS,
+  maxChainHops = MAX_RESTART_CHAIN_HOPS,
+  predecessorCacheTtlMs = PRED_CACHE_TTL_MS,
+  predecessorMissingTtlMs = PRED_MISSING_TTL_MS,
 } = {}) {
   const states = new Map(); // agentId -> agent incremental state
+  const predCache = new Map(); // predId -> { agent | null, expiresAt }
   let totalBytesRead = 0;
   let totalFileOpens = 0;
 
@@ -848,6 +876,7 @@ export function createChatAskIndex({
     now = Date.now(),
     dismissedCards = [],
     openDecisions = [],
+    resolvePredecessor = null,
   } = {}) {
     const replacedIds = replacedChatAgentIds(agents, teams);
     const agentById = new Map((agents ?? []).filter((a) => a?.id).map((a) => [a.id, a]));
@@ -865,10 +894,46 @@ export function createChatAskIndex({
     // so two live agents claiming the same predecessor never duplicate or resurrect an answered ask.
     candidates.sort((a, b) => compareSuccessorPriority(a.agent, b.agent));
     const claimedPredIds = new Set();
+    const referencedPredIds = new Set();
+    const failedPredIds = new Set();
+    const lookupPredecessor = typeof resolvePredecessor === "function"
+      ? async (prevId) => {
+          referencedPredIds.add(prevId);
+          if (failedPredIds.has(prevId)) return null;
+          const cached = predCache.get(prevId);
+          if (cached && cached.expiresAt > now) return cached.agent;
+          let fetched;
+          try {
+            fetched = await resolvePredecessor(prevId);
+          } catch (e) {
+            failedPredIds.add(prevId);
+            if (isPredecessorNotFoundError(e)) {
+              predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
+            }
+            return null;
+          }
+          if (fetched === null || fetched === undefined) {
+            predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
+            return null;
+          }
+          if (typeof fetched !== "object" || fetched.id !== prevId) return null;
+          // Only cache non-live predecessors; live records must always be re-checked against the roster.
+          if (!isLiveAgent(fetched)) {
+            predCache.set(prevId, { agent: fetched, expiresAt: now + predecessorCacheTtlMs });
+          } else {
+            predCache.delete(prevId);
+          }
+          return fetched;
+        }
+      : null;
     const eligible = [];
     const keepIds = new Set();
     for (const entry of candidates) {
-      const chainIds = restartChainIds(entry.agent, entry.projectId, agentById, teams, claimedPredIds);
+      const chainIds = await resolveRestartChainIds(entry.agent, entry.projectId, agentById, teams, {
+        claimedPredIds,
+        maxChainHops,
+        lookupPredecessor,
+      });
       for (const cid of chainIds) keepIds.add(cid);
       eligible.push({ ...entry, chainIds });
     }
@@ -876,6 +941,11 @@ export function createChatAskIndex({
     // Evict archived, closed, retired, replaced (unreferenced), or mock-seat entries immediately so they never linger.
     for (const cachedId of [...states.keys()]) {
       if (!keepIds.has(cachedId)) states.delete(cachedId);
+    }
+    if (lookupPredecessor) {
+      for (const [cachedId, entry] of predCache) {
+        if (!referencedPredIds.has(cachedId) || entry.expiresAt <= now) predCache.delete(cachedId);
+      }
     }
 
     const agentsDir = join(homeDir, "runner", "agents");
@@ -972,6 +1042,7 @@ export function createChatAskIndex({
     }),
     reset() {
       states.clear();
+      predCache.clear();
       totalBytesRead = 0;
       totalFileOpens = 0;
     },
