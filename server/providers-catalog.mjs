@@ -2387,7 +2387,13 @@ function resolveImplementer(unit, agents, index) {
  * otherwise the subject's round count. Rows without reviewSource (old ledger rows) keep the legacy rule. */
 export function unitFirstTry(u) {
   if (!u || u.reviewSource === "none") return null;
-  if (u.firstReviewVerdict === "PASS" || u.firstReviewVerdict === "FAIL") return u.firstReviewVerdict === "PASS";
+  if (u.anyFailVerdict || (u.fixRounds ?? 0) > 0) return false;
+  if (u.firstReviewVerdict === "PASS" || u.firstReviewVerdict === "FAIL") {
+    if (u.firstReviewVerdict === "FAIL") return false;
+    // Extra subject rounds beyond logged verdicts indicate unlogged rework rounds.
+    if (u.reviewVerdicts != null && (u.reviewRounds ?? 0) > u.reviewVerdicts) return false;
+    return true;
+  }
   return (u.reviewRounds ?? 0) <= 1;
 }
 /** usa-60: { yes, known, unknown } first-try tally over units; rates divide by `known`, never by units whose outcome is unknown. */
@@ -4190,6 +4196,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     firstTryPass: unitFirstTry(u),
     reviewVerdicts: u.reviewVerdicts ?? 0,
     firstReviewVerdict: u.firstReviewVerdict ?? null,
+    ...(u.anyFailVerdict ? { anyFailVerdict: true } : {}),
     reviewSource: u.reviewSource ?? null,
     ...(u.reviewVerdictOrigin ? { reviewVerdictOrigin: u.reviewVerdictOrigin } : {}),
     fixRounds: u.fixRounds ?? 0,
@@ -5966,7 +5973,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const reviewOutcomeOf = (u) => {
     const verdicts = unitReviewVerdicts(verdictIndex, u.branchShas);
     const subjectRounds = u.reviewRounds ?? 0;
-    return { verdicts, subjectRounds, reviewRounds: Math.max(subjectRounds, verdicts.length), firstReviewVerdict: verdicts[0]?.verdict ?? null, reviewSource: verdicts.length ? (subjectRounds > 0 ? "both" : "verdict-log") : (subjectRounds > 0 ? "subject" : "none") };
+    const anyFailVerdict = verdicts.some((v) => v.verdict === "FAIL");
+    return { verdicts, subjectRounds, reviewRounds: Math.max(subjectRounds, verdicts.length), firstReviewVerdict: verdicts[0]?.verdict ?? null, ...(anyFailVerdict ? { anyFailVerdict: true } : {}), reviewSource: verdicts.length ? (subjectRounds > 0 ? "both" : "verdict-log") : (subjectRounds > 0 ? "subject" : "none") };
   };
   const merged = [];
   yield;
@@ -6003,7 +6011,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     const burst = dispatchBurstFor(dispatchIndex, implementer);
     // usa-60: review outcomes + fix rounds. reviewRounds stays max(subject `review rN`, verdict count): VS numbers don't move.
     const { branchShas, scopeTeams, ...unitRest } = u;
-    const { verdicts, reviewRounds: outRounds, firstReviewVerdict: outFirst, reviewSource } = reviewOutcomeOf(u);
+    const { verdicts, reviewRounds: outRounds, firstReviewVerdict: outFirst, anyFailVerdict, reviewSource } = reviewOutcomeOf(u);
     const fixSpawns = unitFixSpawns(u, verdicts, workerIndex, mergedAtMs);
     const fixProfiles = [];
     for (const f of fixSpawns) {
@@ -6050,6 +6058,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       reviewRounds: outRounds,
       reviewVerdicts: verdicts.length,
       firstReviewVerdict: outFirst,
+      ...(anyFailVerdict ? { anyFailVerdict: true } : {}),
       reviewSource,
       reviewVerdictOrigin: verdicts.length ? (verdicts.some((v) => v.origin === "attested") ? "attested" : "runner-record") : null,
       fixRounds: fixSpawns.length, fixProfiles, fixSpawns,
@@ -6309,7 +6318,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       attributionMiss: r.implementerProfile ? "ledger-archived-no-agent" : "ledger-archived-unattributed",
       implementerModel: r.implementerModel ?? null, implementerFamily: r.implementerFamily ?? null, implementerArm: r.implementerArm ?? null, implementerArmReason: r.implementerArmReason ?? null, stakes: r.stakes ?? null, reviewerFamily: r.reviewerFamily ?? null,
       costUsd: r.costUsd ?? null, inputTokens: r.inputTokens ?? 0, outputTokens: r.outputTokens ?? 0, turns: r.turns ?? 0,
-      reviewVerdicts: r.reviewVerdicts ?? 0, firstReviewVerdict: r.firstReviewVerdict ?? null, reviewSource: r.reviewSource ?? undefined, reviewVerdictOrigin: r.reviewVerdictOrigin ?? null, fixRounds: r.fixRounds ?? 0, fixProfiles: r.fixProfiles ?? [],
+      reviewVerdicts: r.reviewVerdicts ?? 0, firstReviewVerdict: r.firstReviewVerdict ?? null, ...(r.anyFailVerdict ? { anyFailVerdict: true } : {}), reviewSource: r.reviewSource ?? undefined, reviewVerdictOrigin: r.reviewVerdictOrigin ?? null, fixRounds: r.fixRounds ?? 0, fixProfiles: r.fixProfiles ?? [],
       workflowMode: r.workflowMode ?? "unattributed", unitCycleMs: r.cycleMs ?? null, fixAfterMerge: !!r.fixedAfterMerge,
       dispatchBurstSize: r.dispatchBurstSize ?? null, dispatchBurstAll: r.dispatchBurstAll ?? null,
       stageTimes: r.stageTimes ?? null, reviewerFamilyOutcome: r.reviewerFamilyOutcome ?? null, verdictFormatFails: r.verdictFormatFails ?? null,
@@ -6408,7 +6417,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     const bf = backfilledLaneBySha.get(u.sha) ?? (u.lane ? null : backfillLane(u, null));
     const lane = u.lane ?? bf?.lane ?? null;
     const sq = canonSquad(backfilledSquadOf(u, bf));
-    return { squad: sq, lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) };
+    const out = reviewOutcomeOf(u);
+    return { squad: sq, lane, mergedAtMs: tsMs(u.mergedAt), reviewRounds: out.reviewRounds, reviewVerdicts: out.verdicts.length, reviewSource: out.reviewSource, firstReviewVerdict: out.firstReviewVerdict, ...(out.anyFailVerdict ? { anyFailVerdict: true } : {}) };
   });
   const autonomyAgents = yield* mapSteps(allAgentSquads, ({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: canonSquad(sq), turns: a.turns, costUsd: a.costUsd }; });
   yield;
