@@ -191,7 +191,7 @@ html:root .bp-root .bp-node[aria-pressed="true"] {
 
 @media (max-width: 620px) {
   .bp-layout { flex-direction: column; }
-  .bp-inspector { flex: 0 1 36%; border-left: 0; border-top: 1px solid var(--bp-line); }
+  .bp-inspector { flex: 0 1 auto; max-height: 36%; min-height: 0; overflow-y: auto; border-left: 0; border-top: 1px solid var(--bp-line); }
 }
 
 .bp-rewire-notice {
@@ -881,7 +881,10 @@ html[data-skin="final-mock"][data-plain="1"] .bp-root .bp-mock-inspector {
     flex: none;
   }
   html[data-skin="final-mock"] .bp-root .bp-mock-inspector {
-    flex: 0 1 42%;
+    flex: 0 1 auto;
+    max-height: 42%;
+    min-height: 0;
+    overflow-y: auto;
     padding: 12px 14px 10px;
     gap: 10px;
     border-left: 0;

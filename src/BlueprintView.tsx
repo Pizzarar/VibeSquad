@@ -855,7 +855,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   }, [data.nodes, index.issues, health, search]);
   const folderScopeKey = `${projectId}::${activeFolder ?? ""}`;
   useLayoutEffect(() => {
-    if (!graph || !folderGrouped || folderInitFor.current === folderScopeKey) return;
+    if (!graph || !folderGrouped || loadedScopeRef.current !== folderScopeKey || folderInitFor.current === folderScopeKey) return;
     folderInitFor.current = folderScopeKey;
     if (shouldCollapseFoldersByDefault(data.nodes, allGraphGroups.length)) {
       setOpenFolders(new Set());
@@ -979,7 +979,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
   }, [skinOn, graph, pickingTarget, projectId, folderScopeKey, layout, index, folderGrouped, effectiveOpenFolders.size]);
   const selectionVisible = !selected || (selected.kind === "node"
-    ? layout.placements.has(selected.id)
+    ? (showListView ? map.nodes.some((node) => node.id === selected.id) : layout.placements.has(selected.id))
     : edges.some(({ edge }) => edge.id === selected.id));
   useLayoutEffect(() => {
     if (!pickingTarget && !selectionVisible) {
@@ -1255,6 +1255,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       startRewire("wire", selectedUnwiredControl);
     }
   }
+  const hideEmptyPhoneInspector = skinOn && isNarrow && !selectedNode && !selectedEdge && !draft
+    && (isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0));
   const deadCount = counts.dead;
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
@@ -1788,7 +1790,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           </div>
           </>}
         </div>
-        {!pickingTarget && (skinOn || draft || (inspector && selectionVisible)) && <BlueprintInspector
+        {!pickingTarget && !hideEmptyPhoneInspector && (skinOn || draft || (inspector && selectionVisible)) && <BlueprintInspector
           node={selectedNode} edge={selectedEdge} index={index} select={jumpToNode}
           mockMode={skinOn}
           summaryText={skinOn ? screenSummary : undefined}

@@ -121,7 +121,7 @@ test("other projects only open in Wireframe when Wireframe has that screen", () 
   );
 });
 
-test("source file fallback opens .tscn, .gd, .tsx, and .jsx at the right line while rejecting unsafe or unsupported files", () => {
+test("source file fallback opens .tscn, .gd, .tsx, .jsx, .ts, .js, and .mjs at the right line while rejecting unsafe or unsupported files", () => {
   assert.deepEqual(
     resolveOpenScreen({
       projectId: "my-game",
@@ -157,6 +157,33 @@ test("source file fallback opens .tscn, .gd, .tsx, and .jsx at the right line wh
       wireframeScreens: [],
     }),
     { ok: true, target: { kind: "file", path: "src/LegacyPage.jsx", line: 1, label: "Legacy Page" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-app",
+      node: screen("router", "AppRouter", { file: "src/appRouter.ts", line: 15 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "src/appRouter.ts", line: 15, label: "App Router" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-app",
+      node: screen("plain", "PlainPage", { file: "src/plainPage.js", line: 8 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "src/plainPage.js", line: 8, label: "Plain Page" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-app",
+      node: screen("mod", "ModuleView", { file: "server/moduleView.mjs", line: 22 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "server/moduleView.mjs", line: 22, label: "Module" } },
   );
   assert.equal(openScreenTitle({ kind: "file", path: "scenes/MainMenu.tscn", line: 12, label: "MainMenu" }), "Open scenes/MainMenu.tscn:12");
 
