@@ -22,7 +22,7 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 ## Squad, Feature Lane & Buddy Model
 
 - **Squad (`team`)**: One Squad per product card. A Squad can run multiple **Feature Lanes** (`lane`) in parallel, each with a standardized `@<code>` handle.
-- **Durable Lane Specs & Task Lists**: Each lane keeps `docs/lanes/<lane>/SPEC.md` and `TASKS.json` (`vs spec @<lane>`, `vs task @<lane> list|add|done`), plus recurring lessons in `docs/LESSONS.md` (`vs lesson add|search|digest`).
+- **Durable Lane Specs & Task Lists**: Each lane keeps `docs/lanes/<lane>/SPEC.md` and `TASKS.json` (`vs spec @<lane>`, `vs task @<lane> list|add|set`), plus recurring lessons in `docs/LESSONS.md` (`vs lesson add|search|digest`).
 - **Role-Tier Failover (`vs cap`)**: Automatic multi-hop failover (`Claude → Gemini → DeepSeek`) when a provider is over quota (`>=95%`) or marked capped (`vs cap set <provider>`).
 - **Claude coordinators**: `Lead - Sonnet` and `Brainstorm - Sonnet` are the defaults. The `vibesquad`, `bug-chaser`, and `release-desk` lanes use the Opus profiles `Lead - Claude` and `Brainstorm - Claude`. Bare `Lead`, `Brainstorm`, and `Buddy` follow the lane default. `RiffBot` resolves to `Brainstorm - Claude`.
 - **Buddy (`role=brainstorm`)**: Friendly mascot name for the brainstorm role (`Brainstorm - Sonnet`, `Brainstorm - Claude`, `Brainstorm - Gemini`). Each Feature Lane has 1 live Buddy (`TALK HERE`) and 1 live Lead (`RUNS THE WORK`).
