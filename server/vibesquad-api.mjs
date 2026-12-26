@@ -154,6 +154,7 @@ import {
   writeInboxCards,
   pickLiveAgent,
 } from "./inbox.mjs";
+import { handleInboxMove } from "./inbox-move.mjs";
 import {
   broadcastWebPush,
   buildVapidHeaders,
@@ -461,6 +462,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/inbox",
   "/__vibesquad/inbox/triage",
   "/__vibesquad/inbox/reply",
+  "/__vibesquad/inbox/move",
   "/__vibesquad/handoff",
   "/__vibesquad/lead-handoff",
   "/__vibesquad/lead-handoff/confirm",
@@ -4948,6 +4950,16 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleInboxSend(req, res, rootDir);
       case "/__vibesquad/inbox/reply":
         return handleInboxReply(req, res);
+      case "/__vibesquad/inbox/move":
+        return handleInboxMove(req, res, {
+          caller: callerOf(req),
+          readBody: readCleanBody,
+          sendJson,
+          sendServerFsError: (r, e, label) => sendServerFsError(r, e, label, INBOX_BUSY),
+          backend: opts.backend ?? sharedRunnerBackend(),
+          rootDir,
+          ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+        });
       case "/__vibesquad/inbox/attachment": // owner-only (non-GET gate above): raw image body, ?cardId=
         return handleInboxAttachment(req, res);
       case "/__vibesquad/push/vapid-public-key":
