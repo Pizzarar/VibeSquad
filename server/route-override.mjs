@@ -61,6 +61,8 @@ export function routeOverrideLabel({ provider, model } = {}) {
 export function stripProviderModelPrefix(provider, model) {
   let prov = String(provider ?? "").trim();
   let mod = String(model ?? "").trim();
+  const targetProv = providerOfAlias(prov);
+  if (targetProv && PROVIDERS[targetProv]?.vendorModelIds) return { provider: prov, model: mod };
   while (mod) {
     const slash = mod.indexOf("/");
     if (slash <= 0) break;

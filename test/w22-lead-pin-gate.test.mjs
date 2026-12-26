@@ -172,10 +172,14 @@ test("L1: model override with leading provider prefix strips the prefix instead 
     provider: "claude",
     model: "claude-sonnet-5-5",
   });
-  // Vendor-prefixed OpenCode Go model IDs must stay intact.
+  // Vendor-prefixed OpenCode model IDs must stay intact.
   assert.deepEqual(parseRouteOverride("model=opencode-go/kimi-k3.1-pro"), {
     provider: "",
     model: "opencode-go/kimi-k3.1-pro",
+  });
+  assert.deepEqual(parseRouteOverride("provider=opencode model=anthropic/claude-opus-5-5"), {
+    provider: "opencode",
+    model: "anthropic/claude-opus-5-5",
   });
 
   // Direct resolveRoute / roleSpawnProfile also strip redundant provider prefix.
