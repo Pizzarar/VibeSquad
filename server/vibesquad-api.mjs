@@ -12,6 +12,7 @@ import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
 import { reopenCardHits } from "./preview-hits.mjs";
 import { listTryOptions, startTryBuild } from "./try-builds.mjs";
+import { TRY_FRAME_PREFIX, createTryFrameStore, isTryFrameAssetPath } from "./try-frame.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -4657,12 +4658,20 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
+  const tryFrame = opts.tryFrame ?? createTryFrameStore();
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
   // already has a verdict instead of `pending` seats.
   void warmGuestSeats(opts.councilCapOpts ?? {});
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
+    // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
+    if (isTryFrameAssetPath(path)) return tryFrame.handleAssetRequest(req, res, path);
+    const isApi = path.startsWith("/__vibesquad/") || path.startsWith("/api/");
+    // Sandboxed builds (iframe or direct tab) have opaque origin "null" and must never call VibeSquad's API.
+    if (isApi && String(req.headers?.origin ?? "").trim().toLowerCase() === "null") {
+      return sendCrossSiteRefused(req, res);
+    }
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
     if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
@@ -4673,7 +4682,6 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/local-login") return handleLocalLogin(req, res);
     if (path === "/__vibesquad/local-login/nonce") return handleLocalLoginNonce(req, res);
     if (path === "/__vibesquad/local-proof") return handleLocalProof(req, res); // X1 L3: server proves the token before `vs pair` sends it
-    const isApi = path.startsWith("/__vibesquad/") || path.startsWith("/api/");
     // E6a: a bug-tester never reaches anything through a doubled slash, backslash, %-encoding or dot segment (e.g. //api/settings,
     // which is not an API path and would otherwise fall through to next()). Checked only for such paths, so plain static
     // requests pay nothing.
@@ -4767,6 +4775,19 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === "/__vibesquad/try-builds") {
       return handleTryBuilds(req, res, caller, rootDir, { homeDir: opts.homeDir, repoRoot: opts.repoRoot, tryPreview: opts.tryPreview });
+    }
+    if (path === TRY_FRAME_PREFIX) {
+      if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner-only" });
+      if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+      return readCleanBody(req).then(
+        body => {
+          const result = tryFrame.issueToken({ project: body.project, versionId: body.versionId, homeDir: opts.homeDir });
+          return sendJson(res, result.status, result.status === 200
+            ? { ok: true, url: result.url, expiresAt: result.expiresAt }
+            : { ok: false, error: result.error });
+        },
+        e => sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: "Invalid request" }),
+      );
     }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
