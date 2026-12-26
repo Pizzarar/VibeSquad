@@ -938,12 +938,12 @@ test("Decide final-mock: Go with all N sends exactly those N when N is more than
   }, async ({ page, postedAnswers }) => {
     await page.getByTestId("decide-mock-q-ny-go-3").waitFor();
     const go = page.getByTestId("decide-mock-go-all-picks");
-    assert.equal((await go.innerText()).trim(), "Go with all 5 picks");
+    assert.equal((await go.innerText()).trim(), "Go with all 6 picks");
     await go.click();
     await page.getByTestId("boring-decision-send-now-btn").click();
     await page.waitForTimeout(400);
     assert.equal(postedAnswers.length, 1, "one request");
-    assert.deepEqual(postedAnswers[0].answers.map((a) => a.id).sort(), ["ny-att-1", "ny-go-1", "ny-go-2", "ny-go-3", "ny-plain-2"]);
+    assert.deepEqual(postedAnswers[0].answers.map((a) => a.id).sort(), ["ny-att-1", "ny-go-1", "ny-go-2", "ny-go-3", "ny-override-4", "ny-plain-2"]);
   });
 });
 
@@ -1105,7 +1105,7 @@ test("Decide final-mock: questions that are probably settled are folded, uncount
     assert.equal(await page.getByTestId("decide-mock-q-ny-old-gone").isVisible(), false);
     assert.equal(await page.getByTestId("decide-mock-q-ny-new-live").isVisible(), true);
     assert.match(await page.getByTestId("decide-mock-questions").locator("h2").innerText(), /Questions\s+7/);
-    assert.equal((await page.getByTestId("decide-mock-go-all-picks").innerText()).trim(), "Go with all 3 picks", "old picks are never swept along");
+    assert.equal((await page.getByTestId("decide-mock-go-all-picks").innerText()).trim(), "Go with all 4 picks", "old picks are never swept along");
     await fold.locator("summary").click();
     await page.getByTestId("decide-mock-dismiss-older").click();
     await page.getByTestId("boring-decision-send-now-btn").click();
@@ -1197,7 +1197,7 @@ for (const theme of ["dark", "light"]) {
   });
 
   test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
-    await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2"); } }, async ({ page }) => {
+    await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2" && d.id !== "ny-override-4"); } }, async ({ page }) => {
       const go = page.getByTestId("decide-mock-go-all-picks");
       await go.waitFor();
       assert.equal((await go.innerText()).trim(), "Go with the 1 pick");
