@@ -12,7 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Runner } from "../runner/runner.mjs";
 import { createServer } from "../runner/server.mjs";
-import { WORKTREE_CLEANUP_BUSY } from "../runner/lock.mjs";
+import { acquireWorktreeRunLock, WORKTREE_CLEANUP_BUSY } from "../runner/lock.mjs";
 import { removeSweptWorktree, sweepLiveAgentCwds } from "../server/team-worktrees.mjs";
 
 const H = 60 * 60_000;
@@ -220,4 +220,63 @@ test("backend: refreshAgent whose busy retry runs out throws 503 WORKTREE_CLEANU
   backend.fetchAgent = async () => ({ agent: { id: "rn-aaaaaaaaaaaa", status: "closed", archivedAt: null } });
   await assert.rejects(() => backend.refreshAgent("rn-aaaaaaaaaaaa"), (err) => err.status === 503 && err.code === "WORKTREE_CLEANUP_BUSY" && err.message === WORKTREE_CLEANUP_BUSY);
   assert.ok(resumes >= 2, `retried before giving up (${resumes})`);
+});
+
+test("idea-2785 M2: wake in post-move/pre-finish window returns 409 (no 410 logged), restore retakes lock, and wake succeeds after restore", (t) => {
+  const { repo, wt } = repoWithWorktree("u-race-post-move");
+  const { runner, starts } = mkRunner(t);
+  const id = parkedWorker(t, wt);
+  mkdirSync(join(wt, "dist"), { recursive: true });
+  writeFileSync(join(wt, "dist", "out.js"), "x");
+
+  let sendErr = null;
+  let resumeErr = null;
+  let unarchiveErr = null;
+  let lockHeldOnRestore = null;
+  let moveCalls = 0;
+
+  const git = (args, cwd) => {
+    if (args.includes("worktree") && args.includes("move")) {
+      moveCalls++;
+      if (moveCalls === 2) {
+        // Restore move: the worktree-run lock must be held again.
+        const tryLock = acquireWorktreeRunLock(agentsDir);
+        lockHeldOnRestore = tryLock === null;
+        tryLock?.();
+      }
+    }
+    return realGit(args, cwd);
+  };
+
+  const res = removeSweptWorktree(repo, wt, {
+    git,
+    livePick,
+    buildOutput: ["dist/"],
+    onListed: () => {
+      // Post-move, lock already released, tree sits at sibling .vs-trash-<unit>-<pid>-<ts>.
+      try { runner.send(id, "wake mid-delete"); } catch (err) { sendErr = err; }
+      try { runner._resumeAgent(id); } catch (err) { resumeErr = err; }
+      try { runner.unarchive(id); } catch (err) { unarchiveErr = err; }
+      throw Object.assign(new Error("simulated build-output failure"), { code: "EACCES" });
+    },
+  });
+
+  assert.equal(res.removed, false);
+  assert.match(res.reason, /build output not removed/);
+  assert.equal(sendErr?.status, 409, `post-move send should be retryable 409, got ${sendErr?.status}: ${sendErr?.message}`);
+  assert.equal(sendErr.message, WORKTREE_CLEANUP_BUSY);
+  assert.equal(resumeErr?.status, 409, `post-move resume should be retryable 409, got ${resumeErr?.status}: ${resumeErr?.message}`);
+  assert.equal(unarchiveErr?.status, 409, `post-move unarchive should be retryable 409, got ${unarchiveErr?.status}: ${unarchiveErr?.message}`);
+  assert.equal(lockHeldOnRestore, true, "restoreIfMoved must retake the worktree-run lock");
+  assert.ok(existsSync(wt), "worktree restored after failure");
+  assert.deepEqual(starts, [], "nothing spawned while in trash");
+  assert.ok(
+    !runner.timeline(id).some((e) => e.type === "error" && /worktree removed/.test(e.message)),
+    "post-move 409 must never write a permanent 410 'worktree removed' error to the agent log",
+  );
+
+  // After restore, waking the agent succeeds normally.
+  runner.send(id, "wake after restore");
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].existed, true);
 });

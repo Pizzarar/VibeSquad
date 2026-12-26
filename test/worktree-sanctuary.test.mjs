@@ -1417,6 +1417,17 @@ test("idea-561: createManagedWorktree supports unborn repos automatically and ex
       () => createManagedWorktree(repo, "unit-conflict", { env, orphan: true, baseRef: "master" }),
       /cannot pass both --orphan and a base ref/,
     );
+    // L3: on a normal repo (born HEAD), a resolved base ref that fails to resolve throws instead of creating an orphan worktree.
+    const flakyRefGit = (args, cwd, opts) => {
+      if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet" && args[3] === "master^{commit}") {
+        return "";
+      }
+      return defaultGit(args, cwd, opts);
+    };
+    assert.throws(
+      () => createManagedWorktree(repo, "unit-missing-resolved", { env, git: flakyRefGit }),
+      /worktree baseRef not found/,
+    );
     const r2 = createManagedWorktree(repo, "unit-orphan", { env, orphan: true });
     assert.equal(r2.orphan, true);
     assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], r2.path), "unit-orphan");

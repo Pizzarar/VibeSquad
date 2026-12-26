@@ -1,6 +1,6 @@
 // Lockfiles that keep ONE runner per home. Shared by runner/server.mjs (runner.lock, held for the runner's life)
 // and server/backend/runner-client.mjs (starting.lock, held only while one process spawns the runner).
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { inspectProcess, START_TOLERANCE_MS } from './children.mjs';
 
@@ -155,10 +155,40 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
 
 export const WORKTREE_CLEANUP_BUSY = 'worktree cleanup is in progress; retry shortly';
 export const WORKTREE_RUN_LOCK_UNVERIFIABLE_MS = 5 * 60_000;
+export const WORKTREE_RUN_LOCK_HEARTBEAT_MS = 60_000;
+const WORKTREE_RUN_LOCK_BEAT_THROTTLE_MS = 30_000;
 const INSPECT_CACHE_TTL_MS = 5_000;
 const PROCESS_START_MS = Date.now() - Math.floor(process.uptime() * 1000);
 const heldWorktreeRunLocks = new Map();
 const inspectCache = new Map();
+
+/**
+ * True when a sibling `.vs-trash-<unit>-<pid>-<ts>` directory exists for `cwd`, meaning `removeSweptWorktree`
+ * moved the checkout out of its live path while deleting it and may still restore it on failure (idea-2785 M1 / idea-3484b).
+ */
+export function hasWorktreeTrash(cwd) {
+  if (typeof cwd !== 'string' || !cwd) return false;
+  const resolved = path.resolve(cwd);
+  const unit = path.basename(resolved);
+  if (!unit) return false;
+  const parent = path.dirname(resolved);
+  let names;
+  try {
+    names = readdirSync(parent);
+  } catch {
+    return false;
+  }
+  const escaped = unit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^\\.vs-trash-${escaped}-\\d+-\\d+$`, process.platform === 'win32' ? 'i' : '');
+  return names.some((n) => {
+    if (!re.test(n)) return false;
+    try {
+      return lstatSync(path.join(parent, n)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
 
 function cachedInspectProcess(pid, startedAt, inspect, now = Date.now()) {
   if (inspect !== inspectProcess) return inspect(pid);
@@ -172,7 +202,8 @@ function cachedInspectProcess(pid, startedAt, inspect, now = Date.now()) {
 }
 
 // A recycled PID must not keep a stale lock alive. A matching owner still holds it; an unverifiable owner holds it only up
-// to unverifiableStaleMs so a crashed holder whose PID was reused cannot wedge spawns forever (idea-2785 L1).
+// to unverifiableStaleMs of lock-file mtime (refreshed by heartbeat / release.beat()) so a legitimate long holder (>5m) keeps
+// its lock during slow inspection outages while a crashed holder whose PID was reused cannot wedge spawns forever (idea-2785 L1/M3).
 // Default inspect calls are briefly cached to avoid synchronous PowerShell storms on Windows retry loops (idea-2785 L2).
 export function acquireWorktreeRunLock(
   agentsDir,
@@ -181,6 +212,7 @@ export function acquireWorktreeRunLock(
     inspect = inspectProcess,
     unverifiableStaleMs = WORKTREE_RUN_LOCK_UNVERIFIABLE_MS,
     processStartMs = PROCESS_START_MS,
+    heartbeatMs = WORKTREE_RUN_LOCK_HEARTBEAT_MS,
   } = {},
 ) {
   const file = path.resolve(agentsDir, '.worktree-run.lock');
@@ -197,17 +229,52 @@ export function acquireWorktreeRunLock(
     if (Number.isFinite(startedAt) && now - startedAt < START_TOLERANCE_MS) return true;
     const createdMs = cachedInspectProcess(pid, startedAt, inspect, now)?.createdMs;
     if (!Number.isFinite(createdMs)) {
-      return Number.isFinite(startedAt) && now - startedAt < unverifiableStaleMs;
+      let mtimeMs;
+      try {
+        mtimeMs = statSync(file).mtimeMs;
+      } catch {
+        return false;
+      }
+      return Number.isFinite(mtimeMs) && now - mtimeMs < unverifiableStaleMs;
     }
     return createdMs <= startedAt + START_TOLERANCE_MS;
   };
   if (!acquireStartLock(file, { staleMs: Infinity, alive: ownerAlive })) return null;
   const acquired = readLock(file);
   if (acquired) heldWorktreeRunLocks.set(file, acquired);
-  return () => {
+  let released = false;
+  let lastBeat = Date.now();
+  const beat = (force = true) => {
+    if (released || !acquired) return false;
+    const now = Date.now();
+    if (!force && now - lastBeat < WORKTREE_RUN_LOCK_BEAT_THROTTLE_MS) return true;
+    if (!holdsLock(file, acquired)) return false;
+    try {
+      const t = new Date(now);
+      utimesSync(file, t, t);
+      lastBeat = now;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let timer = null;
+  if (Number.isFinite(heartbeatMs) && heartbeatMs > 0) {
+    timer = setInterval(() => beat(true), heartbeatMs);
+    timer.unref?.();
+  }
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
     heldWorktreeRunLocks.delete(file);
     releaseLock(file);
   };
+  release.beat = beat;
+  return release;
 }
 
 const WORKTREE_LOG_DIRS_FILE = '.worktree-log-dirs.json';

@@ -4,7 +4,7 @@
 import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, openSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { acquireStartLock, acquireWorktreeRunLock, readLock, tryCreateLock } from "../runner/lock.mjs";
@@ -116,10 +116,20 @@ test("idea-2785 L1: stale same-PID orphan and long-unverifiable worktree locks a
   release1();
   assert.equal(existsSync(file), false);
 
-  // Unverifiable owner (inspect returns null) past unverifiableStaleMs is stolen instead of wedging forever.
+  // Unverifiable owner (inspect returns null) with old startedAt but fresh mtime is kept (idea-2785 M3).
   writeFileSync(file, JSON.stringify({ pid: process.pid + 2, startedAt: now - 10 * 60_000 }));
+  assert.equal(acquireWorktreeRunLock(dir, { alive: () => true, inspect: () => null, unverifiableStaleMs: 5 * 60_000 }), null);
+
+  // Unverifiable owner (inspect returns null) with stale mtime past unverifiableStaleMs is stolen instead of wedging forever.
+  const staleDate = new Date(now - 10 * 60_000);
+  utimesSync(file, staleDate, staleDate);
   const release2 = acquireWorktreeRunLock(dir, { alive: () => true, inspect: () => null, unverifiableStaleMs: 5 * 60_000 });
   assert.equal(typeof release2, "function");
+  // release.beat() refreshes mtime so a long-running holder keeps the lock alive.
+  utimesSync(file, staleDate, staleDate);
+  assert.ok(Date.now() - statSync(file).mtimeMs > 5 * 60_000);
+  assert.equal(release2.beat(), true);
+  assert.ok(Date.now() - statSync(file).mtimeMs < 10_000);
   release2();
   assert.equal(existsSync(file), false);
 });

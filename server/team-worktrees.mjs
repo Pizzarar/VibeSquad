@@ -303,6 +303,7 @@ export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSy
       continue;
     }
     try {
+      guard.release.beat?.(false);
       // Detach dependency junctions before git can recurse into the main checkout's real dependencies.
       try {
         detachDependencyLinks(path, lstat ? { lstat } : {}); // `lstat`: test seam only
@@ -310,6 +311,7 @@ export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSy
         r.reason = `dependency link not detached (${e?.code ?? "error"})`;
         continue;
       }
+      guard.release.beat?.(false);
       git(["worktree", "remove", path], repoRoot);
       r.worktree = "removed";
     } catch (e) {
@@ -634,6 +636,10 @@ function prepareManagedWorktreeCheckout(
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
     const baseCommit = explicitBaseCommit || tryGit(git, ["rev-parse", "--verify", "--quiet", `${resolvedBase}^{commit}`], repoRoot)?.trim() || null;
     if (!baseCommit) {
+      const unborn = !tryGit(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repoRoot)?.trim();
+      if (!unborn) {
+        throw new Error(`worktree baseRef not found: ${JSON.stringify(resolvedBase)}`);
+      }
       // idea-561: unborn repo / empty origin has no commit to branch from; create an orphan worktree cleanly.
       useOrphan = true;
       warn?.(`worktree ${cleanBranch}: repository has no commits yet (unborn ${resolvedBase}); creating orphan worktree`);
@@ -2269,8 +2275,9 @@ function checkDeadline(deadline) {
  * (between a readdir and the descent into a child) resolves outside, so the walk aborts (throws EESCAPE) instead of
  * following it. `onListed(abs, names)` is a test seam called right after each readdir.
  */
-export function removeTreeNoFollow(abs, wtRoot, onListed, deadline = Infinity) {
+export function removeTreeNoFollow(abs, wtRoot, onListed, deadline = Infinity, onBeat = null) {
   checkDeadline(deadline);
+  onBeat?.();
   abs = toLongPath(abs);
   assertRealInside(dirname(abs), wtRoot);
   let st;
@@ -2297,7 +2304,7 @@ export function removeTreeNoFollow(abs, wtRoot, onListed, deadline = Infinity) {
   const names = readdirSync(abs);
   onListed?.(abs, names);
   // Each child re-checks its parent (`abs`) at its own entry, so `abs` swapped for a junction now aborts the walk.
-  for (const name of names) removeTreeNoFollow(join(abs, name), wtRoot, onListed, deadline);
+  for (const name of names) removeTreeNoFollow(join(abs, name), wtRoot, onListed, deadline, onBeat);
   rmdirSync(abs);
 }
 
@@ -2322,11 +2329,12 @@ function unlinkLinkOnly(p) {
  * that listed it resolves outside, so the walk throws EESCAPE instead of collecting (and later unlinking) links outside.
  * `onListed(dir, entries)` is a test seam called right after each readdir.
  */
-function detachUntrackedLinks(wtPath, { git, unlinkLink = unlinkLinkOnly, onListed, deadline = Infinity } = {}) {
+function detachUntrackedLinks(wtPath, { git, unlinkLink = unlinkLinkOnly, onListed, deadline = Infinity, onBeat = null } = {}) {
   const wtRoot = normPath(wtPath);
   const links = [];
   const walk = (dir) => {
     checkDeadline(deadline);
+    onBeat?.();
     assertRealInside(toLongPath(dir), wtRoot);
     const entries = readdirSync(toLongPath(dir), { withFileTypes: true });
     onListed?.(dir, entries);
@@ -2346,6 +2354,7 @@ function detachUntrackedLinks(wtPath, { git, unlinkLink = unlinkLinkOnly, onList
     if (tab > 0 && e.startsWith("120000 ")) tracked.add(e.slice(tab + 1));
   }
   for (const p of links) {
+    onBeat?.();
     if (tracked.has(relative(wtPath, p).replace(/\\/g, "/"))) continue;
     assertRealInside(dirname(toLongPath(p)), wtRoot); // an ancestor swapped for a junction since the walk resolves outside
     unlinkLink(p);
@@ -2384,6 +2393,19 @@ function buildOutputTarget(wtPath, rel) {
  * Falls back to in-place removal under the lock when `git worktree move` refuses submodules.
  * Returns { removed: true } or { removed: false, reason }.
  */
+const restoreSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function acquireRestoreLock(agentsDir, waitMs = 2000) {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    const rel = acquireWorktreeRunLock(agentsDir);
+    if (rel) return rel;
+    const left = end - Date.now();
+    if (left <= 0) return null;
+    Atomics.wait(restoreSleepBuf, 0, 0, Math.min(20, left));
+  }
+}
+
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
@@ -2391,11 +2413,15 @@ export function removeSweptWorktree(
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
+  const agentsDir = join(runnerHome(env), "agents");
   let released = false;
   const release = () => {
     if (released) return;
     released = true;
     guard.release();
+  };
+  const beatIfDue = () => {
+    if (!released) guard.release.beat?.(false);
   };
   const probeInUse = (target = wtPath) => {
     if (typeof inUseProbe !== "function") return null;
@@ -2411,12 +2437,16 @@ export function removeSweptWorktree(
   let moved = false;
   const restoreIfMoved = () => {
     if (!moved) return;
+    // Retake the worktree-run lock around the restore so a waking runner never races the transition from trashPath back to wtPath.
+    const releaseRestore = released ? acquireRestoreLock(agentsDir) : null;
     try {
       if (!existsSync(toLongPath(wtPath))) {
         git([...longPaths, "worktree", "move", workPath, wtPath], repoRoot);
       }
     } catch {
       // Leave at trash path for diagnostics rather than clobbering anything at wtPath.
+    } finally {
+      releaseRestore?.();
     }
     moved = false;
   };
@@ -2441,15 +2471,17 @@ export function removeSweptWorktree(
     }
     try {
       const workRoot = normPath(workPath);
+      beatIfDue();
       // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
       detachDependencyLinks(resolve(workPath), { unlinkLink });
       for (const rel of buildOutput) {
+        beatIfDue();
         // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
         // before `git worktree remove` could walk it.
         const abs = buildOutputTarget(workPath, rel);
-        if (abs) removeTreeNoFollow(abs, workRoot, onListed, deadline); // `onListed`: test seam only
+        if (abs) removeTreeNoFollow(abs, workRoot, onListed, deadline, beatIfDue); // `onListed`: test seam only
       }
-      detachUntrackedLinks(resolve(workPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
+      detachUntrackedLinks(resolve(workPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline, onBeat: beatIfDue });
     } catch (e) {
       restoreIfMoved();
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
@@ -2462,6 +2494,7 @@ export function removeSweptWorktree(
       return { removed: false, reason: busyAfter };
     }
     try {
+      beatIfDue();
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
       // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
       // >260-char paths (idea-514, "Filename too long").
