@@ -521,6 +521,38 @@ test("phone 390px: C1-C10, 44px targets, live row refresh, focus, derived ID, sw
     assert.ok(metrics.minInputH >= 44, `expected .sb-author-input >= 44px high on phone, got ${metrics.minInputH}`);
     assert.ok(metrics.minMoveW >= 44 && metrics.minMoveH >= 44, `expected up/down buttons >= 44x44 on phone, got ${metrics.minMoveW}x${metrics.minMoveH}`);
     assert.ok(metrics.scrollWidth <= metrics.innerWidth, `overflow at 390px: scrollWidth=${metrics.scrollWidth} innerWidth=${metrics.innerWidth}`);
+    const headMetrics = await page.evaluate(() => {
+      const head = document.querySelector("header.sb-head");
+      const root = document.querySelector(".sb-root");
+      if (!head || !root) return null;
+      const hr = head.getBoundingClientRect();
+      const buttons = [...head.querySelectorAll("button")].filter((el) => {
+        const s = getComputedStyle(el);
+        return s.display !== "none" && s.visibility !== "hidden" && el.getBoundingClientRect().width > 0;
+      }).map((el) => {
+        const r = el.getBoundingClientRect();
+        return { cls: el.className, text: el.textContent?.trim(), left: r.left, right: r.right, w: r.width, h: r.height };
+      });
+      return {
+        innerWidth: window.innerWidth,
+        rootScrollWidth: root.scrollWidth,
+        rootClientWidth: root.clientWidth,
+        headScrollWidth: head.scrollWidth,
+        headClientWidth: head.clientWidth,
+        headLeft: hr.left,
+        headRight: hr.right,
+        headHeight: hr.height,
+        buttons,
+      };
+    });
+    assert.ok(headMetrics, "header.sb-head should exist on phone");
+    assert.ok(headMetrics.headScrollWidth <= headMetrics.headClientWidth, `header.sb-head overflows at 390px: scrollWidth=${headMetrics.headScrollWidth} clientWidth=${headMetrics.headClientWidth}`);
+    assert.ok(headMetrics.headRight <= headMetrics.innerWidth + 0.5, `header.sb-head right=${headMetrics.headRight} > innerWidth=${headMetrics.innerWidth}`);
+    assert.ok(headMetrics.rootScrollWidth <= headMetrics.rootClientWidth, `.sb-root overflows at 390px: scrollWidth=${headMetrics.rootScrollWidth} clientWidth=${headMetrics.rootClientWidth}`);
+    for (const b of headMetrics.buttons) {
+      assert.ok(b.left >= -0.5 && b.right <= headMetrics.innerWidth + 0.5, `header button "${b.text}" (${b.cls}) clipped at 390px: [${b.left}, ${b.right}]`);
+      assert.ok(b.h >= 44, `header button "${b.text}" (${b.cls}) height >= 44 on phone, got ${b.h}`);
+    }
     await page.getByTestId("sb-author-add-step-advanced-broker").click();
 
     // C1 + C3 (first edit from game copy creates review copy, says "Switched to your review copy" ONCE) + C9 (uses derived ID night_signal).
@@ -744,6 +776,16 @@ test("desktop 1280px: C1-C10, compact controls, scroll-margin-top, focus, derive
     assert.ok(metrics.maxBtnH < 44, `desktop .sb-author-btn should stay compact (<44px), got ${metrics.maxBtnH}`);
     assert.ok(metrics.maxInputH < 44, `desktop .sb-author-input should stay compact (<44px), got ${metrics.maxInputH}`);
     assert.ok(metrics.scrollWidth <= metrics.innerWidth, `overflow at 1280px: ${metrics.scrollWidth} > ${metrics.innerWidth}`);
+    const deskHead = await page.evaluate(() => {
+      const head = document.querySelector("header.sb-head");
+      if (!head) return null; // final-mock station frame uses its own top bar
+      const hr = head.getBoundingClientRect();
+      return { innerWidth: window.innerWidth, scrollWidth: head.scrollWidth, clientWidth: head.clientWidth, right: hr.right };
+    });
+    if (deskHead) {
+      assert.ok(deskHead.scrollWidth <= deskHead.clientWidth, `desktop header.sb-head overflows: ${deskHead.scrollWidth} > ${deskHead.clientWidth}`);
+      assert.ok(deskHead.right <= deskHead.innerWidth + 0.5, `desktop header.sb-head right=${deskHead.right} > ${deskHead.innerWidth}`);
+    }
     await shotPair(page, "desktop-1280-{theme}-add-form.png");
 
     // Override Step ID under Advanced to broker_desk and save -> scrolls to new step, flashes, Undo in viewport!
