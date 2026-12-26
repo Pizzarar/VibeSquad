@@ -8,7 +8,7 @@ import { join, sep } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import {
   handleGitApi, isGitPath, parseUnifiedDiff, parseStatus, parseCommits, badRefName, badRepoPath,
-  parseGithubRepoSpec, badFolderName, cloneDestination, scrubSecrets, githubRemoteSlug, GitError, GIT_READ_ACTIONS, GIT_WRITE_ACTIONS, releaseTip,
+  parseGithubRepoSpec, badFolderName, cloneDestination, scrubSecrets, githubRemoteSlug, GitError, GIT_READ_ACTIONS, GIT_WRITE_ACTIONS, releaseTip, detectBaseRef,
 } from "../server/git-api.mjs";
 
 const G = "/__vibesquad/git";
@@ -184,6 +184,22 @@ describe("routes on a temp repo", () => {
     sh(repo, "remote", "remove", "up");
     sh(repo, "update-ref", "-d", "refs/remotes/origin/topic");
     sh(repo, "branch", "-D", "feature");
+  });
+
+  test("idea-3646: tag named main or origin/main never shadows the base branch in diff, commits, or detectBaseRef", async () => {
+    const firstSha = sh(repo, "rev-list", "--max-parents=0", "HEAD").trim();
+    sh(repo, "tag", "main", firstSha);
+    sh(repo, "tag", "origin/main", firstSha);
+    try {
+      assert.equal(await detectBaseRef(repo), "main");
+      const diff = (await call("GET", "diff", { cwd: repo, mode: "base" })).body;
+      assert.deepEqual(diff.files, [], "diff against base must compare to refs/heads/main, not tag main");
+      const commits = (await call("GET", "commits", { cwd: repo })).body;
+      assert.equal(commits.baseRef, "main");
+      assert.ok(commits.commits.every((c) => !c.notOnBase), "commits on refs/heads/main must not read as notOnBase");
+    } finally {
+      sh(repo, "tag", "-d", "main", "origin/main");
+    }
   });
 
   test("commit, commits list, and a single commit's diff by hash", async () => {
