@@ -1310,6 +1310,7 @@ export function CommandPaletteHost(props: {
       squadId: card?.teamId ?? bound.squadId,
       laneId: card?.laneId ?? bound.laneId,
       recipientName: decision?.asker?.live ? cleanTitle(decision.asker.title) : undefined,
+      buttonOnly: Boolean(decision?.buttonOnly || decision?.kind === "action" || decision?.action || decision?.cardType === "owner-confirm"),
     };
     const recipients = paletteRecipients(props.views, props.members);
     const destination = resolvePaletteDestination(target, recipients);
@@ -1323,7 +1324,11 @@ export function CommandPaletteHost(props: {
   // Read at render and again at Enter, so a shell switch or the fold flag changing while the palette is open is honoured.
   const currentDraft = (): { agentId: string; label: string; projectId: string } | null => (boundRouting?.chat && paletteFoldOn() && oneChatOnScreen() ? boundRouting.chat : null);
   const draftNow = currentDraft();
-  const recipientPreview = draftNow ? `Draft to ${draftNow.label} (not sent)${q.trim() ? " · Enter to draft" : ""}` : boundRouting?.destination?.recipientName;
+  const recipientPreview = boundRouting?.target.buttonOnly
+    ? "Click Yes or No on the Decision Desk card"
+    : draftNow
+      ? `Draft to ${draftNow.label} (not sent)${q.trim() ? " · Enter to draft" : ""}`
+      : boundRouting?.destination?.recipientName;
 
   const openDraftProject = (projectId: string) => {
     // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
@@ -1332,6 +1337,10 @@ export function CommandPaletteHost(props: {
 
   const submitAsk = async () => {
     if (!bound || pending.current || !q.trim()) return;
+    if (boundRouting?.target.buttonOnly) {
+      setFeedback({ error: true, text: "This approval card requires clicking Yes or No directly on the Decision Desk card." });
+      return;
+    }
     const route = boundRouting && routePaletteAsk(boundRouting.target, q, boundRouting.recipients);
     if (!route) {
       setFeedback({ error: true, text: "No live recipient for this object." });

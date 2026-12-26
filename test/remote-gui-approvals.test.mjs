@@ -92,14 +92,15 @@ test("auth: owner, unknown, bad token and digest callers are refused; GET is not
   assert.equal(gui.createGuiApprovalStore({ file: storeFile })._records().size, 0);
 });
 
-test("the card is built server-side: lean is No, the only alt is Yes, the command head is masked", async () => {
+test("the card is built server-side: no lean, alts are [Yes, No], buttonOnly is set, and the command head is masked", async () => {
   const r = await request();
   assert.match(r.rid, /^gui-[0-9a-f]{16}$/);
   const items = (await call(OWNER, "GET", "/__vibesquad/decisions")).body.items;
   const card = items.find((i) => i.id === r.id);
   assert.ok(card, "card on the Decision Desk");
-  assert.equal(card.lean, gui.GUI_NO);
-  assert.deepEqual(card.alts, [gui.GUI_YES]);
+  assert.equal(card.lean, "");
+  assert.deepEqual(card.alts, [gui.GUI_YES, gui.GUI_NO]);
+  assert.equal(card.buttonOnly, true);
   assert.equal(card.kind, "yesno");
   assert.match(card.ask, /Launch 'notepad\.exe .*' on your winbox screen for 30s, screenshot at 10s\? from rn-w1 \(worker @for\)/);
   assert.doesNotMatch(JSON.stringify(card), /supersecretvalue99/);
@@ -113,8 +114,16 @@ test("an agent cannot answer (self-approve) its own card", async () => {
   assert.equal(await status(r.rid), "pending");
 });
 
-test("lean / not / dismiss all deny; only an explicit Yes pick approves", async () => {
-  for (const choice of ["lean", "not", "dismiss"]) {
+test("lean is rejected without deciding; alt:1 (No) / not / dismiss all deny; only an explicit Yes (alt:0) approves", async () => {
+  const rLean = await request();
+  const aLean = await answer(OWNER, rLean.id, "lean");
+  assert.equal(aLean.status, 200, JSON.stringify(aLean.body));
+  assert.equal(aLean.body.results?.[0]?.status, "rejected");
+  assert.equal(await status(rLean.rid), "pending", "lean never approves or silently declines a no-lean gui card");
+  assert.equal((await call(AG("tok-w1"), "POST", G("cancel"), { id: rLean.rid })).body.status, "cancelled");
+  dec.resetDecisionStateForTest();
+
+  for (const choice of ["alt:1", "not", "dismiss"]) {
     const r = await request();
     const a = await answer(OWNER, r.id, choice);
     assert.equal(a.status, 200, JSON.stringify(a.body));

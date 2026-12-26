@@ -12,10 +12,11 @@
 // AGENT_WRITE_ALLOWLIST + the in-handler owner check), so an agent can never answer its own card. decisions.mjs notifies
 // this module after it delivers an answer (addDecisionAnswerListener); nothing here reads answer text.
 //
-// Approve = the explicit "Yes" option (alt:0) on this exact card. The Desk auto-stages the lean of every yesno card
-// (BoringDecisionDesk.tsx autoLeaned), so the lean is "No": a batch Send of auto-staged leans declines. Every other answer
-// (the lean, "not", a reply, dismiss, a grouped or inferred card) is a decline. An approval is single-use, bound to
-// sha256(host, argv, timeout, screenshot), and expires 30 min after the card was posted. One open card per agent.
+// Approve = the explicit "Yes" option (alt:0) on this exact card. The card has no lean (do: "") and buttonOnly: true,
+// so Decide never auto-stages it and batch Send / "Use all leans" / "Go with all picks" never include it (neither
+// auto-approving nor auto-declining). Every other answer (alt:1 "No", "not", a reply, dismiss, a grouped or inferred
+// card) is a decline. An approval is single-use, bound to sha256(host, argv, timeout, screenshot), and expires 30 min
+// after the card was posted. One open card per agent.
 // State is persisted under <VIBESQUAD_HOME>/state/ so a server restart neither forgets a consume (no replay) nor an answer.
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -80,8 +81,7 @@ export function buildGuiCard({ host, argv, timeoutSec, screenshotSec }, caller, 
     text: summary,
     summary: summary.slice(0, 240),
     decides: `Whether vs remote --gui opens this window on your ${host} desktop now. Yes is single-use, bound to this exact command, and expires in 30 min.`.slice(0, 240),
-    do: GUI_NO,
-    alt: [GUI_YES],
+    alt: [GUI_YES, GUI_NO],
     kind: "yesno",
   };
 }

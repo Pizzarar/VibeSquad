@@ -9,6 +9,8 @@ export type PaletteTarget = {
   planPath?: string;
   agentId?: string;
   recipientName?: string;
+  /** Button-only approval cards (e.g. remote-gui launch) cannot be answered via free-text palette reply. */
+  buttonOnly?: boolean;
 };
 
 type Recipient = { id: string; name: string };
@@ -31,6 +33,7 @@ export function resolvePaletteDestination(target: PaletteTarget, recipients: Rec
   if (!ref) return null;
 
   if (ref.kind === "decision") {
+    if (target.buttonOnly) return null;
     return { kind: "decision", recipientName: target.recipientName || "Decision Desk", decisionId: ref.id };
   }
 

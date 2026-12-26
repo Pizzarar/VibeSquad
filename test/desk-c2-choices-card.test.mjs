@@ -85,6 +85,7 @@ const {
   resolveLeanAlt,
   leanStage,
   isUnresolvedBareLean,
+  isBatchLeanEligible,
   notChoiceLabel,
   decisionOptionCount,
   nextNeedLookId,
@@ -395,10 +396,60 @@ test("L3 idea-1159: summaryFull is uncapped (server) and the client formatter ta
 
 test("L3 idea-1161: batch lean staging and auto-lean skip unresolved bare-letter leans; 'need a look' count is shown", () => {
   const bare = c2bItem({ lean: "C", alts: ["A: x", "B: y"] });
+  const normal = c2bItem({ lean: "A", alts: ["A: x", "B: y"] });
   assert.equal(isUnresolvedBareLean(bare), true);
-  assert.match(ddSrc, /Boolean\(i\.lean\) && !isUnresolvedBareLean\(i\) && !staged\[i\.id\]/);
-  assert.match(ddSrc, /Boolean\(i\.lean\) && !isUnresolvedBareLean\(i\) && !autoLeaned\.current\.has/);
+  assert.equal(isBatchLeanEligible(bare), false);
+  assert.equal(isBatchLeanEligible(normal), true);
+  assert.match(ddSrc, /isBatchLeanEligible\(i\) && !staged\[i\.id\]/);
+  assert.match(ddSrc, /isBatchLeanEligible\(i\) && !autoLeaned\.current\.has/);
   assert.match(ddSrc, /need a look/);
+});
+
+test("W1-2 idea-3758/3759/3765: remote-gui launch cards are never batch-leaned or auto-staged, and only explicit clicks ship", () => {
+  const guiNew = c2bItem({
+    id: "ny-gui-new",
+    kind: "yesno",
+    lean: "",
+    alts: ["Yes: launch it once now", "No: don't launch"],
+    buttonOnly: true,
+  });
+  const guiLegacy = c2bItem({
+    id: "ny-gui-legacy",
+    kind: "yesno",
+    lean: "No: don't launch",
+    alts: ["Yes: launch it once now"],
+    buttonOnly: true,
+  });
+  const normal = c2bItem({
+    id: "ny-normal",
+    kind: "yesno",
+    lean: "Ship it",
+    alts: ["Wait"],
+  });
+
+  // Behavioral check: neither new (no-lean) nor legacy (lean=No) buttonOnly launch cards are eligible for batch/auto-lean.
+  assert.equal(isBatchLeanEligible(guiNew), false, "new remote-gui card is excluded from batch/auto-lean");
+  assert.equal(isBatchLeanEligible(guiLegacy), false, "legacy remote-gui card with lean=No is excluded from batch/auto-lean");
+  assert.equal(isBatchLeanEligible(normal), true, "ordinary yesno card with lean remains eligible");
+
+  // Simulate batch-staging all eligible leans and building the Send batch: remote-gui cards are absent.
+  const items = [normal, guiNew, guiLegacy];
+  const batchStaged = {};
+  for (const item of items) {
+    if (isBatchLeanEligible(item)) batchStaged[item.id] = leanStage(item);
+  }
+  const batch = buildAnswerBatch(items, batchStaged);
+  assert.deepEqual(batch, [{ id: "ny-normal", choice: "lean" }]);
+
+  // Explicit click on Yes (alt:0) or No (alt:1) ships that exact choice.
+  const explicitYes = buildAnswerBatch([guiNew], { [guiNew.id]: { choice: "alt:0" } });
+  assert.deepEqual(explicitYes, [{ id: "ny-gui-new", choice: "alt:0" }]);
+  const explicitNo = buildAnswerBatch([guiNew], { [guiNew.id]: { choice: "alt:1" } });
+  assert.deepEqual(explicitNo, [{ id: "ny-gui-new", choice: "alt:1" }]);
+});
+
+test("W1-2 idea-3716: final-mock stopped-agents fold starts collapsed by default", () => {
+  assert.match(ddSrc, /const \[mockStoppedOpen, setMockStoppedOpen\] = useState\(false\);/);
 });
 
 test("L3 idea-1160: sent details are held in lastSent, not cleared by edits, and a quiet 'Last sent' toggle shows after editing", () => {
