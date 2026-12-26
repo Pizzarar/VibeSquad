@@ -4978,7 +4978,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         // cwd is a request field here, confined like the media reads before any filesystem mutation.
         return handleDarkroomMutation(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/darkroom/apply":
-        return handleDarkroomApply(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
+        // Linked worktrees may target only attached project roots as their main repo (never arbitrary runner cwds from navRoots).
+        return handleDarkroomApply(req, res, navRoots(rootDir, opts), sendJson, readBody, owner, {
+          mainRepoRoots: allowedAttachRoots(rootDir, opts).filter((r) => !isUnsafeRoot(r)),
+        });
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);

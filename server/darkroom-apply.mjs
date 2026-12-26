@@ -844,6 +844,7 @@ function sanitizeCommitMessage(raw, targetPath) {
 export async function applyDarkroomAsset({
   cwd,
   roots,
+  mainRepoRoots = roots,
   project,
   source,
   path: sourcePath,
@@ -863,7 +864,7 @@ export async function applyDarkroomAsset({
   const newDimensions = parseImageDimensions(bytes, targetExt);
 
   const safeGit = makeSafeGit(git, gitTimeoutMs, env);
-  const repoInfo = await resolveAndVerifyRepo(safeGit, cwd, roots);
+  const repoInfo = await resolveAndVerifyRepo(safeGit, cwd, mainRepoRoots);
   const { repoRoot } = repoInfo;
   const pinnedGit = pinSafeGit(safeGit, repoInfo);
   assertSupportedGitVersion(pinnedGit, repoRoot);
@@ -1054,6 +1055,7 @@ export async function handleDarkroomApply(req, res, roots, sendJson, readBody, o
     const result = await applyDarkroomAsset({
       cwd: c.cwd,
       roots,
+      mainRepoRoots: opts.mainRepoRoots ?? roots,
       project: body?.project,
       source: body?.source,
       path: body?.path,
