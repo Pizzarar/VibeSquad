@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { closeSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join, posix } from "node:path";
+import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import {
   darkroomHome, openFile, recordGeneratedPromotion, resetDarkroomCache, safeMedia, safeProject, sourceRoot,
 } from "./darkroom-assets.mjs";
@@ -42,8 +42,12 @@ const SAFE_GIT_ENV = Object.freeze({
   GIT_ASKPASS: "",
   SSH_ASKPASS: "",
   GCM_INTERACTIVE: "never",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_NO_REPLACE_OBJECTS: "1",
   LC_ALL: "C",
 });
+
+const MIN_GIT_VERSION = [2, 40];
 
 function buildSafeGitEnv(sourceEnv = process.env, extraEnv = {}) {
   const out = {};
@@ -289,6 +293,8 @@ function makeSafeGit(git, defaultTimeoutMs, sourceEnv) {
     "-c", "credential.helper=",
     "-c", "core.autocrlf=false",
     "-c", "core.fsmonitor=false",
+    "-c", "core.sshCommand=",
+    "-c", "protocol.allow=never",
   ];
   return (args, cwd, opts = {}) =>
     git([...prefixArgs, ...args], cwd, {
@@ -321,6 +327,203 @@ function parseLsTreeZ(out) {
   return entries;
 }
 
+function isMissingObjectError(error) {
+  const msg = String(error?.stderr ?? error?.message ?? "");
+  return /missing (blob|tree|commit|object)|bad (tree |commit |blob )?object|could not read [0-9a-f]{40,}|unable to read (tree|blob|object)|promisor|lazy fetch|not a valid object name/i.test(msg);
+}
+
+function isRefClashError(error) {
+  const msg = String(error?.stderr ?? error?.message ?? "");
+  return /cannot lock ref|cannot create 'refs\/|'refs\/[^']+' exists|file exists|directory not empty/i.test(msg);
+}
+
+function assertSupportedGitVersion(safeGit, repoRoot) {
+  let out = "";
+  try {
+    out = safeGit(["--version"], repoRoot);
+  } catch {
+    throw new ApplyError(500, "git is too old or unavailable: Git 2.40 or newer is required");
+  }
+  const m = /git version (\d+)\.(\d+)/i.exec(String(out ?? ""));
+  if (!m) {
+    throw new ApplyError(500, "git is too old or unavailable: Git 2.40 or newer is required");
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  if (major < MIN_GIT_VERSION[0] || (major === MIN_GIT_VERSION[0] && minor < MIN_GIT_VERSION[1])) {
+    throw new ApplyError(500, `git is too old (${major}.${minor}): Git 2.40 or newer is required`);
+  }
+}
+
+function assertNoGitRedirections(gitDirReal, commonDirReal) {
+  const dirs = gitDirReal === commonDirReal ? [commonDirReal] : [commonDirReal, gitDirReal];
+  for (const dir of dirs) {
+    const objectsPath = join(dir, "objects");
+    const objSt = lstatSync(objectsPath, { throwIfNoEntry: false });
+    if (objSt) {
+      if (objSt.isSymbolicLink() || !objSt.isDirectory() || realpathSync(objectsPath) !== objectsPath) {
+        throw new ApplyError(403, "Repository objects directory escapes the repository");
+      }
+      const objInfoPath = join(objectsPath, "info");
+      const objInfoSt = lstatSync(objInfoPath, { throwIfNoEntry: false });
+      if (objInfoSt) {
+        if (objInfoSt.isSymbolicLink() || !objInfoSt.isDirectory() || realpathSync(objInfoPath) !== objInfoPath) {
+          throw new ApplyError(403, "Repository objects/info directory escapes the repository");
+        }
+        if (
+          lstatSync(join(objInfoPath, "alternates"), { throwIfNoEntry: false }) ||
+          lstatSync(join(objInfoPath, "http-alternates"), { throwIfNoEntry: false })
+        ) {
+          throw new ApplyError(403, "Repository object alternates are not allowed");
+        }
+      }
+    }
+    const infoSt = lstatSync(join(dir, "info"), { throwIfNoEntry: false });
+    if (infoSt?.isSymbolicLink()) {
+      throw new ApplyError(403, "Repository info directory is not allowed");
+    }
+    if (lstatSync(join(dir, "info", "grafts"), { throwIfNoEntry: false })) {
+      throw new ApplyError(403, "Repository grafts file is not allowed");
+    }
+    const shallowSt = lstatSync(join(dir, "shallow"), { throwIfNoEntry: false });
+    if (shallowSt?.isSymbolicLink()) {
+      throw new ApplyError(403, "Repository shallow file symlink is not allowed");
+    }
+    const refsSt = lstatSync(join(dir, "refs"), { throwIfNoEntry: false });
+    if (refsSt?.isSymbolicLink()) {
+      throw new ApplyError(403, "Repository refs directory is not allowed");
+    }
+  }
+}
+
+async function resolveAndVerifyRepo(safeGit, cwd, roots) {
+  const repoRoot = realpathSync(cwd);
+  const expectedDotGit = join(repoRoot, ".git");
+  const dotGitStat = lstatSync(expectedDotGit, { throwIfNoEntry: false });
+  if (!dotGitStat) {
+    throw new ApplyError(400, "Project directory is not a git repository");
+  }
+  if (dotGitStat.isSymbolicLink()) {
+    throw new ApplyError(403, "Symlinked .git entries are not allowed");
+  }
+
+  let revOut;
+  try {
+    revOut = safeGit(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], repoRoot);
+  } catch {
+    throw new ApplyError(400, "Project directory is not a git repository");
+  }
+  const lines = String(revOut ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 3) {
+    throw new ApplyError(400, "Project directory is not a git repository");
+  }
+  const [toplevelRaw, absGitDirRaw, commonDirRaw] = lines;
+  let toplevelReal;
+  let gitDirReal;
+  let commonDirReal;
+  try {
+    toplevelReal = realpathSync(toplevelRaw);
+    gitDirReal = realpathSync(resolve(repoRoot, absGitDirRaw));
+    commonDirReal = realpathSync(resolve(repoRoot, commonDirRaw));
+  } catch {
+    throw new ApplyError(403, "Repository git directory is inaccessible");
+  }
+  if (toplevelReal !== repoRoot) {
+    throw new ApplyError(400, "cwd must be the root of a git repository");
+  }
+
+  if (dotGitStat.isDirectory()) {
+    if (realpathSync(expectedDotGit) !== expectedDotGit) {
+      throw new ApplyError(403, "Repository .git directory escapes project folder");
+    }
+    if (gitDirReal !== expectedDotGit || commonDirReal !== expectedDotGit) {
+      throw new ApplyError(403, "Repository git directory redirects outside project folder");
+    }
+    if (lstatSync(join(gitDirReal, "commondir"), { throwIfNoEntry: false })) {
+      throw new ApplyError(403, "Repository commondir redirection is not allowed");
+    }
+    assertNoGitRedirections(gitDirReal, commonDirReal);
+    return repoRoot;
+  }
+
+  if (!dotGitStat.isFile()) {
+    throw new ApplyError(403, "Unsupported .git entry type");
+  }
+
+  const dotGitText = readFileSync(expectedDotGit, "utf8").trim();
+  const gitdirMatch = /^gitdir:\s*([^\r\n]+)$/.exec(dotGitText);
+  if (!gitdirMatch) {
+    throw new ApplyError(403, "Invalid .git file");
+  }
+  let pointerTargetReal;
+  try {
+    pointerTargetReal = realpathSync(resolve(repoRoot, gitdirMatch[1]));
+  } catch {
+    throw new ApplyError(403, "Linked worktree gitdir is inaccessible");
+  }
+  if (pointerTargetReal !== gitDirReal) {
+    throw new ApplyError(403, "Linked worktree gitdir mismatch");
+  }
+  const worktreesDir = join(commonDirReal, "worktrees");
+  const worktreesDirSt = lstatSync(worktreesDir, { throwIfNoEntry: false });
+  if (!worktreesDirSt || worktreesDirSt.isSymbolicLink() || !worktreesDirSt.isDirectory()) {
+    throw new ApplyError(403, "Git file does not point to a valid linked worktree");
+  }
+  if (gitDirReal === commonDirReal || dirname(gitDirReal) !== worktreesDir) {
+    throw new ApplyError(403, "Git file does not point to a valid linked worktree");
+  }
+  const commonDirFile = join(gitDirReal, "commondir");
+  const commonDirFileStat = lstatSync(commonDirFile, { throwIfNoEntry: false });
+  if (!commonDirFileStat || commonDirFileStat.isSymbolicLink() || !commonDirFileStat.isFile()) {
+    throw new ApplyError(403, "Linked worktree commondir is invalid");
+  }
+  let resolvedCommonFromFile;
+  try {
+    resolvedCommonFromFile = realpathSync(resolve(gitDirReal, readFileSync(commonDirFile, "utf8").trim()));
+  } catch {
+    throw new ApplyError(403, "Linked worktree commondir is inaccessible");
+  }
+  if (resolvedCommonFromFile !== commonDirReal) {
+    throw new ApplyError(403, "Linked worktree commondir mismatch");
+  }
+
+  const backPointerFile = join(gitDirReal, "gitdir");
+  const backPointerStat = lstatSync(backPointerFile, { throwIfNoEntry: false });
+  if (!backPointerStat || backPointerStat.isSymbolicLink() || !backPointerStat.isFile()) {
+    throw new ApplyError(403, "Linked worktree entry is missing a valid gitdir back-pointer");
+  }
+  let backPointerReal;
+  try {
+    backPointerReal = realpathSync(resolve(gitDirReal, readFileSync(backPointerFile, "utf8").trim()));
+  } catch {
+    throw new ApplyError(403, "Linked worktree back-pointer is inaccessible");
+  }
+  if (backPointerReal !== expectedDotGit) {
+    throw new ApplyError(403, "Linked worktree back-pointer does not match this folder");
+  }
+
+  const mainRepoRoot = basename(commonDirReal).toLowerCase() === ".git"
+    ? dirname(commonDirReal)
+    : commonDirReal;
+  if (!roots) {
+    throw new ApplyError(403, "Linked worktree main repository is not an allowed project root");
+  }
+  const mainConfined = await confineReq(mainRepoRoot, roots);
+  if (mainConfined.error) {
+    throw new ApplyError(403, "Linked worktree main repository is not an allowed project root");
+  }
+  if (basename(commonDirReal).toLowerCase() === ".git") {
+    const mainDotGit = join(mainConfined.cwd, ".git");
+    const mainDotGitStat = lstatSync(mainDotGit, { throwIfNoEntry: false });
+    if (!mainDotGitStat || mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory() || realpathSync(mainDotGit) !== commonDirReal) {
+      throw new ApplyError(403, "Linked worktree main repository .git directory is invalid");
+    }
+  }
+
+  assertNoGitRedirections(gitDirReal, commonDirReal);
+  return repoRoot;
+}
+
 /**
  * Inspect the git tree at baseCommit along targetPath to reject submodules,
  * symlinks, file/dir type conflicts, and case-only collisions, and capture
@@ -336,7 +539,15 @@ function preflightGitTree(safeGit, repoRoot, baseCommit, segments) {
     const lsArgs = dirPrefix
       ? ["ls-tree", "-z", baseCommit, "--", `${dirPrefix}/`]
       : ["ls-tree", "-z", baseCommit];
-    const out = safeGit(lsArgs, repoRoot);
+    let out;
+    try {
+      out = safeGit(lsArgs, repoRoot);
+    } catch (error) {
+      if (isMissingObjectError(error)) {
+        throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
+      }
+      throw error;
+    }
     const entries = parseLsTreeZ(out);
     let exact = null;
     for (const entry of entries) {
@@ -380,7 +591,19 @@ function preflightGitTree(safeGit, repoRoot, baseCommit, segments) {
  * the repository expects filtered/pointer content.
  */
 function assertNoGitFilter(safeGit, repoRoot, baseCommit, targetPath) {
-  const out = safeGit(["check-attr", "-z", `--source=${baseCommit}`, "filter", "--", targetPath], repoRoot);
+  let out;
+  try {
+    out = safeGit(["check-attr", "-z", `--source=${baseCommit}`, "filter", "--", targetPath], repoRoot);
+  } catch (error) {
+    const msg = String(error?.stderr ?? error?.message ?? "");
+    if (/unknown option.*source|usage:\s*git check-attr/i.test(msg)) {
+      throw new ApplyError(500, "git is too old: Git 2.40 or newer is required");
+    }
+    if (isMissingObjectError(error)) {
+      throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
+    }
+    throw error;
+  }
   const parts = out.split("\0");
   const value = parts[2];
   if (value && value !== "unspecified" && value !== "unset") {
@@ -484,6 +707,7 @@ function sanitizeCommitMessage(raw, targetPath) {
 
 export async function applyDarkroomAsset({
   cwd,
+  roots,
   project,
   source,
   path: sourcePath,
@@ -502,21 +726,16 @@ export async function applyDarkroomAsset({
   const newDimensions = parseImageDimensions(bytes, targetExt);
 
   const safeGit = makeSafeGit(git, gitTimeoutMs, env);
-
-  let toplevel;
-  try {
-    toplevel = safeGit(["rev-parse", "--show-toplevel"], cwd);
-  } catch {
-    throw new ApplyError(400, "Project directory is not a git repository");
-  }
-  const repoRoot = realpathSync(cwd);
-  if (!toplevel || realpathSync(toplevel) !== repoRoot) {
-    throw new ApplyError(400, "cwd must be the root of a git repository");
-  }
+  const repoRoot = await resolveAndVerifyRepo(safeGit, cwd, roots);
+  assertSupportedGitVersion(safeGit, repoRoot);
 
   const base = resolveWorktreeBase(repoRoot, { git: safeGit, fetch: false });
   const baseCommit = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `${base.baseRef}^{commit}`], repoRoot)?.trim();
   if (!baseCommit) {
+    const rawBase = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", base.baseRef], repoRoot)?.trim();
+    if (rawBase) {
+      throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
+    }
     throw new ApplyError(400, "Repository has no commits on its default branch");
   }
 
@@ -527,7 +746,10 @@ export async function applyDarkroomAsset({
   let baseBlob = null;
   if (existsAtBase && baseBlobSha) {
     baseBlob = tryGit(safeGit, ["cat-file", "blob", baseBlobSha], repoRoot, { buffer: true });
-    if (baseBlob && sha256Hex(baseBlob) === sourceSha) {
+    if (!baseBlob) {
+      throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
+    }
+    if (sha256Hex(baseBlob) === sourceSha) {
       throw new ApplyError(409, "Target already has identical bytes on the default branch");
     }
   }
@@ -548,12 +770,12 @@ export async function applyDarkroomAsset({
   const branch = makeApplyBranch(targetPath, baseCommit, sourceSha);
   const lockKey = `${repoRoot}\0${branch}`;
 
-  const finishResult = (commit, alreadyApplied) => {
+  const finishResult = async (commit, alreadyApplied) => {
     let manifestUpdated = false;
     let manifestWarning;
     if (source === "generated") {
       try {
-        ({ manifestUpdated } = recordGeneratedPromotion(home, project, sourcePath, {
+        ({ manifestUpdated } = await recordGeneratedPromotion(home, project, sourcePath, {
           targetPath,
           branch,
           commit,
@@ -583,9 +805,18 @@ export async function applyDarkroomAsset({
     const existingTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
     if (existingTip) {
       if (isExactAppliedCommit(safeGit, repoRoot, existingTip, baseCommit, targetPath, sourceSha, baseMode)) {
-        return finishResult(existingTip, true);
+        return await finishResult(existingTip, true);
       }
       throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
+    }
+
+    // Refuse cleanly if a parent ref name already exists as a branch (e.g. refs/heads/art).
+    const branchParts = branch.split("/");
+    for (let i = 1; i < branchParts.length; i++) {
+      const prefixBranch = branchParts.slice(0, i).join("/");
+      if (tryGit(safeGit, ["show-ref", "--verify", "--quiet", `refs/heads/${prefixBranch}`], repoRoot) !== null) {
+        throw new ApplyError(409, `Cannot create branch '${branch}' because branch '${prefixBranch}' already exists`);
+      }
     }
 
     // Build the commit purely with git plumbing + a private temporary index.
@@ -623,21 +854,27 @@ export async function applyDarkroomAsset({
         const racedTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
         if (racedTip) {
           if (isExactAppliedCommit(safeGit, repoRoot, racedTip, baseCommit, targetPath, sourceSha, baseMode)) {
-            return finishResult(racedTip, true);
+            return await finishResult(racedTip, true);
           }
           throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
+        }
+        if (isRefClashError(refError)) {
+          throw new ApplyError(409, `Cannot create branch '${branch}' because a conflicting git ref already exists`);
         }
         throw refError;
       }
     } catch (error) {
       if (error instanceof ApplyError) throw error;
       if (error?.code === "ETIMEDOUT") throw new ApplyError(504, "Git operation timed out");
+      if (isMissingObjectError(error)) {
+        throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
+      }
       throw new ApplyError(500, "Failed to apply picture to branch");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
 
-    return finishResult(commit, false);
+    return await finishResult(commit, false);
   };
 
   const existing = inflight.get(lockKey);
@@ -660,6 +897,7 @@ export async function handleDarkroomApply(req, res, roots, sendJson, readBody, o
     if (c.error) return fail(c.status ?? 400, c.error);
     const result = await applyDarkroomAsset({
       cwd: c.cwd,
+      roots,
       project: body?.project,
       source: body?.source,
       path: body?.path,

@@ -386,3 +386,32 @@ test("a manifest too large to save after pruning leaves the entire batch intact"
   assert.deepEqual(readFileSync(draft), bytes);
   assert.equal(json(manifest).entries[0].pruned, undefined);
 });
+
+test("prune and pin respect unit manifest lock and fail fast on symlink locks", async (t) => {
+  const { generated, post } = await mutationFixture(t);
+  const target = put(join(generated, take.path));
+  const manifest = put(join(generated, "lane/unit/manifest.json"), JSON.stringify({ entries: [{ file: "r1/a.png" }] }));
+  const lockPath = join(generated, "lane/unit/.manifest.lock");
+
+  // Symlink lock fails fast on prune and leaves target + manifest untouched.
+  const other = put(join(generated, "keep.txt"), "safe");
+  symlinkSync(other, lockPath);
+  const start = Date.now();
+  assert.equal((await post("prune", { items: [take] })).status, 400);
+  assert.ok(Date.now() - start < 1000);
+  assert.equal(existsSync(target), true);
+  assert.equal(readFileSync(other, "utf8"), "safe");
+  rmSync(lockPath);
+
+  // Holding the lock delays prune until released, then prune succeeds cleanly.
+  put(lockPath, "4242\n");
+  const prunePromise = post("prune", { items: [take] });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(existsSync(target), true, "prune must wait for .manifest.lock");
+  assert.equal(json(manifest).entries[0].pruned, undefined);
+  rmSync(lockPath);
+  const res = await prunePromise;
+  assert.equal(res.status, 200);
+  assert.equal(existsSync(target), false);
+  assert.equal(json(manifest).entries[0].pruned, true);
+});

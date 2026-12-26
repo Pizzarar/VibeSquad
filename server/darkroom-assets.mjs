@@ -322,48 +322,73 @@ function commitJson({ tmp, target }) {
 
 const MANIFEST_LOCK_STALE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 5_000;
-const manifestLockWaitBuf = new Int32Array(new SharedArrayBuffer(4));
+const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function withUnitManifestLock(root, dir, fn) {
+async function withUnitManifestLock(root, dir, fn) {
   if (!confinedStat(root, dir)?.isDirectory()) {
     throw new Error("Unit directory is inaccessible");
   }
   const lockPath = join(root, dir, ".manifest.lock");
   const deadline = Date.now() + MANIFEST_LOCK_WAIT_MS;
-  let acquired = false;
-  while (!acquired) {
+  let held = null;
+  while (!held) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
-      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
-      acquired = true;
+      try {
+        writeFileSync(fd, `${process.pid}\n`);
+        held = fstatSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
+      let st;
       try {
-        const st = lstatSync(lockPath);
-        if (!st.isSymbolicLink() && Date.now() - st.mtimeMs > MANIFEST_LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
+        st = lstatSync(lockPath);
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") continue;
+        throw statErr;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error("Unit manifest lock path is a symlink");
+      }
+      if (!st.isFile()) {
+        throw new Error("Unit manifest lock path is invalid");
+      }
+      if (Date.now() - st.mtimeMs > MANIFEST_LOCK_STALE_MS) {
+        try { unlinkSync(lockPath); } catch (unlinkErr) {
+          if (unlinkErr?.code !== "ENOENT") throw unlinkErr;
         }
-      } catch {
         continue;
       }
       if (Date.now() >= deadline) {
         throw new Error("Timed out waiting for unit manifest lock");
       }
-      Atomics.wait(manifestLockWaitBuf, 0, 0, 15);
+      await waitMs(15);
     }
   }
   try {
-    return fn();
+    return await fn();
   } finally {
-    discardTemp(lockPath);
+    try {
+      const cur = lstatSync(lockPath);
+      if (cur.isFile() && cur.ino === held.ino && cur.dev === held.dev) unlinkSync(lockPath);
+    } catch { /* already gone */ }
   }
+}
+
+async function withUnitManifestLocks(unitTargets, fn) {
+  const ordered = [...unitTargets].sort((a, b) => a.key.localeCompare(b.key));
+  const acquire = (idx) => idx >= ordered.length
+    ? fn()
+    : withUnitManifestLock(ordered[idx].root, ordered[idx].dir, () => acquire(idx + 1));
+  return acquire(0);
 }
 
 /**
  * Confined, lock-serialized write of a promotion record into a generated unit's manifest.json.
  */
-export function recordGeneratedPromotion(home, project, sourcePath, { targetPath, branch, commit }) {
+export async function recordGeneratedPromotion(home, project, sourcePath, { targetPath, branch, commit }) {
   if (!safeProject(project) || !safeMedia(sourcePath)) {
     throw new Error("Invalid generated promotion path");
   }
@@ -404,23 +429,26 @@ export function recordGeneratedPromotion(home, project, sourcePath, { targetPath
 
 const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED"]);
 
-function updateAsset(home, cwd, action, { project, source, path, pinned, verdict }) {
+async function updateAsset(home, cwd, action, { project, source, path, pinned, verdict }) {
   if (action === "pin") requireValid(source === "generated" && typeof pinned === "boolean");
   else requireValid(action === "status" && verdictValues.has(verdict));
   requireValid(["project", "scratch", "generated"].includes(source));
   const root = source === "project" ? cwd : mutationRoot(home, source, project);
-  const stat = mediaStat(root, path);
   if (source === "generated") {
     const [lane, unit, ...file] = path.split("/");
     requireValid(file.length);
     const dir = lane + "/" + unit;
-    const manifest = manifestFor(root, dir);
-    const entry = manifest?.entries.get(file.join("/"));
-    requireValid(entry && (stat || entry.pruned === true));
-    if (action === "pin") entry.pinned = pinned;
-    else entry.verdict = verdict;
-    commitJson(stageJson(root, dir + "/manifest.json", manifest.data));
+    await withUnitManifestLock(root, dir, () => {
+      const stat = mediaStat(root, path);
+      const manifest = manifestFor(root, dir);
+      const entry = manifest?.entries.get(file.join("/"));
+      requireValid(entry && (stat || entry.pruned === true));
+      if (action === "pin") entry.pinned = pinned;
+      else entry.verdict = verdict;
+      commitJson(stageJson(root, dir + "/manifest.json", manifest.data));
+    });
   } else {
+    const stat = mediaStat(root, path);
     requireValid(stat);
     const stateRoot = mutationRoot(home, "generated", project, true);
     const state = readVerdicts(stateRoot);
@@ -430,51 +458,68 @@ function updateAsset(home, cwd, action, { project, source, path, pinned, verdict
   return { ok: true };
 }
 
-function pruneAssets(home, { project, items }) {
+async function pruneAssets(home, { project, items }) {
   requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_ITEMS);
-  const files = new Map();
-  const units = new Map();
-  const budget = { remaining: MANIFEST_BUDGET };
-  // Preflight the entire batch, sharing one parsed manifest per unit.
+  const prepared = [];
+  const lockMap = new Map();
   for (const { source, path } of items) {
     requireValid(source === "generated" || source === "scratch");
     const root = mutationRoot(home, source, project);
     requireValid(!lstatSync(join(root, ".git"), { throwIfNoEntry: false }));
-    const stat = mediaStat(root, path, true);
-    if (stat) files.set(join(root, path), { root, path, stat });
-    if (source !== "generated") continue;
-    const [lane, unit, ...file] = path.split("/");
-    if (!file.length) continue;
-    const dir = lane + "/" + unit;
-    if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget) });
-    const record = units.get(dir);
-    const entry = record.manifest?.entries.get(file.join("/"));
-    requireValid(entry?.pinned !== true);
-    if (entry && entry.pruned !== true) {
-      entry.pruned = true;
-      record.changed = true;
+    requireValid(safeMedia(path));
+    if (source === "generated") {
+      const [lane, unit, ...file] = path.split("/");
+      if (file.length) {
+        const dir = lane + "/" + unit;
+        const key = `${root}\0${dir}`;
+        if (!lockMap.has(key)) lockMap.set(key, { key, root, dir });
+      }
     }
+    prepared.push({ source, root, path });
   }
 
-  // Stage all metadata before unlinking so size, permission or disk-space
-  // failures during writes leave every original file in place.
-  const staged = [];
-  let reclaimedBytes = 0;
-  try {
-    for (const [dir, { root, manifest, changed }] of units) {
-      if (changed) staged.push(stageJson(root, dir + "/manifest.json", manifest.data));
+  return withUnitManifestLocks(lockMap.values(), () => {
+    const files = new Map();
+    const units = new Map();
+    const budget = { remaining: MANIFEST_BUDGET };
+    // Preflight the entire batch under unit manifest locks, sharing one parsed manifest per unit.
+    for (const { source, root, path } of prepared) {
+      const stat = mediaStat(root, path, true);
+      if (stat) files.set(join(root, path), { root, path, stat });
+      if (source !== "generated") continue;
+      const [lane, unit, ...file] = path.split("/");
+      if (!file.length) continue;
+      const dir = lane + "/" + unit;
+      if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget) });
+      const record = units.get(dir);
+      const entry = record.manifest?.entries.get(file.join("/"));
+      requireValid(entry?.pinned !== true);
+      if (entry && entry.pruned !== true) {
+        entry.pruned = true;
+        record.changed = true;
+      }
     }
-    for (const { root, path, stat } of files.values()) {
-      const current = mediaStat(root, path, true);
-      requireValid(current && current.ino === stat.ino && current.dev === stat.dev);
-      unlinkSync(join(root, path));
-      reclaimedBytes += current.size;
+
+    // Stage all metadata before unlinking so size, permission or disk-space
+    // failures during writes leave every original file in place.
+    const staged = [];
+    let reclaimedBytes = 0;
+    try {
+      for (const [dir, { root, manifest, changed }] of units) {
+        if (changed) staged.push(stageJson(root, dir + "/manifest.json", manifest.data));
+      }
+      for (const { root, path, stat } of files.values()) {
+        const current = mediaStat(root, path, true);
+        requireValid(current && current.ino === stat.ino && current.dev === stat.dev);
+        unlinkSync(join(root, path));
+        reclaimedBytes += current.size;
+      }
+      while (staged.length) commitJson(staged.pop());
+    } finally {
+      for (const { tmp } of staged) discardTemp(tmp);
     }
-    while (staged.length) commitJson(staged.pop());
-  } finally {
-    for (const { tmp } of staged) discardTemp(tmp);
-  }
-  return { ok: true, prunedCount: files.size, reclaimedBytes };
+    return { ok: true, prunedCount: files.size, reclaimedBytes };
+  });
 }
 
 export async function handleDarkroomMutation(req, res, roots, sendJson, readBody, owner) {
@@ -488,8 +533,8 @@ export async function handleDarkroomMutation(req, res, roots, sendJson, readBody
     if (c.error) return fail(c.status ?? 400, c.error);
     const action = new URL(req.url, "http://x").pathname.split("/").at(-1);
     const home = darkroomHome();
-    // Keep read-modify-rename synchronous so concurrent requests cannot lose edits.
-    const result = action === "prune" ? pruneAssets(home, body) : updateAsset(home, c.cwd, action, body);
+    // Generated manifest edits are serialized via per-unit .manifest.lock.
+    const result = action === "prune" ? await pruneAssets(home, body) : await updateAsset(home, c.cwd, action, body);
     return sendJson(res, 200, result);
   } catch (error) {
     return fail(error.status === 413 ? 413 : 400, "Invalid Darkroom request or inaccessible asset");

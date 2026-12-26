@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -887,4 +887,422 @@ test("L2: darkroom-assets does not export generic write or unlink helpers", () =
   assert.equal("discardTemp" in darkroomAssets, false);
   assert.equal("stageJson" in darkroomAssets, false);
   assert.equal("commitJson" in darkroomAssets, false);
+});
+
+test("H1: rejects git-file redirect, forged linked worktree outside roots, symlink .git, commondir, and alternates without touching other repo", async (t) => {
+  const workDir = mkdtempSync(join(temp, "h1-redirect-"));
+  const { repoDir: victimRepo } = createRepoWithOrigin(join(workDir, "victim"));
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(16, 16, 91);
+  put(join(home, "generated", project, "art/u1/r1/r.png"), png);
+
+  const victimRefsBefore = gitRun(["for-each-ref"], victimRepo);
+  const victimObjsBefore = gitRun(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"], victimRepo);
+
+  const makeApiPost = async (roots) => {
+    const sendJson = (res, status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const readBody = (req) => new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch (e) { reject(e); } });
+      req.on("error", reject);
+    });
+    return serve(t, (req, res) =>
+      handleDarkroomApply(req, res, roots, sendJson, readBody, true, { vibesquadHome: home, env: { ...process.env, VIBESQUAD_HOME: home } }),
+    );
+  };
+
+  // 1) Plain .git file pointing directly at victimRepo/.git
+  const directDir = mkdtempSync(join(workDir, "direct-"));
+  put(join(directDir, ".git"), `gitdir: ${join(victimRepo, ".git")}\n`);
+  const postDirect = await makeApiPost([directDir]);
+  const resDirect = await postDirect("apply", {
+    method: "POST",
+    body: JSON.stringify({ cwd: directDir, project, source: "generated", path: "art/u1/r1/r.png", targetPath: "art/r.png" }),
+  });
+  assert.equal(resDirect.status, 403);
+
+  // 2) Symlinked .git directory pointing at victimRepo/.git
+  const symDir = mkdtempSync(join(workDir, "sym-"));
+  symlinkSync(join(victimRepo, ".git"), join(symDir, ".git"), "dir");
+  const postSym = await makeApiPost([symDir]);
+  const resSym = await postSym("apply", {
+    method: "POST",
+    body: JSON.stringify({ cwd: symDir, project, source: "generated", path: "art/u1/r1/r.png", targetPath: "art/r.png" }),
+  });
+  assert.equal(resSym.status, 403);
+
+  // 3) Genuine linked worktree of victimRepo, but victimRepo is NOT in roots (other repo listing it is not enough)
+  const foreignWt = join(workDir, "foreign-wt");
+  gitRun(["worktree", "add", "-b", "foreign-branch", foreignWt, "HEAD"], victimRepo);
+  const victimRefsAfterWt = gitRun(["for-each-ref"], victimRepo);
+  const victimObjsAfterWt = gitRun(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"], victimRepo);
+  const postForeignWt = await makeApiPost([foreignWt]);
+  const resForeignWt = await postForeignWt("apply", {
+    method: "POST",
+    body: JSON.stringify({ cwd: foreignWt, project, source: "generated", path: "art/u1/r1/r.png", targetPath: "art/r.png" }),
+  });
+  assert.equal(resForeignWt.status, 403);
+
+  // Also direct call without roots fails closed on a linked worktree.
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: foreignWt,
+        project,
+        source: "generated",
+        path: "art/u1/r1/r.png",
+        targetPath: "art/r.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403,
+  );
+
+  // 4) .git directory with commondir pointing at victimRepo/.git
+  const commonDirCase = createRepoWithOrigin(join(workDir, "common-")).repoDir;
+  put(join(commonDirCase, ".git/commondir"), `${join(victimRepo, ".git")}\n`);
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: commonDirCase,
+        project,
+        source: "generated",
+        path: "art/u1/r1/r.png",
+        targetPath: "art/r.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403,
+  );
+
+  // 5) .git directory with objects/info/alternates pointing at victimRepo/.git/objects
+  const altCase = createRepoWithOrigin(join(workDir, "alt-")).repoDir;
+  put(join(altCase, ".git/objects/info/alternates"), `${join(victimRepo, ".git/objects")}\n`);
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: altCase,
+        project,
+        source: "generated",
+        path: "art/u1/r1/r.png",
+        targetPath: "art/r.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403,
+  );
+
+  // Victim repo's refs and objects are completely untouched across all attempts.
+  assert.equal(gitRun(["for-each-ref"], victimRepo), victimRefsAfterWt);
+  assert.equal(
+    gitRun(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"], victimRepo),
+    victimObjsAfterWt,
+  );
+  assert.equal(victimObjsAfterWt, victimObjsBefore);
+  assert.equal(victimRefsBefore.includes("art/"), false);
+  assert.equal(victimRefsAfterWt.includes("art/"), false);
+});
+
+test("H1: genuine linked worktree whose main repo is in roots succeeds cleanly", async (t) => {
+  const workDir = mkdtempSync(join(temp, "h1-valid-wt-"));
+  const { repoDir: mainRepo } = createRepoWithOrigin(workDir);
+  const wtDir = join(workDir, "linked-wt");
+  gitRun(["worktree", "add", "-b", "feature-wt", wtDir, "HEAD"], mainRepo);
+  put(join(wtDir, "uncommitted.txt"), "keep\n");
+
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(24, 24, 92);
+  put(join(home, "generated", project, "art/u1/r1/wt.png"), png);
+
+  const sendJson = (res, status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch (e) { reject(e); } });
+    req.on("error", reject);
+  });
+  const post = await serve(t, (req, res) =>
+    handleDarkroomApply(req, res, [mainRepo, wtDir], sendJson, readBody, true, { vibesquadHome: home, env: { ...process.env, VIBESQUAD_HOME: home } }),
+  );
+
+  const res = await post("apply", {
+    method: "POST",
+    body: JSON.stringify({ cwd: wtDir, project, source: "generated", path: "art/u1/r1/wt.png", targetPath: "art/wt.png" }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  const committedBytes = execFileSync("git", ["show", `${body.commit}:art/wt.png`], { cwd: mainRepo });
+  assert.deepEqual(committedBytes, png);
+  assert.equal(existsSync(join(wtDir, "uncommitted.txt")), true);
+  assert.equal(gitRun(["branch", "--show-current"], wtDir), "feature-wt");
+});
+
+test("H2: missing object with promisor remote and core.sshCommand marker refuses without invoking ssh or network", async () => {
+  const workDir = mkdtempSync(join(temp, "h2-promisor-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const pngOld = makePng(16, 16, 93);
+  put(join(repoDir, "art/missing.png"), pngOld);
+  gitRun(["add", "art/missing.png"], repoDir);
+  gitRun(["commit", "-m", "add picture to remove"], repoDir);
+  gitRun(["push", "origin", "main"], repoDir);
+
+  const blobSha = gitRun(["rev-parse", "origin/main:art/missing.png"], repoDir);
+  const sshMarker = join(workDir, "ssh-ran.marker");
+  const sshScript = put(join(workDir, "ssh-marker.sh"), `#!/bin/sh\necho ran > "${sshMarker}"\nexit 1\n`);
+  chmodSync(sshScript, 0o755);
+
+  // Configure a promisor remote and hostile core.sshCommand, then delete the loose blob object.
+  gitRun(["config", "extensions.partialClone", "origin"], repoDir);
+  gitRun(["config", "remote.origin.promisor", "true"], repoDir);
+  gitRun(["config", "remote.origin.partialclonefilter", "blob:none"], repoDir);
+  gitRun(["config", "remote.origin.url", "ssh://example.invalid/repo.git"], repoDir);
+  gitRun(["config", "core.sshCommand", sshScript], repoDir);
+  const looseObj = join(repoDir, ".git/objects", blobSha.slice(0, 2), blobSha.slice(2));
+  assert.equal(existsSync(looseObj), true);
+  unlinkSync(looseObj);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/new.png"), makePng(32, 32, 94));
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/new.png",
+        targetPath: "art/missing.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 409 && /missing/i.test(e.message),
+  );
+  assert.equal(existsSync(sshMarker), false, "core.sshCommand must never execute");
+});
+
+test("M1: replace refs are ignored and info/grafts is refused", async () => {
+  const workDir = mkdtempSync(join(temp, "m1-replace-grafts-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const origPng = makePng(16, 16, 95);
+  put(join(repoDir, "art/target.png"), origPng);
+  gitRun(["add", "art/target.png"], repoDir);
+  gitRun(["commit", "-m", "original"], repoDir);
+  gitRun(["push", "origin", "main"], repoDir);
+
+  const baseCommit = gitRun(["rev-parse", "origin/main"], repoDir);
+  const fakePng = makePng(32, 32, 96);
+  const fakeBlobSha = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: repoDir, input: fakePng, encoding: "utf8" }).trim();
+  const realBlobSha = gitRun(["rev-parse", `${baseCommit}:art/target.png`], repoDir);
+  // Replace the real blob with fakePng; with GIT_NO_REPLACE_OBJECTS=1, apply must see origPng (16x16), not fakePng (32x32).
+  gitRun(["replace", realBlobSha, fakeBlobSha], repoDir);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/new.png"), makePng(48, 48, 97));
+
+  const res = await applyDarkroomAsset({
+    cwd: repoDir,
+    project,
+    source: "generated",
+    path: "art/u1/r1/new.png",
+    targetPath: "art/target.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.summary.oldDimensions, { width: 16, height: 16 });
+  assert.equal(res.summary.oldBytes, origPng.length);
+
+  // Also test info/grafts is refused.
+  const graftRepo = createRepoWithOrigin(join(workDir, "graft-")).repoDir;
+  const graftCommit = gitRun(["rev-parse", "origin/main"], graftRepo);
+  put(join(graftRepo, ".git/info/grafts"), `${graftCommit}\n`);
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: graftRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/new.png",
+        targetPath: "art/target.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403 && /graft/i.test(e.message),
+  );
+});
+
+test("L2: ref name clash (refs/heads/art already exists) returns 409 and leaves existing ref untouched", async () => {
+  const workDir = mkdtempSync(join(temp, "l2-ref-clash-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const baseCommit = gitRun(["rev-parse", "origin/main"], repoDir);
+  gitRun(["branch", "art", baseCommit], repoDir);
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/clash.png"), makePng(16, 16, 98));
+
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/clash.png",
+        targetPath: "art/clash.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 409 && /art/.test(e.message) && /already exists|conflicting/i.test(e.message),
+  );
+  assert.equal(gitRun(["rev-parse", "refs/heads/art"], repoDir), baseCommit);
+});
+
+test("L3/M2: symlink lock fails fast, stale lock is reclaimed, async wait does not block event loop, and pin during apply keeps both", async () => {
+  const workDir = mkdtempSync(join(temp, "l3-locks-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(16, 16, 99);
+  const relPath = "art/lock-unit/r1/pic.png";
+  const unitDir = join(home, "generated", project, "art/lock-unit");
+  put(join(home, "generated", project, relPath), png);
+  const manifestFile = put(
+    join(unitDir, "manifest.json"),
+    JSON.stringify({ unit: "lock-unit", lane: "art", entries: [{ file: "r1/pic.png" }] }),
+  );
+  const lockPath = join(unitDir, ".manifest.lock");
+
+  // 1) Symlink lock fails fast without modifying symlink target.
+  const victimFile = put(join(workDir, "keep.txt"), "safe");
+  symlinkSync(victimFile, lockPath);
+  const symStart = Date.now();
+  await assert.rejects(
+    () => darkroomAssets.recordGeneratedPromotion(home, project, relPath, { targetPath: "art/pic.png", branch: "art/x", commit: "a".repeat(40) }),
+    /symlink/i,
+  );
+  assert.ok(Date.now() - symStart < 1000, "symlink lock must fail fast");
+  assert.equal(readFileSync(victimFile, "utf8"), "safe");
+  unlinkSync(lockPath);
+
+  // 2) Stale lock is reclaimed automatically.
+  put(lockPath, "999999\n");
+  const oldTime = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, oldTime, oldTime);
+  const staleRes = await darkroomAssets.recordGeneratedPromotion(home, project, relPath, {
+    targetPath: "art/stale.png",
+    branch: "art/stale-0000000000",
+    commit: "b".repeat(40),
+  });
+  assert.equal(staleRes.manifestUpdated, true);
+  assert.equal(existsSync(lockPath), false);
+
+  // 3) Async wait does not block the event loop: a timer can release a fresh lock held at start.
+  put(lockPath, "12345\n");
+  let timerFired = false;
+  setTimeout(() => {
+    timerFired = true;
+    unlinkSync(lockPath);
+  }, 40);
+  const waitStart = Date.now();
+  const waitRes = await darkroomAssets.recordGeneratedPromotion(home, project, relPath, {
+    targetPath: "art/async.png",
+    branch: "art/async-0000000000",
+    commit: "c".repeat(40),
+  });
+  assert.equal(timerFired, true, "event loop timer must fire while waiting for lock");
+  assert.equal(waitRes.manifestUpdated, true);
+  assert.ok(Date.now() - waitStart < 2000);
+
+  // 4) Pin during apply waits on the same lock and keeps BOTH pinned:true and promotedTo/Branch/Commit.
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  try {
+    const sendJson = (res, status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const readBody = (req) => new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch (e) { reject(e); } });
+      req.on("error", reject);
+    });
+    const fakeReq = (url, payload) => ({
+      method: "POST",
+      url,
+      _body: payload,
+      headers: { "content-type": "application/json" },
+    });
+    const runPin = () => new Promise((resolve) => {
+      const res = {
+        statusCode: 0,
+        writeHead(s) { this.statusCode = s; return this; },
+        end(b) { resolve({ status: this.statusCode, body: JSON.parse(b) }); },
+      };
+      darkroomAssets.handleDarkroomMutation(
+        fakeReq("/__vibesquad/darkroom/pin", { cwd: repoDir, project, source: "generated", path: relPath, pinned: true }),
+        res,
+        [repoDir],
+        sendJson,
+        async (r) => r._body,
+        true,
+      );
+    });
+
+    // Reset manifest cleanly, hold lock while starting both pin and apply, then release.
+    put(manifestFile, JSON.stringify({ unit: "lock-unit", lane: "art", entries: [{ file: "r1/pic.png" }] }));
+    put(lockPath, "55555\n");
+    const pinPromise = runPin();
+    const applyPromise = applyDarkroomAsset({
+      cwd: repoDir,
+      project,
+      source: "generated",
+      path: relPath,
+      targetPath: "art/both.png",
+      home,
+      env: { ...process.env, VIBESQUAD_HOME: home },
+    });
+    // While lock is held, neither writer may overwrite manifest.json.
+    await new Promise((r) => setTimeout(r, 80));
+    const midManifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    assert.equal(midManifest.entries[0].pinned, undefined, "pin must wait for .manifest.lock");
+    assert.equal(midManifest.entries[0].promotedTo, undefined, "apply must wait for .manifest.lock");
+    unlinkSync(lockPath);
+
+    const [pinRes, applyRes] = await Promise.all([pinPromise, applyPromise]);
+    assert.equal(pinRes.status, 200);
+    assert.equal(applyRes.ok, true);
+    assert.equal(applyRes.manifestUpdated, true);
+
+    const finalManifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    assert.equal(finalManifest.entries[0].pinned, true);
+    assert.equal(finalManifest.entries[0].promotedTo, "art/both.png");
+    assert.equal(finalManifest.entries[0].promotedBranch, applyRes.branch);
+    assert.equal(finalManifest.entries[0].promotedCommit, applyRes.commit);
+  } finally {
+    process.env.VIBESQUAD_HOME = prevHome;
+  }
+});
+
+test("L4: refuses with a plain 'git is too old' message when Git is older than 2.40", async () => {
+  const workDir = mkdtempSync(join(temp, "l4-old-git-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/old.png"), makePng(16, 16, 100));
+
+  const oldGit = (args, cwd, opts) => {
+    if (args.includes("--version")) return "git version 2.39.3\n";
+    return defaultGit(args, cwd, opts);
+  };
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: repoDir,
+        project,
+        source: "generated",
+        path: "art/u1/r1/old.png",
+        targetPath: "art/old.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+        git: oldGit,
+      }),
+    (e) => e.status === 500 && /git is too old/i.test(e.message),
+  );
 });
