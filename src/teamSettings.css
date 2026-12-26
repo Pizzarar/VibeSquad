@@ -160,6 +160,39 @@
   min-width: 0;
 }
 
+.pair-lan-cmd-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pair-lan-cmd-lead {
+  line-height: 1.35;
+}
+
+.pair-lan-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pair-lan-cmd {
+  display: inline-block;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--navy, var(--bg));
+  color: var(--cyan-t, var(--text));
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  user-select: all;
+}
+
+.pair-lan-cmd-detail {
+  line-height: 1.4;
+}
+
 .pair-option-seg button.is-unavailable,
 .pair-option-seg button:disabled {
   opacity: 1;

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import { formatLanCertNotice, lanCertNoticeParts, type DeviceRole, type LanCertAction } from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -960,15 +960,17 @@ export function PairDeviceModal({
       lanCertAction === "meshnet-uncovered" ||
       lanCertAction === "restart-listener") &&
       Boolean(lanIp));
-  const lanCertMessage = formatLanCertNotice({
+  const lanCertInput = {
     lanCertAction,
     lanCertNextStep,
     hasMeshnet,
     hasLan: Boolean(lanIp),
     hasRelay: hasRelayOffer,
     directRefused: lanCertDirectRefused,
-    surface: "modal",
-  });
+    surface: "modal" as const,
+  };
+  const lanCertParts = lanCertNoticeParts(lanCertInput);
+  const lanCertMessage = formatLanCertNotice(lanCertInput);
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
   const networkSummaryLabel = !pairChecked
     ? "Checking…"
@@ -1100,9 +1102,33 @@ export function PairDeviceModal({
                               : "NO NETWORK AVAILABLE"}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
-                  {showCertNotice
-                    ? lanCertMessage
-                    : "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."}
+                  {showCertNotice ? (
+                    lanCertParts.command ? (
+                      <div className="pair-lan-cmd-notice">
+                        <div className="pair-lan-cmd-lead" data-testid="pair-lan-command-lead">
+                          <b>{lanCertParts.lead}</b>
+                        </div>
+                        <div className="pair-lan-cmd-row">
+                          <code className="pair-lan-cmd" data-testid="pair-lan-command">{lanCertParts.command}</code>
+                          <button
+                            type="button"
+                            className="btn ghost small"
+                            data-testid="pair-lan-command-copy"
+                            onClick={() => copyText("tls-renew", lanCertParts.command!)}
+                          >
+                            {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                          </button>
+                        </div>
+                        <div className="pair-lan-cmd-detail">
+                          {[lanCertParts.detail, lanCertParts.rePairNote, lanCertParts.alt, lanCertParts.backupNote].filter(Boolean).join(" ")}
+                        </div>
+                      </div>
+                    ) : (
+                      lanCertMessage
+                    )
+                  ) : (
+                    "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."
+                  )}
                 </div>
               </div>
               {!hasAnyNetwork && (
