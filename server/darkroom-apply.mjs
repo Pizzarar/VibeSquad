@@ -44,6 +44,7 @@ const SAFE_GIT_ENV = Object.freeze({
   GCM_INTERACTIVE: "never",
   GIT_NO_LAZY_FETCH: "1",
   GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_ATTR_NOSYSTEM: "1",
   LC_ALL: "C",
 });
 
@@ -285,9 +286,24 @@ function sha256Hex(buf) {
 }
 
 function makeSafeGit(git, defaultTimeoutMs, sourceEnv) {
-  const hooksNull = process.platform === "win32" ? "NUL" : "/dev/null";
+  const nullDev = process.platform === "win32" ? "NUL" : "/dev/null";
+  // Command-line -c overrides take precedence over repo config, include.path/includeIf.*, and config.worktree.
+  // Remaining keys cannot run a program or redirect writes here:
+  // - core.worktree: plumbing never reads/writes the working tree, and resolveAndVerifyRepo asserts toplevel === repoRoot.
+  // - filter.*: hash-object --no-filters, read-tree (no checkout), update-index --cacheinfo, write-tree, commit-tree,
+  //   and update-ref never invoke filter drivers; check-attr --source=<commit> refuses filtered target paths.
+  // - gpg.* / diff.textconv / alias.*: commit.gpgsign=false and tag.gpgsign=false (no -S), diff-tree uses --name-only,
+  //   and only built-in plumbing subcommands are called (aliases never expand over builtins).
+  // - commit.template / commit.cleanup: commit-tree takes -m directly and never opens an editor.
+  // - core.sharedRepository / core.*LockTimeout: only affect permissions or lock waits inside the verified git dir.
+  // - include.path / extensions.worktreeConfig: cannot override the -c keys below; user.name/email are read as strings only.
   const prefixArgs = [
-    "-c", `core.hooksPath=${hooksNull}`,
+    "-c", `core.hooksPath=${nullDev}`,
+    "-c", `core.attributesFile=${nullDev}`,
+    "-c", `core.excludesFile=${nullDev}`,
+    "-c", "core.logAllRefUpdates=false",
+    "-c", "core.pager=",
+    "-c", "core.editor=false",
     "-c", "commit.gpgsign=false",
     "-c", "tag.gpgsign=false",
     "-c", "credential.helper=",
@@ -295,6 +311,9 @@ function makeSafeGit(git, defaultTimeoutMs, sourceEnv) {
     "-c", "core.fsmonitor=false",
     "-c", "core.sshCommand=",
     "-c", "protocol.allow=never",
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
+    "-c", "diff.external=",
   ];
   return (args, cwd, opts = {}) =>
     git([...prefixArgs, ...args], cwd, {
