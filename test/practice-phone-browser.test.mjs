@@ -1035,3 +1035,139 @@ test("browser: idea-3692 Cancel while starting aborts boot cleanly at 1085x640, 
     await srv.close();
   }
 });
+
+test("browser: crossing 520px mid-start moves Cancel cleanly and direct running Start hands focus to Stop (idea-3730)", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [] });
+  let releaseBoot;
+  const origBoot = host.bootEmulator.bind(host);
+  host.bootEmulator = async (avd, opts) => {
+    await new Promise((resolve) => {
+      releaseBoot = resolve;
+      opts?.signal?.addEventListener("abort", resolve, { once: true });
+    });
+    if (opts?.signal?.aborted) throw Object.assign(new Error("aborted"), { code: "ABORTED" });
+    return origBoot(avd, opts);
+  };
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) => new Promise((resolve) => {
+              let left = n;
+              const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+              requestAnimationFrame(step);
+            }),
+            count,
+          );
+        const { page } = await openPage({
+          url: `${srv.baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1085, height: 640 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+        });
+        const pane = await openPhoneStation(page);
+        const startBtn = pane.getByTestId("phone-practice-start-btn");
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+        await startBtn.click();
+        await pane.getByTestId("phone-practice-cancel-btn").waitFor({ state: "visible", timeout: 5_000 });
+
+        // Cross below 520px mid-start: Cancel moves into the header bar.
+        await page.setViewportSize({ width: 900, height: 420 });
+        await page.waitForFunction(() => innerWidth === 900 && innerHeight === 420);
+        await waitFrames(page, 3);
+        const below = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-cancel-btn"]');
+          const chip = document.querySelector('[data-testid="phone-header-status-chip"]');
+          return {
+            inBar: Boolean(el?.closest(".pp-bar")),
+            chipText: chip?.textContent?.trim() || "",
+            count: document.querySelectorAll('[data-testid="phone-practice-cancel-btn"]').length,
+          };
+        });
+        assert.equal(below.count, 1);
+        assert.equal(below.inBar, true, `expected Cancel in header bar below 520px: ${JSON.stringify(below)}`);
+        assert.match(below.chipText, /Starting phone/i);
+
+        // Cross back above 520px mid-start: Cancel moves back to the overlay.
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        await waitFrames(page, 3);
+        const above = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-cancel-btn"]');
+          return {
+            inBar: Boolean(el?.closest(".pp-bar")),
+            count: document.querySelectorAll('[data-testid="phone-practice-cancel-btn"]').length,
+          };
+        });
+        assert.equal(above.count, 1);
+        assert.equal(above.inBar, false, `expected Cancel back in overlay above 520px: ${JSON.stringify(above)}`);
+
+        // Complete boot and verify streaming + Stop button works.
+        releaseBoot?.();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await pane.getByTestId("phone-practice-stop-btn").waitFor({ state: "visible", timeout: 5_000 });
+        await pane.getByTestId("phone-practice-stop-btn").click();
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+
+        // Now simulate server answering POST /practice/start with state: "running" directly.
+        const directDevId = "dev_directrun01";
+        host.setDevices([{ id: directDevId, serial: directDevId, state: "device", kind: "emulator" }]);
+        await page.route("**/__vibesquad/device/practice/start", async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              configured: true,
+              state: "running",
+              deviceId: directDevId,
+              startedAt: null,
+              elapsedMs: null,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              stopUnavailableReason: null,
+              error: null,
+              errorCode: null,
+              unconfirmed: false,
+              lastEvent: null,
+            }),
+          });
+        });
+        await page.route("**/__vibesquad/device/practice", async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              configured: true,
+              state: "running",
+              deviceId: directDevId,
+              startedAt: null,
+              elapsedMs: null,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              stopUnavailableReason: null,
+              error: null,
+              errorCode: null,
+              unconfirmed: false,
+              lastEvent: null,
+            }),
+          });
+        });
+        await startBtn.focus();
+        await startBtn.click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await waitFrames(page, 3);
+        const directFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
+        assert.equal(directFocus, "phone-practice-stop-btn", "direct running Start must hand focus to Stop phone");
+      },
+    );
+  } finally {
+    releaseBoot?.();
+    await srv.close();
+  }
+});

@@ -1012,6 +1012,7 @@ export function PhoneDeployCard(props: {
     const onTouchEnd = () => {
       touchStartedOnPicture = false;
     };
+    const OVERLAY_SCROLLBAR_PX = 14;
     const isPointerOnScrollbar = (el: HTMLElement, ev: PointerEvent): boolean => {
       if (ev.target !== el) return false;
       const rect = el.getBoundingClientRect();
@@ -1020,19 +1021,33 @@ export function PhoneDeployCard(props: {
       const bRight = parseFloat(style.borderRightWidth) || 0;
       const bTop = parseFloat(style.borderTopWidth) || 0;
       const bBottom = parseFloat(style.borderBottomWidth) || 0;
-      const innerRight = rect.left + el.clientLeft + el.clientWidth;
+      const innerLeft = rect.left + el.clientLeft;
+      const innerRight = innerLeft + el.clientWidth;
       const innerBottom = rect.top + el.clientTop + el.clientHeight;
       const vBar = el.offsetWidth - bLeft - bRight - el.clientWidth;
       const hBar = el.offsetHeight - bTop - bBottom - el.clientHeight;
-      if (vBar > 1 && el.scrollHeight > el.clientHeight + 1) {
-        if (style.direction === "rtl") {
-          if (ev.clientX >= rect.left + bLeft && ev.clientX < rect.left + el.clientLeft) return true;
-        } else if (ev.clientX >= innerRight && ev.clientX <= rect.right - bRight) {
-          return true;
+      if (el.scrollHeight > el.clientHeight + 1) {
+        if (vBar > 1) {
+          if (style.direction === "rtl") {
+            if (ev.clientX >= rect.left + bLeft && ev.clientX < innerLeft) return true;
+          } else if (ev.clientX >= innerRight && ev.clientX <= rect.right - bRight) {
+            return true;
+          }
+        } else {
+          // Overlay scrollbars occupy no gutter width (vBar <= 1); detect drags along the inner edge strip.
+          if (style.direction === "rtl") {
+            if (ev.clientX >= innerLeft && ev.clientX <= innerLeft + OVERLAY_SCROLLBAR_PX) return true;
+          } else if (ev.clientX >= innerRight - OVERLAY_SCROLLBAR_PX && ev.clientX <= innerRight) {
+            return true;
+          }
         }
       }
-      if (hBar > 1 && el.scrollWidth > el.clientWidth + 1) {
-        if (ev.clientY >= innerBottom && ev.clientY <= rect.bottom - bBottom) return true;
+      if (el.scrollWidth > el.clientWidth + 1) {
+        if (hBar > 1) {
+          if (ev.clientY >= innerBottom && ev.clientY <= rect.bottom - bBottom) return true;
+        } else if (ev.clientY >= innerBottom - OVERLAY_SCROLLBAR_PX && ev.clientY <= innerBottom) {
+          return true;
+        }
       }
       return false;
     };

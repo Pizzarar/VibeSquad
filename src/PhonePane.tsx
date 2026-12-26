@@ -240,6 +240,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     active: boolean;
     pressedEl: HTMLElement | null;
   } | null>(null);
+  const startAutoConnectPendingRef = useRef(false);
   const practiceFocusCleanupRef = useRef<(() => void) | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -810,6 +811,12 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       if (unmountedRef.current) return;
       const parsed = parsePracticeStatusResponse(resp.body);
       if (parsed) applyPracticeStatus(parsed);
+      if (resp.ok && parsed?.state === "running" && parsed.deviceId) {
+        startAutoConnectPendingRef.current = true;
+        void loadDevices({ autoConnect: true, preferId: parsed.deviceId }).finally(() => {
+          startAutoConnectPendingRef.current = false;
+        });
+      }
       if (!resp.ok) {
         const msg = sanitizePlainText(resp.body?.error, 240) || "The practice phone couldn't be started. Try again.";
         setPracticeActionError(msg);
@@ -821,7 +828,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     } finally {
       if (!unmountedRef.current) setPracticeBusyAction(null);
     }
-  }, [applyPracticeStatus, beginFocusIntent, practiceBusyAction]);
+  }, [applyPracticeStatus, beginFocusIntent, loadDevices, practiceBusyAction]);
 
   const handleCancelPractice = useCallback(async () => {
     if (practiceBusyAction) return;
@@ -1443,6 +1450,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
 
     if (intent.kind === "start") {
       if (isStreaming && showPracticeStopInHeader && !practiceStarting && !practiceStopping) {
+        startAutoConnectPendingRef.current = false;
         focusEl(practiceStopBtnRef.current);
         clearFocusIntent();
         return;
@@ -1450,7 +1458,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       const inFlight =
         practiceBusyAction === "start" ||
         practiceStarting ||
-        (practice?.state === "running" && (phase === "loading" || phase === "connecting"));
+        (practice?.state === "running" && (startAutoConnectPendingRef.current || phase === "loading" || phase === "connecting"));
       if (inFlight) {
         if (practiceStarting && !isStreaming && (showPracticeCancelInHeader || showPracticeCancelInOverlay)) {
           if (cur !== practiceCancelBtnRef.current) {
