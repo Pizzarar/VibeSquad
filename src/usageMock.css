@@ -484,6 +484,10 @@ html[data-skin="final-mock"] .usage-mock-empty {
   html[data-skin="final-mock"] .usage-mock-toolbar-left {
     gap: 6px;
   }
+  html[data-skin="final-mock"] .usage-mock-toolbar-note.is-status {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
   html[data-skin="final-mock"] .usage-mock-tb-btn,
   html[data-skin="final-mock"] .usage-mock-select,
   html[data-skin="final-mock"] .usage-mock-shift-btn {

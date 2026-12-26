@@ -474,6 +474,54 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
       } finally {
         await ctxUnknown.close();
       }
+
+      // Mixed fresh + unknown-age weekly on same provider: old weekly stays visible in amber below, toolbar names it
+      const mixedLimits = {
+        costsPending: true,
+        creditThresholdUsd: 10,
+        providers: [
+          provRow("claude", "Claude", [
+            lim("claude", "5h", 40, new Date(now + 3600_000).toISOString(), new Date(now - 60_000).toISOString()),
+            lim("claude", "weekly", 82, new Date(now + 3 * 86400_000).toISOString(), null),
+          ]),
+          provRow("codex", "Codex", [
+            lim("codex", "5h", 25, new Date(now + 7200_000).toISOString(), new Date(now - 60_000).toISOString()),
+          ]),
+        ],
+      };
+      const ctxMixed = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
+      try {
+        await ctxMixed.addInitScript(initStorage);
+        const page = await ctxMixed.newPage();
+        await mountRoutes(page, { agents, decisions: [], limitsPayload: mixedLimits, postedAnswers: [], now, qrSvg });
+        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+        await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-usage-btn").tap();
+        await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
+        const mixedCheck = await page.evaluate(() => ({
+          rows: [...document.querySelectorAll(".usage-mock-limit-row")].map((el) => ({
+            provider: el.getAttribute("data-provider"),
+            fresh: el.getAttribute("data-has-data"),
+            stale: el.getAttribute("data-stale"),
+            warn: el.classList.contains("is-warn"),
+            text: el.textContent ?? "",
+          })),
+          toolbarNote: document.querySelector('[data-testid="usage-mock-toolbar-note"]')?.textContent?.trim() ?? "",
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        }));
+        assert.equal(mixedCheck.rows.length, 3);
+        assert.equal(mixedCheck.rows[0].provider, "claude");
+        assert.equal(mixedCheck.rows[0].fresh, "true");
+        assert.equal(mixedCheck.rows[2].provider, "claude");
+        assert.equal(mixedCheck.rows[2].stale, "true");
+        assert.equal(mixedCheck.rows[2].warn, true);
+        assert.match(mixedCheck.rows[2].text, /weekly.*18% left.*Last known · age unknown/);
+        assert.equal(mixedCheck.toolbarNote, "Old: Claude weekly (age unknown)");
+        assert.equal(mixedCheck.overflow, false, `unexpected horizontal overflow at ${vp.width}x${vp.height}`);
+      } finally {
+        await ctxMixed.close();
+      }
     }
 
     // 4-question cap + bottom bar "Undo one ▾" picker on 360x640 phone
