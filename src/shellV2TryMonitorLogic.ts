@@ -9,7 +9,7 @@ export type TryPlace = { place: string; scroll: [number, number] };
 /** Something the owner could try: a line of work, started or not. */
 export type TryOption = {
   ref: string; title: string; updatedAt: string; landed?: boolean; state: "ready" | "building" | "running" | "failed";
-  error?: string; versionId?: string; behind?: number; nextFixes?: string[];
+  error?: string; versionId?: string; behind?: number; nextFixes?: string[]; startedAt?: string;
 };
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
 
@@ -351,6 +351,16 @@ export async function startTryOption(projectId: string, ref: string, request = f
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true) throw new Error([404, 429].includes(response.status) && result?.error || "It could not be started. Try again.");
+}
+
+/** Stop a running build (keeps its pin) or cancel one that is still building. */
+export async function stopTryOption(projectId: string, ref: string, request = fetch): Promise<{ stopped: boolean; cancelled?: boolean }> {
+  const response = await request("/__vibesquad/try-builds", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: projectId.toLowerCase(), ref, stop: true }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) throw new Error([400, 403, 404].includes(response.status) && result?.error || "It could not be stopped. Try again.");
+  return { stopped: result.stopped === true, ...(result.cancelled === true && { cancelled: true }) };
 }
 
 export const TRY_RELAY_UNAVAILABLE_MESSAGE =

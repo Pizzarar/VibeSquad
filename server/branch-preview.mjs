@@ -5,7 +5,7 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
@@ -34,6 +34,50 @@ const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
 
 const projectBuildHooks = new Map();
+const activeBuilds = new Map();
+const buildKey = (project, ref) => `${hookKey(project)}:${ref}`;
+
+/** Find direct child process groups spawned by this server whose cwd is inside `scratchReal`. */
+function findOwnedBuildGroups(scratchReal) {
+  if (process.platform !== "linux" || !scratchReal) return [];
+  const found = [];
+  let entries;
+  try { entries = readdirSync("/proc"); } catch { return []; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")");
+      if (end < 0) continue;
+      const fields = stat.slice(end + 2).split(" ");
+      const ppid = Number(fields[1]);
+      const pgrp = Number(fields[2]);
+      if (ppid !== process.pid || pgrp !== pid) continue;
+      const cwd = readlinkSync(`/proc/${pid}/cwd`);
+      if (cwd === scratchReal || cwd.startsWith(scratchReal + sep)) found.push(pid);
+    } catch { /* process exited or unreadable */ }
+  }
+  return found;
+}
+
+/** Abort an in-flight preview build and kill any verified direct-child process groups working in its scratch dir. */
+export function cancelActivePreviewBuild(project, ref) {
+  checkRef(ref);
+  const entry = activeBuilds.get(buildKey(project, ref));
+  if (!entry) return { cancelled: false, killedGroups: 0 };
+  entry.cancelled = true;
+  entry.controller.abort();
+  let killedGroups = 0;
+  for (const pid of findOwnedBuildGroups(entry.scratchReal)) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      killedGroups += 1;
+    } catch { /* already gone */ }
+  }
+  return { cancelled: true, killedGroups };
+}
 const hookKey = (project) => scratchNameOf(project, "project").toLowerCase();
 const insideReal = (root, p) => {
   try {
@@ -229,8 +273,9 @@ export async function startPreview(opts = {}) {
   return withPreviewLock(opts.project, opts.ref, opts.home, () => _startPreview(opts));
 }
 
-async function _startPreview({ project, ref, repoRoot, refresh = false, expectedSha, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner() } = {}) {
+async function _startPreview({ project, ref, repoRoot, refresh = false, expectedSha, root = resolveManagedScratchRoot(), home, build, buildHooks, registerOpts, createdBy = null, watchParent = underTestRunner(), cancelSignal = null } = {}) {
   checkRef(ref);
+  if (cancelSignal?.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
   const buildHook = resolveBuildHook({ project, build, buildHooks });
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
@@ -274,10 +319,28 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     if (existsSync(join(sc.path, ".git"))) git(sc.path, "checkout", "--detach", "--force", sha);
     else git(repoRoot, "worktree", "add", "--detach", "--force", sc.path, sha);
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
+    if (cancelSignal?.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")) };
-    const buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    const buildAbort = new AbortController();
+    const onParentAbort = () => buildAbort.abort();
+    if (cancelSignal) cancelSignal.addEventListener("abort", onParentAbort, { once: true });
+    let scratchReal = null;
+    try { scratchReal = realpathSync(sc.path); } catch { scratchReal = resolve(sc.path); }
+    const activeEntry = { project, ref, scratchReal, controller: buildAbort, cancelled: Boolean(cancelSignal?.aborted) };
+    if (activeEntry.cancelled) buildAbort.abort();
+    const bKey = buildKey(project, ref);
+    activeBuilds.set(bKey, activeEntry);
+    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")), signal: buildAbort.signal };
+    let buildOut;
+    try {
+      if (buildAbort.signal.aborted) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+      buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+      if (buildAbort.signal.aborted || activeEntry.cancelled) throw new PreviewError("BUILD_CANCELLED", "Build was stopped.");
+    } finally {
+      if (activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
+      if (cancelSignal) cancelSignal.removeEventListener("abort", onParentAbort);
+    }
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);

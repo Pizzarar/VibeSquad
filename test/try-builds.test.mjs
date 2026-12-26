@@ -10,7 +10,13 @@ import { listPreviews, plainSubject, stopPreview } from "../server/branch-previe
 import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-hits.mjs";
 import { buildReturnDigest } from "../server/return-digest.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
-import { fixedCards, listTryOptions, startTryBuild } from "../server/try-builds.mjs";
+import { fixedCards, listTryOptions, startTryBuild, stopTryBuild } from "../server/try-builds.mjs";
+import { cancelActivePreviewBuild } from "../server/branch-preview.mjs";
+import { pinFile } from "../server/preview-read.mjs";
+import { ensureLocalToken, LOCAL_TOKEN_HEADER } from "../server/local-token.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub-fin-try");
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
@@ -207,4 +213,123 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     assert.doesNotMatch(w, /LEAKED_HOST_SECRET_999/, "server log must never leak raw error message");
     assert.doesNotMatch(w, /raw secret/, "server log must never leak raw error message");
   }
+});
+
+test("stopTryBuild cancels an in-progress build (killing only its owned process group) and stops a running preview while keeping its pin", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-stop-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "stop-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  git(repoRoot, "commit", "-q", "-m", "feat: base app");
+  git(repoRoot, "checkout", "-q", "-b", "feature-stop");
+  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat: stoppable work");
+  const scope = { project, repoRoot, home };
+
+  // 1. Cancel an in-progress build: kills owned detached child group, leaves unrelated child alive, sets no failed state.
+  const unrelatedChild = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: base, detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-unrelatedChild.pid, "SIGKILL"); } catch {} });
+  let buildChildPid = null;
+  let signalAborted = false;
+  let buildStarted;
+  const startedPromise = new Promise(resolve => { buildStarted = resolve; });
+  const slowBuild = async (cwd, ctx) => {
+    const child = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd, detached: true, stdio: "ignore" });
+    buildChildPid = child.pid;
+    buildStarted();
+    await new Promise(resolve => {
+      const done = () => { signalAborted = true; resolve(); };
+      if (ctx.signal.aborted) return done();
+      ctx.signal.addEventListener("abort", done, { once: true });
+      child.once("exit", resolve);
+    });
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  };
+
+  const started = await startTryBuild({ ...scope, root, ref: "feature-stop", build: slowBuild });
+  assert.equal(started.state, "building");
+  await startedPromise;
+  const buildingOpt = (await listTryOptions(scope)).find(item => item.ref === "feature-stop");
+  assert.equal(buildingOpt.state, "building");
+  assert.ok(buildingOpt.startedAt && Number.isFinite(Date.parse(buildingOpt.startedAt)), "building option reports startedAt");
+
+  assert.deepEqual(cancelActivePreviewBuild(project, "nonexistent"), { cancelled: false, killedGroups: 0 });
+  const cancelRes = await stopTryBuild({ ...scope, root, ref: "feature-stop" });
+  assert.equal(cancelRes.stopped, true);
+  assert.equal(cancelRes.cancelled, true);
+  assert.equal(cancelRes.killedGroups, 1, "should kill the build's owned detached process group");
+  assert.equal(signalAborted, true, "build AbortSignal should fire");
+  await started.done;
+
+  // Unrelated child must still be alive.
+  let unrelatedAlive = true;
+  try { process.kill(unrelatedChild.pid, 0); } catch { unrelatedAlive = false; }
+  assert.equal(unrelatedAlive, true, "cancelActivePreviewBuild must never kill unrelated child groups");
+  if (buildChildPid) {
+    // Wait briefly for kernel exit/reap (a SIGKILLed child can briefly appear as Z to kill(pid, 0)).
+    const deadline = Date.now() + 1000;
+    let buildChildRunning = true;
+    while (Date.now() < deadline && buildChildRunning) {
+      try {
+        process.kill(buildChildPid, 0);
+        const stat = execFileSync("ps", ["-p", String(buildChildPid), "-o", "stat="], { encoding: "utf8" }).trim();
+        if (!stat || stat.startsWith("Z")) buildChildRunning = false;
+        else await new Promise(resolve => setTimeout(resolve, 20));
+      } catch { buildChildRunning = false; }
+    }
+    assert.equal(buildChildRunning, false, "cancelled build's process group must be stopped");
+  }
+
+  const afterCancel = (await listTryOptions(scope)).find(item => item.ref === "feature-stop");
+  assert.equal(afterCancel.state, "ready", "cancelled build returns to ready, not failed");
+  assert.equal(afterCancel.error, undefined);
+
+  // 2. HTTP route checks: owner-only (403), bad ref (400), stops running preview keeping pin file.
+  writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: project, name: "Stop Demo", paths: [repoRoot], lanes: [] }] }));
+  await (await startTryBuild({ ...scope, root, ref: "feature-stop", build })).done;
+  const runningBefore = listPreviews(project, { home });
+  assert.equal(runningBefore.length, 1);
+  assert.equal(runningBefore[0].running, true);
+  const pinFilePath = pinFile(project, "feature-stop", home);
+  assert.equal(existsSync(pinFilePath), true, "pin file created");
+
+  const mw = createVibesquadMiddleware(base, { homeDir: home, repoRoot, tryPreview: { root } });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const url = `http://127.0.0.1:${srv.address().port}/__vibesquad/try-builds`;
+
+  const token = ensureLocalToken();
+  const ownerHeaders = { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token };
+
+  const nonOwner = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project, ref: "feature-stop", stop: true }),
+  });
+  assert.equal(nonOwner.status, 403, "non-owner cannot stop previews");
+
+  const badRef = await fetch(url, {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({ project, ref: "--upload-pack=x", stop: true }),
+  });
+  assert.equal(badRef.status, 400, "invalid ref rejected");
+
+  const stopOk = await fetch(url, {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({ project, ref: "feature-stop", stop: true }),
+  });
+  assert.equal(stopOk.status, 200);
+  const stopJson = await stopOk.json();
+  assert.equal(stopJson.ok, true);
+  assert.equal(stopJson.stopped, true);
+  assert.equal(listPreviews(project, { home }).length, 0, "running record removed");
+  assert.equal(existsSync(pinFilePath), true, "pin file preserved after stop");
 });

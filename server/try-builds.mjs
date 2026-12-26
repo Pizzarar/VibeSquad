@@ -1,13 +1,13 @@
 // The Try page's list of things to try: the project's recent unfinished branches, each served from its own port by
 // branch-preview.mjs. Starting one never touches the live server.
 import { execFileSync } from "node:child_process";
-import { checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
+import { cancelActivePreviewBuild, checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview, stopPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
 
 const SHOWN = 12;
 const MAX_BUILDING = 2;
-/** `${project}:${ref}` -> { state: "building" | "failed", error? }. A restart forgets it; the started builds themselves stay. */
+/** `${project}:${ref}` -> { state: "building" | "failed", error?, startedAt?, cancelled?, controller? }. A restart forgets it; the started builds themselves stay. */
 const jobs = new Map();
 
 const contains = new Map();
@@ -90,6 +90,7 @@ export async function listTryOptions({ project, repoRoot, home }) {
     const behind = behindBy.get(item.ref);
     return {
       ...item, state, ...(state === "failed" && { error: job.error }),
+      ...(state === "building" && job?.startedAt && { startedAt: job.startedAt }),
       ...(preview?.running && { versionId: preview.versionId }),
       ...(behind > 0 && { behind, nextFixes: fixedCards(project, sha, repoRoot, { home }) }),
     };
@@ -144,19 +145,44 @@ export async function startTryBuild({ project, repoRoot, home, ref, refresh = fa
   if ([...jobs.values()].filter(job => job.state === "building").length >= MAX_BUILDING) {
     throw Object.assign(new Error("Two builds are already being made. Try again when one is done."), { status: 429 });
   }
-  jobs.set(key, { state: "building" });
+  const controller = new AbortController();
+  const job = { state: "building", startedAt: new Date().toISOString(), cancelled: false, controller };
+  jobs.set(key, job);
   const exact = [`refs/heads/${ref}`, ...MAINLINES.filter(name => name === `refs/remotes/${ref}`)];
   if (!(await git(repoRoot, ["for-each-ref", "--format=%(refname)", ...exact]).catch(() => "")).split("\n").some(name => exact.includes(name))) {
-    jobs.delete(key);
+    if (jobs.get(key) === job) jobs.delete(key);
     throw Object.assign(new Error("That work is no longer there."), { status: 404 });
   }
-  const done = startPreview({ project, ref, repoRoot, refresh, home, ...(home && { registerOpts: { homeDir: home } }), ...previewOpts }).then(
-    () => { jobs.delete(key); },
+  if (job.cancelled) {
+    if (jobs.get(key) === job) jobs.delete(key);
+    return { state: "stopped", cancelled: true };
+  }
+  const done = startPreview({ project, ref, repoRoot, refresh, home, ...(home && { registerOpts: { homeDir: home } }), cancelSignal: controller.signal, ...previewOpts }).then(
+    () => { if (jobs.get(key) === job) jobs.delete(key); },
     error => {
+      if (job.cancelled || error?.code === "BUILD_CANCELLED") {
+        if (jobs.get(key) === job) jobs.delete(key);
+        return;
+      }
       const safe = plainFailure(error);
       console.warn(`[vibesquad] try build ${key} failed (${error?.code ?? "UNKNOWN"}): ${safe}`);
-      jobs.set(key, { state: "failed", error: safe });
+      if (jobs.get(key) === job) jobs.set(key, { state: "failed", error: safe });
     },
   );
   return { state: "building", done };
+}
+
+/** Stop a running preview (using isOurPreview + preview lock, keeping the pin) or cancel an in-progress build. */
+export async function stopTryBuild({ project, repoRoot, home, ref, ...previewOpts }) {
+  checkRef(ref);
+  const key = `${project}:${ref}`;
+  const job = jobs.get(key);
+  if (job?.state === "building") {
+    job.cancelled = true;
+    job.controller?.abort();
+    const { killedGroups } = cancelActivePreviewBuild(project, ref);
+    return { stopped: true, cancelled: true, killedGroups };
+  }
+  if (job?.state === "failed") jobs.delete(key);
+  return await stopPreview({ project, ref, repoRoot, home, ...previewOpts });
 }

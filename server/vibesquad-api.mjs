@@ -11,7 +11,7 @@ import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTE
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
 import { reopenCardHits } from "./preview-hits.mjs";
-import { listTryOptions, startTryBuild } from "./try-builds.mjs";
+import { listTryOptions, startTryBuild, stopTryBuild } from "./try-builds.mjs";
 import { TRY_FRAME_PREFIX, createTryFrameStore, isTryFrameAssetPath } from "./try-frame.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
@@ -2879,6 +2879,10 @@ async function handleTryBuilds(req, res, caller, rootDir, opts) {
     const scope = { project, repoRoot, home: opts.homeDir };
     if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions(scope) });
     if (typeof body.stillOff === "string") return sendJson(res, 200, { ok: true, reopened: await reopenCardHits(project, body.stillOff, { home: opts.homeDir }) });
+    if (body.stop === true) {
+      const stopped = await stopTryBuild({ ...scope, ref: body.ref, ...opts.tryPreview });
+      return sendJson(res, 200, { ok: true, ...stopped });
+    }
     const { state } = await startTryBuild({ ...scope, ref: body.ref, refresh: body.refresh === true, createdBy: "owner", ...opts.tryPreview });
     return sendJson(res, 202, { ok: true, state });
   } catch (e) {

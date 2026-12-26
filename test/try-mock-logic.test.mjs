@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
-  reopenTryMark, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
+  reopenTryMark, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -202,6 +202,24 @@ test("fetchTryFrameUrl mints a try-frame URL and returns null on refusal or non-
   assert.equal(okUrl, "/__vibesquad/try-frame/tok123/");
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => new Response(null, { status: 404 })), null);
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => Response.json({ ok: true, url: "https://evil.example/" })), null);
+});
+
+test("stopTryOption posts stop: true and surfaces plain errors", async () => {
+  const res = await stopTryOption("Studio", "feat-a", async (path, init) => {
+    assert.equal(path, "/__vibesquad/try-builds");
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(init.body), { project: "studio", ref: "feat-a", stop: true });
+    return Response.json({ ok: true, stopped: true, cancelled: true });
+  });
+  assert.deepEqual(res, { stopped: true, cancelled: true });
+  await assert.rejects(
+    stopTryOption("Studio", "bad", async () => Response.json({ ok: false, error: "owner-only" }, { status: 403 })),
+    /owner-only/,
+  );
+  await assert.rejects(
+    stopTryOption("Studio", "x", async () => new Response(null, { status: 500 })),
+    /could not be stopped/i,
+  );
 });
 
 test("resolveTryFrameUrl does not mint in relay mode and returns relay status for loopback builds", async () => {
