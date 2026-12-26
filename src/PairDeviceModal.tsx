@@ -1367,9 +1367,9 @@ export function PairDeviceModal({
                 </div>
               </div>
               {canOfferHostRestart && (
-                <div className="pair-restart-action" data-testid="pair-restart-action" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                <div className="pair-restart-action" data-testid="pair-restart-action">
                   {confirmRestart ? (
-                    <div className="pair-restart-confirm" data-testid="pair-restart-confirm" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <div className="pair-restart-confirm" data-testid="pair-restart-confirm">
                       <span className="small">
                         Restart VibeSquad on this PC now?
                         {(lanCertCaMismatch || lanCertAction === "restart" || lanCertAction === "meshnet-new")
