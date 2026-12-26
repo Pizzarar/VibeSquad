@@ -228,10 +228,16 @@ function openRestartRequest(raw) {
   } catch {
     return null;
   }
-  const cur = doc && typeof doc === "object" ? doc.current : null;
-  if (!cur || typeof cur !== "object" || typeof cur.id !== "string" || !OPEN_REQUEST_STATES.has(cur.state)) return null;
-  const at = timeOf(cur.createdAt) || timeOf(cur.requestedAt) || timeOf(cur.windowAt);
-  return { id: cur.id, at: Number.isFinite(at) && at ? iso(at) : null };
+  let target = doc && typeof doc === "object" ? doc.current : null;
+  if (!target || typeof target !== "object" || typeof target.id !== "string" || !OPEN_REQUEST_STATES.has(target.state)) return null;
+  // idea-2529: when a restart request is chained on current.next, bind to the latest open chained request.
+  const seen = new Set([target]);
+  while (target.next && typeof target.next === "object" && !seen.has(target.next) && typeof target.next.id === "string" && OPEN_REQUEST_STATES.has(target.next.state)) {
+    seen.add(target.next);
+    target = target.next;
+  }
+  const at = timeOf(target.createdAt) || timeOf(target.requestedAt) || timeOf(target.windowAt);
+  return { id: target.id, at: Number.isFinite(at) && at ? iso(at) : null };
 }
 const restartRequestPath = (home) => path.join(vsHome(home), "restart-request.json");
 function readOpenRestartRequest(home) {
@@ -1421,11 +1427,20 @@ export function createWatchEngine({
     return out.sort((a, b) => timeOf(a.rec.finishedAt ?? a.rec.startedAt) - timeOf(b.rec.finishedAt ?? b.rec.startedAt));
   }
 
-  /** restart-request.json (current + history) as a flat list; [] when absent or mid-write. */
+  /** restart-request.json (current + chained next + history) as a flat list; [] when absent or mid-write. */
   function readRestartRequests() {
     const doc = readJson(path.join(vsHome(home), "restart-request.json"));
     if (!doc || typeof doc !== "object") return [];
-    return [doc.current, ...(Array.isArray(doc.history) ? doc.history : [])].filter((r) => r && typeof r === "object");
+    const out = [];
+    const seen = new Set();
+    for (let r = doc.current; r && typeof r === "object" && !seen.has(r); r = r.next) {
+      seen.add(r);
+      out.push(r);
+    }
+    if (Array.isArray(doc.history)) {
+      for (const r of doc.history) if (r && typeof r === "object") out.push(r);
+    }
+    return out;
   }
 
   /** Async inputs for one evaluation: re-read stale watched agents, resolve report authors. */

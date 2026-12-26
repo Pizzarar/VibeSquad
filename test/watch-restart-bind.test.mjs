@@ -616,3 +616,46 @@ test("idea-3752: finished restart watch labels runner hash explicitly (not bare 
     sb2.cleanup();
   }
 });
+
+test("idea-2529 L1: vs watch add --restart binds to doc.current.next when a restart request is chained", async () => {
+  const sb = sandbox();
+  try {
+    const nextReq = {
+      id: "rr-20261212204000-next",
+      createdAt: "2026-12-12T20:40:00.000Z",
+      requestedAt: "2026-12-12T20:40:00.000Z",
+      deadline: "2026-12-12T21:10:00.000Z",
+      urgent: true,
+      state: "queued",
+    };
+    const firingCur = req45a3({ state: "firing", firedAt: "2026-12-12T20:21:41.765Z", next: nextReq });
+    writeReqs(sb, firingCur);
+    const { id } = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }] }, { home: sb.home, now: at("20:40:05") });
+    assert.deepEqual(
+      itemsOf(sb, id).map((i) => [i.request, i.requestAt]),
+      [["rr-20261212204000-next", "2026-12-12T20:40:00.000Z"]],
+      "chained watch must bind to doc.current.next, not doc.current",
+    );
+
+    const { engine, delivered, clock } = engineFor(sb, at("20:40:06"));
+    // Even after doc.current finishes with 45a3's record, the watch bound to nextReq stays waiting.
+    writeRec(sb, REC_45A3, rec45a3);
+    writeReqs(sb, req45a3Done(), []);
+    // Note: still chained inside firingCur before promotion.
+    writeReqs(sb, { ...firingCur, state: "firing", next: nextReq });
+    clock.t = at("20:40:20");
+    await engine.tick();
+    assert.equal(delivered.length, 0, "current's restart record must not finish a watch bound to current.next");
+    assert.equal(engine.get(id).items[0].state, "waiting");
+
+    // Once current.next is promoted and finishes with its own record, the watch completes.
+    writeReqs(sb, { ...nextReq, state: "done", firedAt: "2026-12-12T20:41:00.000Z", sync: { ok: true }, doneAt: "2026-12-12T20:43:22.074Z", result: { file: `/h/.vibesquad/${REC_DD6C}`, ok: true, finishedAt: recDd6c.finishedAt } }, [req45a3Done()]);
+    writeRec(sb, REC_DD6C, { ...recDd6c, startedAt: "2026-12-12T20:41:05.000Z", finishedAt: "2026-12-12T20:43:07.562Z" });
+    clock.t = at("20:43:25");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /rr-20261212204000-next/);
+  } finally {
+    sb.cleanup();
+  }
+});
