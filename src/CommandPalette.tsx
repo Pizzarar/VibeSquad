@@ -1238,7 +1238,10 @@ export function CommandPaletteHost(props: {
         props.onAgent(m);
         focusComposer(m.agent.id);
       }
-    } else if (it.kind === "team") props.onTeam(id);
+    } else if (it.kind === "team") {
+      props.onTeam(id);
+      openDraftProject(id);
+    }
     else if (it.kind === "lane" && it.squadId && it.laneId) props.onLane(it.squadId, it.laneId);
     else if (it.kind === "card" && it.squadId && it.cardId) props.onCard(it.squadId, it.cardId);
     else if (it.kind === "decision") props.onDecision();
@@ -1332,7 +1335,10 @@ export function CommandPaletteHost(props: {
 
   const openDraftProject = (projectId: string) => {
     // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
-    navigateFromPhoneLayersToUrl(`${location.pathname}${serializeUrlState({ team: projectId, agent: null }, location.search)}${location.hash}`);
+    const nextSearch = serializeUrlState({ team: projectId, agent: null }, location.search);
+    if (nextSearch !== location.search) {
+      navigateFromPhoneLayersToUrl(`${location.pathname}${nextSearch}${location.hash}`);
+    }
   };
 
   const submitAsk = async () => {
