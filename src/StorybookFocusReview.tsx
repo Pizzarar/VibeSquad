@@ -6,8 +6,8 @@
 // pressed while a save runs are never lost. A failed save never shows as saved and never affects
 // another row.
 import { useEffect, useRef, useState } from "react";
-import { ROW_CLASS_LABEL, findNextUncheckedIndex, readOnlyReason, rowSubtitle, wordDiff, type FlatReviewEntry } from "./storybookReview";
-import type { EntityIndex, SbEntity } from "./storybookLogic";
+import { ROW_CLASS_LABEL, describeRowLocation, findNextUncheckedIndex, readOnlyReason, wordDiff, type FlatReviewEntry } from "./storybookReview";
+import { cleanTodo, type EntityIndex, type SbEntity } from "./storybookLogic";
 import { draftRewrite, entityTarget, formMark, markLabel, type MarkState } from "./storybookMarksLogic";
 import type { MarksApi } from "./StorybookMarks";
 import { SEVERITY_LABEL, type MatchedSuggestion } from "./storybookSuggestionsLogic";
@@ -48,6 +48,9 @@ export function StorybookFocusReview({
   onPopUndo,
   onRetryFailed,
   drafts,
+  resumeNote = null,
+  onDismissResume,
+  onJumpToStart,
   matchedSuggestion = null,
   oldText = null,
   isChangedRow = false,
@@ -70,6 +73,9 @@ export function StorybookFocusReview({
   onPopUndo: () => UndoCheckResult;
   onRetryFailed: (rowId: string) => void;
   drafts: FocusDraftsApi;
+  resumeNote?: string | null;
+  onDismissResume?: () => void;
+  onJumpToStart?: () => void;
   matchedSuggestion?: MatchedSuggestion | null;
   oldText?: string | null;
   isChangedRow?: boolean;
@@ -80,6 +86,7 @@ export function StorybookFocusReview({
   const [openForm, setOpenForm] = useState<"redo" | "edit" | "note" | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const initialDraftsRef = useRef<Map<string, string>>(new Map());
 
   const entry = entries[index] ?? null;
   const prevEntry = index > 0 ? entries[index - 1] : null;
@@ -119,22 +126,43 @@ export function StorybookFocusReview({
 
   const draftKey = (form: "redo" | "edit" | "note") => `${entryId}\u0000${form}`;
   const currentDraft = openForm ? (drafts.get(draftKey(openForm)) ?? "") : "";
-  const hasUnsaved = (form: "redo" | "edit" | "note") => drafts.has(draftKey(form));
+  const hasUnsaved = (form: "redo" | "edit" | "note") => {
+    const k = draftKey(form);
+    if (!drafts.has(k)) return false;
+    const val = drafts.get(k) ?? "";
+    if (!val.trim()) return false;
+    const init = initialDraftsRef.current.get(k) ?? "";
+    return val !== init;
+  };
+
+  const closeFormClean = (form: "redo" | "edit" | "note") => {
+    const k = draftKey(form);
+    const val = drafts.get(k) ?? "";
+    const init = initialDraftsRef.current.get(k) ?? "";
+    if (!val.trim() || val === init) {
+      drafts.clear(k);
+      initialDraftsRef.current.delete(k);
+    }
+    setOpenForm(null);
+  };
 
   const startForm = (form: "redo" | "edit" | "note") => {
     if (!hit || !st) return;
     if (openForm === form) {
-      setOpenForm(null);
+      closeFormClean(form);
       return;
     }
     const k = draftKey(form);
     if (!drafts.has(k)) {
+      // Strip leading STORY-TODO: prefix in the Edit box (verified in review_pack.py strip_story_todo).
+      const rawEdit = st.rewrite || drafted || hit.target.seen.replace(/^'(?=[+\-=@])/, "");
       const init =
         form === "redo"
           ? (st.contractNote || st.note)
           : form === "note"
             ? ""
-            : (st.rewrite || drafted || hit.target.seen.replace(/^'(?=[+\-=@])/, ""));
+            : cleanTodo(rawEdit);
+      initialDraftsRef.current.set(k, init);
       drafts.set(k, init);
     }
     setOpenForm(form);
@@ -243,7 +271,7 @@ export function StorybookFocusReview({
       if (key === "Escape") {
         if (openForm) {
           ev.preventDefault();
-          setOpenForm(null);
+          closeFormClean(openForm);
           return true;
         }
         ev.preventDefault();
@@ -307,33 +335,14 @@ export function StorybookFocusReview({
   const r = entry.row;
   const sp = r.speakerRef ? idx.get(r.speakerRef.kind, r.speakerRef.id) : null;
   const statusSlug = r.status ? r.status.toLowerCase().replace(/[^a-z]+/g, "-") : "";
+  const statusTitle = r.status?.toUpperCase() === "DRAFT" ? "Draft wording, not yet approved by you" : r.status?.toUpperCase() === "STORY-TODO" ? "Placeholder line waiting to be written" : undefined;
+  const loc = describeRowLocation(r, idx);
   const sug = matchedSuggestion?.suggestion ?? null;
   const canUndo = queueSnap.undoStack.length > 0 || Boolean(hit && st && st.kind !== "none" && !hit.contract);
 
   return (
     <div className="sb-focus" data-testid="sb-focus-view" data-sb-row={r.id}>
-      <div className="sb-focus-top">
-        <div className="sb-focus-pos">
-          <span className="sb-focus-counter" data-testid="sb-focus-counter">
-            {(index + 1).toLocaleString()} of {entries.length.toLocaleString()}
-          </span>
-          <span className="sb-focus-left" data-testid="sb-focus-left">
-            {uncheckedCount === 0 ? "All lines checked" : `${uncheckedCount.toLocaleString()} ${uncheckedCount === 1 ? "line" : "lines"} left`}
-          </span>
-          {queueSnap.pendingCount > 0 && (
-            <span className="sb-saving-pill" data-testid="sb-focus-saving" role="status">
-              Saving {queueSnap.pendingCount}…
-            </span>
-          )}
-        </div>
-        <span className="sb-focus-where">
-          <span className="sb-tag">{ROW_CLASS_LABEL[entry.cls]}</span>
-          <span className="sb-focus-group">{entry.groupLabel}</span>
-          <span className="sb-focus-gpos">({entry.indexInGroup + 1}/{entry.groupSize})</span>
-        </span>
-      </div>
-
-      {prevEntry && (
+      {prevEntry ? (
         <button
           type="button"
           className="sb-focus-ctx sb-focus-ctx-prev"
@@ -343,8 +352,12 @@ export function StorybookFocusReview({
           <span className="sb-focus-ctx-lbl">
             Before{prevEntry.groupId !== entry.groupId ? ` · ${prevEntry.groupLabel}` : prevEntry.row.speaker ? ` · ${prevEntry.row.speaker}` : ""}
           </span>
-          <span className="sb-focus-ctx-txt">{previewSnippet(prevEntry.row.title ? `${prevEntry.row.title}: ${prevEntry.row.text}` : prevEntry.row.text)}</span>
+          <span className="sb-focus-ctx-txt">{previewSnippet(prevEntry.row.title ? `${prevEntry.row.title}: ${prevEntry.row.text}` : prevEntry.row.text, 96)}</span>
         </button>
+      ) : (
+        <div className="sb-focus-ctx sb-focus-ctx-prev sb-focus-ctx-empty" aria-hidden="true" data-testid="sb-focus-prev-ctx">
+          <span className="sb-focus-ctx-lbl">Start of list</span>
+        </div>
       )}
 
       <article className="sb-focus-card" aria-live="polite">
@@ -367,7 +380,7 @@ export function StorybookFocusReview({
                 {markLabel(st)}
               </span>
             ) : r.status ? (
-              <span className={`sb-status sb-st-${statusSlug}`} data-testid="sb-focus-mark">{r.status}</span>
+              <span className={`sb-status sb-st-${statusSlug}`} data-testid="sb-focus-mark" title={statusTitle}>{r.status}</span>
             ) : (
               <span className="sb-tag" data-testid="sb-focus-mark">Not marked</span>
             )}
@@ -377,7 +390,10 @@ export function StorybookFocusReview({
           </div>
         </div>
 
-        <p className="sb-focus-sub sb-mono">{rowSubtitle(r)}</p>
+        <p className="sb-focus-sub" title={loc.title} data-testid="sb-focus-loc">
+          <span className="sb-focus-loc-txt">{loc.label}</span>
+          <span className="sb-focus-gpos"> · {ROW_CLASS_LABEL[entry.cls]} · {entry.groupLabel} ({entry.indexInGroup + 1}/{entry.groupSize})</span>
+        </p>
 
         {oldText != null ? (
           <p className="sb-focus-text sb-diff" data-testid="sb-focus-text" aria-label="Changed since your last session">
@@ -523,7 +539,7 @@ export function StorybookFocusReview({
                 if (ev.key === "Escape") {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  setOpenForm(null);
+                  closeFormClean(openForm);
                   return;
                 }
                 if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
@@ -533,25 +549,31 @@ export function StorybookFocusReview({
               }}
             />
             <div className="sb-focus-formbtns">
-              <button
-                type="submit"
-                className="sb-mbtn sb-focus-btn sb-mbtn-save"
-                data-testid="sb-focus-save"
-                disabled={disabled || !currentDraft.trim()}
-              >
-                {openForm === "edit" ? "Save edit" : "Save note"}
-              </button>
-              <button
-                type="button"
-                className="sb-mbtn sb-focus-btn"
-                data-testid="sb-focus-cancel"
-                onClick={() => {
-                  drafts.clear(draftKey(openForm));
-                  setOpenForm(null);
-                }}
-              >
-                Cancel
-              </button>
+              <span className="sb-focus-save-note" data-testid="sb-focus-save-note">
+                Saved on a separate copy, your game is not changed yet. <span className="sb-focus-ctrl-hint">Ctrl+Enter saves.</span>
+              </span>
+              <div className="sb-focus-formbtngrp">
+                <button
+                  type="submit"
+                  className="sb-mbtn sb-focus-btn sb-mbtn-save"
+                  data-testid="sb-focus-save"
+                  disabled={disabled || !currentDraft.trim()}
+                >
+                  {openForm === "edit" ? "Save edit" : "Save note"}
+                </button>
+                <button
+                  type="button"
+                  className="sb-mbtn sb-focus-btn"
+                  data-testid="sb-focus-cancel"
+                  onClick={() => {
+                    drafts.clear(draftKey(openForm));
+                    initialDraftsRef.current.delete(draftKey(openForm));
+                    setOpenForm(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -592,6 +614,22 @@ export function StorybookFocusReview({
           Skip →
         </button>
       </div>
+
+      {resumeNote && (
+        <div className="sb-focus-resume" role="status" data-testid="sb-focus-resume">
+          <span>{resumeNote}</span>
+          {onJumpToStart && (
+            <button type="button" className="sb-mbtn sb-focus-resume-btn" onClick={() => { onJumpToStart(); onDismissResume?.(); }}>
+              Line 1
+            </button>
+          )}
+          {onDismissResume && (
+            <button type="button" className="sb-mbtn sb-focus-resume-btn" aria-label="Dismiss resume notice" onClick={onDismissResume}>
+              ×
+            </button>
+          )}
+        </div>
+      )}
 
       <p className="sb-keyhint sb-focus-keyhint" data-testid="sb-focus-keyhint">
         Keys: 1 OK · 2 Redo · 3 Edit · j/k move · n next not checked · u undo · Esc list

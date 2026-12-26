@@ -7,8 +7,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import {
   applyLiveUnreviewed, wordDiff, groupRows, filterRows, type ReviewGroup, searchEntities, speakerEntityKey,
   rowSubtitle, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass,
-  flattenReviewBlocks, findNextUncheckedEntry, countHiddenSearchMatches, formatReviewCountSummary,
-  readAutoAdvance, writeAutoAdvance, readReviewMode, writeReviewMode, type ReviewMode,
+  flattenReviewBlocks, findNextUncheckedEntry, findNextUncheckedIndex, countHiddenSearchMatches, formatReviewCountSummary,
+  readAutoAdvance, writeAutoAdvance, readReviewMode, readSavedReviewMode, writeReviewMode, type ReviewMode,
   computeVirtualWindow, estimateRowOffset,
 } from "./storybookReview";
 import { lineSpeakerKey, type EntityIndex, type SbEntity, type TextChanges } from "./storybookLogic";
@@ -71,7 +71,7 @@ function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, renderActions, renderGroupExtra, mineTest, header, changes = null, preset = null, onPresetConsumed, progress = null, rowStatusBucket, suggestions = null, onAdoptSuggestion, onAdoptSuggestionGroup, onDismissSuggestion, onDismissSuggestionGroup, onUndoDismissSuggestion, adoptDisabled = false }: {
+export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, renderActions, renderGroupExtra, mineTest, header, changes = null, preset = null, onPresetConsumed, progress = null, rowStatusBucket, suggestions = null, onAdoptSuggestion, onAdoptSuggestionGroup, onDismissSuggestion, onDismissSuggestionGroup, onUndoDismissSuggestion, adoptDisabled = false, onFocusChromeFoldChange }: {
   changes?: TextChanges; preset?: TextPreset; onPresetConsumed?: () => void;
   rows: ReviewRow[]; idx: EntityIndex; renderChip: (e: SbEntity, label?: string) => React.ReactNode; focus: TextFocus; onFocusConsumed?: () => void; renderActions?: (row: ReviewRow) => React.ReactNode;
   /** V6: progress + batch marks on a group header. */ renderGroupExtra?: (g: ReviewGroup) => React.ReactNode;
@@ -86,6 +86,8 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   onDismissSuggestionGroup?: (items: MatchedSuggestion[]) => Promise<boolean>;
   onUndoDismissSuggestion?: (matched: MatchedSuggestion) => Promise<boolean>;
   adoptDisabled?: boolean;
+  /** Notifies StorybookView to fold/expand the tab strip while in One at a time mode. */
+  onFocusChromeFoldChange?: (folded: boolean) => void;
 }) {
   const [query, setQuery] = useState("");
   const [speakerFilter, setSpeakerFilter] = useState<{ key: string; label: string; entity: SbEntity } | null>(null);
@@ -106,8 +108,16 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   const [lastDismissed, setLastDismissed] = useState<MatchedSuggestion[] | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
 
-  // sb-review-speed state
-  const [mode, setMode] = useState<ReviewMode>(() => readReviewMode());
+  // sb-review-speed / sb-review-flow state
+  const [mode, setMode] = useState<ReviewMode>(() => {
+    const saved = readSavedReviewMode();
+    if (saved) return saved;
+    const hasAnyMarks = rows.some((r) => r.kind === "line" && !r.unreviewed);
+    return readReviewMode(undefined, { hasAnyMarks });
+  });
+  const [focusControlsOpen, setFocusControlsOpen] = useState(false);
+  const [resumeNote, setResumeNote] = useState<string | null>(null);
+  const focusInitializedRef = useRef(false);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => readAutoAdvance());
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
   const [navNote, setNavNote] = useState<string | null>(null);
@@ -396,14 +406,42 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   const switchMode = (next: ReviewMode) => {
     setMode(next);
     writeReviewMode(next);
-    if (next === "focus" && !activeRowId && flatEntries.length > 0) {
-      setActiveRowId(flatEntries[0].row.id);
+    if (next === "focus") {
+      setFocusControlsOpen(false);
+      if (!activeRowId && flatEntries.length > 0) {
+        const firstIdx = findNextUncheckedIndex(flatEntries, -1, (r) => !r.unreviewed, (r) => r.markable !== false);
+        const startIdx = firstIdx >= 0 ? firstIdx : 0;
+        setActiveRowId(flatEntries[startIdx].row.id);
+        if (firstIdx > 0) {
+          setResumeNote(`Continue at line ${(firstIdx + 1).toLocaleString()} (${uncheckedCount.toLocaleString()} left)`);
+        }
+      }
     }
   };
   const toggleAutoAdvance = (next: boolean) => {
     setAutoAdvance(next);
     writeAutoAdvance(next);
   };
+
+  // Report folded chrome state to StorybookView so the tab strip collapses behind one button in One at a time mode.
+  const focusChromeFolded = mode === "focus" && !focusControlsOpen;
+  useEffect(() => {
+    onFocusChromeFoldChange?.(focusChromeFolded);
+    return () => { onFocusChromeFoldChange?.(false); };
+  }, [focusChromeFolded, onFocusChromeFoldChange]);
+
+  // On initial mount into Focus mode (no explicit jump), land on the first unchecked markable line and show the resume note if > line 1.
+  useEffect(() => {
+    if (focusInitializedRef.current || mode !== "focus" || !flatEntries.length || focus) return;
+    focusInitializedRef.current = true;
+    if (activeRowId) return;
+    const firstIdx = findNextUncheckedIndex(flatEntries, -1, (r) => !r.unreviewed, (r) => r.markable !== false);
+    const startIdx = firstIdx >= 0 ? firstIdx : 0;
+    setActiveRowId(flatEntries[startIdx].row.id);
+    if (firstIdx > 0) {
+      setResumeNote(`Continue at line ${(firstIdx + 1).toLocaleString()} (${uncheckedCount.toLocaleString()} left)`);
+    }
+  }, [mode, flatEntries, activeRowId, focus, uncheckedCount]);
 
   // Scroll container listener for viewport-only virtualization.
   useEffect(() => {
@@ -724,105 +762,144 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
         }
       }}
     >
-      {header}
-      <div className="sb-search">
-        <input type="search" className="sb-search-input" data-testid="sb-text-search" placeholder="Search lines and entities: text, speaker, key, file" aria-label="Search text" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <span className="sb-search-n" data-testid="sb-text-n" role="status">{countSummary}</span>
-      </div>
-      <div className="sb-filter" role="group" aria-label="Filter text" data-testid="sb-text-filter">
-        {suggestions?.exists && (suggestions.openCount > 0 || flagged) && (
-          <button
-            type="button"
-            className="sb-fbtn sb-fbtn-flagged"
-            aria-pressed={flagged}
-            data-testid="sb-text-flagged"
-            title={suggestions.staleCount > 0 ? `AI-flagged rows (${suggestions.staleCount} stale hidden)` : "AI-flagged rows sorted by severity, then story-first"}
-            onClick={() => setFlagged((v) => !v)}
-          >
-            Flagged <span className="sb-count">{suggestions.openCount}</span>
-            {suggestions.judge && <span className="sb-flag-judge"> · judge {suggestions.judge}</span>}
-          </button>
-        )}
-        <button type="button" className="sb-fbtn sb-filter-toggle" aria-expanded={filtersOpen} data-testid="sb-text-filters-toggle" onClick={() => setFiltersOpen((v) => !v)}>
-          Filters{nSecFilters > 0 && <span className="sb-count">{nSecFilters}</span>} <span aria-hidden="true">{filtersOpen ? "▾" : "▸"}</span>
-        </button>
-        {mineTest && <button type="button" className="sb-fbtn" aria-pressed={mine} data-testid="sb-text-mine" title="Rows you marked OK / Redo / Edit" onClick={() => setMine((v) => !v)}>My marks <span className="sb-count">{nMine}</span></button>}
-        {areaFilter && (
-          <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-area-filter" title="Filter to this area (click to clear)" onClick={() => setAreaFilter(null)}>
-            Area: {PROGRESS_AREA_LABEL[areaFilter]} ×
-          </button>
-        )}
-        {entityFilter && (
-          <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-entity-filter" title="Filter to this sheet (click to clear)" onClick={() => setEntityFilter(null)}>
-            Sheet: {entityFilter.label} ×
-          </button>
-        )}
-        {statusFilter && (
-          <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-status-filter" title="Filter to this text status (click to clear)" onClick={() => setStatusFilter(null)}>
-            Status: {PROGRESS_BUCKET_LABEL[statusFilter]} ×
-          </button>
-        )}
-        {speakerFilter && (
-          <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-speaker-filter" title="Filter to this speaker only (click to clear)" onClick={() => setSpeakerFilter(null)}>
-            Speaker: {speakerFilter.label} ×
-          </button>
-        )}
-        <span className={`sb-filter-more${filtersOpen ? " sb-filter-more-open" : ""}`} data-testid="sb-text-filter-more">
-          {nChanged > 0 && <button type="button" className="sb-fbtn" aria-pressed={only === "changed"} data-testid="sb-text-changed" title="New or edited since your last session" onClick={() => setOnly((v) => (v === "changed" ? null : "changed"))}>Changed <span className="sb-count">{nChanged}</span></button>}
-          {(nContracts > 0 || only === "contracts") && <button type="button" className="sb-fbtn" aria-pressed={only === "contracts"} data-testid="sb-text-contracts" title="Contract titles and details as the player sees them" onClick={() => setOnly((v) => (v === "contracts" ? null : "contracts"))}>Contracts <span className="sb-count">{nContracts}</span></button>}
-          {ROW_CLASSES.filter((c) => c !== "contracts" && (counts[c] > 0 || classes.has(c))).map((c) => (
-            <button key={c} type="button" className="sb-fbtn" aria-pressed={classes.has(c)} data-testid={`sb-text-class-${c}`} title={ROW_CLASS_HELP[c]} onClick={() => toggleClass(c)}>{ROW_CLASS_LABEL[c]} <span className="sb-count">{counts[c]}</span></button>
-          ))}
-          {(nUnrev > 0 || unreviewed) && <button type="button" className="sb-fbtn" aria-pressed={unreviewed} data-testid="sb-text-unreviewed" title="Not yet marked OWNER-OK" onClick={() => setUnreviewed((v) => !v)}>Unreviewed <span className="sb-count">{nUnrev}</span></button>}
-          {(nTooLong > 0 || tooLong) && <button type="button" className="sb-fbtn" aria-pressed={tooLong} data-testid="sb-text-toolong" title="Longer than its screen budget (check #18)" onClick={() => setTooLong((v) => !v)}>Too long <span className="sb-count">{nTooLong}</span></button>}
-        </span>
-        {active && <button type="button" className="sb-fbtn sb-fclear" onClick={() => { setQuery(""); setSpeakerFilter(null); setAreaFilter(null); setEntityFilter(null); setStatusFilter(null); setClasses(new Set()); setTooLong(false); setUnreviewed(false); setMine(false); setFlagged(false); setOnly(null); }}>Clear</button>}
-      </div>
-
-      {/* Fast triage toolbar: List / One at a time switch, Next not checked, Move on after OK */}
-      <div className="sb-triage-bar" data-testid="sb-triage-bar">
-        <div className="sb-seg sb-mode-seg" role="group" aria-label="Review layout">
-          <button
-            type="button"
-            className="sb-seg-btn sb-triage-btn"
-            aria-pressed={mode === "list"}
-            data-testid="sb-mode-list"
-            onClick={() => switchMode("list")}
-          >
-            List
-          </button>
-          <button
-            type="button"
-            className="sb-seg-btn sb-triage-btn"
-            aria-pressed={mode === "focus"}
-            data-testid="sb-mode-focus"
-            onClick={() => switchMode("focus")}
-          >
-            One at a time
-          </button>
-        </div>
-        {mode === "list" && (
-          <>
+      {mode === "focus" && (
+        <div className="sb-focus-topbar" data-testid="sb-focus-topbar">
+          <div className="sb-focus-topbar-left">
             <button
               type="button"
-              className="sb-btn sb-triage-btn sb-next-btn"
-              data-testid="sb-next-unreviewed"
-              onClick={() => goNextUnchecked(activeRowId)}
+              className="sb-btn sb-focus-topbtn"
+              data-testid="sb-mode-list"
+              onClick={() => switchMode("list")}
             >
-              Next not checked{uncheckedCount > 0 ? ` (${uncheckedCount.toLocaleString()})` : ""}
+              ← List
             </button>
-            <label className="sb-auto-adv" data-testid="sb-auto-advance-label">
-              <input
-                type="checkbox"
-                data-testid="sb-auto-advance"
-                checked={autoAdvance}
-                onChange={(e) => toggleAutoAdvance(e.target.checked)}
-              />
-              <span>Move on after OK</span>
-            </label>
-          </>
-        )}
-      </div>
+            <span className="sb-focus-counter" data-testid="sb-focus-counter">
+              {flatEntries.length ? `${(activeEntryIndex + 1).toLocaleString()} of ${flatEntries.length.toLocaleString()}` : "0 of 0"}
+            </span>
+            <span className="sb-focus-left" data-testid="sb-focus-left">
+              {uncheckedCount === 0 ? "All lines checked" : `${uncheckedCount.toLocaleString()} ${uncheckedCount === 1 ? "line" : "lines"} left`}
+            </span>
+            {queueSnap.pendingCount > 0 && (
+              <span className="sb-saving-pill" data-testid="sb-focus-saving" role="status">
+                Saving {queueSnap.pendingCount}…
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="sb-btn sb-focus-topbtn sb-focus-chrome-toggle"
+            data-testid="sb-focus-chrome-toggle"
+            aria-expanded={focusControlsOpen}
+            onClick={() => setFocusControlsOpen((v) => !v)}
+          >
+            {focusControlsOpen ? "Hide filters & tabs ▴" : `Filters & tabs${active ? " •" : ""} ▾`}
+          </button>
+        </div>
+      )}
+
+      {(!focusChromeFolded) && (
+        <>
+          {header}
+          <div className="sb-search">
+            <input type="search" className="sb-search-input" data-testid="sb-text-search" placeholder="Search lines and entities: text, speaker, key, file" aria-label="Search text" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <span className="sb-search-n" data-testid="sb-text-n" role="status">{countSummary}</span>
+          </div>
+          <div className="sb-filter" role="group" aria-label="Filter text" data-testid="sb-text-filter">
+            {suggestions?.exists && (suggestions.openCount > 0 || flagged) && (
+              <button
+                type="button"
+                className="sb-fbtn sb-fbtn-flagged"
+                aria-pressed={flagged}
+                data-testid="sb-text-flagged"
+                title={suggestions.staleCount > 0 ? `AI-flagged rows (${suggestions.staleCount} stale hidden)` : "AI-flagged rows sorted by severity, then story-first"}
+                onClick={() => setFlagged((v) => !v)}
+              >
+                Flagged <span className="sb-count">{suggestions.openCount}</span>
+                {suggestions.judge && <span className="sb-flag-judge"> · judge {suggestions.judge}</span>}
+              </button>
+            )}
+            <button type="button" className="sb-fbtn sb-filter-toggle" aria-expanded={filtersOpen} data-testid="sb-text-filters-toggle" onClick={() => setFiltersOpen((v) => !v)}>
+              Filters{nSecFilters > 0 && <span className="sb-count">{nSecFilters}</span>} <span aria-hidden="true">{filtersOpen ? "▾" : "▸"}</span>
+            </button>
+            {mineTest && <button type="button" className="sb-fbtn" aria-pressed={mine} data-testid="sb-text-mine" title="Rows you marked OK / Redo / Edit" onClick={() => setMine((v) => !v)}>My marks <span className="sb-count">{nMine}</span></button>}
+            {areaFilter && (
+              <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-area-filter" title="Filter to this area (click to clear)" onClick={() => setAreaFilter(null)}>
+                Area: {PROGRESS_AREA_LABEL[areaFilter]} ×
+              </button>
+            )}
+            {entityFilter && (
+              <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-entity-filter" title="Filter to this sheet (click to clear)" onClick={() => setEntityFilter(null)}>
+                Sheet: {entityFilter.label} ×
+              </button>
+            )}
+            {statusFilter && (
+              <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-status-filter" title="Filter to this text status (click to clear)" onClick={() => setStatusFilter(null)}>
+                Status: {PROGRESS_BUCKET_LABEL[statusFilter]} ×
+              </button>
+            )}
+            {speakerFilter && (
+              <button type="button" className="sb-fbtn" aria-pressed={true} data-testid="sb-text-speaker-filter" title="Filter to this speaker only (click to clear)" onClick={() => setSpeakerFilter(null)}>
+                Speaker: {speakerFilter.label} ×
+              </button>
+            )}
+            <span className={`sb-filter-more${filtersOpen ? " sb-filter-more-open" : ""}`} data-testid="sb-text-filter-more">
+              {nChanged > 0 && <button type="button" className="sb-fbtn" aria-pressed={only === "changed"} data-testid="sb-text-changed" title="New or edited since your last session" onClick={() => setOnly((v) => (v === "changed" ? null : "changed"))}>Changed <span className="sb-count">{nChanged}</span></button>}
+              {(nContracts > 0 || only === "contracts") && <button type="button" className="sb-fbtn" aria-pressed={only === "contracts"} data-testid="sb-text-contracts" title="Contract titles and details as the player sees them" onClick={() => setOnly((v) => (v === "contracts" ? null : "contracts"))}>Contracts <span className="sb-count">{nContracts}</span></button>}
+              {ROW_CLASSES.filter((c) => c !== "contracts" && (counts[c] > 0 || classes.has(c))).map((c) => (
+                <button key={c} type="button" className="sb-fbtn" aria-pressed={classes.has(c)} data-testid={`sb-text-class-${c}`} title={ROW_CLASS_HELP[c]} onClick={() => toggleClass(c)}>{ROW_CLASS_LABEL[c]} <span className="sb-count">{counts[c]}</span></button>
+              ))}
+              {(nUnrev > 0 || unreviewed) && <button type="button" className="sb-fbtn" aria-pressed={unreviewed} data-testid="sb-text-unreviewed" title="Not yet marked OWNER-OK" onClick={() => setUnreviewed((v) => !v)}>Unreviewed <span className="sb-count">{nUnrev}</span></button>}
+              {(nTooLong > 0 || tooLong) && <button type="button" className="sb-fbtn" aria-pressed={tooLong} data-testid="sb-text-toolong" title="Longer than its screen budget (check #18)" onClick={() => setTooLong((v) => !v)}>Too long <span className="sb-count">{nTooLong}</span></button>}
+            </span>
+            {active && <button type="button" className="sb-fbtn sb-fclear" onClick={() => { setQuery(""); setSpeakerFilter(null); setAreaFilter(null); setEntityFilter(null); setStatusFilter(null); setClasses(new Set()); setTooLong(false); setUnreviewed(false); setMine(false); setFlagged(false); setOnly(null); }}>Clear</button>}
+          </div>
+
+          {/* Fast triage toolbar: List / One at a time switch, Next not checked, Move on after OK */}
+          <div className="sb-triage-bar" data-testid="sb-triage-bar">
+            <div className="sb-seg sb-mode-seg" role="group" aria-label="Review layout">
+              <button
+                type="button"
+                className="sb-seg-btn sb-triage-btn"
+                aria-pressed={mode === "list"}
+                data-testid={mode === "focus" ? "sb-mode-list-expanded" : "sb-mode-list"}
+                onClick={() => switchMode("list")}
+              >
+                List
+              </button>
+              <button
+                type="button"
+                className="sb-seg-btn sb-triage-btn"
+                aria-pressed={mode === "focus"}
+                data-testid="sb-mode-focus"
+                onClick={() => switchMode("focus")}
+              >
+                One at a time
+              </button>
+            </div>
+            {mode === "list" && (
+              <>
+                <button
+                  type="button"
+                  className="sb-btn sb-triage-btn sb-next-btn"
+                  data-testid="sb-next-unreviewed"
+                  onClick={() => goNextUnchecked(activeRowId)}
+                >
+                  Next not checked{uncheckedCount > 0 ? ` (${uncheckedCount.toLocaleString()})` : ""}
+                </button>
+                <label className="sb-auto-adv" data-testid="sb-auto-advance-label">
+                  <input
+                    type="checkbox"
+                    data-testid="sb-auto-advance"
+                    checked={autoAdvance}
+                    onChange={(e) => toggleAutoAdvance(e.target.checked)}
+                  />
+                  <span>Move on after OK</span>
+                </label>
+              </>
+            )}
+          </div>
+        </>
+      )}
 
       {mode === "list" && (
         <p className="sb-keyhint" data-testid="sb-keyhint">
@@ -933,6 +1010,9 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
           onPopUndo={popUndo}
           onRetryFailed={retryFailed}
           drafts={draftsApi}
+          resumeNote={resumeNote}
+          onDismissResume={() => setResumeNote(null)}
+          onJumpToStart={() => { if (flatEntries[0]) setActiveRowId(flatEntries[0].row.id); }}
           matchedSuggestion={focusEntry ? (suggestions?.byRowId.get(focusEntry.row.id) ?? null) : null}
           oldText={focusEntry && changes && Object.hasOwn(changes.changed, focusEntry.row.id) ? changes.changed[focusEntry.row.id] : null}
           isChangedRow={focusEntry ? (changes?.changedIds.has(focusEntry.row.id) ?? false) : false}

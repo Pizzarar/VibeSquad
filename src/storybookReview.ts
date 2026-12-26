@@ -290,6 +290,143 @@ export function searchEntities(idx: EntityIndex, query: string, max = 12): SbEnt
 
 export const rowSubtitle = (r: ReviewRow): string => [r.file && (r.line && r.kind !== "line" ? fmtSource({ path: r.file, line: r.line }) : r.file), r.keyPath].filter(Boolean).join(" · ");
 
+const humanField = (field: string): string => {
+  switch (field) {
+    case "story": return "story text";
+    case "title": return "title";
+    case "description": return "description";
+    case "display_name": return "display name";
+    case "danger_rating": return "danger rating";
+    case "trait_text": return "trait";
+    case "starter_display_name": return "starter name";
+    case "starter_note": return "starter note";
+    case "build_req_note": return "build requirement note";
+    case "growers_note": return "growers note";
+    case "dollar_mult_note": return "price note";
+    default: return field.replace(/_/g, " ");
+  }
+};
+
+function lookupDisplay(idx: EntityIndex | undefined, kind: string, rawId: string): string {
+  const ent = idx?.byKind(kind).find((x) => x.id.toLowerCase() === rawId.toLowerCase());
+  return ent?.display || titleCase(rawId.replace(/_/g, " "));
+}
+
+/**
+ * Plain-words location derived strictly from the row's data_path / file (raw path kept in `title`).
+ * Falls back to the raw subtitle when the path does not describe a known structure; never invents names.
+ */
+export function describeRowLocation(
+  r: Pick<ReviewRow, "kind" | "file" | "keyPath" | "line" | "speaker" | "title">,
+  idx?: EntityIndex,
+): { label: string; title: string } {
+  const rawTitle = rowSubtitle(r as ReviewRow);
+  if (r.kind === "contract") {
+    return { label: `Contract preview · ${r.speaker || "shared template"}`, title: rawTitle };
+  }
+  const file = r.file.replace(/\\/g, "/");
+  const base = file.split("/").pop() ?? file;
+  let pathArr: unknown[] | null = null;
+  if (r.keyPath.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(r.keyPath);
+      if (Array.isArray(parsed)) pathArr = parsed;
+    } catch { /* fall back to raw */ }
+  }
+  if (pathArr) {
+    // data/questlines.json: ["questlines", "<trader>", "steps", <n>, "title"|"story"]
+    if (base === "questlines.json" && pathArr[0] === "questlines" && typeof pathArr[1] === "string" && pathArr[2] === "steps" && typeof pathArr[3] === "number") {
+      const who = lookupDisplay(idx, "trader", pathArr[1]);
+      const field = typeof pathArr[4] === "string" ? humanField(pathArr[4]) : "text";
+      return { label: `Quest "${who}" · step ${pathArr[3] + 1} · ${field}`, title: rawTitle };
+    }
+    // data/trader_relations.json
+    if (base === "trader_relations.json" && pathArr[0] === "traders" && typeof pathArr[1] === "string") {
+      const who = lookupDisplay(idx, "trader", pathArr[1]);
+      if (pathArr[2] === "lines" && typeof pathArr[3] === "string") {
+        return { label: `Trader ${who} · line "${pathArr[3]}"`, title: rawTitle };
+      }
+      if (pathArr[2] === "encouragement" && typeof pathArr[3] === "number") {
+        const field = typeof pathArr[4] === "string" ? humanField(pathArr[4]) : "text";
+        return { label: `Trader ${who} · encouragement #${pathArr[3] + 1} · ${field}`, title: rawTitle };
+      }
+    }
+    // data/items.json
+    if (base === "items.json" && pathArr[0] === "items" && typeof pathArr[1] === "number" && typeof pathArr[2] === "string") {
+      return { label: `Item #${pathArr[1] + 1} · ${humanField(pathArr[2])}`, title: rawTitle };
+    }
+    // data/locations.json
+    if (base === "locations.json" && typeof pathArr[0] === "number") {
+      const locN = `Location #${pathArr[0] + 1}`;
+      if (pathArr[1] === "long_haul" && typeof pathArr[2] === "string") {
+        return { label: `${locN} · long haul ${humanField(pathArr[2])}`, title: rawTitle };
+      }
+      if (pathArr[1] === "containers" && typeof pathArr[2] === "number" && typeof pathArr[3] === "string") {
+        return { label: `${locN} · container #${pathArr[2] + 1} · ${humanField(pathArr[3])}`, title: rawTitle };
+      }
+      if (typeof pathArr[1] === "string") {
+        return { label: `${locN} · ${humanField(pathArr[1])}`, title: rawTitle };
+      }
+    }
+    // data/squad.json
+    if (base === "squad.json" && pathArr[0] === "members" && typeof pathArr[1] === "number") {
+      const mem = `Squad member #${pathArr[1] + 1}`;
+      if (pathArr[2] === "flaw" && typeof pathArr[3] === "string") {
+        return { label: `${mem} · flaw ${humanField(pathArr[3])}`, title: rawTitle };
+      }
+      if (typeof pathArr[2] === "string") {
+        return { label: `${mem} · ${humanField(pathArr[2])}`, title: rawTitle };
+      }
+    }
+    // data/enemies.json
+    if (base === "enemies.json" && pathArr[0] === "enemies" && typeof pathArr[1] === "string" && typeof pathArr[2] === "string") {
+      return { label: `Enemy ${lookupDisplay(idx, "enemy", pathArr[1])} · ${humanField(pathArr[2])}`, title: rawTitle };
+    }
+    // data/rooms.json
+    if (base === "rooms.json" && pathArr[0] === "rooms" && typeof pathArr[1] === "string") {
+      const rm = `Room ${lookupDisplay(idx, "room", pathArr[1])}`;
+      if (pathArr[2] === "upgrade_tiers" && typeof pathArr[3] === "number" && typeof pathArr[4] === "string") {
+        return { label: `${rm} · tier ${pathArr[3] + 1} · ${humanField(pathArr[4])}`, title: rawTitle };
+      }
+      if (typeof pathArr[2] === "string") {
+        return { label: `${rm} · ${humanField(pathArr[2])}`, title: rawTitle };
+      }
+    }
+    // data/recipes.json
+    if (base === "recipes.json" && pathArr[0] === "recipes" && typeof pathArr[1] === "string") {
+      const rec = `Recipe ${titleCase(pathArr[1].replace(/_/g, " "))}`;
+      if (pathArr[2] === "stages" && typeof pathArr[3] === "number" && typeof pathArr[4] === "string") {
+        return { label: `${rec} · stage ${pathArr[3] + 1} · ${humanField(pathArr[4])}`, title: rawTitle };
+      }
+      if (typeof pathArr[2] === "string") {
+        return { label: `${rec} · ${humanField(pathArr[2])}`, title: rawTitle };
+      }
+    }
+    // Other known data/*.json dictionaries
+    const dictMap: Record<string, [string, string]> = {
+      "actions.json": ["actions", "Action"],
+      "nodes.json": ["nodes", "Node"],
+      "plants.json": ["plants", "Plant"],
+      "power.json": ["apparatus", "Apparatus"],
+      "camp.json": ["structures", "Structure"],
+    };
+    const dm = dictMap[base];
+    if (dm && pathArr[0] === dm[0] && typeof pathArr[1] === "string" && typeof pathArr[2] === "string") {
+      return { label: `${dm[1]} ${titleCase(pathArr[1].replace(/_/g, " "))} · ${humanField(pathArr[2])}`, title: rawTitle };
+    }
+    if (base === "plants.json" && pathArr[0] === "row_upgrades" && typeof pathArr[1] === "string" && typeof pathArr[2] === "string") {
+      return { label: `Row upgrade ${titleCase(pathArr[1].replace(/_/g, " "))} · ${humanField(pathArr[2])}`, title: rawTitle };
+    }
+    if (base === "skills.json" && pathArr[0] === "mastery" && pathArr[1] === "families" && typeof pathArr[2] === "string") {
+      return { label: `Skill mastery · ${titleCase(pathArr[2].replace(/_/g, " "))}`, title: rawTitle };
+    }
+    if (base === "credits.json" && pathArr[0] === "rows" && typeof pathArr[1] === "number" && typeof pathArr[2] === "string") {
+      return { label: `Credits row #${pathArr[1] + 1} · ${humanField(pathArr[2])}`, title: rawTitle };
+    }
+  }
+  return { label: rawTitle, title: rawTitle };
+}
+
 /** Apply live V6 marks to review rows' `unreviewed` flag so Review's Unreviewed chip & filter stay in lockstep with progress bars. */
 export function applyLiveUnreviewed(rows: ReviewRow[], rowStatusBucket?: ((row: ReviewRow) => ProgressTextBucket | null) | null): ReviewRow[] {
   if (!rowStatusBucket) return rows;
@@ -461,12 +598,21 @@ export function writeAutoAdvance(enabled: boolean, storage: SimpleStorage | null
   try { storage?.setItem(AUTO_ADVANCE_KEY, enabled ? "1" : "0"); } catch { /* ignore storage errors */ }
 }
 
-export function readReviewMode(storage: SimpleStorage | null = getDefaultStorage()): ReviewMode {
+export function readSavedReviewMode(storage: SimpleStorage | null = getDefaultStorage()): ReviewMode | null {
   try {
     const v = storage?.getItem(REVIEW_MODE_KEY);
     if (v === "focus" || v === "list") return v;
   } catch { /* ignore storage errors */ }
-  return "list";
+  return null;
+}
+
+export function readReviewMode(
+  storage: SimpleStorage | null = getDefaultStorage(),
+  opts?: { hasAnyMarks?: boolean },
+): ReviewMode {
+  const saved = readSavedReviewMode(storage);
+  if (saved) return saved;
+  return opts?.hasAnyMarks ? "list" : "focus";
 }
 
 export function writeReviewMode(mode: ReviewMode, storage: SimpleStorage | null = getDefaultStorage()): void {
