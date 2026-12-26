@@ -106,15 +106,15 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
-  throttledLiveAgentIds,
+  throttledSweepLiveAgentIds,
   throttledSweepLiveCwds,
   landOrDropReport,
   formatLandOrDrop,
   throttledHoldCwds,
   worktreeInUse,
   liveAgentCwds,
-  liveAgentIds,
   sweepLiveAgentCwds,
+  sweepLiveAgentIds,
   holdAgentCwds,
   cleanupProjectsFolder,
   resolveManagedWorktreeRoot,
@@ -5020,8 +5020,8 @@ function commandWorktree(flags) {
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
-        liveIds = liveAgentIds(agents);
-        // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
+        liveIds = sweepLiveAgentIds(agents);
+        // idea-3484 + idea-3793: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch cwd holds keep the full liveCwds set, while scratch holder IDs use sweepLiveAgentIds.
         wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own
@@ -5044,8 +5044,8 @@ function commandWorktree(flags) {
     // idea-2040: managed scratch is judged in the same pass under the same lock (forge dirs); remote records that pass every
     // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
     const scratchRoot = resolveManagedScratchRoot();
-    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
-    const refreshScratchIds = apply ? throttledLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true })) : null;
+    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
+    const refreshScratchIds = apply ? throttledSweepLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds: wtLiveCwds,
@@ -5094,7 +5094,7 @@ function commandWorktree(flags) {
           const agents = listRunnerAgentsSync({ requireComplete: true });
           if (agents.length) {
             remoteLiveCwds = liveAgentCwds(agents);
-            remoteLiveIds = liveAgentIds(agents);
+            remoteLiveIds = sweepLiveAgentIds(agents);
           }
         } catch {}
         const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds, liveAgentIds: remoteLiveIds });
