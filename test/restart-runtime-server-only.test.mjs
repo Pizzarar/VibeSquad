@@ -199,6 +199,7 @@ async function createWorld(opts = {}) {
     now: () => w.nowMs,
     sleep: async (ms) => { w.nowMs += ms; },
     pidAlive: (pid) => w.alive.has(pid),
+    procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: outDir } : null),
     procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
     listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
     termGracefully: (pid) => {

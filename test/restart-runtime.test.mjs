@@ -219,6 +219,7 @@ async function world({ running = [0], held = null, liveAgents = null, supportsSh
       await new Promise((r) => setTimeout(r, Math.min(ms, 5)));
     },
     pidAlive: (pid) => w.alive.has(pid),
+    procEnv: (pid) => (pid === serverPid ? { VIBESQUAD_HOME: outDir } : null),
     procInfo: (pid) => {
       if (!w.alive.has(pid)) return null;
       if (pid !== serverPid) {
@@ -256,9 +257,10 @@ async function world({ running = [0], held = null, liveAgents = null, supportsSh
   };
   w.deps = deps;
   w.agents = agents;
+  w.envExtra = envExtra;
   const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_DESKTOP_CONFIG_DIR: configDir, ...envExtra };
   w.opts = (extra = {}) => ({ ...parseArgs(["--stop-timeout", "2", "--wait-timeout", "5"]), home, port: serverPort, configDir, outDir, runtimeDir: tmp, node: process.execPath, ...extra });
-  w.run = (extra, logs = [], depsOver = {}) => restartRuntime(w.opts(extra), { ...deps, ...depsOver }, env, (l) => logs.push(l));
+  w.run = (extra, logs = [], depsOver = {}, envOver = null) => restartRuntime(w.opts(extra), { ...deps, ...depsOver }, envOver ?? env, (l) => logs.push(l));
   w.cleanup = async () => { for (const s of [...w.allSrvs, serverSrv]) if (s?.listening) await close(s); rmSync(tmp, { recursive: true, force: true }); };
   w.runner = () => runnerState;
   w.startRunner = startRunner;
@@ -2088,7 +2090,8 @@ const CG = "/user.slice/user-1000.slice/user@1000.service/app.slice";
  * or neverHealthy); stop: stops the MainPID server. Every call is recorded in sd.calls. KillMode defaults to process (the forge unit),
  * WorkingDirectory to the world's runtime dir (no mismatch warning), EnvironmentFiles to none.
  */
-function fakeSystemd(w, { unit = "vibesquad", active = false, enabled = true, mainIsServer = false, inCgroup = true, unitPort = null, startFails = false, neverHealthy = false, startRunnerEnv = "1", killMode = "process", workingDirectory = null, environmentFiles = "" } = {}) {
+const FAKE_LIVE_HOME = "/fake/vibesquad-live-home";
+function fakeSystemd(w, { unit = "vibesquad", active = false, enabled = true, mainIsServer = false, inCgroup = true, unitPort = null, startFails = false, neverHealthy = false, startRunnerEnv = "1", killMode = "process", workingDirectory = null, environmentFiles = "", unitHome = FAKE_LIVE_HOME } = {}) {
   const st = { active, mainPid: mainIsServer ? w.serverPid() : 0 };
   const port = unitPort ?? w.opts().port;
   const sd = {
@@ -2100,8 +2103,9 @@ function fakeSystemd(w, { unit = "vibesquad", active = false, enabled = true, ma
       const [verb, name] = args;
       if (name !== `${unit}.service`) return { status: 5, stdout: "", stderr: `Unit ${name} not found.` };
       if (verb === "show") {
+        const homeEnv = unitHome ? ` VIBESQUAD_HOME=${unitHome}` : "";
         const lines = [`LoadState=loaded`, `ActiveState=${st.active ? "active" : "inactive"}`, `SubState=${st.active ? "running" : "dead"}`, `UnitFileState=${enabled ? "enabled" : "disabled"}`,
-          `MainPID=${st.mainPid}`, `ControlGroup=${CG}/${unit}.service`, `Environment=PATH=/usr/bin VIBESQUAD_PORT=${port} VIBESQUAD_START_RUNNER=${startRunnerEnv} GODOT_4_7=/opt/godot`,
+          `MainPID=${st.mainPid}`, `ControlGroup=${CG}/${unit}.service`, `Environment=PATH=/usr/bin VIBESQUAD_PORT=${port} VIBESQUAD_START_RUNNER=${startRunnerEnv}${homeEnv} GODOT_4_7=/opt/godot`,
           `EnvironmentFiles=${environmentFiles}`, `WorkingDirectory=${workingDirectory ?? w.tmp}`, `KillMode=${killMode}`];
         return { status: 0, stdout: lines.join("\n") + "\n", stderr: "" };
       }
@@ -2124,7 +2128,11 @@ function fakeSystemd(w, { unit = "vibesquad", active = false, enabled = true, ma
   };
   return sd;
 }
-const sysRun = (w, sd, extra = {}, logs = [], over = {}) => w.run(extra, logs, { platform: "linux", systemd: sd, ...over });
+const sysRun = (w, sd, extra = {}, logs = [], over = {}) => {
+  const liveEnv = { PATH: process.env.PATH, VIBESQUAD_HOME: FAKE_LIVE_HOME, VIBESQUAD_DESKTOP_CONFIG_DIR: w.configDir, ...(w.envExtra ?? {}) };
+  const procEnv = (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: FAKE_LIVE_HOME } : null);
+  return w.run({ vsHome: FAKE_LIVE_HOME, ...extra }, logs, { platform: "linux", systemd: sd, procEnv, ...over }, liveEnv);
+};
 
 test("systemd R: active unit owns the server -> systemctl stop + start (no SIGTERM, no detached spawn); relaunch recorded", async () => {
   const w = await world();

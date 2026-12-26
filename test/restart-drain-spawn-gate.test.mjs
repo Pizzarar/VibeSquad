@@ -167,6 +167,7 @@ test("idea-2961 H1: a worker spawned mid-wait is accepted and does not lengthen 
           nowMs += ms;
         },
         pidAlive: (pid) => alive.has(pid),
+        procEnv: (pid) => (pid === 1002 ? { VIBESQUAD_HOME: outDir } : null),
         procInfo: (pid) => (pid === runnerPid || pid === 1001 ? { pid, cmd: "node runner/server.mjs" } : { pid, cmd: "node server/serve.mjs" }),
         listenerPid: () => (serverUp ? 1002 : null),
         termGracefully: (pid) => { alive.delete(pid); if (pid === 1002) serverUp = false; },

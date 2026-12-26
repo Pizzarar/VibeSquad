@@ -35,9 +35,10 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -406,6 +407,145 @@ function readPreListenDeathReason(logFile, offset, exitInfo) {
 // makes serve.mjs exit 128, which Restart=on-failure would restart) and the relaunch is `systemctl --user start`.
 // Never on win32. The real systemctl is wired only by the CLI entry below (deps.systemd): tests and other importers get none.
 export const SYSTEMD_UNIT_DEFAULT = 'vibesquad';
+const LIVE_SERVER_GUARD_SYM = Symbol.for('vibesquad.test.liveServerGuard');
+const TEST_FILE_RE = /(^|[\\/])[^\\/]+\.test\.[cm]?[jt]sx?$/;
+const TEST_SCRATCH_SEG_RE = /(^|[\\/])(vs-t-|vs-test-home-|vs-test-runtime-)[^\\/]+/;
+const SYSTEMD_READONLY_VERBS = new Set(['show', 'status', 'is-active', 'is-enabled', 'cat', 'list-units', 'list-unit-files']);
+
+/** True when `systemctl --user <args>` is mutating (anything outside the read-only allowlist, e.g. stop/start/restart). */
+export function isSystemdMutatingArgs(args = []) {
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (!a) continue;
+    if (a === '--user' || a === '--no-pager' || a === '--quiet' || a === '-q') continue;
+    if (a === '-p' || a === '--property') { i++; continue; }
+    if (a.startsWith('-')) continue;
+    return !SYSTEMD_READONLY_VERBS.has(a);
+  }
+  return true;
+}
+
+/** Walk Linux /proc/<ppid> ancestors for a node test runner (catches grandchildren whose env was wiped). */
+function detectTestRunnerAncestor({ startPid = process.ppid, platform = process.platform, readFile = readFileSync } = {}) {
+  if (platform !== 'linux') return null;
+  let pid = Number(startPid);
+  for (let i = 0; i < 8 && Number.isInteger(pid) && pid > 1; i++) {
+    try {
+      const raw = String(readFile(`/proc/${pid}/cmdline`, 'utf8'));
+      const argv = raw.split('\0').filter(Boolean);
+      if (argv.length >= 2 && /(^|[\\/])node(\.exe)?$/i.test(argv[0])) {
+        for (let j = 1; j < argv.length; j++) {
+          const a = argv[j];
+          if (a === '-e' || a === '--eval' || a === '--') break;
+          if (/^--test(=|-|$)/.test(a) || /live-server-guard-preload\.mjs|test[\\/]setup[\\/]hermetic\.mjs/.test(a) || TEST_FILE_RE.test(a)) {
+            return `ancestor pid ${pid} is a test runner`;
+          }
+        }
+      }
+      const status = String(readFile(`/proc/${pid}/status`, 'utf8'));
+      const m = /^PPid:\s*(\d+)/m.exec(status);
+      pid = m ? Number(m[1]) : 0;
+    } catch { break; }
+  }
+  return null;
+}
+
+/**
+ * Recognises a test run even in a detached grandchild whose env was partly cleaned.
+ * Returns a non-empty reason string when under a test run, else null.
+ * Only inspects process.argv/execArgv/in-process guard/ancestors when `env === process.env` (so unit tests passing a
+ * synthetic clean env object can exercise non-test behavior).
+ */
+export function detectTestRun(env = process.env, { argv = env === process.env ? process.argv : [], execArgv = env === process.env ? process.execArgv : [], platform = process.platform, readFile = readFileSync, startPid = process.ppid } = {}) {
+  if (env) {
+    if (env.NODE_TEST_CONTEXT) return 'NODE_TEST_CONTEXT';
+    if (env.VITEST) return 'VITEST';
+    if (env.JEST_WORKER_ID) return 'JEST_WORKER_ID';
+    if (env.NODE_ENV === 'test') return 'NODE_ENV=test';
+    if (String(env.VS_TEST_RUN ?? '').trim() === '1') return 'VS_TEST_RUN=1';
+    if (env.VIBESQUAD_TEST_LOCK_DIR) return 'VIBESQUAD_TEST_LOCK_DIR';
+    if (env.VS_TEST_TMPDIR) return 'VS_TEST_TMPDIR';
+    if (env.VS_TEST_REAL_HOME) return 'VS_TEST_REAL_HOME';
+    const nodeOpts = String(env.NODE_OPTIONS ?? '');
+    if (/live-server-guard-preload\.mjs|test[\\/]setup[\\/]hermetic\.mjs|(?:^|\s)--test(?:=|-|\s|$)/.test(nodeOpts)) return 'NODE_OPTIONS test preload';
+    for (const k of ['TMPDIR', 'TEMP', 'TMP']) {
+      if (TEST_SCRATCH_SEG_RE.test(String(env[k] ?? ''))) return `${k} is test scratch`;
+    }
+    for (const k of ['VIBESQUAD_HOME', 'VIBESQUAD_RUNTIME_DIR']) {
+      if (TEST_SCRATCH_SEG_RE.test(String(env[k] ?? ''))) return `${k} is test scratch`;
+    }
+  }
+  if (Array.isArray(execArgv) && execArgv.some((a) => /^--test(=|-|$)/.test(a) || /live-server-guard-preload\.mjs|test[\\/]setup[\\/]hermetic\.mjs/.test(a))) return 'execArgv test runner';
+  if (Array.isArray(argv) && TEST_FILE_RE.test(argv[1] ?? '')) return 'argv[1] test file';
+  if (env === process.env) {
+    if (net.Socket.prototype[LIVE_SERVER_GUARD_SYM]) return 'live-server-guard preloaded';
+    const anc = detectTestRunnerAncestor({ startPid, platform, readFile });
+    if (anc) return anc;
+  }
+  return null;
+}
+
+/** Realpath of deepest existing ancestor + missing tail, for reliable home equality across symlinks/slashes. */
+export function normalizeHomePath(dir) {
+  let cur = path.resolve(String(dir));
+  const tail = [];
+  for (;;) {
+    try { return path.join(realpathSync(cur), ...tail.reverse()); } catch { /* walk up */ }
+    const up = path.dirname(cur);
+    if (up === cur) return path.resolve(String(dir));
+    tail.push(path.basename(cur));
+    cur = up;
+  }
+}
+
+/** Read a process's environment from Linux `/proc/<pid>/environ` -> plain object, or null when unavailable. */
+export function readProcEnv(pid, { platform = process.platform, readFile = readFileSync } = {}) {
+  if (platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = String(readFile(`/proc/${pid}/environ`, 'utf8'));
+    if (!raw) return null;
+    const out = {};
+    for (const entry of raw.split('\0')) {
+      const i = entry.indexOf('=');
+      if (i > 0) out[entry.slice(0, i)] = entry.slice(i + 1);
+    }
+    return Object.keys(out).length ? out : null;
+  } catch { return null; }
+}
+
+/**
+ * Establish that a running server PID on `port` belongs to `callerHome`. Fails closed when ownership cannot be established.
+ * Precedence: (1) authoritative process env (`/proc/<pid>/environ` on Linux); (2) `<callerHome>/server.json` or
+ * `<callerHome>/studio-scheduler/server.lock` matching `serverPid` when process env is unavailable (e.g. non-Linux).
+ */
+export function verifyServerHomeOwnership({ serverPid, port, callerHome, procEnv = readProcEnv, readJsonFn = readJson } = {}) {
+  if (!serverPid) return { ok: true, serverHome: null, via: 'no-server' };
+  if (!callerHome || !String(callerHome).trim()) {
+    return { ok: false, serverHome: null, via: 'no-caller-home', reason: `caller VIBESQUAD_HOME is unknown; refusing to stop server pid ${serverPid} on port ${port}` };
+  }
+  const want = normalizeHomePath(callerHome);
+  const pEnv = typeof procEnv === 'function' ? procEnv(serverPid) : null;
+  if (pEnv && typeof pEnv === 'object') {
+    const raw = String(pEnv.VIBESQUAD_HOME ?? '').trim() || (String(pEnv.HOME ?? '').trim() ? path.join(String(pEnv.HOME).trim(), '.vibesquad') : '');
+    if (raw) {
+      const got = normalizeHomePath(raw);
+      if (got !== want) {
+        return { ok: false, serverHome: got, via: 'proc-environ', reason: `running server pid ${serverPid} on port ${port} belongs to VIBESQUAD_HOME ${got}, not caller home ${want}; refusing to stop it` };
+      }
+      return { ok: true, serverHome: got, via: 'proc-environ' };
+    }
+  }
+  const disc = readJsonFn(path.join(want, 'server.json'));
+  if (disc && Number(disc.pid) === serverPid && (disc.port == null || Number(disc.port) === port)) {
+    return { ok: true, serverHome: want, via: 'server.json' };
+  }
+  const lock = readJsonFn(path.join(want, 'studio-scheduler', 'server.lock'));
+  if (lock && Number(lock.pid) === serverPid) {
+    return { ok: true, serverHome: want, via: 'server.lock' };
+  }
+  return { ok: false, serverHome: null, via: 'unknown', reason: `cannot establish that running server pid ${serverPid} on port ${port} belongs to caller VIBESQUAD_HOME ${want} (no matching /proc environ, server.json, or server.lock); refusing to stop it` };
+}
+
 /** VIBESQUAD_SYSTEMD_UNIT: { unit } (default vibesquad, a trailing .service dropped), or { unit: null, reason } when off/invalid. */
 export function systemdUnitName(env = process.env) {
   const raw = String(env.VIBESQUAD_SYSTEMD_UNIT ?? '').trim();
@@ -416,6 +556,14 @@ export function systemdUnitName(env = process.env) {
 }
 /** `systemctl --user <args>` -> { status, stdout, stderr }; never throws. Agent identity stripped; XDG_RUNTIME_DIR defaulted (the user bus). */
 export function systemctlUser(args, { env = process.env, run = spawnSync, uid = typeof process.getuid === 'function' ? process.getuid() : null } = {}) {
+  if (isSystemdMutatingArgs(args)) {
+    const testReason = detectTestRun(env);
+    if (testReason) {
+      const msg = `REFUSED: systemctl --user ${args.join(' ')} blocked under a test run (${testReason})`;
+      try { process.stderr.write(`${msg}\n`); } catch { /* ignore */ }
+      return { status: 1, stdout: '', stderr: msg };
+    }
+  }
   const e = stripAgentEnv(env);
   if (!e.XDG_RUNTIME_DIR && uid != null) e.XDG_RUNTIME_DIR = `/run/user/${uid}`;
   try {
@@ -429,6 +577,14 @@ export function systemctlUser(args, { env = process.env, run = spawnSync, uid = 
  * desktop's 120s restart marker went stale mid-restart. Same env handling and 150s cap as systemctlUser (status null on timeout).
  */
 export function systemctlUserAsync(args, { env = process.env, spawnFn = spawn, uid = typeof process.getuid === 'function' ? process.getuid() : null, timeoutMs = 150000 } = {}) {
+  if (isSystemdMutatingArgs(args)) {
+    const testReason = detectTestRun(env);
+    if (testReason) {
+      const msg = `REFUSED: systemctl --user ${args.join(' ')} blocked under a test run (${testReason})`;
+      try { process.stderr.write(`${msg}\n`); } catch { /* ignore */ }
+      return Promise.resolve({ status: 1, stdout: '', stderr: msg });
+    }
+  }
   const e = stripAgentEnv(env);
   if (!e.XDG_RUNTIME_DIR && uid != null) e.XDG_RUNTIME_DIR = `/run/user/${uid}`;
   return new Promise((resolve) => {
@@ -476,10 +632,15 @@ export function inUnitCgroup(text, unit, controlGroup = '') {
 export const READOPT_HINT = "docs/lanes/forge-host/RUNBOOK.md 'Re-adopt vibesquad.service'";
 /** systemd WorkingDirectory as show prints it ('-' / '!' prefixes, '~' = home) -> an absolute path, or null when unset. */
 const unitWorkDir = (wd) => { const v = String(wd ?? '').replace(/^[-!]+/, '').trim(); if (!v) return null; return v === '~' ? os.homedir() : v.startsWith('~/') ? path.join(os.homedir(), v.slice(2)) : v; };
-export function detectSystemd({ port, serverPid, env = process.env, platform = process.platform, sd = null, launchCwd = null }) {
+export function detectSystemd({ port, serverPid, env = process.env, platform = process.platform, sd = null, launchCwd = null, callerHome = null, serverHome = null }) {
   if (platform !== 'linux' || !sd) return null; // systemd user units are Linux-only (no systemctl on macOS: no noise there)
   const { unit, reason } = systemdUnitName(env);
   if (!unit) return { unit: null, use: false, reason, evidence: [], warnings: [] };
+  const testReason = detectTestRun(env);
+  if (testReason) {
+    const refuse = `refusing to stop/start/restart systemd unit ${unit}.service under a test run (${testReason}); set VIBESQUAD_SYSTEMD_UNIT=off for isolated restart tests`;
+    return { unit, use: false, loadState: null, activeState: null, unitFileState: null, mainPid: 0, controlGroup: null, workingDirectory: null, environmentFiles: null, killMode: null, unitPort: null, serverStartsRunner: true, evidence: [], warnings: [], reason: `refused under test run (${testReason})`, refuse };
+  }
   const show = systemdShow(sd, unit);
   // R1 L: a failed show means the restart cannot tell whether the unit owns the server: say so in result.warnings. No systemctl
   // binary at all (ENOENT: a Linux host without systemd) has no unit to own anything: reason only.
@@ -497,6 +658,24 @@ export function detectSystemd({ port, serverPid, env = process.env, platform = p
   if (ENABLED_STATES.has(p.UnitFileState)) out.evidence.push(`unit ${p.UnitFileState}`);
   out.use = out.evidence.length > 0;
   out.reason = out.use ? out.evidence.join(', ') : `unit ${unit}.service neither active nor enabled and the server is not in its cgroup`;
+  // Home ownership check: a caller whose VIBESQUAD_HOME is not the unit's home must never stop/start/restart the unit.
+  if (out.use || serverIsMain) {
+    const rawUnitHome = unitEnvVar(p.Environment, 'VIBESQUAD_HOME');
+    const rawUnitUserHome = unitEnvVar(p.Environment, 'HOME');
+    let unitHome = null;
+    if (rawUnitHome) unitHome = normalizeHomePath(rawUnitHome);
+    else if (p.EnvironmentFiles) unitHome = serverHome ? normalizeHomePath(serverHome) : null;
+    else unitHome = normalizeHomePath(path.join(rawUnitUserHome || os.homedir(), '.vibesquad'));
+    out.unitHome = unitHome;
+    const wantHome = normalizeHomePath(callerHome ?? vsHome(env));
+    if (!unitHome) {
+      out.use = false;
+      out.refuse = `cannot establish VIBESQUAD_HOME for systemd unit ${unit}.service (EnvironmentFiles set without VIBESQUAD_HOME in Environment= and no verified running server home); refusing to stop/start/restart the unit`;
+    } else if (unitHome !== wantHome) {
+      out.use = false;
+      out.refuse = `caller VIBESQUAD_HOME (${wantHome}) does not match systemd unit ${unit}.service home (${unitHome}); refusing to stop/start/restart the unit`;
+    }
+  }
   // R1 M1: only KillMode=process keeps the runner, the agents and this script (all in the unit's cgroup when the restart comes
   // from an agent or the server) alive when the unit's main process stops. With any other mode (control-group, mixed; empty =
   // systemd's default control-group) a `systemctl stop` kills the whole cgroup, and so does a plain SIGTERM of the MainPID (the
@@ -546,7 +725,7 @@ const loadCoord = () => import('../server/restart-coord.mjs');
 const loadLock = () => import('../runner/lock.mjs');
 const loadClosure = () => import('../server/runner-closure.mjs');
 const loadFileLock = () => import('../server/file-lock.mjs');
-const defaultDeps = { coord: loadCoord, lock: loadLock, runnerRestartNeeded: null, withSyncLock: null, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
+const defaultDeps = { coord: loadCoord, lock: loadLock, runnerRestartNeeded: null, withSyncLock: null, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, procEnv: readProcEnv, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
 
 // ---- detection -----------------------------------------------------------------------------------------------------
 function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
@@ -634,8 +813,10 @@ async function runnerIdentity(runner, d) {
 }
 
 async function finishDetect({ opts, d, env, home, port, configDir, runner, spid }) {
+  const callerHome = opts.vsHome ?? opts.outDir ?? vsHome(env);
   const si = spid ? d.procInfo(spid) : null;
-  const server = { port, pid: spid, cmd: si?.cmd ?? null, parent: si?.ppid ?? null, isServe: /serve\.mjs/.test(si?.cmd ?? ''), health: null };
+  const homeCheck = verifyServerHomeOwnership({ serverPid: spid, port, callerHome, procEnv: d.procEnv });
+  const server = { port, pid: spid, cmd: si?.cmd ?? null, parent: si?.ppid ?? null, isServe: /serve\.mjs/.test(si?.cmd ?? ''), health: null, home: homeCheck.serverHome, homeCheck };
   if (spid) {
     for (const scheme of ['http', 'https']) {
       try {
@@ -668,13 +849,13 @@ async function finishDetect({ opts, d, env, home, port, configDir, runner, spid 
   }
   const serverLaunch = {
     node: nodeExe, args: ['server/serve.mjs'], cwd: runtimeDir, source: launchSource,
-    logFile: path.join(vsHome(env), `serve-${port}.log`),
+    logFile: path.join(opts.outDir ?? vsHome(env), `serve-${port}.log`),
     env: { VIBESQUAD_RUNTIME_DIR: runtimeDir, VIBESQUAD_BUNDLED_NODE: nodeExe, VIBESQUAD_PORT: String(port), VIBESQUAD_START_RUNNER: '1' },
   };
   const runnerLaunch = { node: nodeExe, args: [path.join(runtimeDir, 'runner', 'server.mjs'), '--home', home], cwd: runtimeDir, logFile: path.join(home, 'runner.log') };
   // forge-host R: is the server the systemd user unit's (null on win32 / without systemd deps: the detached launch, unchanged)
-  const systemd = detectSystemd({ port, serverPid: spid, env, platform: d.platform, sd: d.systemd, launchCwd: runtimeDir });
-  return { home, port, configDir, runner, server, serverLaunch, runnerLaunch, systemd, outDir: opts.outDir ?? vsHome(env) };
+  const systemd = detectSystemd({ port, serverPid: spid, env, platform: d.platform, sd: d.systemd, launchCwd: runtimeDir, callerHome, serverHome: homeCheck.serverHome });
+  return { home, callerHome, port, configDir, runner, server, serverLaunch, runnerLaunch, systemd, outDir: opts.outDir ?? vsHome(env) };
 }
 
 async function runnerCall(det, d, method, route, timeoutMs = 10000, body = null) {
@@ -989,7 +1170,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         ...(opts.wait ? [`drain: runner POST /drain (ttl ${Math.round(drainTtlMs(opts) / 1000)}s): new background work is refused while waiting; cleared at the end`] : []),
         opts.wait ? `wait for runner /health running:0 and held:0${opts.requester ? ` (not counting requester ${opts.requester}'s own held work)` : ''} (timeout ${opts.waitTimeoutSec}s; then running turns are cut and recorded, and held background work ${opts.killBackground ? 'is killed (--kill-background)' : 'defers the restart (nothing stopped, exit 4)'})` : 'skip waiting (--no-wait)',
         det.runner.alive ? `stop runner pid ${det.runner.pid} via POST /shutdown (token-authed, keeps agents resumable: no exit events), force after ${opts.stopTimeoutSec}s${opts.force ? '' : ' (disabled: --no-force)'}` : det.runner.booting ? `runner pid ${det.runner.lockPid} booting (holds runner.lock, runner.json not yet published)` : det.runner.identity === 'unknown' && det.runner.pid ? `runner pid ${det.runner.pid} alive, identity unknown: stop only via token /shutdown (never killed by pid)` : 'runner not running: nothing to stop',
-        det.systemd?.refuse ? `REFUSE: ${det.systemd.refuse}` : det.server.pid ? (det.server.isServe ? `stop server pid ${det.server.pid}: ${d.serverStopMode === 'tree-kill' ? 'taskkill /T /F (serve.mjs has no state to flush)' : det.systemd?.use && det.systemd.mainPid === det.server.pid ? `systemctl --user stop ${det.systemd.unit} (KillMode=process: the main pid only); a failed stop aborts the restart (no SIGTERM: Restart= would race the relaunch)` : `SIGTERM, force after ${opts.stopTimeoutSec}s`}; then sweep any runner it respawned` : `REFUSE: pid ${det.server.pid} on port ${det.server.port} is not a serve.mjs process`) : `server not running on port ${det.server.port}: nothing to stop`,
+        det.systemd?.refuse ? `REFUSE: ${det.systemd.refuse}` : (det.server.pid && det.server.homeCheck && !det.server.homeCheck.ok) ? `REFUSE: ${det.server.homeCheck.reason}` : det.server.pid ? (det.server.isServe ? `stop server pid ${det.server.pid}: ${d.serverStopMode === 'tree-kill' ? 'taskkill /T /F (serve.mjs has no state to flush)' : det.systemd?.use && det.systemd.mainPid === det.server.pid ? `systemctl --user stop ${det.systemd.unit} (KillMode=process: the main pid only); a failed stop aborts the restart (no SIGTERM: Restart= would race the relaunch)` : `SIGTERM, force after ${opts.stopTimeoutSec}s`}; then sweep any runner it respawned` : `REFUSE: pid ${det.server.pid} on port ${det.server.port} is not a serve.mjs process`) : `server not running on port ${det.server.port}: nothing to stop`,
         det.systemd?.use
           ? `start server: systemctl --user start ${det.systemd.unit} (systemd user unit, ${det.systemd.reason}; unit env + drop-ins apply, code from the unit WorkingDirectory ${det.systemd.workingDirectory ?? '(unset)'}${det.systemd.serverStartsRunner ? '; it boots the runner' : '; unit sets VIBESQUAD_START_RUNNER off: runner started directly below'}); if systemctl fails or the server is not healthy in time: systemctl --user stop ${det.systemd.unit}, free the port (a serve.mjs is stopped, anything else aborts), then detached ${det.serverLaunch.node} ${det.serverLaunch.args.join(' ')} (cwd ${det.serverLaunch.cwd}), logged loudly`
           : `start server: ${det.serverLaunch.node} ${det.serverLaunch.args.join(' ')} (cwd ${det.serverLaunch.cwd}, from ${det.serverLaunch.source}, log ${det.serverLaunch.logFile}); it boots the runner`,
@@ -1123,6 +1304,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       fail('server stop', det.systemd.refuse);
       throw new Error('abort');
     }
+    if (det.server.pid && det.server.homeCheck && !det.server.homeCheck.ok) {
+      emitGuardOutcome({ ok: false, reason: 'home-mismatch', message: `vs restart: refused: ${det.server.homeCheck.reason}`, resultFile });
+      fail('server stop', det.server.homeCheck.reason);
+      throw new Error('abort');
+    }
 
     // Shared helpers used by both --server-only and full restart paths.
     const notServeMsg = (pid, pi) => (pi?.unknown
@@ -1166,6 +1352,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       if (!cur) { step('server not running', { port: det.port }); return; }
       const info = d.procInfo(cur);
       if (!info || !/serve\.mjs/.test(info.cmd ?? '')) { fail('server stop', notServeMsg(cur, info)); throw new Error('abort'); }
+      const hc = verifyServerHomeOwnership({ serverPid: cur, port: det.port, callerHome: det.callerHome ?? confHome, procEnv: d.procEnv });
+      if (!hc.ok) { fail('server stop', hc.reason); throw new Error('abort'); }
       if (d.serverStopMode === 'tree-kill') {
         const again = d.procInfo(cur); // re-verify immediately before the kill: the pid may have been reused
         if (!again || !/serve\.mjs/.test(again.cmd ?? '')) { fail('server stop', `pid ${cur} changed identity before the kill`); throw new Error('abort'); }
@@ -1190,7 +1378,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
     };
     const startServerAndWait = async () => {
-      const healthy = async () => { for (const s of ['http', 'https']) { try { if ((await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 })).status === 200) return true; } catch { /* next */ } } return false; };
+      const probeHealthStatus = async () => { for (const s of ['http', 'https']) { try { const r = await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 }); if (typeof r?.status === 'number') return r.status; } catch { /* next */ } } return null; };
+      const healthy = async () => (await probeHealthStatus()) === 200;
       let spawnedServerPid = null;
       let serverLogFile = null;
       let serverLogOffset = 0;
@@ -1226,6 +1415,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           const listening = d.listenerPid(det.port) === pid;
           const pi = d.procInfo(pid);
           if (pi && /serve\.mjs/.test(pi.cmd ?? '')) {
+            const hc = verifyServerHomeOwnership({ serverPid: pid, port: det.port, callerHome: det.callerHome ?? confHome, procEnv: d.procEnv });
+            if (!hc.ok) { fail('server start', `${what}; ${hc.reason}`); throw new Error('abort'); }
             step('stopping the unit server before the fallback', { pid, listening, unitStop });
             if (!(await stopProc('unit server', pid, () => d.termGracefully(pid)))) { fail('server start', `${what}; unit server pid ${pid} did not stop; not starting a second server on port ${det.port}`); throw new Error('abort'); }
           } else if (listening) { fail('server start', `${what}; ${notServeMsg(pid, pi)}: port ${det.port} is taken, no fallback possible`); throw new Error('abort'); }
@@ -1322,14 +1513,54 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       };
       let sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
       if (sres !== true && result.relaunch?.mode === 'systemd') {
+        // Never stop a unit server that is actually serving on det.port (e.g. became 200 right at the deadline, or answers
+        // HTTP 503 degraded while dist/ builds): falling back would tear down a live unit for a detached server with no Restart=.
+        const finalStatus = await probeHealthStatus();
+        if (finalStatus === 200) {
+          sres = true;
+        } else if (finalStatus !== null) {
+          const lp = d.listenerPid(det.port);
+          const li = lp != null ? d.procInfo(lp) : null;
+          const nowShow = systemdShow(d.systemd, sysd.unit);
+          const unitActive = nowShow.ok && ACTIVE_STATES.has(nowShow.props.ActiveState);
+          if (unitActive && lp != null && li && /serve\.mjs/.test(li.cmd ?? '')) {
+            result.relaunch.keptServingUnit = { status: finalStatus, pid: lp, activeState: nowShow.props.ActiveState };
+            step('unit server is serving (non-200 health), keeping unit up without fallback', result.relaunch.keptServingUnit);
+            fail('server start', `systemd unit ${sysd.unit}.service is serving on port ${det.port} (pid ${lp}, /api/health HTTP ${finalStatus}) after ${Math.round(serverBootMs / 1000)}s; kept unit running instead of stopping it for a detached fallback`);
+            throw new Error('server not healthy');
+          }
+        }
+      }
+      if (sres !== true && result.relaunch?.mode === 'systemd') {
         const what = sres === 'died'
           ? `systemd-started server${spawnedServerPid != null ? ` ${spawnedServerPid}` : ''} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
           : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
         const unitMain = spawnedServerPid;
         spawnedServerPid = null; adoptedListener = false;
-        await fallBackFreed(what, {}, unitMain);
-        serverT0 = d.now();
-        sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+        let fallbackSpawnError = null;
+        try {
+          await fallBackFreed(what, {}, unitMain);
+        } catch (err) {
+          if (err?.message === 'abort') throw err;
+          fallbackSpawnError = err?.message ?? String(err);
+        }
+        if (fallbackSpawnError) {
+          sres = 'died';
+          serverDeathReason = fallbackSpawnError;
+        } else {
+          serverT0 = d.now();
+          sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+        }
+        // If the detached fallback failed after we stopped the unit, never leave the unit stopped and nothing serving:
+        // stop any unhealthy detached child we spawned, start the unit again so systemd supervision resumes, and still fail the restart.
+        if (sres !== true && sysd?.use) {
+          if (spawnedServerPid != null && d.pidAlive(spawnedServerPid)) {
+            await stopProc('failed detached fallback', spawnedServerPid, () => d.termGracefully(spawnedServerPid));
+          }
+          const rec = await ctlLong(['start', `${sysd.unit}.service`]);
+          result.relaunch.recovery = { attempted: true, unit: sysd.unit, status: rec.status, ...(rec.stderr ? { error: rec.stderr } : {}) };
+          step('detached fallback failed, restarted systemd unit', result.relaunch.recovery);
+        }
       }
       if (sres !== true) {
         fail('server start', sres === 'died'

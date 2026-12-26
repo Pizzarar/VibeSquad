@@ -128,6 +128,7 @@ async function miniWorld({ healthBody, agents = [], deferralAgeMin = 5, deferral
     now: () => curNow,
     sleep: async (ms) => { curNow += ms; await new Promise((r) => setTimeout(r, 1)); },
     pidAlive: (pid) => alive.has(pid),
+    procEnv: (pid) => (pid === serverPid ? { VIBESQUAD_HOME: outDir } : null),
     procInfo: (pid) => {
       if (!alive.has(pid)) return null;
       if (pid === serverPid) return { pid, ppid: 1, cmd: "node server/serve.mjs" };

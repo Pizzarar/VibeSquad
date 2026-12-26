@@ -47,6 +47,7 @@ export const HERMETIC_ENV = Object.freeze({
   VIBESQUAD_TEST_LOCK_DIR: testLockDir,
   VIBESQUAD_RUNTIME_DIR: runtimeDirTmp,
   VS_QUIET_HOURS: "off",
+  VS_TEST_RUN: "1",
 });
 Object.assign(process.env, HERMETIC_ENV);
 process.on("exit", () => {

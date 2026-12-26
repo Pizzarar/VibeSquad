@@ -4726,6 +4726,31 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   return 0;
 }
 
+/** Walk Linux /proc/<ppid> ancestors so a detached restart child still knows it was launched from a test run even if env was cleaned. */
+function hasTestRunnerAncestor(startPid = process.ppid) {
+  if (process.platform !== "linux") return false;
+  let pid = Number(startPid);
+  for (let i = 0; i < 8 && Number.isInteger(pid) && pid > 1; i++) {
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const argv = raw.split("\0").filter(Boolean);
+      if (argv.length >= 2 && /(^|[\\/])node(\.exe)?$/i.test(argv[0])) {
+        for (let j = 1; j < argv.length; j++) {
+          const a = argv[j];
+          if (a === "-e" || a === "--eval" || a === "--") break;
+          if (/^--test(=|-|$)/.test(a) || /live-server-guard-preload\.mjs|test[\\/]setup[\\/]hermetic\.mjs/.test(a) || /(^|[\\/])[^\\/]+\.test\.[cm]?[jt]sx?$/.test(a)) {
+            return true;
+          }
+        }
+      }
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+      const m = /^PPid:\s*(\d+)/m.exec(status);
+      pid = m ? Number(m[1]) : 0;
+    } catch { break; }
+  }
+  return false;
+}
+
 export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, confirmStart = spawnFn ? null : (logFile, pid) => confirmRestartStarted(logFile, pid, { waitForGuard: true }) } = {}) {
   if (flags.timeout !== undefined && !/^[1-9]\d{0,6}$/.test(String(flags.timeout))) throw new Error("vs restart: --timeout must be a positive integer (seconds)");
   const caller = flags.dryRun ? null : await assertRestartCaller(identity, teams, env, { ...(hasOwnerProof ? { hasOwnerProof } : {}), ...(verify ? { verify } : {}) });
@@ -4807,8 +4832,11 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   } else {
     // X1b: the relaunched server/runner must never inherit this shell's agent identity (VS_AGENT_ID / PASEO_AGENT_ID /
     // VS_AGENT_TOKEN), or the new server would call the runner as that agent. (WMI above never inherits our env.)
+    // Propagate VS_TEST_RUN=1 when launched under a test runner ancestor so a detached grandchild with a cleaned env still refuses unit ops.
     try {
-      const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", env: stripAgentEnv(env) });
+      const childEnv = stripAgentEnv(env);
+      if (childEnv.VS_TEST_RUN !== "1" && hasTestRunnerAncestor()) childEnv.VS_TEST_RUN = "1";
+      const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", env: childEnv });
       child.on("error", () => { /* surfaced below: no pid, or it never writes the started line */ });
       child.unref();
       pid = child.pid;

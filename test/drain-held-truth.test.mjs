@@ -488,6 +488,7 @@ async function startRealRunnerForRestart(opts = {}) {
       now: () => t,
       sleep: async (ms) => { t += Math.max(ms, 60); await onSleep?.(t); },
       pidAlive: () => true,
+      procEnv: (pid) => (pid === 99999 ? { VIBESQUAD_HOME: outDir } : null),
       procInfo: (pid) => ({ pid, ppid: 1, cmd: pid === 99999 ? 'node server/serve.mjs' : 'node runner/server.mjs' }),
       listenerPid: () => 99999,
       killTree: () => {},

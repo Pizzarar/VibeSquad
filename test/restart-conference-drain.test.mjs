@@ -354,6 +354,7 @@ async function miniWorld({ confRooms = null, onSleep = null, runnerHealthy = tru
       if (onSleep) onSleep({ sleepCount, clock, outDir });
     },
     pidAlive: (pid) => alive.has(pid),
+    procEnv: (pid) => (pid === serverPid ? { VIBESQUAD_HOME: outDir } : null),
     procInfo: (pid) => {
       if (!alive.has(pid)) return null;
       if (pid === runnerPid) return { pid, ppid: serverPid, cmd: "node runner/server.mjs" };
