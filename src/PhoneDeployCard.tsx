@@ -1987,7 +1987,7 @@ export function PhoneDeployCard(props: {
                   className="pp-deploy-branch-meta"
                   data-testid="phone-deploy-job-branch"
                   title={job?.ref || pendingRef || undefined}
-                  style={{ minWidth: 0, maxWidth: "100%", flex: "1 1 auto" }}
+                  style={{ minWidth: 0, maxWidth: "100%", flex: "1 0 auto" }}
                 >
                   {job?.ref || pendingRef}
                 </div>
@@ -2092,15 +2092,16 @@ export function PhoneDeployCard(props: {
             className={`pp-deploy-box ${failureView.tone === "warn" ? "pp-deploy-box-warn" : "pp-deploy-box-err"}`}
             data-testid="phone-deploy-error"
           >
-            <strong
+            <h4
               ref={errorTitleRef}
               tabIndex={-1}
               className="pp-deploy-status"
+              style={{ margin: 0 }}
               data-testid="phone-deploy-error-title"
               aria-describedby={errorNextId}
             >
               {failureView.title}
-            </strong>
+            </h4>
             <p
               id={errorNextId}
               className="pp-deploy-msg"
