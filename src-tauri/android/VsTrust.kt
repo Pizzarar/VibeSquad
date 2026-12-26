@@ -126,10 +126,11 @@ object VsTrust {
 
     fun forget(c: Context, authority: String) {
         val key = key(authority) ?: return
+        // Addendum A: DELETE the remote push endpoint while the pinned CA and vs_device cookie are still present.
+        VsPush.unregister(c, key, deleteRemote = true)
         val editor = prefs(c).edit().remove("ca:$key")
         if (prefs(c).getString("active_host", null) == key) editor.remove("active_host")
         editor.apply()
-        VsPush.unregister(c, key)
         // Also drop this PC's device cookie so a forgotten PC isn't silently still signed in (the PC keeps the device row until revoked there).
         val cm = CookieManager.getInstance()
         val base = "https://${urlAuthority(key)}"
@@ -265,7 +266,7 @@ object VsTrust {
                     "forget" -> forget(app, host)
                     "flush" -> persistCookies() // the app calls this on the #paired return trip, after the PC set vs_device
                     "push_sync" -> out.put("enabled", VsPush.syncRegistration(app, if (host.isNotEmpty()) host else activeHost(app)))
-                    "push_unregister" -> VsPush.unregister(app, if (host.isNotEmpty()) host else null)
+                    "push_unregister" -> VsPush.unregister(app, if (host.isNotEmpty()) host else null, deleteRemote = true)
                     else -> throw IllegalArgumentException("unknown op")
                 }
                 out.put("ok", true)
@@ -298,9 +299,26 @@ object VsTrust {
         }
     }
 
-    /** Currently pinned active PC authority (`host:port`), or null when not paired. */
-    fun activeHost(c: Context): String? =
-        prefs(c).getString("active_host", null)?.let { key(it) }
+    /**
+     * Currently pinned active PC authority (`host:port`), or null when not paired.
+     * L1: migrates pre-existing pairings — if `active_host` is unset (or stale) and exactly one `ca:*` host is pinned, use and persist it.
+     */
+    fun activeHost(c: Context): String? {
+        val p = prefs(c)
+        p.getString("active_host", null)?.let { saved ->
+            key(saved)?.let { k -> if (p.contains("ca:$k")) return k }
+        }
+        val pinned = p.all.keys
+            .filter { it.startsWith("ca:") }
+            .mapNotNull { key(it.removePrefix("ca:")) }
+            .distinct()
+        if (pinned.size == 1) {
+            val sole = pinned[0]
+            p.edit().putString("active_host", sole).apply()
+            return sole
+        }
+        return null
+    }
 
     /**
      * Opens an HTTPS connection validated strictly against the pinned VS CA for [authority], attaching the WebView's

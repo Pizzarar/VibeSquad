@@ -32,9 +32,15 @@ class VsActionReceiver : BroadcastReceiver() {
         val revision = intent.getIntExtra(VsPush.EXTRA_REVISION, -1)
         val notifId = intent.getIntExtra(VsPush.EXTRA_NOTIF_ID, -1)
         val title = intent.getStringExtra(VsPush.EXTRA_TITLE)?.trim().orEmpty().ifEmpty { "VibeSquad · Needs you" }
+        val authority = intent.getStringExtra(VsPush.EXTRA_HOST)?.let { VsTrust.key(it) }
         if (cardId.isEmpty() || nonce.isEmpty() || revision < 0 || notifId <= 0) return
 
         val app = context.applicationContext
+        // L2: POST strictly to the host encoded in the action intent, never activeHost.
+        if (authority == null) {
+            VsPush.showStatusNotification(app, notifId, cardId, title, "Open phone to retry")
+            return
+        }
 
         // L-b defense-in-depth: never POST an Approve while the device is locked (leaves server nonce live).
         if (wireAction == "approve") {
@@ -58,10 +64,6 @@ class VsActionReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                val authority = VsTrust.activeHost(app) ?: run {
-                    VsPush.showStatusNotification(app, notifId, cardId, title, "Open phone to retry")
-                    return@Thread
-                }
                 val payload = JSONObject().apply {
                     put("cardId", cardId)
                     put("revision", revision)

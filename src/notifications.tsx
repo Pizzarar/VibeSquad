@@ -168,15 +168,15 @@ export function playAlertChime(): void {
 /** Native Android push (unit-and-native-push U3) config sync options. */
 export interface NativePushSyncOpts {
   isApk?: () => boolean;
-  fetchFn?: typeof fetch;
-  getBridge?: () => { pushSync(host?: string): Promise<boolean>; pushUnregister(host?: string): Promise<void> } | null;
+  getBridge?: () => { pushSync(host?: string): Promise<boolean> } | null;
   host?: string;
 }
 
 /**
- * APK path for native push: checks GET /__vibesquad/push/native/config and triggers native UnifiedPush
- * registration ONLY when the server explicitly returns enabled: true. Off by default (404 / non-enabled
- * unregisters and never registers).
+ * APK path for native push: asks the native VsTrust bridge (push_sync) to check
+ * GET /__vibesquad/push/native/config over the pinned connection and sync UnifiedPush.
+ * Never performs a relative JS fetch (bundled pages run on tauri.localhost, not the PC)
+ * and never unregisters from Settings.
  */
 export async function syncNativePush(opts?: NativePushSyncOpts): Promise<{ enabled: boolean; registered: boolean }> {
   const isApk = opts?.isApk ?? (() => isRemote() && Boolean(nativeTrust()));
@@ -188,20 +188,9 @@ export async function syncNativePush(opts?: NativePushSyncOpts): Promise<{ enabl
         return n ? createTrustClient(n) : null;
       })();
   if (!bridge) return { enabled: false, registered: false };
-  const fetchFn = opts?.fetchFn ?? fetch;
   try {
-    const r = await fetchFn("/__vibesquad/push/native/config", { cache: "no-store" });
-    if (!r || !r.ok) {
-      await bridge.pushUnregister(opts?.host).catch(() => {});
-      return { enabled: false, registered: false };
-    }
-    const cfg = await r.json().catch(() => null);
-    if (cfg?.enabled === true) {
-      const registered = await bridge.pushSync(opts?.host).catch(() => false);
-      return { enabled: true, registered: Boolean(registered) };
-    }
-    await bridge.pushUnregister(opts?.host).catch(() => {});
-    return { enabled: false, registered: false };
+    const registered = Boolean(await bridge.pushSync(opts?.host));
+    return { enabled: registered, registered };
   } catch {
     return { enabled: false, registered: false };
   }

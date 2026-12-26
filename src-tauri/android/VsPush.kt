@@ -4,12 +4,15 @@ package com.vibesquad.desktop
 // Copied into the generated Android project by server/build-android.mjs alongside VsTrust.kt.
 //
 // Security model (NATIVE_PUSH_PLAN_V2.md §1, §2; BUILD_CONTRACT.md):
-// - Off by default: registers with UnifiedPush ONLY when GET /__vibesquad/push/native/config returns enabled == true.
-// - Content-free ping only: ntfy/UnifiedPush payload must be {"v":1,"type":"ping"}; no cardId, title, body, or secrets.
-// - Fetches cards over VsTrust.openPinnedConnection (pinned CA + WebView vs_device cookie, WebView-init checked).
+// - Off by default: registers with UnifiedPush ONLY when GET /__vibesquad/push/native/config returns {enabled: true, ntfyBase}.
+// - Addendum A: UnifiedPush provides the endpoint via NEW_ENDPOINT; we POST {endpoint} to /__vibesquad/push/native/endpoint
+//   over VsTrust.openPinnedConnection (and on each successful config sync if stored), and DELETE it on UNREGISTERED / forget.
+// - Content-free ping only: ntfy/UnifiedPush payload must be strictly {"v":1,"type":"ping"} (int 1, string "ping", no other keys).
+// - Fetches cards over VsTrust.openPinnedConnection (pinned CA + WebView vs_device cookie, WebView-init checked) with X-VS-Push: 1.
 // - Protected cards (allowQuickApprove == false && allowReply == false) render Open only.
 // - setAuthenticationRequired(true) on Approve ONLY (L-b: POST happens only after unlock succeeds; nonce stays live on cancel).
 // - FLAG_IMMUTABLE for Approve/Not now/Open; FLAG_MUTABLE for Reply RemoteInput with explicit component and exported=false receiver.
+// - Action intents carry the originating host (L2) so VsActionReceiver never posts to a different activeHost.
 // - VISIBILITY_PRIVATE + public version "VibeSquad · Needs you".
 // - Never calls setLocalOnly(true), never uses BridgingConfig or WearableExtender.setBridgeTag (normal Wear OS bridging, no watch app).
 // - Never logs tokens, topics, endpoints, nonces, or cookies.
@@ -52,11 +55,14 @@ object VsPush {
     private const val PREF_HOST = "host"
     private const val PREF_UP_TOKEN = "up_token"
     private const val PREF_DISTRIBUTOR = "up_distributor"
+    private const val PREF_ENDPOINT = "up_endpoint"
+    private const val PREF_NTFY_BASE = "ntfy_base"
 
     const val CHANNEL_ID = "vs_needs_you"
     private const val CHANNEL_NAME = "Needs you"
     private const val OFFLINE_NOTIF_ID = 0x56530001
     private const val MAX_RESPONSE_BYTES = 64 * 1024
+    private const val MAX_ENDPOINT_LEN = 256
 
     // UnifiedPush connector & distributor intent actions (zero-dependency pure Intent protocol).
     const val UP_ACTION_REGISTER = "org.unifiedpush.android.distributor.REGISTER"
@@ -79,10 +85,14 @@ object VsPush {
     const val EXTRA_NONCE = "nonce"
     const val EXTRA_NOTIF_ID = "notifId"
     const val EXTRA_TITLE = "title"
+    const val EXTRA_HOST = "host"
 
     private const val CONFIG_PATH = "/__vibesquad/push/native/config"
+    const val ENDPOINT_PATH = "/__vibesquad/push/native/endpoint"
     private const val PENDING_PATH = "/__vibesquad/push/pending"
     const val ACT_PATH = "/__vibesquad/push/act"
+    const val PUSH_HEADER_NAME = "X-VS-Push"
+    const val PUSH_HEADER_VALUE = "1"
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -96,10 +106,16 @@ object VsPush {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    /** Strict content-free ping check: accepts ONLY {"v":1,"type":"ping"} (never trusts any payload text). */
+    /** Strict content-free ping check: accepts ONLY {"v":1,"type":"ping"} (int 1, string "ping", no other keys). */
     fun parsePing(raw: String): Boolean = try {
-        val obj = JSONObject(raw)
-        obj.optInt("v", -1) == 1 && obj.optString("type") == "ping"
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+        val obj = JSONObject(trimmed)
+        val v = obj.opt("v")
+        val type = obj.opt("type")
+        obj.length() == 2 &&
+            (v is Int && v == 1) &&
+            (type is String && type == "ping")
     } catch (_: Exception) {
         false
     }
@@ -125,11 +141,71 @@ object VsPush {
         return out
     }
 
-    private fun isValidTopicUrl(raw: String): Boolean = try {
+    private fun parseHttpsOrigin(raw: String): String? = try {
         val u = URL(raw)
-        (u.protocol == "https" || u.protocol == "http") && u.host.isNotBlank()
+        if (u.protocol != "https" || u.host.isNullOrBlank()) return null
+        if (!u.userInfo.isNullOrEmpty() || u.query != null || u.ref != null) return null
+        val port = if (u.port == -1 || u.port == 443) 443 else u.port
+        "https://${u.host.lowercase()}:$port"
     } catch (_: Exception) {
-        false
+        null
+    }
+
+    private fun isValidNtfyBase(raw: String): Boolean = parseHttpsOrigin(raw) != null
+
+    /** Addendum A defense-in-depth: https:, matches configured ntfyBase origin, single topic segment, no query/userinfo/fragment, length cap. */
+    internal fun isValidEndpoint(raw: String, ntfyBase: String?): Boolean {
+        if (raw.isEmpty() || raw.length > MAX_ENDPOINT_LEN) return false
+        val expectedOrigin = ntfyBase?.let { parseHttpsOrigin(it) } ?: return false
+        val endpointOrigin = parseHttpsOrigin(raw) ?: return false
+        if (endpointOrigin != expectedOrigin) return false
+        val path = try {
+            URL(raw).path
+        } catch (_: Exception) {
+            return false
+        }
+        if (!path.startsWith("/") || path.length < 2) return false
+        val segment = path.substring(1)
+        return segment.isNotEmpty() &&
+            segment != "." &&
+            segment != ".." &&
+            !segment.contains("/") &&
+            !segment.contains("\\") &&
+            segment.none { it.isWhitespace() }
+    }
+
+    private fun postEndpoint(app: Context, host: String, endpoint: String): Int {
+        val payload = JSONObject().put("endpoint", endpoint).toString().toByteArray(Charsets.UTF_8)
+        val conn = VsTrust.openPinnedConnection(app, host, ENDPOINT_PATH, "POST")
+        return try {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setFixedLengthStreamingMode(payload.size)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun deleteEndpoint(app: Context, host: String, connectTimeoutMs: Int = 2500, readTimeoutMs: Int = 2500) {
+        try {
+            val conn = VsTrust.openPinnedConnection(
+                app,
+                host,
+                ENDPOINT_PATH,
+                "DELETE",
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+            )
+            try {
+                conn.responseCode
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            // Best-effort clear; never throw or log endpoints.
+        }
     }
 
     internal fun readBounded(stream: java.io.InputStream, maxBytes: Int = MAX_RESPONSE_BYTES): String {
@@ -168,7 +244,8 @@ object VsPush {
 
     /**
      * Checks GET /__vibesquad/push/native/config over pinned TLS + vs_device cookie.
-     * Registers with UnifiedPush ONLY when the server explicitly responds 200 with enabled: true.
+     * Registers with UnifiedPush ONLY when the server explicitly responds 200 with {enabled: true, ntfyBase}.
+     * Addendum A: when a stored endpoint exists for this host+distributor, re-POSTs it to /__vibesquad/push/native/endpoint.
      * Off by default: 404 (NATIVE_PUSH_OFF) or any non-enabled state unregisters and stays off.
      * Returns true when native push is enabled and a registration was dispatched/confirmed.
      */
@@ -194,10 +271,9 @@ object VsPush {
                 return false
             }
             val cfg = JSONObject(body)
-            val enabled = cfg.optBoolean("enabled", false)
-            val topicUrl = cfg.optString("topicUrl", "").trim()
-            val readToken = cfg.optString("readToken", "").trim()
-            if (!enabled || !isValidTopicUrl(topicUrl) || readToken.isEmpty()) {
+            val enabled = cfg.opt("enabled") == true
+            val ntfyBase = cfg.optString("ntfyBase", "").trim()
+            if (!enabled || !isValidNtfyBase(ntfyBase)) {
                 unregister(app, host)
                 return false
             }
@@ -206,13 +282,34 @@ object VsPush {
                 unregister(app, host)
                 return false
             }
-            val token = storedToken(app) ?: newToken()
-            prefs(app).edit()
+            val p = prefs(app)
+            val prevHost = p.getString(PREF_HOST, null)?.let { VsTrust.key(it) }
+            val prevDistributor = p.getString(PREF_DISTRIBUTOR, null)
+            val sameBinding = prevHost == host && prevDistributor == distributor
+            val existingEndpoint = if (sameBinding) p.getString(PREF_ENDPOINT, null)?.trim() else null
+            val token = (if (sameBinding) storedToken(app) else null) ?: newToken()
+
+            val editor = p.edit()
                 .putBoolean(PREF_ENABLED, true)
                 .putString(PREF_HOST, host)
                 .putString(PREF_UP_TOKEN, token)
                 .putString(PREF_DISTRIBUTOR, distributor)
-                .apply()
+                .putString(PREF_NTFY_BASE, ntfyBase)
+            val validExisting = existingEndpoint?.takeIf { isValidEndpoint(it, ntfyBase) }
+            if (validExisting == null) editor.remove(PREF_ENDPOINT)
+            editor.apply()
+
+            if (validExisting != null) {
+                val postCode = try {
+                    postEndpoint(app, host, validExisting)
+                } catch (_: Exception) {
+                    -1
+                }
+                if (postCode == 404) {
+                    unregister(app, host)
+                    return false
+                }
+            }
             sendRegisterBroadcast(app, distributor, token)
             true
         } catch (_: Exception) {
@@ -221,19 +318,46 @@ object VsPush {
         }
     }
 
+    /** Stores a validated UnifiedPush endpoint and POSTs {endpoint} to /__vibesquad/push/native/endpoint over pinned TLS. */
+    fun handleNewEndpoint(context: Context, rawEndpoint: String) {
+        val app = context.applicationContext
+        if (!isEnabled(app)) return
+        val p = prefs(app)
+        val host = p.getString(PREF_HOST, null)?.let { VsTrust.key(it) } ?: VsTrust.activeHost(app) ?: return
+        val ntfyBase = p.getString(PREF_NTFY_BASE, null)
+        val endpoint = rawEndpoint.trim()
+        if (!isValidEndpoint(endpoint, ntfyBase)) return
+        p.edit().putString(PREF_ENDPOINT, endpoint).apply()
+        val code = try {
+            postEndpoint(app, host, endpoint)
+        } catch (_: Exception) {
+            return
+        }
+        if (code == 404) {
+            unregister(app, host)
+        }
+    }
+
     fun syncRegistrationAsync(context: Context, authority: String? = null) {
         val app = context.applicationContext
         Thread { syncRegistration(app, authority) }.start()
     }
 
-    /** Clears native push state and notifies the UnifiedPush distributor (if registered). */
-    fun unregister(context: Context, onlyHost: String? = null) {
+    /**
+     * Clears native push state and notifies the UnifiedPush distributor (if registered).
+     * When [deleteRemote] is true (e.g. forget / explicit unregister), sends DELETE /__vibesquad/push/native/endpoint
+     * over the pinned connection before returning so callers like VsTrust.forget can drop CA/cookie afterwards.
+     */
+    fun unregister(context: Context, onlyHost: String? = null, deleteRemote: Boolean = false) {
         val app = context.applicationContext
         val p = prefs(app)
         val savedHost = p.getString(PREF_HOST, null)?.let { VsTrust.key(it) }
         if (onlyHost != null && savedHost != null && VsTrust.key(onlyHost) != savedHost) return
+        val targetHost = onlyHost?.let { VsTrust.key(it) } ?: savedHost
         val token = p.getString(PREF_UP_TOKEN, null)
         val distributor = p.getString(PREF_DISTRIBUTOR, null)
+        val hadEndpoint = !p.getString(PREF_ENDPOINT, null).isNullOrBlank()
+        val wasEnabled = p.getBoolean(PREF_ENABLED, false)
         if (!token.isNullOrBlank() && !distributor.isNullOrBlank()) {
             runCatching {
                 app.sendBroadcast(Intent(UP_ACTION_UNREGISTER).apply {
@@ -248,15 +372,35 @@ object VsPush {
             .remove(PREF_HOST)
             .remove(PREF_UP_TOKEN)
             .remove(PREF_DISTRIBUTOR)
+            .remove(PREF_ENDPOINT)
+            .remove(PREF_NTFY_BASE)
             .apply()
+        if (deleteRemote && targetHost != null && (hadEndpoint || wasEnabled)) {
+            deleteEndpoint(app, targetHost)
+        }
+    }
+
+    /** Handles UnifiedPush UNREGISTERED / REGISTRATION_FAILED: clears local state and DELETEs the remote endpoint. */
+    fun handleUnregistered(context: Context) {
+        val app = context.applicationContext
+        val p = prefs(app)
+        val savedHost = p.getString(PREF_HOST, null)?.let { VsTrust.key(it) } ?: VsTrust.activeHost(app)
+        val hadState = !p.getString(PREF_ENDPOINT, null).isNullOrBlank() || p.getBoolean(PREF_ENABLED, false)
+        markUnregistered(app)
+        if (savedHost != null && hadState) {
+            deleteEndpoint(app, savedHost)
+        }
     }
 
     internal fun markUnregistered(context: Context) {
         val app = context.applicationContext
         prefs(app).edit()
             .putBoolean(PREF_ENABLED, false)
+            .remove(PREF_HOST)
             .remove(PREF_UP_TOKEN)
             .remove(PREF_DISTRIBUTOR)
+            .remove(PREF_ENDPOINT)
+            .remove(PREF_NTFY_BASE)
             .apply()
     }
 
@@ -268,6 +412,7 @@ object VsPush {
         val authority = prefs(app).getString(PREF_HOST, null)?.let { VsTrust.key(it) } ?: VsTrust.activeHost(app) ?: return
         try {
             val conn = VsTrust.openPinnedConnection(app, authority, PENDING_PATH, "GET")
+            conn.setRequestProperty(PUSH_HEADER_NAME, PUSH_HEADER_VALUE)
             val code: Int
             val body: String
             try {
@@ -279,7 +424,7 @@ object VsPush {
             when (code) {
                 200 -> {
                     val items = parsePendingItems(body)
-                    for (card in items) showCardNotification(app, card)
+                    for (card in items) showCardNotification(app, card, authority)
                 }
                 404 -> {
                     // Server turned native push off (NATIVE_PUSH_OFF).
@@ -346,7 +491,7 @@ object VsPush {
         )
     }
 
-    private fun actionIntent(context: Context, action: String, card: PendingCard, notifId: Int): Intent =
+    private fun actionIntent(context: Context, action: String, card: PendingCard, notifId: Int, host: String): Intent =
         Intent(action).apply {
             component = ComponentName(context, VsActionReceiver::class.java)
             putExtra(EXTRA_CARD_ID, card.cardId)
@@ -354,6 +499,7 @@ object VsPush {
             putExtra(EXTRA_NONCE, card.nonce)
             putExtra(EXTRA_NOTIF_ID, notifId)
             putExtra(EXTRA_TITLE, card.title)
+            putExtra(EXTRA_HOST, host)
         }
 
     private fun buildPublicNotification(context: Context): Notification =
@@ -365,7 +511,7 @@ object VsPush {
             .setAutoCancel(true)
             .build()
 
-    fun showCardNotification(context: Context, card: PendingCard) {
+    fun showCardNotification(context: Context, card: PendingCard, host: String) {
         if (!canPostNotifications(context)) return
         ensureChannel(context)
         val notifId = notifIdFor(card.cardId)
@@ -394,7 +540,7 @@ object VsPush {
             val approvePi = PendingIntent.getBroadcast(
                 context,
                 requestCode("approve", card.cardId, card.revision),
-                actionIntent(context, ACTION_APPROVE, card, notifId),
+                actionIntent(context, ACTION_APPROVE, card, notifId, host),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             // L-b: setAuthenticationRequired(true) on Approve ONLY; Android waits for unlock before firing PendingIntent so nonce stays live on cancel.
@@ -408,7 +554,7 @@ object VsPush {
             val notNowPi = PendingIntent.getBroadcast(
                 context,
                 requestCode("not_now", card.cardId, card.revision),
-                actionIntent(context, ACTION_NOT_NOW, card, notifId),
+                actionIntent(context, ACTION_NOT_NOW, card, notifId, host),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.addAction(NotificationCompat.Action.Builder(0, "Not now", notNowPi).build())
@@ -422,7 +568,7 @@ object VsPush {
             val replyPi = PendingIntent.getBroadcast(
                 context,
                 requestCode("reply", card.cardId, card.revision),
-                actionIntent(context, ACTION_REPLY, card, notifId),
+                actionIntent(context, ACTION_REPLY, card, notifId, host),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
             )
             val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyPi)
@@ -507,11 +653,28 @@ class VsPushReceiver : BroadcastReceiver() {
                 }.start()
             }
             VsPush.UP_EVENT_NEW_ENDPOINT -> {
-                // Server owns the per-device topic; never log the endpoint URL.
+                // Addendum A: validate and POST the UnifiedPush endpoint over the pinned connection; never log it.
+                val endpoint = intent.getStringExtra("endpoint")?.trim().orEmpty()
+                if (endpoint.isEmpty()) return
+                val pending = goAsync()
+                Thread {
+                    try {
+                        VsPush.handleNewEndpoint(app, endpoint)
+                    } finally {
+                        pending.finish()
+                    }
+                }.start()
             }
             VsPush.UP_EVENT_REGISTRATION_FAILED,
             VsPush.UP_EVENT_UNREGISTERED -> {
-                VsPush.markUnregistered(app)
+                val pending = goAsync()
+                Thread {
+                    try {
+                        VsPush.handleUnregistered(app)
+                    } finally {
+                        pending.finish()
+                    }
+                }.start()
             }
             VsPush.UP_EVENT_TEMP_UNAVAILABLE -> {
                 // Transient distributor outage; keep registration state.

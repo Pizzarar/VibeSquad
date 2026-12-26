@@ -132,65 +132,57 @@ describe("src/vsTrust.ts and src/notifications.tsx APK push config gating", () =
     ]);
   });
 
-  test("syncNativePush skips outside APK and never registers when config is 404 or disabled", async () => {
+  test("syncNativePush delegates to native pushSync only, never fetches relatively, and never unregisters", async () => {
     const calls = [];
     const bridge = {
       pushSync: async (h) => { calls.push(["sync", h]); return true; },
       pushUnregister: async (h) => { calls.push(["unreg", h]); },
     };
 
-    // Outside APK: no fetch, no bridge calls
+    // Outside APK: no bridge calls
     const nonApk = await syncNativePush({
       isApk: () => false,
       getBridge: () => bridge,
-      fetchFn: async () => { calls.push(["fetch"]); return { ok: true, json: async () => ({ enabled: true }) }; },
     });
     assert.deepEqual(nonApk, { enabled: false, registered: false });
     assert.deepEqual(calls, []);
 
-    // Server returns 404 NATIVE_PUSH_OFF: unregisters, never registers
-    const offRes = await syncNativePush({
-      isApk: () => true,
-      getBridge: () => bridge,
-      host: "pc.example:4180",
-      fetchFn: async (url) => {
-        calls.push(["fetch", url]);
-        return { ok: false, status: 404, json: async () => ({ error: "NATIVE_PUSH_OFF" }) };
-      },
-    });
-    assert.deepEqual(offRes, { enabled: false, registered: false });
-    assert.deepEqual(calls, [["fetch", "/__vibesquad/push/native/config"], ["unreg", "pc.example:4180"]]);
-
-    // Server returns 200 { enabled: false }: unregisters, never registers
-    calls.length = 0;
-    const falseRes = await syncNativePush({
-      isApk: () => true,
-      getBridge: () => bridge,
-      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ enabled: false }) }),
-    });
-    assert.deepEqual(falseRes, { enabled: false, registered: false });
-    assert.deepEqual(calls, [["unreg", undefined]]);
-
-    // Server returns 200 { enabled: true }: registers via pushSync
-    calls.length = 0;
+    // Inside APK with pushSync returning true
     const onRes = await syncNativePush({
       isApk: () => true,
       getBridge: () => bridge,
       host: "pc.example:4180",
-      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ enabled: true }) }),
     });
     assert.deepEqual(onRes, { enabled: true, registered: true });
     assert.deepEqual(calls, [["sync", "pc.example:4180"]]);
 
-    // Network failure: resolves safely, never registers
+    // Inside APK with pushSync returning false (off/404): does NOT call pushUnregister from JS
+    calls.length = 0;
+    const offRes = await syncNativePush({
+      isApk: () => true,
+      getBridge: () => ({
+        pushSync: async (h) => { calls.push(["sync", h]); return false; },
+        pushUnregister: async (h) => { calls.push(["unreg", h]); },
+      }),
+      host: "pc.example:4180",
+    });
+    assert.deepEqual(offRes, { enabled: false, registered: false });
+    assert.deepEqual(calls, [["sync", "pc.example:4180"]]);
+
+    // Bridge throws: resolves safely, never calls pushUnregister
     calls.length = 0;
     const errRes = await syncNativePush({
       isApk: () => true,
-      getBridge: () => bridge,
-      fetchFn: async () => { throw new Error("offline"); },
+      getBridge: () => ({
+        pushSync: async () => { throw new Error("offline"); },
+        pushUnregister: async (h) => { calls.push(["unreg", h]); },
+      }),
     });
     assert.deepEqual(errRes, { enabled: false, registered: false });
     assert.deepEqual(calls, []);
+
+    // M2: syncNativePush source must not contain fetch() or pushUnregister
+    assert.doesNotMatch(fnCode, /\bfetch\s*\(|pushUnregister|\/__vibesquad\/push\/native\/config/);
   });
 
   test("PushNotificationControls triggers syncNativePush only when isRemote()", () => {
@@ -232,11 +224,45 @@ describe("Kotlin native push security and Wear OS contract (U3)", () => {
     assert.match(recvCode, /RemoteInput\.getResultsFromIntent\(intent\)/);
   });
 
-  test("content-free ping check, config-gated registration, offline Open-only alert, and act result handling", () => {
+  test("Addendum A endpoint flow, X-VS-Push header, strict parsePing (L3), offline alert, and act result handling", () => {
     assert.match(pushCode, /CONFIG_PATH = "\/__vibesquad\/push\/native\/config"/);
+    assert.match(pushCode, /ENDPOINT_PATH = "\/__vibesquad\/push\/native\/endpoint"/);
     assert.match(pushCode, /PENDING_PATH = "\/__vibesquad\/push\/pending"/);
     assert.match(pushCode, /ACT_PATH = "\/__vibesquad\/push\/act"/);
-    assert.match(pushCode, /optInt\("v", -1\) == 1 && obj\.optString\("type"\) == "ping"/);
+    assert.match(pushCode, /PUSH_HEADER_NAME = "X-VS-Push"/);
+    assert.match(pushCode, /PUSH_HEADER_VALUE = "1"/);
+    assert.match(pushCode, /conn\.setRequestProperty\(PUSH_HEADER_NAME, PUSH_HEADER_VALUE\)/);
+
+    // M1 Addendum A: config uses {enabled, ntfyBase}; no topicUrl/readToken anywhere
+    assert.match(pushCode, /cfg\.opt\("enabled"\) == true/);
+    assert.match(pushCode, /cfg\.optString\("ntfyBase", ""\)/);
+    assert.doesNotMatch(pushCode, /topicUrl|readToken/);
+    assert.match(pushCode, /openPinnedConnection\(app, host, ENDPOINT_PATH, "POST"\)/);
+    assert.match(pushCode, /ENDPOINT_PATH,\s*"DELETE"/);
+    assert.match(pushCode, /UP_EVENT_NEW_ENDPOINT ->[\s\S]*?goAsync\(\)[\s\S]*?VsPush\.handleNewEndpoint\(app, endpoint\)/);
+    assert.match(pushCode, /UP_EVENT_UNREGISTERED ->[\s\S]*?goAsync\(\)[\s\S]*?VsPush\.handleUnregistered\(app\)/);
+    // Sync re-POSTs stored valid endpoint on each successful config sync
+    assert.match(pushCode, /if \(validExisting != null\)[\s\S]*?postEndpoint\(app, host, validExisting\)/);
+    // Forget deletes remote endpoint BEFORE dropping ca:$key and cookie
+    const forgetBody = trustCode.slice(trustCode.indexOf("fun forget("), trustCode.indexOf("fun probe("));
+    assert.ok(forgetBody.indexOf("VsPush.unregister(c, key, deleteRemote = true)") < forgetBody.indexOf('.remove("ca:$key")'));
+
+    // L3: strict parsePing (int 1, string "ping", no other keys)
+    assert.match(pushCode, /obj\.length\(\) == 2/);
+    assert.match(pushCode, /v is Int && v == 1/);
+    assert.match(pushCode, /type is String && type == "ping"/);
+    assert.doesNotMatch(pushCode, /optInt\("v"/);
+
+    // L1: activeHost migrates a single pre-existing pinned host when active_host is unset
+    assert.match(trustCode, /val pinned = p\.all\.keys[\s\S]*?startsWith\("ca:"\)[\s\S]*?if \(pinned\.size == 1\)/);
+
+    // L2: action intent carries EXTRA_HOST and VsActionReceiver never falls back to activeHost
+    assert.match(pushCode, /EXTRA_HOST = "host"/);
+    assert.match(pushCode, /putExtra\(EXTRA_HOST, host\)/);
+    assert.match(pushCode, /for \(card in items\) showCardNotification\(app, card, authority\)/);
+    assert.match(recvCode, /intent\.getStringExtra\(VsPush\.EXTRA_HOST\)\?\.let \{ VsTrust\.key\(it\) \}/);
+    assert.doesNotMatch(recvCode, /activeHost/);
+
     assert.match(pushCode, /VibeSquad needs you — Open to view/);
     assert.match(recvCode, /200, 409 ->[\s\S]*?cancelNotification/);
     assert.match(recvCode, /403 ->[\s\S]*?Protected — Open phone to handle/);
