@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import pngjs from "pngjs";
-import { handleDarkroomEdit } from "../server/darkroom-edit.mjs";
+import { getDarkroomQueueStats, handleDarkroomEdit, MAX_CONCURRENT_WORKERS } from "../server/darkroom-edit.mjs";
 
 const { PNG } = pngjs;
 
@@ -489,7 +489,7 @@ test("bad pictures return plain error messages without crashing, and worker time
   });
   assert.equal(missing.status, 404);
 
-  // Worker timeout returns 504 cleanly
+  // Worker timeout returns 504 cleanly and releases queue/worker slots after worker.terminate() (L2)
   const fxTimeout = await directFixture(t, { workerTimeoutMs: 1 });
   put(join(fxTimeout.generated, "art/slow/img.png"), makePng(64, 64, () => [255, 0, 255, 255]));
   const slowRes = await fxTimeout.post("edit", {
@@ -500,4 +500,145 @@ test("bad pictures return plain error messages without crashing, and worker time
   });
   assert.equal(slowRes.status, 504);
   assert.match((await slowRes.json()).error, /timed out/i);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
+});
+
+test("M2/L2: enforces process-wide worker cap (2), per-project 429 queue depth cap, and zero leaks on throw or timeout", async (t) => {
+  assert.equal(MAX_CONCURRENT_WORKERS, 2);
+
+  // 1. Process-wide worker cap (2) across 4 distinct projects running concurrently
+  let maxObservedActive = 0;
+  const home = mkdtempSync(join(temp, "workers-"));
+  const cwd = join(home, "repo");
+  mkdirSync(cwd);
+  const sendJson = (res, status, value) => {
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+  };
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); } catch (e) { reject(e); }
+    });
+    req.on("error", reject);
+  });
+  const req = await serve(t, (r, res) =>
+    handleDarkroomEdit(r, res, [cwd], sendJson, readBody, true, {
+      vibesquadHome: home,
+      _onWorkerState({ phase, activeWorkers }) {
+        if (phase === "start" && activeWorkers > maxObservedActive) {
+          maxObservedActive = activeWorkers;
+        }
+      },
+    }),
+  );
+
+  const img = makePng(32, 32, () => [255, 0, 255, 255]);
+  const projects = ["ProjA", "ProjB", "ProjC", "ProjD"];
+  for (const project of projects) {
+    put(join(home, "generated", project, "art/w/img.png"), img);
+  }
+  const parallelResponses = await Promise.all(
+    projects.map((project) =>
+      req("edit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cwd,
+          project,
+          source: "generated",
+          path: "art/w/img.png",
+          op: "cutout",
+          params: { color: "#ff00ff" },
+        }),
+      }),
+    ),
+  );
+  for (const r of parallelResponses) assert.equal(r.status, 200);
+  assert.ok(maxObservedActive >= 1 && maxObservedActive <= 2, `expected active workers <= 2, saw ${maxObservedActive}`);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
+
+  // 2. Per-project queue depth limit returns 429 with a plain message
+  const fxCap = await directFixture(t, { maxProjectQueueDepth: 2 });
+  put(join(fxCap.generated, "art/q/img.png"), img);
+  const burst = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      fxCap.post("edit", {
+        source: "generated",
+        path: "art/q/img.png",
+        op: "cutout",
+        params: { color: "#ff00ff" },
+      }),
+    ),
+  );
+  const statuses = burst.map((r) => r.status);
+  const rejected429 = burst.filter((r) => r.status === 429);
+  assert.ok(rejected429.length >= 1, `expected at least one 429, got statuses ${JSON.stringify(statuses)}`);
+  for (const r of rejected429) {
+    const body = await r.json();
+    assert.equal(body.ok, false);
+    assert.match(body.error, /too many|queued/i);
+    assert.ok(!body.error.includes("\n"));
+  }
+  assert.ok(statuses.includes(200), `expected queued requests to succeed, got ${JSON.stringify(statuses)}`);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
+
+  // 3. No leak on throw: failing request does not block or leak the next queued request
+  const [badRes, goodRes] = await Promise.all([
+    fxCap.post("edit", {
+      source: "generated",
+      path: "art/q/img.png",
+      op: "crop",
+      params: { x: 999, y: 0, width: 1, height: 1 },
+    }),
+    fxCap.post("edit", {
+      source: "generated",
+      path: "art/q/img.png",
+      op: "crop",
+      params: { x: 0, y: 0, width: 4, height: 4 },
+    }),
+  ]);
+  assert.equal(badRes.status, 400);
+  assert.equal(goodRes.status, 200);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
+
+  // 4. No leak on timeout: timed-out request awaits worker.terminate() and allows a follow-up request
+  let timeoutMs = 1;
+  const reqToggle = await serve(t, (r, res) =>
+    handleDarkroomEdit(r, res, [cwd], sendJson, readBody, true, {
+      vibesquadHome: home,
+      workerTimeoutMs: timeoutMs,
+      maxProjectQueueDepth: 2,
+    }),
+  );
+  const timedOut = await reqToggle("edit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd,
+      project: "ProjA",
+      source: "generated",
+      path: "art/w/img.png",
+      op: "cutout",
+      params: { color: "#ff00ff" },
+    }),
+  });
+  assert.equal(timedOut.status, 504);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
+
+  timeoutMs = 30_000;
+  const recovered = await reqToggle("edit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd,
+      project: "ProjA",
+      source: "generated",
+      path: "art/w/img.png",
+      op: "crop",
+      params: { x: 0, y: 0, width: 4, height: 4 },
+    }),
+  });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(getDarkroomQueueStats(), { activeWorkers: 0, waitingWorkers: 0, queuedProjects: 0 });
 });

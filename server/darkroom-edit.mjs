@@ -18,6 +18,8 @@ export const MAX_SLICES = 256;
 export const MAX_GRID_CELLS = 4096;
 export const MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024;
 export const WORKER_TIMEOUT_MS = 30_000;
+export const MAX_CONCURRENT_WORKERS = 2;
+export const MAX_PROJECT_QUEUE_DEPTH = 4;
 
 const EDIT_OPS = new Set(["crop", "resize", "cutout"]);
 const ALLOWED_SOURCES = new Set(["project", "generated", "scratch", "repo-scratch"]);
@@ -35,18 +37,67 @@ function failEdit(status, message) {
   throw new DarkroomEditError(status, message);
 }
 
-// One active pixel job at a time per project (also serializes manifest updates).
+// One active pixel job at a time per project (also serializes manifest updates),
+// with a bounded per-project queue depth and a small process-wide worker limit.
 const projectQueues = new Map();
+const projectQueueDepth = new Map();
+let activeWorkers = 0;
+const workerWaiters = [];
 
-function runPerProject(key, task) {
+function runPerProject(key, task, maxDepth = MAX_PROJECT_QUEUE_DEPTH) {
+  const depth = projectQueueDepth.get(key) ?? 0;
+  if (depth >= maxDepth) {
+    return Promise.reject(
+      new DarkroomEditError(429, "Too many Darkroom image edits are queued for this project. Try again in a moment."),
+    );
+  }
+  projectQueueDepth.set(key, depth + 1);
   const prev = projectQueues.get(key) ?? Promise.resolve();
-  const next = prev.then(task);
-  const cleanup = () => {
+  const next = prev.catch(() => {}).then(async () => {
+    try {
+      return await task();
+    } finally {
+      const remaining = (projectQueueDepth.get(key) ?? 1) - 1;
+      if (remaining <= 0) projectQueueDepth.delete(key);
+      else projectQueueDepth.set(key, remaining);
+    }
+  });
+  const clearTail = () => {
     if (projectQueues.get(key) === tail) projectQueues.delete(key);
   };
-  const tail = next.then(cleanup, cleanup);
+  const tail = next.then(clearTail, clearTail);
   projectQueues.set(key, tail);
   return next;
+}
+
+function acquireWorkerSlot(limit = MAX_CONCURRENT_WORKERS) {
+  if (activeWorkers < limit) {
+    activeWorkers += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    workerWaiters.push({ limit, resolve });
+  });
+}
+
+function releaseWorkerSlot() {
+  activeWorkers = Math.max(0, activeWorkers - 1);
+  for (let i = 0; i < workerWaiters.length; i++) {
+    if (activeWorkers < workerWaiters[i].limit) {
+      const [waiter] = workerWaiters.splice(i, 1);
+      activeWorkers += 1;
+      waiter.resolve();
+      return;
+    }
+  }
+}
+
+export function getDarkroomQueueStats() {
+  return {
+    activeWorkers,
+    waitingWorkers: workerWaiters.length,
+    queuedProjects: projectQueueDepth.size,
+  };
 }
 
 function formatByteCap(bytes) {
@@ -324,18 +375,21 @@ function normalizeEditOp(op, params) {
   };
 }
 
-function runInWorker(payload, timeoutMs) {
+function runWorkerProcess(payload, timeoutMs) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL(import.meta.url), { workerData: payload });
     let settled = false;
+    let settling = false;
     const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
+      if (settled || settling) return;
+      settling = true;
       clearTimeout(timer);
-      fn(value);
+      worker.terminate().catch(() => {}).finally(() => {
+        settled = true;
+        fn(value);
+      });
     };
     const timer = setTimeout(() => {
-      worker.terminate().catch(() => {});
       finish(reject, new DarkroomEditError(504, "Image processing timed out."));
     }, timeoutMs);
 
@@ -350,11 +404,25 @@ function runInWorker(payload, timeoutMs) {
       finish(reject, new DarkroomEditError(400, error?.message || "Image processing failed."));
     });
     worker.once("exit", (code) => {
-      if (!settled) {
-        finish(reject, new DarkroomEditError(500, `Image worker exited unexpectedly (code ${code}).`));
+      if (!settled && !settling) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new DarkroomEditError(500, `Image worker exited unexpectedly (code ${code}).`));
       }
     });
   });
+}
+
+async function runInWorker(payload, timeoutMs, opts = {}) {
+  const limit = opts.maxConcurrentWorkers ?? MAX_CONCURRENT_WORKERS;
+  await acquireWorkerSlot(limit);
+  opts.onWorkerState?.({ phase: "start", activeWorkers });
+  try {
+    return await runWorkerProcess(payload, timeoutMs);
+  } finally {
+    releaseWorkerSlot();
+    opts.onWorkerState?.({ phase: "end", activeWorkers });
+  }
 }
 
 function executeWorkerTask(data) {
@@ -422,6 +490,9 @@ export async function handleDarkroomEdit(req, res, roots, sendJson, readBody, ow
   const maxSlices = options.maxSlices ?? MAX_SLICES;
   const maxTotalOutputBytes = options.maxTotalOutputBytes ?? MAX_TOTAL_OUTPUT_BYTES;
   const workerTimeoutMs = options.workerTimeoutMs ?? WORKER_TIMEOUT_MS;
+  const maxProjectQueueDepth = options.maxProjectQueueDepth ?? MAX_PROJECT_QUEUE_DEPTH;
+  const maxConcurrentWorkers = options.maxConcurrentWorkers ?? MAX_CONCURRENT_WORKERS;
+  const workerOpts = { maxConcurrentWorkers, onWorkerState: options._onWorkerState };
   const action = new URL(req.url, "http://x").pathname.split("/").at(-1);
   if (action !== "edit" && action !== "slice") return fail(404, "unknown darkroom edit route");
 
@@ -492,6 +563,7 @@ export async function handleDarkroomEdit(req, res, roots, sendJson, readBody, ow
             limits: { maxTotalOutputBytes },
           },
           workerTimeoutMs,
+          workerOpts,
         );
         const outBuf = Buffer.from(
           workerResult.data.buffer,
@@ -552,6 +624,7 @@ export async function handleDarkroomEdit(req, res, roots, sendJson, readBody, ow
           limits: { maxSlices, maxTotalOutputBytes },
         },
         workerTimeoutMs,
+        workerOpts,
       );
 
       const slices = workerResult.slices.map((s) => ({
@@ -619,7 +692,7 @@ export async function handleDarkroomEdit(req, res, roots, sendJson, readBody, ow
         totalBytes: workerResult.totalBytes,
         takes,
       };
-    });
+    }, maxProjectQueueDepth);
 
     return sendJson(res, 200, result);
   } catch (error) {
