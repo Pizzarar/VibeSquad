@@ -254,14 +254,19 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
       return { ...reusedPreview, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
     }
   }
-  const shaChanged = Boolean(prior?.pinnedSha && !shasMatch(prior.pinnedSha, sha));
+  const priorPin = readJson(pinFile(project, ref, home));
+  const willReusePrior = Boolean(prior?.versionId && priorPin && shasMatch(priorPin.pinnedSha, sha) && priorPin.versionId === prior.versionId);
+  const pruneOutgoing = Boolean(prior?.versionId && !willReusePrior);
   let prunedPrior = false;
   if (prior?.scratch || running) {
-    const stopped = await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: shaChanged, registerOpts });
+    const stopped = await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing, registerOpts });
     prunedPrior = Boolean(stopped?.prunedVersionId && stopped.prunedVersionId === prior?.versionId);
   }
-  if (!prunedPrior && prior?.versionId && shaChanged) {
+  if (!prunedPrior && prior?.versionId && pruneOutgoing) {
     await pruneVersion(project, prior.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
+  }
+  if (priorPin?.versionId && priorPin.versionId !== prior?.versionId && !shasMatch(priorPin.pinnedSha, sha)) {
+    await pruneVersion(project, priorPin.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
   }
   const unit = previewSlug(ref);
   const sc = createLocalScratch({ root, project, unit, branch: ref, repoRoot });
@@ -315,8 +320,8 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     child.unref();
     const url = `http://127.0.0.1:${port}/`;
     const pinned = readJson(pinFile(project, ref, home));
-    const reuseVersion = pinned && pinned.pinnedSha === sha ? pinned.versionId : null;
-    const pinnedAt = pinned && pinned.pinnedSha === sha ? pinned.pinnedAt : new Date().toISOString();
+    const reuseVersion = pinned && shasMatch(pinned.pinnedSha, sha) ? pinned.versionId : null;
+    const pinnedAt = pinned && shasMatch(pinned.pinnedSha, sha) ? pinned.pinnedAt : new Date().toISOString();
     // Work out the badge and title (both read git) before publishing the stamp or registering a playable
     // version, so a failure here cannot strand a ready build in the queue.
     const badge = previewBadge({ project, ref, repoRoot, pinnedSha: sha, home });
@@ -487,6 +492,15 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
+  if (rec.versionId && !prunedVersionId && !versionStoreLock) {
+    // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath.
+    await updateVersionLaunch(
+      project,
+      rec.versionId,
+      { runnablePath: null, launchScript: null, meta: { port: null, url: null } },
+      registerOpts ?? (home ? { homeDir: home } : {}),
+    );
+  }
   rmSync(stateFile(project, ref, home), { force: true });
   rmSync(serveCfgFile(project, ref, home), { force: true });
   return { stopped: true, port: rec.port, scratch: rec.scratch, prunedVersionId };
