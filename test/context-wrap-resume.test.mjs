@@ -2020,3 +2020,123 @@ test("2067-32: Bug707 M2 — crash after label or after ping reloads safely with
     try { rmSync(blockerTmpDir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test("2067-33: Bug707 M3 — missing agent or 404 label stops retrying; fallback retry cap removes entry; recovery reads agent list once per run", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const mkPending = (deadId, extra = {}) => ({
+    deadId,
+    turnId: `t-${deadId}`,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    title: `Worker-${deadId}`,
+    cwd: LINKED_WT,
+    worktreePath: LINKED_WT,
+    profileName: "Implement",
+    fromProvider: "claude",
+    fromModel: "claude-opus-5-5",
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      profile: "Implement",
+      stakes: "normal",
+      unit: "unit-2067-demo",
+      job: "unit-2067-demo",
+      "vs.parent": "rn-lead",
+    },
+    depth: 0,
+    nextStep: "finish tests",
+    rawLast: HANDOFF_NOTE,
+    originalPrompt: ORIG_PROMPT,
+    createdAt: Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 60_000,
+    ...extra,
+  });
+
+  // (a) Agent absent from successful list -> counts as label done, does not call updateAgent, clears entry immediately.
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m3-gone": mkPending("rn-b707-m3-gone") }));
+  let labelCallsA = 0;
+  const backendA = makeFakeBackend({ agents: [lead] }); // dead worker is absent!
+  backendA.updateAgent = async () => {
+    labelCallsA++;
+    throw Object.assign(new Error("no such agent"), { status: 404 });
+  };
+  const hostA = await createRunnerHookHost(backendA, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 15, contextResumeRecoveryMaxRetryMs: 30 },
+  });
+  try {
+    await hostA.dispose.recoverPendingContextResumes();
+    assert.equal(labelCallsA, 0, "missing agent absent from list must count as label done without calling setLabels");
+    assert.equal(backendA.sent.filter((m) => m.id === lead.id).length, 1, "lead still gets 1 fallback ping");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m3-gone"], undefined, "entry cleared immediately");
+  } finally {
+    hostA.dispose();
+  }
+
+  // (b) Agent present in list, but setLabels returns 404 -> counts as label done, clears entry.
+  const wB = makeWorker("rn-b707-m3-404", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m3-404": mkPending("rn-b707-m3-404") }));
+  const backendB = makeFakeBackend({ agents: [lead, wB] });
+  backendB.updateAgent = async () => {
+    throw Object.assign(new Error("404 agent not found"), { status: 404 });
+  };
+  const hostB = await createRunnerHookHost(backendB, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 15, contextResumeRecoveryMaxRetryMs: 30 },
+  });
+  try {
+    await hostB.dispose.recoverPendingContextResumes();
+    assert.equal(backendB.sent.filter((m) => m.id === lead.id).length, 1);
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m3-404"], undefined, "404 on label write must count as label done and clear entry");
+  } finally {
+    hostB.dispose();
+  }
+
+  // (c) Persistent lead send failure hits fallback attempt cap -> removes entry and stops retrying.
+  const wC = makeWorker("rn-b707-m3-cap", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b707-m3-cap": mkPending("rn-b707-m3-cap") }));
+  let sendTriesC = 0;
+  const backendC = makeFakeBackend({ agents: [lead, wC] });
+  backendC.sendAgentPrompt = async () => {
+    sendTriesC++;
+    throw new Error("permanent send outage");
+  };
+  const hostC = await createRunnerHookHost(backendC, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 15, contextResumeRecoveryMaxRetryMs: 25, contextResumeFallbackMaxAttempts: 3 },
+  });
+  try {
+    const deadline = Date.now() + 2000;
+    while (JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m3-cap"] && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b707-m3-cap"], undefined, "fallback retry cap must remove pending entry");
+    assert.equal(sendTriesC, 3, "must stop after exactly maxAttempts (3) retries");
+  } finally {
+    hostC.dispose();
+  }
+
+  // (d) Three stale entries in one recovery run -> listAgents called ONCE for the whole recovery loop (not 3 times).
+  const wD1 = makeWorker("rn-b707-m3-d1", { archivedAt: new Date().toISOString() });
+  const wD2 = makeWorker("rn-b707-m3-d2", { archivedAt: new Date().toISOString() });
+  const wD3 = makeWorker("rn-b707-m3-d3", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-b707-m3-d1": mkPending("rn-b707-m3-d1"),
+    "rn-b707-m3-d2": mkPending("rn-b707-m3-d2"),
+    "rn-b707-m3-d3": mkPending("rn-b707-m3-d3"),
+  }));
+  let listCallsD = 0;
+  const backendD = makeFakeBackend({
+    agents: [lead, wD1, wD2, wD3],
+    onList: () => { listCallsD++; },
+  });
+  const hostD = await createRunnerHookHost(backendD, { startWatcher: false });
+  try {
+    await hostD.dispose.recoverPendingContextResumes();
+    assert.equal(listCallsD, 1, `expected 1 list call for 3 stale entries, got ${listCallsD}`);
+    assert.equal(backendD.sent.filter((m) => m.id === lead.id).length, 3);
+  } finally {
+    hostD.dispose();
+  }
+});
