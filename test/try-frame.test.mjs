@@ -324,6 +324,10 @@ test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths
   assert.equal(isTryFrameAssetRequest({ method: "HEAD", url: `/__vibesquad/try-frame/${tok}/assets/game.wasm` }), true);
   assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${"A".repeat(24)}/` }), true);
   assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${"Z_-0".repeat(16)}/a.js` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/my%20hero.png` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/assets/app.js?v=3` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/?screen=main` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/100%25.png` }), true);
 
   for (const bad of [
     { method: "POST", url: `/__vibesquad/try-frame/${tok}/` },
@@ -336,16 +340,28 @@ test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths
     { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(23)}/` },
     { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(65)}/` },
     { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(23)}$/` },
+    { method: "GET", url: `/__vibesquad/try-frame/${"a".repeat(22)}%61/` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%2fb` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%2Fb` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2e%2e/api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2e/index.html` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%252e%252e/api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%252f/api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%255c/api/teams` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2500` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%25%32%65%25%32%65/x` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/../api/teams` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/./index.html` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%5cb` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%5Cb` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a\\b` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}//assets/a.js` },
-    { method: "GET", url: `/__vibesquad/try-frame/${tok}/?x=1` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%00b` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%0ab` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%zz` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}?x=/` },
+    { method: "GET", url: `/__vibesquad/try-frame?x=/__vibesquad/try-frame/${tok}/` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/#frag` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a\0b` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a b` },
@@ -365,6 +381,7 @@ test("handleMeshnetHttps (real createMeshnetMux): cookie-less try-frame asset wo
   mkdirSync(assets, { recursive: true });
   writeFileSync(join(dist, "index.html"), `<!doctype html><html><head><script type="module" src="/assets/app.js"></script></head><body>Mesh OK</body></html>`);
   writeFileSync(join(assets, "app.js"), "console.log('mesh');\n");
+  writeFileSync(join(dist, "my hero.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   t.after(() => rmSync(base, { recursive: true, force: true }));
 
   process.env.VIBESQUAD_MESHNET_IP = "100.64.0.7";
@@ -430,6 +447,25 @@ test("handleMeshnetHttps (real createMeshnetMux): cookie-less try-frame asset wo
   assert.equal(okOriginNull.headers.get("access-control-allow-credentials"), null);
   assertSecurityHeaders(okOriginNull, "mesh GET Origin: null");
 
+  // Real build paths with spaces and query strings succeed with no cookie and sandbox headers
+  const okSpace = await httpsCall({ path: `${minted.url}my%20hero.png` });
+  assert.equal(okSpace.status, 200, "file with a space must succeed");
+  assert.equal(okSpace.headers.get("content-type"), "image/png");
+  assertSecurityHeaders(okSpace, "mesh GET spaced file");
+  assert.equal(okSpace.headers.get("set-cookie"), null);
+
+  const okQueryFile = await httpsCall({ path: `${minted.url}assets/app.js?v=3` });
+  assert.equal(okQueryFile.status, 200, "file?v=3 must succeed");
+  assert.ok(okQueryFile.text.includes("console.log('mesh');"));
+  assertSecurityHeaders(okQueryFile, "mesh GET file?v=3");
+  assert.equal(okQueryFile.headers.get("set-cookie"), null);
+
+  const okFrameQuery = await httpsCall({ path: `${minted.url}?screen=main&v=3` });
+  assert.equal(okFrameQuery.status, 200, "frame address with query must succeed");
+  assert.ok(okFrameQuery.text.includes("Mesh OK"));
+  assertSecurityHeaders(okFrameQuery, "mesh GET frame?screen=main");
+  assert.equal(okFrameQuery.headers.get("set-cookie"), null);
+
   // Unknown valid-shape token with NO cookie -> try-frame's own 404 with security headers (never falls through)
   const unknownTok = "Z".repeat(32);
   const unknownRes = await httpsCall({ path: `/__vibesquad/try-frame/${unknownTok}/` });
@@ -462,12 +498,17 @@ test("handleMeshnetHttps (real createMeshnetMux): cookie-less try-frame asset wo
     ["encoded slash lower", { path: `${fresh.url}a%2fb` }],
     ["encoded slash upper", { path: `${fresh.url}a%2Fb` }],
     ["encoded dot segment", { path: `${fresh.url}%2e%2e/api/teams` }],
+    ["double-encoded dot-dot", { path: `${fresh.url}%252e%252e/api/teams` }],
+    ["double-encoded slash", { path: `${fresh.url}%252f/api/teams` }],
+    ["double-encoded backslash", { path: `${fresh.url}%255c/api/teams` }],
+    ["encoded null", { path: `${fresh.url}a%00b` }],
+    ["bad escape %zz", { path: `${fresh.url}%zz` }],
+    ["truncated escape %2", { path: `${fresh.url}%2` }],
     ["dot-dot segment", { path: `${fresh.url}../api/teams` }],
     ["dot segment", { path: `${fresh.url}./index.html` }],
     ["encoded backslash", { path: `${fresh.url}a%5cb` }],
     ["literal backslash", { path: `${fresh.url}a\\b` }],
     ["double slash", { path: `${fresh.url}/assets/app.js` }],
-    ["query string", { path: `${fresh.url}?x=1` }],
     ["query right after token", { path: `/__vibesquad/try-frame/${tok}?x=/` }],
     ["query right after prefix", { path: `/__vibesquad/try-frame?x=${fresh.url}` }],
     ["absolute-form URL", { path: `http://100.64.0.7:4180${fresh.url}` }],

@@ -13,7 +13,14 @@ import { withTryPlace } from "./try-place.mjs";
 
 export const TRY_FRAME_PREFIX = "/__vibesquad/try-frame";
 const TOKEN_PATH_RE = /^\/__vibesquad\/try-frame\/([A-Za-z0-9_-]{24,64})(\/.*)?$/;
-const TRY_FRAME_ASSET_URL_RE = /^\/__vibesquad\/try-frame\/[A-Za-z0-9_-]{24,64}\//;
+const TRY_FRAME_ASSET_URL_RE = /^\/__vibesquad\/try-frame\/([A-Za-z0-9_-]{24,64})(\/.*)$/;
+const UNSAFE_PERCENT_ESCAPE_RE = /%(?:2f|5c|2e|0[0-9a-f]|1[0-9a-f]|7f)/i;
+
+function hasUnsafeSubPath(s) {
+  return /[\u0000-\u001f\u007f\\]/.test(s)
+    || s.includes("//")
+    || s.split("/").some(seg => seg === "." || seg === "..");
+}
 const VERSION_ID_RE = /^pv_[a-z0-9_-]{6,32}$/;
 
 const DEFAULT_TTL_MS = 2 * 60 * 60_000; // 2 hours
@@ -258,16 +265,43 @@ export function isTryFrameAssetPath(path) {
 
 /**
  * Strict pre-auth matcher for cookie-less try-frame asset requests.
- * Allows ONLY GET/HEAD whose raw request-target starts with `/__vibesquad/try-frame/<24..64 base64url chars>/`
- * and contains no query string, fragment, percent-encoding, backslash, double slash, dot segment, or control chars.
+ * Allows ONLY GET/HEAD whose raw path (before the first `?`) has a literal `/__vibesquad/try-frame/<24..64 base64url chars>/`
+ * prefix/token. Percent escapes are allowed only AFTER the token segment when one decode succeeds and neither the decoded path
+ * nor any nested decode contains control chars, backslashes, encoded slashes, dot segments, or double slashes.
  */
 export function isTryFrameAssetRequest(req) {
   if (!req || (req.method !== "GET" && req.method !== "HEAD")) return false;
   const raw = req.url;
-  if (typeof raw !== "string" || !TRY_FRAME_ASSET_URL_RE.test(raw)) return false;
-  if (/[?#%\\\u0000-\u0020\u007f]/.test(raw) || raw.includes("//")) return false;
-  if (raw.split("/").some(seg => seg === "." || seg === "..")) return false;
-  return true;
+  if (typeof raw !== "string" || /[\u0000-\u0020\u007f#]/.test(raw)) return false;
+  const qIdx = raw.indexOf("?");
+  const rawPath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const match = TRY_FRAME_ASSET_URL_RE.exec(rawPath);
+  if (!match) return false;
+  const subPath = match[2];
+  if (hasUnsafeSubPath(subPath) || /%(?:2f|5c)/i.test(subPath)) return false;
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(subPath);
+  } catch {
+    return false;
+  }
+  if (hasUnsafeSubPath(decoded) || decoded.split("/").length !== subPath.split("/").length) return false;
+
+  let cur = decoded;
+  for (let i = 0; i < 8 && cur.includes("%"); i += 1) {
+    if (UNSAFE_PERCENT_ESCAPE_RE.test(cur)) return false;
+    let next;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (next === cur) return true;
+    if (hasUnsafeSubPath(next) || next.split("/").length !== cur.split("/").length) return false;
+    cur = next;
+  }
+  return !cur.includes("%") || !UNSAFE_PERCENT_ESCAPE_RE.test(cur);
 }
 
 function acceptsGzip(req) {

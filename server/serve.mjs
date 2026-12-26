@@ -475,7 +475,7 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
     // Route ONLY exact GET/HEAD asset paths straight to tryFrame so unknown/expired tokens end in its own 404
     // and can never read cookies, set cookies, or fall through to any other route.
-    if (isTryFrameAssetRequest(req)) return tryFrame.handleAssetRequest(req, res, req.url);
+    if (isTryFrameAssetRequest(req)) return tryFrame.handleAssetRequest(req, res, path);
     const dev = authenticate(req);
     if (!dev) return originRefusal(req) ? sendCrossSiteRefused(req, res) : sendUnpaired(req, res); // X1-E4b L4: cookie write off-site
     return handle(req, res);
