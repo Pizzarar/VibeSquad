@@ -458,6 +458,59 @@ function assertNoGitRedirections(gitDirReal, commonDirReal, refName = null) {
   assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
 }
 
+function snapshotDirIdentity(path, message) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isDirectory() || realpathSync(path) !== path) {
+    throw new ApplyError(403, message);
+  }
+  return { dev: st.dev, ino: st.ino };
+}
+
+function assertDirIdentity(path, expected, message) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (
+    !st ||
+    st.isSymbolicLink() ||
+    !st.isDirectory() ||
+    st.dev !== expected.dev ||
+    st.ino !== expected.ino ||
+    realpathSync(path) !== path
+  ) {
+    throw new ApplyError(403, message);
+  }
+}
+
+function assertRepoPinnedAndSafe(repoInfo, refName = null) {
+  const dotGitSt = lstatSync(repoInfo.dotGitPath, { throwIfNoEntry: false });
+  if (
+    !dotGitSt ||
+    dotGitSt.isSymbolicLink() ||
+    dotGitSt.isDirectory() !== repoInfo.dotGitIsDir ||
+    (!repoInfo.dotGitIsDir && !dotGitSt.isFile()) ||
+    dotGitSt.dev !== repoInfo.dotGitId.dev ||
+    dotGitSt.ino !== repoInfo.dotGitId.ino
+  ) {
+    throw new ApplyError(403, "Repository .git entry changed during apply and was refused");
+  }
+  assertDirIdentity(repoInfo.gitDirReal, repoInfo.gitDirId, "Repository git directory changed during apply and was refused");
+  assertDirIdentity(repoInfo.commonDirReal, repoInfo.commonDirId, "Repository common git directory changed during apply and was refused");
+  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, refName);
+}
+
+function pinSafeGit(safeGit, repoInfo) {
+  const pinArgs = ["--git-dir", repoInfo.gitDirReal];
+  const pinEnv = {
+    GIT_DIR: repoInfo.gitDirReal,
+    GIT_COMMON_DIR: repoInfo.commonDirReal,
+    GIT_OBJECT_DIRECTORY: join(repoInfo.commonDirReal, "objects"),
+  };
+  return (args, cwd, opts = {}) =>
+    safeGit([...pinArgs, ...args], cwd, {
+      ...opts,
+      env: { ...pinEnv, ...opts.env },
+    });
+}
+
 async function resolveAndVerifyRepo(safeGit, cwd, roots) {
   const repoRoot = realpathSync(cwd);
   const expectedDotGit = join(repoRoot, ".git");
@@ -505,7 +558,17 @@ async function resolveAndVerifyRepo(safeGit, cwd, roots) {
       throw new ApplyError(403, "Repository commondir redirection is not allowed");
     }
     assertNoGitRedirections(gitDirReal, commonDirReal);
-    return repoRoot;
+    const gitDirId = snapshotDirIdentity(gitDirReal, "Repository .git directory escapes project folder");
+    return {
+      repoRoot,
+      dotGitPath: expectedDotGit,
+      dotGitIsDir: true,
+      dotGitId: { dev: dotGitStat.dev, ino: dotGitStat.ino },
+      gitDirReal,
+      gitDirId,
+      commonDirReal,
+      commonDirId: gitDirId,
+    };
   }
 
   if (!dotGitStat.isFile()) {
@@ -583,7 +646,18 @@ async function resolveAndVerifyRepo(safeGit, cwd, roots) {
   }
 
   assertNoGitRedirections(gitDirReal, commonDirReal);
-  return repoRoot;
+  const gitDirId = snapshotDirIdentity(gitDirReal, "Linked worktree git directory is invalid");
+  const commonDirId = snapshotDirIdentity(commonDirReal, "Linked worktree common git directory is invalid");
+  return {
+    repoRoot,
+    dotGitPath: expectedDotGit,
+    dotGitIsDir: false,
+    dotGitId: { dev: dotGitStat.dev, ino: dotGitStat.ino },
+    gitDirReal,
+    gitDirId,
+    commonDirReal,
+    commonDirId,
+  };
 }
 
 /**
@@ -779,6 +853,7 @@ export async function applyDarkroomAsset({
   env = process.env,
   git = defaultGit,
   gitTimeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+  beforeUpdateRef,
 }) {
   if (!safeProject(project)) throw new ApplyError(400, "Invalid project");
   const segments = validateTargetPath(targetPath);
@@ -788,26 +863,28 @@ export async function applyDarkroomAsset({
   const newDimensions = parseImageDimensions(bytes, targetExt);
 
   const safeGit = makeSafeGit(git, gitTimeoutMs, env);
-  const repoRoot = await resolveAndVerifyRepo(safeGit, cwd, roots);
-  assertSupportedGitVersion(safeGit, repoRoot);
+  const repoInfo = await resolveAndVerifyRepo(safeGit, cwd, roots);
+  const { repoRoot } = repoInfo;
+  const pinnedGit = pinSafeGit(safeGit, repoInfo);
+  assertSupportedGitVersion(pinnedGit, repoRoot);
 
-  const base = resolveWorktreeBase(repoRoot, { git: safeGit, fetch: false });
-  const baseCommit = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `${base.baseRef}^{commit}`], repoRoot)?.trim();
+  const base = resolveWorktreeBase(repoRoot, { git: pinnedGit, fetch: false });
+  const baseCommit = tryGit(pinnedGit, ["rev-parse", "--verify", "--quiet", `${base.baseRef}^{commit}`], repoRoot)?.trim();
   if (!baseCommit) {
-    const rawBase = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", base.baseRef], repoRoot)?.trim();
+    const rawBase = tryGit(pinnedGit, ["rev-parse", "--verify", "--quiet", base.baseRef], repoRoot)?.trim();
     if (rawBase) {
       throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
     }
     throw new ApplyError(400, "Repository has no commits on its default branch");
   }
 
-  const { existsAtBase, baseBlobSha, baseMode } = preflightGitTree(safeGit, repoRoot, baseCommit, segments);
-  assertNoGitFilter(safeGit, repoRoot, baseCommit, targetPath);
+  const { existsAtBase, baseBlobSha, baseMode } = preflightGitTree(pinnedGit, repoRoot, baseCommit, segments);
+  assertNoGitFilter(pinnedGit, repoRoot, baseCommit, targetPath);
 
   // Read existing blob at baseCommit (if any) for idempotency & summary.
   let baseBlob = null;
   if (existsAtBase && baseBlobSha) {
-    baseBlob = tryGit(safeGit, ["cat-file", "blob", baseBlobSha], repoRoot, { buffer: true });
+    baseBlob = tryGit(pinnedGit, ["cat-file", "blob", baseBlobSha], repoRoot, { buffer: true });
     if (!baseBlob) {
       throw new ApplyError(409, "Repository is missing a required git object; cannot apply without network access");
     }
@@ -817,7 +894,7 @@ export async function applyDarkroomAsset({
   }
   const oldDimensions = baseBlob ? parseImageDimensions(baseBlob, targetExt) : null;
   const baseHasImport = Boolean(
-    tryGit(safeGit, ["cat-file", "-e", `${baseCommit}:${targetPath}.import`], repoRoot) !== null,
+    tryGit(pinnedGit, ["cat-file", "-e", `${baseCommit}:${targetPath}.import`], repoRoot) !== null,
   );
   const summary = {
     action: existsAtBase ? "replaced" : "new",
@@ -830,6 +907,7 @@ export async function applyDarkroomAsset({
   };
 
   const branch = makeApplyBranch(targetPath, baseCommit, sourceSha);
+  const refName = `refs/heads/${branch}`;
   const lockKey = `${repoRoot}\0${branch}`;
 
   const finishResult = async (commit, alreadyApplied) => {
@@ -864,9 +942,9 @@ export async function applyDarkroomAsset({
 
   const run = async () => {
     // Idempotency: if our deterministic branch already exists with the exact single-file commit & bytes, return it.
-    const existingTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
+    const existingTip = tryGit(pinnedGit, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`], repoRoot)?.trim();
     if (existingTip) {
-      if (isExactAppliedCommit(safeGit, repoRoot, existingTip, baseCommit, targetPath, sourceSha, baseMode)) {
+      if (isExactAppliedCommit(pinnedGit, repoRoot, existingTip, baseCommit, targetPath, sourceSha, baseMode)) {
         return await finishResult(existingTip, true);
       }
       throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
@@ -876,7 +954,7 @@ export async function applyDarkroomAsset({
     const branchParts = branch.split("/");
     for (let i = 1; i < branchParts.length; i++) {
       const prefixBranch = branchParts.slice(0, i).join("/");
-      if (tryGit(safeGit, ["show-ref", "--verify", "--quiet", `refs/heads/${prefixBranch}`], repoRoot) !== null) {
+      if (tryGit(pinnedGit, ["show-ref", "--verify", "--quiet", `refs/heads/${prefixBranch}`], repoRoot) !== null) {
         throw new ApplyError(409, `Cannot create branch '${branch}' because branch '${prefixBranch}' already exists`);
       }
     }
@@ -888,14 +966,16 @@ export async function applyDarkroomAsset({
     const tmpIndex = join(tmpDir, "index");
     let commit = null;
     try {
-      const blobSha = safeGit(["hash-object", "-w", "--no-filters", "--stdin"], repoRoot, { input: bytes }).trim();
+      // Re-verify pinned git directories and symlink checks right before the first object write.
+      assertRepoPinnedAndSafe(repoInfo, refName);
+      const blobSha = pinnedGit(["hash-object", "-w", "--no-filters", "--stdin"], repoRoot, { input: bytes }).trim();
       const indexEnv = { GIT_INDEX_FILE: tmpIndex };
-      safeGit(["read-tree", baseCommit], repoRoot, { env: indexEnv });
-      safeGit(["update-index", "--add", "--cacheinfo", baseMode, blobSha, targetPath], repoRoot, { env: indexEnv });
-      const treeSha = safeGit(["write-tree"], repoRoot, { env: indexEnv }).trim();
+      pinnedGit(["read-tree", baseCommit], repoRoot, { env: indexEnv });
+      pinnedGit(["update-index", "--add", "--cacheinfo", baseMode, blobSha, targetPath], repoRoot, { env: indexEnv });
+      const treeSha = pinnedGit(["write-tree"], repoRoot, { env: indexEnv }).trim();
 
-      const hasName = Boolean(tryGit(safeGit, ["config", "--get", "user.name"], repoRoot)?.trim());
-      const hasEmail = Boolean(tryGit(safeGit, ["config", "--get", "user.email"], repoRoot)?.trim());
+      const hasName = Boolean(tryGit(pinnedGit, ["config", "--get", "user.name"], repoRoot)?.trim());
+      const hasEmail = Boolean(tryGit(pinnedGit, ["config", "--get", "user.email"], repoRoot)?.trim());
       const commitArgs = [
         ...(hasName ? [] : ["-c", "user.name=VibeSquad Darkroom"]),
         ...(hasEmail ? [] : ["-c", "user.email=darkroom@vibesquad.local"]),
@@ -906,16 +986,30 @@ export async function applyDarkroomAsset({
         "-m",
         sanitizeCommitMessage(commitMessage, targetPath),
       ];
-      commit = safeGit(commitArgs, repoRoot).trim();
+      commit = pinnedGit(commitArgs, repoRoot).trim();
+
+      if (beforeUpdateRef) {
+        await beforeUpdateRef({
+          repoRoot,
+          gitDir: repoInfo.gitDirReal,
+          commonDir: repoInfo.commonDirReal,
+          branch,
+          refName,
+        });
+      }
+
+      // Limit: we do not defend against another program running as the same user winning a
+      // microsecond race after this last check before git update-ref writes the ref.
+      assertRepoPinnedAndSafe(repoInfo, refName);
 
       const zeroOid = "0".repeat(commit.length);
       try {
-        safeGit(["update-ref", `refs/heads/${branch}`, commit, zeroOid], repoRoot);
+        pinnedGit(["update-ref", refName, commit, zeroOid], repoRoot);
       } catch (refError) {
         // Handle a concurrent creator racing on the same deterministic branch ref.
-        const racedTip = tryGit(safeGit, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], repoRoot)?.trim();
+        const racedTip = tryGit(pinnedGit, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`], repoRoot)?.trim();
         if (racedTip) {
-          if (isExactAppliedCommit(safeGit, repoRoot, racedTip, baseCommit, targetPath, sourceSha, baseMode)) {
+          if (isExactAppliedCommit(pinnedGit, repoRoot, racedTip, baseCommit, targetPath, sourceSha, baseMode)) {
             return await finishResult(racedTip, true);
           }
           throw new ApplyError(409, `Branch '${branch}' already exists with different content`);
