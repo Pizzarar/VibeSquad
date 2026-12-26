@@ -26,6 +26,7 @@ import {
   pushUndo,
   saveCollapsedGroups,
   saveSortFitMode,
+  splitFilenameForDisplay,
   toggleFolderSelection,
 } from "../src/darkroomSortLogic.ts";
 import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
@@ -369,4 +370,27 @@ test("DarkroomApiError with stateUnknown is never treated as a confirmed refusal
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("splitFilenameForDisplay keeps short names whole and protects distinguishing suffixes for long names", () => {
+  assert.deepEqual(splitFilenameForDisplay(""), { head: "", tail: "" });
+  assert.deepEqual(splitFilenameForDisplay("piece_0001.png"), { head: "piece_0001.png", tail: "" });
+  assert.deepEqual(splitFilenameForDisplay("box_template.png"), { head: "box_template.png", tail: "" });
+
+  const scav0 = "AI_gemini_2026-10-31_sprite_armored_scav_f0.png";
+  const scav1 = "AI_gemini_2026-10-31_sprite_armored_scav_f1.png";
+  const mage0 = "AI_gemini_2026-10-31_sprite_armored_mage_f0.png";
+  assert.deepEqual(splitFilenameForDisplay(scav0), { head: "AI_gemini_2026-10-31_sprite_armored", tail: "_scav_f0.png" });
+  assert.deepEqual(splitFilenameForDisplay(scav1), { head: "AI_gemini_2026-10-31_sprite_armored", tail: "_scav_f1.png" });
+  assert.deepEqual(splitFilenameForDisplay(mage0), { head: "AI_gemini_2026-10-31_sprite_armored", tail: "_mage_f0.png" });
+
+  const longVer = "AI_gemini_2026-10-31_sprite_armored_scav_idle_frame_003_v2.png";
+  const verParts = splitFilenameForDisplay(longVer);
+  assert.equal(verParts.head + verParts.tail, longVer);
+  assert.equal(verParts.tail, "_003_v2.png");
+
+  const noSep = "longnamewithnoseparatorsatallvariant2.png";
+  const noSepParts = splitFilenameForDisplay(noSep);
+  assert.equal(noSepParts.head + noSepParts.tail, noSep);
+  assert.ok(noSepParts.tail.endsWith("variant2.png"));
 });

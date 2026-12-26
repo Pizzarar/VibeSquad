@@ -183,6 +183,13 @@ html:root .dr-root:not(.dr-mock-root) .dr-sort-go-btn {
   font-variant-numeric: tabular-nums;
 }
 
+.dr-bulk-bar .dr-bulk-hide-hint {
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 500;
+  color: var(--dr-body, var(--dr-ink));
+}
+
 .dr-bulk-redo {
   flex: none;
   display: flex;
@@ -440,12 +447,30 @@ html:root .dr-root button.dr-browse-tile {
   min-width: 0;
 }
 
-.dr-browse-caption strong {
+.dr-browse-caption strong,
+.dr-browse-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.dr-browse-name-head {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.dr-browse-name-tail {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dr-browse-meta {
@@ -651,10 +676,39 @@ html:root .dr-root .dr-browse-quick button {
   min-width: 34px;
 }
 
+html:root .dr-root .dr-sort-top-tools > button.mock-t,
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools > button.mock-t {
+  border: 1px solid var(--dr-line);
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+  padding: 5px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+html:root .dr-root .dr-sort-top-tools > button.mock-t.dr-sort-annotate-btn,
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools > button.mock-t.dr-sort-annotate-btn {
+  background: var(--dr-control);
+  border-color: var(--dr-line);
+  color: var(--dr-ink);
+}
+
+html:root .dr-root .dr-sort-top-tools > button.mock-t:hover:not(:disabled),
+html:root .dr-root .dr-sort-top-tools > button.mock-t:focus-visible:not(:disabled),
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools > button.mock-t:hover:not(:disabled),
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools > button.mock-t:focus-visible:not(:disabled) {
+  border-color: var(--dr-active);
+  background: var(--dr-control);
+  color: var(--dr-active);
+}
+
 html:root .dr-root .dr-sort-fit-group button[aria-pressed="true"],
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-fit-group button.mock-t[aria-pressed="true"],
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools button.mock-t[aria-pressed="true"] {
   background: var(--dr-control);
+  border-color: var(--dr-active);
   color: var(--dr-active);
 }
 
@@ -710,9 +764,10 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools button.moc
 }
 
 .dr-sort-remove-hint {
-  font-size: 12px;
-  line-height: 1.1;
-  color: var(--dr-muted);
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 500;
+  color: var(--dr-body, var(--dr-ink));
   white-space: nowrap;
 }
 
@@ -999,6 +1054,12 @@ html[data-theme="light"] .dr-root .dr-sort-btn-redo {
   .dr-sort-top-tools {
     margin-left: auto;
     flex-wrap: wrap;
+  }
+
+  html:root .dr-root .dr-sort-top-tools button,
+  html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-sort-top-tools button {
+    min-height: 44px;
+    padding: 6px 10px;
   }
 }
 
