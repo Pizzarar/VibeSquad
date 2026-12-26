@@ -1733,3 +1733,111 @@ test("2067-29: Bug703 M1 — late message arriving right before archive is carri
     hostB.dispose();
   }
 });
+
+test("2067-30: Bug703 M2 — startup recovery keeps entry on list outage and retries with backoff; stale fallback retries failed lead ping until delivered", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const mkPending = (deadId, createdAt = Date.now()) => ({
+    deadId,
+    turnId: `t-${deadId}`,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    title: `Worker-${deadId}`,
+    cwd: LINKED_WT,
+    worktreePath: LINKED_WT,
+    profileName: "Implement",
+    fromProvider: "claude",
+    fromModel: "claude-opus-5-5",
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      profile: "Implement",
+      stakes: "normal",
+      unit: "unit-2067-demo",
+      job: "unit-2067-demo",
+      "vs.parent": "rn-lead",
+    },
+    depth: 0,
+    nextStep: "write unit tests",
+    rawLast: HANDOFF_NOTE,
+    originalPrompt: ORIG_PROMPT,
+    createdAt,
+  });
+
+  // (a) Fresh entry + transient list failure (2 failures then healthy) -> kept and resumed via automatic backoff retry.
+  const wA = makeWorker("rn-b703-m2-a", { archivedAt: new Date().toISOString() });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b703-m2-a": mkPending("rn-b703-m2-a") }));
+  let listAttemptsA = 0;
+  const backendA = makeFakeBackend({
+    agents: [lead, wA],
+    onList: () => {
+      listAttemptsA++;
+      if (listAttemptsA <= 2) throw new Error("runner starting up");
+    },
+  });
+  const hostA = await createRunnerHookHost(backendA, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 15, contextResumeRecoveryMaxRetryMs: 40 },
+  });
+  try {
+    // Wait up to 2s for automatic backoff retries to complete.
+    const deadline = Date.now() + 2000;
+    while (backendA.created.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(backendA.created.length, 1, "fresh entry must be retried and resumed once list recovers");
+    assert.ok(listAttemptsA >= 3, `expected at least 3 list attempts, got ${listAttemptsA}`);
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b703-m2-a"], undefined, "pending entry cleared after resume");
+    const pingsA = backendA.sent.filter((m) => m.id === lead.id);
+    assert.equal(pingsA.length, 1, "lead gets exactly one continuation ping");
+    assert.ok(pingsA[0].text.includes(backendA.created[0].id));
+  } finally {
+    hostA.dispose();
+  }
+
+  // (b) Stale (> 30 min) entry: list fails once, then list recovers but lead ping fails once, then succeeds.
+  const wB = makeWorker("rn-b703-m2-b", { archivedAt: new Date().toISOString() });
+  const staleAt = Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 60_000;
+  writeFileSync(pendingPath, JSON.stringify({ "rn-b703-m2-b": mkPending("rn-b703-m2-b", staleAt) }));
+  let listAttemptsB = 0;
+  let sendAttemptsB = 0;
+  const backendB = makeFakeBackend({
+    agents: [lead, wB],
+    onList: () => {
+      listAttemptsB++;
+      if (listAttemptsB === 1) throw new Error("runner down");
+    },
+  });
+  const origSendB = backendB.sendAgentPrompt.bind(backendB);
+  backendB.sendAgentPrompt = async (id, text, opts) => {
+    if (id === lead.id) {
+      sendAttemptsB++;
+      if (sendAttemptsB === 1) throw new Error("lead send temporarily unavailable");
+    }
+    return origSendB(id, text, opts);
+  };
+  const hostB = await createRunnerHookHost(backendB, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 15, contextResumeRecoveryMaxRetryMs: 40 },
+  });
+  try {
+    const deadline = Date.now() + 2000;
+    while (backendB.sent.filter((m) => m.id === lead.id).length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(backendB.created.length, 0, "stale entry must not spawn a successor");
+    assert.ok(listAttemptsB >= 2, `expected list retry, got ${listAttemptsB}`);
+    assert.equal(sendAttemptsB, 2, "lead ping must be retried after transient send failure");
+    const pingsB = backendB.sent.filter((m) => m.id === lead.id);
+    assert.equal(pingsB.length, 1, "lead must receive exactly one stale-pending fallback ping");
+    assert.match(pingsB[0].text, /stale-pending/);
+    assert.match(pingsB[0].text, /Done: updated app\.js and committed wip\./);
+    assert.equal(backendB.agents.get("rn-b703-m2-b").labels["vs.auto-archived"], "1", "stale fallback must mark worker auto-archived");
+    const doneB = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-b703-m2-b");
+    assert.equal(doneB.length, 1, "retried stale fallback must write [done] digest exactly once");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-b703-m2-b"], undefined, "pending entry cleared once fallback ping succeeds");
+  } finally {
+    hostB.dispose();
+  }
+});
