@@ -296,17 +296,54 @@ test("CLI caller check enforces lead/Overlord/owner and verifies agent token", a
     /token does not match/,
   );
 
-  // Verified worker (even if VS_ROLE=lead is spoofed in env) -> refused
+  // Verified worker (even if VS_ROLE=lead is spoofed in env) -> refused on writes, allowed on list/ls (idea-3712)
+  for (const writeSub of ["import", "part", "piece", "piece-add"]) {
+    await assert.rejects(
+      assertPromiseCaller(writeSub, "vibesquad", teams, {
+        VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok", VS_ROLE: "lead",
+      }, {
+        verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+      }),
+      /is a worker/,
+    );
+  }
+  const workerList = await assertPromiseCaller("list", "vibesquad", teams, {
+    VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok",
+  }, {
+    verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+  });
+  assert.equal(workerList.owner, false);
+  assert.equal(workerList.role, "worker");
+  const workerLs = await assertPromiseCaller("ls", "vibesquad", teams, {
+    VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok",
+  }, {
+    verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+  });
+  assert.equal(workerLs.role, "worker");
   await assert.rejects(
-    assertPromiseCaller("piece", "vibesquad", teams, {
-      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok", VS_ROLE: "lead",
+    assertPromiseCaller("list", "other", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok",
+    }, {
+      verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+    }),
+    /cross-Squad/,
+  );
+  await assert.rejects(
+    assertPromiseCaller("list", "vibesquad", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker",
+    }),
+    /no VS_AGENT_TOKEN/,
+  );
+  await assert.rejects(
+    assertPromiseCaller("unknown", "vibesquad", teams, {
+      VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "ok",
     }, {
       verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
     }),
     /is a worker/,
   );
 
-  // Verified Buddy -> refused
+  // Verified Buddy -> refused on writes, allowed on list
   await assert.rejects(
     assertPromiseCaller("piece-add", "vibesquad", teams, {
       VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-buddy", VS_AGENT_TOKEN: "ok",
@@ -315,6 +352,12 @@ test("CLI caller check enforces lead/Overlord/owner and verifies agent token", a
     }),
     /is a brainstorm/,
   );
+  const buddyList = await assertPromiseCaller("list", "vibesquad", teams, {
+    VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-buddy", VS_AGENT_TOKEN: "ok",
+  }, {
+    verify: async ({ id }) => ({ agent: { id, role: "brainstorm", team: "vibesquad", lane: "bug-chaser" } }),
+  });
+  assert.equal(buddyList.role, "brainstorm");
 
   // Wrong-Squad lead -> refused
   await assert.rejects(
@@ -417,6 +460,21 @@ test("CLI vs promise subcommands round-trip and vs --help lists vs promise", asy
   // Unknown ref errors
   assert.throws(() => setTimelinePromisePiece("vibesquad", "demo", "beta", "nope", true, { homeDir: home }), /not found/);
   assert.throws(() => addTimelinePromisePiece("vibesquad", "demo", "nope", "Text", { homeDir: home }), /not found/);
+
+  // Verified worker can run `vs promise list` end-to-end and output carries no secrets, tokens or pairing links
+  let workerOut = "";
+  const workerFlags = parseArgs(["promise", "list", "--team", "vibesquad", "--json"]);
+  workerFlags._.shift();
+  await commandPromise(workerFlags, {
+    env: { VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "secret-tok" },
+    teams,
+    agents: [],
+    repoDir: null,
+    verify: async ({ id }) => ({ agent: { id, role: "worker", team: "vibesquad", lane: "bug-chaser" } }),
+    out: (s) => { workerOut += s; },
+  });
+  assert.equal(JSON.parse(workerOut).promises[0].id, "demo");
+  assert.doesNotMatch(workerOut, /secret-tok|localToken|pair\?code|vibesquad:\/\/pair/i);
 });
 
 test("spawn label 'part' is not stripped as hook-only or restricted", () => {

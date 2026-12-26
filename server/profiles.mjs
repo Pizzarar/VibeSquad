@@ -100,7 +100,7 @@ export const LEAD_NOTE_BODY = [
   TIER_A_PRECHECK_RULE,
   // U4: the Review rule text is rendered from server/review-rule.mjs (the rule the server routes by), never written by hand.
   renderReviewRule(),
-  "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
+  "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|set`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
   PRIOR_ART_CHECK_RULE,
   SPIN_UP_BUDDY_RULE,
   JSON_WRITE_RULE,

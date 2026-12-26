@@ -3199,19 +3199,31 @@ async function commandOpen(flags) {
 export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   const lines = [];
   const code = String(p.code ?? "");
+  const hasDirect = typeof p.pairUrl === "string" && p.pairUrl.length > 0;
+  const relayLink = typeof p.relay?.link === "string" && p.relay.link.length > 0 ? p.relay.link : "";
   lines.push(`Pairing code:   ${code.slice(0, 3)} ${code.slice(3)}   (expires ${p.expiresAt ? new Date(p.expiresAt).toLocaleTimeString() : "in 5 min"})`);
   if (p.role === "bug-tester") lines.push(`Role:           bug-tester [${(p.allowedTeams ?? []).join(", ")}]  (Log Bug + Bug Desk chat only)`);
-  lines.push(`Pairing link:   ${p.pairUrl}`);
+  if (hasDirect) lines.push(`Pairing link:   ${p.pairUrl}`);
+  else if (relayLink) lines.push(`Direct pairing: unavailable (using relay)`);
+  if (relayLink) lines.push(`Relay link:     ${relayLink}`);
+  if (p.relay?.browserLink) lines.push(`Relay browser:  ${p.relay.browserLink}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
   if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
-  lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
-  if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
+  if (hasDirect || p.caFingerprint?.full || p.caFingerprint?.short) {
+    lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
+  }
+  const hostId = p.hostId || p.relay?.hostId;
+  if (hostId) lines.push(`Host id:        ${hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
   if (p.androidApkAvailable && p.androidApkHttpUrl) lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
   if (p.androidApkAvailable && p.androidApkHttpUrl && p.androidApkSha256?.full) lines.push(`APK SHA-256:    ${p.androidApkSha256.full}`);
   lines.push("");
-  lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  if (hasDirect) {
+    lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  } else {
+    lines.push("Scan with the VibeSquad app (or open the relay link) to pair over the relay.");
+  }
   lines.push(`Paired devices: vs devices list   ·   lost phone: vs devices revoke <id|--all>   (port ${port})`);
   return lines.join("\n") + "\n" + (qr ? "\n" + qr : "");
 }
@@ -3230,7 +3242,9 @@ export async function requestPairStart({ port = Number(process.env.VIBESQUAD_POR
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`pairing refused (${res.status}): ${body?.error ?? "is the server running this version?"}`);
-  if (typeof body?.code !== "string" || typeof body?.pairUrl !== "string") throw new Error("unexpected pair/start response");
+  const hasDirect = typeof body?.pairUrl === "string" && body.pairUrl.length > 0;
+  const hasRelay = typeof body?.relay?.link === "string" && body.relay.link.length > 0;
+  if (typeof body?.code !== "string" || (!hasDirect && !hasRelay)) throw new Error("unexpected pair/start response");
   return body;
 }
 
@@ -3252,13 +3266,15 @@ async function commandPair(flags) {
   const port = Number(process.env.VIBESQUAD_PORT || 4180);
   const p = await requestPairStart({ port, ...scope });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
-  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, ...plain } = p;
+  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
+  const plain = relay ? { ...rest, relay: (({ qrSvg: _rSvg, ...r }) => r)(relay) } : rest;
   if (flags.json) {
     process.stdout.write(JSON.stringify(plain, null, 2) + "\n");
     return 0;
   }
   const { qrTerminal } = await import("../server/qr.mjs");
-  const qr = await qrTerminal(p.pairUrl).catch(() => "");
+  const qrTarget = plain.pairUrl || plain.relay?.link || "";
+  const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
   process.stdout.write(formatPairOutput(plain, qr, { port }));
   return 0;
 }
@@ -3587,11 +3603,15 @@ const PROMISE_USAGE = [
   '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
 ].join("\n");
 
+const PROMISE_READ_SUBS = new Set(["list", "ls"]);
+
 /**
  * Caller check for `vs promise`: lead, Overlord (hub lead) of the target Squad, or owner shell (owner proof, no agent env).
+ * Read-only `list`/`ls` also allows verified same-Squad workers and Buddies (idea-3712).
  * Uses the same verified-token pattern as assertPinAdminCaller / assertRestartCaller (never trusts VS_ROLE/VS_LANE/VS_TEAM).
  */
 export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = process.env, { identity = null, hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env) } = {}) {
+  const isRead = PROMISE_READ_SUBS.has(String(sub ?? "").toLowerCase());
   const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
   const hasToken = Boolean(String(env.VS_AGENT_TOKEN ?? "").trim());
   if (!id || !isRunnerId(id)) {
@@ -3620,7 +3640,7 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
   }
   const role = String(who.role ?? "").trim().toLowerCase();
   const callerTeam = String(who.team?.id ?? "").trim();
-  if (role !== "lead") {
+  if (!isRead && role !== "lead") {
     throw new Error(`vs promise ${sub}: ${id} is a ${role || "worker"}; only a lead, the Overlord or the owner may run vs promise.`);
   }
   const wantTeam = String(teamId ?? "").trim();
@@ -3630,7 +3650,8 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
     const wantCanon = wantHit.kind === "found" ? wantHit.team.id : wantTeam;
     const callerCanon = callerHit.kind === "found" ? callerHit.team.id : callerTeam;
     if (!callerCanon || callerCanon.toLowerCase() !== wantCanon.toLowerCase()) {
-      throw new Error(`vs promise ${sub}: ${id} is a lead of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
+      const whoLabel = role === "lead" ? "lead" : role || "worker";
+      throw new Error(`vs promise ${sub}: ${id} is a ${whoLabel} of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
     }
   }
   return { owner: false, id, role, team: callerTeam, lane: who.lane ?? "" };
@@ -5319,8 +5340,23 @@ export async function commandController(flags, ctx = createContext(), out = s =>
   return 0;
 }
 
+const SCHEDULER_WORK_ID_RE = /^wrk_[a-z0-9]+_[a-f0-9]{6}$/;
+
+/** Explicit allowlist of read-only `vs scheduler` actions agents may run; everything else stays owner-only. */
+export function isSchedulerReadAction(flags) {
+  const [action = "status", target, value, extra] = flags._;
+  if (extra || flags.workId) return false;
+  if (action === "slots") return !target;
+  if (action === "status") return !value;
+  if (action === "work" && target === "list") return !value;
+  if (action === "work" && target === "show") return SCHEDULER_WORK_ID_RE.test(value);
+  return false;
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
-  assertOwnerShell("vs scheduler", ctx.env);
+  if (!isSchedulerReadAction(flags)) assertOwnerShell("vs scheduler", ctx.env);
+  // Ensure a partial ctx ({ env, fetch }) still resolves agent identity from ctx.env so an agent shell never falls back to owner auth.
+  if (ctx?.identity === undefined) ctx = { ...ctx, identity: createContext({ env: ctx?.env }).identity };
   const [action = "status", target, value, extra] = flags._;
   const base = "/__vibesquad/scheduler";
   const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
@@ -5349,7 +5385,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     if (project) query.set("project", project);
     if (flags.lane) query.set("lane", flags.lane);
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
-  } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
+  } else if (action === "work" && SCHEDULER_WORK_ID_RE.test(value)) {
     const path = base + "/work/" + value;
     if (target === "dispatch" || target === "reset-dispatch") {
       const reset = target === "reset-dispatch";
