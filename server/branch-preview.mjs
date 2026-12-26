@@ -28,6 +28,7 @@ import { storePath } from "./playable-store.mjs";
 import { upsertProposal } from "./proposals.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
+import { pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
@@ -431,7 +432,7 @@ function cleanupScratch(repoRoot, scratchPath) {
   try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
   rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
   rmSync(scratchPath, { recursive: true, force: true });
-  try { git(repoRoot, "worktree", "prune"); } catch {}
+  pruneWorktreeEntry(repoRoot, scratchPath);
 }
 
 function samePreviewIdentity(current, expected) {

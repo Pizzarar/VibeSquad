@@ -8,7 +8,7 @@ import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
-import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
+import { detachDependencyLinks, lockUnusedWorktree, pruneWorktreeEntry } from "./team-worktrees.mjs";
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
 import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
@@ -1104,7 +1104,7 @@ export function removeTempWorktree(repoRoot, wtDir, git = defaultGit, { log = (l
   } finally {
     guard.release();
   }
-  try { git(repoRoot, "worktree", "prune"); } catch {}
+  pruneWorktreeEntry(repoRoot, wtDir);
   return true;
 }
 
@@ -1165,7 +1165,6 @@ export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { 
     }
     if (removeTempWorktree(repoRoot, staleDir, git, { log, detach, env })) removed.push(e.name);
   }
-  try { git(repoRoot, "worktree", "prune"); } catch {}
   return removed;
 }
 

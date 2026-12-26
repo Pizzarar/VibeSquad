@@ -303,3 +303,29 @@ test("idea-3176: same-SHA dead-server restart keeps pinned version and judging u
   assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
   assert.equal(getVersion("demo", p3.versionId, f.opts).status, "ready");
 });
+
+test("idea-3150: stopPreview and checkRepro do not run repo-wide git worktree prune against unrelated moved worktrees", async (t) => {
+  const f = fixture(t);
+  const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+  const p = await startPreview(o);
+  f.cleanup(() => stopPreview(o));
+
+  // Create another lane's worktree, stage work, and move its folder (as before `git worktree repair`).
+  const otherWt = join(f.base, "other-wt");
+  const movedWt = join(f.base, "other-wt-moved");
+  git(f.repo, "worktree", "add", "-b", "other-lane", otherWt);
+  writeFileSync(join(otherWt, "wip.txt"), "staged work");
+  git(otherWt, "add", "wip.txt");
+  const { renameSync } = await import("node:fs");
+  renameSync(otherWt, movedWt);
+  const otherAdmin = join(f.repo, ".git", "worktrees", "other-wt");
+  assert.ok(existsSync(otherAdmin), "sanity: other worktree admin dir exists before stopPreview");
+
+  // Stopping our preview must clean up only our scratch worktree, never wiping other-wt's admin dir.
+  await stopPreview(o);
+  assert.ok(existsSync(otherAdmin), "stopPreview must not prune unrelated moved worktree metadata");
+
+  // Repairing the moved worktree must still succeed and preserve staged work.
+  git(f.repo, "worktree", "repair", movedWt);
+  assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
+});

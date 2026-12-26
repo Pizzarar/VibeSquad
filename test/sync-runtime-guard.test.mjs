@@ -956,3 +956,40 @@ test("idea-1420 L-a: pruneStaleTipWorktrees skips live owner pid, prunes dead/re
   // Cleanup the live worktree we created for the test.
   removeTempWorktree(dir, liveWt, undefined, { log: () => {} });
 });
+
+test("idea-1420/3150: removeTempWorktree and pruneStaleTipWorktrees prune only their own metadata, preserving unrelated moved worktrees", () => {
+  const dir = trackedRepo();
+  const head = git(dir, "rev-parse", "HEAD");
+  const cacheHome = tmp();
+  const cacheBase = join(cacheHome, "vibesquad-sync-worktrees");
+  mkdirSync(cacheBase, { recursive: true });
+
+  // Unrelated moved worktree (folder relocated before git worktree repair).
+  const otherWt = join(tmp(), "other-lane-wt");
+  const movedWt = join(tmp(), "other-lane-moved");
+  git(dir, "worktree", "add", "-b", "other-3150", otherWt, head);
+  writeFileSync(join(otherWt, "wip.txt"), "staged");
+  git(otherWt, "add", "wip.txt");
+  renameSync(otherWt, movedWt);
+  const otherAdmin = join(dir, ".git", "worktrees", "other-lane-wt");
+  assert.ok(existsSync(otherAdmin));
+
+  // Leaked tip-* worktree whose folder was already deleted manually (so `git worktree remove` fails and metadata pruning is needed).
+  const deadName = `tip-${head.slice(0, 7)}-999999-leaked3150`;
+  const deadWt = join(cacheBase, deadName);
+  git(dir, "worktree", "add", "--detach", "--force", deadWt, head);
+  rmSync(deadWt, { recursive: true, force: true });
+  const deadAdmin = join(dir, ".git", "worktrees", deadName);
+  assert.ok(existsSync(deadAdmin), "sanity: dead worktree metadata exists before removeTempWorktree");
+
+  assert.equal(removeTempWorktree(dir, deadWt, undefined, { log: () => {} }), true);
+  assert.ok(!existsSync(deadAdmin), "own worktree metadata entry must be pruned");
+  assert.ok(existsSync(otherAdmin), "unrelated moved worktree metadata must NOT be pruned");
+
+  // pruneStaleTipWorktrees must also leave other-lane-wt untouched.
+  pruneStaleTipWorktrees(dir, cacheBase, undefined, { log: () => {} });
+  assert.ok(existsSync(otherAdmin), "pruneStaleTipWorktrees must NOT prune unrelated moved worktree metadata");
+
+  git(dir, "worktree", "repair", movedWt);
+  assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
+});
