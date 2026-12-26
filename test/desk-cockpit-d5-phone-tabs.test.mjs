@@ -15,6 +15,7 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
   if (specifier === "./shellV2RailInitials") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const railInitials = (n) => n.slice(0, 2).toUpperCase();"))}`;
   if (specifier === "./skyZonesLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const skyZonesFor = () => ({ overlord: { member: null } });"))}`;
   if (specifier === "./pixel") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const inkFor = () => '#000';"))}`;
+  if (specifier === "./phoneBack") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const isPhoneBackPop = () => false;"))}`;
   if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const opensHere = () => true;"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;

@@ -564,14 +564,30 @@ test("popstate guard blocks Decide navigation while __vsPvPartSheet is still set
   });
 });
 
-test("320px limits strip shows reset time or degrades sensibly without overflow", { skip, timeout: 120_000 }, async (t) => {
+test("320px limits: early warnings show ⋯ badge only; stopped strip shows reset time without overflow", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const resetsAt = new Date(Date.now() + 3 * 3600_000 + 15 * 60_000).toISOString();
-    const { page } = await openRealPhone(openPage, baseUrl, {
+    // Early warnings (<100%, not blocked/capped) stay off the top bar and badge ⋯ instead.
+    const warnSession = await openRealPhone(openPage, baseUrl, {
       viewport: { width: 320, height: 640 },
       quotaAlerts: [
         { provider: "claude", window: "5h", usedPct: 96, resetsAt },
         { provider: "codex", window: "weekly", usedPct: 99, resetsAt },
+      ],
+    });
+    const badge = warnSession.page.getByTestId("phone-more-warn-badge");
+    await badge.waitFor();
+    assert.equal(await warnSession.page.getByTestId("phone-quota-strip").count(), 0, "no top strip for early warnings");
+    assert.equal(await badge.innerText(), "⚠2");
+    assert.equal(await warnSession.page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), 0, "320px warning badge caused overflow");
+    await warnSession.page.close();
+
+    // Stopped limits (>=100% / capped) show the dismissible top strip with reset time and ellipsis degradation.
+    const { page } = await openRealPhone(openPage, baseUrl, {
+      viewport: { width: 320, height: 640 },
+      quotaAlerts: [
+        { provider: "claude", window: "5h", usedPct: 100, resetsAt },
+        { provider: "codex", window: "weekly", usedPct: 99, capped: true, resetsAt },
       ],
     });
     const strip = page.getByTestId("phone-quota-strip");
@@ -580,15 +596,20 @@ test("320px limits strip shows reset time or degrades sensibly without overflow"
     const metrics = await page.evaluate(() => {
       const stripEl = document.querySelector("[data-testid='phone-quota-strip']");
       const triggerEl = document.querySelector("[data-testid='phone-quota-trigger']");
+      const dismissEl = stripEl?.querySelector("[data-testid='phone-quota-dismiss']");
       const textEl = stripEl?.querySelector(".phone-quota-text");
       const moreEl = stripEl?.querySelector("[data-testid='phone-quota-more']");
       const sr = stripEl?.getBoundingClientRect();
       const tr = triggerEl?.getBoundingClientRect();
+      const dr = dismissEl?.getBoundingClientRect();
       const mr = moreEl?.getBoundingClientRect();
       return {
         docOverflow: document.documentElement.scrollWidth - window.innerWidth,
         stripH: sr?.height ?? 0,
         triggerRight: tr?.right ?? 999,
+        dismissLeft: dr?.left ?? 0,
+        dismissRight: dr?.right ?? 999,
+        dismissVisible: Boolean(dr && dr.width > 0 && dr.right <= (sr?.right ?? 0) + 1),
         stripRight: sr?.right ?? 0,
         text: textEl?.textContent?.trim() ?? "",
         textOverflow: textEl ? getComputedStyle(textEl).textOverflow : "",
@@ -599,6 +620,7 @@ test("320px limits strip shows reset time or degrades sensibly without overflow"
     assert.equal(metrics.docOverflow, 0, `320px limits strip caused overflow: ${JSON.stringify(metrics)}`);
     assert.ok(metrics.stripH > 0 && metrics.stripH <= 80, `unexpected strip height: ${JSON.stringify(metrics)}`);
     assert.ok(metrics.triggerRight <= metrics.stripRight + 1, `trigger clipped right: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.dismissVisible, true, `dismiss X must stay visible at 320px: ${JSON.stringify(metrics)}`);
     assert.match(metrics.text, /resets\s+\d+[dhm]/i, `limits strip text should include reset time: ${metrics.text}`);
     assert.match(metrics.aria, /resets\s+/i, `limits strip aria-label should include reset time: ${metrics.aria}`);
     assert.equal(metrics.textOverflow, "ellipsis", "limits text should degrade with ellipsis when narrow");

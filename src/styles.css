@@ -7004,7 +7004,7 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
   line-height: 1;
   text-align: center;
 }
-.phone-squad-move:disabled { opacity: 0.35; }
+.phone-squad-move:disabled { opacity: 1; background: var(--panel); border-color: var(--u4-edge); border-style: dashed; color: var(--muted); cursor: default; }
 .phone-lanes { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow-y: auto; }
 .phone-lanes-head { font-size: 0.75rem; letter-spacing: 0.08em; color: var(--muted, #8a8a9a); }
 .phone-lane-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--text); font: inherit; text-align: left; }
