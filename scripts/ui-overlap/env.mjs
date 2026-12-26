@@ -9,10 +9,12 @@ import { fileURLToPath } from "node:url";
 import {
   findBrowser,
   isSnapBrowser,
+  isSnapHiddenPath,
   isStageDirOwnerAlive,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
   SNAP_RUN_PREFIX,
+  snapCommonDir,
   snapSafeTmpdir,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
@@ -161,8 +163,16 @@ function ensureIsolationExitHook() {
   });
 }
 
+function isPathInside(child, parent) {
+  if (!child || !parent) return false;
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function getProcessSnapRunDir(commonDir) {
-  if (cachedSnapRunDir && fs.existsSync(cachedSnapRunDir)) return cachedSnapRunDir;
+  if (cachedSnapRunDir && isPathInside(cachedSnapRunDir, commonDir) && fs.existsSync(cachedSnapRunDir)) {
+    return cachedSnapRunDir;
+  }
   cachedSnapRunDir = snapRunDir(commonDir);
   return cachedSnapRunDir;
 }
@@ -252,8 +262,9 @@ export function withBrowserLogArgs(args, logFile, { ignoreDefaultArgs = false } 
 /**
  * Create an isolated per-browser profile/NSS dir (`home`, `data`, `config`, `cache`, `browser.log`) and return
  * `{ isoDir, logFile, isSnap, applyOptions, cleanup }`.
- * - For real snap Chromium on Linux, places `isoDir` under `snapSafeTmpdir` (`~/snap/chromium/common/vs-pw-*`)
- *   so snap AppArmor allows writes, and wraps launch via `snap run --shell` so `HOME`/`XDG_*` survive snap-confine.
+ * - For real snap Chromium on Linux, places `isoDir` under the snap common run dir (`~/snap/chromium/common/vs-pw-*`)
+ *   so snap AppArmor allows writes (reusing `TMPDIR` when it is already a non-hidden existing dir under `snapCommonDir`,
+ *   and never picking a hidden `VS_TEST_TMPDIR`), and wraps launch via `snap run --shell` so `HOME`/`XDG_*` survive snap-confine.
  * - For non-snap Linux Chromium, places `isoDir` under `VS_TEST_TMPDIR || TMPDIR || os.tmpdir()` and injects
  *   `HOME`/`XDG_*` in `options.env` (preserving any keys the caller explicitly passed in `options.env`).
  */
@@ -261,18 +272,27 @@ export function createBrowserIsolation({
   exe,
   baseDir,
   env = process.env,
+  home = os.homedir(),
   platform = process.platform,
   snapBin = "/usr/bin/snap",
   exists = fs.existsSync,
   readHead = readFileHeadSafe,
   isSnap,
+  snapCommon,
 } = {}) {
   const snap = isSnap ?? isRealSnapChromium(exe, { platform, snapBin, exists, readHead });
   let parent = baseDir;
   if (!parent) {
     if (snap) {
-      const safe = snapSafeTmpdir({ exe, platform, exists, readHead, snap: true });
-      parent = safe && safe !== "/tmp" ? getProcessSnapRunDir(safe) : (safe || testTempRoot(env));
+      const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
+      if (common) {
+        parent = isPathInside(env.TMPDIR, common) && !isSnapHiddenPath(env.TMPDIR, { home, platform }) && exists(env.TMPDIR)
+          ? env.TMPDIR
+          : getProcessSnapRunDir(common);
+      } else {
+        const safe = snapSafeTmpdir({ exe, tmpdir: env.TMPDIR || os.tmpdir(), home, platform, exists, readHead, snap: true });
+        parent = safe || [env.TMPDIR, env.VS_TEST_TMPDIR, os.tmpdir()].find((p) => p && !isSnapHiddenPath(p, { home, platform })) || "/tmp";
+      }
     } else {
       parent = testTempRoot(env);
     }

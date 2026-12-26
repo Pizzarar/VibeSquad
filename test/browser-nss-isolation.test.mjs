@@ -122,6 +122,92 @@ test("createBrowserIsolation handles non-snap env isolation, snap wrapper creati
   assert.equal(fs.existsSync(snap.isoDir), false);
 });
 
+test("createBrowserIsolation never places snap isoDir under hidden VS_TEST_TMPDIR even after TMPDIR is already snap-safe", () => {
+  const fakeHome = mkTmp("vs-snap-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const fakeRunDir = path.join(fakeCommon, "vs-pw-existing");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const visibleTmp = path.join(fakeHome, "work", "tmp");
+  fs.mkdirSync(fakeRunDir, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(visibleTmp, { recursive: true });
+
+  // 1. After applySnapSafeTmpdir sets TMPDIR under snap common run dir, VS_TEST_TMPDIR under ~/.cache must be ignored.
+  const isoAfterTmpdir = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { VS_TEST_TMPDIR: hiddenCache, TMPDIR: fakeRunDir },
+    readHead: () => "",
+  });
+  try {
+    assert.ok(
+      isoAfterTmpdir.isoDir.startsWith(fakeRunDir + path.sep),
+      `expected isoDir under ${fakeRunDir}, got ${isoAfterTmpdir.isoDir}`,
+    );
+    assert.ok(!isoAfterTmpdir.isoDir.startsWith(hiddenCache), "must not land under hidden VS_TEST_TMPDIR");
+  } finally {
+    isoAfterTmpdir.cleanup();
+  }
+
+  // 2. When TMPDIR is hidden/not under snap common, isoDir moves into a vs-pw-* run dir under snap common.
+  const isoFromHidden = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { VS_TEST_TMPDIR: hiddenCache, TMPDIR: hiddenCache },
+    readHead: () => "",
+  });
+  try {
+    const rel = path.relative(fakeCommon, isoFromHidden.isoDir);
+    assert.ok(rel.startsWith("vs-pw-"), `expected isoDir under ${fakeCommon}/vs-pw-*, got ${isoFromHidden.isoDir}`);
+    assert.ok(!isoFromHidden.isoDir.startsWith(hiddenCache), "must not land under hidden VS_TEST_TMPDIR");
+  } finally {
+    isoFromHidden.cleanup();
+  }
+
+  // 3. When snap common is unavailable and TMPDIR is visible, pick visible TMPDIR over hidden VS_TEST_TMPDIR.
+  const isoNoCommon = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: null,
+    env: { VS_TEST_TMPDIR: hiddenCache, TMPDIR: visibleTmp },
+    readHead: () => "",
+  });
+  try {
+    assert.ok(
+      isoNoCommon.isoDir.startsWith(visibleTmp + path.sep),
+      `expected isoDir under ${visibleTmp}, got ${isoNoCommon.isoDir}`,
+    );
+    assert.ok(!isoNoCommon.isoDir.startsWith(hiddenCache), "must not land under hidden VS_TEST_TMPDIR");
+  } finally {
+    isoNoCommon.cleanup();
+  }
+
+  // 4. Non-snap Linux keeps using VS_TEST_TMPDIR.
+  const isoNonSnap = createBrowserIsolation({
+    exe: "/usr/bin/google-chrome",
+    isSnap: false,
+    platform: "linux",
+    home: fakeHome,
+    env: { VS_TEST_TMPDIR: hiddenCache, TMPDIR: visibleTmp },
+  });
+  try {
+    assert.ok(
+      isoNonSnap.isoDir.startsWith(hiddenCache + path.sep),
+      `expected non-snap isoDir under ${hiddenCache}, got ${isoNonSnap.isoDir}`,
+    );
+  } finally {
+    isoNonSnap.cleanup();
+  }
+});
+
 test("formatBrowserCrashLog and persistBrowserCrashLog combine tails, skip <launching>, and bound size", () => {
   const base = mkTmp();
   const logFile = path.join(base, "browser.log");
