@@ -756,6 +756,7 @@ export function pruneWorktreeEntry(repoRoot, wtPath) {
     if (!gitdirRaw) continue;
     const registeredWt = dirname(resolve(entryDir, gitdirRaw));
     if (normWorktreePath(registeredWt) !== target) continue;
+    if (existsSync(registeredWt) || existsSync(wtPath)) continue;
     try {
       rmSync(entryDir, { recursive: true, force: true });
       removed = true;

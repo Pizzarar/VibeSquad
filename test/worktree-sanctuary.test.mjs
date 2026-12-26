@@ -848,13 +848,19 @@ test("idea-3150: pruneWorktreeEntry and sweepMergedWorktrees remove only target 
     assert.ok(!existsSync(merged.path));
     assert.ok(existsSync(otherAdmin), "sweepMergedWorktrees must not prune unrelated moved worktree metadata");
 
-    // 3. pruneWorktreeEntry refuses to remove locked entries, and removes unlocked missing entries matching target only.
+    // 3. pruneWorktreeEntry refuses to remove locked or still-existing entries, and removes unlocked missing entries matching target only.
     const lockedWt = join(root, "locked-3150");
     runGit(["worktree", "add", "--lock", "-b", "locked-3150", lockedWt, "master"], repo);
     rmSync(lockedWt, { recursive: true, force: true });
     const lockedAdmin = join(repo, ".git", "worktrees", "locked-3150");
     assert.equal(pruneWorktreeEntry(repo, lockedWt), false);
     assert.ok(existsSync(lockedAdmin), "locked worktree entry must never be pruned");
+
+    const liveWt = join(root, "live-3150");
+    runGit(["worktree", "add", "-b", "live-3150", liveWt, "master"], repo);
+    const liveAdmin = join(repo, ".git", "worktrees", "live-3150");
+    assert.equal(pruneWorktreeEntry(repo, liveWt), false);
+    assert.ok(existsSync(liveAdmin), "existing worktree entry must never be pruned");
 
     // Repairing the moved worktree still works.
     runGit(["worktree", "repair", movedWt], repo);
