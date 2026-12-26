@@ -6828,6 +6828,17 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .phone-bug-slot { display: inline-flex; align-items: center; }
+.phone-bug-slot:empty { display: none; }
+@media (max-width: 360px) {
+  .phone-bar { gap: 4px; padding-inline: 6px; }
+  .phone-squad-pill.is-error {
+    max-width: none;
+    padding: 4px 8px;
+    font-size: 12px;
+    line-height: 1.15;
+    white-space: normal;
+  }
+}
 .phone-squad-menu, .phone-drawer {
   position: absolute;
   /* idea-2801: anchored to the measured bottom edge of .phone-bar (PhoneCockpit sets --phone-bar-bottom); the old fixed 58px sat 3px inside the 61px bar and drifted whenever the bar grew. */

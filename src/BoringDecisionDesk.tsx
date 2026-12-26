@@ -3008,6 +3008,7 @@ export function BoringDecisionDesk({
   slideConfirm = false,
   parked = false,
   onParkedSendSettled,
+  projectsError = false,
   mockFrame,
 }: {
   views: TeamView[];
@@ -3043,6 +3044,8 @@ export function BoringDecisionDesk({
   parked?: boolean;
   /** Called right as a send batch settles so a parked phone strip clears in the same render commit as any AnswerNoticeDock update. */
   onParkedSendSettled?: () => void;
+  /** True when the initial /api/teams load failed, so headings never report a misleading 0 count. */
+  projectsError?: boolean;
   /** Shared final-mock window frame adapter (title bar + portaled subbar + focusable H1 ref). */
   mockFrame?: {
     Subbar: ComponentType<{ ownActions?: boolean; children: ReactNode }>;
@@ -3370,9 +3373,9 @@ export function BoringDecisionDesk({
       folders,
       chatOffersByProject,
       proposalCounts,
-      decisionsKnown: store.loaded && !store.error,
+      decisionsKnown: store.loaded && !store.error && !projectsError,
     }),
-    [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
+    [store.items, store.loaded, store.error, projectsError, views, folders, chatOffersByProject, proposalCounts],
   );
   // Single per-project asleep ask count (logged asleep decisions + unlogged chat asks + waiting proposals)
   // used for asleep pills, aria-labels, the hidden-asleep summary line, and "Show them" target selection.
@@ -5701,7 +5704,7 @@ export function BoringDecisionDesk({
     heading.scrollIntoView?.({ block: "start" });
   };
 
-  const mockRampTitle = decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`;
+  const mockRampTitle = projectsError ? "Decide: couldn't load projects" : decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`;
   useLayoutEffect(() => {
     if (!inMockFrame || !mockFrame) return;
     mockFrame.onTitle(mockRampTitle);
@@ -6206,7 +6209,7 @@ export function BoringDecisionDesk({
           <div className="boring-one-decide-title-row">
             <h1 className="boring-one-decide-title" ref={decideHeadingRef} tabIndex={-1}>Decide</h1>
             <span className={`boring-one-decide-count${decideCounts.total === 0 ? " is-zero" : ""}`} data-testid="one-decide-count">
-              {decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+              {projectsError ? "Couldn't load projects" : decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
             </span>
             <div className="boring-one-decide-actions">
               {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
