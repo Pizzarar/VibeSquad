@@ -22,7 +22,7 @@ export function lifecycleMetricOf(e) {
   const text = typeof e.text === "string" ? e.text : "";
   if (e.type === "handoff") return e.role === "lead" || /^lead\b/i.test(text) ? "leadHandoffs" : null;
   if (e.type === "metric") {
-    if (/^brainstorm-restart(?: |\()/.test(text)) {
+    if (text.startsWith("brainstorm-restart ") || text.startsWith("brainstorm-restart(")) {
       // idea-3018: never count drained leads, restart-request drains, or non-buddy entries as buddy restarts.
       if (/\brole=(?:lead|worker|digest)\b/i.test(text)) return null;
       const cause = /\bcause=([a-z0-9_-]+)/i.exec(text)?.[1]?.toLowerCase();
