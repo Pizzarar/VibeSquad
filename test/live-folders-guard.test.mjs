@@ -869,7 +869,8 @@ test("idea-3793 L2: scratch delete takes the runner lock and uses a fresh roster
   const sc2 = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-l2-second", agentId: dead2 });
 
   // 1. Autosweep must NOT reuse a 30s-cached roster between u-l2-first and u-l2-second:
-  //    revive dead2 right after the first readRoster call; u-l2-second must survive.
+  //    report dead2 as running only from readRoster on reads >= 3 (leaving dead2 archived on disk so
+  //    lockUnusedWorktree cannot mask a stale 30s refresh cache); u-l2-second must survive and reads must be >= 4.
   const initialAgents = listRunnerAgentsSync({ requireComplete: true });
   let reads = 0;
   const sweep = createWorktreeAutoSweep({
@@ -880,12 +881,15 @@ test("idea-3793 L2: scratch delete takes the runner lock and uses a fresh roster
     readRoster: (opts) => {
       reads++;
       const res = listRunnerAgentsSync(opts);
-      if (reads === 2) writeRunnerAgent(t, { id: dead2, cwd: elsewhere, status: "running" });
+      if (reads >= 3) {
+        return res.map((a) => (a.id === dead2 ? { ...a, status: "running", archived: false, archivedAt: null } : a));
+      }
       return res;
     },
     log: () => {},
   });
   const autoRes = await sweep.tick({ forceScratch: true });
+  assert.ok(reads >= 4, `expected fresh readRoster calls for both units (>= 4), got ${reads}`);
   assert.equal(existsSync(sc1.path), false, "first scratch unit with archived creator should be removed");
   assert.equal(existsSync(sc2.path), true, `second scratch unit must be protected by freshly revived holder: ${JSON.stringify(autoRes.scratch)}`);
   assert.deepEqual(
