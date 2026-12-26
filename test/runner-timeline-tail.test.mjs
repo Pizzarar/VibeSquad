@@ -331,3 +331,201 @@ test('idea-2837 L: paged recovery treats inputs-consumed without upTo as consume
   const fullOwner = new Map(toTimeline(ev).map((e) => [e.seqStart, e.turnOwner]));
   for (const e of got.entries) assert.equal(e.turnOwner, fullOwner.get(e.seqStart));
 });
+
+test('idea-2842 M: tail window starting after turn-opening input with ownTurn input before boundary regrows to recover turnOwner', async () => {
+  const { ev, add } = mk();
+  add('input', { text: 'old', senderId: 'hub36' }); add('output', { text: 'old reply' }); add('turn_done');
+  add('input', { text: 'busy', owner: true }); // turn-opening input sits just before the 400-event tail window
+  const ownSeq = ev.length;
+  add('input', { text: 'queued agent', senderId: 'rn-worker', ownTurn: true }); // seq lands at from (start of window)
+  while (ev.length < ownSeq + 393) add('tool', { phase: 'call', id: `q${ev.length}`, name: 'x' });
+  add('output', { text: 'finishing busy' });
+  add('turn_done');
+  add('inputs-consumed', { upTo: ownSeq });
+  add('tool', { phase: 'call', id: 'qa1', name: 'x' });
+  add('tool', { phase: 'call', id: 'qa2', name: 'y' });
+  add('output', { text: 'reply to queued agent' });
+  add('turn_done');
+
+  const fullReply = toTimeline(ev).find((e) => e.item.text === 'reply to queued agent');
+  assert.equal(fullReply.turnOwner, 'rn-worker');
+
+  const b = backendFor(ev);
+  const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 2 });
+  const tailReply = got.entries.find((e) => e.item.text === 'reply to queued agent');
+  assert.equal(tailReply?.turnOwner, 'rn-worker', 'tail read must match full rebuild for ownTurn delivered after boundary');
+  assert.deepEqual(got, full(ev, 2));
+});
+
+test('idea-2842 M: same tail-window bug for queued owner input (reply must not lose turnOwner)', async () => {
+  const { ev, add } = mk();
+  add('input', { text: 'old', owner: true }); add('output', { text: 'old reply' }); add('turn_done');
+  add('input', { text: 'busy', senderId: 'hub36' }); // sits just before the 400-event tail window
+  const ownSeq = ev.length;
+  add('input', { text: 'queued owner', owner: true, ownTurn: true }); // lands at from
+  while (ev.length < ownSeq + 393) add('tool', { phase: 'call', id: `p${ev.length}`, name: 'x' });
+  add('output', { text: 'finishing busy' });
+  add('turn_done');
+  add('inputs-consumed', { upTo: ownSeq });
+  add('tool', { phase: 'call', id: 'after1', name: 'x' });
+  add('tool', { phase: 'call', id: 'after2', name: 'y' });
+  add('output', { text: 'reply to queued owner' });
+  add('turn_done');
+
+  const b = backendFor(ev);
+  const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 2 });
+  const tailReply = got.entries.find((e) => e.item.text === 'reply to queued owner');
+  assert.equal(tailReply?.turnOwner, 'owner');
+  assert.deepEqual(got, full(ev, 2));
+});
+
+test('idea-2842 L: tail window starting at parked+queued regrows to recover owed ownership', async () => {
+  const { ev, add } = mk();
+  add('input', { text: 'old', owner: true }); add('output', { text: 'old reply' }); add('turn_done');
+  add('input', { text: 'queued agent', senderId: 'rn-worker' });
+  add('status', { status: 'queued' });
+  const parkSeq = ev.length;
+  add('status', { status: 'parked', queued: true });
+  while (ev.length < parkSeq + 395) add('tool', { phase: 'call', id: `pk${ev.length}`, name: 'x' });
+  add('status', { status: 'running' });
+  add('output', { text: 'owed reply' });
+  add('turn_done');
+
+  const b = backendFor(ev);
+  const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 2 });
+  const tailReply = got.entries.find((e) => e.item.text === 'owed reply');
+  assert.equal(tailReply?.turnOwner, 'rn-worker');
+  assert.deepEqual(got, full(ev, 2));
+});
+
+test('idea-2842 L: status parked clears turnOwner when idle-parked, but preserves owed ownership when queued', () => {
+  // Normal (non-queued) parked is a boundary.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'owner q', owner: true });
+    add('output', { text: 'partial' });
+    add('status', { status: 'parked' });
+    add('input', { text: 'ping', senderId: 'hub36' });
+    add('output', { text: 'ack' });
+    add('turn_done');
+    assert.deepEqual(owners(ev).filter(([t]) => t === 'partial' || t === 'ack'), [['partial', 'owner'], ['ack', 'hub36']]);
+  }
+  // Tagged parked+queued keeps owed ownership (both agent and owner).
+  for (const [label, inputFields, expected] of [
+    ['agent', { senderId: 'rn-worker' }, 'rn-worker'],
+    ['owner', { owner: true }, 'owner'],
+  ]) {
+    const { ev, add } = mk();
+    add('input', { text: 'queued q', ...inputFields });
+    add('status', { status: 'queued' });
+    add('status', { status: 'parked', queued: true });
+    add('status', { status: 'running' });
+    add('output', { text: 'owed reply' });
+    add('turn_done');
+    const reply = toTimeline(ev).find((e) => e.item.text === 'owed reply');
+    assert.equal(reply.turnOwner, expected, `tagged parked+queued (${label})`);
+  }
+  // Untagged parked while queued without error (older runner) also keeps owed ownership (matches reduceTurn).
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'queued agent', senderId: 'rn-worker' });
+    add('status', { status: 'queued' });
+    add('status', { status: 'parked' });
+    add('status', { status: 'running' });
+    add('output', { text: 'owed reply' });
+    add('turn_done');
+    const reply = toTimeline(ev).find((e) => e.item.text === 'owed reply');
+    assert.equal(reply.turnOwner, 'rn-worker', 'untagged parked while queued');
+  }
+  // _failJob's park (error then parked) IS a real end: next agent-only turn is not stuck on owner.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'owner q', owner: true });
+    add('status', { status: 'queued' });
+    add('error', { message: 'failed to start' });
+    add('status', { status: 'parked' });
+    add('input', { text: 'ping', senderId: 'hub36' });
+    add('output', { text: 'ack' });
+    add('turn_done');
+    assert.equal(toTimeline(ev).find((e) => e.item.text === 'ack').turnOwner, 'hub36');
+  }
+});
+
+test('idea-2842 L: cancel followed by more same-turn output (no idle yet) keeps turnOwner', () => {
+  for (const [label, inputFields, expected] of [
+    ['owner', { owner: true }, 'owner'],
+    ['agent', { senderId: 'rn-worker' }, 'rn-worker'],
+  ]) {
+    const { ev, add } = mk();
+    add('input', { text: 'q', ...inputFields });
+    add('output', { text: 'before cancel' });
+    add('cancel', {});
+    add('output', { text: 'after cancel' });
+    const rows = toTimeline(ev).filter((e) => e.item.type === 'assistant_message');
+    assert.ok(rows.length > 0);
+    assert.ok(rows.every((e) => e.turnOwner === expected), `${label}: ${JSON.stringify(rows)}`);
+  }
+  // Also with a mid-turn steer relay after cancel on an owner turn.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'owner q', owner: true });
+    add('output', { text: 'before' });
+    add('cancel', {});
+    add('input', { text: 'relay', senderId: 'hub36', steerOnly: true });
+    add('output', { text: 'after' });
+    const rows = toTimeline(ev).filter((e) => e.item.type === 'assistant_message');
+    assert.ok(rows.every((e) => e.turnOwner === 'owner'));
+  }
+});
+
+test('idea-3196: same-turn duplicate open tool call ids pair results FIFO without clobbering; cross-turn reuse targets new call', () => {
+  // Same turn, two simultaneously open calls with the same bare id:
+  // non-terminal update peeks oldest; terminal results close oldest then newest in order.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'first' });
+    add('tool', { phase: 'call', id: 'dup', name: 'second' });
+    add('tool', { phase: 'update', id: 'dup', status: 'in_progress' });
+    add('tool', { phase: 'result', id: 'dup', isError: true });
+    add('tool', { phase: 'result', id: 'dup', status: 'completed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].item.name, 'first');
+    assert.equal(calls[0].item.status, 'failed');
+    assert.equal(calls[1].item.name, 'second');
+    assert.equal(calls[1].item.status, 'completed');
+  }
+  // Real OpenCode pattern (rn-1305eddea4c4): status lost cuts turn 0 leaving shell_4 open,
+  // then turn 2 reuses shell_4. Turn 2 updates MUST land on turn 2's call, not the dead turn 0 call.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q1', owner: true });
+    add('tool', { phase: 'call', id: 'shell_4', name: 'old-shell' });
+    add('status', { status: 'lost', resume: true });
+    add('input', { text: 'Continue.', resume: true });
+    add('tool', { phase: 'call', id: 'shell_4', name: 'new-shell' });
+    add('tool', { phase: 'update', id: 'shell_4', status: 'completed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].item.name, 'old-shell');
+    assert.equal(calls[0].item.status, 'running');
+    assert.equal(calls[1].item.name, 'new-shell');
+    assert.equal(calls[1].item.status, 'completed');
+  }
+  // Late duplicate terminal result after all open calls closed still attaches to the last closed call.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'first' });
+    add('tool', { phase: 'call', id: 'dup', name: 'second' });
+    add('tool', { phase: 'result', id: 'dup', status: 'completed' });
+    add('tool', { phase: 'result', id: 'dup', status: 'completed' });
+    const lateSeq = ev.length;
+    add('tool', { phase: 'update', id: 'dup', status: 'completed' });
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls[1].seqEnd, lateSeq);
+  }
+});

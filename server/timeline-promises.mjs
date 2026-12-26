@@ -14,7 +14,7 @@
 // without writing the store.
 // A corrupt store file throws TIMELINE_PROMISES_CORRUPT (status 500), never an empty list, and is never overwritten.
 
-import { lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -468,7 +468,8 @@ function hasOriginRemote(repoDir) {
 /**
  * Best-effort timestamp (ms) of when `refs/remotes/origin/master` was last fetched or updated locally, spawn-free.
  * Prefers a matching `FETCH_HEAD` entry (covers up-to-date fetches where the ref file mtime does not change),
- * then falls back to the loose ref file mtime, then `packed-refs` mtime.
+ * then falls back to the loose ref file mtime. Never uses `packed-refs` mtime because `git gc` / `pack-refs`
+ * rewrites it without fetching (idea-3724).
  */
 export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
   const dirs = resolveRepoGitDirs(repoDir);
@@ -498,18 +499,49 @@ export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
   try {
     return statSync(path.join(dirs.commonDir, "refs/remotes/origin/master")).mtimeMs;
   } catch {
-    // may be packed
-  }
-  try {
-    const packedPath = path.join(dirs.commonDir, "packed-refs");
-    const packed = readFileSync(packedPath, "utf8");
-    if (packed.split("\n").some((l) => l.trim().split(/\s+/)[1] === "refs/remotes/origin/master")) {
-      return statSync(packedPath).mtimeMs;
-    }
-  } catch {
-    // unreadable
+    // packed or missing; do not treat packed-refs mtime as fetch time
   }
   return null;
+}
+
+function resolveFetchCacheKey(repoDir) {
+  const dirs = resolveRepoGitDirs(repoDir);
+  const common = path.resolve(dirs?.commonDir || repoDir);
+  try {
+    return `\0fetch:${realpathSync(common)}`;
+  } catch {
+    return `\0fetch:${common}`;
+  }
+}
+
+function getOrCreateFetchState(gitCache, fetchKey) {
+  let state = gitCache.get(fetchKey);
+  if (!state) {
+    state = {
+      lastFetchAttemptAt: null,
+      lastFetchOkAt: 0,
+      fetchFailed: false,
+      fetchInFlight: null,
+    };
+    gitCache.set(fetchKey, state);
+  }
+  return state;
+}
+
+function createRepoCacheEntry(masterSha, fetchState) {
+  return {
+    masterSha,
+    mergeTicks: null,
+    mergeTicksRetryAfter: 0,
+    mergeTicksFailed: false,
+    lastGoodMergeTicks: null,
+    lastGoodMergeTicksAt: null,
+    lastChangeByPaths: new Map(),
+    get fetchInFlight() { return fetchState.fetchInFlight; },
+    get lastFetchAttemptAt() { return fetchState.lastFetchAttemptAt; },
+    get lastFetchOkAt() { return fetchState.lastFetchOkAt; },
+    get fetchFailed() { return fetchState.fetchFailed; },
+  };
 }
 
 function cachedLastChangeMap(entry) {
@@ -621,13 +653,34 @@ export async function loadPromiseGitInfo(
   const currentTime = now();
   const masterSha = readRefShaFn(repoDir, "refs/remotes/origin/master");
 
+  // Key background fetch state by git common dir so linked worktrees share one single-flight,
+  // rate-limited fetch, and start it even when refs/remotes/origin/master is missing (idea-3724).
+  const fetchState = getOrCreateFetchState(gitCache, resolveFetchCacheKey(repoDir));
+  const effectiveFetchFn = fetchFn ?? (backgroundFetch && gitFn === defaultGit ? defaultFetch : null);
+  const shouldAttemptFetch = effectiveFetchFn
+    && !fetchState.fetchInFlight
+    && (fetchState.lastFetchAttemptAt === null || currentTime - fetchState.lastFetchAttemptAt >= fetchIntervalMs)
+    && (Boolean(fetchFn) || hasOriginRemoteFn(repoDir));
+  if (shouldAttemptFetch) {
+    startBackgroundOriginFetch(fetchState, repoDir, {
+      fetchFn: effectiveFetchFn,
+      currentTime,
+      fetchTimeoutMs,
+      now,
+    });
+  }
+
   let entry = gitCache.get(repoKey);
   if (!masterSha) {
+    if (!entry && fetchState.fetchInFlight) {
+      entry = createRepoCacheEntry(null, fetchState);
+      gitCache.set(repoKey, entry);
+    }
     if (!entry || (!entry.lastGoodMergeTicks && !entry.lastChangeByPaths?.size)) {
       return empty;
     }
     const { map, oldestAt } = cachedLastChangeMap(entry);
-    const asOfMs = entry.lastGoodMergeTicksAt ?? oldestAt ?? (entry.lastFetchOkAt || null);
+    const asOfMs = entry.lastGoodMergeTicksAt ?? oldestAt ?? (fetchState.lastFetchOkAt || null);
     return {
       lastChangeByPathKey: map,
       mergeTicks: entry.lastGoodMergeTicks ?? new Map(),
@@ -640,39 +693,13 @@ export async function loadPromiseGitInfo(
   }
 
   if (!entry) {
-    entry = {
-      masterSha,
-      mergeTicks: null,
-      mergeTicksRetryAfter: 0,
-      mergeTicksFailed: false,
-      lastGoodMergeTicks: null,
-      lastGoodMergeTicksAt: null,
-      lastChangeByPaths: new Map(),
-      lastFetchAttemptAt: null,
-      lastFetchOkAt: 0,
-      fetchFailed: false,
-      fetchInFlight: null,
-    };
+    entry = createRepoCacheEntry(masterSha, fetchState);
     gitCache.set(repoKey, entry);
   } else if (entry.masterSha !== masterSha) {
     entry.masterSha = masterSha;
     entry.mergeTicks = null;
     entry.mergeTicksRetryAfter = 0;
     entry.mergeTicksFailed = false;
-  }
-
-  const effectiveFetchFn = fetchFn ?? (backgroundFetch && gitFn === defaultGit ? defaultFetch : null);
-  const shouldAttemptFetch = effectiveFetchFn
-    && !entry.fetchInFlight
-    && (entry.lastFetchAttemptAt === null || currentTime - entry.lastFetchAttemptAt >= fetchIntervalMs)
-    && (Boolean(fetchFn) || hasOriginRemoteFn(repoDir));
-  if (shouldAttemptFetch) {
-    startBackgroundOriginFetch(entry, repoDir, {
-      fetchFn: effectiveFetchFn,
-      currentTime,
-      fetchTimeoutMs,
-      now,
-    });
   }
 
   if (entry.mergeTicks === null && currentTime >= entry.mergeTicksRetryAfter) {
@@ -772,10 +799,10 @@ export async function loadPromiseGitInfo(
   }));
 
   const diskFreshnessMs = readRefFreshnessMsFn(repoDir, masterSha);
-  if (entry.fetchFailed && diskFreshnessMs !== null && entry.lastFetchAttemptAt !== null && diskFreshnessMs > entry.lastFetchAttemptAt) {
-    entry.fetchFailed = false;
+  if (fetchState.fetchFailed && diskFreshnessMs !== null && fetchState.lastFetchAttemptAt !== null && diskFreshnessMs > fetchState.lastFetchAttemptAt) {
+    fetchState.fetchFailed = false;
   }
-  const refFreshnessMs = Math.max(entry.lastFetchOkAt || 0, diskFreshnessMs || 0) || null;
+  const refFreshnessMs = Math.max(fetchState.lastFetchOkAt || 0, diskFreshnessMs || 0) || null;
   const logFailed = entry.mergeTicksFailed || lastChangeFailed;
   const isRefOld = staleAfterMs > 0 && (refFreshnessMs === null || currentTime - refFreshnessMs > staleAfterMs);
   let gitStatus = null;
@@ -791,11 +818,11 @@ export async function loadPromiseGitInfo(
       asOf: chosenMs !== null ? new Date(chosenMs).toISOString() : null,
       reason: "git-failed",
     };
-  } else if (entry.fetchFailed || isRefOld) {
+  } else if (fetchState.fetchFailed || isRefOld) {
     gitStatus = {
       stale: true,
       asOf: refFreshnessMs !== null ? new Date(refFreshnessMs).toISOString() : null,
-      reason: entry.fetchFailed ? "fetch-failed" : "stale",
+      reason: fetchState.fetchFailed ? "fetch-failed" : "stale",
     };
   }
 
