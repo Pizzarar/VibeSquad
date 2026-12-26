@@ -391,7 +391,7 @@ export function parseArgs(argv) {
     "title",
     "note",
     "since",
-    "source", "requestId", "cardType", "payload",
+    "source", "requestId", "expectedCommit", "cardType", "payload",
     "revision",
     "stall",
     "owner",
@@ -4506,6 +4506,10 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.requester !== undefined && !/^[A-Za-z0-9][\w.-]{0,63}$/.test(String(flags.requester))) throw new Error("vs restart: --requester must be an agent id");
   if (caller?.owner === false && flags.requester !== undefined && flags.requester !== caller.id) throw new Error(`vs restart: --requester is your own id (${caller.id}) when an agent runs it`);
   const requester = caller?.owner === false ? caller.id : flags.requester !== undefined ? String(flags.requester) : null;
+  if (flags.requestId !== undefined && !/^[A-Za-z0-9][\w.-]{0,127}$/.test(String(flags.requestId))) throw new Error("vs restart: --request-id must be a request id");
+  const requestId = flags.requestId !== undefined ? String(flags.requestId) : null;
+  if (flags.expectedCommit !== undefined && !/^[0-9a-f]{7,40}$/i.test(String(flags.expectedCommit))) throw new Error("vs restart: --expected-commit must be a commit sha (7-40 hex chars)");
+  const expectedCommit = flags.expectedCommit !== undefined ? String(flags.expectedCommit).trim().toLowerCase() : null;
   const script = path.resolve(import.meta.dirname, "..", "scripts", "restart-runtime.mjs");
   if (!fs.existsSync(script)) throw new Error(`restart script not found: ${script}`);
   // idea-355: a detached launch (e.g. PowerShell Start-Process) may come without a usable cwd or home: say so, never vanish.
@@ -4554,6 +4558,8 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.killBackground) args.push("--kill-background");
   if (flags.timeout) args.push("--wait-timeout", String(flags.timeout));
   if (requester) args.push("--requester", requester);
+  if (requestId) args.push("--request-id", requestId);
+  if (expectedCommit) args.push("--expected-commit", expectedCommit);
   for (const a of [process.execPath, ...args]) assertSafeLaunchArg(a);
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   if (flags.dryRun) {
@@ -4566,7 +4572,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   // restart-<ts>.json (stderr is invisible when `vs restart` itself was started detached).
   const launchFail = (why) => {
     try { fs.appendFileSync(logFile, `[${new Date().toISOString()}] vs restart: ${why}\n`); } catch { /* the log may be what failed */ }
-    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile });
+    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile, ...(requestId ? { requestId } : {}) });
     return new Error(`vs restart: ${why}\nlog: ${logFile}${file ? `\nresult: ${file}` : ""}`);
   };
   // A real launch heads the log (tests inject spawnFn and must not write into the owner's ~/.vibesquad/logs).

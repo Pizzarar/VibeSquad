@@ -49,11 +49,11 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
-import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
+import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, normalizeRoleLabel, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
 import { listWatches } from "./watch-sets.mjs";
 
@@ -276,16 +276,18 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
   if (!TIP_RE.test(t)) throw new Error(`vs restart request: <tip> must be a commit or branch name (letters, digits, . _ / -), got ${JSON.stringify(String(tip ?? ""))}`);
   const min = Number(deadlineMin);
   if (!Number.isInteger(min) || min < 1 || min > MAX_DEADLINE_MIN) throw new Error(`vs restart request: --deadline must be whole minutes, 1-${MAX_DEADLINE_MIN}`);
-  let need = String(needs ?? "").trim();
+  const need = String(needs ?? "").trim();
   if (need && !/^[\w,.\s-]{1,120}$/.test(need)) throw new Error("vs restart request: --needs takes Live-Needs tokens (e.g. server-restart,runner-restart)");
-  // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build` so the
-  // restart never fires on a stale runtime just because the caller omitted `--needs build`.
+  // idea-1370 / idea-1406 / Calm Restarts S3 (RC1): if the runtime build-stamp commit differs from the requested tip,
+  // mark `req.autoBuild = true` (never mutating `req.needs`) so the restart never fires on a stale runtime while keeping
+  // caller-declared `req.needs` distinguishable from auto-triggered builds.
+  let autoBuild = false;
   let autoBuildNote = "";
   const curStamp = stamp !== undefined ? stamp : readBuildStamp(runtimeDirOf(env));
   const stampCheck = checkStampAgainstTip(curStamp, t);
   if (stampCheck.checked && !stampCheck.match && !needsBuild(need)) {
-    need = mergeNeeds(need, "build");
-    autoBuildNote = `auto-added build to needs (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
+    autoBuild = true;
+    autoBuildNote = `marked autoBuild (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
   }
   const why = clean(reason, 200);
   const by = String(requestedBy || "owner");
@@ -300,7 +302,8 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     // idea-2631: a second request for the same target commit already being restarted to (ready/firing)
     // joins the in-flight request instead of chaining a second full drain, unless it needs more (build,
     // runner-restart, wider scope) or targets a different commit.
-    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
+    const buildCovered = !autoBuild || needsBuild(current?.needs) || Boolean(current?.autoBuild);
+    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && buildCovered && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
       recordExtraRequester(current, by);
       event(current, at, `joined by ${by} (same tip ${t}, already ${current.state})`);
       if (why) event(current, at, `reason from ${by} for ${t}: ${why}`);
@@ -309,7 +312,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     const cooldown = window || urgent ? null : cooldownEnd(doc.lastSuccessfulFinishedAt, now);
     let req = chain ? current.next : active ? current : null;
     if (req) {
-      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, scope, at });
+      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, autoBuild, scope, at });
       const holdingCooldown = !urgent && (cooldown !== null || now < Date.parse(req.cooldownUntil));
       if (req.state === "queued" && !window && !holdingCooldown) {
         req.promotedAt = at;
@@ -331,7 +334,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
       req = {
         id: `rr-${at.replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(2).toString("hex")}`,
         tip: t, tips: [t], requestedBy: by, team: String(team ?? ""), lane: String(lane ?? ""),
-        needs: need, scope, createdAt: at, deadlineMin: min,
+        needs: need, ...(autoBuild ? { autoBuild: true } : {}), scope, createdAt: at, deadlineMin: min,
         asked: {}, drained: {}, gone: {}, held: null,
         urgent: !window, // legacy JSON field for immediate requests
       };
@@ -418,13 +421,14 @@ function recordExtraRequester(req, by) {
   if (!req.requesters.includes(by)) req.requesters.push(by);
 }
 
-function foldInto(cur, { tip, by, team, needs, scope, at }) {
+function foldInto(cur, { tip, by, team, needs, autoBuild = false, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
   if (!cur.tips.includes(tip)) cur.tips.push(tip);
   cur.tip = tip;
   recordExtraRequester(cur, by);
   const merged = mergeNeeds(cur.needs, needs);
+  if (autoBuild && !needsBuild(merged)) cur.autoBuild = true;
   const widen = cur.scope === "team" && (scope === "all" || (team && team !== cur.team));
   if (widen) cur.scope = "all";
   event(cur, at, `tip ${tip} folded in by ${by}${tip === before ? " (same tip)" : ` (was ${before})`}${merged !== cur.needs ? `, needs now ${merged}` : ""}${widen ? ", scope widened to all Squads" : ""}`);
@@ -535,11 +539,54 @@ export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
  * Every live lead, one per lane the `vs who lead` way (whoCandidate + resolveLeadWinner; a CONFLICT lane lists each
  * contender). Accepts the runner's raw /agents records or toAgent() rows. [{ leadId, team, lane, title }].
  */
-const isAgentInflight = (a, raw = a) =>
+const isAgentRunningTurn = (a, raw = a) =>
   RUNNING.has(String(a?.status ?? "").toLowerCase()) ||
   Boolean(a?.queued) ||
-  Boolean(a?.bgHeld) ||
   Number(raw?.inflight) > 0;
+
+const isAgentInflight = (a, raw = a) =>
+  isAgentRunningTurn(a, raw) || Boolean(a?.bgHeld);
+
+/**
+ * Merge actively running agents (in-flight turns, queued turns, bgHeld, or raw inflight > 0) into the runner's
+ * background-shell held list `{ ids, work }`. Includes still-running `role=former-lead` agents (relabeled, not
+ * archived/exited, so `ownerGone(a)` is null). Excludes archived/exited (`ownerGone`) and internal agents.
+ * Preserves existing shell entries from `held.work` (and unprobed `[]` entries for idle `bgHeld`-only holds);
+ * adds a synthetic active-turn entry for running turns so `heldShells` never mistakes an active turn for an unprobed hold.
+ */
+export function withRunningHolders(held, agents) {
+  if (!held || !Array.isArray(held.ids) || !Array.isArray(agents)) return held;
+  const ids = held.ids.map(String);
+  const seen = new Set(ids);
+  const hasWork = held.work && typeof held.work === "object" && !Array.isArray(held.work);
+  const work = hasWork ? { ...held.work } : null;
+  let changed = false;
+  for (const raw of agents) {
+    const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
+    if (!a?.id || a.internal || ownerGone(a)) continue;
+    const runningTurn = isAgentRunningTurn(a, raw);
+    if (!runningTurn && !a.bgHeld) continue;
+    const id = String(a.id);
+    const alreadyHeld = seen.has(id);
+    if (!alreadyHeld) {
+      seen.add(id);
+      ids.push(id);
+      changed = true;
+    }
+    if (work && (!Array.isArray(work[id]) || !work[id].length)) {
+      if (!runningTurn && alreadyHeld) continue; // keep unprobed [] for idle bgHeld-only holders (idea-604)
+      const role = normalizeRoleLabel(a);
+      const status = String(a.status ?? "").toLowerCase();
+      const label = RUNNING.has(status) ? status : a.queued ? "queued" : runningTurn ? "running" : "bgHeld";
+      const desc = runningTurn
+        ? (role === "former-lead" ? `active turn (former-lead, ${label})` : `active turn (${label})`)
+        : (role === "former-lead" ? "background work held (former-lead)" : "background work held");
+      work[id] = [{ pid: null, cmd: desc }];
+      changed = true;
+    }
+  }
+  return changed ? { ids, work } : held;
+}
 
 export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const rawList = Array.isArray(agents) ? agents : [];
@@ -547,11 +594,12 @@ export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const byLane = new Map();
   for (const raw of rawList) {
     const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
-    if (!a || !isLiveAgent(a)) continue;
+    if (!a || a.internal || ownerGone(a)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId || !who.laneId) continue;
     const key = `${who.teamId}/${who.laneId}`;
     if (isAgentInflight(a, raw)) busyLanes.add(key.toLowerCase());
+    if (!isLiveAgent(a)) continue;
     if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     if (!byLane.has(key)) byLane.set(key, { team: who.teamId, lane: who.laneId, cands: [] });
     byLane.get(key).cands.push(a);
@@ -600,17 +648,18 @@ export function heldListFromHealth(h) {
  */
 export function autoDrainVerdicts(leads, held, agents, teams = loadTeamsRegistry()) {
   if (!Array.isArray(leads) || !held || !Array.isArray(held.ids) || !Array.isArray(agents)) return null;
+  const effectiveHeld = withRunningHolders(held, agents);
   // Bug36 M1: a held id with no record in `agents` (spawned since the list, or the archived list failed) is a shell of
   // unknown lane: laneHolders would read it as nobody's and auto-drain its own lead. Fail closed: no verdicts at all.
   const index = buildHolderIndex(agents, teams);
   const known = new Set(index.list.map((a) => String(a?.id ?? "")));
-  if (held.ids.some((id) => !known.has(String(id)))) return null;
-  const hl = held.ids.length ? holderLeads(held.ids, index.list, teams, index) : { leads: [], unresolved: [], gone: [], owners: {} };
+  if (effectiveHeld.ids.some((id) => !known.has(String(id)))) return null;
+  const hl = effectiveHeld.ids.length ? holderLeads(effectiveHeld.ids, index.list, teams, index) : { leads: [], unresolved: [], gone: [], owners: {} };
   const out = {};
   for (const l of leads) {
-    const b = laneHolders(l.leadId, { held, agents: index.list, teams, callerTeam: l.team, callerLane: l.lane, _index: index, _holderLeads: hl });
+    const b = laneHolders(l.leadId, { held: effectiveHeld, agents: index.list, teams, callerTeam: l.team, callerLane: l.lane, _index: index, _holderLeads: hl });
     if (b.refusal) continue; // unknown for this lead: asked
-    out[l.leadId] = b.ids.length ? { ok: false, ids: b.ids, unprobedOnly: heldShells(held, b.ids).unprobedOnly } : { ok: true };
+    out[l.leadId] = b.ids.length ? { ok: false, ids: b.ids, unprobedOnly: heldShells(effectiveHeld, b.ids).unprobedOnly } : { ok: true };
   }
   return out;
 }
@@ -623,10 +672,11 @@ export const RUNNING = new Set(["running", "initializing", "starting", "working"
  */
 export function dropAsleepLeads(leads, agents, teams, asleep, held = null) {
   if (!Array.isArray(leads) || !asleep?.size) return leads;
-  const list = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const rawList = Array.isArray(agents) ? agents : [];
   const busy = new Set();
-  for (const a of list) {
-    if (!a || !isLiveAgent(a) || !RUNNING.has(String(a.status ?? "").toLowerCase())) continue;
+  for (const raw of rawList) {
+    const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
+    if (!a || a.internal || ownerGone(a) || !isAgentInflight(a, raw)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.teamId && who.laneId) busy.add(`${who.teamId}/${who.laneId}`.toLowerCase());
   }
@@ -639,9 +689,10 @@ export function dropAsleepLeads(leads, agents, teams, asleep, held = null) {
 /** The runner's held list ({ ids, work }) grouped by the holders' live leads (restart-coord holderLeads). */
 export function heldByLead(held, agents, teams = loadTeamsRegistry()) {
   if (!held || !Array.isArray(held.ids)) return null;
-  const { leads, unresolved, gone = [] } = holderLeads(held.ids, agents, teams);
-  const work = held.work && typeof held.work === "object" ? held.work : {};
-  const entry = (id) => ({ agentId: id, work: (work[id] ?? []).map((w) => ({ pid: w.pid, cmd: cleanTail(heldCmdRedacted(w.cmd || w.name), 80) })) }); // idea-475 R2: host paths redacted before the filter and cut
+  const effectiveHeld = withRunningHolders(held, agents);
+  const { leads, unresolved, gone = [] } = holderLeads(effectiveHeld.ids, agents, teams);
+  const work = effectiveHeld.work && typeof effectiveHeld.work === "object" ? effectiveHeld.work : {};
+  const entry = (id) => ({ agentId: id, work: (work[id] ?? []).map((w) => ({ ...(w.pid != null ? { pid: w.pid } : {}), cmd: cleanTail(heldCmdRedacted(w.cmd || w.name), 80) })) }); // idea-475 R2: host paths redacted before the filter and cut
   return {
     byLead: Object.fromEntries(leads.map((l) => [l.leadId, l.heldAgents.map(entry)])),
     unresolved: unresolved.map((u) => ({ ...entry(u.agentId), reason: u.reason })),
@@ -701,21 +752,12 @@ export function drainedSince(home, { sinceMs, stopMs = sinceMs, tip, tips }) {
 }
 
 function matchingResult(results, req, now) {
-  const fired = Date.parse(req.firedAt ?? "") || now;
-  // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
-  const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
-  return results?.find((r) => r && !r.dryRun && (!req.previousResult || r.file !== req.previousResult)
-    && (Date.parse(r.startedAt ?? "") || 0) >= floor);
+  return matchRestartResult(results, req, { now, slackMs: RESULT_SLACK_MS });
 }
 
-/** restart-<ts>.json records in `home`, newest first (the newest `max`). */
+/** restart-<ts>.json records in `home`, newest first (the newest `max`). Delegates to server/restart-coord.mjs. */
 export function restartResults(home, max = 8) {
-  const dir = vsHomeOf(home);
-  let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
-  return names.filter((n) => /^restart-.*\.json$/.test(n)).sort().reverse().slice(0, max).map((n) => {
-    try { return { file: path.join(dir, n), ...JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")) }; } catch { return null; }
-  }).filter(Boolean);
+  return readRestartResults(vsHomeOf(home), max);
 }
 
 /**
@@ -730,9 +772,7 @@ export function readRestartProgress(home, req, { alive = pidAlive } = {}) {
   if (!req?.firedAt) return null;
   const p = readScriptProgress(home, { alive });
   if (!p) return null;
-  const fired = Date.parse(req.firedAt);
-  const floor = req.afterId ? fired : fired - RESULT_SLACK_MS;
-  return (Date.parse(p.startedAt ?? "") || 0) >= floor ? p : null;
+  return matchesProgressForRequest(p, req, { slackMs: RESULT_SLACK_MS }) ? p : null;
 }
 
 /** idea-653: one status line for a firing request's script progress. */
@@ -793,7 +833,7 @@ function abort(req, at, reason) {
   event(req, at, reason);
 }
 const leadName = (l) => `${l.lane} lead ${l.leadId}${l.title ? ` (${l.title})` : ""}`;
-const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => `pid ${w.pid}: ${w.cmd}`).join(", ")})` : h.agentId)).join(", ");
+const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => (w.pid != null ? `pid ${w.pid}: ${w.cmd}` : w.cmd)).join(", ")})` : h.agentId)).join(", ");
 
 /** The drain ask (no double quotes or backticks: it may be pasted into a shell). idea-369: names the lane's held work. */
 export function requestAskText(req, lead, held, now = Date.now()) {
@@ -1362,7 +1402,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained") lines.push("  runner held list: unknown (runner unreachable or older)");
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
-  else if (needsBuild(req.needs) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
+  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}`);
@@ -1428,14 +1468,17 @@ async function resolvePinnedTargetAsync(repoRoot, ref) {
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
  * Returns { ok: true, commit, built, warnings? } | { ok: false, reason }.
  */
-export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
+export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [], expectedBase = null } = {}) {
   if (!repoRoot) return { ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" };
   // The stamp names the object store and shared dependencies. Its checkout can be hundreds of commits behind.
   const script = path.join(import.meta.dirname, "restart-sync.mjs");
+  // idea-2622 L3: fail cleanly with a direct reason if the restart-sync helper is missing.
+  if (!fs.existsSync(script)) return { ok: false, reason: `restart-sync helper not found: ${script}` };
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
   const e = { ...env, VIBESQUAD_SYNC_RESULT: resultFile, VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
   for (const k of AGENT_ENV_KEYS) delete e[k];
   const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+  const wantExpectedBase = typeof expectedBase === "string" && expectedBase.trim() ? expectedBase.trim() : null;
   const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
   const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
   let pinnedTip = wantTip;
@@ -1455,6 +1498,7 @@ export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(
     script,
     ...(pinnedTip ? ["--tip", pinnedTip] : []),
     ...pinnedAncestors.flatMap((a) => ["--require-ancestor", a]),
+    ...(wantExpectedBase ? ["--expected-base", wantExpectedBase] : []),
   ];
   return new Promise((resolve) => {
     let out = "";
@@ -1474,21 +1518,32 @@ export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
+        const syncedCommit = res.targetSha ?? res.commit ?? null;
         if (pinnedTargets.length > 0) {
-          const matched = Boolean(res.commit) && pinnedTargets.some((t) => tipMatches(t, res.commit));
+          const matched = Boolean(syncedCommit) && pinnedTargets.some((t) => tipMatches(t, syncedCommit));
           if (!matched) {
-            return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+            return done({ ok: false, reason: `synced commit ${String(syncedCommit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
           }
         }
         const warnings = Array.isArray(res.warnings) ? res.warnings.map((w) => String(w ?? "").trim()).filter(Boolean) : [];
-        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built), ...(warnings.length ? { warnings } : {}) });
+        return done({
+          ok: true,
+          commit: syncedCommit,
+          baseSha: res.baseSha ?? null,
+          targetSha: syncedCommit,
+          built: Boolean(res.built),
+          ...(res.live !== undefined ? { live: res.live } : {}),
+          ...(res.pending !== undefined ? { pending: res.pending } : {}),
+          ...(warnings.length ? { warnings } : {}),
+        });
       }
+      const tail = out.trim().split(/\r?\n/).pop() ?? "";
       const why = timedOut ? `sync-runtime timed out after ${Math.round(timeoutMs / 60_000)} min`
         : res?.skipped ? `skipped: ${res.skipped}`
         : res?.refused ? `refused: ${res.refused}`
         : res?.error ? `failed: ${clean(res.error, 200)}`
         : res ? "sync-runtime reported no sync"
-        : `sync-runtime exited ${code} without a result (${out.trim().split(/\r?\n/).pop() ?? ""})`;
+        : `sync-runtime exited ${code} without a result${tail ? ` (${tail})` : ""}`;
       done({ ok: false, reason: why });
     });
   });
@@ -1637,10 +1692,16 @@ export function requesterHasRestartWatch(req, { home } = {}) {
   }
 }
 
-/** idea-695: `vs restart` args for a request's fire: `--requester <id>` when an agent (not the owner) requested it. */
+/** idea-695 / Calm Restarts S2 & S3: `vs restart` args for a request's fire: `--requester <id>`, `--request-id <req.id>`, and `--expected-commit <targetSha>`. */
 export function fireArgs(req) {
+  const args = [];
   const by = String(req?.requestedBy ?? "");
-  return by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by) ? ["--requester", by] : [];
+  if (by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by)) args.push("--requester", by);
+  const id = String(req?.id ?? "");
+  if (id && REQUEST_ID_RE.test(id)) args.push("--request-id", id);
+  const expectedCommit = String(req?.sync?.targetSha ?? req?.sync?.commit ?? "").trim();
+  if (expectedCommit && /^[0-9a-f]{7,40}$/i.test(expectedCommit)) args.push("--expected-commit", expectedCommit.toLowerCase());
+  return args;
 }
 
 /**
@@ -1973,10 +2034,10 @@ export function createRestartRequestLoop({
         archive(doc);
         doc.current = successor;
         // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
-        successor.previousResult = req.result.file;
+        successor.previousResult = req.result?.file ?? null;
         successor.chainedAt = successor.createdAt;
         successor.createdAt = iso(ms);
-        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result.finishedAt, ms);
+        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, ms);
         if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", ms);
         else {
           startDrain(successor, ms);
@@ -2021,27 +2082,27 @@ export function createRestartRequestLoop({
     const sentTo = new Set();
     for (const a of effectiveActions) {
       if (a.kind === "fire") {
-        // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build`
-        // before firing even if the request was created without `--needs build` (or master moved while queued).
+        // idea-1370 / idea-1406 / Calm Restarts S3 (RC1): if the runtime build-stamp commit differs from the requested tip,
+        // mark `req.autoBuild = true` before firing without mutating `req.needs`.
         let preStamp = null;
         try { preStamp = stampOf(); } catch { preStamp = null; }
-        let autoBuild = false;
-        if (!needsBuild(req.needs)) {
+        let autoBuild = Boolean(req.autoBuild);
+        if (!needsBuild(req.needs) && !autoBuild) {
           const tipsToCheck = Array.isArray(req.tips) && req.tips.length ? req.tips : [req.tip];
           const mismatch = tipsToCheck
             .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
             .find((x) => x.check.checked && !x.check.match);
           if (mismatch) {
             autoBuild = true;
-            req.needs = mergeNeeds(req.needs, "build");
+            req.autoBuild = true;
             await mutateAsync(home, (doc) => {
               if (doc.current?.id !== req.id) return;
-              doc.current.needs = mergeNeeds(doc.current.needs, "build");
-              event(doc.current, iso(now()), `auto-added build to needs before fire (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
+              doc.current.autoBuild = true;
+              event(doc.current, iso(now()), `marked autoBuild before fire (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
             });
           }
         }
-        // idea-398 / idea-1406 (Hub4 #4): --needs build syncs (and rebuilds in a clean ~/.cache worktree) first.
+        // idea-398 / idea-1406 (Hub4 #4): --needs build (or req.autoBuild) syncs (and rebuilds in a clean ~/.cache worktree) first.
         // If sync fails/refuses: NEVER fire vs restart (no half restart; old runtime keeps serving). Log loudly,
         // emit needs-you + restart-done FAILED with both shas, notify prompted leads, and release the drain.
         if (needsBuild(req.needs) || autoBuild) {
@@ -2063,8 +2124,19 @@ export function createRestartRequestLoop({
             const at = iso(now());
             if (s?.ok) {
               const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
-              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built), ...(warnings.length ? { warnings } : {}) };
-              event(doc.current, at, `synced the runtime to ${String(s.commit ?? "?").slice(0, 7)}`);
+              const targetSha = s.targetSha ?? s.commit ?? null;
+              const baseSha = s.baseSha ?? null;
+              doc.current.sync = {
+                ok: true,
+                at,
+                commit: targetSha,
+                ...(baseSha ? { baseSha } : {}),
+                ...(targetSha ? { targetSha } : {}),
+                built: Boolean(s.built),
+                ...(warnings.length ? { warnings } : {}),
+              };
+              req.sync = doc.current.sync;
+              event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
               for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
             } else {
               doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };

@@ -27,6 +27,7 @@ import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
 import { VERDICT_PREFIX_SRC, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
+import { listRestartRecords } from "./restart-coord.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
 export const DEFAULT_STALL_MIN = 15;
@@ -704,6 +705,8 @@ function resultFileOf(req) {
  */
 function recordOwner(cand, requests) {
   if (!cand || !Array.isArray(requests)) return null;
+  const reqId = typeof cand.rec?.requestId === "string" && cand.rec.requestId ? cand.rec.requestId : "";
+  if (reqId) return requests.find((r) => r?.id === reqId) ?? null;
   const byFile = requests.find((r) => r && resultFileOf(r) === cand.name);
   if (byFile) return byFile;
   const started = timeOf(cand.rec?.startedAt);
@@ -738,15 +741,27 @@ function boundRestartCands(item, created, ctx) {
   const req = (ctx.restartRequests ?? []).find((r) => r?.id === item.request) ?? null;
   const reqAt = Math.max(timeOf(item.requestAt) || 0, timeOf(req?.createdAt) || 0);
   const fired = timeOf(req?.firedAt);
+  const hasReqId = (rec) => typeof rec?.requestId === "string" && rec.requestId !== "";
+  const matchesReqId = (rec) => hasReqId(rec) && rec.requestId === item.request;
   if (Number.isFinite(fired)) {
     const file = resultFileOf(req);
-    const own = file ? recs.find(({ name }) => name === file) : null;
+    const own = recs.find(({ name, rec }) => matchesReqId(rec) || (file && name === file)) ?? null;
     if (own && req.state === "done") return [own];
     const floor = own ? timeOf(own.rec.startedAt) : Math.max(reqAt, fired - REQUEST_RESULT_SLACK_MS);
-    const after = recs.filter(({ rec }) => timeOf(rec.startedAt) >= floor);
+    const allowOtherReq = req?.state === "aborted";
+    const after = recs.filter(({ rec }) => {
+      if (matchesReqId(rec)) return true;
+      if (hasReqId(rec) && !allowOtherReq) return false;
+      return timeOf(rec.startedAt) >= floor;
+    });
     return own && !after.includes(own) ? [own, ...after] : after;
   }
-  return recs.filter(({ rec }) => timeOf(rec.startedAt) >= reqAt && timeOf(rec.finishedAt ?? rec.startedAt) >= created);
+  const allowOtherReq = req?.state === "aborted" || !req;
+  return recs.filter(({ rec }) => {
+    if (matchesReqId(rec)) return true;
+    if (hasReqId(rec) && !allowOtherReq) return false;
+    return timeOf(rec.startedAt) >= reqAt && timeOf(rec.finishedAt ?? rec.startedAt) >= created;
+  });
 }
 
 /** idea-996: earliest moment an open restart request (the ref's id, else any open one) could have produced a restart record; 0 when none. */
@@ -1457,30 +1472,9 @@ export function createWatchEngine({
   }
 
   function readRestarts() {
-    let names = [];
-    try {
-      names = fs.readdirSync(vsHome(home)).filter((n) => /^restart-.*\.json$/.test(n));
-    } catch {
-      return [];
-    }
-    const out = [];
-    for (const name of names) {
-      const full = path.join(vsHome(home), name);
-      let mtimeMs = 0;
-      try {
-        mtimeMs = fs.statSync(full).mtimeMs;
-      } catch {
-        continue;
-      }
-      let hit = restartCache.get(name);
-      if (!hit || hit.mtimeMs !== mtimeMs) {
-        const rec = readJson(full);
-        if (!rec || typeof rec !== "object") continue; // mid-write: next tick
-        restartCache.set(name, (hit = { mtimeMs, rec }));
-      }
-      out.push({ name, rec: hit.rec });
-    }
-    return out.sort((a, b) => timeOf(a.rec.finishedAt ?? a.rec.startedAt) - timeOf(b.rec.finishedAt ?? b.rec.startedAt));
+    return listRestartRecords(vsHome(home), { cache: restartCache })
+      .map(({ name, rec }) => ({ name, rec }))
+      .sort((a, b) => timeOf(a.rec.finishedAt ?? a.rec.startedAt) - timeOf(b.rec.finishedAt ?? b.rec.startedAt));
   }
 
   /** restart-request.json (current + chained next + history) as a flat list; [] when absent or mid-write. */

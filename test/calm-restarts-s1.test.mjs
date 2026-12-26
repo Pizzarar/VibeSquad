@@ -864,15 +864,18 @@ test("S1 L2 + L5: deferred tick at ready preserves emitted log actions and share
   assert.ok(drainCalls > 0);
 });
 
-test("S1 M1 (Solid382): real-clock attempt latency aligns rediscovery window with deadline and returns gate-expired (not deferred)", async () => {
-  // (a) Simulated real clock: 5 ms per attempt, 409 on attempt 1 then ECONNREFUSED until 150 ms timeout.
+test("S1 M1 (Solid382 / Solid394): real-clock attempt latency aligns rediscovery window with deadline and returns gate-expired (not deferred)", async () => {
+  // (a) Simulated real clock: attempt 1 (409) takes +5 ms, later ECONNREFUSED attempts take +0 ms
+  //     (so a regression to two-clock gateStartedAt = tNow would hit left <= 0 before rediscoveryWindowMs and return deferred).
   let t = 1_000;
   let calls = 0;
   const rExp = await admitRunnerDrain({
     attempt: () => {
-      t += 5;
       calls += 1;
-      if (calls === 1) return { status: 409, body: { error: "restart gate is closed", until: t + 60_000 } };
+      if (calls === 1) {
+        t += 5;
+        return { status: 409, body: { error: "restart gate is closed", until: t + 60_000 } };
+      }
       const e = new Error("connect ECONNREFUSED");
       e.code = "ECONNREFUSED";
       throw e;
@@ -905,13 +908,15 @@ test("S1 M1 (Solid382): real-clock attempt latency aligns rediscovery window wit
   assert.equal(rActive.reason, "restart-gate");
   assert.equal(rActive.lastStatus, 409);
 
-  // (c) Real wall-clock window (150 ms) with ~5 ms per attempt: 409 -> ECONNREFUSED returns gate-expired.
+  // (c) Real wall-clock window (150 ms): attempt 1 (409) is slower (~20 ms) than later ECONNREFUSED attempts (0 ms) -> gate-expired.
   let wallCalls = 0;
   const rWall = await admitRunnerDrain({
     attempt: async () => {
-      await new Promise((r) => setTimeout(r, 5));
       wallCalls += 1;
-      if (wallCalls === 1) return { status: 409, body: { error: "restart gate is closed", until: Date.now() + 60_000 } };
+      if (wallCalls === 1) {
+        await new Promise((r) => setTimeout(r, 20));
+        return { status: 409, body: { error: "restart gate is closed", until: Date.now() + 60_000 } };
+      }
       const e = new Error("connect ECONNREFUSED");
       e.code = "ECONNREFUSED";
       throw e;
@@ -967,9 +972,9 @@ test("S1 M1 (Solid382): real-clock attempt latency aligns rediscovery window wit
         spawnDetached: () => 9999,
         httpCall: async (url, opts = {}) => {
           if (String(url).endsWith("/drain") && (opts.method ?? "GET") === "POST") {
-            now += 5; // simulate real HTTP attempt latency
             rtDrainCalls += 1;
             if (rtDrainCalls === 1) {
+              now += 5; // attempt 1 slower (+5 ms) than later ECONNREFUSED attempts (+0 ms)
               return { status: 409, body: { ok: false, error: "restart gate is closed", until: now + 60_000 } };
             }
             const e = new Error("connect ECONNREFUSED");

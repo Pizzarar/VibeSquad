@@ -289,13 +289,140 @@ export function deferralMessage({ held, heldAgents, waitSec, leads, unresolved, 
     `No timer retries; --kill-background needs the owner's per-run OK.`;
 }
 
-/** restart-<ts>.json results in `dir`, newest first (file names sort by their ISO start time). */
-function restartResults(dir) {
+/** Calm Restarts S2 (RC2): single `restart-*.json` reader, path-containment + regular-file validation, coverage predicates, and requestId matching. */
+export const RESTART_RECORD_RE = /^restart-[^/\\]+\.json$/;
+export const REQUEST_ID_RE = /^[A-Za-z0-9][\w.-]{0,127}$/;
+
+/** Did a restart record successfully restart the server? (Additive schema + legacy fallback.) */
+export function coversServer(r) {
+  if (!r || r.ok !== true || r.dryRun) return false;
+  if (typeof r.serverRestarted === "boolean") return r.serverRestarted;
+  return r.mode !== "build-only" && r.mode !== "runner-only";
+}
+
+/** Did a restart record successfully restart the runner? (Additive schema + legacy fallback.) */
+export function coversRunner(r) {
+  if (!r || r.ok !== true || r.dryRun) return false;
+  if (typeof r.runnerRestarted === "boolean") return r.runnerRestarted;
+  return r.mode !== "build-only" && r.mode !== "server-only";
+}
+
+/** Did a restart record successfully restart both server and runner? */
+export function coversFull(r) {
+  return coversServer(r) && coversRunner(r);
+}
+
+/**
+ * Validate that `fileOrName` is a regular, non-symlink `restart-*.json` file directly contained in `homeDir`.
+ * Returns `{ file, name, stat }` or `null` on traversal, symlink, directory/non-regular file, or missing file.
+ */
+export function resolveContainedRestartFile(homeDir, fileOrName) {
+  if (typeof homeDir !== "string" || !homeDir || typeof fileOrName !== "string" || !fileOrName) return null;
+  const resolvedHome = path.resolve(homeDir);
+  const candidate = path.isAbsolute(fileOrName) ? path.resolve(fileOrName) : path.resolve(resolvedHome, fileOrName);
+  const name = path.basename(candidate);
+  if (path.dirname(candidate) !== resolvedHome || !RESTART_RECORD_RE.test(name)) return null;
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null; // rejects symlinks, directories, FIFOs, sockets, devices
+  try {
+    const realHome = fs.realpathSync(resolvedHome);
+    const realTarget = fs.realpathSync(candidate);
+    if (path.dirname(realTarget) !== realHome || path.basename(realTarget) !== name) return null;
+  } catch {
+    return null;
+  }
+  return { file: candidate, name, stat };
+}
+
+/**
+ * Read and parse a single contained `restart-*.json` record in `homeDir`.
+ * Returns `{ file, name, mtimeMs, rec }` or `null` if invalid, uncontained, non-regular, or unreadable.
+ */
+export function readRestartRecord(homeDir, fileOrName, { cache = null } = {}) {
+  const checked = resolveContainedRestartFile(homeDir, fileOrName);
+  if (!checked) return null;
+  const { file, name, stat } = checked;
+  if (cache instanceof Map) {
+    const hit = cache.get(name);
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+      return { file, name, mtimeMs: stat.mtimeMs, rec: hit.rec };
+    }
+  }
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return null;
+  if (cache instanceof Map) cache.set(name, { mtimeMs: stat.mtimeMs, size: stat.size, rec });
+  return { file, name, mtimeMs: stat.mtimeMs, rec };
+}
+
+/**
+ * List validated `restart-*.json` records in `homeDir`, newest filename first.
+ * Optional `max` caps returned records; optional `cache` (Map) caches parsed records by mtime+size.
+ */
+export function listRestartRecords(homeDir, { max = Infinity, cache = null } = {}) {
+  if (typeof homeDir !== "string" || !homeDir) return [];
   let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
-  return names.filter((n) => /^restart-.*\.json$/.test(n)).sort().reverse().map((n) => {
-    try { return { file: path.join(dir, n), ...JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")) }; } catch { return null; }
-  }).filter(Boolean);
+  try { names = fs.readdirSync(homeDir); } catch { return []; }
+  const sorted = names.filter((n) => RESTART_RECORD_RE.test(n)).sort().reverse();
+  const out = [];
+  for (const name of sorted) {
+    if (out.length >= max) break;
+    const item = readRestartRecord(homeDir, name, { cache });
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+/** `restart-*.json` results in `dir`, newest first (file names sort by their ISO start time). */
+export function readRestartResults(dir, max = Infinity) {
+  return listRestartRecords(dir, { max }).map(({ file, rec }) => ({ ...rec, file }));
+}
+
+/**
+ * Match a restart record from `results` (newest first) to firing request `req`.
+ * Strict `requestId` binding:
+ *  - Exact `r.requestId === req.id` always wins.
+ *  - A record with a different non-empty `r.requestId` NEVER matches `req`.
+ *  - Legacy timestamp fallback applies ONLY when `r.requestId` is absent.
+ */
+export function matchRestartResult(results, req, { now = Date.now(), slackMs = 60_000 } = {}) {
+  if (!Array.isArray(results) || !req) return null;
+  const prev = typeof req.previousResult === "string" && req.previousResult ? req.previousResult : "";
+  const prevBase = prev ? path.basename(prev) : "";
+  const isPrevious = (r) => Boolean(prev && r.file && (r.file === prev || path.basename(r.file) === prevBase));
+  const eligible = results.filter((r) => r && !r.dryRun && !isPrevious(r));
+  const reqId = typeof req.id === "string" && req.id ? req.id : "";
+  if (reqId) {
+    const exact = eligible.find((r) => typeof r.requestId === "string" && r.requestId === reqId);
+    if (exact) return exact;
+  }
+  const fired = Date.parse(req.firedAt ?? "") || now;
+  // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
+  const floor = Math.max(fired - slackMs, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
+  return eligible.find((r) => !(typeof r.requestId === "string" && r.requestId) && (Date.parse(r.startedAt ?? "") || 0) >= floor) ?? null;
+}
+
+/**
+ * Does `vs-restart-progress.json` record `progress` belong to firing request `req`?
+ * Strict `requestId` binding when `progress.requestId` is present; legacy timestamp fallback when absent.
+ */
+export function matchesProgressForRequest(progress, req, { slackMs = 60_000 } = {}) {
+  if (!progress || typeof progress !== "object" || !req?.firedAt) return false;
+  if (typeof progress.requestId === "string" && progress.requestId) {
+    return typeof req.id === "string" && progress.requestId === req.id;
+  }
+  const fired = Date.parse(req.firedAt);
+  const floor = req.afterId ? fired : fired - slackMs;
+  return (Date.parse(progress.startedAt ?? "") || 0) >= floor;
 }
 
 /**
@@ -305,9 +432,9 @@ function restartResults(dir) {
  */
 export function deferralChain(dir, { now = Date.now(), maxAgeMs = DONE_CHAIN_MAX_MS } = {}) {
   const chain = [];
-  for (const r of restartResults(dir)) {
+  for (const r of readRestartResults(dir)) {
     if (r.dryRun) continue;
-    if (r.ok) break; // a restart went through: everything before it is settled
+    if (coversFull(r)) break; // a full restart went through: everything before it is settled
     if (now - (Date.parse(r.finishedAt ?? r.startedAt) || 0) > maxAgeMs) break;
     if (r.deferred) chain.push(r); // a failed non-deferred run (e.g. server not healthy) keeps the asked leads holding
   }

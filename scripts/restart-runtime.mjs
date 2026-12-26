@@ -94,6 +94,10 @@ export function criticalGraceDefault(v) { const n = typeof v === 'string' && v.t
 
 // idea-695: the agent that asked for this restart (vs restart passes its caller; the restart-request loop its requester).
 export const REQUESTER_RE = /^[A-Za-z0-9][\w.-]{0,63}$/;
+// Calm Restarts S2 (RC2): request id binding restart-<ts>.json and vs-restart-progress.json to a restart-request entry.
+export const REQUEST_ID_RE = /^[A-Za-z0-9][\w.-]{0,127}$/;
+// Calm Restarts S3 (RC1/RC4): expected runtime build-stamp commit verified before stopping anything.
+export const EXPECTED_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 /**
  * idea-695 (rr-20261123212542-a218 deferred only on the requester's own `vs restart status` poll loop, pid 951750): a runner
  * /health body with the requester's own held background work taken out, so it never holds or defers the restart that agent
@@ -133,6 +137,8 @@ export function parseArgs(argv) {
     else if (a === '--log') o.log = val(i++);
     else if (a === '--vs-home') o.vsHome = val(i++);
     else if (a === '--requester') { const v = val(i++); if (!REQUESTER_RE.test(v)) throw new Error('bad --requester (an agent id)'); o.requester = v; }
+    else if (a === '--request-id') { const v = val(i++); if (!REQUEST_ID_RE.test(v)) throw new Error('bad --request-id (a request id)'); o.requestId = v; }
+    else if (a === '--expected-commit') { const v = val(i++); if (!EXPECTED_COMMIT_RE.test(v)) throw new Error('bad --expected-commit (7-40 hex chars)'); o.expectedCommit = v.toLowerCase(); }
     else throw new Error(`unknown flag ${a}`);
   }
   for (const k of ['waitTimeoutSec', 'stopTimeoutSec', 'resumeVerifySec', 'criticalGraceSec']) if (!Number.isFinite(o[k]) || o[k] < 0) throw new Error(`bad ${k}`);
@@ -927,7 +933,24 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const outDir = opts.outDir ?? vsHome(env);
   const confHome = opts.vsHome ?? outDir;
   const configDir = opts.configDir ?? desktopConfigDir(env);
-  const result = { startedAt: new Date(d.now()).toISOString(), dryRun: !!opts.dryRun, steps: [], cutAgents: [], resumedAgents: [], resumeFailed: [], errors: [], oldHash: null, newHash: null, forced: [], ok: false };
+  const result = {
+    startedAt: new Date(d.now()).toISOString(),
+    dryRun: !!opts.dryRun,
+    ...(opts.requestId ? { requestId: opts.requestId } : {}),
+    mode: 'full',
+    serverRestarted: false,
+    runnerRestarted: false,
+    targetCommit: null,
+    steps: [],
+    cutAgents: [],
+    resumedAgents: [],
+    resumeFailed: [],
+    errors: [],
+    oldHash: null,
+    newHash: null,
+    forced: [],
+    ok: false,
+  };
   const step = (name, detail = {}) => {
     const rec = { step: name, at: new Date(d.now()).toISOString(), ...detail };
     result.steps.push(rec);
@@ -955,6 +978,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         ...(det.systemd ? { systemd: det.systemd } : {}),
       },
       steps: [
+        ...(opts.expectedCommit ? [`verify build-stamp.json matches --expected-commit ${opts.expectedCommit.slice(0, 7)}`] : []),
         `touch ${path.join(det.configDir, 'server.restarting')} (refreshed every 30s)`,
         ...(opts.wait ? [`drain: runner POST /drain (ttl ${Math.round(drainTtlMs(opts) / 1000)}s): new background work is refused while waiting; cleared at the end`] : []),
         opts.wait ? `wait for runner /health running:0 and held:0${opts.requester ? ` (not counting requester ${opts.requester}'s own held work)` : ''} (timeout ${opts.waitTimeoutSec}s; then running turns are cut and recorded, and held background work ${opts.killBackground ? 'is killed (--kill-background)' : 'defers the restart (nothing stopped, exit 4)'})` : 'skip waiting (--no-wait)',
@@ -991,8 +1015,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     rmSync(lockFile, { force: true });
     if (!takeLock()) { result.errors.push('could not take restart lock'); return result; }
   }
-  // idea-653: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
-  const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, phase, at: new Date(d.now()).toISOString(), ...extra });
+  // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
+  const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });
   progress('starting');
   let lastControl = null; // idea-673: the last control read (its nonce is the CLI's acknowledgement; kept on 'finished')
   const markerFile = path.join(configDir, 'server.restarting');
@@ -1074,10 +1098,24 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // Detection happens under the lock: a concurrent run can no longer change what we read.
     det = await detect(opts, d, env);
     result.oldHash = det.runner.health?.hash ?? null;
+    const stampDir = (det.systemd?.use && det.systemd.workingDirectory) ? det.systemd.workingDirectory : det.serverLaunch?.cwd;
+    const stampCommit = stampDir ? readJson(path.join(stampDir, 'build-stamp.json'))?.commit : null;
+    if (typeof stampCommit === 'string' && stampCommit.trim()) result.targetCommit = stampCommit.trim();
     for (const w of det.systemd?.warnings ?? []) warn(w); // forge-host R1: show failed, KillMode, WorkingDirectory, EnvironmentFiles
     // R1 M1: the server is the MainPID of a unit without KillMode=process: stopping it would take the unit's whole cgroup down
     // (runner, agents, this script). Refuse before the marker, the drain or any stop: nothing has been touched.
     if (det.systemd?.refuse) { result.relaunch = { mode: 'refused', unit: det.systemd.unit, detection: det.systemd }; fail('server stop', det.systemd.refuse); throw new Error('abort'); }
+    // Calm Restarts S3 (RC1/RC4): verify build-stamp.json matches --expected-commit before touching the marker, drain, or processes.
+    if (opts.expectedCommit) {
+      result.expectedCommit = opts.expectedCommit;
+      const got = typeof stampCommit === 'string' ? stampCommit.trim().toLowerCase() : '';
+      const want = opts.expectedCommit.toLowerCase();
+      const matched = Boolean(got) && (got === want || got.startsWith(want) || want.startsWith(got));
+      if (!matched) {
+        fail('expected-commit', new Error(`build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`));
+        throw new Error('abort');
+      }
+    }
     // 1. marker
     touchMarker();
     markerTimer = setInterval(touchMarker, 30000);
@@ -1755,6 +1793,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         try { writeFileSync(path.join(det.configDir, 'server.pid'), String(lp)); } catch { /* best effort, as at spawn */ }
       }
     }
+    result.serverRestarted = true;
     step('server healthy');
     if (result.relaunch?.mode === 'systemd' || (result.relaunch?.mode === 'already-up' && sysd.use)) { // the done check: unit active, MainPID == the listener
       const now = systemdShow(d.systemd, sysd.unit);
@@ -1837,6 +1876,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
 
     // 6. verify
+    result.runnerRestarted = true;
     result.newHash = health.hash ?? null;
     const list = await runnerCall(det, d, 'GET', '/agents?full=1', 30000);
     const agents = agentList(list.body);
