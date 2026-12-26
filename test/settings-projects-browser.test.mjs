@@ -187,6 +187,54 @@ test("Settings Projects: compact rows, add project, save round trip preserving h
   });
 });
 
+test("Settings Projects: search Open jumps reveal and focus all 5 project targets, including delayed /api/teams", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const cases = [
+      { query: "Projects", hitText: "Projects", check: () => document.activeElement?.getAttribute("data-testid") === "project-toggle-0" },
+      { query: "Project folders", hitText: "Project folders", check: () => document.activeElement?.getAttribute("aria-label") === "Folder 1" },
+      { query: "Crunch mode", hitText: "Crunch mode (per project)", check: () => document.activeElement?.getAttribute("aria-label") === "Crunch mode" },
+      { query: "Storybook Studio", hitText: "Storybook Studio (per project)", check: () => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for ") },
+      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy: warn when its chat reaches (tokens)" },
+    ];
+    for (const c of cases) {
+      const { page } = await openPage({
+        url: baseUrl + "/",
+        contextOptions: { viewport: { width: 1280, height: 800 } },
+        initScript: skinInit("dark"),
+        routeHandlers: routes(route => route.fulfill({ json: seedRegistry() })),
+        defaultTimeout: 10_000,
+      });
+      await openPaletteSetting(page, "Settings: Your name", "Settings: Your name");
+      assert.equal(await page.getByTestId("settings-section-projects").count(), 0, `${c.query}: Projects tab starts unmounted`);
+      await page.getByTestId("settings-search").fill(c.query);
+      await page.getByTestId("settings-search-hit").filter({ hasText: c.hitText }).first().getByRole("button", { name: /Open/ }).click();
+      await page.waitForFunction(c.check, undefined, { timeout: 5_000 });
+      await page.close();
+    }
+
+    // Cold load: /api/teams arrives after clicking Open on Storybook Studio.
+    let releaseTeams;
+    const gate = new Promise((resolve) => { releaseTeams = resolve; });
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1280, height: 800 } },
+      initScript: skinInit("dark"),
+      routeHandlers: routes(async (route) => {
+        await gate;
+        return route.fulfill({ json: seedRegistry() });
+      }),
+      defaultTimeout: 10_000,
+    });
+    await openPaletteSetting(page, "Settings: Your name", "Settings: Your name");
+    await page.getByTestId("settings-search").fill("Storybook Studio");
+    await page.getByTestId("settings-search-hit").filter({ hasText: "Storybook Studio (per project)" }).first().getByRole("button", { name: /Open/ }).click();
+    await page.getByTestId("settings-section-projects").waitFor({ state: "visible" });
+    releaseTeams();
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for "), undefined, { timeout: 5_000 });
+    await page.close();
+  });
+});
+
 test("Settings Projects: 390px narrow layout has no sideways scroll in dark and light", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {

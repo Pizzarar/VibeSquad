@@ -26,6 +26,8 @@ import {
   resetTeamsToDisk,
   saveTeams,
   snapshotTeams,
+  teamsSettledNow,
+  useTeams,
   type AgentType,
   type SaveTeamsResult,
   type TeamDef,
@@ -37,6 +39,7 @@ import {
   shiftIndexSetOnInsert,
   shiftIndexSetOnRemove,
 } from "./projectsSettings";
+import { flashSettingTarget } from "./prefs";
 import { Field, Modal } from "./TeamActions";
 import {
   SHARED_NOTE_PREFIX,
@@ -259,12 +262,13 @@ function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": 
   );
 }
 
+export type RevealSettingRequest = { id: string; seq: number };
+
 export type TeamEditorHandle = {
   isDirty: () => boolean;
   save: () => Promise<boolean>;
   discard: () => void;
   scrollToError: () => void;
-  revealSetting?: (id: string) => boolean;
 };
 
 function describeTeamSaveShortError(r: SaveTeamsResult): string {
@@ -299,6 +303,8 @@ export function TeamSettingsModal({
   parts,
   onJumpToProfiles,
   editorRef,
+  revealSetting,
+  onRevealSettingDone,
 }: {
   onClose: () => void;
   /** Render inline (inside the Settings home) instead of as its own modal. */
@@ -306,9 +312,13 @@ export function TeamSettingsModal({
   parts?: TeamSettingsPart[];
   onJumpToProfiles?: () => void;
   editorRef?: RefObject<TeamEditorHandle | null>;
+  revealSetting?: RevealSettingRequest | null;
+  onRevealSettingDone?: (seq: number) => void;
 }) {
   const plain = useSkin();
+  const teamsVersion = useTeams();
   const show = (p: TeamSettingsPart) => !parts || parts.includes(p);
+  const rootRef = useRef<HTMLDivElement>(null);
   // The registry this editor started from (and its file revision). Saving merges against it, so a lane the
   // CLI added while the modal was open isn't mistaken for one the user deleted.
   const [base, setBase] = useState(snapshotTeams);
@@ -540,20 +550,45 @@ export function TeamSettingsModal({
     saveErrorRef.current?.scrollIntoView({ block: "nearest" });
   };
 
-  const teamsRef = useRef(teams);
-  const crunchTargetIdRef = useRef(crunchTargetId);
-  teamsRef.current = teams;
-  crunchTargetIdRef.current = crunchTargetId;
+  const onRevealSettingDoneRef = useRef(onRevealSettingDone);
+  onRevealSettingDoneRef.current = onRevealSettingDone;
 
-  const revealSetting = (id: string): boolean => {
-    const target = revealProjectSettingTarget(id, teamsRef.current, crunchTargetIdRef.current);
-    if (!target) return false;
-    setOpenProjects((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
-    if (target.openAdvanced) {
-      setOpenAdvanced((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
+  // Hydrate teams if the Projects page mounted before GET /api/teams settled.
+  useEffect(() => {
+    if (!show("teams") || teamDirty) return;
+    if (base.teams.length > 0 && base.revision !== "unknown") return;
+    const snap = snapshotTeams();
+    if (!snap.teams.length) return;
+    if (base.teams.length === 0 || (base.revision === "unknown" && snap.revision !== "unknown")) {
+      setBase(snap);
+      setTeams(JSON.parse(JSON.stringify(snap.teams)));
     }
-    return true;
-  };
+  }, [teamsVersion, teamDirty, base.teams.length, base.revision]);
+
+  // Deep-link jump: open the target row (and Advanced when needed), wait for commit, then scroll/flash/focus.
+  useEffect(() => {
+    if (!show("teams") || !revealSetting) return;
+    if (!teams.length) {
+      if (teamsSettledNow()) onRevealSettingDoneRef.current?.(revealSetting.seq);
+      return;
+    }
+    const target = revealProjectSettingTarget(revealSetting.id, teams, crunchTargetId);
+    if (target) {
+      const needOpen = !openProjects.has(target.index);
+      const needAdv = target.openAdvanced && !openAdvanced.has(target.index);
+      if (needOpen || needAdv) {
+        if (needOpen) setOpenProjects((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
+        if (needAdv) setOpenAdvanced((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
+        return;
+      }
+    }
+    const root = rootRef.current;
+    if (root && flashSettingTarget(root, revealSetting.id)) {
+      onRevealSettingDoneRef.current?.(revealSetting.seq);
+    } else if (!target && teamsSettledNow()) {
+      onRevealSettingDoneRef.current?.(revealSetting.seq);
+    }
+  }, [revealSetting, teams, crunchTargetId, openProjects, openAdvanced, teamsVersion]);
 
   useEffect(() => {
     if (!saveError) return;
@@ -564,12 +599,10 @@ export function TeamSettingsModal({
   const saveRef = useRef(save);
   const discardRef = useRef(discardTeamEdits);
   const scrollToErrorRef = useRef(scrollToError);
-  const revealSettingRef = useRef(revealSetting);
   dirtyRef.current = teamDirty;
   saveRef.current = save;
   discardRef.current = discardTeamEdits;
   scrollToErrorRef.current = scrollToError;
-  revealSettingRef.current = revealSetting;
   useEffect(() => {
     if (!editorRef || !show("teams")) return;
     const handle: TeamEditorHandle = {
@@ -577,7 +610,6 @@ export function TeamSettingsModal({
       save: () => saveRef.current(),
       discard: () => discardRef.current(),
       scrollToError: () => scrollToErrorRef.current(),
-      revealSetting: (id) => revealSettingRef.current(id),
     };
     editorRef.current = handle;
     return () => {
@@ -1097,6 +1129,7 @@ export function TeamSettingsModal({
               className="ts-project-head"
               aria-expanded={isOpen}
               data-testid={`project-toggle-${i}`}
+              data-setting-focus={i === 0 ? "" : undefined}
               onClick={() => toggleProjectOpen(i)}
             >
               <span className="ts-project-swatch" style={{ background: swatchColor }} aria-hidden="true" />
@@ -1138,6 +1171,7 @@ export function TeamSettingsModal({
                     <div key={k} className="row-lane paths">
                       <input
                         aria-label={`Folder ${k + 1}`}
+                        data-setting-focus={i === 0 && k === 0 ? "" : undefined}
                         value={p}
                         onChange={(e) => patch(i, { paths: t.paths.map((x, j) => (j === k ? e.target.value : x)) })}
                       />
@@ -1154,6 +1188,7 @@ export function TeamSettingsModal({
                   <button
                     type="button"
                     className="btn ghost small"
+                    data-setting-focus={i === 0 && t.paths.length === 0 ? "" : undefined}
                     onClick={() => patch(i, { paths: [...t.paths, ""] })}
                   >
                     Add a folder
@@ -1208,6 +1243,7 @@ export function TeamSettingsModal({
                         <input
                           type="number"
                           aria-label="Buddy: warn when its chat reaches (tokens)"
+                          data-setting-focus={i === 0 ? "" : undefined}
                           value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
                           onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
                         />
@@ -1388,7 +1424,7 @@ export function TeamSettingsModal({
 
   if (embedded) {
     return (
-      <div className="settings-embedded">
+      <div className="settings-embedded" ref={rootRef}>
         {body}
         {show("teams") ? <div className="modal-foot">{footer}</div> : msg && <div className="muted small">{msg}</div>}
       </div>

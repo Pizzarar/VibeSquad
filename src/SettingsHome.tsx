@@ -71,6 +71,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   const [section, setSection] = useState<HomeSection>(initialSection);
   const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
   const [q, setQ] = useState("");
+  const searching = q.trim().length > 0;
   const [msg, setMsg] = useState("");
   const [askClose, setAskClose] = useState(false);
   const [savingClose, setSavingClose] = useState(false);
@@ -85,8 +86,14 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   const doneRef = useRef<HTMLButtonElement>(null);
   const teamEditorRef = useRef<TeamEditorHandle | null>(null);
   const jumpingRef = useRef(false);
+  const jumpSeqRef = useRef(0);
+  const [jumpTarget, setJumpTarget] = useState<{ id: string; section: HomeSection; seq: number } | null>(null);
 
-  const go = (s: HomeSection) => {
+  const go = (s: HomeSection, fromJump = false) => {
+    if (!fromJump) {
+      jumpingRef.current = false;
+      setJumpTarget(null);
+    }
     setSection(s);
     setVisited((v) => (v.has(s) ? v : new Set(v).add(s)));
     if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
@@ -138,18 +145,23 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     if (!hit) return;
     jumpingRef.current = true;
     setQ("");
-    go(hit.section);
-    // After the section renders: open any collapsed project row / Advanced section, scroll to it, and flash it.
-    setTimeout(() => {
-      if (hit.section === "projects") {
-        teamEditorRef.current?.revealSetting?.(id);
-      }
-      requestAnimationFrame(() => {
-        if (paneRef.current) flashSettingTarget(paneRef.current, id);
-        jumpingRef.current = false;
-      });
-    }, 30);
+    go(hit.section, true);
+    jumpSeqRef.current += 1;
+    setJumpTarget({ id, section: hit.section, seq: jumpSeqRef.current });
   };
+
+  const finishJump = (seq: number) => {
+    jumpingRef.current = false;
+    setJumpTarget((cur) => (cur?.seq === seq ? null : cur));
+  };
+
+  useEffect(() => {
+    if (!jumpTarget || searching || section !== jumpTarget.section) return;
+    if (jumpTarget.section === "projects") return; // Handled by TeamSettingsModal once mounted and loaded.
+    if (paneRef.current && flashSettingTarget(paneRef.current, jumpTarget.id)) {
+      finishJump(jumpTarget.seq);
+    }
+  }, [jumpTarget, searching, section, visited]);
 
   useEffect(() => {
     if (pendingTarget) jumpTo(pendingTarget);
@@ -180,7 +192,6 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   };
 
   const hits = searchSettings(q);
-  const searching = q.trim().length > 0;
 
   return (
     <Modal
@@ -282,6 +293,8 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
                 onClose={requestClose}
                 onJumpToProfiles={() => go("profiles")}
                 editorRef={n.id === "projects" ? teamEditorRef : undefined}
+                revealSetting={n.id === "projects" && !searching && jumpTarget?.section === "projects" ? jumpTarget : null}
+                onRevealSettingDone={n.id === "projects" ? finishJump : undefined}
               />
             )}
             {n.id === "keys" && (
