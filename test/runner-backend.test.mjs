@@ -223,6 +223,109 @@ test('RunnerBackend.waitForFinish returns error promptly on status "error" (with
   assert.equal(r3.error, 'agent error');
 });
 
+test('RunnerBackend.waitForFinish ignores an old error while a new prompt is pending (succeeds and fails)', async () => {
+  const mk = () => new RunnerBackend({ client: { async request() { return {}; }, async startOwned() {}, async requireRunning() {} } });
+
+  // 1) Cross-process send-then-wait (empty live.turn, timeline shows trailing user_message): new turn succeeds
+  {
+    const b = mk();
+    let polls = 0;
+    b.fetchAgent = async () => {
+      polls++;
+      if (polls === 1) return { agent: { id: 'rn-ok', status: 'error', lastMessage: 'old boom' } };
+      if (polls === 2) return { agent: { id: 'rn-ok', status: 'running' } };
+      return { agent: { id: 'rn-ok', status: 'idle', lastMessage: 'fixed' } };
+    };
+    b.fetchAgentTimeline = async () => ({
+      entries: [
+        { seqStart: 4, seqEnd: 4, item: { type: 'error', message: 'old boom' } },
+        { seqStart: 5, seqEnd: 5, item: { type: 'user_message', text: 'try again' } },
+      ],
+    });
+    const res = await b.waitForFinish('rn-ok', 5000);
+    assert.equal(res.status, 'idle');
+    assert.equal(res.agent.lastMessage, 'fixed');
+    assert.ok(polls >= 3, 'must wait past the stale error for the new turn');
+  }
+
+  // 2) Cross-process send-then-wait: new turn fails with a new error
+  {
+    const b = mk();
+    let polls = 0;
+    let entries = [
+      { seqStart: 4, seqEnd: 4, item: { type: 'error', message: 'old boom' } },
+      { seqStart: 5, seqEnd: 5, item: { type: 'user_message', text: 'try again' } },
+    ];
+    b.fetchAgent = async () => {
+      polls++;
+      if (polls === 2) {
+        entries = [...entries, { seqStart: 6, seqEnd: 6, item: { type: 'error', message: 'new boom' } }];
+      }
+      return { agent: { id: 'rn-fail', status: 'error', lastMessage: polls >= 2 ? 'new boom' : 'old boom' } };
+    };
+    b.fetchAgentTimeline = async () => ({ entries });
+    const res = await b.waitForFinish('rn-fail', 5000);
+    assert.equal(res.status, 'error');
+    assert.equal(res.error, 'new boom');
+    assert.ok(polls >= 2, 'must not return the old error on the first poll');
+  }
+
+  // 3) Same-process live.turn awaiting new prompt (before timeline has user_message): succeeds
+  {
+    const b = mk();
+    let polls = 0;
+    b.live.turn.set('rn-live-ok', { status: 'idle', errored: true, error: 'old live boom', awaiting: true, errSinceInput: false });
+    b.fetchAgent = async () => {
+      polls++;
+      if (polls === 1) return { agent: { id: 'rn-live-ok', status: 'error', lastMessage: 'old live boom' } };
+      b.live.turn.set('rn-live-ok', { status: 'idle', errored: false, awaiting: false, errSinceInput: false });
+      return { agent: { id: 'rn-live-ok', status: 'idle', lastMessage: 'all good' } };
+    };
+    b.fetchAgentTimeline = async () => ({
+      entries: [{ seqStart: 4, seqEnd: 4, item: { type: 'error', message: 'old live boom' } }],
+    });
+    const res = await b.waitForFinish('rn-live-ok', 5000);
+    assert.equal(res.status, 'idle');
+    assert.ok(polls >= 2);
+  }
+
+  // 4) Same-process live.turn awaiting new prompt: new turn fails
+  {
+    const b = mk();
+    let polls = 0;
+    let entries = [{ seqStart: 4, seqEnd: 4, item: { type: 'error', message: 'old live boom' } }];
+    b.live.turn.set('rn-live-fail', { status: 'idle', errored: true, error: 'old live boom', awaiting: true, errSinceInput: false });
+    b.fetchAgent = async () => {
+      polls++;
+      if (polls === 2) {
+        b.live.turn.set('rn-live-fail', { status: 'idle', errored: true, error: 'new live boom', awaiting: false, errSinceInput: true });
+        entries = [...entries, { seqStart: 5, seqEnd: 5, item: { type: 'error', message: 'new live boom' } }];
+      }
+      return { agent: { id: 'rn-live-fail', status: 'error', lastMessage: polls >= 2 ? 'new live boom' : 'old live boom' } };
+    };
+    b.fetchAgentTimeline = async () => ({ entries });
+    const res = await b.waitForFinish('rn-live-fail', 5000);
+    assert.equal(res.status, 'error');
+    assert.equal(res.error, 'new live boom');
+    assert.ok(polls >= 2);
+  }
+
+  // 5) Agent already in error with NO pending prompt still returns promptly
+  {
+    const b = mk();
+    b.live.turn.set('rn-stale-only', { status: 'idle', errored: true, error: 'current boom', awaiting: false, errSinceInput: true });
+    b.fetchAgent = async () => ({ agent: { id: 'rn-stale-only', status: 'error', lastMessage: 'current boom' } });
+    b.fetchAgentTimeline = async () => ({
+      entries: [{ seqStart: 4, seqEnd: 4, item: { type: 'error', message: 'current boom' } }],
+    });
+    const t0 = Date.now();
+    const res = await b.waitForFinish('rn-stale-only', 5000);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(res.status, 'error');
+    assert.equal(res.error, 'current boom');
+  }
+});
+
 test('RunnerBackend.createAgent records per-await timing (slow hook + post) under SPAWN_TIMING', async () => {
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
   const client = {
