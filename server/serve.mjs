@@ -61,6 +61,7 @@ import { requestLocalLoginUrl } from "./local-token.mjs";
 import { startPushWatcher, broadcastWebPush, pushKindEnabled } from "./push.mjs";
 import { startQuotaAlertWatcher } from "./quota-alert.mjs";
 import { startUsageWeeklyWatcher } from "./usage-weekly.mjs";
+import { startInboxUnparkWatcher } from "./inbox-unpark.mjs";
 import { startCreditGuardWatcher } from "./credit-guard.mjs";
 import { startGrokUsageWatcher } from "./grok-usage-guard.mjs";
 import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
@@ -843,6 +844,15 @@ if (isMain) {
     }
     if (process.env.VS_USAGE_WEEKLY !== "0" && !underTestRunner()) {
       try { const uw = startUsageWeeklyWatcher({ runVs: runVsAsync, researchDir: join(rootDir, "docs", "lanes", "usage"), log: (m) => console.warn(m) }); server.once("close", () => uw.stop()); } catch (err) { console.warn("usage-weekly not started:", err?.message ?? err); }
+    }
+    if (process.env.VS_INBOX_UNPARK !== "0" && !underTestRunner()) {
+      try {
+        const iu = startInboxUnparkWatcher({
+          log: (m) => console.warn(m),
+          logMetric: (text) => import("./brainstorm.mjs").then(({ appendVsLogEntry }) => appendVsLogEntry({ teamId: "vibesquad", laneId: "perfection", agent: "vibesquad-server", type: "metric", text })).catch(() => {}),
+        });
+        server.once("close", () => iu.stop());
+      } catch (err) { console.warn("inbox-unpark not started:", err?.message ?? err); }
     }
     if (process.env.VS_CREDIT_GUARD !== "0" && !underTestRunner()) {
       try { const cg = startCreditGuardWatcher({ getThreshold: () => loadRunnerSettings().creditGuard.thresholdUsd }); server.once("close", () => cg.stop()); } catch (err) { console.warn("credit guard not started:", err?.message ?? err); }
