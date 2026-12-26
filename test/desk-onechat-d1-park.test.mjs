@@ -216,14 +216,21 @@ test("focused once, user returns to where they started, draft commits before nex
   fakeDom({ withChat: true, value: "" });
   globalThis.document.activeElement = start;
   const box = globalThis.__box;
-  focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1 takes focus (box still empty)
-  assert.equal(globalThis.document.activeElement, box);
-  globalThis.document.activeElement = start; // user goes back to the element they started on
-  box.value = "/idea "; // commit lands before the next tick
-  await sleep(100);
-  assert.equal(box.sel, null);
-  assert.equal(globalThis.document.activeElement, start);
-  assert.equal(oneChatFocusPending(), false);
+  const real = Date.now; let t = real();
+  Date.now = () => t;
+  try {
+    focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1 takes focus (box still empty)
+    assert.equal(globalThis.document.activeElement, box);
+    globalThis.document.activeElement = start; // user goes back to the element they started on
+    box.value = "/idea "; // commit lands before the next tick
+    await sleep(100);
+    assert.equal(box.sel, null);
+    assert.equal(globalThis.document.activeElement, start);
+    assert.equal(oneChatFocusPending(), true, "still polling within deadline for Tab-return or remount");
+    t += 2000;
+    await sleep(40);
+    assert.equal(oneChatFocusPending(), false, "cleared once deadline expires");
+  } finally { Date.now = real; }
 });
 
 test("oneChatFocusPending stays true while waiting for target/commit and clears once done or cancelled", async () => {
@@ -269,4 +276,52 @@ test("oneChatFocusPending stays true while waiting for target/commit and clears 
   await sleep(100);
   assert.equal(globalThis.document.activeElement, other);
   assert.equal(oneChatFocusPending(), false, "cleared after user moved focus away");
+});
+
+test("idea-3477: Tab-away then Tab-return after draft commits still places caret at end", async () => {
+  const start = { name: "start" };
+  fakeDom({ withChat: true, value: "" });
+  globalThis.document.activeElement = start;
+  const box = globalThis.__box;
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true });
+  assert.equal(globalThis.document.activeElement, box);
+  globalThis.document.activeElement = start; // user Tabs away
+  box.value = "/idea "; // draft commits while away
+  await sleep(60);
+  assert.equal(box.sel, null, "must not steal focus while user is on start");
+  assert.equal(globalThis.document.activeElement, start);
+  globalThis.document.activeElement = box; // user Tabs back to the box
+  await sleep(60);
+  assert.deepEqual(box.sel, [6, 6], "Tab-return places caret at end of committed draft");
+});
+
+test("idea-3477: remount after focusing a third element respects third element, but focuses when unmount drops focus to body", async () => {
+  const start = { name: "start" };
+  const third = { name: "third" };
+  fakeDom({ withChat: true, value: "" });
+  globalThis.document.activeElement = start;
+  const first = globalThis.__box;
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true });
+  assert.equal(globalThis.document.activeElement, first);
+  globalThis.document.activeElement = third;
+  const second = { ...first, dataset: {}, value: "/idea ", sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, focus() { globalThis.document.activeElement = second; } };
+  globalThis.document.querySelector = (sel) => (sel === "#shell-v2-overlord-chat" ? { querySelector: (q) => (q === ".composer textarea" ? second : { dataset: { targetId: "ovl-1" } }) } : null);
+  await sleep(80);
+  assert.equal(second.sel, null, "must not steal focus from an actively focused third element");
+  assert.equal(globalThis.document.activeElement, third);
+
+  // Separate case: third element was focused, then remount falls focus back to body -> new box gets focus and caret at end.
+  fakeDom({ withChat: true, value: "" });
+  globalThis.document.activeElement = start;
+  const first2 = globalThis.__box;
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true });
+  assert.equal(globalThis.document.activeElement, first2);
+  globalThis.document.activeElement = third;
+  await sleep(40); // tick sees user moved to third
+  const second2 = { ...first2, dataset: {}, value: "/idea ", sel: null, setSelectionRange(a, z) { this.sel = [a, z]; }, focus() { globalThis.document.activeElement = second2; } };
+  globalThis.document.querySelector = (sel) => (sel === "#shell-v2-overlord-chat" ? { querySelector: (q) => (q === ".composer textarea" ? second2 : { dataset: { targetId: "ovl-1" } }) } : null);
+  globalThis.document.activeElement = globalThis.document.body;
+  await sleep(80);
+  assert.deepEqual(second2.sel, [6, 6], "remount after focus falls to body still focuses new box at end");
+  assert.equal(globalThis.document.activeElement, second2);
 });

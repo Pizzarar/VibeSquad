@@ -551,8 +551,16 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         more.querySelector("summary")?.focus();
         return;
       }
+      const isVisible = (el: HTMLElement) => {
+        if (typeof el.checkVisibility === "function" && !el.checkVisibility({ visibilityProperty: true })) return false;
+        if (el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden" && cs.visibility !== "collapse";
+      };
+      // An open, visible menu (e.g. context menu) takes Esc before closing the station, even when chat Tools is closed.
+      if ([...document.querySelectorAll<HTMLElement>('[role="menu"]')].some(isVisible)) return;
       // An open, visible chat Tools panel takes Esc before closing the station, even when focus is outside the chat drawer.
-      if ([...document.querySelectorAll<HTMLElement>(".chat-tools-panel")].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false)) return;
+      if ([...document.querySelectorAll<HTMLElement>(".chat-tools-panel")].some(isVisible)) return;
       // One Chat fold F15: Esc in a message box with a reply chip ("To: Release") clears the chip first; the next Esc closes the station.
       // Only the message box: Esc on a composer button never reaches the chip, so there it closes the station.
       if (event.target instanceof HTMLTextAreaElement && event.target.closest("#shell-v2-overlord-chat .composer")?.querySelector(".one-chat-armed")) return;

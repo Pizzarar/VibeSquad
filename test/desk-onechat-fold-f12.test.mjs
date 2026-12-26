@@ -199,6 +199,24 @@ guard("fold ON with existing draft: verb goes first so /idea still parses, and e
   await ui.context.close();
 });
 
+guard("fold ON with existing draft and empty team name: refuses instead of eating draft's first word", async (session) => {
+  const key = "vs.draft:demo-bs-vs:draft";
+  const ui = await open(session, { chat: true, drafts: { "demo-bs-vs:draft": "half a thought" } });
+  await ui.page.evaluate(() => {
+    document.querySelector("#shell-v2-overlord-chat [data-target-id]").dataset.targetId = "demo-bs-vs";
+  });
+  await ui.page.getByTestId("pin-idea-draft-in-chat").click();
+  await ui.page.getByTestId("pin-idea-box").getByText(/Enter a team name/).waitFor();
+  assert.equal(await ui.page.evaluate((k) => localStorage.getItem(k), key), "half a thought");
+  assert.equal(await ui.page.getByTestId("pin-idea-name").evaluate((el) => el === document.activeElement), true);
+  // Quotes-only name is also treated as empty.
+  await ui.page.getByTestId("pin-idea-name").fill('""');
+  await ui.page.getByTestId("pin-idea-draft-in-chat").click();
+  await ui.page.getByTestId("pin-idea-box").getByText(/Enter a team name/).waitFor();
+  assert.equal(await ui.page.evaluate((k) => localStorage.getItem(k), key), "half a thought");
+  await ui.context.close();
+});
+
 guard("fold OFF (f12 or f0) and classic shell (no One Chat): the old box is back", async (session) => {
   for (const o of [{ flags: { f12: "0" } }, { flags: { f0: "0" } }, { shell: "classic" }]) {
     const ui = await open(session, o);
