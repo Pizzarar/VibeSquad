@@ -55,7 +55,7 @@ import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
 import { refreshDecisions, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { ChatReviewWaiverCard, extractWaiverCardIds, indexOpenWaiverDecisions } from "./ChatReviewWaiverCard";
+import { ChatReviewWaiverCard, extractWaiverCardIds, indexOpenWaiverDecisions, type RetainedWaiverOutcome } from "./ChatReviewWaiverCard";
 import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
@@ -3350,17 +3350,25 @@ export function Timeline({
     if (!text.includes("prop-")) return [];
     return proposalSlots(tokenizeMarkdown(text), agentId, row.entry, proposalTeam);
   }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canDecide = role === "owner" && !readOnly;
+  const [retainedWaivers, setRetainedWaivers] = useState<ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>>(() => new Map());
+  useEffect(() => {
+    setRetainedWaivers((prev) => (prev.size === 0 ? prev : new Map()));
+  }, [scopeKey]);
   const hasCandidateWaiverId = useMemo(() => shown.some((row) => {
     if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return false;
     return row.entry.item.text.includes("ny-") && extractWaiverCardIds(row.entry.item.text).length > 0;
   }), [shown]);
   useEffect(() => {
-    if (hasCandidateWaiverId) void refreshDecisions();
-  }, [hasCandidateWaiverId, scopeKey]);
+    if (canDecide && hasCandidateWaiverId) void refreshDecisions();
+  }, [canDecide, hasCandidateWaiverId, scopeKey]);
   const waiverByEntry = useMemo(() => {
     const out = new Map<Entry, DecisionItem[]>();
+    if (!canDecide) return out;
     const live = indexOpenWaiverDecisions(openDecisions, proposalTeam);
-    if (live.size === 0) return out;
+    if (live.size === 0 && retainedWaivers.size === 0) return out;
     const claimed = new Set<string>();
     for (const row of shown) {
       if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
@@ -3372,7 +3380,7 @@ export function Timeline({
       const ids = extractWaiverCardIds(text);
       for (const id of ids) {
         if (claimed.has(id)) continue;
-        const item = live.get(id);
+        const item = live.get(id) ?? retainedWaivers.get(id)?.item;
         if (!item) continue;
         claimed.add(id);
         const list = out.get(row.entry) ?? [];
@@ -3381,7 +3389,8 @@ export function Timeline({
       }
     }
     return out;
-  }, [openDecisions, proposalTeam, shown, backstage, expandedBackstage]);
+  }, [canDecide, openDecisions, retainedWaivers, proposalTeam, shown, backstage, expandedBackstage]);
+  const hasWaiverCard = waiverByEntry.size > 0;
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
     const next = new Map(previous);
@@ -3738,8 +3747,6 @@ export function Timeline({
     onFillGap?.();
   };
 
-  const role = useDeviceRole();
-  const readOnly = useLocalReadOnly();
   const scopePin = findPinForAgent(agentId);
   const commitmentScope = useMemo(
     () => (scopePin ? { teamId: scopePin.squad.id, laneId: scopePin.lane.id } : null),
@@ -3749,7 +3756,7 @@ export function Timeline({
     commitmentScope,
     `${entries.length}:${agentStatus ?? ""}`,
   );
-  const pin = role === "owner" && !readOnly ? scopePin : null;
+  const pin = canDecide ? scopePin : null;
   const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
@@ -3827,7 +3834,19 @@ export function Timeline({
           />
         </TimelineErrorBoundary>
         {waiverItems?.map((item) => (
-          <ChatReviewWaiverCard key={item.id} item={item} phoneChat={phoneChat} />
+          <ChatReviewWaiverCard
+            key={item.id}
+            item={item}
+            phoneChat={phoneChat}
+            outcome={retainedWaivers.get(item.id)?.outcome}
+            onOutcome={(outcome) => {
+              setRetainedWaivers((prev) => {
+                const next = new Map(prev);
+                next.set(item.id, { item, outcome });
+                return next;
+              });
+            }}
+          />
         ))}
       </Fragment>
     ));
@@ -3905,10 +3924,11 @@ export function Timeline({
     );
   };
 
-  // Shell v2 rail: the button sits in flow below the scroller so it never covers the last message. Elsewhere it stays sticky inside it.
-  const jumpBottom = !isPinned && (
+  // Shell v2 rail (and normal chats hosting a waiver card) keep the pill in flow below the scroller
+  // so it never covers the last message or a waiver card's buttons. Elsewhere it stays sticky inside the scroller.
+  const jumpButtonEl = !isPinned && (
     <button
-      className={compactOverlordChat ? "tl-jump-bottom tl-jump-rail" : "tl-jump-bottom"}
+      className={compactOverlordChat || hasWaiverCard ? "tl-jump-bottom tl-jump-rail" : "tl-jump-bottom"}
       data-testid="tl-jump-bottom"
       onClick={() => {
         const el = timelineRef.current;
@@ -3921,6 +3941,8 @@ export function Timeline({
       ↓ Follow output
     </button>
   );
+  const waiverJumpBelow = !compactOverlordChat && hasWaiverCard;
+  const jumpBottom = waiverJumpBelow ? null : jumpButtonEl;
   return (
     <LiveCommitmentsContext.Provider value={liveCommitments}>
     <div className="timeline-col" ref={colRef}>
@@ -4081,6 +4103,7 @@ export function Timeline({
       {!compactOverlordChat && jumpBottom}
       </div>
       {compactOverlordChat && jumpBottom}
+      {waiverJumpBelow && jumpButtonEl}
       {phoneChat && <PhoneMsgMenuSheet request={msgMenu} onClose={() => setMsgMenu(null)} />}
     </div>
     </LiveCommitmentsContext.Provider>

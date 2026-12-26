@@ -138,6 +138,8 @@ export type DecisionItem = {
   ts: number;
   at?: string;
   ageMs?: number;
+  /** Optional server-provided expiry timestamp (epoch ms or ISO string) for time-limited cards. */
+  expiresAt?: number | string;
   /** Set when the feed loads (isOlderDecision): probably settled, so Decide folds it and no badge counts it. */
   older?: boolean;
 };
@@ -1242,9 +1244,10 @@ type WaiverPreview = {
   reviewerGate: string;
   expiresAfterMs: number;
   maxUses: number;
+  expiresAt?: number | string;
   existingGrants: WaiverGrant[];
 };
-type WaiverResult = { target: WaiverTarget; expires: number; auditWarning?: string };
+export type WaiverResult = { target: WaiverTarget; expires: number; maxUses?: number; auditWarning?: string };
 type CatchUpTarget = {
   path: string;
   tip: string;
@@ -1262,7 +1265,7 @@ type CatchUpPreview = {
 type OwnerActionPreview = SweepPreview | CatchUpPreview | WaiverPreview;
 type OwnerActionResponse = {
   preview?: OwnerActionPreview;
-  result?: { outcomes?: SweepOutcome[]; grant?: { id: string; expires: number }; error?: string; message?: string };
+  result?: { outcomes?: SweepOutcome[]; grant?: { id: string; expires: number; maxUses?: number }; error?: string; message?: string };
   error?: string;
   code?: string;
   auditWarning?: string;
@@ -1348,15 +1351,43 @@ function skipCovers(target: WaiverTarget): string {
   return `One piece of work: ${target.branch}`;
 }
 
-function skipLimits({ expiresAfterMs, maxUses = 1 }: Pick<WaiverPreview, "expiresAfterMs" | "maxUses">) {
+export function hasKnownSkipLimits(
+  limits: { expiresAfterMs?: unknown; maxUses?: unknown } | null | undefined,
+): limits is { expiresAfterMs: number; maxUses: number } {
+  if (!limits) return false;
+  const { expiresAfterMs, maxUses } = limits;
+  return typeof expiresAfterMs === "number" && Number.isFinite(expiresAfterMs) && expiresAfterMs > 0
+    && typeof maxUses === "number" && Number.isSafeInteger(maxUses) && maxUses >= 1;
+}
+
+function skipLimits(limits: { expiresAfterMs?: unknown; maxUses?: unknown } | null | undefined) {
+  if (!hasKnownSkipLimits(limits)) return "Limits are unknown";
+  const { expiresAfterMs, maxUses } = limits;
   const hours = Math.round(expiresAfterMs / 3_600_000);
   const time = expiresAfterMs < 3_600_000 ? `${Math.max(1, Math.round(expiresAfterMs / 60_000))} min`
     : hours === 24 ? "24 hours"
-    : hours % 24 === 0 ? `${hours / 24} ${hours === 24 ? "day" : "days"}` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
+    : hours % 24 === 0 ? `${hours / 24} days` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
   return `Works ${maxUses === 1 ? "once" : `${maxUses} times`}, and ends ${time} after you allow it`;
 }
 
+export function parseCardExpiryMs(
+  item: Pick<DecisionItem, "expiresAt" | "payload" | "action">,
+  preview?: OwnerActionPreview | null,
+): number | null {
+  const raw = item.expiresAt ?? item.payload?.expiresAt ?? item.action?.args?.expiresAt
+    ?? (preview?.verb === "review-waiver" ? preview.expiresAt : undefined);
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
 const skipDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+export function formatSkipUntil(expires: number): string {
+  return `${skipDay.format(expires)}, ${etClock(expires)}`;
+}
 /** "Dec 26, 9:19 AM ET (in 2 days)" */
 function skipEnds(expires: number, now = Date.now()) {
   const minutes = Math.ceil((expires - now) / 60_000);
@@ -1381,6 +1412,11 @@ function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: Wa
         <dt>What is skipped</dt><dd>{preview.reviewerGate === "Tier A reviewer independence" ? "The check by a different AI" : preview.reviewerGate}</dd>
         <dt>Limits</dt><dd>{skipLimits(preview)}</dd>
       </dl>
+      {!hasKnownSkipLimits(preview) && (
+        <div className="boring-owner-alert" role="alert">
+          The server did not confirm how long or how many times this skip works, so you cannot allow it yet.
+        </div>
+      )}
       {preview.existingGrants.length > 0 && (
         <div className="boring-owner-alert">
           <strong>You already allowed a skip for this.</strong>
@@ -1577,7 +1613,7 @@ export function useDecideOwnsAction(id: string): boolean {
   );
 }
 
-export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false, plain: plainLook = false, slotSurface = "decide" }: {
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onWaiverGone, onWaiverExpired, onOpenDecide, slideConfirm = false, plain: plainLook = false, slotSurface = "decide" }: {
   /** New-look words for sweeps and review skips. Changes no request. */
   plain?: boolean;
   slideConfirm?: boolean;
@@ -1588,12 +1624,20 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
   onSweep: (result: SweepResult) => void;
   onCatchUp: (result: CatchUpResult) => void;
   onWaiver: (result: WaiverResult) => void;
+  onWaiverGone?: () => void;
+  onWaiverExpired?: () => void;
+  onOpenDecide?: () => void;
 }) {
   const [preview, setPreview] = useState<OwnerActionPreview | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<"preview" | "run" | "dismiss" | null>(null);
   const [message, setMessage] = useState("");
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [state, setState] = useState<"failed" | "unknown" | "audit" | "done" | "gone" | null>(null);
+  const expiresAtMs = useMemo(() => parseCardExpiryMs(item, preview), [item, preview]);
+  const [expiredNow, setExpiredNow] = useState(() => expiresAtMs !== null && expiresAtMs <= Date.now());
+  const onWaiverExpiredRef = useRef(onWaiverExpired);
+  onWaiverExpiredRef.current = onWaiverExpired;
   const slotToken = useRef(Symbol());
   const cardRootRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
@@ -1610,24 +1654,54 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
     if (!isWaiver || slotSurface !== "decide") return;
     return registerDecideOwnerAction(item.id, slotToken.current, () => cardRootRef.current);
   }, [isWaiver, item.id, slotSurface]);
+  useEffect(() => {
+    if (expiresAtMs === null || state === "done" || state === "audit" || state === "gone") {
+      setExpiredNow(false);
+      return;
+    }
+    const remaining = expiresAtMs - Date.now();
+    if (remaining <= 0) {
+      setExpiredNow(true);
+      setPreview(null);
+      setConfirm(false);
+      setUnconfirmed(false);
+      onWaiverExpiredRef.current?.();
+      return;
+    }
+    setExpiredNow(false);
+    const timer = window.setTimeout(() => {
+      if (Date.now() >= expiresAtMs) {
+        setExpiredNow(true);
+        setPreview(null);
+        setConfirm(false);
+        setUnconfirmed(false);
+        onWaiverExpiredRef.current?.();
+        void refreshDecisions();
+      }
+    }, Math.min(remaining, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [expiresAtMs, state]);
+  const effectiveState = state ?? (expiredNow ? "expired" : null);
   const actionName = isCatchUp ? "Catch-up" : isWaiver ? (plain ? "Review skip" : "Waiver") : "Sweep";
   const sweep = preview?.verb === "sweep-apply" ? preview : null;
   const waiver = preview?.verb === "review-waiver" ? preview : null;
   const catchUpPreview = preview?.verb === "catch-up-shared-main" ? preview : null;
-  const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
-  const failed = state === "failed" || item.actionFailed;
-  const notice = state === "gone"
+  const canReview = supported && !effectiveState && !item.actionFailed && !item.actionStarted;
+  const failed = effectiveState === "failed" || item.actionFailed;
+  const notice = effectiveState === "expired"
+    ? (plain ? "This request ended before it was allowed." : "This action has expired.")
+    : effectiveState === "gone"
     ? (plain ? "This request is no longer open. It may already be answered, expired, or withdrawn."
       : "This action is no longer open. It may have been answered, expired, or withdrawn.")
-    : plain ? (state === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
+    : plain ? (effectiveState === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
     : failed ? "This did not work. Ask the Overlord to look into it and ask you again if it is still needed."
-    : state === "unknown" || (item.actionStarted && state !== "done") ? "This started, but we do not know how it ended. Ask the Overlord to check it before you dismiss this."
+    : effectiveState === "unknown" || (item.actionStarted && effectiveState !== "done") ? "This started, but we do not know how it ended. Ask the Overlord to check it before you dismiss this."
     : null)
-    : state === "audit"
+    : effectiveState === "audit"
     ? `${isCatchUp ? "The catch-up" : actionName} result is missing from the audit. Ask the lead to check the squad log before dismissing.`
     : failed
     ? `${actionName} failed. Ask the lead to check the squad log and post a new action if needed.`
-    : state === "unknown" || (item.actionStarted && state !== "done")
+    : effectiveState === "unknown" || (item.actionStarted && effectiveState !== "done")
     ? `${actionName} outcome is unknown. Ask the lead to check the squad log before dismissing.`
     : null;
 
@@ -1640,6 +1714,14 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
   }, [busy, confirm, preview, state, message]);
 
   const submit = (mode: "preview" | "run" | "dismiss") => runExclusive(busyRef, async () => {
+    if (mode !== "dismiss" && expiresAtMs !== null && Date.now() >= expiresAtMs) {
+      setExpiredNow(true);
+      setPreview(null);
+      setConfirm(false);
+      setUnconfirmed(false);
+      onWaiverExpiredRef.current?.();
+      return;
+    }
     setBusy(mode);
     setMessage("");
     setConfirm(false);
@@ -1666,21 +1748,26 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
       if (!res.ok) {
         if (res.status === 404) {
           setPreview(null);
+          setUnconfirmed(false);
           setState("gone");
+          onWaiverGone?.();
           void refreshDecisions();
           return;
         }
         if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
+          setUnconfirmed(false);
           setMessage(plain ? (isWaiver ? "The details changed, so nothing was allowed. Look again before you allow it."
             : `The folders changed, so nothing was deleted. It was ${preview.targets.length}, now it is ${data.preview.targets.length}. Look at the new list first.`)
             : isWaiver ? "The waiver preview changed. Review the updated details before approving."
             : isCatchUp ? "The main checkout changed. Review the updated preview before approving."
             : `The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
         } else if (data.code === "OWNER_ACTION_WAIVER_EXISTS") {
+          setUnconfirmed(false);
           setMessage(plain ? "You already allowed a skip for this. Check again to see it." : "This target already has a waiver. Refresh the preview to see its status.");
         } else if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN") {
           setState("unknown");
         } else if (data.code === "OWNER_ACTION_FAILED") {
+          setUnconfirmed(false);
           setState("failed");
           if (isCatchUp && data.result?.error) setMessage(data.result.error);
         } else if (data.code === "OWNER_ACTION_CATCHUP_BLOCKED" && data.error) {
@@ -1690,6 +1777,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
         }
         return;
       }
+      setUnconfirmed(false);
       if (mode === "run" && preview) {
         setPreview(null);
         if (!data.retryReason) setState(data.auditWarning ? "audit" : "done");
@@ -1709,13 +1797,27 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
         } else {
           focusNext.current = false;
           if (data.result?.grant) {
-            onWaiver({ target: preview.targets[0], expires: data.result.grant.expires, auditWarning: data.auditWarning });
+            const confirmedUses = typeof data.result.grant.maxUses === "number"
+              ? data.result.grant.maxUses
+              : (hasKnownSkipLimits(preview) ? preview.maxUses : undefined);
+            onWaiver({
+              target: preview.targets[0],
+              expires: data.result.grant.expires,
+              ...(confirmedUses !== undefined ? { maxUses: confirmedUses } : {}),
+              auditWarning: data.auditWarning,
+            });
           }
         }
       }
     } catch {
-      if (mode === "run") setPreview(null);
-      setMessage(plain && mode === "run" ? "Could not tell if it worked. Look again to check."
+      if (mode === "run") {
+        setPreview(null);
+        setUnconfirmed(true);
+      }
+      setMessage(plain && mode === "run"
+        ? (slotSurface === "chat"
+          ? "Not confirmed. Open in Decide to see if it was allowed."
+          : "Not confirmed. Check again to see if it was allowed.")
         : mode === "run"
         ? `Could not verify the ${actionName.toLowerCase()} result. Review the ${isCatchUp ? "catch-up" : "action"} again to check its status.`
         : mode === "preview" ? `Could not load the ${actionName.toLowerCase()} preview. Try again.`
@@ -1727,7 +1829,8 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
 
   const catchUpTarget = catchUpPreview?.targets[0];
   const targets = sweep?.targets ?? [];
-  const ready = canReview && (waiver ? waiver.existingGrants.length === 0
+  const waiverLimitsKnown = !plain || hasKnownSkipLimits(waiver);
+  const ready = canReview && (waiver ? waiver.existingGrants.length === 0 && waiverLimitsKnown
     : catchUpPreview ? Boolean(catchUpTarget && !catchUpPreview.blocked)
     : targets.length > 0 && sweep?.liveRoster.status === "checked");
   const confirmationId = isCatchUp ? `owner-action-confirm-${item.id}` : `owner-confirm-${item.id}`;
@@ -1771,11 +1874,11 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
     <div ref={cardRootRef} className="boring-owner-action" data-owner-action-card={item.id} data-surface={slotSurface}>
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
-      {state === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
+      {effectiveState === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
       {canReview && !preview && (
         <div className="boring-decision-decides">
           <div>{slotSurface === "chat" && plain && isWaiver
-            ? "Lets this piece of work go in without a check by a different AI. One time only, for up to 24 hours."
+            ? "Lets this piece of work go in without a check by a different AI. See the details for the exact limits."
             : item.decides || (plain ? (isWaiver ? "Lets this work go in without a check by a different AI."
             : `Deletes leftover folders from ${waiverTeam({ team: String(item.action?.args.project ?? item.squad), lane: "", reason: "" }, views)} for good.`)
             : isWaiver ? "Review the scope and limits before you skip cross-family review for Tier A."
@@ -1818,7 +1921,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
               plain ? (
                 <>
                   <p><strong>Before</strong> · A check by a different AI is required</p>
-                  <p><strong>After</strong> · This check is skipped once (up to 24 hours)</p>
+                  <p><strong>After</strong> · This check is skipped. {skipLimits(waiver)}.</p>
                   <SkipPreviewDetails views={views} preview={waiver} />
                 </>
               ) : (
@@ -1839,7 +1942,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
         </div>
       ) : confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
-          <strong id={confirmationId}>{plain ? (waiver ? "Let this work go in without a check by a different AI? One time only, up to 24 hours." : `Delete ${targets.length === 1 ? "this folder" : `these ${targets.length} folders`} for good?`)
+          <strong id={confirmationId}>{plain ? (waiver ? `Let this work go in without a check by a different AI? ${skipLimits(waiver)}.` : `Delete ${targets.length === 1 ? "this folder" : `these ${targets.length} folders`} for good?`)
             : waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
@@ -1848,15 +1951,19 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, sli
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
-      ) : state !== "done" && state !== "gone" && (
+      ) : effectiveState !== "done" && effectiveState !== "gone" && effectiveState !== "expired" && (
         <div className="boring-decision-choices">
-          {canReview && (ready
+          {unconfirmed && slotSurface === "chat" && onOpenDecide ? (
+            <button type="button" className="tl-waiver-open-decide" data-testid="tl-waiver-open-decide" onClick={onOpenDecide}>
+              Open in Decide
+            </button>
+          ) : canReview && (ready
             ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{plain ? (busy === "run" ? (isWaiver ? "Allowing…" : "Deleting…") : isWaiver ? "Allow this skip" : `Delete ${folderCount(targets.length)}`) : busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>
             : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
                 {busy === "preview" ? "Checking…" : plain ? (preview ? "Check again" : isWaiver ? "See the details" : "See what would be deleted") : preview ? "Refresh preview" : `Review ${actionName.toLowerCase()}`}
               </button>
           )}
-          <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
+          {!unconfirmed && <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>}
         </div>
       )}
       {canReview && !phoneConfirm && !plain && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}

@@ -51,7 +51,7 @@ const teams = [
   },
 ];
 
-function makeWaiverItem({ id = LIVE_CARD_ID, squad = "vibesquad", squadName = "Project", lane = "feature", branch = "feat-checkout", reason = "Same AI family checked this small edit" } = {}) {
+function makeWaiverItem({ id = LIVE_CARD_ID, squad = "vibesquad", squadName = "Project", lane = "feature", branch = "feat-checkout", reason = "Same AI family checked this small edit", expiresAt } = {}) {
   return {
     id,
     source: "log",
@@ -62,6 +62,7 @@ function makeWaiverItem({ id = LIVE_CARD_ID, squad = "vibesquad", squadName = "P
     structured: true,
     ask: `Skip review for ${branch}`,
     decides: `raw-dev-note ${id} skip cross-family`,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
     action: {
       verb: "review-waiver",
       args: { team: squad, lane, scope: "branch", branch, reason, expiresInMs: 24 * 3_600_000, maxUses: 1 },
@@ -70,7 +71,7 @@ function makeWaiverItem({ id = LIVE_CARD_ID, squad = "vibesquad", squadName = "P
   };
 }
 
-function makePreview(item) {
+function makePreview(item, overrides = {}) {
   return {
     ok: true,
     preview: {
@@ -88,6 +89,7 @@ function makePreview(item) {
         branch: item.action.args.branch,
         reason: item.action.args.reason,
       }],
+      ...overrides,
     },
   };
 }
@@ -149,12 +151,12 @@ function makeInit(theme, look = "default") {
   `;
 }
 
-function makeRoutes({ entries, entriesByAgent, itemsRef, onPreview, onRun, onInput }) {
+function makeRoutes({ entries, entriesByAgent, itemsRef, health, onPreview, onRun, onInput }) {
   return [
     ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
     [/\/__vibesquad\/log(?:\?|$)/, (route) => route.fulfill({ json: [] })],
     ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-    ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+    ["**/__vibesquad/health", (route) => route.fulfill({ json: health ?? { ok: true, lanEnabled: false } })],
     ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
     ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { items: itemsRef.items, agentsOk: true } })],
     [/\/__vibesquad\/owner-actions\/preview(?:\?|$)/, (route) => onPreview ? onPreview(route) : route.fulfill({ json: makePreview(itemsRef.items[0]) })],
@@ -169,6 +171,57 @@ function makeRoutes({ entries, entriesByAgent, itemsRef, onPreview, onRun, onInp
       return route.fulfill({ json: { entries: body, hasOlder: false } });
     }],
   ];
+}
+
+async function nextMessageOffset(page) {
+  return page.evaluate(() => {
+    const card = document.querySelector('[data-testid="tl-waiver-card"]');
+    const slot = card?.closest(".tl-waiver-slot") ?? card;
+    const tl = slot?.closest(".timeline");
+    if (!slot || !tl) return null;
+    // Measure the message immediately below the card slot in document order inside the scroller.
+    let node = slot.nextElementSibling;
+    while (node && node.tagName === "I") node = node.nextElementSibling;
+    if (!node) return null;
+    const tlRect = tl.getBoundingClientRect();
+    const r = node.getBoundingClientRect();
+    return { topInViewport: r.top - tlRect.top, topInContent: r.top - tlRect.top + tl.scrollTop, scrollTop: tl.scrollTop };
+  });
+}
+
+async function checkJumpPillClear(page) {
+  return page.evaluate(() => {
+    const card = document.querySelector('[data-testid="tl-waiver-card"]');
+    const tl = card?.closest(".timeline");
+    if (!card || !tl) return { ok: false, reason: "no card or timeline" };
+    // Scroll card buttons into the bottom zone where a sticky pill would sit.
+    const cardRect = card.getBoundingClientRect();
+    const tlRect = tl.getBoundingClientRect();
+    tl.scrollTop = Math.max(0, tl.scrollTop + cardRect.bottom - tlRect.bottom + 8);
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        const pill = document.querySelector('[data-testid="tl-jump-bottom"]');
+        if (!pill) return resolve({ ok: true, pillVisible: false });
+        const pr = pill.getBoundingClientRect();
+        if (pr.width === 0 || pr.height === 0) return resolve({ ok: true, pillVisible: false });
+        const clip = tl.getBoundingClientRect();
+        const btns = Array.from(card.querySelectorAll("button"));
+        for (const b of btns) {
+          const br = b.getBoundingClientRect();
+          // Intersect against the timeline scroller's visible viewport so pixels clipped behind the composer don't false-positive.
+          const visTop = Math.max(br.top, clip.top);
+          const visBottom = Math.min(br.bottom, clip.bottom);
+          if (visBottom <= visTop) continue;
+          const overlapX = Math.max(0, Math.min(pr.right, br.right) - Math.max(pr.left, br.left));
+          const overlapY = Math.max(0, Math.min(pr.bottom, visBottom) - Math.max(pr.top, visTop));
+          if (overlapX > 0 && overlapY > 0) {
+            return resolve({ ok: false, pillVisible: true, button: b.innerText.trim(), overlapX, overlapY });
+          }
+        }
+        return resolve({ ok: true, pillVisible: true });
+      }));
+    });
+  });
 }
 
 async function auditWaiverCard(card) {
@@ -305,8 +358,8 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         assert.doesNotMatch(initAudit.aria, RAW_NY_RE, "waiver card aria-label must never include raw ny- id");
         assert.match(initAudit.text, /feat-checkout/, "must show server branch");
         assert.doesNotMatch(initAudit.text, /evil|other-branch/, "message text and other squad must not appear");
-        assert.match(initAudit.text, /one time|once/i, "must state one-time limit");
-        assert.match(initAudit.text, /24 hours/i, "must state 24-hour limit");
+        assert.doesNotMatch(initAudit.text, /one time|24 hours/i, "must not assume hardcoded limits before server preview loads");
+        assert.match(initAudit.text, /details/i, "must invite opening details to see exact limits");
         assert.equal(initAudit.overflow, false, `horizontal overflow (${look}-${label}-${theme})`);
         for (const btn of initAudit.buttons) {
           assert.ok(btn.height >= 44, `button "${btn.label}" height ${btn.height}px < 44px (${look}-${label}-${theme})`);
@@ -323,6 +376,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         assert.doesNotMatch(previewAudit.text, RAW_NY_RE);
         assert.match(previewAudit.text, /The check by a different AI/);
         assert.match(previewAudit.text, /Works once, and ends 24 hours after you allow it/);
+        // Follow output pill must never cover card buttons when scrolled up.
+        const pillCheck = await checkJumpPillClear(page);
+        assert.equal(pillCheck.ok, true, `Follow output pill covered "${pillCheck.button}" (${look}-${label}-${theme})`);
         if (SHOTS_DIR) {
           await card.first().evaluate((el) => el.scrollIntoView({ block: "center" }));
           await page.waitForTimeout(100);
@@ -336,6 +392,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           const slideText = await card.innerText();
           assert.match(slideText, /Allow review skip\?/);
           assert.match(slideText, /A check by a different AI is required/);
+          assert.match(slideText, /Works once, and ends 24 hours after you allow it/);
           assert.doesNotMatch(slideText, /Cross-family review required|Review waiver grant/);
           if (SHOTS_DIR && look === "default") {
             await card.first().evaluate((el) => el.scrollIntoView({ block: "center" }));
@@ -348,11 +405,46 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           for (const btn of confirmAudit.buttons) {
             assert.ok(btn.contrast >= 4.5, `confirm btn "${btn.label}" contrast ${btn.contrast.toFixed(2)} < 4.5 (${look}-${label}-${theme})`);
           }
+          assert.match(confirmAudit.text, /Works once, and ends 24 hours after you allow it/);
         }
+        const captureSeries = Boolean(SHOTS_DIR) && ((look === "default" && theme === "dark") || (look === "psycho" && width <= 600 && theme === "light"));
+        if (captureSeries) {
+          await card.first().evaluate((el) => el.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(100);
+          await page.screenshot({ path: join(SHOTS_DIR, `series-${look}-${label}-${theme}-before.png`), fullPage: false });
+        }
+        const beforeNext = await nextMessageOffset(page);
         await card.getByRole("button", { name: "Yes, allow it" }).click();
-        await page.waitForTimeout(200);
+        await page.waitForTimeout(120);
         assert.equal(runCalls, 1, "confirming must POST once to /owner-actions/run");
         assert.deepEqual(runBody, { cardId: LIVE_CARD_ID, verb: "review-waiver", previewHash: PREVIEW_HASH });
+        // UX M1 / code L2: even after the fake feed DROPS the granted decision, card stays mounted showing "Review skip allowed" without jumping content below.
+        assert.equal(await card.count(), 1, `granted card must stay mounted after feed drops it (${look}-${label}-${theme})`);
+        assert.match(await card.innerText(), /Review skip allowed/i, `must show "Review skip allowed" (${look}-${label}-${theme})`);
+        const afterNext = await nextMessageOffset(page);
+        if (beforeNext && afterNext) {
+          assert.ok(Math.abs(afterNext.topInContent - beforeNext.topInContent) <= 1, `content below jumped by ${afterNext.topInContent - beforeNext.topInContent}px just after grant (${look}-${label}-${theme})`);
+        }
+        if (captureSeries) {
+          await page.screenshot({ path: join(SHOTS_DIR, `series-${look}-${label}-${theme}-just-after.png`), fullPage: false });
+        }
+        // Check settled one-line result on representative combos so the full matrix stays fast.
+        if (captureSeries || (look === "classic" && theme === "dark")) {
+          await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+          const settledText = await card.innerText();
+          assert.doesNotMatch(settledText, RAW_NY_RE);
+          assert.match(settledText, /Review skip allowed/i);
+          assert.match(settledText, /feat-checkout/);
+          assert.match(settledText, /once/i);
+          assert.match(settledText, /until /i);
+          const settledNext = await nextMessageOffset(page);
+          if (beforeNext && settledNext) {
+            assert.ok(Math.abs(settledNext.topInContent - beforeNext.topInContent) <= 1, `content below jumped by ${settledNext.topInContent - beforeNext.topInContent}px after settle (${look}-${label}-${theme})`);
+          }
+          if (captureSeries) {
+            await page.screenshot({ path: join(SHOTS_DIR, `series-${look}-${label}-${theme}-settled.png`), fullPage: false });
+          }
+        }
         await page.close?.();
       });
     }
@@ -427,7 +519,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await page.close?.();
       }
 
-      // D. Card answered/expired/withdrawn while on screen (HTTP 404)
+      // D. Card answered/expired/withdrawn while on screen (HTTP 404, fake feed drops the item)
       {
         const itemsRef = { items: [liveItem] };
         const { page } = await openPage({
@@ -437,16 +529,32 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           routeHandlers: makeRoutes({
             entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
             itemsRef,
-            onPreview: (route) => route.fulfill({ status: 404, json: { error: "not found" } }),
+            onPreview: (route) => {
+              itemsRef.items = [];
+              return route.fulfill({ status: 404, json: { error: "not found" } });
+            },
           }),
         });
         await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
         const card = page.getByTestId("tl-waiver-card");
         await card.waitFor({ timeout: 20_000 });
+        const beforeNext = await nextMessageOffset(page);
         await card.getByRole("button", { name: "See the details" }).click();
         await card.getByRole("alert").waitFor({ timeout: 10_000 });
+        await page.waitForTimeout(120);
+        assert.equal(await card.count(), 1, "404 gone card must stay mounted after feed drops it");
         assert.match(await card.getByRole("alert").innerText(), /no longer open/i);
         assert.equal(await card.getByRole("button").count(), 0, "gone card must hide action buttons");
+        const afterNext = await nextMessageOffset(page);
+        if (beforeNext && afterNext) {
+          assert.ok(Math.abs(afterNext.topInContent - beforeNext.topInContent) <= 1, `content below jumped by ${afterNext.topInContent - beforeNext.topInContent}px on 404`);
+        }
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+        assert.match(await card.innerText(), /no longer open/i);
+        const settledNext = await nextMessageOffset(page);
+        if (beforeNext && settledNext) {
+          assert.ok(Math.abs(settledNext.topInContent - beforeNext.topInContent) <= 1, `content below jumped by ${settledNext.topInContent - beforeNext.topInContent}px after 404 settle`);
+        }
         await page.close?.();
       }
 
@@ -474,6 +582,153 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await box.press("Enter");
         await page.waitForTimeout(250);
         assert.equal(runCalls, 0, "plain 'yes' in chat must never approve a waiver");
+        await page.close?.();
+      }
+
+      // F. Code M2: Non-24h multi-use server preview drives chat copy, confirm copy, phone copy, and settled line
+      for (const [width, height, isPhone] of [[1440, 900, false], [390, 844, true]]) {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width, height }, colorScheme: "dark", hasTouch: isPhone },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onPreview: (route) => route.fulfill({ json: makePreview(liveItem, { expiresAfterMs: 7 * 24 * 3_600_000, maxUses: 3 }) }),
+            onRun: (route) => {
+              itemsRef.items = [];
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-3", expires: Date.now() + 7 * 24 * 3_600_000 } } } });
+            },
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        assert.doesNotMatch(await card.innerText(), /one time|24 hours/i);
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).waitFor({ timeout: 10_000 });
+        assert.match(await card.innerText(), /Works 3 times, and ends 7 days after you allow it/);
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        if (isPhone) {
+          await card.getByTestId("phone-action-slide").waitFor({ timeout: 10_000 });
+        } else {
+          await card.getByRole("button", { name: "Yes, allow it" }).waitFor({ timeout: 10_000 });
+        }
+        const confirmText = await card.innerText();
+        assert.match(confirmText, /3 times.*7 days/i);
+        assert.doesNotMatch(confirmText, /once|one time|24 hours/i);
+        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+        const settledText = await card.innerText();
+        assert.match(settledText, /3 times/i);
+        assert.doesNotMatch(settledText, /\bonce\b/i);
+        await page.close?.();
+      }
+
+      // G. Code M2: Unknown limits hide the approve button and say limits are unknown
+      {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onPreview: (route) => route.fulfill({ json: makePreview(liveItem, { expiresAfterMs: undefined, maxUses: undefined }) }),
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("alert").waitFor({ timeout: 10_000 });
+        const txt = await card.innerText();
+        assert.match(txt, /limits are unknown|did not confirm/i);
+        assert.equal(await card.getByRole("button", { name: /Allow this skip|Approve/i }).count(), 0, "unknown limits must not offer approve button");
+        await page.close?.();
+      }
+
+      // H. UX M3: Unconfirmed tap after /owner-actions/run error says "Not confirmed", offers "Open in Decide", hides Dismiss
+      {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onRun: (route) => route.fulfill({ status: 500, body: "not-json" }),
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        await card.getByRole("alert").waitFor({ timeout: 10_000 });
+        const alertText = await card.getByRole("alert").innerText();
+        assert.match(alertText, /not confirmed/i);
+        assert.equal(await card.getByRole("button", { name: "Open in Decide" }).count(), 1, "must offer Open in Decide after unconfirmed tap");
+        assert.equal(await card.getByRole("button", { name: "Dismiss" }).count(), 0, "must not offer Dismiss while state is unknown");
+        await page.close?.();
+      }
+
+      // I. UX M4: Card expiry passes while open -> hides buttons at once and says it ended (no 15s refresh wait)
+      {
+        const expiringItem = makeWaiverItem({ expiresAt: Date.now() + 800 });
+        const itemsRef = { items: [expiringItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        assert.ok(await card.getByRole("button").count() >= 1, "buttons visible before expiry");
+        const beforeNext = await nextMessageOffset(page);
+        await card.getByRole("alert").waitFor({ timeout: 2_500 });
+        assert.match(await card.getByRole("alert").innerText(), /ended/i);
+        assert.equal(await card.getByRole("button").count(), 0, "expired card must hide all buttons at once");
+        const afterNext = await nextMessageOffset(page);
+        if (beforeNext && afterNext) {
+          assert.ok(Math.abs(afterNext.topInContent - beforeNext.topInContent) <= 1, `content below jumped by ${afterNext.topInContent - beforeNext.topInContent}px on expiry`);
+        }
+        await page.close?.();
+      }
+
+      // J. Code L1: Non-owner role and read-only mode never mount the inline chat card
+      for (const health of [
+        { ok: true, lanEnabled: false, localAccess: "read-only" },
+        { ok: true, lanEnabled: false, role: "bug-tester" },
+      ]) {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            health,
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        if (health.localAccess === "read-only") {
+          await page.locator(".tl-assistant").first().waitFor({ timeout: 20_000 });
+        } else {
+          // bug-tester routes to Alpha Tester Desk without the owner chat surface
+          await page.waitForTimeout(600);
+        }
+        assert.equal(await page.getByTestId("tl-waiver-card").count(), 0, `must not mount waiver card for ${JSON.stringify(health)}`);
         await page.close?.();
       }
     });
