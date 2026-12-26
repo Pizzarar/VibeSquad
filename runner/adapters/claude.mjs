@@ -111,6 +111,93 @@ export const CLAUDE_READY_SETTLE_MS = 1000;
 export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
 const COMPACT_CMD_RE = /^\s*\/compact(?=\s|$)/i;
 
+// idea-3124: Claude Code stream-json task-notification parser (fail-open: unparsable/ambiguous -> { malformed: true }).
+// Provenance is mandatory: user lines only count when origin.kind === 'task-notification' (never from pasted text or tool_result).
+const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
+const TASK_NOTIFICATION_OPEN_TAG = '<task-notification>';
+const TASK_NOTIFICATION_CLOSE_TAG = '</task-notification>';
+const TASK_NOTIFICATION_TAG_RE = /^[a-z][a-z0-9-]*$/;
+const TASK_NOTIFICATION_CHILD_TAGS = new Set([
+  'task-id',
+  'tool-use-id',
+  'output-file',
+  'status',
+  'summary',
+  'result',
+  'worktree',
+  'usage',
+  'note',
+]);
+
+function skipWs(s, pos) {
+  while (pos < s.length && /\s/.test(s[pos])) pos++;
+  return pos;
+}
+
+function parseTaskNotificationBlock(body) {
+  const ids = [];
+  let pos = skipWs(body, 0);
+  while (pos < body.length) {
+    if (body[pos] !== '<') return null;
+    const openEnd = body.indexOf('>', pos + 1);
+    if (openEnd < 0) return null;
+    const tag = body.slice(pos + 1, openEnd);
+    if (!TASK_NOTIFICATION_TAG_RE.test(tag) || !TASK_NOTIFICATION_CHILD_TAGS.has(tag)) return null;
+    const closeTag = `</${tag}>`;
+    const closeIdx = body.indexOf(closeTag, openEnd + 1);
+    if (closeIdx < 0) return null;
+    if (tag === 'tool-use-id') {
+      const id = body.slice(openEnd + 1, closeIdx).trim();
+      if (!WAKE_TOOL_ID_RE.test(id)) return null;
+      ids.push(id);
+    }
+    pos = skipWs(body, closeIdx + closeTag.length);
+  }
+  return ids.length > 0 ? ids : null;
+}
+
+export function parseClaudeTaskNotification(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (m.type === 'system' && m.subtype === 'task_notification') {
+    const id = typeof m.tool_use_id === 'string' ? m.tool_use_id.trim() : '';
+    return WAKE_TOOL_ID_RE.test(id) ? { toolUseIds: [id], noticeCount: 1 } : { malformed: true };
+  }
+  if (m.type !== 'user') return null;
+  if (!m.origin || typeof m.origin !== 'object' || m.origin.kind !== 'task-notification') return null;
+  if (m.turnOrigin !== undefined && m.turnOrigin !== 'task_notification') return { malformed: true };
+  if (m.promptSource !== undefined && m.promptSource !== 'system') return { malformed: true };
+
+  const content = m.message?.content;
+  let texts;
+  if (typeof content === 'string') {
+    texts = [content];
+  } else if (Array.isArray(content) && content.length > 0) {
+    texts = [];
+    for (const b of content) {
+      if (!b || typeof b !== 'object' || b.type !== 'text' || typeof b.text !== 'string') return { malformed: true };
+      texts.push(b.text);
+    }
+  } else {
+    return { malformed: true };
+  }
+
+  const toolUseIds = [];
+  for (const text of texts) {
+    let pos = skipWs(text, 0);
+    while (pos < text.length) {
+      if (!text.startsWith(TASK_NOTIFICATION_OPEN_TAG, pos)) return { malformed: true };
+      const bodyStart = pos + TASK_NOTIFICATION_OPEN_TAG.length;
+      const closeIdx = text.indexOf(TASK_NOTIFICATION_CLOSE_TAG, bodyStart);
+      if (closeIdx < 0) return { malformed: true };
+      const ids = parseTaskNotificationBlock(text.slice(bodyStart, closeIdx));
+      if (!ids) return { malformed: true };
+      toolUseIds.push(...ids);
+      pos = skipWs(text, closeIdx + TASK_NOTIFICATION_CLOSE_TAG.length);
+    }
+  }
+  return toolUseIds.length > 0 ? { toolUseIds, noticeCount: toolUseIds.length } : { malformed: true };
+}
+
 export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true, mcpPath = mcpServerPath(), promptsDir = path.join(os.tmpdir(), 'vibesquad-runner-prompts'), readySettleMs = CLAUDE_READY_SETTLE_MS, compactTimeoutMs = CLAUDE_COMPACT_TIMEOUT_MS, drainFile = null, home = os.homedir() } = {}) {
   const promptFile = (id) => path.join(promptsDir, `${String(id ?? 'agent').replace(/[^\w.-]/g, '_')}.md`);
   const mcpFile = (id) => path.join(promptsDir, `${String(id ?? 'agent').replace(/[^\w.-]/g, '_')}.mcp.json`);
@@ -219,6 +306,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           emit('compacted', { before: num(c.pre_tokens), after: num(c.post_tokens), trigger: c.trigger, durationMs: num(c.duration_ms) });
           if (Number.isFinite(c.post_tokens)) emit('usage', { contextTokens: c.post_tokens, inputTokens: c.post_tokens, outputTokens: 0 });
         }
+        else if (m.type === 'system' && m.subtype === 'task_notification') {
+          emit('wake', parseClaudeTaskNotification(m));
+        }
         else if (m.type === 'rate_limit_event') {
           for (const w of parseClaudeRateLimit(m)) emit('limit', { provider: 'claude', ...w, source: 'provider' });
         } else if (m.type === 'assistant') {
@@ -237,9 +327,13 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             else if (b.type === 'tool_use') emit('tool', { phase: 'call', id: b.id, name: b.name, input: maskToolInput(b.name, b.input) });
           }
         } else if (m.type === 'user') {
-          for (const b of m.message?.content ?? []) {
-            if (b.type === 'tool_result') emit('tool', { phase: 'result', id: b.tool_use_id, isError: !!b.is_error });
+          if (Array.isArray(m.message?.content)) {
+            for (const b of m.message.content) {
+              if (b?.type === 'tool_result') emit('tool', { phase: 'result', id: b.tool_use_id, isError: !!b.is_error });
+            }
           }
+          const wake = parseClaudeTaskNotification(m);
+          if (wake) emit('wake', wake);
         } else if (m.type === 'result') {
           const isError = m.is_error || String(m.subtype ?? '').startsWith('error');
           // A message steered into a prior turn can run as its own turn after /compact is sent, emitting a
