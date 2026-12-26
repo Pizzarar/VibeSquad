@@ -1652,7 +1652,8 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   const out = [];
   const excluded = new Map();
   const gitSource = [];
-  for (const r of readSquadRepos(home, now)) {
+  const repos = readSquadRepos(home, now);
+  for (const r of repos) {
     const key = normRepoKey(r.root);
     const t = now();
     let hc = repoHeadCheck.get(key);
@@ -1691,7 +1692,7 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   }
   out.excluded = excluded; // usa-54: non-unit merges across every repo, for the ledger re-fold
   out.gitSource = gitSource; // idea-2787: integration ref + sha used for merge walk, LOC walk and cache key
-  out.logTokens = new Set(); for (const r of readSquadRepos(home, now)) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
+  out.logTokens = new Set(); for (const r of repos) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
   return out;
 }
 
@@ -2460,7 +2461,13 @@ function resolveImplementer(unit, agents, index) {
  * otherwise the subject's round count. Rows without reviewSource (old ledger rows) keep the legacy rule. */
 export function unitFirstTry(u) {
   if (!u || u.reviewSource === "none") return null;
-  if (u.firstReviewVerdict === "PASS" || u.firstReviewVerdict === "FAIL") return u.firstReviewVerdict === "PASS";
+  if (u.anyFailVerdict || (u.fixRounds ?? 0) > 0) return false;
+  if (u.firstReviewVerdict === "PASS" || u.firstReviewVerdict === "FAIL") {
+    if (u.firstReviewVerdict === "FAIL") return false;
+    // Extra subject rounds beyond logged verdicts indicate unlogged rework rounds.
+    if (u.reviewVerdicts != null && (u.reviewRounds ?? 0) > u.reviewVerdicts) return false;
+    return true;
+  }
   return (u.reviewRounds ?? 0) <= 1;
 }
 /** usa-60: { yes, known, unknown } first-try tally over units; rates divide by `known`, never by units whose outcome is unknown. */
@@ -4263,6 +4270,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     firstTryPass: unitFirstTry(u),
     reviewVerdicts: u.reviewVerdicts ?? 0,
     firstReviewVerdict: u.firstReviewVerdict ?? null,
+    ...(u.anyFailVerdict ? { anyFailVerdict: true } : {}),
     reviewSource: u.reviewSource ?? null,
     ...(u.reviewVerdictOrigin ? { reviewVerdictOrigin: u.reviewVerdictOrigin } : {}),
     fixRounds: u.fixRounds ?? 0,
@@ -6016,10 +6024,19 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const backfilledSquadOf = (u, bf) => {
     const lane = u.lane ?? bf?.lane ?? null;
     const laneTeam = lane ? laneTeams.get(lane) ?? null : null;
-    return (!u.lane && laneTeam && (!u.scopeTeams?.length || u.scopeTeams.includes(laneTeam)))
-      ? laneTeam
-      : (u.squad ?? laneTeam ?? bf?.squad ?? ledgerLaneBySha.get(u.sha)?.squad ?? null);
+    const scopedLaneTeam = laneTeam && (!u.scopeTeams?.length || u.scopeTeams.includes(laneTeam)) ? laneTeam : null;
+    return (!u.lane && scopedLaneTeam)
+      ? scopedLaneTeam
+      : (u.squad ?? scopedLaneTeam ?? bf?.squad ?? ledgerLaneBySha.get(u.sha)?.squad ?? null);
   };
+  const uniqueSquadOfLane = (rawLane) => {
+    if (!rawLane || !codes.byTeam) return null;
+    const key = String(rawLane).toLowerCase();
+    const owners = new Set();
+    for (const [teamId, tm] of codes.byTeam) if (teamId && tm.has(key)) owners.add(teamId);
+    return owners.size === 1 ? [...owners][0] : null;
+  };
+  const ledgerRowSquad = (r) => canonSquad(r.squad) ?? (r.lane ? canonSquad(uniqueSquadOfLane(r.lane)) : null);
   const unitSquad = (u) => canonSquad(backfilledSquadOf(u, u.lane ? null : backfillLane(u, null)));
   const squadTarget = canonSquad(squad);
   const laneCost = new Map(lanes.map((l) => [l.lane, l.costUsd]));
@@ -6048,7 +6065,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const reviewOutcomeOf = (u) => {
     const verdicts = unitReviewVerdicts(verdictIndex, u.branchShas);
     const subjectRounds = u.reviewRounds ?? 0;
-    return { verdicts, subjectRounds, reviewRounds: Math.max(subjectRounds, verdicts.length), firstReviewVerdict: verdicts[0]?.verdict ?? null, reviewSource: verdicts.length ? (subjectRounds > 0 ? "both" : "verdict-log") : (subjectRounds > 0 ? "subject" : "none") };
+    const anyFailVerdict = verdicts.some((v) => v.verdict === "FAIL");
+    return { verdicts, subjectRounds, reviewRounds: Math.max(subjectRounds, verdicts.length), firstReviewVerdict: verdicts[0]?.verdict ?? null, ...(anyFailVerdict ? { anyFailVerdict: true } : {}), reviewSource: verdicts.length ? (subjectRounds > 0 ? "both" : "verdict-log") : (subjectRounds > 0 ? "subject" : "none") };
   };
   const merged = [];
   yield;
@@ -6085,7 +6103,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     const burst = dispatchBurstFor(dispatchIndex, implementer);
     // usa-60: review outcomes + fix rounds. reviewRounds stays max(subject `review rN`, verdict count): VS numbers don't move.
     const { branchShas, scopeTeams, ...unitRest } = u;
-    const { verdicts, reviewRounds: outRounds, firstReviewVerdict: outFirst, reviewSource } = reviewOutcomeOf(u);
+    const { verdicts, reviewRounds: outRounds, firstReviewVerdict: outFirst, anyFailVerdict, reviewSource } = reviewOutcomeOf(u);
     const fixSpawns = unitFixSpawns(u, verdicts, workerIndex, mergedAtMs);
     const fixProfiles = [];
     for (const f of fixSpawns) {
@@ -6132,6 +6150,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       reviewRounds: outRounds,
       reviewVerdicts: verdicts.length,
       firstReviewVerdict: outFirst,
+      ...(anyFailVerdict ? { anyFailVerdict: true } : {}),
       reviewSource,
       reviewVerdictOrigin: verdicts.length ? (verdicts.some((v) => v.origin === "attested") ? "attested" : "runner-record") : null,
       fixRounds: fixSpawns.length, fixProfiles, fixSpawns,
@@ -6382,12 +6401,17 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
   const ledger = readUsageLedger(homeDir);
   yield;
-  const rawShas = new Set(merged.map((u) => u.sha));
+  const rawShas = new Set(mergedRawAll.map((u) => u.sha));
   const rawDays = new Set(rows.map((r) => r.day));
   // Fold only when the raw source is present but partial: units when git returned a (non-empty) bounded log whose older
   // merges fell off MAX_COMMITS, days when agent logs were pruned (respect the since/until day filter like rows do).
   // usa-54: a row the re-fold marked `excluded` (a back-merge / branch-to-branch merge, not a unit) stays in the file but never folds.
-  const foldedUnits = merged.length > 0 ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squad || r.squad === squad)) : [];
+  // Fold only when git returned a non-empty bounded log (even if the current Squad had no merges in that window):
+  // never revive stale/archived rows when git returns no merges or throws (test contract: providers-catalog.test.mjs:357).
+  // Excluded rows (usa-54) stay in the file but never fold.
+  const foldedUnits = mergedRawAll.length > 0
+    ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squadTarget || ledgerRowSquad(r) === squadTarget))
+    : [];
   const foldedDays = squad ? [] : ledger.filter((r) => r.kind === "day" && r.day && !rawDays.has(r.day) && (!since || r.day >= since) && (!until || r.day <= until));
   for (const r of foldedUnits) {
     merged.push({
@@ -6395,13 +6419,13 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       mergedAt: r.ts ?? null, mergedAtMs: toMs(r.ts), firstBranchCtMs: null, subject: "",
       locAdded: r.locAdded ?? 0, locDeleted: r.locDeleted ?? 0, filesChanged: r.filesChanged ?? 0,
       ...(!hasCompleteLoc(r) && { locIncomplete: true }),
-      lane: r.lane ?? null, laneSource: r.lane ? (r.laneSource && r.laneSource !== "none" ? r.laneSource : "ledger") : "none", squad: r.squad ?? null, repo: r.repo ?? null,
+      lane: r.lane ?? null, laneSource: r.lane ? (r.laneSource && r.laneSource !== "none" ? r.laneSource : "ledger") : "none", squad: ledgerRowSquad(r), repo: r.repo ?? null,
       implementerProfile: r.implementerProfile ?? null, implementerProvider: r.implementerProvider ?? null, implementerAgentId: null, ...(Array.isArray(r.implementerShares) ? { implementerShares: r.implementerShares } : {}),
       // usa-58: ledger rows keep the profile, not the run id, so they can never count as attributed: say why (every miss carries a reason)
       attributionMiss: r.implementerProfile ? "ledger-archived-no-agent" : "ledger-archived-unattributed",
       implementerModel: r.implementerModel ?? null, implementerFamily: r.implementerFamily ?? null, implementerArm: r.implementerArm ?? null, implementerArmReason: r.implementerArmReason ?? null, stakes: r.stakes ?? null, reviewerFamily: r.reviewerFamily ?? null,
       costUsd: r.costUsd ?? null, inputTokens: r.inputTokens ?? 0, outputTokens: r.outputTokens ?? 0, turns: r.turns ?? 0,
-      reviewVerdicts: r.reviewVerdicts ?? 0, firstReviewVerdict: r.firstReviewVerdict ?? null, reviewSource: r.reviewSource ?? undefined, reviewVerdictOrigin: r.reviewVerdictOrigin ?? null, fixRounds: r.fixRounds ?? 0, fixProfiles: r.fixProfiles ?? [],
+      reviewVerdicts: r.reviewVerdicts ?? 0, firstReviewVerdict: r.firstReviewVerdict ?? null, ...(r.anyFailVerdict ? { anyFailVerdict: true } : {}), reviewSource: r.reviewSource ?? undefined, reviewVerdictOrigin: r.reviewVerdictOrigin ?? null, fixRounds: r.fixRounds ?? 0, fixProfiles: r.fixProfiles ?? [],
       workflowMode: r.workflowMode ?? "unattributed", unitCycleMs: r.cycleMs ?? null, fixAfterMerge: !!r.fixedAfterMerge,
       dispatchBurstSize: r.dispatchBurstSize ?? null, dispatchBurstAll: r.dispatchBurstAll ?? null,
       stageTimes: r.stageTimes ?? null, reviewerFamilyOutcome: r.reviewerFamilyOutcome ?? null, verdictFormatFails: r.verdictFormatFails ?? null,
@@ -6500,7 +6524,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     const bf = backfilledLaneBySha.get(u.sha) ?? (u.lane ? null : backfillLane(u, null));
     const lane = u.lane ?? bf?.lane ?? null;
     const sq = canonSquad(backfilledSquadOf(u, bf));
-    return { squad: sq, lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) };
+    const out = reviewOutcomeOf(u);
+    return { squad: sq, lane, mergedAtMs: tsMs(u.mergedAt), reviewRounds: out.reviewRounds, reviewVerdicts: out.verdicts.length, reviewSource: out.reviewSource, firstReviewVerdict: out.firstReviewVerdict, ...(out.anyFailVerdict ? { anyFailVerdict: true } : {}) };
   });
   const autonomyAgents = yield* mapSteps(allAgentSquads, ({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: canonSquad(sq), turns: a.turns, costUsd: a.costUsd }; });
   yield;

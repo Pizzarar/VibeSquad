@@ -609,3 +609,41 @@ test("r1 L6: resolveOverlord passes --team vibesquad", async () => {
   const who = r.calls.find((c) => c[0] === "who");
   assert.deepEqual(who, ["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"]);
 });
+
+test("idea-2665: revalidates stored wow alerts after ledger backfill, preserves valid alerts, and unblocks later genuine alerts", async () => {
+  const r = rig();
+  // Fire W50 tokensPerUnit on incomplete ledger (600/6 = 100 vs 360/6 = 60, +67%)
+  fill(r.ledger, 3, 6, 600, 6);
+  fill(r.ledger, 10, 6, 360, 6);
+  assert.equal((await r.wow()).length, 1);
+  assert.equal(activeTripwireAlerts(r.home, { now: T }).length, 1);
+  const key = `wow|${isoWeek(T)}|tokensPerUnit`;
+
+  // Empty ledger must NOT invalidate stored historical alerts
+  const emptyCheck = await checkWowAlerts({ ...r.deps(), readLedger: () => [], now: () => T + 1000 });
+  assert.equal(emptyCheck.length, 0);
+  assert.equal(activeTripwireAlerts(r.home, { now: T + 1000 }).length, 1, "incomplete ledger preserves alert");
+
+  // Backfill proves no crossing at fire time (600/10 = 60 vs 360/6 = 60, 0%) -> invalidates without deleting
+  fill(r.ledger, 3, 4, 0, 0);
+  assert.equal((await checkWowAlerts({ ...r.deps(), now: () => T + 2000 })).length, 0);
+  assert.equal(activeTripwireAlerts(r.home, { now: T + 2000 }).length, 0, "invalidated alert leaves banner");
+  const afterInv = JSON.parse(fs.readFileSync(path.join(r.home, "quota-alerts.json"), "utf8")).fired[key];
+  assert.ok(afterInv?.invalidatedAt, "record preserved with invalidatedAt");
+  assert.equal(r.pushes.length, 1, "no duplicate notification");
+
+  // A genuine later crossing in the same ISO week is no longer blocked and preserves invalidated history
+  r.ledger = [];
+  fill(r.ledger, 3, 6, 900, 6); // 150 tok/unit
+  fill(r.ledger, 10, 6, 360, 6); // 60 tok/unit (+150%)
+  const refired = await checkWowAlerts({ ...r.deps(), now: () => T + 3000 });
+  assert.equal(refired.length, 1, "genuine later alert in same week fires once");
+  assert.equal(r.pushes.length, 2);
+  const afterRefire = JSON.parse(fs.readFileSync(path.join(r.home, "quota-alerts.json"), "utf8")).fired[key];
+  assert.equal(afterRefire.invalidatedAt, undefined);
+  assert.equal(afterRefire.previousInvalidated.length, 1);
+
+  // Calling again when still valid does not re-fire or duplicate
+  assert.equal((await checkWowAlerts({ ...r.deps(), now: () => T + 4000 })).length, 0);
+  assert.equal(r.pushes.length, 2);
+});

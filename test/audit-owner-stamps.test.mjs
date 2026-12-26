@@ -551,3 +551,29 @@ test('w18-followups L1: parseMergeBranch recognizes <name> + <sha> into master, 
   assert.equal(parseMergeBranch('Merge origin/master ff9152520 into hub58-land-d: batch 2 base'), null);
   assert.equal(parseMergeBranch('Merge master into unit-a'), null);
 });
+
+import { loadRuns } from '../scripts/audit-owner-stamps.mjs';
+
+test('solid-w28 L2: loadRuns reads only the entry top-level numeric ts on skipped lines', (t) => {
+  const dir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), 'vs-l2-ts-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lines = [
+    JSON.stringify({ seq: 0, ts: 100, type: 'created', meta: { team: 't', lane: 'l', role: 'worker' } }),
+    // Real runner ordering: seq, ts, type; nested ts must be ignored
+    JSON.stringify({ seq: 1, ts: 200, type: 'parked', payload: { ts: 999999 } }),
+    // Non-standard key order with nested ts before top-level ts
+    JSON.stringify({ type: 'parked', payload: { ts: 888888 }, ts: 300 }),
+    // Nested ts only (no top-level ts)
+    JSON.stringify({ type: 'parked', payload: { ts: 777777 } }),
+    // Escaped "ts" in string value
+    JSON.stringify({ seq: 4, type: 'parked', text: 'saw "ts": 666666 in output' }),
+    // Truncated/invalid JSON line
+    '{"seq":5,"ts":555555',
+    // Scientific notation top-level ts
+    '{"type":"parked","payload":{"ts":444444},"ts":3.5e2}',
+  ];
+  fs.writeFileSync(path.join(dir, 'rn-l2.jsonl'), lines.join('\n') + '\n');
+  const [run] = loadRuns(dir);
+  assert.equal(run.ts, 100);
+  assert.equal(run.endTs, 350);
+});

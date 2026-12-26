@@ -17,6 +17,54 @@ const lane = 'test-lane';
 const squad = 'test-squad';
 const plan = 'docs/PLAN_SAMPLE.md';
 const row = (offset, fields) => ({ ts: at(offset), lane, squad, ...fields });
+
+test('single-pass export worker matches standalone auditTrust and auditW1Scorecard', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const { auditTrust } = await import('../scripts/audit-trust.mjs');
+  const home = fs.mkdtempSync(path.join(scratchRoot, 'vs-export-parity-'));
+  try {
+    const agentDir = path.join(home, 'runner', 'agents');
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(path.join(home, 'teams', squad), { recursive: true });
+    fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: squad, lanes: [{ id: lane, code: 'tl' }] }] }));
+    const ev = (list) => list.map((e, seq) => JSON.stringify({ seq, ...e }) + '\n').join('');
+    // Run 1: owner input in window + reply + tool call
+    fs.writeFileSync(path.join(agentDir, 'rn-owner.jsonl'), ev([
+      { ts: at(0), type: 'created', provider: 'claude', model: 'm', meta: { team: squad, lane, role: 'lead', labels: { team: squad, lane, role: 'lead' } } },
+      { ts: at(1), type: 'output', text: 'Here is the status.' },
+      { ts: at(2), type: 'input', owner: true, text: 'what do you mean?' },
+      { ts: at(3), type: 'output', text: 'PASS 0/0/0 abcdef12' },
+      { ts: at(4), type: 'tool', phase: 'call', name: 'Bash', command: 'echo ok' },
+      { ts: at(5), type: 'parked', payload: 'ignored' },
+      { ts: at(6), type: 'turn_done', costUsd: 0.1 },
+    ]));
+    // Run 2: no owner input in window, split report evidence across two output chunks separated by non-owner input
+    fs.writeFileSync(path.join(agentDir, 'rn-worker.jsonl'), ev([
+      { ts: at(10), type: 'created', provider: 'gemini', model: 'm', meta: { team: squad, lane, role: 'worker', labels: { team: squad, lane, role: 'worker' } } },
+      { ts: at(11), type: 'output', text: 'Check this PASS' },
+      { ts: at(12), type: 'input', senderId: 'rn-owner', text: 'From rn-owner: keep going' },
+      { ts: at(13), type: 'output', text: 'abcdef12 done\nIf you want, I can fix it right now?' },
+      { ts: at(14), type: 'turn_done', costUsd: 0.05 },
+    ]));
+    fs.writeFileSync(path.join(home, 'teams', squad, 'log.jsonl'), [
+      { ts: new Date(at(0)).toISOString(), type: 'handoff', lane, plan, text: 'buddy -> lead' },
+      { ts: new Date(at(20)).toISOString(), type: 'done', lane, plan, pass: true, text: 'PASS abcdef12' },
+    ].map((e) => JSON.stringify(e) + '\n').join(''));
+    const opts = { home, since: start, until: window.until, now: window.until - 1 };
+    const workerRes = await new Promise((resolve, reject) => {
+      const w = new Worker(new URL('../server/usage-export-worker.mjs', import.meta.url), { workerData: opts, execArgv: [] });
+      w.once('message', resolve);
+      w.once('error', reject);
+      w.once('exit', (code) => code ? reject(new Error(`worker exit ${code}`)) : undefined);
+    });
+    const trust = await auditTrust({ ...opts, cachedOnly: true, includeSamples: true });
+    const w1 = await auditW1Scorecard({ ...opts, cachedOnly: true });
+    assert.deepEqual(workerRes.trust, trust);
+    assert.deepEqual(workerRes.w1, w1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 const handoff = (offset = 0, fields) => row(offset, { type: 'handoff', plan, ...fields });
 const owner = (offset, bucket, sub, text = 'sample', fields) =>
   row(offset, { agent: 'rn-example', agentId: 'rn-example', bucket, sub, text, ...fields });

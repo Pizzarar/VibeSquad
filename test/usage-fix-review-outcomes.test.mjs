@@ -231,3 +231,30 @@ test('usa-60 review L4/L5: a null firstTryPassRate renders safely in the UI help
   assert.equal(u.byWorkflow[0].firstTryPassRate, null);
   assert.equal(u.byWorkflow[0].unknownReviewUnits, 1);
 });
+
+test('idea-3020: firstTryPass is false when a later verdict FAILs, fix rounds ran, or subject rounds exceed logged verdicts; parallel round-1 PASS stays true', () => {
+  // Direct unitFirstTry checks
+  assert.equal(unitFirstTry({ reviewSource: 'verdict-log', firstReviewVerdict: 'PASS', reviewRounds: 3, reviewVerdicts: 3, anyFailVerdict: true }), false);
+  assert.equal(unitFirstTry({ reviewSource: 'verdict-log', firstReviewVerdict: 'PASS', reviewRounds: 1, reviewVerdicts: 1, fixRounds: 1 }), false);
+  assert.equal(unitFirstTry({ reviewSource: 'both', firstReviewVerdict: 'PASS', reviewRounds: 3, reviewVerdicts: 1 }), false);
+  assert.equal(unitFirstTry({ reviewSource: 'verdict-log', firstReviewVerdict: 'PASS', reviewRounds: 2, reviewVerdicts: 2, fixRounds: 0 }), true);
+
+  // End-to-end: [PASS, FAIL, PASS] on a tierA-invariant implementer must not report 1.000 successRate
+  const h = home({
+    'rn-impl': worker({ ts: T0, cwd: WT('unit-ti-1'), profile: 'Implement - Sonnet', labels: { 'vs.route': 'role=worker tier=A stakes=tierA-invariant' }, cost: 2 }),
+    'rn-r1': reviewer({ ts: T0 + 5 * MIN, lines: [`PASS 0/1/1 ${SHA('b').slice(0, 8)}`] }),
+    'rn-r2': reviewer({ ts: T0 + 10 * MIN, lines: [`FAIL 1/0/0 ${SHA('b').slice(0, 8)}`] }),
+    'rn-r3': reviewer({ ts: T0 + 20 * MIN, lines: [`PASS 0/0/0 ${SHA('b').slice(0, 8)}`] }),
+  });
+  const u = usage(h, [{ m: 'a', b: 'b', unit: 'unit-ti-1', ms: T0 + 60 * MIN }]);
+  const m = unitsOf(u)['unit-ti-1'];
+  assert.equal(m.firstReviewVerdict, 'PASS');
+  assert.equal(m.anyFailVerdict, true);
+  assert.equal(m.reviewRounds, 3);
+  assert.equal(unitFirstTry(m), false);
+  const impl = u.byProfile.find((p) => p.jobKind === 'implementer');
+  assert.equal(impl.successRate, 0, 'implementer must not receive 1.000 first-try pass after a FAIL verdict');
+  const ledger = JSON.parse(fs.readFileSync(path.join(h, 'runner', 'usage-ledger.jsonl'), 'utf8').trim().split('\n').find((l) => l.includes('"kind":"unit"')));
+  assert.equal(ledger.firstTryPass, false);
+  assert.equal(ledger.anyFailVerdict, true);
+});

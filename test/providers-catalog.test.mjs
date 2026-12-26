@@ -5436,3 +5436,130 @@ test('idea-2743 r4: hygiene dedupe collapses only true mirror copies, not distin
   const s = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
   assert.deepEqual(s.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 2 }]);
 });
+
+test('idea-2636: folded ledger units backfill unambiguous Squad from lane/code, canonicalize casing, and refuse ambiguous multi-team lanes', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
+    teams: [
+      { id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }, { id: 'shared', code: 'sh' }] },
+      { id: 'beta', lanes: [{ id: 'ui', code: 'ui' }, { id: 'shared', code: 'sh' }] },
+    ],
+  }));
+  const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const base = { kind: 'unit', ts: new Date(T0 - 86400_000).toISOString(), locAdded: 10, locDeleted: 2, filesChanged: 1, reviewRounds: 1, costUsd: 1 };
+  fs.writeFileSync(ledgerFile, [
+    { ...base, sha: 'arch-eng', unit: 'unit-eng-old', lane: 'eng' },                  // no squad, unique code -> alpha
+    { ...base, sha: 'arch-case', unit: 'unit-eng-case', lane: 'engine', squad: 'ALPHA' }, // casing mismatch -> alpha
+    { ...base, sha: 'arch-sh', unit: 'unit-sh-old', lane: 'shared' },                 // ambiguous across alpha & beta -> dropped from both
+    { ...base, sha: 'arch-ui', unit: 'unit-ui-old', lane: 'ui', squad: 'beta' },      // belongs to beta
+  ].map((r) => JSON.stringify(r) + '\n').join(''));
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'm1\n';
+    if (args[0] === 'log') return [
+      L('m1', 'a1 b1', sec(T0), "Merge branch 'unit-eng-live' (@eng)"),
+      L('b1', 'a1', sec(T0 - 1000), 'feat (@eng)'),
+      L('a1', 'root', sec(T0 - 5000), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const alpha = getUsage({ home, git, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  const alphaShas = alpha.merged.units.map((u) => u.sha).sort();
+  assert.deepEqual(alphaShas, ['arch-case', 'arch-eng', 'm1']);
+  for (const u of alpha.merged.units) assert.equal(u.squad, 'alpha');
+
+  clearUsageCache();
+  const beta = getUsage({ home, git, squad: 'beta', usageReview: { suppressSchedule: true } });
+  // Beta has no raw merge in git, yet git returned merges (idea-2637): beta's own archived unit folds, ambiguous arch-sh never appears.
+  assert.deepEqual(beta.merged.units.map((u) => u.sha), ['arch-ui']);
+  assert.ok(!beta.merged.units.some((u) => u.sha === 'arch-sh'));
+});
+
+test('idea-2637: archived non-excluded units fold when git returns merges (even with empty squad window), not on empty/throwing git', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
+    teams: [
+      { id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }] },
+      { id: 'beta', lanes: [{ id: 'ui', code: 'ui' }] },
+    ],
+  }));
+  const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const base = { kind: 'unit', lane: 'engine', squad: 'alpha', ts: new Date(T0 - 86400_000).toISOString(), locAdded: 10, locDeleted: 2, filesChanged: 1, reviewRounds: 1, costUsd: 1 };
+  fs.writeFileSync(ledgerFile, [
+    { ...base, sha: 'arch-ok', unit: 'unit-eng-ok' },
+    { ...base, sha: 'arch-ex', unit: 'unit-eng-ex', excluded: 'back-merge' },
+  ].map((r) => JSON.stringify(r) + '\n').join(''));
+
+  // Healthy empty repo: does not fold ledger units
+  const empty = getUsage({ home, git: noGit, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(empty.merged.units, []);
+
+  // Throwing git (existing contract providers-catalog.test.mjs:357): does not revive ledger rows
+  clearUsageCache();
+  const outage = getUsage({ home, git: () => { throw new Error('git unavailable'); }, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(outage.merged.units, []);
+
+  // Non-empty git log where current Squad (alpha) has 0 raw merges: non-excluded archived unit folds, excluded stays excluded
+  const betaOnlyGit = (args) => {
+    if (args[0] === 'rev-parse') return 'b-m1\n';
+    if (args[0] === 'log') return [
+      L('b-m1', 'a1 b1', sec(T0), "Merge branch 'unit-ui-live' (@ui)"),
+      L('b1', 'a1', sec(T0 - 1000), 'feat (@ui)'),
+      L('a1', 'root', sec(T0 - 5000), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  clearUsageCache();
+  const alpha = getUsage({ home, git: betaOnlyGit, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(alpha.merged.units.map((u) => u.sha), ['arch-ok']);
+  assert.equal(alpha.merged.units[0].fromLedger, true);
+});
+
+test('solid-w28 M1: git merge owned by Squad beta with stale ledger row saying alpha does not double-count into alpha', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
+    teams: [
+      { id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }] },
+      { id: 'beta', lanes: [{ id: 'ui', code: 'ui' }] },
+    ],
+  }));
+  const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const base = { kind: 'unit', lane: 'engine', squad: 'alpha', ts: new Date(T0 - 86400_000).toISOString(), locAdded: 10, locDeleted: 2, filesChanged: 1, reviewRounds: 1, costUsd: 1 };
+  const betaOnlyGit = (args) => {
+    if (args[0] === 'rev-parse') return 'b-m1\n';
+    if (args[0] === 'log') return [
+      L('b-m1', 'a1 b1', sec(T0), "Merge branch 'unit-ui-live' (@ui)"),
+      L('b1', 'a1', sec(T0 - 1000), 'feat (@ui)'),
+      L('a1', 'root', sec(T0 - 5000), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+
+  // Probe 1: only stale ledger row for b-m1 saying alpha -> beta shows it, alpha shows none
+  fs.writeFileSync(ledgerFile, JSON.stringify({ ...base, sha: 'b-m1', unit: 'unit-ui-live' }) + '\n');
+  const beta1 = getUsage({ home, git: betaOnlyGit, squad: 'beta', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(beta1.merged.units.map((u) => [u.sha, u.squad, Boolean(u.fromLedger)]), [['b-m1', 'beta', false]]);
+  clearUsageCache();
+  const alpha1 = getUsage({ home, git: betaOnlyGit, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(alpha1.merged.units.map((u) => [u.sha, u.squad, Boolean(u.fromLedger)]), []);
+
+  // Probe 2: stale row + real archived alpha row -> beta shows b-m1, alpha folds only arch-ok (idea-2637)
+  fs.appendFileSync(ledgerFile, JSON.stringify({ ...base, sha: 'arch-ok', unit: 'unit-eng-ok' }) + '\n');
+  clearUsageCache();
+  const beta2 = getUsage({ home, git: betaOnlyGit, squad: 'beta', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(beta2.merged.units.map((u) => [u.sha, u.squad, Boolean(u.fromLedger)]), [['b-m1', 'beta', false]]);
+  clearUsageCache();
+  const alpha2 = getUsage({ home, git: betaOnlyGit, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(alpha2.merged.units.map((u) => [u.sha, u.squad, Boolean(u.fromLedger)]), [['arch-ok', 'alpha', true]]);
+});
