@@ -154,15 +154,25 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const ERR_PREFIX = "Provider connection timed out after 30000ms while calling ";
-const TEAMS = [{
-  id: "vibesquad",
-  name: "VibeSquad",
-  lanes: [
-    { id: "hub", name: "Hub", hub: true },
-    { id: "desk", name: "Desk Redesign" },
-    { id: "art", name: "Art Direction" },
-  ],
-}];
+const TEAMS = [
+  {
+    id: "vibesquad",
+    name: "VibeSquad",
+    lanes: [
+      { id: "hub", name: "Hub", hub: true },
+      { id: "desk", name: "Desk Redesign" },
+      { id: "art", name: "Art Direction" },
+    ],
+  },
+  {
+    id: "other",
+    name: "OtherProject",
+    lanes: [
+      { id: "hub", name: "Hub", hub: true },
+      { id: "alpha", name: "Alpha" },
+    ],
+  },
+];
 
 async function withApp(t, { skin = "off", agents, scheduler, decisions = [], url = "/?team=vibesquad&focus=1", viewport = { width: 1440, height: 900 } }, body) {
   const skinInit = skin === "off" ? `localStorage.setItem("vs.skin","off");` : `localStorage.setItem("vs.skin","final-mock");`;
@@ -180,7 +190,7 @@ async function withApp(t, { skin = "off", agents, scheduler, decisions = [], url
         [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
         ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad", "other"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
         ["**/__vibesquad/scheduler/status", r => r.fulfill({ json: JSON.parse(schedJson) })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: true }] } })],
@@ -651,5 +661,165 @@ test("skin off: Try launched from Project overview exits overview, stays open on
     await page.locator("#station-tab-try").click();
     assert.equal(await monitor.count(), 0, "Try from Build flow stays on Build flow with skin off");
     assert.equal(await page.getByRole("heading", { name: "Build flow" }).isVisible(), true);
+  });
+});
+
+test("w26-overview-lows item 2: seedPromise preserves fullName for promise and proposal titles", () => {
+  const longPromise = "Deliver reliable project overview navigation history handling across reloads and rapid station switches";
+  const longProposal = "Consolidate pending proposal titles inside the feature timeline detail view without silent truncation";
+  assert.ok(longPromise.length > 80 && longProposal.length > 80);
+
+  for (const status of ["running", "idle", "closed"]) {
+    const tl = buildFeatureTimeline({
+      status: {
+        projects: {},
+        work: [],
+        laneNext: {},
+        promises: [
+          { proposalId: "p-seed-prom", revision: 1, title: longPromise, project: "vibesquad", state: "active", workIds: [] },
+          { proposalId: "p-seed-prop", revision: 1, title: "", project: "vibesquad", state: "active", workIds: [] },
+        ],
+      },
+      projectId: "vibesquad",
+      pending: [
+        { teamId: "vibesquad", proposal: { id: "p-seed-prop", title: longProposal, lanes: [] } },
+      ],
+      views: [{
+        team: { id: "vibesquad", lanes: [{ id: "desk", name: "Desk" }] },
+        lanes: [{
+          lane: { id: "desk", name: "Desk" },
+          members: [
+            {
+              agent: { id: `w-prom-${status}`, status, labels: { "vs.promise-ref": "p-seed-prom", "vs.promise-rev": "1" }, createdAt: "2026-12-21T10:00:00Z", updatedAt: "2026-12-22T10:00:00Z", cwd: "/x" },
+              kind: "worker", agentType: "implement", attention: null,
+            },
+            {
+              agent: { id: `w-prop-${status}`, status, labels: { "vs.promise-ref": "p-seed-prop", "vs.promise-rev": "1" }, createdAt: "2026-12-21T10:00:00Z", updatedAt: "2026-12-22T10:00:00Z", cwd: "/x" },
+              kind: "worker", agentType: "implement", attention: null,
+            },
+          ],
+        }],
+      }],
+      now: 2_000_000_000_000,
+    });
+    const all = [...tl.shown, ...tl.quiet];
+    const promRow = all.find(r => r.promiseIds?.includes("p-seed-prom"));
+    const propRow = all.find(r => r.promiseIds?.includes("p-seed-prop"));
+    assert.ok(promRow, `${status}: expected row for p-seed-prom`);
+    assert.equal(promRow.fullName, longPromise, `${status}: seedPromise must preserve fullName for promise title`);
+    assert.ok(propRow, `${status}: expected row for p-seed-prop`);
+    assert.equal(propRow.fullName, longProposal, `${status}: seedPromise must preserve fullName for proposal title`);
+  }
+});
+
+test("w26-overview-lows item 1: Forward into older overview history entry restores project and tab, and Back leaves it", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+    { provider: "claude", cwd: "/workspace/other", id: "rn-other-lead", title: "Other Lead", status: "idle", labels: { team: "other", lane: "hub", role: "lead" } },
+  ];
+  // Case A: skin=off without station URL — cross-project overview + tab entries via Back/Forward.
+  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1" }, async page => {
+    await page.locator("#station-tab-try").waitFor();
+    // Entry 1: vibesquad Build flow (no overview).
+    // Entry 2: vibesquad overview (vsOverview: true).
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    // Entry 3: vibesquad Idea Inbox (?tab=inbox).
+    await page.getByTestId("boring-tab-inbox").click();
+    await page.waitForFunction(() => location.search.includes("tab=inbox"));
+    // Entry 4: vibesquad Standup Feed (?tab=standup).
+    await page.getByTestId("boring-tab-feed").click();
+    await page.waitForFunction(() => location.search.includes("tab=standup"));
+    // Entry 5: switch to other project (?team=other).
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "OtherProject", exact: true }).click();
+    await page.waitForFunction(() => location.search.includes("team=other") && !location.search.includes("tab="));
+    // Entry 6: other project overview (vsOverview: true).
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+
+    // Walk back to vibesquad Build flow (Entry 1).
+    for (let i = 0; i < 5; i++) await page.goBack();
+    await page.waitForFunction(() => location.search.includes("team=vibesquad") && !location.search.includes("tab=") && !history.state?.vsOverview);
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case A: Back to Entry 1 leaves overview");
+
+    // Forward -> Entry 2 (vibesquad Overview tab).
+    await page.goForward();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    assert.ok(page.url().includes("team=vibesquad"), `Case A Entry 2 url=${page.url()}`);
+    assert.equal(await page.getByTestId("boring-tab-overview").evaluate(el => el.classList.contains("on")), true, "Case A Entry 2: Overview tab active");
+
+    // Forward -> Entry 3 (vibesquad Idea Inbox).
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("tab=inbox"));
+    assert.equal(await page.getByTestId("boring-tab-inbox").evaluate(el => el.classList.contains("on")), true, "Case A Entry 3: Inbox tab active");
+
+    // Forward -> Entry 4 (vibesquad Standup Feed).
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("tab=standup"));
+    assert.equal(await page.getByTestId("boring-tab-feed").evaluate(el => el.classList.contains("on")), true, "Case A Entry 4: Feed tab active");
+
+    // Forward -> Entry 5 (other Build flow, no overview).
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("team=other") && !document.querySelector('[data-testid="boring-overview-title"]'));
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case A Entry 5: other Build flow has no overview");
+
+    // Forward -> Entry 6 (other Overview).
+    await page.goForward();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    assert.ok(page.url().includes("team=other"), `Case A Entry 6 url=${page.url()}`);
+    assert.equal(await page.getByTestId("boring-tab-overview").evaluate(el => el.classList.contains("on")), true, "Case A Entry 6: other Overview tab active");
+
+    // Back from Entry 6 leaves overview cleanly.
+    await page.goBack();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'));
+    assert.ok(page.url().includes("team=other"), "Case A: Back from Entry 6 stays on other");
+  });
+
+  // Case B: station URL (skin=final-mock and skin=off) — switching tabs inside overview and pressing Back / Forward.
+  for (const skin of ["off", "final-mock"]) {
+    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+      await page.locator("#station-tab-timeline").waitFor();
+      if (skin === "off") {
+        await page.locator(".shell-v2-cockpit-menu > summary").click();
+        await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+      } else {
+        await page.getByTestId("shell-v2-mock-more-trigger").click();
+        await page.getByTestId("shell-v2-mock-overview").click();
+      }
+      await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+      await page.getByTestId("boring-tab-inbox").click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on"));
+
+      // Back must leave overview even if the user switched to Idea Inbox while a station URL was active.
+      await page.goBack();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+      assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true, `${skin}: Back from overview Idea Inbox returns to station panel`);
+
+      // Forward reopens the overview entry on its Overview tab.
+      await page.goForward();
+      await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+      assert.equal(await page.getByTestId("boring-tab-overview").evaluate(el => el.classList.contains("on")), true, `${skin}: Forward into overview entry shows Overview tab`);
+    });
+  }
+
+  // Case C: skin=off popping from a station URL to an overview ?tab=inbox entry must keep ?tab=inbox and show Idea Inbox.
+  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1&tab=inbox" }, async page => {
+    await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      history.pushState(null, "", "/?team=other&focus=1&agent=station%3Atimeline");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.waitForFunction(() => location.search.includes("team=other") && location.search.includes("agent=station%3Atimeline"));
+    await page.goBack();
+    await page.waitForFunction(() => location.search.includes("team=vibesquad") && location.search.includes("tab=inbox"));
+    assert.equal(await page.getByTestId("boring-tab-inbox").evaluate(el => el.classList.contains("on")), true, "Case C: Back to ?tab=inbox keeps Inbox active");
+    assert.equal(page.url().includes("agent="), false, `Case C: Back to ?tab=inbox must not rewrite URL with station agent (${page.url()})`);
+    await page.goForward();
+    await page.waitForFunction(() => location.search.includes("team=other") && location.search.includes("agent=station%3Atimeline"));
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case C: Forward leaves overview back to other station");
   });
 });

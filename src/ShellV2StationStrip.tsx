@@ -148,7 +148,7 @@ export function applyStationStripPop({
     if (cur?.id === "__closed__") commitSelection(undefined);
     setBackedOutTab(null);
     setHiddenByDecide(false);
-  } else if (isMock && !urlAgent && !view) {
+  } else if ((isMock || p.get("tab") === "inbox" || p.get("tab") === "standup") && !urlAgent && !view) {
     // Back past the station: its tab is still the active one, so close it here or this step would do nothing.
     // Gate on isMock, not timelineInUrl, because Back can pass through a non-cockpit view (?view=decisions/home) first.
     const active = readActiveTab();
@@ -160,7 +160,7 @@ export function applyStationStripPop({
   }
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen, onExitOverview }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, navGen = 0, mockBar, onNeedsProject, onStationOpen, onExitOverview }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -174,6 +174,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   overview?: boolean;
   /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
   overviewRequest?: number;
+  /** App's popstate generation: clears transient overview-launched Try in lockstep with BoringShellV2/BoringAde. */
+  navGen?: number;
   /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
   onNeedsProject?: () => void;
   /** New look: called when a station is opened so Home/Decide/Return exit and the URL tracks the station. */
@@ -271,6 +273,18 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const timelineInUrl = isMock && cockpit;
   const [overviewStation, setOverviewStation] = useState(false);
   const [tryPanelFromOverview, setTryPanelFromOverview] = useState(false);
+  const tryPanelFromOverviewRef = useRef(tryPanelFromOverview);
+  tryPanelFromOverviewRef.current = tryPanelFromOverview;
+  // Clear a transient overview-launched plain Try monitor on App's navGen (after consumeOverviewBackPop, before applyStationStripPop).
+  const navGen0 = useRef(navGen);
+  useLayoutEffect(() => {
+    if (!navGen || navGen === navGen0.current) return;
+    navGen0.current = navGen;
+    if (!tryPanelFromOverviewRef.current) return;
+    tryPanelFromOverviewRef.current = false;
+    setTryPanelFromOverview(false);
+    if (!isMock && selectionRef.current?.id === "try") commitSelection(undefined);
+  }, [navGen, isMock, commitSelection]);
   const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
   if (overviewRequest !== seenOverviewRequest) {

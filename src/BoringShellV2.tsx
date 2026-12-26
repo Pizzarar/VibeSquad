@@ -1044,7 +1044,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onStationOpen={onStationOpen} onExitOverview={cockpit.onExitOverview} renderCockpit={(tabs, station, stationId, stationHidden) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} navGen={navGen} mockBar={mockBar} onStationOpen={onStationOpen} onExitOverview={cockpit.onExitOverview} renderCockpit={(tabs, station, stationId, stationHidden) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
@@ -1077,7 +1077,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
     {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onNeedsProject={onNeedsProject} onStationOpen={onStationOpen} />
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} navGen={navGen} mockBar={mockBar} onNeedsProject={onNeedsProject} onStationOpen={onStationOpen} />
       : frame(<ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
+          onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} navGen={navGen} />)}{right}{skinOn && <ShellV2PageChatSplitter />}{!skinOn && navigate}</>{oneChat}</>;
 }
