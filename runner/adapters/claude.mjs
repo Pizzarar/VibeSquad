@@ -11,7 +11,7 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
-import { DEFAULT_REDACT_MAX_CHARS, clipForRedact, formatStderrTail, redactStderr } from '../provider-errors.mjs';
+import { DEFAULT_REDACT_MAX_CHARS, formatStderrTail, redactStderr } from '../provider-errors.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
@@ -298,7 +298,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         }
       });
       lineReader(child.stderr, (line) => {
-        stderrTail.push(line.length > DEFAULT_REDACT_MAX_CHARS ? clipForRedact(line, DEFAULT_REDACT_MAX_CHARS, 'tail') : line);
+        stderrTail.push(redactStderr(line, { keep: 'tail', maxChars: DEFAULT_REDACT_MAX_CHARS }));
         if (stderrTail.length > 5) stderrTail.shift();
         emit('stderr', { line });
       });

@@ -9,11 +9,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
-import { createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { createAcpAdapter, rpcErrorText } from '../runner/adapters/acp.mjs';
 import { Runner } from '../runner/runner.mjs';
 import { reduceTurn, providerFaultOf } from '../server/backend/runner-backend.mjs';
 import { getUsage, clearUsageCache, buildUsageReviewPrompt } from '../server/providers-catalog.mjs';
-import { redactStderr, formatStderrTail } from '../runner/provider-errors.mjs';
+import { DEFAULT_REDACT_MAX_CHARS, redactStderr, formatStderrTail } from '../runner/provider-errors.mjs';
 import { providerLimitKind } from '../runner/provider-limit.mjs';
 
 const tmp = () => {
@@ -578,10 +578,12 @@ test('redactStderr: large KEY/TOKEN/kv inputs finish quickly and secrets straddl
   const cutBearerAfter = redactStderr(tailBearer, { keep: 'tail', maxChars: tailBearer.length - 22 }); // cuts right after "Bearer "
   assert.ok(!cutBearerAfter.includes('mybearertok9999'), `tail cut after Bearer must not leak (got: ${cutBearerAfter})`);
 
-  // Whole kept window is one unbroken token
+  // Whole kept window is one unbroken token: redacted cleanly without leaking any fragment
   const unbroken = formatStderrTail(['Bearer ' + 'z'.repeat(10_000)], 600); // gitleaks:allow fake token
-  assert.equal(unbroken, '[redacted]', 'unbroken overlong tail becomes [redacted]');
+  assert.equal(unbroken, 'Bearer [redacted]', 'overlong Bearer token redacted before clipping');
   assert.ok(!unbroken.includes('zzzz'), 'no partial unbroken secret leaked');
+  assert.equal(formatStderrTail(['z'.repeat(10_000)], 600), '[redacted]', 'unbroken overlong token becomes [redacted]');
+  assert.equal(formatStderrTail(['Bearer ' + 'z'.repeat(100_000)], 600), '[redacted]', 'over-cap unbroken Bearer token becomes [redacted]'); // gitleaks:allow fake token
 });
 
 test('claude non-error_* subtype with empty result keeps subtype as message for classification and puts detail separately', async () => {
@@ -617,4 +619,335 @@ test('claude non-error_* subtype with empty result keeps subtype as message for 
   assert.match(err.detail ?? '', /429 rate limit exceeded/, 'redacted detail carried separately');
   assert.ok(!String(err.detail ?? '').includes('sk-secret12345678'), 'secret in detail redacted');
   handle.kill();
+});
+
+// --- Tier A review follow-up tests (H1, M1, L4, L1) ---
+
+function leakedSubstr(output, secret, minLen = 6) {
+  for (let i = 0; i + minLen <= secret.length; i++) {
+    const sub = secret.slice(i, i + minLen);
+    if (output.includes(sub)) return sub;
+  }
+  return null;
+}
+
+function hasCutRedactedMarker(output) {
+  // Check for partial '[redacted]' prefix at end or suffix at start.
+  const marker = '[redacted]';
+  for (let i = 1; i < marker.length; i++) {
+    if (output.endsWith(marker.slice(0, i))) return `trailing ${marker.slice(0, i)}`;
+    if (output.startsWith(marker.slice(i))) return `leading ${marker.slice(i)}`;
+  }
+  return null;
+}
+
+test('H1: sliding cut across spaced separators, JSON, quotes, headers, Bearer, long whitespace and long tokens never leaks >=6 chars at any caller limit', () => {
+  const SEC = 'Qz7wPkXv9mR2nL'; // 14 chars, fake test secret
+  const templates = [
+    `API_KEY = ${SEC}`,
+    `"client_secret" : "${SEC}"`,
+    `password : ${SEC}`,
+    `PASSWORD='${SEC}'`,
+    `api_key: "${SEC}"`,
+    `{"access_token": "${SEC}"}`,
+    `x-api-key: ${SEC}`,
+    `Authorization: Bearer ${SEC}`,
+    `Bearer    ${SEC}`,
+    `TOKEN=${' '.repeat(80)}${SEC}`,
+    `secret\n:\n${SEC}`,
+    `TOKEN\u00a0=\u00a0${SEC}`,
+    `MY_VERY_LONG_PREFIX_NAME_FOR_SOME_SERVICE_ACCOUNT_CREDENTIAL_SECRET_TOKEN = ${SEC}`,
+    `sk-${SEC}`,
+    `eyJ${SEC}.payload.sig`,
+  ];
+  const fill = (n) => Array.from({ length: n }, (_, i) => (i % 7 === 6 ? ' ' : 'w')).join('');
+
+  // Slide cut across every position at real caller limits: 64 (stop_reason head), 200 (catalog), 600 (m.error/m.errors/stderr tail), 4096 (stored stderr)
+  const cases = [
+    { keep: 'head', maxChars: 64 },
+    { keep: 'tail', maxChars: 200 },
+    { keep: 'tail', maxChars: 600 },
+    { keep: 'head', maxChars: 600 },
+    { keep: 'tail', maxChars: DEFAULT_REDACT_MAX_CHARS },
+  ];
+
+  for (const { keep, maxChars } of cases) {
+    for (const tmpl of templates) {
+      for (let off = -6; off <= tmpl.length + 6; off++) {
+        let input;
+        if (keep === 'tail') {
+          const postLen = Math.max(0, maxChars - (tmpl.length - off));
+          input = fill(1200) + ' ' + tmpl + ' ' + fill(postLen);
+        } else {
+          const preLen = Math.max(0, maxChars - off);
+          input = fill(preLen) + ' ' + tmpl + ' ' + fill(1200);
+        }
+        const out = redactStderr(input, { keep, maxChars });
+        assert.ok(out.length <= maxChars, `length <= ${maxChars} (got ${out.length})`);
+        const leak = leakedSubstr(out, SEC, 6);
+        assert.equal(leak, null, `leaked ${JSON.stringify(leak)} in keep=${keep} max=${maxChars} off=${off} tmpl=${JSON.stringify(tmpl)} -> ${JSON.stringify(out.slice(0, 80))}`);
+        const cutMarker = hasCutRedactedMarker(out);
+        assert.equal(cutMarker, null, `cut [redacted] marker (${cutMarker}) in keep=${keep} max=${maxChars} -> ${JSON.stringify(out.slice(0, 40))} ... ${JSON.stringify(out.slice(-40))}`);
+      }
+    }
+  }
+
+  // Whitespace runs longer than any margin (> 65536) and single tokens longer than the window (> 65536)
+  const hugeCases = [
+    `TOKEN=${' '.repeat(80_000)}${SEC}`,
+    `${'ok '.repeat(30_000)}TOKEN=${' '.repeat(80_000)}${SEC}`,
+    `TOKEN${' '.repeat(80_000)}=${' '.repeat(80_000)}${SEC}`,
+    `Bearer${' '.repeat(80_000)}${SEC}`,
+    `"client_secret"${' '.repeat(80_000)}:${' '.repeat(80_000)}"${SEC}"`,
+    `API_KEY=${'x!'.repeat(40_000)}${SEC}`,
+    `API_KEY = ${'x!'.repeat(40_000)}${SEC}`,
+    `MY_KEY_${'a'.repeat(5000)} = ${SEC} ${'ok '.repeat(25_000)}`,
+    `Bearer ${'z!'.repeat(40_000)}${SEC}`,
+  ];
+  for (const input of hugeCases) {
+    for (const keep of ['tail', 'head']) {
+      for (const maxChars of [64, 600, DEFAULT_REDACT_MAX_CHARS]) {
+        const out = redactStderr(input, { keep, maxChars });
+        assert.ok(out.length <= maxChars, `huge length <= ${maxChars}`);
+        const leak = leakedSubstr(out, SEC, 6);
+        assert.equal(leak, null, `huge leaked ${JSON.stringify(leak)} keep=${keep} max=${maxChars}`);
+        assert.equal(hasCutRedactedMarker(out), null, `huge cut marker keep=${keep} max=${maxChars}`);
+      }
+    }
+    const tailOut = formatStderrTail([input], 600);
+    assert.ok(tailOut.length <= 600);
+    assert.equal(leakedSubstr(tailOut, SEC, 6), null, 'formatStderrTail huge leaked');
+    assert.equal(hasCutRedactedMarker(tailOut), null, 'formatStderrTail huge cut marker');
+  }
+});
+
+test('H1 e2e: claude adapter m.error and stored stderr redact spaced/JSON/whitespace secrets straddling 600 and 4096 cuts', async () => {
+  const root = tmp();
+  const child = fakeChild();
+  const events = [];
+  const adapter = createClaudeAdapter({
+    spawnImpl: () => child,
+    command: process.execPath,
+    mcp: false,
+    promptsDir: path.join(root, 'prompts'),
+  });
+  const handle = adapter.start({
+    id: 'rn-claude-h1-e2e',
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit: () => {},
+  });
+  const SEC = 'Hunter2SecretPw9'; // fake test secret
+  // Place the 600-char tail cut right inside the key name before ` = ` / ` : ` / long spaces
+  const mErrorPayloads = [
+    `prefix API_KEY = ${SEC} ${'ok '.repeat(193)}`,
+    `prefix {"client_secret" : "${SEC}"} ${'ok '.repeat(192)}`,
+    `prefix password : ${SEC} ${'ok '.repeat(193)}`,
+    `prefix TOKEN=${' '.repeat(80)}${SEC} ${'ok '.repeat(170)}`,
+  ];
+  for (const payload of mErrorPayloads) {
+    handle.send('go');
+    child.stdout.write(JSON.stringify({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      error: payload,
+    }) + '\n');
+    await tick();
+  }
+  const errEvents = events.filter((e) => e.type === 'error');
+  assert.equal(errEvents.length, mErrorPayloads.length);
+  for (const ev of errEvents) {
+    assert.equal(leakedSubstr(ev.message, SEC, 6), null, `m.error leaked secret: ${ev.message.slice(0, 120)}`);
+    assert.equal(hasCutRedactedMarker(ev.message), null, `m.error cut marker: ${ev.message.slice(0, 120)}`);
+  }
+
+  // Stored Claude stderr straddling DEFAULT_REDACT_MAX_CHARS (4096) with spaced separator
+  const pad4096 = 'ok '.repeat(1364); // ~4092 chars
+  child.stderr.write(`lead API_KEY = ${SEC} ${pad4096}\n`);
+  await tick();
+  handle.send('go-stderr');
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'error_during_execution',
+    is_error: true,
+  }) + '\n');
+  await tick();
+  const lastErr = events.filter((e) => e.type === 'error').at(-1);
+  assert.equal(leakedSubstr(lastErr.message, SEC, 6), null, `stored stderr leaked secret: ${lastErr.message.slice(0, 120)}`);
+  handle.kill();
+});
+
+test('H1 perf: 1e6-char inputs stay fast across all callers', () => {
+  const big = 'TOKEN= '.repeat(142_857) + 'tail_end'; // ~1e6 chars
+  const bigSpaces = 'TOKEN=' + ' '.repeat(1_000_000) + 'secretvalue12345'; // gitleaks:allow fake token
+  const bigWord = 'a'.repeat(1_000_000);
+  const bigEyj = 'eyJ-'.repeat(250_000);
+
+  for (const [label, s] of [['tokeqsp', big], ['spaces', bigSpaces], ['word', bigWord], ['eyj', bigEyj]]) {
+    const t0 = Date.now();
+    redactStderr(s, { keep: 'head', maxChars: 64 });
+    redactStderr(s, { keep: 'tail', maxChars: 600 });
+    redactStderr(s, { keep: 'tail', maxChars: DEFAULT_REDACT_MAX_CHARS });
+    formatStderrTail([s], 600);
+    rpcErrorText({ message: 'Internal error' }, [s]);
+    reduceTurn({ status: 'running', errored: false, awaiting: true }, { type: 'exit', seq: 2, code: 1, stderr: s });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `1e6-char ${label} across callers took ${elapsed}ms (limit 1000ms)`);
+  }
+
+  // Catalog fold with 1e6 stderr
+  const home = tmp();
+  clearUsageCache();
+  const d = Date.UTC(2026, 11, 22, 12);
+  writeAgentLog(home, 'rn-perf-cat', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'exit', code: 1, stderr: bigSpaces },
+  ]);
+  const t1 = Date.now();
+  const u = getUsage({ home, git: () => '' });
+  const catElapsed = Date.now() - t1;
+  assert.ok(catElapsed < 1000, `catalog 1e6 stderr took ${catElapsed}ms`);
+  const rec = u.recentErrors.find((e) => e.agentId === 'rn-perf-cat');
+  assert.ok(rec, 'catalog recorded rn-perf-cat');
+  assert.equal(leakedSubstr(rec.message, 'secretvalue12345', 6), null, 'catalog 1e6 whitespace secret redacted');
+});
+
+test('M1 / L4: catalog clears stop causes after exit and on resume; repeated/out-of-order exits preserve cause; old cancel does not blame later crash', () => {
+  const home = tmp();
+  clearUsageCache();
+  const d = Date.UTC(2026, 11, 23, 12);
+  const c = { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } };
+
+  // 1) runner-shutdown -> resume -> natural crash
+  writeAgentLog(home, 'rn-m1-shut', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: null, reason: 'runner-shutdown' },
+    { ts: d + 10, type: 'status', status: 'running' },
+    { ts: d + 11, type: 'status', status: 'idle' },
+    { ts: d + 12, type: 'status', status: 'running' },
+    { ts: d + 20, type: 'exit', code: 1 },
+  ]);
+
+  // 2) kill -> resume -> natural crash
+  writeAgentLog(home, 'rn-m1-kill', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: 143, stoppedBy: 'kill' },
+    { ts: d + 10, type: 'status', status: 'running' },
+    { ts: d + 20, type: 'exit', code: 1 },
+  ]);
+
+  // 3) attested-mismatch -> resume -> natural crash
+  writeAgentLog(home, 'rn-m1-att', [
+    c,
+    { ts: d + 1, type: 'error', code: 'ATTESTED_MODEL_MISMATCH', message: 'mm' },
+    { ts: d + 2, type: 'exit', code: 143, stoppedBy: 'attested-mismatch' },
+    { ts: d + 10, type: 'status', status: 'running' },
+    { ts: d + 20, type: 'exit', code: 1 },
+  ]);
+
+  // 4) archive -> exit -> unarchive -> resume -> natural crash
+  writeAgentLog(home, 'rn-m1-arch', [
+    c,
+    { ts: d + 1, type: 'archive' },
+    { ts: d + 2, type: 'exit', code: 143, stoppedBy: 'archive' },
+    { ts: d + 3, type: 'unarchive' },
+    { ts: d + 10, type: 'status', status: 'running' },
+    { ts: d + 20, type: 'exit', code: 1 },
+  ]);
+
+  // 5) stop -> resume -> natural crash
+  writeAgentLog(home, 'rn-m1-stop', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: 143, stoppedBy: 'stop' },
+    { ts: d + 10, type: 'status', status: 'running' },
+    { ts: d + 20, type: 'exit', code: 1 },
+  ]);
+
+  // 6) Repeated exit (shutdown marker followed by child SIGTERM without stoppedBy, no resume in between)
+  writeAgentLog(home, 'rn-m1-repeat', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: null, reason: 'runner-shutdown' },
+    { ts: d + 3, type: 'exit', code: 143 },
+  ]);
+
+  // 7) Repeated kill exit (second exit lacks stoppedBy) must not lose 'kill'
+  writeAgentLog(home, 'rn-m1-repeat-kill', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: 143, stoppedBy: 'kill' },
+    { ts: d + 3, type: 'exit', code: 143 },
+  ]);
+
+  // 8) Out-of-order exit: child exit 143 first, then shutdown exit with reason
+  writeAgentLog(home, 'rn-m1-ooo', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'exit', code: 143 },
+    { ts: d + 3, type: 'exit', code: null, reason: 'runner-shutdown' },
+  ]);
+
+  // 9) L4: pre-branch log with old cancel -> later turns -> natural crash without stoppedBy
+  writeAgentLog(home, 'rn-l4-old-cancel', [
+    c,
+    { ts: d + 1, type: 'status', status: 'running' },
+    { ts: d + 2, type: 'cancel' },
+    { ts: d + 3, type: 'status', status: 'idle' },
+    { ts: d + 4, type: 'input', text: 'next turn' },
+    { ts: d + 5, type: 'status', status: 'running' },
+    { ts: d + 6, type: 'status', status: 'idle' },
+    { ts: d + 7, type: 'input', text: 'third turn' },
+    { ts: d + 8, type: 'status', status: 'running' },
+    { ts: d + 9, type: 'exit', code: 1 },
+  ]);
+
+  const u = getUsage({ home, git: () => '' });
+  const byId = Object.fromEntries(u.recentErrors.map((e) => [e.agentId, e]));
+
+  for (const id of ['rn-m1-shut', 'rn-m1-kill', 'rn-m1-att', 'rn-m1-arch', 'rn-m1-stop', 'rn-l4-old-cancel']) {
+    assert.equal(byId[id]?.message, 'exit code 1', `${id} must report plain exit code 1 (got ${JSON.stringify(byId[id]?.message)})`);
+    assert.equal(byId[id]?.stoppedBy, undefined, `${id} must not carry stale stoppedBy (got ${JSON.stringify(byId[id]?.stoppedBy)})`);
+  }
+  assert.equal(byId['rn-m1-repeat']?.stoppedBy, 'runner-shutdown', 'repeated exit keeps runner-shutdown');
+  assert.match(byId['rn-m1-repeat']?.message ?? '', /stopped by runner-shutdown/);
+  assert.equal(byId['rn-m1-repeat-kill']?.stoppedBy, 'kill', 'repeated kill exit keeps kill');
+  assert.match(byId['rn-m1-repeat-kill']?.message ?? '', /stopped by kill/);
+  assert.equal(byId['rn-m1-ooo']?.stoppedBy, 'runner-shutdown', 'out-of-order exit keeps runner-shutdown');
+});
+
+test('L1: unarchive after archive kill already fired keeps stoppedBy=archive when async exit arrives', async () => {
+  const dir = tmp();
+  const children = new Map();
+  const adapter = {
+    name: 'fake',
+    canPark: false,
+    start({ id, emit, onExit }) {
+      const state = { emit, onExit, killCalled: false };
+      children.set(id, state);
+      emit('status', { status: 'idle' });
+      return {
+        pid: 88890,
+        send() { return true; },
+        cancel() {},
+        kill() { state.killCalled = true; }, // async exit: onExit fires later
+      };
+    },
+  };
+  const runner = new Runner({ dir, adapters: { fake: adapter }, archiveKillMs: 20 });
+  const id = runner.create({ provider: 'fake', model: 'm1', cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  children.get(id).emit('status', { status: 'idle' });
+  runner.archive(id);
+  assert.equal(children.get(id).killCalled, true, 'archive kill fired');
+  runner.unarchive(id);
+  children.get(id).onExit({ code: 143, signal: 'SIGTERM' });
+  await tick();
+  const ex = runner.timeline(id).find((e) => e.type === 'exit');
+  assert.ok(ex, 'exit logged');
+  assert.equal(ex.stoppedBy, 'archive', 'exit caused by already-fired archive kill keeps stoppedBy=archive');
 });

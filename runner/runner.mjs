@@ -2374,6 +2374,7 @@ export class Runner {
     if (!entry.handle || this.live.get(id) !== entry) return;
     entry.stopCause = cause;
     entry.stopKilling = true;
+    entry.killSent = true;
     if (entry.sessionId && this.adapters[entry.provider]?.canPark) {
       entry.parked = true;
       this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null });
@@ -3314,6 +3315,7 @@ export class Runner {
     if (entry) {
       entry.stopCause = cause;
       entry.stopKilling = true;
+      entry.killSent = true;
     }
     entry?.handle?.kill();
   }
@@ -3542,7 +3544,7 @@ export class Runner {
       const wasAutoArchived = this._fold(id)?.meta?.labels?.['vs.auto-archived'] === '1';
       const live = this.live.get(id);
       this._clearArchive(live);
-      if (live && live.stopCause === 'archive') { live.stopCause = null; live.stopKilling = false; }
+      if (live && live.stopCause === 'archive' && !live.killSent) { live.stopCause = null; live.stopKilling = false; }
       this.store.append(id, 'unarchive', {});
       if (wasAutoArchived) (this._revivedRetired ??= new Set()).add(id);
     });
