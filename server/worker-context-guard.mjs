@@ -30,13 +30,33 @@ export const WORKER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Commit WIP now (subject WIP, even if tests fail) and keep a short progress note; " +
   "at the hard limit write a handoff final message (root cause file:line, done, left, test status).";
 
+export const WORKER_REVIEWER_WIP_NUDGE =
+  "Context check: you are past the worker WIP checkpoint. Read-only role: do NOT commit or edit files; keep your notes concise and prepare to finish your report at the soft limit.";
+
 export const WORKER_WRAP_NUDGE_NO_RESUME =
   "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
   "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step).";
 
+export const WORKER_REVIEWER_WRAP_NUDGE =
+  "Context check: you are past the worker soft limit. Wrap up now: start no new work, make NO commits (read-only role), " +
+  "finish your report with your findings and verdict (or what remains unchecked), then end your turn.";
+
 export const WORKER_WRAP_NUDGE =
   `${WORKER_WRAP_NUDGE_NO_RESUME} ` +
   "If work is left, end your final message with one line of its own: CONTINUE: <next step> (otherwise end with your normal PASS/FAIL result).";
+
+/** idea-3282: read-only review/audit workers (code Review, UX Review, Pre-check, Audit) must never be told to commit WIP. */
+export function isReadOnlyReviewWorker(worker) {
+  if (isReviewerAgent(worker)) return true;
+  const labels = worker?.labels ?? {};
+  const profiles = [labels.profile, worker?.profile].map((p) => String(p ?? "").trim()).filter(Boolean);
+  if (profiles.some((p) => /\bux[\s_-]*review|\bpre-check\b|\baudit\b/i.test(p))) return true;
+  const routeRole = /\brole=([^\s,;]+)/i.exec(String(labels["vs.route"] ?? ""))?.[1] ?? "";
+  const roles = [labels.role, worker?.role, routeRole].map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean);
+  if (roles.some((r) => /^ux[\s_-]*review|^pre-check$|^audit$/.test(r))) return true;
+  if (!profiles.length && /\bux\s+review/i.test(String(worker?.title ?? "")) && !/\breview\s+fix/i.test(String(worker?.title ?? ""))) return true;
+  return false;
+}
 
 /** Exact line-start `CONTINUE: <next step>` on the last non-empty line of the final assistant message, or null. */
 export function parseContinueSignal(text) {
@@ -275,9 +295,10 @@ export function createWorkerContextGuard(deps = {}) {
         return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "wip", new Date().toISOString());
+      const wipText = isReadOnlyReviewWorker(worker) ? WORKER_REVIEWER_WIP_NUDGE : WORKER_WIP_NUDGE;
       let sent;
       try {
-        sent = await sendMessage(worker.id, WORKER_WIP_NUDGE, { steerOnly: true });
+        sent = await sendMessage(worker.id, wipText, { steerOnly: true });
       } catch (e) {
         setMark(worker.id, "wip", null); // not delivered: the next fresh usage event retries
         throw e;
@@ -308,11 +329,13 @@ export function createWorkerContextGuard(deps = {}) {
         if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "soft", new Date().toISOString());
-      const canAutoResume = effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
+      const readOnlyReview = isReadOnlyReviewWorker(worker);
+      const canAutoResume = effectiveAgentRole(worker) === "worker" && !readOnlyReview && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
+      const wrapText = readOnlyReview ? WORKER_REVIEWER_WRAP_NUDGE : canAutoResume ? WORKER_WRAP_NUDGE : WORKER_WRAP_NUDGE_NO_RESUME;
       let sent;
       try {
         // steerOnly (idea-169): the runner joins the worker's open turn or drops the nudge; it can never start or resume one.
-        sent = await sendMessage(worker.id, canAutoResume ? WORKER_WRAP_NUDGE : WORKER_WRAP_NUDGE_NO_RESUME, { steerOnly: true });
+        sent = await sendMessage(worker.id, wrapText, { steerOnly: true });
       } catch (e) {
         setMark(worker.id, "soft", null); // not delivered: the next fresh usage event retries
         throw e;
