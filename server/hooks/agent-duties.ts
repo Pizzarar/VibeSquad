@@ -7989,35 +7989,90 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return workerRoster(paseo).then((m) => [...m.values()]);
     }
 
+    const OPEN_ASK_SQUAD_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+    const ALL_OPEN_ASKS_KEY = "\u0000all";
+
+    function loadOpenAskTeamDefs(teams: TeamDef[], homeDir = baseDir()): TeamDef[] | null {
+      const byKey = new Map<string, TeamDef>();
+      const addTeam = (t: TeamDef) => {
+        const id = String(t?.id ?? "");
+        if (!OPEN_ASK_SQUAD_ID_RE.test(id)) return false;
+        const key = id.toLowerCase();
+        if (!byKey.has(key)) byKey.set(key, t);
+        return true;
+      };
+      for (const t of teams) {
+        if (!addTeam(t)) return null; // fail closed if registry has an unscannable team id
+      }
+      const teamsFile = resolveTeamsFilePath();
+      try {
+        const raw = fs.readFileSync(teamsFile, "utf8").replace(/^\uFEFF/, "");
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed?.teams)) return null;
+        for (const t of parsed.teams) {
+          if (!addTeam(t)) return null;
+        }
+      } catch (e: any) {
+        if (e?.code !== "ENOENT") return null; // fail closed if teams.json exists but is unreadable/corrupt
+      }
+      const teamsDir = path.join(homeDir, "teams");
+      try {
+        for (const entry of fs.readdirSync(teamsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) {
+            if (entry.isSymbolicLink()) return null; // fail closed: cannot rule out team dir behind symlink
+            continue;
+          }
+          if (!OPEN_ASK_SQUAD_ID_RE.test(entry.name)) continue;
+          const key = entry.name.toLowerCase();
+          if (!byKey.has(key)) byKey.set(key, { id: entry.name, name: entry.name });
+        }
+      } catch (e: any) {
+        if (e?.code !== "ENOENT") return null; // fail closed if teams/ cannot be listed
+      }
+      return [...byKey.values()];
+    }
+
     async function workerHasOpenAsk(paseo: Paseo, worker: AgentSnap, now = Date.now(), batch?: ArchiveBatchCtx): Promise<boolean> {
       if (ownerNeedsYouOf(worker, now)) return true;
       const where = teamOf(worker.labels, worker.cwd);
-      if (!where?.team) return false;
       const teams = currentTeams();
+      const loadTeamAskers = async (teamDef: TeamDef): Promise<Set<string> | null> => {
+        const teamKey = teamDef.id.toLowerCase();
+        const loadAskers = async (): Promise<Set<string> | null> => {
+          try {
+            const roster = await batchRoster(paseo, batch);
+            const items = await openAskIndex.collectOpenDecisions({
+              teams,
+              selectedTeams: [teamDef],
+              agents: roster,
+              now,
+              homeDir: baseDir(),
+              strict: true,
+            });
+            return new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));
+          } catch {
+            return null; // fail closed: never archive when open asks cannot be verified
+          }
+        };
+        let pending = batch?.openAskCache.get(teamKey);
+        if (!pending) {
+          pending = loadAskers();
+          batch?.openAskCache.set(teamKey, pending);
+        }
+        return pending;
+      };
+      if (!where?.team) {
+        const allTeams = loadOpenAskTeamDefs(teams, baseDir());
+        if (allTeams === null) return true; // fail closed
+        for (const teamDef of allTeams) {
+          const askers = await loadTeamAskers(teamDef);
+          if (askers === null || askers.has(worker.id)) return true;
+        }
+        return false;
+      }
       const teamKey = where.team.toLowerCase();
       const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === teamKey) ?? { id: where.team, name: where.team };
-      const loadAskers = async (): Promise<Set<string> | null> => {
-        try {
-          const roster = await batchRoster(paseo, batch);
-          const items = await openAskIndex.collectOpenDecisions({
-            teams,
-            selectedTeams: [teamDef],
-            agents: roster,
-            now,
-            homeDir: baseDir(),
-            strict: true,
-          });
-          return new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));
-        } catch {
-          return null; // fail closed: never archive when open asks cannot be verified
-        }
-      };
-      let pending = batch?.openAskCache.get(teamKey);
-      if (!pending) {
-        pending = loadAskers();
-        batch?.openAskCache.set(teamKey, pending);
-      }
-      const askers = await pending;
+      const askers = await loadTeamAskers(teamDef);
       return askers === null ? true : askers.has(worker.id);
     }
 
@@ -9896,6 +9951,25 @@ ${detail}` : text, refs: [d.setId] };
             return null;
           }
         };
+        const loadAllOpenAskAskers = async (rosterList: AgentSnap[], cache: Map<string, Set<string> | null>): Promise<Set<string> | null> => {
+          if (cache.has(ALL_OPEN_ASKS_KEY)) return cache.get(ALL_OPEN_ASKS_KEY) ?? null;
+          const allTeams = loadOpenAskTeamDefs(teams, baseDir());
+          if (allTeams === null) {
+            cache.set(ALL_OPEN_ASKS_KEY, null);
+            return null;
+          }
+          const combined = new Set<string>();
+          for (const teamDef of allTeams) {
+            const askers = await loadOpenAskAskers(teamDef.id, rosterList, cache);
+            if (askers === null) {
+              cache.set(ALL_OPEN_ASKS_KEY, null);
+              return null;
+            }
+            for (const id of askers) combined.add(id);
+          }
+          cache.set(ALL_OPEN_ASKS_KEY, combined);
+          return combined;
+        };
         const openAskCache = new Map<string, Set<string> | null>();
         const laneKeyOf = (team: string, lane: string) => `${team.toLowerCase()}\0${lane.toLowerCase()}`;
         const agentLaneKey = (x: AgentSnap): string | null => {
@@ -9977,16 +10051,16 @@ ${detail}` : text, refs: [d.setId] };
             keep("needs-attention");
             continue;
           }
-          if (where?.team) {
-            const openAskers = await loadOpenAskAskers(where.team, agents, openAskCache);
-            if (openAskers === null) {
-              keep("unverified-snapshot");
-              continue;
-            }
-            if (openAskers.has(a.id)) {
-              keep("needs-attention");
-              continue;
-            }
+          const openAskers = where?.team
+            ? await loadOpenAskAskers(where.team, agents, openAskCache)
+            : await loadAllOpenAskAskers(agents, openAskCache);
+          if (openAskers === null) {
+            keep("unverified-snapshot");
+            continue;
+          }
+          if (openAskers.has(a.id)) {
+            keep("needs-attention");
+            continue;
           }
           if (isLeadOrBuddy) {
             const lk = where?.team && where?.lane ? laneKeyOf(teamIdOf(where.team, teams), where.lane) : null;
@@ -10045,10 +10119,6 @@ ${detail}` : text, refs: [d.setId] };
               keep("needs-attention");
               continue;
             }
-            if (!where?.team) {
-              keep("unverified-snapshot");
-              continue;
-            }
             candidates.push({ a, item, where, kind: "retired", aged: true, at: NaN, unit: String(a.labels.unit || a.labels.branch || "") });
             continue;
           }
@@ -10080,10 +10150,6 @@ ${detail}` : text, refs: [d.setId] };
             }
             if (hasPendingPermission(a)) {
               keep("needs-attention");
-              continue;
-            }
-            if (!where?.team) {
-              keep("unverified-snapshot");
               continue;
             }
             // Git/folder state no longer holds back aged workers; archiving never deletes or modifies folders, branches or files.
@@ -10416,11 +10482,9 @@ ${detail}` : text, refs: [d.setId] };
                   continue;
                 }
               }
-              if (!c.where?.team) {
-                report.kept["unverified-snapshot"].push(c.item);
-                continue;
-              }
-              const openAskers = await loadOpenAskAskers(c.where.team, openAskRoster, batchOpenAskCache);
+              const openAskers = c.where?.team
+                ? await loadOpenAskAskers(c.where.team, openAskRoster, batchOpenAskCache)
+                : await loadAllOpenAskAskers(openAskRoster, batchOpenAskCache);
               if (openAskers === null) {
                 report.kept["unverified-snapshot"].push(c.item);
                 continue;

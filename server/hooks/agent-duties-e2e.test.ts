@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -2686,10 +2686,10 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("failed", "FAIL: red") + line("boundary", "FAIL: red", new Date(cutoff).toISOString()) + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
-      const expected = ["failed", "missing-report", "missing-dir", "relabelled", "stranded"];
+      const expected = ["failed", "missing-report", "missing-dir", "orphan", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
-      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["orphan", "missing-snapshot"]);
+      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["missing-snapshot"]);
       assert.deepEqual(dry.kept["not-idle"].map((a: any) => a.id), ["stuck", "wedged"], "active statuses are never archived even when aged");
       assert.deepEqual(dry.kept["unknown-branch"], [], "aged workers archive regardless of folder/branch state");
       assert.deepEqual(h.archivedIds, []);
@@ -4046,41 +4046,60 @@ test(
     assert.deepEqual(items2?.map((x: any) => x.askerId), ["buddy-ask"], "2 MiB needs-you line spanning sweeps must protect its asker");
     assert.equal(idx2.stats(vsHome, "alpha")?.oversizedLine, false);
 
-    // 3. Over the default 32 MiB cap fails closed, warns once, and recovers cleanly after rotation.
+    // 3. Default index fails closed on a 32 MiB+ pending line (exceeds 16 MiB state budget), warns once, and recovers on rotation.
     const warnings: string[] = [];
     const origWarn = console.warn;
     console.warn = (...args: any[]) => warnings.push(args.join(" "));
     try {
       const idx3 = createOpenAskIndex();
       writeFileSync(logFile, `{"type":"metric","text":"${"x".repeat(DECISIONS_SWEEP_MAX_BYTES + 128)}"}\n`);
-      // First sweep reads up to the 32 MiB sweep cap.
+      // First sweep buffers 32 MiB into pendingLine, which exceeds the 16 MiB state budget.
       await assert.rejects(
         () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(idx3.stats(vsHome, "alpha")?.overflowed, true);
+      assert.equal(idx3.stats(vsHome, "alpha")?.stateBytes, 0, "overflow frees pendingLine buffer");
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /alpha.*state budget/i);
+      // Repeat sweeps stay fail-closed without repeating the warning.
+      await assert.rejects(
+        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(warnings.length, 1, "overflow warning must fire once per Squad until rotation");
+      // Rotation/truncation clears the fail-closed state.
+      writeFileSync(logFile, JSON.stringify({ ts: d10, agent: "buddy-ask", lane: "feat", type: "needs-you", text: "After rotate?" }) + "\n");
+      const afterRot3 = await idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      assert.deepEqual(afterRot3.map((x: any) => x.askerId), ["buddy-ask"]);
+      assert.equal(idx3.stats(vsHome, "alpha")?.overflowed, false);
+
+      // 4. Crossing maxLineBytes while pendingLine fits in maxStateBytes fails closed with OPEN_ASK_OVERSIZED_LINE, warns once, and recovers on rotation.
+      warnings.length = 0;
+      const idx4 = createOpenAskIndex({ maxBytes: 300, maxLineBytes: 512, maxStateBytes: 4096 });
+      writeFileSync(logFile, `{"type":"metric","text":"${"x".repeat(600)}"}\n`);
+      await assert.rejects(
+        () => idx4.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
         (err: any) => err?.code === "OPEN_ASK_CATCHING_UP",
       );
-      // Second sweep crosses the 32 MiB line cap, fails closed, and logs one warning.
       await assert.rejects(
-        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        () => idx4.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
         (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
       );
-      assert.equal(idx3.stats(vsHome, "alpha")?.oversizedLine, true);
+      assert.equal(idx4.stats(vsHome, "alpha")?.oversizedLine, true);
       assert.equal(warnings.length, 1);
       assert.match(warnings[0], /alpha.*exceeds/i);
       // Repeat sweeps stay fail-closed without repeating the warning.
       await assert.rejects(
-        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
-        (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
-      );
-      await assert.rejects(
-        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        () => idx4.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
         (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
       );
       assert.equal(warnings.length, 1, "oversized line warning must fire once per Squad until rotation");
       // Rotation/truncation clears the fail-closed state.
       writeFileSync(logFile, JSON.stringify({ ts: d10, agent: "buddy-ask", lane: "feat", type: "needs-you", text: "After rotate?" }) + "\n");
-      const afterRot = await idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      const afterRot = await idx4.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
       assert.deepEqual(afterRot.map((x: any) => x.askerId), ["buddy-ask"]);
-      assert.equal(idx3.stats(vsHome, "alpha")?.oversizedLine, false);
+      assert.equal(idx4.stats(vsHome, "alpha")?.oversizedLine, false);
     } finally {
       console.warn = origWarn;
     }
@@ -4088,37 +4107,191 @@ test(
 );
 
 test(
-  "L2 (idea-3694): aged worker/retired/lead with unresolvable team stays unverified-snapshot and is never archived",
+  "idea-3697: long pendingLine counts toward open-ask index memory budget (alone and combined with needsYouBytes)",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const { createOpenAskIndex } = await import("../decisions.mjs");
+    const now = Date.parse("2026-12-20T00:00:00Z");
+    const d10 = new Date(now - 10 * 86_400_000).toISOString();
+    const teams = [{ id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "feat" }] }];
+    const agents = [
+      { id: "buddy-ask", title: "Ask Buddy", cwd: briefRoot, status: "idle", labels: { team: "alpha", lane: "feat", role: "brainstorm" } },
+    ];
+    const logDir = join(vsHome, "teams", "alpha");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, "log.jsonl");
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.join(" "));
+    try {
+      // 1. Single incomplete line > maxStateBytes (while <= maxLineBytes) fails closed with OPEN_ASK_STATE_OVERFLOW.
+      const idxSingle = createOpenAskIndex({ maxBytes: 400, maxLineBytes: 4096, maxStateBytes: 300 });
+      writeFileSync(logFile, `{"type":"metric","text":"${"p".repeat(500)}"}\n`);
+      await assert.rejects(
+        () => idxSingle.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(idxSingle.stats(vsHome, "alpha")?.overflowed, true);
+      assert.equal(idxSingle.stats(vsHome, "alpha")?.stateBytes, 0);
+      assert.equal(warnings.length, 1);
+
+      // 2. needsYouBytes < maxStateBytes and pendingLine < maxStateBytes, but sum > maxStateBytes -> fails closed.
+      warnings.length = 0;
+      const ask = JSON.stringify({ ts: d10, agent: "buddy-ask", lane: "feat", type: "needs-you", text: "x".repeat(120) }) + "\n";
+      const idxCombined = createOpenAskIndex({ maxBytes: 400, maxLineBytes: 4096, maxStateBytes: 320 });
+      writeFileSync(logFile, ask);
+      const ok = await idxCombined.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      assert.equal(ok.length, 1);
+      const before = idxCombined.stats(vsHome, "alpha")!;
+      assert.ok(before.stateBytes > 180 && before.stateBytes < 320, `expected ask within budget, got ${before.stateBytes}`);
+      const partialTail = `{"type":"metric","text":"${"q".repeat(190)}`;
+      writeFileSync(logFile, ask + partialTail + "r".repeat(300) + `"}` + "\n");
+      await assert.rejects(
+        () => idxCombined.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(idxCombined.stats(vsHome, "alpha")?.overflowed, true);
+      assert.equal(warnings.length, 1);
+      // Rotation clears overflow cleanly.
+      writeFileSync(logFile, ask);
+      const recovered = await idxCombined.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      assert.equal(recovered.length, 1);
+      assert.equal(idxCombined.stats(vsHome, "alpha")?.overflowed, false);
+    } finally {
+      console.warn = origWarn;
+    }
+  }),
+);
+
+test(
+  "L2 (idea-3694 / idea-3697): teamless aged worker/retired archive only after verifying no open ask across all known teams; fail closed on open ask or unreadable store",
   withEnv(async ({ vsHome, briefRoot }) => {
     const now = Date.parse("2026-12-20T00:00:00Z");
     const d40 = new Date(now - 40 * 86_400_000).toISOString();
+    const d10 = new Date(now - 10 * 86_400_000).toISOString();
     const unmappedCwd = join(vsHome, "orphan-cwd");
     mkdirSync(unmappedCwd, { recursive: true });
-    const agents = new Map<string, any>([
-      ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
-      ["aged-noteam", { id: "aged-noteam", title: "Aged No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
-      ["ret-noteam", { id: "ret-noteam", title: "Retired No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "former-lead" } }],
-      ["lead-noteam", { id: "lead-noteam", title: "Lead No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "lead" } }],
-    ]);
-    const h = harness(agents, { briefRoot });
-    try {
-      await h.onTurnEnded(agents.get("init-lead"));
-      const dry = await h.sweepDoneWorkersReport({ now });
-      assert.deepEqual(dry.archive, []);
-      assert.deepEqual(
-        dry.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
-        ["aged-noteam", "ret-noteam"],
-      );
-      assert.ok(dry.kept["not-worker"].some((a: any) => a.id === "lead-noteam"), "lead without team is protected as not-worker");
-      const applied = await h.sweepDoneWorkersReport({ apply: true, now });
-      assert.deepEqual(applied.archive, []);
-      assert.deepEqual(h.archivedIds, []);
-      assert.deepEqual(
-        applied.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
-        ["aged-noteam", "ret-noteam"],
-      );
-    } finally {
-      h.stop?.();
+
+    // 1. Clean case: all decision stores readable, no open questions -> aged worker & retired archive; lead stays protected.
+    {
+      const agents = new Map<string, any>([
+        ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+        ["aged-noteam", { id: "aged-noteam", title: "Aged No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+        ["ret-noteam", { id: "ret-noteam", title: "Retired No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "former-lead" } }],
+        ["lead-noteam", { id: "lead-noteam", title: "Lead No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "lead" } }],
+      ]);
+      const h = harness(agents, { briefRoot });
+      try {
+        await h.onTurnEnded(agents.get("init-lead"));
+        const dry = await h.sweepDoneWorkersReport({ now });
+        assert.deepEqual(dry.archive.map((a: any) => a.id).sort(), ["aged-noteam", "ret-noteam"]);
+        assert.ok(dry.kept["not-worker"].some((a: any) => a.id === "lead-noteam"), "lead without team is protected as not-worker");
+        const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+        assert.deepEqual(applied.archive.map((a: any) => a.id).sort(), ["aged-noteam", "ret-noteam"]);
+        assert.deepEqual(h.archivedIds.slice().sort(), ["aged-noteam", "ret-noteam"]);
+      } finally {
+        h.stop?.();
+      }
+    }
+
+    // 2. Open asks in registered Squad or unregistered on-disk teams/<orphan> protect teamless agents; clean teamless agent still archives.
+    {
+      const regDir = join(vsHome, "teams", "vibesquad");
+      const orphanDir = join(vsHome, "teams", "orphan-team");
+      mkdirSync(regDir, { recursive: true });
+      mkdirSync(orphanDir, { recursive: true });
+      writeFileSync(join(regDir, "log.jsonl"), JSON.stringify({ ts: d10, agent: "aged-ask-reg", lane: "vibesquad", type: "needs-you", text: "Open in registered?" }) + "\n");
+      writeFileSync(join(orphanDir, "log.jsonl"), JSON.stringify({ ts: d10, agent: "ret-ask-orphan", lane: "old", type: "needs-you", text: "Open in unregistered?" }) + "\n");
+      const agents = new Map<string, any>([
+        ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+        ["aged-ask-reg", { id: "aged-ask-reg", title: "Ask Reg", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+        ["ret-ask-orphan", { id: "ret-ask-orphan", title: "Ask Orphan", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "former-lead" } }],
+        ["aged-clean", { id: "aged-clean", title: "Clean", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+      ]);
+      const h = harness(agents, { briefRoot });
+      try {
+        await h.onTurnEnded(agents.get("init-lead"));
+        const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+        assert.deepEqual(applied.archive.map((a: any) => a.id), ["aged-clean"]);
+        assert.deepEqual(h.archivedIds, ["aged-clean"]);
+        assert.deepEqual(
+          applied.kept["needs-attention"].map((a: any) => a.id).sort(),
+          ["aged-ask-reg", "ret-ask-orphan"],
+        );
+      } finally {
+        h.stop?.();
+      }
+      rmSync(orphanDir, { recursive: true, force: true });
+      rmSync(regDir, { recursive: true, force: true });
+    }
+
+    // 3. Corrupt decision-owners.json in an on-disk team dir fails closed (kept as unverified-snapshot).
+    {
+      const badDir = join(vsHome, "teams", "bad-owners");
+      mkdirSync(badDir, { recursive: true });
+      writeFileSync(join(badDir, "decision-owners.json"), "{not-json");
+      const agents = new Map<string, any>([
+        ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+        ["aged-noteam", { id: "aged-noteam", title: "Aged", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+        ["ret-noteam", { id: "ret-noteam", title: "Retired", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "former-lead" } }],
+      ]);
+      const h = harness(agents, { briefRoot });
+      try {
+        await h.onTurnEnded(agents.get("init-lead"));
+        const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+        assert.deepEqual(applied.archive, []);
+        assert.deepEqual(h.archivedIds, []);
+        assert.deepEqual(applied.kept["unverified-snapshot"].map((a: any) => a.id).sort(), ["aged-noteam", "ret-noteam"]);
+      } finally {
+        h.stop?.();
+      }
+      rmSync(badDir, { recursive: true, force: true });
+    }
+
+    // 4. Symlink inside teams/ fails closed (cannot rule out team store behind symlink).
+    {
+      const targetDir = join(vsHome, "external-team");
+      mkdirSync(targetDir, { recursive: true });
+      const teamsDir = join(vsHome, "teams");
+      mkdirSync(teamsDir, { recursive: true });
+      const linkPath = join(teamsDir, "linked-team");
+      symlinkSync(targetDir, linkPath, "dir");
+      const agents = new Map<string, any>([
+        ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+        ["aged-noteam", { id: "aged-noteam", title: "Aged", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+      ]);
+      const h = harness(agents, { briefRoot });
+      try {
+        await h.onTurnEnded(agents.get("init-lead"));
+        const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+        assert.deepEqual(applied.archive, []);
+        assert.deepEqual(applied.kept["unverified-snapshot"].map((a: any) => a.id), ["aged-noteam"]);
+      } finally {
+        h.stop?.();
+        rmSync(linkPath, { force: true });
+        rmSync(targetDir, { recursive: true, force: true });
+      }
+    }
+
+    // 5. Corrupt teams.json fails closed (kept as unverified-snapshot).
+    {
+      const teamsFile = join(vsHome, "teams.json");
+      const origTeams = readFileSync(teamsFile, "utf8");
+      writeFileSync(teamsFile, "{broken");
+      const agents = new Map<string, any>([
+        ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+        ["aged-noteam", { id: "aged-noteam", title: "Aged", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+      ]);
+      const h = harness(agents, { briefRoot });
+      try {
+        await h.onTurnEnded(agents.get("init-lead"));
+        const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+        assert.deepEqual(applied.archive, []);
+        assert.deepEqual(applied.kept["unverified-snapshot"].map((a: any) => a.id), ["aged-noteam"]);
+      } finally {
+        writeFileSync(teamsFile, origTeams);
+        h.stop?.();
+      }
     }
   }),
 );
