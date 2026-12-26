@@ -18,6 +18,30 @@ import { relayHostFor, relayPinFor, RelayPinMismatchError, sameRelayKey, saveRel
 
 /** Path prefixes that exist only on the PC: the relay forwards exactly these (server/relay-tunnel.mjs RELAY_ALLOWED_ROOTS). */
 export const RELAYED_PREFIXES = ["/api/", "/__vibesquad/"];
+const TRY_FRAME_PATH_RE = /^\/(?:__vibesquad\/)?try-frame(?:\/|$)/i;
+
+/**
+ * True when `input` targets a same-origin try-frame URL (carrying a preview token in its path).
+ * These URLs must never fall back to native fetch/EventSource on the relay origin.
+ */
+export function isTryFrameUrl(input: string | URL, base: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(String(input), base);
+  } catch {
+    return false;
+  }
+  const own = new URL(base);
+  if (u.origin !== own.origin) return false;
+  const rawPath = u.pathname.replace(/\/+/g, "/");
+  let decodedPath = rawPath;
+  try {
+    decodedPath = decodeURIComponent(u.pathname).replace(/\/+/g, "/");
+  } catch {
+    // Keep raw pathname when percent-encoding is malformed.
+  }
+  return TRY_FRAME_PATH_RE.test(rawPath) || TRY_FRAME_PATH_RE.test(decodedPath);
+}
 
 /**
  * The path + query to send through the relay for `input`, or null when the request is not ours to relay (cross-origin,
@@ -604,7 +628,11 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
 
   const relayFetch = async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const url = typeof input === "string" || input instanceof URL ? String(input) : (input as Request).url;
+    const isTryFrame = isTryFrameUrl(url, win.location.href);
     const path = relayPathFor(url, win.location.href);
+    if (isTryFrame && (ended || !path)) {
+      throw netError(ended ? "session ended" : "try-frame URL blocked");
+    }
     if (!path || ended) return nativeFetch.call(win, input as RequestInfo, init);
     // Normalize through Request so FormData / URLSearchParams / Blob bodies get their content-type, as native fetch does.
     // The EFFECTIVE method decides whether the Request's body is copied: fetch(new Request(u, { method: "POST", body }),
@@ -737,7 +765,11 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
 
   // What the app constructs as `new EventSource(url)`: a relayed source for our paths, the real one for anything else.
   function ShimEventSource(url: string | URL, init?: EventSourceInit): EventSource {
+    const isTryFrame = isTryFrameUrl(url, win.location.href);
     const path = relayPathFor(url, win.location.href);
+    if (isTryFrame && (ended || !path)) {
+      throw netError(ended ? "session ended" : "try-frame URL blocked");
+    }
     if (!path || ended) {
       if (!NativeEventSource) throw new TypeError("EventSource is not available");
       return new NativeEventSource(url, init);

@@ -398,3 +398,131 @@ test("try-place installs IDB shim when opaque origin (Chromium sandbox where ind
   assert.equal(db.name, "/userfs");
   for (const id of timers) clearTimeout(id);
 });
+
+test("L1: op:unload and duplicate op:load immediately revoke save gate and clear activeSaveToken before parent onLoad", async () => {
+  const store = makeMemoryStore();
+  await store.put("proj-l1", {
+    updatedAt: 1,
+    kv: { progress: "stage-3" },
+    files: {},
+  });
+  const win = makeFakeWindow();
+  const compareWin = makeFakeWindow();
+  let allowed = true;
+  let loaded = false;
+  let epoch = 1;
+  let unloadCount = 0;
+  let clock = 10_000;
+
+  const handler = createTrySaveHandler({
+    projectId: "proj-l1",
+    store,
+    getMainWindow: () => win,
+    getCompareWindow: () => compareWin,
+    isSaveAllowed: () => allowed,
+    requireSaveToken: true,
+    claimLoadSlot: () => {
+      if (!allowed) return false;
+      if (loaded) {
+        allowed = false;
+        unloadCount += 1;
+        return false;
+      }
+      loaded = true;
+      return true;
+    },
+    getSaveEpoch: () => epoch,
+    onWindowUnload: () => {
+      allowed = false;
+      unloadCount += 1;
+    },
+    now: () => clock,
+  });
+
+  // 1. Initial load succeeds and issues a saveToken.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const token1 = win.sent.at(-1).msg.saveToken;
+  assert.ok(token1);
+
+  // 2. Spoofed unload with wrong token is ignored on a hydrated relay mount.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "unload", saveToken: "wrong" } }), "dropped");
+  assert.equal(allowed, true);
+  assert.equal(unloadCount, 0);
+
+  // 3. Legitimate unload (e.g. pagehide on self-navigation) immediately closes the gate & invalidates token1.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "unload", saveToken: token1 } }), "dropped");
+  assert.equal(allowed, false);
+  assert.equal(unloadCount, 1);
+
+  // 4. In the gap before parent onLoad fires, neither load nor put succeeds.
+  const sentAfterUnload = win.sent.length;
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "put", saveToken: token1, kv: { hacked: "1" } } }), "dropped");
+  assert.equal(win.sent.length, sentAfterUnload);
+  assert.equal(store.data.get("proj-l1").kv.hacked, undefined);
+
+  // 5. Simulate a new mount where pagehide/unload was bypassed: duplicate op:load immediately revokes saves.
+  allowed = true;
+  epoch += 1;
+  // Note: `loaded` is still true -> duplicate load on the same mount is dropped and triggers revocation.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(allowed, false);
+  assert.equal(unloadCount, 2);
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "put", saveToken: token1, kv: { hacked: "2" } } }), "dropped");
+  assert.equal(store.data.get("proj-l1").kv.hacked, undefined);
+
+  // 6. Mid-flight load whose epoch changes before store.get resolves is dropped.
+  let releaseSlowGet;
+  const slowStore = {
+    get: async (k) => {
+      await new Promise((resolve) => { releaseSlowGet = resolve; });
+      return store.get(k);
+    },
+    put: (k, v) => store.put(k, v),
+    delete: (k) => store.delete(k),
+  };
+  let slowAllowed = true;
+  let slowEpoch = 1;
+  const slowHandler = createTrySaveHandler({
+    projectId: "proj-l1",
+    store: slowStore,
+    getMainWindow: () => win,
+    isSaveAllowed: () => slowAllowed,
+    getSaveEpoch: () => slowEpoch,
+    requireSaveToken: true,
+  });
+  const sentBeforeSlow = win.sent.length;
+  const slowLoad = slowHandler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } });
+  slowEpoch = 2;
+  releaseSlowGet();
+  assert.equal(await slowLoad, "dropped");
+  assert.equal(win.sent.length, sentBeforeSlow);
+});
+
+test("L1: compare window unload notifies callback without revoking main window saves", async () => {
+  const store = makeMemoryStore();
+  const mainWin = makeFakeWindow();
+  const compareWin = makeFakeWindow();
+  const unloadedSources = [];
+  let clock = 20_000;
+  const handler = createTrySaveHandler({
+    projectId: "proj-cmp",
+    store,
+    getMainWindow: () => mainWin,
+    getCompareWindow: () => compareWin,
+    requireSaveToken: true,
+    onWindowUnload: (src) => unloadedSources.push(src),
+    now: () => clock,
+  });
+
+  assert.equal(await handler.handleMessage({ source: mainWin, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const mainToken = mainWin.sent.at(-1).msg.saveToken;
+  assert.equal(await handler.handleMessage({ source: compareWin, data: { vsTrySave: 1, op: "unload" } }), "dropped");
+  assert.deepEqual(unloadedSources, [compareWin]);
+
+  clock += 1000;
+  assert.equal(await handler.handleMessage({ source: mainWin, data: { vsTrySave: 1, op: "put", saveToken: mainToken, kv: { ok: "1" } } }), "saved");
+  assert.equal(store.data.get("proj-cmp").kv.ok, "1");
+});

@@ -32,10 +32,18 @@ const MAX_TIMER_MS = 0x7fffffff;
 const PLAY_SETTLE_MS = 250;
 
 // Per-window save gate for relay sandbox iframes: immediately blocks save reads/writes on teardown,
-// build switch, or self-navigation/reload, and requires a per-mount saveToken on relay writes so
-// trailing messages from an unloading build can never land in the next build's save slot.
+// build switch, pagehide/unload, duplicate load request, or self-navigation/reload, and requires a
+// per-mount saveToken on relay writes so trailing messages or a reloading document can never read or
+// write saves in the gap before the parent's load handler fires.
+interface RelaySaveWindowState {
+  allowed: boolean;
+  epoch: number;
+  loaded: boolean;
+  onSelfReload: (() => void) | null;
+}
+
 const relayManagedWindows = new WeakSet<object>();
-const relaySaveAllowed = new WeakMap<object, boolean>();
+const relaySaveStates = new WeakMap<object, RelaySaveWindowState>();
 
 function isRelaySaveWindow(source: unknown): boolean {
   return Boolean(source && typeof source === "object" && relayManagedWindows.has(source));
@@ -44,13 +52,65 @@ function isRelaySaveWindow(source: unknown): boolean {
 function isRelaySaveWindowAllowed(source: unknown): boolean {
   if (!source || typeof source !== "object") return true;
   if (!relayManagedWindows.has(source)) return true;
-  return relaySaveAllowed.get(source) === true;
+  return relaySaveStates.get(source)?.allowed === true;
 }
 
-function setRelaySaveWindowState(win: Window | null | undefined, allowed: boolean): void {
+function getRelaySaveEpoch(source: unknown): number | null {
+  if (!source || typeof source !== "object") return null;
+  if (!relayManagedWindows.has(source)) return null;
+  return relaySaveStates.get(source)?.epoch ?? null;
+}
+
+function authorizeRelaySaveWindow(win: Window | null | undefined, onSelfReload: () => void): void {
   if (!win || typeof win !== "object") return;
   relayManagedWindows.add(win);
-  relaySaveAllowed.set(win, allowed);
+  const prev = relaySaveStates.get(win);
+  relaySaveStates.set(win, {
+    allowed: true,
+    epoch: (prev?.epoch ?? 0) + 1,
+    loaded: false,
+    onSelfReload,
+  });
+}
+
+function revokeRelaySaveWindow(win: Window | null | undefined): void {
+  if (!win || typeof win !== "object") return;
+  relayManagedWindows.add(win);
+  const prev = relaySaveStates.get(win);
+  relaySaveStates.set(win, {
+    allowed: false,
+    epoch: (prev?.epoch ?? 0) + 1,
+    loaded: prev?.loaded ?? false,
+    onSelfReload: null,
+  });
+}
+
+function revokeRelaySaveWindowAndNotify(source: unknown): void {
+  if (!source || typeof source !== "object") return;
+  if (!relayManagedWindows.has(source)) return;
+  const prev = relaySaveStates.get(source);
+  const notify = prev?.onSelfReload ?? null;
+  relaySaveStates.set(source, {
+    allowed: false,
+    epoch: (prev?.epoch ?? 0) + 1,
+    loaded: prev?.loaded ?? false,
+    onSelfReload: null,
+  });
+  notify?.();
+}
+
+function claimRelaySaveLoad(source: unknown): boolean {
+  if (!source || typeof source !== "object") return true;
+  if (!relayManagedWindows.has(source)) return true;
+  const state = relaySaveStates.get(source);
+  if (!state || !state.allowed) return false;
+  if (state.loaded) {
+    // A second load request on the same relay mount means the document reloaded itself (or is hostile).
+    revokeRelaySaveWindowAndNotify(source);
+    return false;
+  }
+  state.loaded = true;
+  return true;
 }
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
@@ -143,6 +203,9 @@ export function useTrySaveVault({
           getCompareWindow,
           isSaveAllowed: isRelaySaveWindowAllowed,
           requireSaveToken: isRelaySaveWindow,
+          claimLoadSlot: claimRelaySaveLoad,
+          getSaveEpoch: getRelaySaveEpoch,
+          onWindowUnload: revokeRelaySaveWindowAndNotify,
         })
       : null
   ), [normalizedProject, saveStore, getMainWindow, getCompareWindow]);
@@ -228,6 +291,9 @@ function RelayTrySandboxedFrame({
   const setFrameNode = useCallback((node: HTMLIFrameElement | null) => {
     localFrameRef.current = node;
     if (frameRef) frameRef.current = node;
+    if (node?.contentWindow && bridgeWindowRef.current !== node.contentWindow) {
+      revokeRelaySaveWindow(node.contentWindow);
+    }
   }, [frameRef]);
 
   const clearStallTimer = useCallback(() => {
@@ -263,11 +329,11 @@ function RelayTrySandboxedFrame({
       abortRef.current = null;
     }
     if (bridgeWindowRef.current) {
-      setRelaySaveWindowState(bridgeWindowRef.current, false);
+      revokeRelaySaveWindow(bridgeWindowRef.current);
       bridgeWindowRef.current = null;
     }
     if (localFrameRef.current?.contentWindow) {
-      setRelaySaveWindowState(localFrameRef.current.contentWindow, false);
+      revokeRelaySaveWindow(localFrameRef.current.contentWindow);
     }
     if (bridgeRef.current) {
       bridgeRef.current.destroy();
@@ -395,11 +461,17 @@ function RelayTrySandboxedFrame({
     }
 
     teardownBridge(false);
+    const runId = ++runIdRef.current;
     bridgeMountKeyRef.current = mountKey;
     bridgeWindowRef.current = iframe.contentWindow;
-    setRelaySaveWindowState(iframe.contentWindow, true);
+    authorizeRelaySaveWindow(iframe.contentWindow, () => {
+      if (runIdRef.current !== runId) return;
+      runIdRef.current += 1;
+      teardownBridge(true);
+      setStalled(false);
+      setPhaseNow("reloaded");
+    });
 
-    const runId = ++runIdRef.current;
     const abort = new AbortController();
     abortRef.current = abort;
     let sawBytes = false;
@@ -430,6 +502,9 @@ function RelayTrySandboxedFrame({
     const wrappedFetcher: TryRelayAssetFetcher = async (path, opts) => {
       if (abort.signal.aborted || runId !== runIdRef.current) {
         throw new DOMException("Aborted", "AbortError");
+      }
+      if (!isRelaySessionActive()) {
+        throw new TypeError("Failed to fetch (relay: session ended)");
       }
       let sizeConfirmAbort = false;
       const linked = new AbortController();
