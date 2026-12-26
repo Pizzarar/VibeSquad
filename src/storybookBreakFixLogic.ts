@@ -110,6 +110,9 @@ const CODE_REASON_BY_CHECK: Record<string, string> = {
   "#12": "Two sources disagree on this fact; a lane needs to reconcile which file is right.",
   "#13": "Scene flow and branching logic live in story scripts, so a lane needs to update them.",
   "#19": "This lore note spans multiple places or references an enemy not in the data, so a lane should fix it.",
+  "#20": "Two characters ask for the same item and quantity; adjust one quest or relation entry in a lane.",
+  "#21": "Multiple questlines share the same opener or step order; vary one chain in a lane.",
+  "#22": "This place or skill has no quest step yet (may be deliberate); add a quest step in a lane if needed.",
 };
 
 export function codeBreakReason(check: string | null | undefined, entity?: SbEntity | null): string {

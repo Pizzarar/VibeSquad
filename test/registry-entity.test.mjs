@@ -16,7 +16,7 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 test("default kind table: one file per kind, SB1 order, v1 + reserved", () => {
   const files = fs.readdirSync(DEFAULT_KINDS_DIR).filter((f) => f.endsWith(".mjs")).map((f) => f.slice(0, -4)).sort();
   assert.deepEqual(files, [...KIND_TABLE.ALL_KINDS].sort());
-  assert.deepEqual(Object.keys(reg.KINDS), ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step", "line", "voice_card", "lore", "faction", "art_slot", "npc", "flag", "dialogue", "dialogue-node"]);
+  assert.deepEqual(Object.keys(reg.KINDS), ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step", "line", "voice_card", "lore", "faction", "art_slot", "npc", "flag", "dialogue", "dialogue-node", "currency"]);
   assert.deepEqual([...reg.RESERVED_KINDS], ["dialogue_node", "dialogue_choice", "cutscene", "ability", "audio_cue", "map_graph"]);
   for (const d of KIND_TABLE.defs) {
     assert.ok(Object.isFrozen(d) && d.slots.length >= 1, d.kind);
@@ -43,7 +43,7 @@ test("extension: a dummy kind file added in the test only shows up in the table"
   assert.equal(ext.byKind.get("dummy_widget").lane, "test-lane");
   // the default table (and so Storybook) never sees it
   assert.equal(KIND_TABLE.ALL_KINDS.includes("dummy_widget"), false);
-  assert.equal(reg.ALL_KINDS.length, 25);
+  assert.equal(reg.ALL_KINDS.length, 26);
   const node = studioId("efi", "dialogue-node", "dlg.arrival#start");
   assert.ok(isStudioId(node, reg.ALL_KINDS));
   // validators bound to the extended table know the new kind and its required data

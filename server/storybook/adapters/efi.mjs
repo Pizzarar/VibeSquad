@@ -593,14 +593,35 @@ async function load(reader, sha) {
   const enemySpawnMap = buildEnemySpawnMap(locations);
   const relRivals = Object.fromEntries(Object.entries(relTraders).map(([k, v]) => [k, v.rivals ?? []]));
 
-  // traders
+  // traders & currencies (derived from trader stock rows)
+  const currencies = new Map();
   for (const [id, t] of Object.entries(traders)) {
     const L = linker();
     for (const r of relRivals[id] ?? []) L("rival", "trader", r);
-    for (const row of [...(t.static_stock ?? []), ...(Array.isArray(t.rotating_pool) ? t.rotating_pool : [])]) L("sells", "item", row?.item_id);
+    const start = tr.f.key(id) ?? 1;
+    const stockRows = [...(t.static_stock ?? []), ...(Array.isArray(t.rotating_pool) ? t.rotating_pool : [])];
+    for (const row of stockRows) {
+      L("sells", "item", row?.item_id);
+      const cid = typeof row?.currency === "string" ? row.currency.trim().toLowerCase() : "";
+      if (!cid) continue;
+      let rec = currencies.get(cid);
+      if (!rec) {
+        const re = new RegExp(`"currency"\\s*:\\s*"${cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`);
+        rec = { id: cid, line: tr.f.find(re, start - 1), traders: new Set(), uses: 0 };
+        currencies.set(cid, rec);
+      }
+      rec.traders.add(id);
+      rec.uses += 1;
+    }
     E({
       id, kind: "trader", display: t.display_name ?? titleCase(id), aliases: [id], source: src(P.traders, tr.f.key(id)), links: L.links,
       data: { description: t.description ?? "", level_0: !!t.level_0, sell_ratio: t.sell_ratio ?? null, rivals: relRivals[id] ?? [] },
+    });
+  }
+  for (const rec of [...currencies.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    E({
+      id: rec.id, kind: "currency", display: titleCase(rec.id), aliases: [rec.id], source: src(P.traders, rec.line),
+      data: { traders: [...rec.traders].sort(), uses: rec.uses },
     });
   }
   // squad
