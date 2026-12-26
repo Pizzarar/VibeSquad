@@ -137,7 +137,7 @@ export async function finishLeadSuccessor({ plan, lead, title, packet, successor
     type: "handoff",
     agent: title,
     lane: laneId,
-    text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=self), ${toMove.length} worker(s) re-parented.`.slice(0, 240),
+    text: `ord${ord} -> ord${ord + 1}: successor spawned (trigger=owner), ${toMove.length} worker(s) re-parented.`.slice(0, 240),
     refs: [packet?.path ?? packetPathFor(teamId, laneId)],
   }).catch(() => {});
 }
