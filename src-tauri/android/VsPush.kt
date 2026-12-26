@@ -34,6 +34,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.net.IDN
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -110,17 +111,19 @@ object VsPush {
     }
 
     /** Strict content-free ping check: accepts ONLY {"v":1,"type":"ping"} (int 1, string "ping", no other keys). */
-    fun parsePing(raw: String): Boolean = try {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
-        val obj = JSONObject(trimmed)
-        val v = obj.opt("v")
-        val type = obj.opt("type")
-        obj.length() == 2 &&
-            (v is Int && v == 1) &&
-            (type is String && type == "ping")
-    } catch (_: Exception) {
-        false
+    fun parsePing(raw: String): Boolean {
+        return try {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+            val obj = JSONObject(trimmed)
+            val v = obj.opt("v")
+            val type = obj.opt("type")
+            obj.length() == 2 &&
+                (v is Int && v == 1) &&
+                (type is String && type == "ping")
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** Parses the authenticated GET /__vibesquad/push/pending response. */
@@ -144,21 +147,24 @@ object VsPush {
         return out
     }
 
-    private fun parseHttpsOrigin(raw: String): String? = try {
-        val u = URL(raw)
-        if (u.protocol != "https" || u.host.isNullOrBlank()) return null
-        if (!u.userInfo.isNullOrEmpty() || u.query != null || u.ref != null) return null
-        val port = if (u.port == -1 || u.port == 443) 443 else u.port
-        "https://${u.host.lowercase()}:$port"
-    } catch (_: Exception) {
-        null
+    private fun parseHttpsOrigin(raw: String): String? {
+        return try {
+            val u = URL(raw)
+            if (u.protocol != "https" || u.host.isNullOrBlank()) return null
+            if (!u.userInfo.isNullOrEmpty() || u.query != null || u.ref != null) return null
+            val host = if (u.host.any { it.code > 0x7f }) IDN.toASCII(u.host) else u.host
+            val port = if (u.port == -1 || u.port == 443) 443 else u.port
+            "https://${host.lowercase()}:$port"
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isValidNtfyBase(raw: String): Boolean = parseHttpsOrigin(raw) != null
 
     /**
-     * Addendum B defense-in-depth: https:, matches configured ntfyBase origin, single `up*` topic segment
-     * (^/up[A-Za-z0-9_-]{1,126}$), no query or exact query `up=1`, no userinfo/fragment/percent-encoding/
+     * Addendum B defense-in-depth: https:, ASCII/punycode host matching configured ntfyBase origin, single `up*` topic
+     * segment (^/up[A-Za-z0-9_-]{1,126}$), no query or exact query `up=1`, no userinfo/fragment/percent-encoding/
      * whitespace/control chars/backslash, raw string strictly equals canonical form (incl. `?up=1`), length cap.
      */
     internal fun isValidEndpoint(raw: String, ntfyBase: String?): Boolean {
@@ -172,6 +178,7 @@ object VsPush {
             return false
         }
         if (u.protocol != "https" || u.host.isNullOrBlank()) return false
+        if (u.host.any { it.code > 0x7f }) return false
         if (!u.userInfo.isNullOrEmpty() || u.ref != null) return false
         val query = u.query
         if (query != null && query != "up=1") return false

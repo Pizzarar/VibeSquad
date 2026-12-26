@@ -58,7 +58,8 @@ Limits: no public ports, no new cloud accounts, no secrets/tokens/endpoints in g
      VS_NATIVE_PUSH="1"
      ```
    - Alternative: store `ntfy.baseUrl` and `ntfy.publishToken` in `~/.vibesquad/push-native.json` (file mode `0600`). Environment variables take precedence over the file.
-   - `VS_NTFY_URL` must use `https:` (except loopback for local tests).
+   - `VS_NTFY_URL` must be the bare origin (`https://<meshnet-ip-or-host>[:port]`, no path prefix — e.g. a sub-path like `/sub` is not supported because endpoints must sit at the root `/up…`). `http:` is accepted only for loopback local tests.
+   - `ntfyBase` is matched on origin; use ASCII/punycode hostnames in UnifiedPush endpoints (raw non-ASCII IDN hosts are rejected by both server and app).
    - Unset `VS_NTFY_URL` or `VS_NTFY_PUBLISH_TOKEN` = zero publishes (safe no-op).
    - Unset `VS_NATIVE_PUSH` (or set to anything other than `1`) = routes return `404 {"error":"NATIVE_PUSH_OFF"}` and zero publishes occur.
 
