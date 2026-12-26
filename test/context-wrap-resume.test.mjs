@@ -1,0 +1,597 @@
+// idea-2067 (vibesquad-solid/keeps-going): auto-resume workers that wrap up on VibeSquad's 150k context guard
+// and end their final message with `CONTINUE: <next step>`.
+// Temp homes, temp git repos, and fake runner only: never touches ~/.vibesquad, live runner, or port 4180.
+import "./setup/hermetic.mjs";
+import "./helpers/clean-env.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const tmpDirs = [];
+test.after(() => {
+  for (const d of tmpDirs) {
+    try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
+  }
+});
+const tmp = (prefix = "vs-2067-") => {
+  const d = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+};
+
+const VS_HOME = tmp("vs-2067-home-");
+const VS_ROOT = tmp("vs-2067-root-");
+process.env.VIBESQUAD_HOME = VS_HOME;
+process.env.VIBESQUAD_ROOT = VS_ROOT;
+process.env.VIBESQUAD_PROFILES_PATH = path.join(VS_HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ schemaVersion: 2, roles: {} }));
+
+// Real temp git repo + linked worktree in temp sanctuary.
+const REPO_PARENT = tmp("vs-2067-repo-");
+const MAIN_REPO = path.join(REPO_PARENT, "DemoRepo");
+mkdirSync(MAIN_REPO, { recursive: true });
+const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+git(["init", "-b", "master"], MAIN_REPO);
+git(["config", "user.name", "Test Bot"], MAIN_REPO);
+git(["config", "user.email", "test@example.com"], MAIN_REPO);
+writeFileSync(path.join(MAIN_REPO, "app.js"), "export const x = 1;\n");
+git(["add", "app.js"], MAIN_REPO);
+git(["commit", "-m", "initial commit"], MAIN_REPO);
+
+const WORKTREE_ROOT = path.join(VS_HOME, "worktrees", "DemoRepo");
+mkdirSync(WORKTREE_ROOT, { recursive: true });
+const LINKED_WT = path.join(WORKTREE_ROOT, "unit-2067-demo");
+git(["worktree", "add", "-b", "unit-2067-demo", LINKED_WT, "master"], MAIN_REPO);
+writeFileSync(path.join(LINKED_WT, "app.js"), "export const x = 2;\n");
+git(["add", "app.js"], LINKED_WT);
+git(["commit", "-m", "wip: step 1 done"], LINKED_WT);
+writeFileSync(path.join(LINKED_WT, "app.js"), "export const x = 3;\n// uncommitted step 2\n");
+
+function writeTeams(extra = {}, teamExtra = {}) {
+  const doc = {
+    ...extra,
+    teams: [
+      {
+        id: "vibesquad",
+        name: "VibeSquad",
+        paths: ["DemoRepo", "unit-2067-demo"],
+        lanes: [{ id: "bug-chaser", paths: ["DemoRepo", "unit-2067-demo"] }],
+        ...teamExtra,
+      },
+    ],
+  };
+  writeFileSync(path.join(VS_HOME, "teams.json"), JSON.stringify(doc));
+  writeFileSync(path.join(VS_ROOT, "teams.json"), JSON.stringify(doc));
+}
+writeTeams();
+
+const {
+  WORKER_WRAP_NUDGE,
+  parseContinueSignal,
+  hasWorkerContextMark,
+  isWorkerAutoResumeEnabled,
+  workerGuardMarksPath,
+  createWorkerContextGuard,
+} = await import("../server/worker-context-guard.mjs");
+const { createRunnerHookHost } = await import("../server/backend/runner-hooks.mjs");
+const {
+  RESPAWN_OF_LABEL,
+  RESPAWNED_AS_LABEL,
+  RESUME_MODE_LABEL,
+  RESUME_DEPTH_LABEL,
+  CONTEXT_RESUME_MAX_DEPTH,
+  unwrapOriginalPrompt,
+} = await import("../server/hooks/agent-duties.ts");
+const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
+
+function setGuardMarks(marksObj) {
+  writeFileSync(workerGuardMarksPath(VS_HOME), JSON.stringify(marksObj));
+}
+
+const ORIG_PROMPT = "Implement feature X in app.js, add unit tests, and run typecheck.";
+const HANDOFF_NOTE = "Done: updated app.js and committed wip.\nLeft: write unit tests.\nBranch: unit-2067-demo\nCONTINUE: write unit tests and run typecheck";
+
+function makeFakeBackend({
+  agents = [],
+  timelines = {},
+  failCreate = false,
+  failArchive = false,
+} = {}) {
+  const map = new Map();
+  const created = [];
+  const sent = [];
+  const archived = [];
+  const eventsOrder = [];
+  const listeners = new Set();
+  let seq = 1;
+
+  for (const a of agents) {
+    map.set(a.id, { ...a, labels: { ...(a.labels ?? {}) } });
+  }
+  const tlMap = new Map(Object.entries(timelines));
+
+  const backend = {
+    agents: map,
+    created,
+    sent,
+    archived,
+    eventsOrder,
+    subscribeEvents(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    emit(ev) {
+      for (const fn of listeners) fn(ev);
+    },
+    async getAgent(id) {
+      const a = map.get(id);
+      if (!a) throw new Error(`unknown agent ${id}`);
+      return { ...a, labels: { ...(a.labels ?? {}) } };
+    },
+    async listAgents(opts) {
+      const inc = opts?.filter?.includeArchived === true;
+      return [...map.values()]
+        .filter((a) => inc || !a.archivedAt)
+        .map((a) => ({ ...a, labels: { ...(a.labels ?? {}) } }));
+    },
+    async createAgent({ config = {}, prompt = "", labels = {}, env = {} } = {}) {
+      if (failCreate) throw new Error("runner capacity exhausted");
+      const id = `rn-succ-${seq++}`;
+      const rec = {
+        id,
+        title: config.title ?? `agent-${id}`,
+        provider: config.provider,
+        model: config.model,
+        modeId: config.modeId,
+        thinkingOptionId: config.thinkingOptionId,
+        featureValues: config.featureValues,
+        cwd: config.cwd,
+        status: "running",
+        labels: { ...labels },
+        env,
+        prompt,
+      };
+      map.set(id, rec);
+      created.push(rec);
+      eventsOrder.push(`create:${id}`);
+      return rec;
+    },
+    async updateAgent(id, { labels, name } = {}) {
+      const a = map.get(id);
+      if (!a) return;
+      if (labels) a.labels = { ...a.labels, ...labels };
+      if (name) a.title = name;
+    },
+    async archiveAgent(id) {
+      if (failArchive) throw new Error("archive failed");
+      const a = map.get(id);
+      if (a) a.archivedAt = new Date().toISOString();
+      archived.push(id);
+      eventsOrder.push(`archive:${id}`);
+    },
+    async cancelAgent() {},
+    async deleteHeartbeat() {},
+    async sendAgentPrompt(id, text, opts = {}) {
+      sent.push({ id, text, opts });
+      return { delivered: true };
+    },
+    async fetchAgentTimeline(id) {
+      const raw = tlMap.get(id) ?? [];
+      return { entries: raw };
+    },
+  };
+  return backend;
+}
+
+function mkTimeline(userPrompt, assistantText) {
+  return [
+    { seqStart: 1, item: { type: "user_message", text: userPrompt } },
+    { seqStart: 2, item: { type: "tool_call", name: "Bash", detail: { kind: "execute" } } },
+    { seqStart: 3, item: { type: "assistant_message", text: assistantText }, turnEnd: true },
+  ];
+}
+
+function makeWorker(id, patch = {}) {
+  const { labels: patchLabels, ...rest } = patch;
+  return {
+    id,
+    title: `Worker-${id}`,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    modeId: "bypassPermissions",
+    thinkingOptionId: "medium",
+    status: "idle",
+    cwd: LINKED_WT,
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      profile: "Implement",
+      stakes: "normal",
+      unit: "unit-2067-demo",
+      "vs.parent": "rn-lead",
+      ...(patchLabels ?? {}),
+    },
+    ...rest,
+  };
+}
+
+function makeLead(id = "rn-lead") {
+  return {
+    id,
+    title: "Bug Lead",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "idle",
+    cwd: MAIN_REPO,
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" },
+  };
+}
+
+// ---- 1. Pure helpers: CONTINUE parser, unwrapOriginalPrompt, nudge wording, off-switch ----
+
+test("2067-1: parseContinueSignal matches only exact line-start CONTINUE: on the last non-empty line", () => {
+  assert.match(WORKER_WRAP_NUDGE, /CONTINUE: <next step>/);
+  assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests"), "finish tests");
+  assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests\n\n  \n"), "finish tests");
+  assert.equal(parseContinueSignal("CONTINUE: mid-text\nActually all done."), null);
+  assert.equal(parseContinueSignal("  CONTINUE: indented"), null);
+  assert.equal(parseContinueSignal("- CONTINUE: bulleted"), null);
+  assert.equal(parseContinueSignal("**CONTINUE:** bold"), null);
+  assert.equal(parseContinueSignal("continue: lowercase"), null);
+  assert.equal(parseContinueSignal("CONTINUE:   "), null);
+  assert.equal(parseContinueSignal("PASS: all done"), null);
+  assert.equal(parseContinueSignal(""), null);
+});
+
+test("2067-2: unwrapOriginalPrompt strips nested resume briefs cleanly across chained resumes", () => {
+  const wrapped1 = `[CONTEXT-LIMIT RESUME from rn-w1 (claude)]\n...\n## Previous worker's last message\nhi\n\n## Original task prompt\n${ORIG_PROMPT}`;
+  const wrapped2 = `[CONTEXT-LIMIT RESUME from rn-w2 (claude)]\n...\n## Original task prompt\n${wrapped1}`;
+  assert.equal(unwrapOriginalPrompt(ORIG_PROMPT), ORIG_PROMPT);
+  assert.equal(unwrapOriginalPrompt(wrapped1), ORIG_PROMPT);
+  assert.equal(unwrapOriginalPrompt(wrapped2), ORIG_PROMPT);
+});
+
+test("2067-3: teams.json workerAutoResume defaults on; top-level and team-level overrides work", async () => {
+  const w = makeWorker("rn-cfg");
+  writeTeams();
+  assert.equal(isWorkerAutoResumeEnabled(w, VS_ROOT), true);
+
+  writeTeams({ workerAutoResume: false });
+  assert.equal(isWorkerAutoResumeEnabled(w, VS_ROOT), false);
+
+  // Team overrides top-level
+  writeTeams({ workerAutoResume: false }, { workerAutoResume: true });
+  assert.equal(isWorkerAutoResumeEnabled(w, VS_ROOT), true);
+
+  writeTeams({ workerAutoResume: true }, { workerAutoResume: false });
+  assert.equal(isWorkerAutoResumeEnabled(w, VS_ROOT), false);
+
+  // Guard soft-limit ping reflects off-switch vs on-switch
+  const sent = [];
+  const lead = makeLead();
+  const guard = createWorkerContextGuard({
+    rootDir: VS_ROOT,
+    baseHome: VS_HOME,
+    sendMessage: async (id, text) => { sent.push({ id, text }); return { delivered: true }; },
+    listAgents: async () => [lead, w],
+    getAgent: async (id) => (id === lead.id ? lead : w),
+    currentWorker: async () => ({ status: "running" }),
+  });
+  setGuardMarks({});
+  await guard.evaluateWorker({ ...w, status: "running" }, { usedTokens: 155_000 });
+  const leadPingOff = sent.find((s) => s.id === lead.id);
+  assert.match(leadPingOff.text, /spawn a fresh worker from its final note/);
+
+  writeTeams(); // back to default on
+  const w2 = makeWorker("rn-cfg-on");
+  sent.length = 0;
+  await guard.evaluateWorker({ ...w2, status: "running" }, { usedTokens: 155_000 });
+  const leadPingOn = sent.find((s) => s.id === lead.id);
+  assert.match(leadPingOn.text, /VS will continue the work itself if it ends with CONTINUE:/);
+  assert.equal(hasWorkerContextMark("rn-cfg-on", VS_HOME), true);
+  assert.equal(hasWorkerContextMark("rn-never-marked", VS_HOME), false);
+});
+
+// ---- 2. Success, archive-before-spawn, same settings, chained no-nesting, watch retarget ----
+
+test("2067-4: success — archives old worker before spawning successor with same config/labels, retargets watch, pings lead, chains without nesting", async () => {
+  writeTeams();
+  const w1 = makeWorker("rn-w1");
+  const lead = makeLead();
+  setGuardMarks({ "rn-w1": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w1],
+    timelines: { "rn-w1": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  addWatch({ owner: lead.id, team: "vibesquad", lane: "bug-chaser", items: [{ kind: "agent", ref: "rn-w1" }] }, { home: VS_HOME });
+
+  const host = await createRunnerHookHost(backend, { startWatcher: true });
+  try {
+    await host.emit("agent.turn_ended", { agent: w1, turnId: "t1", outcome: { kind: "completed" } });
+
+    assert.equal(backend.created.length, 1, "exactly one successor spawned");
+    const s1 = backend.created[0];
+    // Old worker archived BEFORE successor created
+    const archIdx = backend.eventsOrder.indexOf("archive:rn-w1");
+    const createIdx = backend.eventsOrder.indexOf(`create:${s1.id}`);
+    assert.ok(archIdx >= 0 && createIdx > archIdx, `old worker must archive before spawn (${backend.eventsOrder.join(" -> ")})`);
+
+    // Same worktree, profile, provider, model, stakes, labels + respawn links
+    assert.equal(s1.cwd, LINKED_WT);
+    assert.equal(s1.provider, "claude");
+    assert.equal(s1.model, "claude-opus-5-5");
+    assert.equal(s1.modeId, "bypassPermissions");
+    assert.equal(s1.thinkingOptionId, "medium");
+    assert.equal(s1.labels.profile, "Implement");
+    assert.equal(s1.labels.stakes, "normal");
+    assert.equal(s1.labels.unit, "unit-2067-demo");
+    assert.equal(s1.labels[RESPAWN_OF_LABEL], "rn-w1");
+    assert.equal(s1.labels[RESUME_MODE_LABEL], "context");
+    assert.equal(s1.labels[RESUME_DEPTH_LABEL], "1");
+    assert.equal(backend.agents.get("rn-w1").labels[RESPAWNED_AS_LABEL], s1.id);
+
+    // Brief contains original task, git state, and full final note
+    assert.match(s1.prompt, /\[CONTEXT-LIMIT RESUME from rn-w1/);
+    assert.match(s1.prompt, /wip: step 1 done/);
+    assert.match(s1.prompt, /write unit tests and run typecheck/);
+    assert.match(s1.prompt, /## Original task prompt\nImplement feature X in app\.js/);
+
+    // Watch retargeted from rn-w1 to s1.id
+    const watches = listWatches({ home: VS_HOME, owner: lead.id });
+    assert.ok(watches.some((ws) => ws.items.some((it) => it.kind === "agent" && it.ref === s1.id)), "watch retargeted to successor");
+
+    // Lead received one short line with successor id
+    const leadPings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(leadPings.length, 1);
+    assert.ok(leadPings[0].text.includes(s1.id), `lead ping includes successor id: ${leadPings[0].text}`);
+
+    // Chained resume (s1 -> s2): original prompt must NOT nest inside itself
+    s1.status = "idle";
+    setGuardMarks({ "rn-w1": { soft: new Date().toISOString() }, [s1.id]: { hard: new Date().toISOString() } });
+    backend.fetchAgentTimeline = async (id) => ({
+      entries: id === s1.id ? mkTimeline(s1.prompt, "Done: wrote tests.\nCONTINUE: run typecheck") : [],
+    });
+    await host.emit("agent.turn_ended", { agent: s1, turnId: "t2", outcome: { kind: "completed" } });
+
+    assert.equal(backend.created.length, 2, "chained successor spawned on hard mark");
+    const s2 = backend.created[1];
+    assert.equal(s2.labels[RESUME_DEPTH_LABEL], "2");
+    assert.equal(s2.labels[RESPAWN_OF_LABEL], s1.id);
+    const origSections = s2.prompt.split("## Original task prompt").length - 1;
+    assert.equal(origSections, 1, "original prompt header appears exactly once (no nesting)");
+    assert.ok(!s2.prompt.includes("[CONTEXT-LIMIT RESUME from rn-w1"), "old resume wrapper stripped from original prompt");
+  } finally {
+    host.dispose();
+  }
+});
+
+// ---- 3. Negative signal cases: no CONTINUE, middle CONTINUE, no guard mark ----
+
+test("2067-5: no CONTINUE line, CONTINUE in middle of text, and no guard mark never resume", async () => {
+  writeTeams();
+  const cases = [
+    { id: "rn-nocont", mark: true, text: "All tests pass.\nPASS: done" },
+    { id: "rn-midcont", mark: true, text: "CONTINUE: step 2\nNever mind, I finished it.\nPASS: done" },
+    { id: "rn-nomark", mark: false, text: HANDOFF_NOTE },
+  ];
+  for (const c of cases) {
+    const w = makeWorker(c.id);
+    const lead = makeLead();
+    setGuardMarks(c.mark ? { [c.id]: { soft: new Date().toISOString() } } : {});
+    const backend = makeFakeBackend({
+      agents: [lead, w],
+      timelines: { [c.id]: mkTimeline(ORIG_PROMPT, c.text) },
+    });
+    const host = await createRunnerHookHost(backend, { startWatcher: false });
+    try {
+      await host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+      assert.equal(backend.created.length, 0, `${c.id} must not spawn successor`);
+      assert.equal(backend.sent.filter((m) => m.id === lead.id).length, 0, `${c.id} must not send fallback lead ping`);
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+// ---- 4. Exactly once: replay, restart between spawn & archive, two racing events ----
+
+test("2067-6: replayed event (same host and fresh host after restart) spawns at most once", async () => {
+  writeTeams();
+  const w = makeWorker("rn-replay");
+  const lead = makeLead();
+  setGuardMarks({ "rn-replay": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-replay": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host1 = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host1.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    await host1.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 1);
+  } finally {
+    host1.dispose();
+  }
+  // Simulate server restart: new hook host, same runner state, replayed turn_ended
+  const host2 = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host2.emit("agent.turn_ended", { agent: backend.agents.get("rn-replay"), turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 1, "replayed event after restart must not spawn a second successor");
+  } finally {
+    host2.dispose();
+  }
+});
+
+test("2067-7: restart between spawn and archive finds existing successor and does not spawn a second one", async () => {
+  writeTeams();
+  const w = makeWorker("rn-halfway"); // NOT archived, NO respawnedAs label
+  const existingSucc = makeWorker("rn-existing-succ", {
+    status: "running",
+    labels: { [RESPAWN_OF_LABEL]: "rn-halfway", [RESUME_MODE_LABEL]: "context", [RESUME_DEPTH_LABEL]: "1" },
+  });
+  const lead = makeLead();
+  setGuardMarks({ "rn-halfway": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w, existingSucc],
+    timelines: { "rn-halfway": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0, "must not spawn duplicate when successor already exists");
+    assert.equal(backend.agents.get("rn-halfway").labels[RESPAWNED_AS_LABEL], "rn-existing-succ", "repairs respawnedAs link");
+    assert.ok(backend.archived.includes("rn-halfway"), "finishes archiving superseded worker");
+  } finally {
+    host.dispose();
+  }
+});
+
+test("2067-8: two racing turn_ended events spawn at most one successor", async () => {
+  writeTeams();
+  const w = makeWorker("rn-race");
+  const lead = makeLead();
+  setGuardMarks({ "rn-race": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-race": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await Promise.all([
+      host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } }),
+      host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } }),
+    ]);
+    assert.equal(backend.created.length, 1, "racing events must spawn exactly one successor");
+  } finally {
+    host.dispose();
+  }
+});
+
+// ---- 5. Lifetime cap of 3 successors ----
+
+test("2067-9: lifetime cap of 3 successors — 4th wrap-up does not spawn and pings lead with reason", async () => {
+  writeTeams();
+  const w = makeWorker("rn-cap3", {
+    labels: { [RESPAWN_OF_LABEL]: "rn-cap2", [RESUME_DEPTH_LABEL]: String(CONTEXT_RESUME_MAX_DEPTH) },
+  });
+  const lead = makeLead();
+  setGuardMarks({ "rn-cap3": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-cap3": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t4", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0, "must not exceed cap of 3 successors");
+    const pings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /resume-cap\(3\/3\).*spawn a fresh worker from its final note/);
+  } finally {
+    host.dispose();
+  }
+});
+
+// ---- 6. Every "never" case ----
+
+test("2067-10: never resumes leads, Buddies, digest workers, reviewers, conference seats, cancelled, archived, main checkout, or busy worktree", async () => {
+  writeTeams();
+  const lead = makeLead();
+
+  const cases = [
+    { name: "lead", agent: makeWorker("rn-n-lead", { labels: { role: "lead" } }), expectLeadFallback: false },
+    { name: "buddy", agent: makeWorker("rn-n-buddy", { labels: { role: "brainstorm" } }), expectLeadFallback: false },
+    { name: "digest", agent: makeWorker("rn-n-digest", { labels: { role: "digest", digestFor: "rn-other" } }), expectLeadFallback: false },
+    { name: "reviewer", agent: makeWorker("rn-n-rev", { title: "Review - Gemini", labels: { profile: "Review - Gemini" } }), expectLeadFallback: true, reasonRe: /reviewer/ },
+    { name: "mock-seat", agent: makeWorker("rn-n-seat", { labels: { mockSeat: "1" } }), expectLeadFallback: false },
+    { name: "conference-guest", agent: makeWorker("rn-n-guest", { labels: { role: "guest" } }), expectLeadFallback: false },
+    { name: "conference-label", agent: makeWorker("rn-n-conf", { labels: { conferenceRoom: "room-1" } }), expectLeadFallback: false },
+    { name: "cancelled", agent: makeWorker("rn-n-cancel"), outcome: { kind: "cancelled" }, expectLeadFallback: false },
+    { name: "archived", agent: makeWorker("rn-n-arch", { archivedAt: new Date().toISOString() }), expectLeadFallback: false },
+    { name: "main-checkout", agent: makeWorker("rn-n-main", { cwd: MAIN_REPO }), expectLeadFallback: true, reasonRe: /main-checkout/ },
+    {
+      name: "busy-worktree",
+      agent: makeWorker("rn-n-busywt"),
+      extraAgents: [makeWorker("rn-manual-repl", { status: "running", cwd: LINKED_WT })],
+      expectLeadFallback: true,
+      reasonRe: /worktree-busy\(rn-manual-repl\)/,
+    },
+  ];
+
+  for (const c of cases) {
+    setGuardMarks({ [c.agent.id]: { soft: new Date().toISOString() } });
+    const backend = makeFakeBackend({
+      agents: [lead, c.agent, ...(c.extraAgents ?? [])],
+      timelines: { [c.agent.id]: mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    });
+    const host = await createRunnerHookHost(backend, { startWatcher: false });
+    try {
+      await host.emit("agent.turn_ended", {
+        agent: c.agent,
+        turnId: "t1",
+        outcome: c.outcome ?? { kind: "completed" },
+      });
+      assert.equal(backend.created.length, 0, `case ${c.name}: must never spawn successor`);
+      const pings = backend.sent.filter((m) => m.id === lead.id);
+      if (c.expectLeadFallback) {
+        assert.equal(pings.length, 1, `case ${c.name}: lead must receive fallback ping`);
+        assert.match(pings[0].text, c.reasonRe, `case ${c.name}: ping includes reason`);
+        assert.match(pings[0].text, /spawn a fresh worker from its final note/);
+      } else {
+        assert.equal(pings.length, 0, `case ${c.name}: no fallback lead ping`);
+      }
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+// ---- 7. Off switch & spawn failure fallback ----
+
+test("2067-11: teams.json workerAutoResume: false turns off auto-resume and falls back to lead ping", async () => {
+  writeTeams({ workerAutoResume: false });
+  const w = makeWorker("rn-off");
+  const lead = makeLead();
+  setGuardMarks({ "rn-off": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-off": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0);
+    const pings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /disabled.*spawn a fresh worker from its final note/);
+  } finally {
+    host.dispose();
+    writeTeams();
+  }
+});
+
+test("2067-12: spawn failure falls back to lead ping with reason", async () => {
+  writeTeams();
+  const w = makeWorker("rn-failspawn");
+  const lead = makeLead();
+  setGuardMarks({ "rn-failspawn": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-failspawn": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failCreate: true,
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0);
+    const pings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /spawn-failed\(runner capacity exhausted\).*spawn a fresh worker from its final note/);
+  } finally {
+    host.dispose();
+  }
+});
