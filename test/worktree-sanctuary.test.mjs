@@ -15,6 +15,7 @@ import {
   archiveWorktree,
   restoreArchivedWorktree,
   cleanupProjectsFolder,
+  cloneNodeModulesTree,
   createManagedWorktree,
   defaultGit,
   detachDependencyLinks,
@@ -263,7 +264,7 @@ test("idea-2608: npm create and archive restore warn on sync failure and still l
     },
   };
   const wt = createManagedWorktree(repo, "unit-npm", opts);
-  assert.equal(wt.nodeModules, "linked");
+  assert.equal(wt.nodeModules, "hardlinked");
   writeFileSync(join(wt.path, "notes.txt"), "wip");
   const archive = archiveWorktree(repo, wt.path, { branch: wt.branch, ledgerRoot: sanctuary });
   assert.ok(archive.removed, JSON.stringify(archive));
@@ -275,7 +276,7 @@ test("idea-2608: npm create and archive restore warn on sync failure and still l
 
   writeFileSync(join(repo, "node_modules/.package-lock.json"), lock);
   const next = createManagedWorktree(repo, "unit-npm-current", opts);
-  assert.equal(next.nodeModules, "linked");
+  assert.equal(next.nodeModules, "hardlinked");
   assert.equal(calls.length, 2, "matching installed lock skips ensureDeps");
 });
 
@@ -316,12 +317,12 @@ test("idea-2608: an old branch and its archive cannot downgrade shared dependenc
     },
   };
   const fresh = createManagedWorktree(repo, "unit-fresh", opts);
-  assert.equal(fresh.nodeModules, "linked");
+  assert.equal(fresh.nodeModules, "hardlinked");
   assert.deepEqual(calls, [fresh.path]);
   assert.equal(readFileSync(join(repo, "package-lock.json"), "utf8"), lock("1"));
 
   const old = createManagedWorktree(repo, "unit-old", opts);
-  assert.equal(old.nodeModules, "linked");
+  assert.equal(old.nodeModules, "hardlinked");
   assert.deepEqual(calls, [fresh.path]);
   assert.match(warnings[0], /unit-old.*differs from the default branch \(origin\/master\) and shared node_modules/);
   assert.equal(readFileSync(join(old.path, "node_modules/.package-lock.json"), "utf8"), lock("2"));
@@ -337,24 +338,35 @@ test("idea-2608: an old branch and its archive cannot downgrade shared dependenc
   assert.equal(warnings[1], warnings[0]);
 });
 
-test("createManagedWorktree junctions node_modules, keeps it untracked, and sweep removes only the link", async () => {
-  const { lstatSync, readFileSync, readdirSync } = await import("node:fs");
+test("idea-2066: createManagedWorktree hardlink-clones node_modules (not a writable symlink), isolates deletes/writes, and keeps main intact", async () => {
+  const { lstatSync, readFileSync, readdirSync, symlinkSync } = await import("node:fs");
   const root = mkdtempSync(join(tmpdir(), "vs-nm-"));
   const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
   try {
     const repo = join(root, "repo");
     initRepo(repo);
     mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
     writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "x");
+    writeFileSync(join(repo, "node_modules", ".package-lock.json"), '{"lockfileVersion":3}\n');
+    symlinkSync(join("..", "pkg", "index.js"), join(repo, "node_modules", ".bin", "pkg"));
     // The real repo ignores `node_modules/` (directory-only pattern); mirror that.
     writeFileSync(join(repo, ".gitignore"), "node_modules/\n");
     runGit(["add", ".gitignore"], repo);
     runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ignore"], repo);
 
     const wt = createManagedWorktree(repo, "unit-nm", { env });
-    assert.equal(wt.nodeModules, "linked");
-    assert.ok(lstatSync(join(wt.path, "node_modules")).isSymbolicLink());
-    assert.equal(readFileSync(join(wt.path, "node_modules", "pkg", "index.js"), "utf8"), "x");
+    assert.equal(wt.nodeModules, "hardlinked");
+    const wtNm = join(wt.path, "node_modules");
+    assert.equal(lstatSync(wtNm).isSymbolicLink(), false, "node_modules must be a real dir, not a symlink to main");
+    assert.equal(lstatSync(wtNm).isDirectory(), true);
+    assert.equal(readFileSync(join(wtNm, "pkg", "index.js"), "utf8"), "x");
+    // Hardlinked files share the same inode (no full data copy).
+    assert.equal(lstatSync(join(wtNm, "pkg", "index.js")).ino, lstatSync(join(repo, "node_modules", "pkg", "index.js")).ino);
+    // Root .package-lock.json is copied (distinct inode) so in-place npm writes never mutate main.
+    assert.notEqual(lstatSync(join(wtNm, ".package-lock.json")).ino, lstatSync(join(repo, "node_modules", ".package-lock.json")).ino);
+    writeFileSync(join(wtNm, ".package-lock.json"), '{"mutated":true}\n');
+    assert.equal(readFileSync(join(repo, "node_modules", ".package-lock.json"), "utf8"), '{"lockfileVersion":3}\n');
     // Untracked: a fresh worktree stays clean.
     assert.equal(runGit(["status", "--porcelain"], wt.path), "");
     // Idempotent: second call leaves it alone.
@@ -362,12 +374,72 @@ test("createManagedWorktree junctions node_modules, keeps it untracked, and swee
     const excludeText = readFileSync(join(repo, ".git", "info", "exclude"), "utf8");
     assert.equal(excludeText.split(/\r?\n/).filter((l) => l === "/node_modules").length, 1);
 
+    // Deleting node_modules (including with trailing slash) or replacing packages in the worktree never touches main.
+    rmSync(wtNm, { recursive: true, force: true });
+    assert.equal(readFileSync(join(repo, "node_modules", "pkg", "index.js"), "utf8"), "x");
+    assert.ok(lstatSync(join(repo, "node_modules", ".bin", "pkg")).isSymbolicLink());
+
+    // Recreate and verify sweep removes the worktree while main's node_modules survives.
+    assert.equal(linkNodeModules(repo, wt.path), "hardlinked");
     const res = sweepMergedWorktrees(repo, { apply: true, liveCwds: [], freshGraceMs: 0 });
     assert.equal(res.results[0].action, "removed");
     assert.equal(existsSync(wt.path), false);
-    // The target's contents survive.
     assert.equal(readFileSync(join(repo, "node_modules", "pkg", "index.js"), "utf8"), "x");
-    assert.deepEqual(readdirSync(join(repo, "node_modules")), ["pkg"]);
+    assert.deepEqual(readdirSync(join(repo, "node_modules")).sort(), [".bin", ".package-lock.json", "pkg"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-2062: createManagedWorktree hardlink-clones sub-package node_modules when main checkout has them", async () => {
+  const { lstatSync, readFileSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-sub-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: resolve(root, "sanctuary") };
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "web", "node_modules", "svelte"), { recursive: true });
+    writeFileSync(join(repo, "web", "package.json"), '{"name":"web"}\n');
+    writeFileSync(join(repo, "web", "node_modules", "svelte", "index.js"), "export const s = 1;\n");
+    writeFileSync(join(repo, ".gitignore"), "node_modules/\n");
+    runGit(["add", "web/package.json", ".gitignore"], repo);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "subpkg"], repo);
+
+    const wt = createManagedWorktree(repo, "unit-sub", { env });
+    assert.equal(wt.nodeModules, "hardlinked");
+    const subNm = join(wt.path, "web", "node_modules");
+    assert.equal(lstatSync(subNm).isSymbolicLink(), false);
+    assert.equal(readFileSync(join(subNm, "svelte", "index.js"), "utf8"), "export const s = 1;\n");
+    rmSync(subNm, { recursive: true, force: true });
+    assert.equal(readFileSync(join(repo, "web", "node_modules", "svelte", "index.js"), "utf8"), "export const s = 1;\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-2066: cloneNodeModulesTree aborts cleanly on EXDEV without copying or leaving partial dirs", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-nm-exdev-"));
+  try {
+    const src = join(root, "src", "node_modules");
+    const dst = join(root, "dst", "node_modules");
+    mkdirSync(join(src, "pkg"), { recursive: true });
+    mkdirSync(join(root, "dst"), { recursive: true });
+    writeFileSync(join(src, "pkg", "index.js"), "x");
+    let copied = 0;
+    assert.throws(
+      () =>
+        cloneNodeModulesTree(src, dst, {
+          linkFile: () => {
+            throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+          },
+          copyFile: () => {
+            copied++;
+          },
+        }),
+      (err) => err?.code === "EXDEV",
+    );
+    assert.equal(copied, 0);
+    assert.equal(existsSync(dst), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -486,7 +558,7 @@ test("sweep removes a worktree with a .venv link and leaves main's .venv and its
     writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "x");
     const wt = createManagedWorktree(repo, "unit-venv-sweep", { env });
     assert.equal(wt.venv, "linked");
-    assert.equal(wt.nodeModules, "linked");
+    assert.equal(wt.nodeModules, "hardlinked");
     const res = sweepMergedWorktrees(repo, { apply: true, liveCwds: [], freshGraceMs: 0 });
     assert.equal(res.results.length, 1);
     assert.equal(res.results[0].action, "removed");

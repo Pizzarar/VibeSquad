@@ -507,13 +507,14 @@ test("idea-1801 restore: a pnpm repo starts the install once and makes no node_m
     assert.ok(!existsSync(join(wt, "node_modules")));
   }));
 
-test("idea-1801 restore: an npm repo never calls pnpm and keeps the junction", () =>
+test("idea-1801 restore: an npm repo never calls pnpm and hardlink-clones node_modules", () =>
   withTmp((root) => {
     const { back, calls, wt } = restoreWith(root, "package-lock.json");
     assert.equal(back.ok, true, JSON.stringify(back));
     assert.equal(calls(), 0);
-    assert.ok(!String(back.nodeModules ?? "").startsWith("pnpm"));
-    assert.ok(lstatSync(join(wt, "node_modules")).isSymbolicLink());
+    assert.equal(back.nodeModules, "hardlinked");
+    assert.equal(lstatSync(join(wt, "node_modules")).isSymbolicLink(), false);
+    assert.equal(lstatSync(join(wt, "node_modules")).isDirectory(), true);
   }));
 
 test("idea-2468 restore: pnpmInstall runs only after verification passes (never on verify-mismatch)", () =>

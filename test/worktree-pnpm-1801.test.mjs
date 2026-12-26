@@ -54,12 +54,13 @@ test("pnpm install failure/missing: create succeeds, one-line note, no junction"
   } finally { cleanup(root); }
 });
 
-test("npm repo keeps the node_modules junction and never calls pnpm", () => {
+test("npm repo hardlink-clones node_modules and never calls pnpm", () => {
   const { root, repo, env } = mkRepo(["package-lock.json"]);
   try {
     const r = createManagedWorktree(repo, "u4", { env, baseRef: "master", warn: () => {}, pnpmInstall: () => { throw new Error("must not run"); } });
-    assert.equal(r.nodeModules, "linked");
-    assert.ok(lstatSync(join(r.path, "node_modules")).isSymbolicLink());
+    assert.equal(r.nodeModules, "hardlinked");
+    assert.equal(lstatSync(join(r.path, "node_modules")).isSymbolicLink(), false);
+    assert.equal(lstatSync(join(r.path, "node_modules")).isDirectory(), true);
     assert.equal(isPnpmRepo(r.path), false);
   } finally { cleanup(root); }
 });
