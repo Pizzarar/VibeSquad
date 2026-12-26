@@ -317,3 +317,102 @@
     width: 100%;
   }
 }
+
+/* Authoring controls on Quests, Cast, and Review (sb-author-branch). Uses --sb-* tokens for dark & light themes. */
+.sb-root .sb-author-bar {
+  flex: 1 0 100%;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.sb-root .sb-author-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--sb-panel, #181b24);
+  border: 1px solid var(--sb-line, #2e3446);
+  color: var(--sb-text, inherit);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+.sb-root .sb-author-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sb-root .sb-author-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line, #2e3446);
+  background: var(--sb-panel2, #222634);
+  color: var(--sb-text, inherit);
+  font: inherit;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.sb-root .sb-author-qty {
+  flex: 0 1 100px;
+}
+
+.sb-root .sb-author-textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 52px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line, #2e3446);
+  background: var(--sb-panel2, #222634);
+  color: var(--sb-text, inherit);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.sb-root .sb-author-row-btns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sb-root .sb-author-btn {
+  font-size: 12px;
+  padding: 2px 8px;
+  min-height: 28px;
+  white-space: nowrap;
+}
+
+.sb-root .sb-author-danger {
+  border-color: color-mix(in srgb, var(--sb-bad, #ff7f93) 55%, var(--sb-line, #2e3446));
+  color: var(--sb-bad, #ff7f93);
+}
+
+.sb-root .sb-author-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sb-root .sb-author-confirm-txt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sb-bad, #ff7f93);
+}
+
+:root[data-theme="light"] .sb-root .sb-author-danger,
+:root[data-theme="light"] .sb-root .sb-author-confirm-txt {
+  color: var(--st-err, #9c123c);
+}

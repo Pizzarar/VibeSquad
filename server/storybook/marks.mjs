@@ -252,7 +252,7 @@ export function listMarks(text) {
 /** storybook/review-<UTC date>. */
 export const reviewBranch = (now = new Date()) => `storybook/review-${new Date(now).toISOString().slice(0, 10)}`;
 
-const git = async (cwd, args, o) => {
+export const git = async (cwd, args, o) => {
   const r = await runGit(cwd, args, o);
   if (!r.ok) throw new MarkError(`git ${args[0]} failed: ${(r.err || r.out).trim().split("\n").slice(-2).join(" ").slice(0, 240)}`, 500);
   return r.out.trim();
@@ -280,7 +280,7 @@ const sessions = new Map(); // lockKey(repo) -> {chain: Promise, timer, autoErro
 /** One lock per repo however its path is spelled (trailing slash, relative, ..). */
 export const lockKey = (repo) => path.resolve(String(repo));
 /** Serialize every write to one repo's review worktree. */
-function locked(repo, fn) {
+export function locked(repo, fn) {
   const k = lockKey(repo);
   const s = sessions.get(k) ?? { chain: Promise.resolve(), timer: null, autoError: null };
   sessions.set(k, s);
@@ -431,7 +431,7 @@ export function assertNoGitRedirections(gitDirReal, commonDirReal, branchName = 
   assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
 }
 
-function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir = null } = {}) {
+export function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir = null } = {}) {
   const info = inspectGitDir(repo, { allowedRoots: allowedGitRoots, expectedCommonDir });
   if (!info.ok) throw new MarkError(info.reason, info.status);
   return info;
@@ -543,7 +543,7 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
 }
 
 const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
-const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
+export const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
 
 /** Pending (uncommitted) sheet changes in the worktree: changed row count vs HEAD. */
 async function pendingRows(wt) {
@@ -691,9 +691,9 @@ export function countApplyable(text) {
   return count;
 }
 
-const hasReviewTool = (dir) => Boolean(dir && fs.existsSync(path.join(dir, "tools/review_pack.py")));
+export const hasReviewTool = (dir) => Boolean(dir && fs.existsSync(path.join(dir, "tools/review_pack.py")));
 
-function resolveInsideWorktree(wt, rel) {
+export function resolveInsideWorktree(wt, rel) {
   const relStr = String(rel ?? "").trim();
   if (!relStr || path.isAbsolute(relStr)) return null;
   const root = path.resolve(wt);
@@ -883,7 +883,7 @@ async function previewIn(wt, branch, toolOpts = {}) {
   };
 }
 
-async function statusEntries(wt) {
+export async function statusEntries(wt) {
   const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall"]);
   if (!r.ok) return [];
   const entries = [];
@@ -899,7 +899,7 @@ async function statusEntries(wt) {
   return entries;
 }
 
-async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
+export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
   const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
   if (curHead && headBefore && curHead !== headBefore) {
     await runGit(wt, ["reset", "--hard", "-q", headBefore]);

@@ -4,7 +4,7 @@ import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { reviewCoverageWarnings } from "./review-eligibility.mjs";
 import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
-import { handleStorybookMarksRoute, handleStorybookRoute, STUDIO_ROUTE } from "./storybook/api.mjs";
+import { handleStorybookAuthorRoute, handleStorybookMarksRoute, handleStorybookRoute, STUDIO_ROUTE } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
@@ -4847,6 +4847,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/providers/budget") return handleProviderSetting(req, res, caller, rootDir, saveProviderBudget);
     if (path === "/__vibesquad/providers/chain") return handleProviderSetting(req, res, caller, rootDir, saveProviderChain);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
+    if (path.startsWith("/api/storybook/") && handleStorybookAuthorRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // owner-only authoring on review branch
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
     if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)
     if (path === "/__vibesquad/local-image") return handleLocalImage(req, res);

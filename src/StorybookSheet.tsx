@@ -1,12 +1,12 @@
 // Entity sheets (PLAN_STORYBOOK_V2 V4): one rich sheet per map (location), character (trader/squad/speaker),
 // enemy, and item. Shows text lines (linking into Review), navigable entity links, and findings.
 // Line rows share the Review rows' live V6 mark state (useMarks via `marks`), clean chrome, and OK / Redo / Edit buttons.
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   checkLabel, cleanTodo, contractTitle, lineChipLabel, enemySheetData, entityFindings, fmtSource, fmtWindow, formatNeverSays, itemSheetData, locationView, plainText,
   type CharacterView, type EntityIndex, type SbEntity, type SbFinding,
 } from "./storybookLogic";
-import { MarkButtons, type MarksApi } from "./StorybookMarks";
+import { AuthorAddLineForm, ConfirmRemoveButton, MarkButtons, type MarksApi } from "./StorybookMarks";
 import { PROGRESS_BUCKET_LABEL, liveLineBucket } from "./storybookProgressLogic";
 import { ProgressBarRow, type ProgressOpenHandler } from "./StorybookProgress";
 import type { ProgressEntry } from "./storybookProgressLogic";
@@ -46,12 +46,23 @@ function LineRow({ line, renderChip, onReview, marks }: { line: SbEntity; render
   const raw = typeof line.data?.status === "string" && line.data.status ? line.data.status : null;
   const bucket = liveLineBucket(marks ? marks.stateOf(line).kind : "none", raw, line.production);
   const text = cleanTodo(String(line.data?.text ?? line.display));
+  const relSpeaker = line.data?.origin === "trader_relations" && typeof line.data?.speaker === "string" ? line.data.speaker : null;
+  const relKey = line.data?.origin === "trader_relations" && typeof line.data?.band === "string" ? line.data.band : null;
   return (
     <li className="sb-sheet-line" data-testid="sb-sheet-line" data-status={bucket}>
       <div className="sb-sheet-line-top">
         {renderChip(line, lineChipLabel(line))}
         <span className={`sb-status sb-st-${BUCKET_CLASS[bucket]}`} data-testid="sb-sheet-line-status">{PROGRESS_BUCKET_LABEL[bucket]}</span>
         {marks && <span className="sb-row-actions" data-slot="row-actions"><MarkButtons e={line} m={marks} /></span>}
+        {marks?.author && relSpeaker && relKey && (
+          <ConfirmRemoveButton
+            label="Remove"
+            title="Remove this line on the review branch"
+            disabled={Boolean(marks.authorBusy)}
+            testId={`sb-author-remove-line-${line.id}`}
+            onConfirm={() => void marks.author!({ action: "line-remove", target: "relation", speaker: relSpeaker, key: relKey })}
+          />
+        )}
         <button type="button" className="sb-link sb-review-jump" data-testid={`sb-line-review-${line.id}`} onClick={() => onReview(line)}>Review row →</button>
       </div>
       <p className="sb-quote">{text}</p>
@@ -146,12 +157,59 @@ export function MapSheet({ loc, idx, findings, renderChip, onReview, progress, o
   );
 }
 
+const CHAR_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function AddCharacterForm({ busy, onSave, onCancel }: {
+  busy?: boolean;
+  onSave: (p: { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }) => Promise<boolean>;
+  onCancel: () => void;
+}) {
+  const [kind, setKind] = useState<"trader" | "squad">("trader");
+  const [id, setId] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [description, setDescription] = useState("");
+  const [localErr, setLocalErr] = useState<string | null>(null);
+  const submit = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const cid = id.trim().toLowerCase();
+    const nm = displayName.trim();
+    if (!CHAR_ID_RE.test(cid)) { setLocalErr("Character id must use lowercase letters, digits, _ or -."); return; }
+    if (!nm) { setLocalErr("Display name cannot be empty."); return; }
+    setLocalErr(null);
+    if (await onSave({ action: "character-add", kind, id: cid, displayName: nm, description: description.trim() })) {
+      setId(""); setDisplayName(""); setDescription("");
+      onCancel();
+    }
+  };
+  return (
+    <form className="sb-author-form" data-testid="sb-author-add-char-form" onSubmit={(ev) => void submit(ev)} onKeyDown={(ev) => ev.stopPropagation()}>
+      <div className="sb-author-fields">
+        <select className="sb-mark-input sb-author-input" aria-label="Character kind" value={kind} onChange={(ev) => setKind(ev.target.value as "trader" | "squad")} disabled={busy}>
+          <option value="trader">trader</option>
+          <option value="squad">squad</option>
+        </select>
+        <input className="sb-mark-input sb-author-input" aria-label="Character id" placeholder="Character id (e.g. scout)" value={id} onChange={(ev) => setId(ev.target.value)} disabled={busy} autoFocus />
+        <input className="sb-mark-input sb-author-input" aria-label="Display name" placeholder="Display name" value={displayName} onChange={(ev) => setDisplayName(ev.target.value)} disabled={busy} />
+      </div>
+      <textarea className="sb-mark-input sb-author-textarea" aria-label="Short description" placeholder="Description (optional)" rows={2} value={description} onChange={(ev) => setDescription(ev.target.value)} disabled={busy} />
+      {localErr && <span className="sb-marksbar-err" role="alert">{localErr}</span>}
+      <div className="sb-author-row-btns">
+        <button type="submit" className="sb-mbtn sb-mbtn-save" disabled={busy}>{busy ? "Saving…" : "Save character"}</button>
+        <button type="button" className="sb-mbtn" disabled={busy} onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
 /** Character sheet (Cast tab): voice card, rivals, links, every line (linking to Review), findings. */
 export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progress, onProgress, marks }: {
   ch: CharacterView; idx: EntityIndex; findings: SbFinding[]; renderChip: ChipRenderer; onReview: (e: SbEntity) => void;
   progress?: ProgressEntry | null; onProgress?: ProgressOpenHandler; marks?: MarksApi;
 }) {
   renderChip = titled(renderChip);
+  const [addCharOpen, setAddCharOpen] = useState(false);
+  const [addLineOpen, setAddLineOpen] = useState(false);
+  const speakerId = ch.kind === "trader" ? (ch.entity?.id ?? ch.id.replace(/^trader:/, "")) : null;
   const d = ch.card?.data ?? {};
   const neverSays = useMemo(() => formatNeverSays(d.neverSays), [d.neverSays]);
   const rivalIds: string[] = Array.isArray(d.rivals) ? d.rivals : Array.isArray(ch.entity?.data?.rivals) ? ch.entity.data.rivals : [];
@@ -172,8 +230,38 @@ export function CharacterSheet({ ch, idx, findings, renderChip, onReview, progre
     <article className="sb-sheet" data-testid={`sb-sheet-character-${ch.id}`}>
       <header className="sb-sheet-head">
         <h3>{ch.speaker} <span className="sb-kind">{ch.kind}</span></h3>
-        {ch.entity && <span className="sb-mono">{fmtSource(ch.entity.source)}</span>}
+        <div className="sb-author-row-btns">
+          {marks?.author && (
+            <button type="button" className="sb-mbtn sb-author-btn" data-testid="sb-author-add-char-toggle"
+              aria-expanded={addCharOpen} disabled={Boolean(marks.authorBusy)} onClick={() => setAddCharOpen((v) => !v)}>
+              + Add character
+            </button>
+          )}
+          {marks?.author && speakerId && (
+            <button type="button" className="sb-mbtn sb-author-btn" data-testid="sb-author-add-char-line-toggle"
+              aria-expanded={addLineOpen} disabled={Boolean(marks.authorBusy)} onClick={() => setAddLineOpen((v) => !v)}>
+              + Add line
+            </button>
+          )}
+          {ch.entity && <span className="sb-mono">{fmtSource(ch.entity.source)}</span>}
+        </div>
       </header>
+      {addCharOpen && marks?.author && (
+        <AddCharacterForm
+          busy={marks.authorBusy}
+          onSave={async (p) => Boolean(await marks.author!(p))}
+          onCancel={() => setAddCharOpen(false)}
+        />
+      )}
+      {addLineOpen && marks?.author && speakerId && (
+        <AuthorAddLineForm
+          defaultSpeaker={speakerId}
+          lockSpeaker
+          busy={marks.authorBusy}
+          onSave={async (p) => Boolean(await marks.author!(p))}
+          onCancel={() => setAddLineOpen(false)}
+        />
+      )}
       {progress && <ProgressBarRow entry={progress} onOpen={onProgress} compact testId={`sb-sheet-progress-${ch.id}`} />}
 
       {ch.card ? (

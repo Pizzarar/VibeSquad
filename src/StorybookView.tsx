@@ -429,7 +429,7 @@ function QuestsTab({ snap, idx, card, sel, setSel, onGo, openLine, renderChip, m
       <div className="sb-seg" role="tablist" aria-label="Quest views">
         {QUEST_MODES.map(([m, l]) => <button key={m} type="button" role="tab" aria-selected={mode === m} className="sb-seg-btn" onClick={() => setMode(m)}>{l}</button>)}
       </div>
-      {mode === "web" ? <QuestWeb idx={idx} card={card} sel={sel} setSel={setSel} onGo={onGo} /> : <StorybookArc arc={snap.arc} idx={idx} chip={chip} openLine={openLine} mode={mode}
+      {mode === "web" ? <QuestWeb idx={idx} card={card} sel={sel} setSel={setSel} onGo={onGo} /> : <StorybookArc arc={snap.arc} idx={idx} chip={chip} openLine={openLine} mode={mode} marks={marks}
         actions={marks ? (l) => <MarkButtons e={l} m={marks} /> : undefined} batch={marks ? (ls, label) => <MarkBatch entities={ls} label={label} m={marks} /> : undefined} />}
       {marks && mode === "arcs" && <MarksBar m={marks} onMarkSeen={onMarkSeen} seenBusy={seenBusy} canMarkSeen={canMarkSeen} />}
     </div>

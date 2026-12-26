@@ -247,3 +247,39 @@ export function applyResultSummary(r: ApplyResult | null | undefined): string {
   const edits = `${r.appliedCount} edit${r.appliedCount === 1 ? "" : "s"}`;
   return `Updated ${fileList} (${edits}) on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — not in the main game yet.`;
 }
+
+export type AuthorTask = {
+  type: "deliver" | "kill" | "extract" | "reach" | "other";
+  item_id?: string;
+  enemy_id?: string;
+  location?: string;
+  room?: string;
+  skill?: string;
+  qty?: number;
+  level?: number;
+};
+
+export type AuthorPayload =
+  | { action: "quest-step-add"; trader: string; id: string; title: string; story?: string; task?: AuthorTask; rep?: number; index?: number }
+  | { action: "quest-step-remove"; trader: string; id: string }
+  | { action: "quest-step-reorder"; trader: string; id: string; direction: "up" | "down" }
+  | { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }
+  | { action: "line-add"; speaker: string; key: string; text: string }
+  | { action: "line-remove"; target?: "relation"; speaker: string; key: string }
+  | { action: "line-remove"; target: "quest-story"; trader: string; id: string };
+
+export type AuthorResult = {
+  branch: string;
+  committed: string;
+  subject: string;
+  action: AuthorPayload["action"];
+  file: string;
+  files: string[];
+  reviewPack: "ok" | "missing" | "absent";
+  result: Record<string, unknown>;
+};
+
+export function authorResultSummary(r: AuthorResult | null | undefined): string {
+  if (!r?.committed) return "";
+  return `Saved "${r.subject}" on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — main game untouched.`;
+}
