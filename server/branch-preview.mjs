@@ -5,7 +5,7 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
@@ -276,8 +276,16 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")) };
-    const buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    const previewStateDir = stateDir(project, home);
+    mkdirSync(previewStateDir, { recursive: true });
+    const buildHome = mkdtempSync(join(previewStateDir, ".vs-home-"));
+    let buildOut;
+    try {
+      const buildCtx = { project, ref, sha, repoRoot, buildHome, env: scrubbedEnv(buildHome) };
+      buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    } finally {
+      rmSync(buildHome, { recursive: true, force: true });
+    }
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
@@ -441,7 +449,8 @@ async function defaultBuild(cwd, ctx) {
   if (await isGodotMainline(ctx.repoRoot)) {
     throw new PreviewError("GODOT_PROJECT_MISSING", "This branch is missing project.godot.");
   }
-  const env = ctx.env ?? scrubbedEnv(join(cwd, ".vs-home"));
+  const env = ctx.env;
+  if (!env) throw new PreviewError("BUILD_FAILED", "missing scrubbed build env");
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }

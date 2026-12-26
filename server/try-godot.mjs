@@ -24,6 +24,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -44,7 +45,7 @@ import { PreviewError } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
 const SANDBOX_WORK = "/work";
-const SANDBOX_HOME = "/work/.vs-home";
+const SANDBOX_HOME = "/vs-home";
 const SANDBOX_ENGINE = "/opt/godot/engine";
 const SANDBOX_TPL_DIR = "/opt/godot/templates";
 const SANDBOX_TPL_RELEASE = `${SANDBOX_TPL_DIR}/web_nothreads_release.zip`;
@@ -617,25 +618,42 @@ export function extractBranchScriptErrorLocation(cwd, stderr, stdout = "") {
   return null;
 }
 
-function prepareGodotHome(cwd) {
-  assertNonSymlinkEntry(cwd, "dir", "preview directory");
-  const home = join(cwd, ".vs-home");
-  assertNotSymlink(home, ".vs-home");
-  const xdgData = join(home, ".local", "share");
-  const xdgConfig = join(home, ".config");
-  const xdgCache = join(home, ".cache");
-  for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
-    assertNotSymlink(d, basename(d));
-    mkdirSync(d, { recursive: true });
-    assertNonSymlinkEntry(d, "dir", basename(d));
-    if (!insideReal(cwd, d)) {
-      throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes the preview directory.");
+function prepareGodotHome(cwdReal, externalHome = null) {
+  let home;
+  let ownsHome = false;
+  if (externalHome) {
+    assertNotSymlink(externalHome, "private Godot HOME");
+    mkdirSync(externalHome, { recursive: true });
+    home = assertNonSymlinkEntry(externalHome, "dir", "private Godot HOME");
+    if (insideReal(cwdReal, home)) {
+      throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME must be outside the preview directory.");
     }
+  } else {
+    const parent = dirname(cwdReal);
+    assertNonSymlinkEntry(parent, "dir", "preview parent directory");
+    home = mkdtempSync(join(parent, ".vs-godot-home-"));
+    ownsHome = true;
   }
-  return realpathSync(home);
+  try {
+    const xdgData = join(home, ".local", "share");
+    const xdgConfig = join(home, ".config");
+    const xdgCache = join(home, ".cache");
+    for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
+      assertNotSymlink(d, basename(d));
+      mkdirSync(d, { recursive: true });
+      assertNonSymlinkEntry(d, "dir", basename(d));
+      if (!insideReal(home, d)) {
+        throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes its directory.");
+      }
+    }
+    return { homeReal: realpathSync(home), ownsHome };
+  } catch (err) {
+    if (ownsHome) rmSync(home, { recursive: true, force: true });
+    throw err;
+  }
 }
 
-function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
+function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
   const args = [
     "--unshare-all",
     "--die-with-parent",
@@ -683,8 +701,9 @@ function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, com
     "--ro-bind", debugTplReal, SANDBOX_TPL_DEBUG,
   );
 
-  // Only this build's own scratch checkout (including .vs-home) is writable.
+  // Only this build's own scratch checkout and its external private HOME are writable.
   args.push("--bind", cwdReal, SANDBOX_WORK);
+  args.push("--bind", homeReal, SANDBOX_HOME);
 
   // Hide .git completely so neither git history/hooks nor a worktree pointer to the host repo is exposed.
   let maskGitFile = false;
@@ -744,6 +763,7 @@ function assertBwrapAvailable(bwrapPath) {
 function runGodotInBwrap({
   bwrapPath = BWRAP_PATH,
   cwdReal,
+  homeReal,
   engineReal,
   releaseTplReal,
   debugTplReal,
@@ -753,7 +773,7 @@ function runGodotInBwrap({
   captureEdgeBytes = CAPTURE_EDGE_BYTES,
 }) {
   assertBwrapAvailable(bwrapPath);
-  const { args, maskGitFile } = buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs });
+  const { args, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs });
 
   return new Promise((resolveRun) => {
     if (signal?.aborted) {
@@ -1036,96 +1056,101 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
-  // Validate private HOME inside cwd before writing anything or binding into the sandbox (refuses committed .vs-home symlink).
-  prepareGodotHome(cwd);
+  // Prepare private HOME outside the preview checkout so a committed .vs-home symlink is never touched.
+  const { homeReal, ownsHome } = prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
+  try {
+    const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
+    const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
+    const updatedPresets = upsertWebExportPreset(existingPresets, {
+      presetName,
+      exportPath: exportHtmlRel,
+      releaseTemplate: SANDBOX_TPL_RELEASE,
+      debugTemplate: SANDBOX_TPL_DEBUG,
+    });
 
-  const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
-  const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
-  const updatedPresets = upsertWebExportPreset(existingPresets, {
-    presetName,
-    exportPath: exportHtmlRel,
-    releaseTemplate: SANDBOX_TPL_RELEASE,
-    debugTemplate: SANDBOX_TPL_DEBUG,
-  });
+    // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
+    safeWriteFileInRoot(cwd, projectFile, applyWebRendererOverride(projectText));
+    safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
 
-  // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
-  safeWriteFileInRoot(cwd, projectFile, applyWebRendererOverride(projectText));
-  safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const timeoutMsg = formatTimeoutMessage(timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
+    const signal = opts.signal ?? ctx?.signal;
+    const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
+      ? opts.captureEdgeBytes
+      : CAPTURE_EDGE_BYTES;
 
-  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
-  const timeoutMsg = formatTimeoutMessage(timeoutMs);
-  const deadline = Date.now() + timeoutMs;
-  const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
-  const signal = opts.signal ?? ctx?.signal;
-  const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
-    ? opts.captureEdgeBytes
-    : CAPTURE_EDGE_BYTES;
+    // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
+    const importRes = await runGodotInBwrap({
+      bwrapPath,
+      cwdReal,
+      homeReal,
+      engineReal,
+      releaseTplReal,
+      debugTplReal,
+      commandArgs: ["--headless", "--path", ".", "--import"],
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      signal,
+      captureEdgeBytes,
+    });
+    if (importRes.cancelled) {
+      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (importRes.timedOut) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
+    if (importRes.bwrapFailed) {
+      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+    }
+    if (importRes.code !== 0) {
+      const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
+      const err = new PreviewError(
+        "GODOT_IMPORT_FAILED",
+        loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
+      );
+      if (loc) err.scriptLocation = loc;
+      throw err;
+    }
 
-  // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
-  const importRes = await runGodotInBwrap({
-    bwrapPath,
-    cwdReal,
-    engineReal,
-    releaseTplReal,
-    debugTplReal,
-    commandArgs: ["--headless", "--path", ".", "--import"],
-    timeoutMs: Math.max(1, deadline - Date.now()),
-    signal,
-    captureEdgeBytes,
-  });
-  if (importRes.cancelled) {
-    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-  }
-  if (importRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-  if (importRes.bwrapFailed) {
-    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-  }
-  if (importRes.code !== 0) {
-    const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
-    const err = new PreviewError(
-      "GODOT_IMPORT_FAILED",
-      loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
-    );
-    if (loc) err.scriptLocation = loc;
-    throw err;
-  }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
 
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-
-  // Step 2: headless single-threaded web release export inside bubblewrap.
-  const exportRes = await runGodotInBwrap({
-    bwrapPath,
-    cwdReal,
-    engineReal,
-    releaseTplReal,
-    debugTplReal,
-    commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
-    timeoutMs: remaining,
-    signal,
-    captureEdgeBytes,
-  });
-  if (exportRes.cancelled) {
-    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
-  }
-  if (exportRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
-  }
-  if (exportRes.bwrapFailed) {
-    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
-  }
-  if (exportRes.code !== 0) {
-    const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
-    const err = new PreviewError(
-      "GODOT_EXPORT_FAILED",
-      loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
-    );
-    if (loc) err.scriptLocation = loc;
-    throw err;
+    // Step 2: headless single-threaded web release export inside bubblewrap.
+    const exportRes = await runGodotInBwrap({
+      bwrapPath,
+      cwdReal,
+      homeReal,
+      engineReal,
+      releaseTplReal,
+      debugTplReal,
+      commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
+      timeoutMs: remaining,
+      signal,
+      captureEdgeBytes,
+    });
+    if (exportRes.cancelled) {
+      throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+    }
+    if (exportRes.timedOut) {
+      throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+    }
+    if (exportRes.bwrapFailed) {
+      throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
+    }
+    if (exportRes.code !== 0) {
+      const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
+      const err = new PreviewError(
+        "GODOT_EXPORT_FAILED",
+        loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
+      );
+      if (loc) err.scriptLocation = loc;
+      throw err;
+    }
+  } finally {
+    if (ownsHome) rmSync(homeReal, { recursive: true, force: true });
   }
 
   // Re-verify outDir and index.html after branch code ran (refuse any symlink planted by branch scripts).

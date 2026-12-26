@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
-import { runGrouped } from "../server/preview-safe.mjs";
+import { runGrouped, scrubbedEnv } from "../server/preview-safe.mjs";
 import {
   applyWebRendererOverride,
   buildGodotWeb,
@@ -180,8 +180,8 @@ test("stub engine builds single-threaded web release, scrubs env, writes preset 
   assert.ok(calls[1].args.includes("--export-release"));
   for (const c of calls) {
     assert.equal(c.secret, null, "host secrets must not leak to Godot");
-    assert.equal(c.home, "/work/.vs-home", "HOME must stay inside sandboxed preview scratch");
-    assert.equal(c.xdg, "/work/.vs-home/.local/share", "XDG_DATA_HOME must stay inside private HOME");
+    assert.equal(c.home, "/vs-home", "HOME must live outside /work inside its own private dir");
+    assert.equal(c.xdg, "/vs-home/.local/share", "XDG_DATA_HOME must stay inside private HOME");
   }
 
   // Verify project.godot and export_presets.cfg were updated in the copy with sandbox template paths
@@ -237,15 +237,18 @@ test("H1: planted .gz symlink does not overwrite outside host file, and committe
   );
   assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
 
-  // Committed .vs-home symlink pointing outside must be refused before binding without touching victim
+  // Committed .vs-home symlink pointing outside must never be created into or touched
+  rmSync(join(proj, ".vs-godot-dist"), { recursive: true, force: true });
   rmSync(join(proj, "project.godot"), { force: true });
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   rmSync(join(proj, ".vs-home"), { recursive: true, force: true });
-  symlinkSync(outside, join(proj, ".vs-home"));
-  await assert.rejects(
-    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot }),
-    { code: "UNSAFE_SCRATCH" },
-  );
+  const symTarget = join(outside, "created-via-symlink");
+  symlinkSync(symTarget, join(proj, ".vs-home"));
+  assert.throws(() => scrubbedEnv(join(proj, ".vs-home")), { code: "UNSAFE_SCRATCH" });
+  assert.throws(() => scrubbedEnv(join(proj, ".vs-home", "nested")), { code: "UNSAFE_SCRATCH" });
+  assert.equal(existsSync(symTarget), false, "scrubbedEnv must never mkdir through a symlink");
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
+  assert.equal(existsSync(symTarget), false, "buildGodotWeb must keep private HOME outside the checkout and never touch .vs-home symlink");
   assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
 });
 

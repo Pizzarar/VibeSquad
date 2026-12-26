@@ -1,7 +1,7 @@
 // TS2/TS7 shared safety helpers for branch previews: ref validation, a scrubbed child env, and a process-group runner.
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { delimiter, dirname } from "node:path";
+import { lstatSync, mkdirSync } from "node:fs";
+import { delimiter, dirname, resolve } from "node:path";
 
 const REF_OK = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
 
@@ -17,12 +17,31 @@ export function checkRef(ref) {
   return ref;
 }
 
+function assertNotSymlinkDir(target) {
+  let cur = resolve(String(target ?? ""));
+  while (true) {
+    let st = null;
+    try { st = lstatSync(cur); } catch (e) { if (e?.code !== "ENOENT") throw e; }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new PreviewError("UNSAFE_SCRATCH", `env dir must not be a symlink or non-directory: ${cur}`);
+      }
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * Child env for branch code (build, repro): PATH = node's dir + system dirs, HOME/TMPDIR = a throwaway dir (created here),
  * nothing inherited (no VIBESQUAD_*, no API tokens, no NODE_OPTIONS).
  */
 export function scrubbedEnv(tmpDir) {
+  assertNotSymlinkDir(tmpDir);
   mkdirSync(tmpDir, { recursive: true });
+  assertNotSymlinkDir(tmpDir);
   const sys = process.platform === "win32" ? [] : ["/usr/bin", "/bin"];
   return { PATH: [dirname(process.execPath), ...sys].join(delimiter), HOME: tmpDir, USERPROFILE: tmpDir, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir, CI: "1" };
 }
