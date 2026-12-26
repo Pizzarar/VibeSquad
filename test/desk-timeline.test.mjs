@@ -645,11 +645,11 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
     laneNext: { "vibesquad/runner-pilot": [{ id: "unit-run-agy", goal: "Agy split reply", status: "running" }, { id: "u2", goal: "dup of a blocked unit", status: "todo" }] } };
   const board = buildTimelineBoard({ status, projectId: "vibesquad", pending: [], views: [] });
   const usage = board.lanes.find(l => l.laneId === "usage");
-  assert.deepEqual(usage.blocked.map(i => i.title), ["Ledger repair", "usage waiting"]);
+  assert.deepEqual(usage.blocked.map(i => i.title), ["Ledger repair", "usage on hold"]);
   assert.equal(usage.blocked[0].waitsOn, "owner");
   assert.equal(usage.blocked[1].hold, true);
   assert.equal(usage.blocked[1].state, "waiting");
-  assert.equal(usage.blocked[1].reason, "usage waiting");
+  assert.equal(usage.blocked[1].reason, "usage on hold");
   assert.equal(usage.blocked[1].fullGoal, "Burn accuracy");
   assert.equal(usage.blockedMore, 3, "5 counted, 2 listed");
   assert.equal(board.lanes.find(l => l.laneId === "Desk").blockedMore, 0, "1 counted, 1 listed: nothing more");

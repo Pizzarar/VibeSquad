@@ -816,3 +816,35 @@ test("M2: vs task add|set --status blocked without --reason prints one short on-
     env.cleanup();
   }
 });
+
+test("L1: vs task --reason without a value is a usage error and changes nothing; --reason '' still clears", () => {
+  const env = makeCliEnv();
+  try {
+    const added = env.run(["task", "add", "@feat-x", "u-l1", "--goal", "Wait on release", "--status", "blocked", "--reason", "BUILD_FAILED: exit 1", "--json"]);
+    assert.equal(added.status, 0, added.stderr);
+    const before = readLaneTasks("squad", "feat-x", env.specRoot).units.find(u => u.id === "u-l1");
+    assert.equal(before.reason, "BUILD_FAILED: exit 1");
+
+    for (const args of [
+      ["task", "set", "@feat-x", "u-l1", "--reason"],
+      ["task", "set", "@feat-x", "u-l1", "--reason", "--json"],
+      ["task", "set", "@feat-x", "u-l1", "--reason", "--status", "blocked"],
+      ["task", "add", "@feat-x", "u-l1-new", "--goal", "Hold", "--status", "blocked", "--reason"],
+    ]) {
+      const bad = env.run(args);
+      assert.notEqual(bad.status, 0, `expected error for ${args.join(" ")}`);
+      assert.match(bad.stderr, /--reason needs a value/i);
+    }
+
+    const afterBad = readLaneTasks("squad", "feat-x", env.specRoot).units;
+    assert.equal(afterBad.find(u => u.id === "u-l1")?.reason, "BUILD_FAILED: exit 1", "existing reason unchanged");
+    assert.equal(afterBad.some(u => u.id === "u-l1-new"), false, "no new unit written");
+
+    const cleared = env.run(["task", "set", "@feat-x", "u-l1", "--reason", "", "--json"]);
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.equal(JSON.parse(cleared.stdout).reason, undefined);
+    assert.equal(readLaneTasks("squad", "feat-x", env.specRoot).units.find(u => u.id === "u-l1")?.reason, undefined);
+  } finally {
+    env.cleanup();
+  }
+});

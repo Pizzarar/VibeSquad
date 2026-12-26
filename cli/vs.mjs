@@ -519,7 +519,9 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+        throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
+      }
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
@@ -3642,7 +3644,12 @@ function commandTask(flags) {
     if (flags.branch !== undefined) patch.branch = String(flags.branch);
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
-    if (flags.reason !== undefined) patch.reason = String(flags.reason);
+    if (flags.reason !== undefined) {
+      if (flags.reason === true) {
+        throw new Error(`task ${sub}: --reason needs a value (use --reason "" to clear)`);
+      }
+      patch.reason = String(flags.reason);
+    }
 
     const identity = resolveIdentity(flags);
     const rootDir = LANE_SPEC_ROOT;
