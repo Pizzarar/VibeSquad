@@ -52,12 +52,13 @@ function fakeSpawn() {
   return impl;
 }
 
-const boot = (dir, spawnImpl) => new Runner({
+const boot = (dir, spawnImpl, extra = {}) => new Runner({
   dir,
   adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
   maxLive: 16,
   parkGraceMs: 60_000,
   turnCaps: { claude: 10 },
+  ...extra,
 });
 
 function cleanup(t, dir, r, srv) {
@@ -270,4 +271,114 @@ test('idea-3233: worker joining after predecessor retires (or after swap spawn) 
     },
   });
   assert.equal(r.status(lateWorker).meta.labels['vs.parent'], lead2, 'late worker must be re-pointed to live successor');
+});
+
+test('u8-followups M1: _swapInFlight clears on successor first turn_done so later turns do not flip routing', async (t) => {
+  const dir = tmp();
+  const s = fakeSpawn();
+  const r = boot(dir, s);
+  cleanup(t, dir, r);
+
+  const worker = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'bootw',
+    meta: { team: 'sq', lane: 'feat', role: 'worker', labels: { team: 'sq', lane: 'feat', role: 'worker' } },
+  });
+  const lead1 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot1',
+    meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } },
+  });
+  await tick();
+  s.childOf(worker).finish();
+  s.childOf(lead1).finish();
+  await tick();
+
+  // Start swap: lead2 boots, finishLeadSuccessor never retires lead1 (e.g. tab closed or retire failed).
+  const lead2 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot2',
+    meta: {
+      team: 'sq',
+      lane: 'feat',
+      role: 'lead',
+      labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2', 'vs.handoff-from': lead1, 'vs.swap-if-idle': '1' },
+    },
+  });
+  await tick();
+
+  // Successor finishes its first turn (turn_done / idle). Nobody resolves lead1 while lead2 is idle.
+  s.childOf(lead2).finish();
+  await tick();
+
+  // Successor starts a second turn (running again). Routing to lead1 must NOT flip back to lead2.
+  r.send(lead2, 'second turn on lead2');
+  await tick();
+  assert.equal(r.status(lead2).status, 'running');
+  assert.equal(r._resolveRetiredLeadTarget(lead1).inSwap, false, 'swap must have cleared when lead2 finished its first turn');
+
+  const ack = r.send(lead1, 'for lead1 during lead2 turn 2', { senderId: worker });
+  assert.equal(ack.redirectedTo, undefined, 'lead1 send must stay on lead1, not flip to lead2');
+  await tick();
+  assert.ok(s.textsOf(lead1).includes('for lead1 during lead2 turn 2'));
+  assert.ok(!s.textsOf(lead2).includes('for lead1 during lead2 turn 2'));
+  s.childOf(lead1).finish();
+  s.childOf(lead2).finish();
+});
+
+test('u8-followups M1: _swapInFlight expires after swapInFlightMaxMs and bg-wake polling terminates cleanly', async (t) => {
+  const dir = tmp();
+  const s = fakeSpawn();
+  let fakeNow = 1_000_000;
+  const r = boot(dir, s, { now: () => fakeNow, swapInFlightMaxMs: 50, parkGraceMs: 60_000 });
+  cleanup(t, dir, r);
+
+  const lead1 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot1',
+    meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } },
+  });
+  await tick();
+  s.childOf(lead1).finish();
+  await tick();
+
+  // Start swap: lead2 stays stuck in its first turn (never finishes) and lead1 is never retired.
+  const lead2 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot2',
+    meta: {
+      team: 'sq',
+      lane: 'feat',
+      role: 'lead',
+      labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2', 'vs.handoff-from': lead1, 'vs.swap-if-idle': '1' },
+    },
+  });
+  await tick();
+  assert.equal(r.status(lead2).status, 'running');
+  assert.equal(r._resolveRetiredLeadTarget(lead1).inSwap, true, 'swap is active before deadline');
+
+  // Arm a background-shell wake on lead1 while swap is in flight -> deferred.
+  const entry1 = r.live.get(lead1);
+  assert.ok(entry1);
+  entry1.heldWork = [{ pid: 9001, cmd: 'npm test' }];
+  r._wakeAfterBackground(lead1, entry1);
+  assert.ok(entry1.heldWork, 'heldWork stays armed before swap deadline');
+  assert.ok(entry1.parkTimer, 'deferral timer armed');
+  assert.deepEqual(s.textsOf(lead1), ['boot1']);
+
+  // Advance clock past swapInFlightMaxMs while lead2 is still running.
+  fakeNow += 60;
+  await tick(120);
+
+  assert.equal(r._resolveRetiredLeadTarget(lead1).inSwap, false, 'swap must expire past swapInFlightMaxMs');
+  assert.equal(entry1.heldWork, null, 'deferred bg-wake must fire once swap expires');
+  assert.equal(entry1.parkTimer, null, 'bg-wake polling timer must terminate cleanly');
+  assert.ok(s.textsOf(lead1).some((txt) => /Background work/i.test(txt)), 'lead1 receives deferred bg-wake after swap expiry');
+  s.childOf(lead1).finish();
+  s.childOf(lead2).finish();
 });
