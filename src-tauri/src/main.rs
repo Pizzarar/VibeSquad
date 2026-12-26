@@ -2488,11 +2488,10 @@ impl Upstream {
             Upstream::Proven(r) => Body::new(r.into_body()),
         }
     }
-    /// Non-stream response body bounded by `deadline` on the proven hyper connection (pooled reqwest already
-    /// enforces its per-request `.timeout(d)` across the response body).
+    /// Non-stream response body bounded by `deadline` on both the pooled reqwest and proven hyper paths.
     fn into_bounded_body(self, deadline: tokio::time::Instant) -> Body {
         match self {
-            Upstream::Pooled(r) => Body::from_stream(r.bytes_stream()),
+            Upstream::Pooled(r) => bounded_pooled_body(r.bytes_stream(), deadline),
             Upstream::Proven(r) => bounded_proven_body(r.into_body(), deadline),
         }
     }
@@ -2505,9 +2504,14 @@ impl Upstream {
 }
 
 /// Default total deadline for ordinary non-stream proxy requests (idea-3010 / U7).
-/// Matches the server's slowest ordinary endpoints (git-api WRITE_TIMEOUT, preview-hits REPRO_TIMEOUT_MS,
+/// Matches the server's slowest single-command ordinary endpoints (preview-hits REPRO_TIMEOUT_MS,
 /// restart-request fire, storybook git fetch — all 120 s) and POOLED_READ_TIMEOUT (120 s).
 const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Git write routes (`POST /__vibesquad/git/*`) can chain multiple commands in `server/git-api.mjs`
+/// (`READ_TIMEOUT` = 20 s, `WRITE_TIMEOUT` = 120 s). The longest chain is `discard`:
+/// `requireRepo` + `ls-files` + `refExists` + `ls-tree` (4 * 20 s = 80 s) + `restore` + `clean` (2 * 120 s = 240 s) = 320 s
+/// (`commit`, `merge-base`, and `pr-create` can each reach 260 s). Add the same 30 s grace as council/conference rounds.
+const GIT_WRITE_DEADLINE: Duration = Duration::from_secs(350);
 /// Synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout:
 /// POST /__vibesquad/council/ask (300 s + 30 s grace) and POST /__vibesquad/conference/.../round (8 * 300 s + 30 s).
 const COUNCIL_ASK_DEADLINE: Duration = Duration::from_secs(330);
@@ -2638,13 +2642,16 @@ fn is_streaming_response(headers: &HeaderMap) -> bool {
 }
 
 /// Per-request total deadline for proxied HTTP calls: `None` for SSE streams and long downloads, extended
-/// deadlines for synchronous council/conference guest rounds, and `DEFAULT_REQUEST_DEADLINE` (120 s) for all
-/// other ordinary requests.
+/// deadlines for chained git writes and synchronous council/conference guest rounds, and
+/// `DEFAULT_REQUEST_DEADLINE` (120 s) for all other ordinary requests.
 fn request_deadline(method: &Method, path: &str, headers: &HeaderMap) -> Option<Duration> {
     if is_stream_or_download_request(method, path, headers) {
         return None;
     }
     let p = path.split('?').next().unwrap_or(path);
+    if *method == Method::POST && p.starts_with("/__vibesquad/git/") && p.len() > "/__vibesquad/git/".len() {
+        return Some(GIT_WRITE_DEADLINE);
+    }
     if *method == Method::POST && p == "/__vibesquad/council/ask" {
         return Some(COUNCIL_ASK_DEADLINE);
     }
@@ -2652,6 +2659,24 @@ fn request_deadline(method: &Method, path: &str, headers: &HeaderMap) -> Option<
         return Some(CONFERENCE_ROUND_DEADLINE);
     }
     Some(DEFAULT_REQUEST_DEADLINE)
+}
+
+fn bounded_pooled_body<S>(stream: S, deadline: tokio::time::Instant) -> Body
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let pinned = Box::pin(stream);
+    let bounded = futures_util::stream::unfold(Some(pinned), move |state| async move {
+        let mut s = state?;
+        match tokio::time::timeout_at(deadline, s.next()).await {
+            Ok(Some(Ok(data))) => Some((Ok::<axum::body::Bytes, std::io::Error>(data), Some(s))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())), None)),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body timed out")), None)),
+        }
+    });
+    Body::from_stream(bounded)
 }
 
 fn bounded_proven_body(body: hyper::body::Incoming, deadline: tokio::time::Instant) -> Body {
@@ -2679,8 +2704,9 @@ fn format_deadline(d: Duration) -> String {
     }
 }
 
-/// Owner-visible response when a non-stream proxy request hits its deadline: HTML navigations render the
-/// Reconnecting page (never a raw WebView2 error); API/fetch calls return 504 Gateway Timeout with JSON.
+/// Owner-visible response when a non-stream proxy request hits its deadline: HTML navigations render a
+/// static Request Timed Out page (never auto-reloading the slow page); API/fetch calls return 504 Gateway
+/// Timeout with JSON.
 fn timeout_response(cfg: &DesktopConfig, host: &str, is_html_nav: bool, deadline: Duration) -> Response {
     let detail = format!(
         "Request timed out after {} waiting for VibeSquad server ({}).",
@@ -2690,7 +2716,7 @@ fn timeout_response(cfg: &DesktopConfig, host: &str, is_html_nav: bool, deadline
     if is_html_nav {
         return html_no_store_response(
             StatusCode::OK,
-            ui_pages::render_reconnecting_page(cfg, &detail),
+            ui_pages::render_timeout_page(cfg, &detail),
         );
     }
     (
@@ -2707,10 +2733,26 @@ fn timeout_response(cfg: &DesktopConfig, host: &str, is_html_nav: bool, deadline
         .into_response()
 }
 
+/// Classifies a `hyper::client::conn::TrySendError` on the proven local socket: only when hyper itself
+/// recovers the unsent request (`err.message().is_some()`, meaning it was canceled before serialization onto
+/// the wire) may the caller treat it as `ConnectFailed` and retry a non-safe method. Every other send error
+/// is post-write `Transport` and never retried for POST/PUT/PATCH/DELETE.
+fn classify_hyper_try_send_error<T>(
+    host: &str,
+    err: hyper::client::conn::TrySendError<T>,
+) -> UpstreamError {
+    if err.message().is_some() {
+        UpstreamError::ConnectFailed(format!("{}: {}", host, err.into_error()))
+    } else {
+        UpstreamError::Transport(format!("{}: {}", host, err.into_error()))
+    }
+}
+
 /// X1 prove-local: one hand-dialed loopback socket carries the HMAC proof (local_proof::dial_proven) and then the
 /// token-bearing request over a hyper http1 connection, so the proof means "this socket". hyper never follows a
-/// redirect, so a 3xx cannot forward the header. Failures before `send_request` return `ConnectFailed` (safe to
-/// retry for any method); failures during `send_request` return `Transport` (retry only for safe methods) or
+/// redirect, so a 3xx cannot forward the header. Failures before the request is written (dial/proof write,
+/// handshake, request build, or hyper's `TrySendError` with recovered unsent request) return `ConnectFailed`
+/// (safe to retry for any method); any other send failure returns `Transport` (retry only for safe methods) or
 /// `TimedOut` (never retried).
 #[allow(clippy::too_many_arguments)]
 async fn send_proven_local(
@@ -2752,9 +2794,9 @@ async fn send_proven_local(
         .body(http_body_util::Full::new(body))
         .map_err(|e| UpstreamError::ConnectFailed(format!("{}: {}", host, e)))?;
     if let Some(d) = deadline {
-        match tokio::time::timeout(d, sender.send_request(req)).await {
+        match tokio::time::timeout(d, sender.try_send_request(req)).await {
             Ok(Ok(resp)) => Ok(Upstream::Proven(resp)),
-            Ok(Err(e)) => Err(UpstreamError::Transport(format!("{}: {}", host, e))),
+            Ok(Err(e)) => Err(classify_hyper_try_send_error(host, e)),
             Err(_) => Err(UpstreamError::TimedOut(format!(
                 "{}: request timed out after {}",
                 host,
@@ -2763,10 +2805,10 @@ async fn send_proven_local(
         }
     } else {
         sender
-            .send_request(req)
+            .try_send_request(req)
             .await
             .map(Upstream::Proven)
-            .map_err(|e| UpstreamError::Transport(format!("{}: {}", host, e)))
+            .map_err(|e| classify_hyper_try_send_error(host, e))
     }
 }
 
@@ -2947,9 +2989,6 @@ async fn proxy_http_handler_with_deadline(
                 }
             }
             let mut builder = state.client().request(req_method.clone(), &target_url);
-            if let Some(d) = deadline {
-                builder = builder.timeout(d);
-            }
             for (k, v) in forwarded.iter() {
                 builder = builder.header(k.clone(), v.clone());
             }
@@ -2963,7 +3002,26 @@ async fn proxy_http_handler_with_deadline(
             if !body_bytes.is_empty() {
                 builder = builder.body(body_bytes.clone());
             }
-            builder.send().await.map(Upstream::Pooled).map_err(|e| classify_reqwest_error(&e))
+            // Bound only waiting for the response headers here (not `.timeout(d)` on the builder, which also
+            // caps the response body and would cut `application/octet-stream` / attachment downloads). Non-stream
+            // response bodies are bounded separately via `into_bounded_body` once headers are inspected.
+            if let Some(d) = deadline {
+                match tokio::time::timeout(d, builder.send()).await {
+                    Ok(Ok(resp)) => Ok(Upstream::Pooled(resp)),
+                    Ok(Err(e)) => Err(classify_reqwest_error(&e)),
+                    Err(_) => Err(UpstreamError::TimedOut(format!(
+                        "{}: request timed out after {}",
+                        host,
+                        format_deadline(d)
+                    ))),
+                }
+            } else {
+                builder
+                    .send()
+                    .await
+                    .map(Upstream::Pooled)
+                    .map_err(|e| classify_reqwest_error(&e))
+            }
         };
 
         let mut attempt_started = tokio::time::Instant::now();
@@ -4164,6 +4222,19 @@ mod tests {
         assert_eq!(request_deadline(&Method::POST, "/api/messages", &empty), Some(DEFAULT_REQUEST_DEADLINE));
         assert_eq!(request_deadline(&Method::GET, "/", &empty), Some(DEFAULT_REQUEST_DEADLINE));
 
+        // Chained git write routes match server/git-api.mjs worst-case command chain + 30 s grace.
+        for git_write in [
+            "/__vibesquad/git/commit",
+            "/__vibesquad/git/push",
+            "/__vibesquad/git/pr-create",
+            "/__vibesquad/git/discard",
+            "/__vibesquad/git/gh-clone?x=1",
+        ] {
+            assert_eq!(request_deadline(&Method::POST, git_write, &empty), Some(GIT_WRITE_DEADLINE), "POST {git_write}");
+        }
+        assert_eq!(request_deadline(&Method::GET, "/__vibesquad/git/status", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+        assert_eq!(request_deadline(&Method::POST, "/__vibesquad/git/", &empty), Some(DEFAULT_REQUEST_DEADLINE));
+
         // Slow synchronous guest-turn endpoints match server/relay-wiring.mjs relayGuestTimeout.
         assert_eq!(request_deadline(&Method::POST, "/__vibesquad/council/ask", &empty), Some(COUNCIL_ASK_DEADLINE));
         assert_eq!(request_deadline(&Method::POST, "/__vibesquad/conference/room-1/round", &empty), Some(CONFERENCE_ROUND_DEADLINE));
@@ -4344,7 +4415,7 @@ mod tests {
         assert!(v["detail"].as_str().unwrap_or("").contains("250ms"), "{v}");
         assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "timed-out POST must not be retried");
 
-        // 2. Hung HTML document navigation renders the Reconnecting page with the timeout detail.
+        // 2. Hung HTML document navigation renders the static Request Timed Out page (no auto-reload loop).
         let req = Request::builder()
             .method("GET")
             .uri("/app-slow")
@@ -4355,7 +4426,8 @@ mod tests {
         let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let html = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).to_string();
-        assert!(html.contains("Reconnecting") && html.contains("timed out"), "{html}");
+        assert!(html.contains("Request Timed Out") && html.contains("timed out"), "{html}");
+        assert!(!html.contains("/__desktop/ping") && !html.contains("setInterval"), "timeout page must not auto-poll or reload: {html}");
 
         // 3. SSE stream running ~500 ms (> 250 ms non-stream deadline) completes without being cut off.
         let req = Request::builder()
@@ -4379,6 +4451,316 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+    }
+
+    #[tokio::test]
+    async fn pooled_octet_stream_download_past_deadline_arrives_whole_while_ordinary_body_is_cut() {
+        use axum::routing::get;
+        let slow_stream = || {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+            });
+            Body::from_stream(s)
+        };
+        let upstream = Router::new()
+            .route(
+                "/api/export",
+                get(move || async move {
+                    Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(slow_stream())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/slow-json",
+                get(move || async move {
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(slow_stream())
+                        .unwrap()
+                }),
+            );
+
+        let host = spawn_upstream(upstream).await;
+        // Pooled path (no local token).
+        let state = direct_state(&host);
+        assert!(state.local_token().is_none());
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Slow application/octet-stream body on a non-extension path must arrive whole past the 250 ms deadline.
+        let req = Request::builder().method("GET").uri("/api/export").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("octet-stream download must not be cut at the header deadline");
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+
+        // 2. Slow ordinary application/json body is still cut at the deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "ordinary slow body on pooled path must be cut at the deadline");
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_post_is_not_replayed_on_post_connect_drop_while_get_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let saw_token = Arc::new(AtomicUsize::new(0));
+        let saw_token_srv = saw_token.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let hits_srv = hits_srv.clone();
+                let saw_token_srv = saw_token_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n]);
+                    let Some(after_prefix) = first.strip_prefix("GET /__vibesquad/local-proof?c=") else {
+                        // Health probes from ensure_local_server_running (/api/auth/status, /).
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        return;
+                    };
+                    let nonce = after_prefix.split([' ', '&', '\r', '\n']).next().unwrap_or("");
+                    let proof: String = local_proof::local_proof(TEST_TOKEN, nonce, port)
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
+                    let body = format!("{{\"proof\":\"{}\",\"port\":{}}}", proof, port);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Read the real proxied request on the same proven socket.
+                    let mut req_buf = Vec::new();
+                    loop {
+                        let Ok(m) = s.read(&mut buf).await else { return };
+                        if m == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&buf[..m]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                    if head.contains(&format!("{}: {}", LOCAL_TOKEN_HEADER, TEST_TOKEN)) {
+                        saw_token_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 1 {
+                        drop(s); // post-connect drop before response
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = local_token_state(&addr.to_string());
+        state.config.write().unwrap().server_mode = "local".into();
+        assert_eq!(state.local_token().as_deref(), Some(TEST_TOKEN));
+
+        // 1. Dropped POST on proven hyper path: sent once, 502, never replayed.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(Body::from("{\"x\":1}"))
+            .unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "proven POST must not be replayed");
+        assert_eq!(saw_token.load(Ordering::SeqCst), 1, "request must have used the proven token path");
+
+        // 2. Dropped GET on proven hyper path: retried once and succeeds with 200.
+        hits.store(0, Ordering::SeqCst);
+        saw_token.store(0, Ordering::SeqCst);
+        let req = Request::builder().method("GET").uri("/api/read").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "proven GET must retry once after a post-connect drop");
+        assert_eq!(saw_token.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_file(&state.local_token_file);
+        let _ = fs::remove_dir_all(state.pid_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn proven_hyper_deadline_cuts_hung_post_and_slow_ordinary_body_but_keeps_octet_stream_whole() {
+        use axum::routing::{get, post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let hang_hits = Arc::new(AtomicUsize::new(0));
+        let hang_hits_srv = hang_hits.clone();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_hang = token_hits.clone();
+        let token_hits_json = token_hits.clone();
+        let token_hits_bin = token_hits.clone();
+
+        let slow_stream = || {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("chunk")), n + 1))
+            });
+            Body::from_stream(s)
+        };
+
+        let upstream = Router::new()
+            .route(
+                "/__vibesquad/local-proof",
+                get(move |q: axum::extract::Query<HashMap<String, String>>| async move {
+                    let nonce = q.get("c").cloned().unwrap_or_default();
+                    let proof: String = local_proof::local_proof(TEST_TOKEN, &nonce, port)
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
+                    Json(json!({ "proof": proof, "port": port }))
+                }),
+            )
+            .route(
+                "/api/hang",
+                post(move |headers: HeaderMap| {
+                    let hang_hits_srv = hang_hits_srv.clone();
+                    let token_hits_hang = token_hits_hang.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_hang.fetch_add(1, Ordering::SeqCst);
+                        }
+                        hang_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        "too late"
+                    }
+                }),
+            )
+            .route(
+                "/api/slow-json",
+                get(move |headers: HeaderMap| {
+                    let token_hits_json = token_hits_json.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_json.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .body(slow_stream())
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/api/slow-bin",
+                get(move |headers: HeaderMap| {
+                    let token_hits_bin = token_hits_bin.clone();
+                    async move {
+                        if headers.get(LOCAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(TEST_TOKEN) {
+                            token_hits_bin.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Response::builder()
+                            .header("content-type", "application/octet-stream")
+                            .body(slow_stream())
+                            .unwrap()
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = local_token_state(&addr.to_string());
+        assert_eq!(state.local_token().as_deref(), Some(TEST_TOKEN));
+        let short = Some(Duration::from_millis(250));
+
+        // 1. Hung POST -> 504 after one hit.
+        let req = Request::builder().method("POST").uri("/api/hang").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(hang_hits.load(Ordering::SeqCst), 1, "hung proven POST must not be retried");
+
+        // 2. Slow ordinary body -> cut at deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-json").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        assert!(res.is_err(), "slow ordinary body on proven path must be cut at deadline");
+
+        // 3. Slow octet-stream body -> arrives whole past deadline.
+        let req = Request::builder().method("GET").uri("/api/slow-bin").body(Body::empty()).unwrap();
+        let resp = proxy_http_handler_with_deadline(state.clone(), req, short).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("slow octet-stream body on proven path must arrive whole");
+        assert_eq!(String::from_utf8_lossy(&body), "chunk".repeat(5));
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3, "all 3 requests must have used the proven token path");
+        let _ = fs::remove_file(&state.local_token_file);
+    }
+
+    #[tokio::test]
+    async fn hyper_try_send_error_retries_only_when_request_was_never_written() {
+        // 1. Connection task dropped before send: hyper recovers the unsent request -> ConnectFailed (POST retryable).
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+            .await
+            .unwrap();
+        drop(conn);
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(http_body_util::Full::new(axum::body::Bytes::from("{\"x\":1}")))
+            .unwrap();
+        let err = sender.try_send_request(req).await.unwrap_err();
+        assert!(err.message().is_some(), "canceled unsent request must be recovered by hyper");
+        let classified = classify_hyper_try_send_error("127.0.0.1:4180", err);
+        assert!(matches!(classified, UpstreamError::ConnectFailed(_)), "got {classified:?}");
+        assert!(should_retry_upstream(&Method::POST, &classified));
+
+        // 2. Request written onto the wire, then peer drops before responding: hyper does NOT recover -> Transport (POST not retryable).
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let n = tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await.unwrap();
+            assert!(n > 0, "server must have received request bytes");
+            drop(server_io);
+        });
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/api/mutate")
+            .body(http_body_util::Full::new(axum::body::Bytes::from("{\"x\":1}")))
+            .unwrap();
+        let err = sender.try_send_request(req).await.unwrap_err();
+        server_task.await.unwrap();
+        assert!(err.message().is_none(), "post-write error must not recover request");
+        let classified = classify_hyper_try_send_error("127.0.0.1:4180", err);
+        assert!(matches!(classified, UpstreamError::Transport(_)), "got {classified:?}");
+        assert!(!should_retry_upstream(&Method::POST, &classified));
     }
 
     #[test]
