@@ -954,6 +954,51 @@ export function undoRequestText(o: { screenName: string; screenId?: string; vers
 export type BuildRequest = { version: number; at: string };
 const buildRequestStorageKey = (project: string) => `vibesquad.wireframe.buildRequest.v1:${project}`;
 
+export type PendingBuildRequest = {
+  project: string;
+  artifactId: string;
+  version: number;
+  targetId: string;
+  /** First line of buildRequestText so small edits before Send still mark the request sent. */
+  match: string;
+};
+export const BUILD_REQUEST_SENT_EVENT = "vs:wireframe-build-request-sent";
+const pendingBuildRequests = new Map<string, PendingBuildRequest>();
+
+/** Stage a drafted build request so it is only recorded once the owner presses Send in chat. */
+export function stagePendingBuildRequest(req: PendingBuildRequest): void {
+  if (!req.project || !req.targetId || !MOCK_ARTIFACT_ID_RE.test(req.artifactId)) return;
+  if (!Number.isInteger(req.version) || req.version < 1 || !req.match) return;
+  pendingBuildRequests.set(`${req.project}\0${req.artifactId}`, { ...req });
+}
+
+/** Record any staged build requests whose text was just sent to `targetId`. */
+export function commitPendingBuildRequests(
+  targetId: string,
+  sentText: string,
+  store: Store | null = defaultStore(),
+  at: string = new Date().toISOString(),
+): { project: string; artifactId: string; version: number; saved: boolean }[] {
+  if (!targetId || !sentText) return [];
+  const results: { project: string; artifactId: string; version: number; saved: boolean }[] = [];
+  for (const [key, req] of [...pendingBuildRequests.entries()]) {
+    if (req.targetId !== targetId || !sentText.includes(req.match)) continue;
+    pendingBuildRequests.delete(key);
+    const saved = saveBuildRequest(req.project, req.artifactId, { version: req.version, at }, store);
+    results.push({ project: req.project, artifactId: req.artifactId, version: req.version, saved });
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent(BUILD_REQUEST_SENT_EVENT, {
+        detail: { project: req.project, artifactId: req.artifactId, version: req.version, saved },
+      }));
+    }
+  }
+  return results;
+}
+
+export function resetPendingBuildRequestsForTest(): void {
+  pendingBuildRequests.clear();
+}
+
 /** The last time the owner drafted a build request for a mock artifact version (browser clock). */
 export function loadBuildRequests(project: string, store: Store | null = defaultStore()): Record<string, BuildRequest> {
   if (!store || !project) return {};

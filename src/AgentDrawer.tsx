@@ -66,6 +66,7 @@ import { BoringWorkingNow, boringChatVars } from "./BoringWorkingNow";
 import { RightDock } from "./RightDock";
 import { BoringContextPanel, useContextPanel } from "./BoringContextPanel";
 import { usePhoneBackLayer } from "./phoneBack";
+import { commitPendingBuildRequests } from "./wireframeStationLogic";
 
 export { localImageSrc } from "./Timeline";
 export type { Entry } from "./Timeline";
@@ -739,6 +740,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           createdAt: Date.now(),
           ...(queuedImages.length ? { images: queuedImages } : {}),
         });
+        commitPendingBuildRequests(sendTargetId, queuedText);
         if (agentGenRef.current === opGen) {
           clearDraft();
           imgs.clear();
@@ -898,6 +900,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           pendingBubble = true;
           await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior });
         }
+        commitPendingBuildRequests(sendTargetId, text);
         if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {
           dismissDecision(pinnedDismissKey);
         }

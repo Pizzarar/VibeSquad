@@ -73,8 +73,36 @@ type RemountState = {
 };
 
 // Preserve the active screen and view across shell remounts (e.g. BoringShellV2 switching between cockpit and portal on Project overview).
+export const REMOUNT_CACHE_MAX = 20;
 const remountCache = new Map<string, RemountState>();
 const routeKeyOf = (project: string, screenId?: string, artifactId?: string) => `${project}\0${screenId ?? ""}\0${artifactId ?? ""}`;
+
+function getRemountCache(key: string): RemountState | undefined {
+  const hit = remountCache.get(key);
+  if (!hit) return undefined;
+  remountCache.delete(key);
+  remountCache.set(key, hit);
+  return hit;
+}
+
+function setRemountCache(key: string, value: RemountState): void {
+  if (remountCache.has(key)) remountCache.delete(key);
+  remountCache.set(key, value);
+  while (remountCache.size > REMOUNT_CACHE_MAX) {
+    const oldest = remountCache.keys().next().value;
+    if (oldest === undefined) break;
+    remountCache.delete(oldest);
+  }
+}
+
+export function clearWireframeRemountCache(routeKey?: string): void {
+  if (routeKey === undefined) remountCache.clear();
+  else remountCache.delete(routeKey);
+}
+
+export function getWireframeRemountCacheKeysForTest(): string[] {
+  return [...remountCache.keys()];
+}
 
 export default function WireframeBody(props: { project: string; screenId?: string; artifactId?: string }) {
   const inMockFrame = useStationMockFrame();
@@ -90,7 +118,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const keptOf = (c?: RemountState) => ({ linkedOverrides: c?.linkedOverrides, customScreenNames: c?.customScreenNames, pendingCaptures: c?.pendingCaptures, snapshotScreens: c?.snapshotScreens });
   // Opened without a screen: go back to where the owner left off, also after a reload or a trip to take a picture.
   const fromLast = (): RemountState | undefined => {
-    const cached = remountCache.get(routeKey);
+    const cached = getRemountCache(routeKey);
     const last = inMockFrame && !props.screenId && !props.artifactId ? loadLastOpen(props.project) : null;
     if (!last || (cached && cached.at >= last.at)) return cached;
     const slot = initialSlot(last);
@@ -157,10 +185,21 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     prevProps.current.project === props.project &&
     prevProps.current.screenId === props.screenId &&
     prevProps.current.artifactId === props.artifactId;
+  const closedRef = useRef(false);
   useEffect(() => {
-    if (!isRouteSynced) return;
+    closedRef.current = false;
+    const onStation = (e: Event) => {
+      if ((e as CustomEvent<{ stationId?: unknown }>).detail?.stationId !== "__close__") return;
+      closedRef.current = true;
+      clearWireframeRemountCache(routeKey);
+    };
+    window.addEventListener("vs:shell-open-station", onStation);
+    return () => window.removeEventListener("vs:shell-open-station", onStation);
+  }, [routeKey]);
+  useEffect(() => {
+    if (!isRouteSynced || closedRef.current) return;
     if (inMockFrame && (activeScreenId || unlinkedArtifactId)) saveLastOpen(props.project, { screenId: activeScreenId, artifactId: unlinkedArtifactId, view, step: steps[loopKey(activeSlotKey)] ?? "riff" });
-    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens, at: Date.now() });
+    setRemountCache(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens, at: Date.now() });
   }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens]);
 
   useEffect(() => {

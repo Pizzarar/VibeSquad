@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { usePhoneBackLayer } from "./phoneBack";
 
@@ -18,6 +18,8 @@ export function ImageLightbox({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showImg = !!src && failedSrc !== src;
 
   usePhoneBackLayer(true, () => onCloseRef.current());
 
@@ -79,12 +81,24 @@ export function ImageLightbox({
           </button>
         </div>
         <div className="pv-lightbox-stage" onClick={onClose}>
-          <img
-            className="pv-lightbox-img"
-            src={src}
-            alt={alt}
-            onClick={(e) => e.stopPropagation()}
-          />
+          {showImg ? (
+            <img
+              className="pv-lightbox-img"
+              src={src}
+              alt={alt}
+              onClick={(e) => e.stopPropagation()}
+              onError={() => setFailedSrc(src)}
+            />
+          ) : (
+            <div
+              className="pv-lightbox-error"
+              role="status"
+              data-testid="pv-image-lightbox-error"
+              onClick={(e) => e.stopPropagation()}
+            >
+              Preview could not be loaded.
+            </div>
+          )}
         </div>
       </div>
     </div>,

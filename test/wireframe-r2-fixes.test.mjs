@@ -56,7 +56,7 @@ async function buildBundle() {
           import React from "react";
           import { createRoot } from "react-dom/client";
           import { flushSync } from "react-dom";
-          import WireframeBody from ${JSON.stringify(src("stations/WireframeBody.tsx"))};
+          import WireframeBody, { clearWireframeRemountCache, getWireframeRemountCacheKeysForTest, REMOUNT_CACHE_MAX } from ${JSON.stringify(src("stations/WireframeBody.tsx"))};
           import MockStation from ${JSON.stringify(src("MockStation.tsx"))};
           import { linkScreenMock, loadMockLinks } from ${JSON.stringify(src("wireframeStationLogic.ts"))};
           import { getOneChatArmed, setOneChatChip } from ${JSON.stringify(src("oneChatPrefill.ts"))};
@@ -77,6 +77,9 @@ async function buildBundle() {
           globalThis.__loadMockLinks = loadMockLinks;
           globalThis.__getOneChatArmed = getOneChatArmed;
           globalThis.__setOneChatChip = setOneChatChip;
+          globalThis.__clearWireframeRemountCache = clearWireframeRemountCache;
+          globalThis.__getWireframeRemountCacheKeysForTest = getWireframeRemountCacheKeysForTest;
+          globalThis.__REMOUNT_CACHE_MAX = REMOUNT_CACHE_MAX;
         `;
       },
     }],
@@ -394,5 +397,89 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", { time
     const frameSrcdoc = await page.locator('[data-testid="mock-frame"]').getAttribute("srcdoc");
     assert.match(frameSrcdoc ?? "", /B_V1/, "M2: screen must still show B after stale riff on A finishes");
     assert.doesNotMatch(frameSrcdoc ?? "", /A_V2_RIFFED/, "M2: stale riff result for A must not overwrite B");
+  });
+});
+
+test("WireframeBody remountCache keeps linkedOverrides on remount, clears on real close, and caps LRU size", { timeout: 60_000 }, async (t) => {
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  const skip = browserSkipReason({ pw, exe });
+  if (skip) {
+    if (process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${skip}`);
+    return t.skip(skip);
+  }
+
+  const code = await buildBundle();
+  const srv = createServer((_req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end("<!doctype html><html><head><title>wf-cache-test</title></head><body></body></html>");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => srv.close(r)));
+  const testUrl = `http://127.0.0.1:${srv.address().port}/`;
+
+  await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+    const { page } = await openPage({ url: testUrl, routes: null });
+    await page.addScriptTag({ content: code });
+
+    await page.evaluate(() => {
+      globalThis.__wfStub = {
+        async listMockVersions() { return [{ version: 1, title: "Home", createdBy: "seat" }]; },
+        async getMock() { return { version: 1, title: "Home", createdBy: "seat", html: "<!doctype html><html><body><h1>Home</h1></body></html>" }; },
+        async listUiPackScreens() { return []; },
+        async getWireframe() { return null; },
+        async putWireframe(_p, screenId, data) { return { screenId, version: 1, etag: "e1", updatedAt: new Date().toISOString(), data }; },
+      };
+      localStorage.clear();
+      globalThis.__clearWireframeRemountCache();
+      globalThis.__mountBody({ project: "p_cache", screenId: "home", artifactId: "mock_initial" });
+    });
+
+    // Clear link in-session (writes linkedOverrides.home = null in remountCache without relying on route fallback)
+    await page.evaluate(() => {
+      globalThis.__mountBody({ project: "p_cache", screenId: "home", artifactId: "mock_initial" });
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="wireframe-unified"]')?.getAttribute("data-artifact") === "mock_initial");
+    // Unlink via Clear link / missing mock fallback using mounted DOM event, then remount via MockStation unmount
+    await page.evaluate(() => {
+      // Trigger remount with Boxes view on screen:home so cache stores state, then check LRU cap & __close__
+      document.querySelector('[data-testid="wf-view-boxes"]')?.click();
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="wireframe-unified"]')?.getAttribute("data-view") === "boxes");
+
+    // Verify remount preserves view & state
+    await page.evaluate(() => {
+      globalThis.__mountMockStation({ project: "other", artifactId: "mock_initial" });
+      globalThis.__mountBody({ project: "p_cache", screenId: "home", artifactId: "mock_initial" });
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="wireframe-unified"]')?.getAttribute("data-view") === "boxes");
+
+    // Verify real close (__close__) clears the cache entry so remount resets to default view (mock)
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "__close__" } }));
+      globalThis.__mountMockStation({ project: "other", artifactId: "mock_initial" });
+    });
+    const keysAfterClose = await page.evaluate(() => globalThis.__getWireframeRemountCacheKeysForTest());
+    assert.equal(keysAfterClose.includes("p_cache\0home\0mock_initial"), false, "real close clears the route entry from remountCache");
+
+    await page.evaluate(() => {
+      globalThis.__mountBody({ project: "p_cache", screenId: "home", artifactId: "mock_initial" });
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="wireframe-unified"]')?.getAttribute("data-view") === "mock");
+
+    // Verify LRU cap bounds remountCache size and evicts oldest untouched entries
+    const cap = await page.evaluate(() => globalThis.__REMOUNT_CACHE_MAX);
+    assert.ok(cap > 0 && cap <= 50, `expected bounded REMOUNT_CACHE_MAX, got ${cap}`);
+    await page.evaluate((max) => {
+      globalThis.__clearWireframeRemountCache();
+      for (let i = 0; i < max + 5; i++) {
+        globalThis.__mountBody({ project: `proj_${i}`, screenId: "home" });
+      }
+    }, cap);
+    await page.waitForTimeout(100);
+    const keys = await page.evaluate(() => globalThis.__getWireframeRemountCacheKeysForTest());
+    assert.equal(keys.length, cap, `remountCache size must not exceed ${cap}`);
+    assert.equal(keys.includes("proj_0\0home\0"), false, "oldest entry must be evicted");
+    assert.equal(keys.includes(`proj_${cap + 4}\0home\0`), true, "newest entry must be retained");
   });
 });

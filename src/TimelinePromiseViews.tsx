@@ -106,8 +106,6 @@ function PartThumbnail({
 }: {
   part: PromisePart;
   size: "sm" | "lg";
-  light?: boolean;
-  workingUnavailable?: boolean;
 }) {
   const src = safePartImageUrl(part.image);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
@@ -357,7 +355,7 @@ export function PromisePartDetail({
         <p className="pv-detail-empty">No pieces listed yet.</p>
       )}
       <div className="pv-detail-media" data-ready={part.ready || undefined}>
-        <PartThumbnail part={part} size="lg" light={light} workingUnavailable={workingUnavailable} />
+        <PartThumbnail part={part} size="lg" />
       </div>
     </div>
   );
@@ -1657,7 +1655,7 @@ export function PromiseMapView({
                       data-working-unknown={workingUnavailable || undefined}
                       data-selected={isSelected || undefined}
                     >
-                      <PartThumbnail part={part} size="sm" light={light} workingUnavailable={workingUnavailable} />
+                      <PartThumbnail part={part} size="sm" />
                       <span className="pv-part-name" title={part.title}>{part.title}</span>
                       {working && (
                         <span className="pv-map-worker-mark" title={workerTitle}>
@@ -2034,7 +2032,7 @@ export function PromiseDonutView({
               </div>
               <SegmentedProgressBar part={selectedPart} />
               <div className="pv-detail-media pv-phone-preview-media" data-ready={selectedPart.ready || undefined}>
-                <PartThumbnail part={selectedPart} size="lg" light={light} workingUnavailable={workingUnavailable} />
+                <PartThumbnail part={selectedPart} size="lg" />
               </div>
             </section>
           ) : (
