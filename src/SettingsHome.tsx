@@ -151,14 +151,15 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   };
 
   const finishJump = (seq: number) => {
-    jumpingRef.current = false;
+    if (jumpSeqRef.current === seq) jumpingRef.current = false;
     setJumpTarget((cur) => (cur?.seq === seq ? null : cur));
   };
 
   useEffect(() => {
     if (!jumpTarget || searching || section !== jumpTarget.section) return;
     if (jumpTarget.section === "projects") return; // Handled by TeamSettingsModal once mounted and loaded.
-    if (paneRef.current && flashSettingTarget(paneRef.current, jumpTarget.id)) {
+    if (paneRef.current) {
+      flashSettingTarget(paneRef.current, jumpTarget.id);
       finishJump(jumpTarget.seq);
     }
   }, [jumpTarget, searching, section, visited]);
