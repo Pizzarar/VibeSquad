@@ -40,7 +40,7 @@ import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
-import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
+import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
@@ -921,7 +921,12 @@ async function commandLog(flags) {
     if (typeof flags.overrideCaller !== "string" || typeof flags.overrideLane !== "string") {
       throw new Error('usage: vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>');
     }
-    textRaw = formatReviewOverrideAuth({ caller: flags.overrideCaller, lane: flags.overrideLane, note: textRaw });
+    textRaw = formatReviewOverrideAuth({
+      caller: flags.overrideCaller,
+      lane: flags.overrideLane,
+      note: textRaw,
+      canonicalizeLane: (raw) => canonicalOverrideLane(raw, loadTeamsFile().teams, identity.team?.id ?? identity.team),
+    });
   }
   if (overrideWindowAuth) {
     if (rawType !== "decision") throw new Error("--override-lanes/--override-until/--override-model apply to decision entries only");

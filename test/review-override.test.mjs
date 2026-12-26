@@ -1896,21 +1896,37 @@ test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, remo
   setPaseo(api);
   setPaseoCode(api);
 
-  // @code in decision matches canonical lane id on caller.
+  // idea-3666: @code / bare code are canonicalized at issue time via formatReviewOverrideAuth(..., canonicalizeLane);
+  // raw handles written directly to the log without canonicalization fail closed at redeem time.
+  const canonAtIssue = (raw) => {
+    const q = String(raw ?? "").trim().replace(/^@+/, "").toLowerCase();
+    return q === "bug" || q === "bug-chaser" ? bugLaneId : "";
+  };
   assert.deepEqual(parseReviewOverrideAuth("review-override-auth caller=rn-bug-b4 lane=@bug"), {
     caller: "rn-bug-b4", lane: "@bug", note: "",
   });
   assert.equal(parseReviewOverrideAuth("review-override-auth caller=@rn-bug-b4 lane=@bug"), null);
-  assert.equal(formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug" }), `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  assert.equal(
+    formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug", canonicalizeLane: canonAtIssue }),
+    `review-override-auth caller=${bugCaller.id} lane=${bugLaneId}`,
+  );
+  assert.throws(() => formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug" }), /invalid lane id/);
 
-  const refAtCode = logDecision(hub.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  // Issued via canonicalizeLane -> stores canonical lane id and authorizes caller.
+  const refAtCode = logDecision(hub.id, formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug", canonicalizeLane: canonAtIssue }));
   await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refAtCode });
   assert.equal(posts.length, 1);
 
-  // Bare code in decision matches canonical lane id on caller.
-  const refBareCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=bug`);
+  // Bare code issued via canonicalizeLane -> stores canonical lane id and authorizes caller.
+  const refBareCode = logDecision("owner", formatReviewOverrideAuth({ caller: bugCaller.id, lane: "bug", canonicalizeLane: canonAtIssue }));
   await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refBareCode });
   assert.equal(posts.length, 2);
+
+  // Raw uncanonicalized @code or bare code in the log fails closed (idea-3666).
+  const refRawAtCode = logDecision(hub.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refRawAtCode }), refused);
+  const refRawBareCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=bug`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refRawBareCode }), refused);
 
   // Canonical lane id in decision matches @code on caller.
   const refCanonForCode = logDecision(hub.id, `review-override-auth caller=${bugCodeCaller.id} lane=${bugLaneId}`);
@@ -2101,10 +2117,10 @@ test("idea-3614 B4 H1: canonicalOverrideLane refuses id/alias, name, and code co
   await runCollisionCase(deskLanes, "desk", "desk", true, "desk caller + desk decision allowed");
   await runCollisionCase(deskLanes, "desk-redesign", "desk", false, "desk-redesign caller + desk decision refused");
   await runCollisionCase(deskLanes, "desk", "desk-redesign", false, "desk caller + desk-redesign decision refused");
-  await runCollisionCase(deskLanes, "desk", "Desk", true, "desk caller + Desk decision allowed (case-insensitive id match -> desk)");
-  await runCollisionCase(deskLanes, "Desk", "desk", true, "Desk caller + desk decision allowed (case-insensitive id match -> desk)");
-  await runCollisionCase(deskLanes, "desk-redesign", "Desk", false, "desk-redesign caller + Desk decision refused (Desk -> desk)");
-  await runCollisionCase(deskLanes, "Desk", "desk-redesign", false, "Desk caller + desk-redesign decision refused (Desk -> desk)");
+  await runCollisionCase(deskLanes, "desk", "Desk", false, "desk caller + non-canonical Desk decision refused (idea-3666)");
+  await runCollisionCase(deskLanes, "Desk", "desk", true, "Desk caller + canonical desk decision allowed (case-insensitive caller id -> desk)");
+  await runCollisionCase(deskLanes, "desk-redesign", "Desk", false, "desk-redesign caller + Desk decision refused");
+  await runCollisionCase(deskLanes, "Desk", "desk-redesign", false, "Desk caller + desk-redesign decision refused");
   await runCollisionCase(deskLanes, "desk-redesign", "desk-redesign", true, "desk-redesign caller + desk-redesign decision allowed");
 
   // Duplicate live ids differing only in case fail closed.
@@ -2178,4 +2194,73 @@ test("idea-3614 B4: specific refusal text (expected caller/lane, hub lead unveri
   const vsSource = readFileSync(join(process.cwd(), "cli", "vs.mjs"), "utf8");
   assert.match(vsSource, /overrideAuthRef authorizes a provider\/model pin only/);
   assert.match(vsSource, /vs verdict <id1> <id2> --branch <b> --cwd <w>/);
+});
+
+test("idea-3666: override records canonicalize lane at issue and never rebind on registry change at redeem", async t => {
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+
+  // Registry at issue time: @bug -> bug-chaser.
+  const teamsAtIssue = [
+    {
+      id: team,
+      lanes: [
+        { id: team },
+        { id: "bug-chaser", name: "Bug Chaser", code: "bug" },
+        { id: "bug-v2", name: "Bug V2" },
+      ],
+    },
+  ];
+  writeFileSync(teamsPath, JSON.stringify({ teams: teamsAtIssue }));
+
+  const now = Date.now();
+  // 1. Pre-existing / raw handle record (lane=@bug or lane=bug) must fail closed at redeem time,
+  //    even if a registry change moves code "bug" to bug-v2 within 15 minutes.
+  const canonAfterChange = (raw) => {
+    const q = String(raw ?? "").trim().replace(/^@+/, "").toLowerCase();
+    if (q === "bug" || q === "bug-v2") return "bug-v2";
+    if (q === "bug-chaser") return "bug-chaser";
+    return "";
+  };
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-3666 lane=@bug", {
+      caller: "rn-3666", lane: "bug-v2", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange,
+    }),
+    "",
+    "raw @bug handle must not rebind to bug-v2 after registry change",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-3666 lane=bug", {
+      caller: "rn-3666", lane: "bug-v2", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange,
+    }),
+    "",
+    "raw bare code handle must not rebind to bug-v2 after registry change",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-3666 lane=@bug", {
+      caller: "rn-3666", lane: "bug-chaser", issuedAt: now - 1000, now, canonicalizeLane: (v) => (v === "@bug" || v === "bug-chaser" ? "bug-chaser" : ""),
+    }),
+    "",
+    "legacy record storing raw @bug handle fails closed",
+  );
+
+  // 2. Issuing with canonicalizeLane stores the canonical lane id, so a later registry change
+  //    cannot shift the binding to bug-v2 while bug-chaser still redeems.
+  const issued = formatReviewOverrideAuth({
+    caller: "rn-3666",
+    lane: "@bug",
+    canonicalizeLane: (v) => (v === "@bug" || v === "bug-chaser" ? "bug-chaser" : ""),
+  });
+  assert.equal(issued, "review-override-auth caller=rn-3666 lane=bug-chaser");
+  assert.equal(
+    matchReviewOverrideAuth(issued, { caller: "rn-3666", lane: "bug-v2", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange }),
+    "",
+  );
+  assert.equal(
+    matchReviewOverrideAuth(issued, { caller: "rn-3666", lane: "bug-chaser", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange }),
+    "caller",
+  );
+  // Issuing with raw @code without canonicalizeLane is refused.
+  assert.throws(() => formatReviewOverrideAuth({ caller: "rn-3666", lane: "@bug" }), /invalid lane id/);
 });

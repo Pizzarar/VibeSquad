@@ -91,14 +91,16 @@ const liveForCard = (team, cardId) => [...live.values()].find((g) => g.team === 
  * restart the card is spent for good. Sync end to end, so one server process cannot interleave two mints.
  * @param {{ team?: string, lane?: string, caller?: string, cardId?: string, issuer?: string, now?: number, homeDir?: string }} [opts]
  */
-export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = Date.now(), homeDir } = {}) {
+export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = Date.now(), homeDir, canonicalizeLane } = {}) {
   if (!team || !lane || !cardId) throw new Error("a grant needs a team, lane and card id");
   if (!CARD_ID_RE.test(String(cardId))) throw new Error("a grant needs a plain card id");
   if (!String(caller ?? "").startsWith("rn-")) throw new Error("a grant binds to an agent caller (rn-...)");
+  const resolvedLane = typeof canonicalizeLane === "function" ? String(canonicalizeLane(lane) ?? "").trim() : String(lane);
+  if (!resolvedLane) throw new Error("a grant lane could not be resolved to a unique live lane id");
   pruneGrants({ now });
   const held = liveForCard(team, cardId);
   if (held) {
-    if (held.caller !== String(caller) || held.lane !== String(lane)) throw new Error("this card already holds a grant for another caller or lane");
+    if (held.caller !== String(caller) || held.lane !== resolvedLane) throw new Error("this card already holds a grant for another caller or lane");
     return { grant: held, reused: true };
   }
   const spent = () => Object.assign(new Error("this card already issued its one grant (used, expired or revoked); have the lane ask again"), { code: "GRANT_CARD_SPENT" });
@@ -109,7 +111,7 @@ export function mintGrant({ team, lane, caller, cardId, issuer = "owner", now = 
   realDir(dir);
   const id = randomBytes(16).toString("hex");
   const grant = Object.freeze({
-    id, team: String(team), lane: String(lane), caller: String(caller), cardId: String(cardId), issuer: String(issuer),
+    id, team: String(team), lane: resolvedLane, caller: String(caller), cardId: String(cardId), issuer: String(issuer),
     issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + GRANT_TTL_MS).toISOString(),
   });
   try {
