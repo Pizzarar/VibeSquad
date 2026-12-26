@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createTcpServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,8 +11,10 @@ import { runGrouped } from "../server/preview-safe.mjs";
 import {
   applyWebRendererOverride,
   buildGodotWeb,
+  createHeadTailCapture,
   discoverGodotEngines,
   extractBranchScriptErrorLocation,
+  formatTimeoutMessage,
   isGodotProject,
   parseGodotVersion,
   pickGodotEngine,
@@ -177,13 +180,14 @@ test("stub engine builds single-threaded web release, scrubs env, writes preset 
   assert.ok(calls[1].args.includes("--export-release"));
   for (const c of calls) {
     assert.equal(c.secret, null, "host secrets must not leak to Godot");
-    assert.ok(c.home.startsWith(proj), "HOME must stay inside preview scratch");
-    assert.ok(c.xdg.startsWith(c.home), "XDG_DATA_HOME must stay inside private HOME");
+    assert.equal(c.home, "/work/.vs-home", "HOME must stay inside sandboxed preview scratch");
+    assert.equal(c.xdg, "/work/.vs-home/.local/share", "XDG_DATA_HOME must stay inside private HOME");
   }
 
-  // Verify project.godot and export_presets.cfg were updated in the copy
+  // Verify project.godot and export_presets.cfg were updated in the copy with sandbox template paths
   assert.match(readFileSync(join(proj, "project.godot"), "utf8"), /renderer\/rendering_method\.web="gl_compatibility"/);
   assert.match(readFileSync(join(proj, "export_presets.cfg"), "utf8"), /variant\/thread_support=false/);
+  assert.match(readFileSync(join(proj, "export_presets.cfg"), "utf8"), /custom_template\/release="\/opt\/godot\/templates\/web_nothreads_release\.zip"/);
 });
 
 test("H1: planted .gz symlink does not overwrite outside host file, and committed symlinks are refused", async (t) => {
@@ -232,27 +236,43 @@ test("H1: planted .gz symlink does not overwrite outside host file, and committe
     { code: "UNSAFE_SCRATCH" },
   );
   assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
+
+  // Committed .vs-home symlink pointing outside must be refused before binding without touching victim
+  rmSync(join(proj, "project.godot"), { force: true });
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  rmSync(join(proj, ".vs-home"), { recursive: true, force: true });
+  symlinkSync(outside, join(proj, ".vs-home"));
+  await assert.rejects(
+    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot }),
+    { code: "UNSAFE_SCRATCH" },
+  );
+  assert.equal(readFileSync(victim, "utf8"), "HOST_SECRET_DO_NOT_OVERWRITE");
 });
 
-test("H1: surviving grandchild process spawned during build is killed before buildGodotWeb returns", async (t) => {
+test("H1/L3: detached grandchild and setsid child spawned inside bwrap are dead after build returns", async (t) => {
   const { proj, binDir, tplRoot } = makeWorkspace(t);
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   writeTemplates(tplRoot, "4.8.dev7");
-  const pidFile = join(proj, ".grandchild.pid");
-  const swapMarker = join(proj, ".swapped-later");
+  const detachedMarker = join(proj, ".detached-later");
+  const setsidMarker = join(proj, ".setsid-later");
+  const reportFile = join(proj, ".spawned.json");
 
-  const childCode = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(swapMarker)}, "pwned"), 300);`;
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const fs = require("node:fs");
     const path = require("node:path");
     const { spawn } = require("node:child_process");
     const args = process.argv.slice(2);
     if (args.includes("--export-release")) {
-      const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], {
+      const gc = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.detached-later", "pwned"), 250)'], {
         stdio: "ignore",
       });
-      fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-      child.unref();
+      gc.unref();
+      const ss = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("/work/.setsid-later", "pwned"), 250)'], {
+        detached: true,
+        stdio: "ignore",
+      });
+      ss.unref();
+      fs.writeFileSync("/work/.spawned.json", JSON.stringify({ gc: gc.pid, ss: ss.pid }));
       const outHtml = args[args.length - 1];
       const outDir = path.dirname(outHtml);
       fs.mkdirSync(outDir, { recursive: true });
@@ -261,13 +281,133 @@ test("H1: surviving grandchild process spawned during build is killed before bui
   `);
 
   await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
-  const gcPid = Number(readFileSync(pidFile, "utf8").trim());
-  assert.ok(Number.isInteger(gcPid) && gcPid > 1);
-  let alive = true;
-  try { process.kill(gcPid, 0); } catch { alive = false; }
-  assert.equal(alive, false, "grandchild process must be dead when buildGodotWeb returns");
-  await new Promise((r) => setTimeout(r, 350));
-  assert.equal(existsSync(swapMarker), false, "killed grandchild must never swap files later");
+  const spawned = JSON.parse(readFileSync(reportFile, "utf8"));
+  assert.ok(Number.isInteger(spawned.gc) && spawned.gc > 1);
+  assert.ok(Number.isInteger(spawned.ss) && spawned.ss > 1);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(existsSync(detachedMarker), false, "detached grandchild must be dead after bwrap exits");
+  assert.equal(existsSync(setsidMarker), false, "setsid child must be dead after bwrap exits");
+});
+
+test("L3: sandbox hides host files outside the box, masks worktree .git, blocks network, and refuses missing bwrap", async (t) => {
+  const { proj, binDir, tplRoot, outside } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeFileSync(join(proj, ".git"), "gitdir: /secret/host/main/.git/worktrees/demo\n");
+  writeTemplates(tplRoot, "4.8.dev7");
+  const secretHostFile = join(outside, "host-secret.txt");
+  writeFileSync(secretHostFile, "TOP_SECRET_OUTSIDE_BOX");
+
+  // Host loopback server to prove the sandbox has no network access to the host
+  let hostAccepted = false;
+  const tcpSrv = createTcpServer((sock) => { hostAccepted = true; sock.destroy(); });
+  await new Promise((r) => tcpSrv.listen(0, "127.0.0.1", r));
+  t.after(() => tcpSrv.close());
+  const port = tcpSrv.address().port;
+
+  const probeReport = join(proj, ".probe.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const os = require("node:os");
+    const net = require("node:net");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const secretReadable = (() => {
+        try { return fs.readFileSync(${JSON.stringify(secretHostFile)}, "utf8"); } catch { return null; }
+      })();
+      const gitContent = (() => {
+        try { return fs.readFileSync("/work/.git", "utf8"); } catch { return null; }
+      })();
+      const vsHomeExists = fs.existsSync(${JSON.stringify(join(homedir(), ".vibesquad"))});
+      const nonLoopbackIfaces = Object.entries(os.networkInterfaces())
+        .filter(([, addrs]) => (addrs || []).some((a) => !a.internal))
+        .map(([name]) => name);
+      const sock = net.connect(${port}, "127.0.0.1");
+      const connectResult = new Promise((res) => {
+        sock.setTimeout(300, () => { sock.destroy(); res("timeout"); });
+        sock.once("connect", () => { sock.destroy(); res("connected"); });
+        sock.once("error", (e) => res(e.code || "error"));
+      });
+      connectResult.then((netErr) => {
+        fs.writeFileSync("/work/.probe.json", JSON.stringify({
+          secretReadable,
+          gitContent,
+          vsHomeExists,
+          nonLoopbackIfaces,
+          netErr,
+        }));
+        const outHtml = args[args.length - 1];
+        const outDir = path.dirname(outHtml);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+      });
+    }
+  `);
+
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
+  const probe = JSON.parse(readFileSync(probeReport, "utf8"));
+  assert.equal(probe.secretReadable, null, "host file outside box must not be visible");
+  assert.equal(probe.gitContent, "", "worktree .git pointer file must be masked");
+  assert.equal(probe.vsHomeExists, false, "~/.vibesquad must not be visible inside box");
+  assert.deepEqual(probe.nonLoopbackIfaces, [], "no external network interfaces inside box");
+  assert.notEqual(probe.netErr, "connected", "sandbox must not reach host TCP listener");
+  assert.equal(hostAccepted, false, "host TCP listener must never receive a connection");
+
+  // Missing bwrap must refuse the build and never run unboxed
+  const unboxedMarker = join(proj, ".ran-unboxed");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `require("node:fs").writeFileSync(${JSON.stringify(unboxedMarker)}, "yes");`);
+  await assert.rejects(
+    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, bwrapPath: join(outside, "no-such-bwrap") }),
+    { code: "GODOT_SANDBOX_UNAVAILABLE" },
+  );
+  assert.equal(existsSync(unboxedMarker), false, "engine must never run unboxed when bwrap is missing");
+});
+
+test("M1/L3: multi-file precompress enforces per-file cap, total cap, and total raw output cap", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const outHtml = args[args.length - 1];
+      const outDir = path.dirname(outHtml);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+      // Sorted names: a.js (1000B), b.pck (1000B), c.wasm (2500B - over per-file cap), d.js (1000B - over total cap)
+      fs.writeFileSync(path.join(outDir, "a.js"), Buffer.alloc(1000, 0x41));
+      fs.writeFileSync(path.join(outDir, "b.pck"), Buffer.alloc(1000, 0x42));
+      fs.writeFileSync(path.join(outDir, "c.wasm"), Buffer.alloc(2500, 0x43));
+      fs.writeFileSync(path.join(outDir, "d.js"), Buffer.alloc(1000, 0x44));
+    }
+  `);
+
+  const built = await buildGodotWeb(proj, {}, {
+    engineDirs: [binDir],
+    templatesRoot: tplRoot,
+    maxGzipFileBytes: 1500,
+    maxGzipTotalBytes: 2200,
+    maxOutputBytes: 10_000,
+  });
+  const distDir = join(proj, built.distDir);
+  assert.equal(existsSync(join(distDir, "a.js.gz")), true, "a.js fits within caps");
+  assert.equal(existsSync(join(distDir, "b.pck.gz")), true, "b.pck fits within caps");
+  assert.equal(existsSync(join(distDir, "c.wasm.gz")), false, "c.wasm exceeds per-file cap and must be served plain");
+  assert.equal(existsSync(join(distDir, "d.js.gz")), false, "d.js exceeds total cap and must be served plain");
+  assert.deepEqual(Object.keys(built.gzManifest).sort(), ["/a.js", "/b.pck"]);
+
+  // Total raw output cap refuses the build
+  await assert.rejects(
+    buildGodotWeb(proj, {}, {
+      engineDirs: [binDir],
+      templatesRoot: tplRoot,
+      maxOutputBytes: 2000,
+    }),
+    { code: "GODOT_OUTPUT_TOO_LARGE" },
+  );
 });
 
 test("L2: engine binary placed inside the project directory is ignored", async (t) => {
@@ -333,15 +473,20 @@ test("template missing reports plain message with no host paths", async (t) => {
   );
 });
 
-test("timeout stops the engine process group and returns plain timeout message", async (t) => {
+test("L1: timeout stops the sandbox and returns plain timeout message with the real limit", async (t) => {
   const { proj, binDir, tplRoot } = makeWorkspace(t);
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", "setInterval(() => {}, 1000);");
   writeTemplates(tplRoot, "4.8.dev7");
 
+  assert.equal(formatTimeoutMessage(10 * 60_000), "The build took longer than 10 minutes and was stopped.");
+  assert.equal(formatTimeoutMessage(60_000), "The build took longer than 1 minute and was stopped.");
+  assert.equal(formatTimeoutMessage(30_000), "The build took longer than 30 seconds and was stopped.");
+  assert.equal(formatTimeoutMessage(200), "The build took longer than 200 ms and was stopped.");
+
   await assert.rejects(
     buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot, timeoutMs: 200 }),
-    { code: "GODOT_BUILD_TIMEOUT", message: "The build took longer than 10 minutes and was stopped." },
+    { code: "GODOT_BUILD_TIMEOUT", message: "The build took longer than 200 ms and was stopped." },
   );
 });
 
@@ -421,4 +566,38 @@ test("L2: runGrouped captureOutput enforces maxOutputBytes cap on stdout and std
   assert.equal(res.code, 0);
   assert.equal(Buffer.byteLength(res.stdout), 256);
   assert.equal(Buffer.byteLength(res.stderr), 256);
+});
+
+test("L2: head+tail capture keeps first and last 64 KB so a late script error is found", async (t) => {
+  const cap = createHeadTailCapture(64);
+  cap.push(Buffer.from("HEAD_START_" + "x".repeat(200) + "_TAIL_END"));
+  const text = cap.toString();
+  assert.match(text, /^HEAD_START_/);
+  assert.match(text, /_TAIL_END$/);
+  assert.ok(Buffer.byteLength(text) <= 129);
+
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  mkdirSync(join(proj, "scripts"), { recursive: true });
+  writeFileSync(join(proj, "scripts", "late.gd"), "extends Node\n");
+  writeTemplates(tplRoot, "4.8.dev7");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const args = process.argv.slice(2);
+    if (args.includes("--import")) process.exit(0);
+    process.stderr.write("N".repeat(200 * 1024), () => {
+      process.stderr.write("\\nSCRIPT ERROR: Parse Error in res://scripts/late.gd:88\\n", () => {
+        process.exit(1);
+      });
+    });
+  `);
+
+  await assert.rejects(
+    buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot }),
+    (err) => {
+      assert.equal(err.code, "GODOT_EXPORT_FAILED");
+      assert.equal(err.scriptLocation, "res://scripts/late.gd:88");
+      assert.equal(err.message, "The game could not be exported for the browser (res://scripts/late.gd:88).");
+      return true;
+    },
+  );
 });

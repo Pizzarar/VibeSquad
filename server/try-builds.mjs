@@ -100,6 +100,8 @@ const STRICT_GODOT_VER = /^\d+\.\d+$/;
 const STRICT_TEMPLATE_VER = /^\d+\.\d+(?:\.\d+)?\.[a-z0-9]+$/i;
 const STRICT_SCRIPT_LOC = /^res:\/\/[A-Za-z0-9_./-]{1,200}\.(?:gd|gdshader|tscn|tres|cs):\d{1,6}$/;
 
+const STRICT_TIMEOUT_MSG = /^The build took longer than \d+ (?:ms|seconds?|minutes?) and was stopped\.$/;
+
 function validScriptLoc(error) {
   const loc = error?.scriptLocation;
   return typeof loc === "string" && STRICT_SCRIPT_LOC.test(loc) ? loc : null;
@@ -117,7 +119,17 @@ function plainFailure(error) {
     return tv ? `The Godot ${tv} web export template is not installed on this computer.` : "The matching Godot web export template is not installed on this computer.";
   }
   if (code === "GODOT_BUILD_TIMEOUT") {
-    return "The build took longer than 10 minutes and was stopped.";
+    const msg = typeof error?.message === "string" && STRICT_TIMEOUT_MSG.test(error.message) ? error.message : null;
+    return msg ?? "The build took longer than 10 minutes and was stopped.";
+  }
+  if (code === "GODOT_BUILD_CANCELLED") {
+    return "The build was stopped.";
+  }
+  if (code === "GODOT_SANDBOX_UNAVAILABLE") {
+    return "The build sandbox (bubblewrap) is not available on this computer.";
+  }
+  if (code === "GODOT_OUTPUT_TOO_LARGE") {
+    return "The built game is larger than the allowed preview limit.";
   }
   if (code === "GODOT_IMPORT_FAILED") {
     const loc = validScriptLoc(error);
