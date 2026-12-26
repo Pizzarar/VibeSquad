@@ -7684,7 +7684,7 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .sidebar.collapsed .sidebar-needs-spine { display: none; }
 
 /* ── idea-255 3.1: PermissionCard inline style={{}} → token classes (src/PermissionCard.tsx) ── */
-.perm-card { flex-direction: column; align-items: stretch; }
+.perm-card { flex-direction: column; flex-wrap: nowrap; align-items: stretch; flex-shrink: 0; }
 .perm-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
 .perm-head-main { min-width: 0; flex: 1; }
 .perm-mode-chip { margin-left: 6px; }
@@ -7695,6 +7695,26 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .perm-question-item { margin-top: 6px; }
 .perm-q-head { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
 .perm-question-options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.perm-text-input, .perm-card .perm-text-input {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  box-sizing: border-box;
+  margin-top: 4px;
+  padding: 5px 12px;
+  font: inherit;
+  color: var(--text-1, var(--text));
+  background: var(--surface-sunken, var(--well));
+  border: 1px solid var(--border-strong, var(--line));
+  border-radius: 9px;
+}
+.perm-text-input::placeholder { color: var(--text-2, var(--muted)); }
+.perm-text-input:focus-visible {
+  border-color: var(--focus, var(--cyan));
+  outline: 2px solid var(--focus, var(--cyan)) !important;
+  outline-offset: 2px;
+  box-shadow: none;
+}
 .perm-rec-badge { margin-left: 6px; font-size: 9px; text-transform: none; }
 .perm-preview-cmd { margin: 6px 0; padding: 8px; background: var(--well); border: 1px solid var(--line); white-space: pre-wrap; overflow-x: auto; }
 .perm-preview-diff { margin: 0; padding: 8px; background: var(--well); border: 1px solid var(--line); white-space: pre-wrap; overflow-x: auto; }

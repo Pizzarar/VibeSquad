@@ -208,46 +208,142 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       assert.match(textLean.join(" "), new RegExp(longAlt.slice(0, 30)));
     });
 
-    await t.test("6 (idea-3542): hovering narrow chat bubble Apply to Promise never covers bubble text or timestamp", async () => {
-      await page.setViewportSize({ width: 1440, height: 900 });
-      await page.getByTestId("shell-v2-right-stack").evaluate(el => {
-        el.style.cssText += ";width:260px;max-width:260px;min-width:0";
-        for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += ";width:260px;max-width:260px";
-      });
-      const msg = timeline.locator(".tl-assistant:not(:has(.decision-card))").last();
-      await msg.scrollIntoViewIfNeeded();
-      await msg.hover();
-      const applyBtn = msg.locator(".promise-action");
-      await applyBtn.waitFor({ state: "visible" });
-      const res = await msg.evaluate(el => {
+    await t.test("6 (idea-3542): Apply to Promise reserves no idle space, shifts nothing on hover/focus, and never covers text", async () => {
+      const measureMsg = async (msg) => msg.evaluate(el => {
+        const tl = el.closest(".timeline");
+        const all = [...tl.querySelectorAll(".tl-assistant")];
+        const next = all[all.indexOf(el) + 1] ?? null;
+        const r = el.getBoundingClientRect();
+        const nr = next ? next.getBoundingClientRect() : null;
+        const act = el.querySelector(".promise-actions");
         const btn = el.querySelector(".promise-action");
-        const br = btn.getBoundingClientRect();
         const meta = el.querySelector(".shell-v2-chat-meta, .tl-stamp");
-        const mr = meta ? meta.getBoundingClientRect() : null;
         const md = el.querySelector(".tl-md");
-        const textRects = [];
-        const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT);
-        let node;
-        while ((node = walker.nextNode())) {
-          if (!node.textContent.trim()) continue;
-          const range = document.createRange();
-          range.selectNodeContents(node);
-          for (const r of range.getClientRects()) if (r.width > 0 && r.height > 0) textRects.push(r);
-        }
-        const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+        const rectsOf = (root) => {
+          const out = [];
+          if (!root) return out;
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            if (!node.textContent.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            for (const cr of range.getClientRects()) if (cr.width > 0 && cr.height > 0) out.push(cr);
+          }
+          return out;
+        };
+        const overlaps = (a, list) => list.some(b => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5);
+        const br = btn ? btn.getBoundingClientRect() : null;
+        const metaCs = meta ? getComputedStyle(meta) : null;
+        const metaVisible = Boolean(metaCs && metaCs.visibility !== "hidden" && parseFloat(metaCs.opacity) > 0);
+        const hit = br ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null;
         return {
-          overlapsText: textRects.some(r => br.left < r.right - 0.5 && br.right > r.left + 0.5 && br.top < r.bottom - 0.5 && br.bottom > r.top + 0.5),
-          overlapsMeta: mr ? (br.left < mr.right - 0.5 && br.right > mr.left + 0.5 && br.top < mr.bottom - 0.5 && br.bottom > mr.top + 0.5) : false,
-          btnClickable: Boolean(hit && (hit === btn || btn.contains(hit))),
+          top: r.top,
+          height: r.height,
+          nextTop: nr ? nr.top : null,
+          gapToNext: nr ? nr.top - r.bottom : null,
+          scrollTop: tl.scrollTop,
+          hasActions: Boolean(act),
+          actionsOpacity: act ? getComputedStyle(act).opacity : null,
+          focused: Boolean(btn && document.activeElement === btn),
+          overlapsText: br ? overlaps(br, rectsOf(md)) : false,
+          overlapsMeta: br && metaVisible ? overlaps(br, rectsOf(meta)) : false,
+          btnClickable: Boolean(hit && btn && (hit === btn || btn.contains(hit))),
         };
       });
-      assert.equal(res.overlapsText, false, "Apply to Promise must not cover bubble text in a narrow chat");
-      assert.equal(res.overlapsMeta, false, "Apply to Promise must not cover the timestamp row in a narrow chat");
-      assert.equal(res.btnClickable, true, "Apply to Promise must remain clickable");
-      await page.getByTestId("shell-v2-right-stack").evaluate(el => {
-        el.style.width = ""; el.style.maxWidth = ""; el.style.minWidth = "";
-        for (const panel of el.querySelectorAll(".shell-v2-right-panels")) { panel.style.width = ""; panel.style.maxWidth = ""; }
-      });
+      const checkWidth = async (label, { width, height, narrowRail }) => {
+        await page.setViewportSize({ width, height });
+        if (narrowRail) {
+          await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+            el.style.cssText += ";width:260px;max-width:260px;min-width:0";
+            for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += ";width:260px;max-width:260px";
+          });
+        } else if (await page.getByTestId("shell-v2-right-stack").count()) {
+          await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+            el.style.width = ""; el.style.maxWidth = ""; el.style.minWidth = "";
+            for (const panel of el.querySelectorAll(".shell-v2-right-panels")) { panel.style.width = ""; panel.style.maxWidth = ""; }
+          });
+        }
+        await page.waitForFunction(() => {
+          const tl = document.querySelector(".timeline");
+          return Boolean(tl && tl.querySelectorAll(".tl-assistant:not(:has(.decision-card))").length >= 2);
+        });
+        const tl = page.locator(".timeline").first();
+        const msgs = tl.locator(".tl-assistant:not(:has(.decision-card))");
+        const count = await msgs.count();
+        assert.ok(count >= 2, `${label}: need at least 2 assistant messages`);
+        const msg = msgs.nth(count - 2);
+        await msg.scrollIntoViewIfNeeded();
+        // Move pointer off any message before measuring idle state.
+        await page.mouse.move(1, 1);
+
+        const idle = await measureMsg(msg);
+        if (!idle.hasActions) {
+          // Phone layout hides .promise-actions behind the ⋯ sheet: verify no extra idle space and zero shift on hover.
+          assert.equal(await msg.locator(".promise-actions").count(), 0, `${label}: phone chat omits .promise-actions`);
+          await msg.hover();
+          const hovered = await measureMsg(msg);
+          assert.ok(Math.abs(hovered.top - idle.top) <= 0.5, `${label}: hover moved message top (${idle.top} -> ${hovered.top})`);
+          assert.ok(Math.abs(hovered.height - idle.height) <= 0.5, `${label}: hover changed message height (${idle.height} -> ${hovered.height})`);
+          assert.ok(Math.abs(hovered.scrollTop - idle.scrollTop) <= 0.5, `${label}: hover changed scrollTop (${idle.scrollTop} -> ${hovered.scrollTop})`);
+          return;
+        }
+
+        const noBtn = await msg.evaluate(el => {
+          const act = el.querySelector(".promise-actions");
+          const prev = act.style.display;
+          act.style.display = "none";
+          const tl = el.closest(".timeline");
+          const all = [...tl.querySelectorAll(".tl-assistant")];
+          const next = all[all.indexOf(el) + 1] ?? null;
+          const r = el.getBoundingClientRect();
+          const nr = next ? next.getBoundingClientRect() : null;
+          const out = { height: r.height, gapToNext: nr ? nr.top - r.bottom : null, nextTop: nr ? nr.top : null };
+          act.style.display = prev;
+          return out;
+        });
+        assert.ok(Math.abs(idle.height - noBtn.height) <= 0.5, `${label}: idle message height ${idle.height.toFixed(1)}px must equal height without Apply button ${noBtn.height.toFixed(1)}px (reserved ${(idle.height - noBtn.height).toFixed(1)}px)`);
+        assert.ok(Math.abs(idle.nextTop - noBtn.nextTop) <= 0.5, `${label}: idle next message top ${idle.nextTop.toFixed(1)}px must equal without Apply button ${noBtn.nextTop.toFixed(1)}px`);
+
+        await msg.hover();
+        const applyBtn = msg.locator(".promise-action");
+        await applyBtn.waitFor({ state: "visible" });
+        const hovered = await measureMsg(msg);
+        assert.equal(hovered.actionsOpacity, "1", `${label}: hover must reveal Apply to Promise`);
+        assert.ok(Math.abs(hovered.top - idle.top) <= 0.5, `${label}: hover moved message top (${idle.top} -> ${hovered.top})`);
+        assert.ok(Math.abs(hovered.height - idle.height) <= 0.5, `${label}: hover changed message height (${idle.height} -> ${hovered.height})`);
+        assert.ok(Math.abs(hovered.nextTop - idle.nextTop) <= 0.5, `${label}: hover moved next message (${idle.nextTop} -> ${hovered.nextTop})`);
+        assert.ok(Math.abs(hovered.scrollTop - idle.scrollTop) <= 0.5, `${label}: hover changed scrollTop (${idle.scrollTop} -> ${hovered.scrollTop})`);
+        assert.equal(hovered.overlapsText, false, `${label}: Apply to Promise must not cover bubble text on hover`);
+        assert.equal(hovered.overlapsMeta, false, `${label}: Apply to Promise must not cover visible timestamp text on hover`);
+        assert.equal(hovered.btnClickable, true, `${label}: Apply to Promise must remain clickable`);
+
+        await page.mouse.move(1, 1);
+        await applyBtn.focus();
+        const focused = await measureMsg(msg);
+        assert.equal(focused.focused, true, `${label}: Apply to Promise must be keyboard focusable`);
+        assert.equal(focused.actionsOpacity, "1", `${label}: keyboard focus must reveal Apply to Promise`);
+        assert.ok(Math.abs(focused.top - idle.top) <= 0.5, `${label}: focus moved message top (${idle.top} -> ${focused.top})`);
+        assert.ok(Math.abs(focused.height - idle.height) <= 0.5, `${label}: focus changed message height (${idle.height} -> ${focused.height})`);
+        assert.ok(Math.abs(focused.nextTop - idle.nextTop) <= 0.5, `${label}: focus moved next message (${idle.nextTop} -> ${focused.nextTop})`);
+        assert.ok(Math.abs(focused.scrollTop - idle.scrollTop) <= 0.5, `${label}: focus changed scrollTop (${idle.scrollTop} -> ${focused.scrollTop})`);
+        assert.equal(focused.overlapsText, false, `${label}: Apply to Promise must not cover bubble text on focus`);
+        assert.equal(focused.overlapsMeta, false, `${label}: Apply to Promise must not cover visible timestamp text on focus`);
+        await applyBtn.blur();
+      };
+
+      await checkWidth("narrow 260px", { width: 1440, height: 900, narrowRail: true });
+      await checkWidth("full rail", { width: 1440, height: 900, narrowRail: false });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(baseUrl + "/?team=vibesquad&focus=1&agent=station%3Ausage", { waitUntil: "domcontentloaded" });
+      await checkWidth("phone 390px", { width: 390, height: 844, narrowRail: false });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      if (await page.getByTestId("shell-v2-right-stack").count()) {
+        await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+          el.style.width = ""; el.style.maxWidth = ""; el.style.minWidth = "";
+          for (const panel of el.querySelectorAll(".shell-v2-right-panels")) { panel.style.width = ""; panel.style.maxWidth = ""; }
+        });
+      }
     });
   });
 });
