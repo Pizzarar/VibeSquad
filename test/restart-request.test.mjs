@@ -1134,6 +1134,10 @@ test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync a
   writeFileSync(deps, `
     import { existsSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
+    export const DEPS_INCOMPLETE_MARKER = ".vs-deps-incomplete";
+    export const MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS = 30_000;
+    export function withMainDepsLock(_repoRoot, fn) { return fn(null); }
+    export async function withMainDepsLockAsync(_repoRoot, fn) { return fn(null); }
     export function installedLockMatches() { return true; }
     export function ensureMainNodeModules({ repoRoot, commit, env }) {
       if (!existsSync(join(env.VIBESQUAD_RUNTIME_DIR, "sync.lock"))) throw new Error("missing runtime lock");

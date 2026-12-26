@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
-import { ensureMainNodeModules, installedLockMatches } from "../server/deps-sync.mjs";
+import { ensureMainNodeModules, installedLockMatches, withMainDepsLock } from "../server/deps-sync.mjs";
 
 const read = (path) => readFileSync(path, "utf8");
 function put(path, data) {
@@ -343,4 +343,19 @@ test("two concurrent callers serialize and install once without replacing the sh
   await Promise.all([run(), run()]);
   assert.equal(new Int32Array(barrier)[1], 1);
   assert.equal(statSync(dir).ino, inode);
+});
+
+test("w27-l1: withMainDepsLock passes checkProcessStart:true so a reused PID cannot hold a stale lock", () => {
+  const { repoRoot, lockDir } = fixture();
+  const lockFile = `${join(lockDir, createHash("sha256").update(realpathSync(repoRoot)).digest("hex"))}.lock`;
+  // Simulate a stale lock left behind before a reboot whose PID now belongs to a live unrelated process (process.ppid).
+  put(lockFile, { pid: process.ppid, startedAt: Date.now(), token: "reused-pid", processStart: "stale-boot/1" });
+  let recorded = null;
+  const out = withMainDepsLock(repoRoot, (lock) => {
+    recorded = JSON.parse(read(lock.file));
+    return "acquired";
+  }, { lockDir, timeoutMs: 80 });
+  assert.equal(out, "acquired");
+  assert.equal(recorded?.pid, process.pid);
+  assert.ok(typeof recorded?.processStart === "string" && recorded.processStart.length > 0, "lock must record processStart");
 });

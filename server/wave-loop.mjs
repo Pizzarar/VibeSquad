@@ -23,7 +23,7 @@ import { laneControllerOf, patchTeamsRegistryAsync, planTeamsPatch, vibesquadHom
 import { briefRefOk, laneWorkingDir } from "./brief-path.mjs";
 import { repoRoot } from "./push-guard.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
-import { createManagedWorktree } from "./team-worktrees.mjs";
+import { createManagedWorktreeAsync, linkNodeModulesAsync } from "./team-worktrees.mjs";
 
 export const WAVE_LANE = "feature-wave";
 /** A unit whose dispatch fails this many times in a row is parked; the loop moves on. */
@@ -764,8 +764,8 @@ function checkoutFault(path, branch, sha) {
 
 // --- default backend (real) -----------------------------------------------------------------------------------------
 export const defaultWaveBackend = {
-  /** `vs worktree create <branch> --base <sha>`: same managed sanctuary path and checks. */
-  createWorktree: ({ repoRoot: repo, branch, base }) => createManagedWorktree(repo, branch, { baseRef: base }),
+  /** `vs worktree create <branch> --base <sha>`: same managed sanctuary path and checks, non-blocking lock wait. */
+  createWorktree: ({ repoRoot: repo, branch, base }) => createManagedWorktreeAsync(repo, branch, { baseRef: base }),
   createWork: (input, opts) => createWork(input, opts),
   getWork: (workId, opts) => getWork(workId, opts),
   listWork: (filter, opts) => listWork({ ...opts, ...filter }),
@@ -974,6 +974,8 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
     if (!path) {
       try { ({ path } = await wb.createWorktree({ repoRoot: repo, branch: u.branch, base: intTip })); }
       catch (e) { return toOwner("needs-owner", e?.code ?? "WORKTREE_CREATE_FAILED"); }
+    } else if (!existsSync(join(path, "node_modules"))) {
+      try { await linkNodeModulesAsync(repo, path); } catch {}
     }
     const fault = checkoutFault(path, u.branch, intTip);
     if (fault) return toOwner("needs-owner", fault);
