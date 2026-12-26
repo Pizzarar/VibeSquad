@@ -16,12 +16,54 @@ export type SbEntity = {
   data: Record<string, any>;
 };
 export type SbFinding = {
+  id?: string;
   check: string;
   severity: "error" | "warn" | "info";
   entityRef: { kind: string; id: string } | null;
   msg: string;
   source: SbSource | null;
 };
+export type SbCheckDismissal = {
+  id: string;
+  reason: string;
+  by: string;
+  at: string;
+};
+export type SbCheckDismissalsState = {
+  exists: boolean;
+  damaged: boolean;
+  error: string | null;
+  dismissals: SbCheckDismissal[];
+};
+export const CHECK_REASON_MAX_LEN = 240;
+
+function fnv1a32(str: string, seed: number): string {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+/**
+ * Pure, deterministic dismissal ID for a Storybook check finding.
+ * Matches server/storybook/check-dismissals.mjs `findingDismissId` byte-for-byte.
+ */
+export function findingDismissId(f: Pick<SbFinding, "id" | "check" | "entityRef" | "source" | "msg">): string {
+  if (typeof f?.id === "string" && f.id.trim()) return f.id.trim();
+  const check = typeof f?.check === "string" ? f.check.trim() : "";
+  const ref = f?.entityRef && typeof f.entityRef.kind === "string" && typeof f.entityRef.id === "string"
+    ? `${f.entityRef.kind}:${f.entityRef.id}`
+    : "";
+  const srcPath = typeof f?.source?.path === "string" ? f.source.path : "";
+  const normMsg = String(f?.msg ?? "")
+    .replace(/:\d+(?:-\d+)?\b/g, ":#")
+    .replace(/\s+/g, " ")
+    .trim();
+  const key = `${check}\u0000${ref}\u0000${srcPath}\u0000${normMsg}`;
+  return `check:${check}:${fnv1a32(key, 0x811c9dc5)}${fnv1a32(key, 0x01000193)}`;
+}
 export type SbSnapshot = {
   schemaVersion: number;
   project: string;
@@ -127,6 +169,7 @@ export function isUnreviewedLine(e: SbEntity, markKind: "ok" | "redo" | "edit" |
 
 export type ListItem = {
   key: string;
+  dismissId?: string;
   category: SbCategory;
   check: string | null; // "#n" for checker findings, null for Unreviewed rows
   severity: "error" | "warn" | "info";
@@ -142,7 +185,7 @@ export function buildListItems(snap: Pick<SbSnapshot, "entities" | "findings">, 
   const out: ListItem[] = [];
   snap.findings.forEach((f, i) => {
     const category = findingCategory(f.check) ?? "inconsistent";
-    out.push({ key: `f${i}`, category, check: f.check, severity: f.severity, msg: f.msg, entityRef: f.entityRef, source: f.source, ...(isDevTodoFinding(f) ? { dev: true } : {}) });
+    out.push({ key: `f${i}`, dismissId: findingDismissId(f), category, check: f.check, severity: f.severity, msg: f.msg, entityRef: f.entityRef, source: f.source, ...(isDevTodoFinding(f) ? { dev: true } : {}) });
   });
   for (const e of snap.entities) {
     const mk = markKindOf ? markKindOf(e) : "none";
@@ -716,6 +759,26 @@ export function scopeCounts(items: ListItem[]): Record<FindingScope, number> {
   const c: Record<FindingScope, number> = { problems: 0, story: 0, coverage: 0, other: 0, text: 0, toolong: 0, dev: 0, all: items.length };
   for (const it of items) { if (isTextToReview(it)) c.text++; else if (isTooLong(it)) c.toolong++; else if (it.dev) c.dev++; else if (isCoverage(it)) c.coverage++; else if (isProblem(it)) c.problems++; else c.other++; if (isStoryIssue(it)) c.story++; }
   return c;
+}
+
+export type DismissedListEntry = { item: ListItem; dismissal: SbCheckDismissal };
+
+/** Split list items into active vs dismissed based on saved check dismissals. Only checker findings (with dismissId) are filterable. */
+export function partitionDismissedItems(
+  items: ListItem[],
+  dismissals: readonly SbCheckDismissal[],
+): { active: ListItem[]; dismissed: DismissedListEntry[] } {
+  if (!dismissals.length) return { active: items, dismissed: [] };
+  const byId = new Map<string, SbCheckDismissal>();
+  for (const d of dismissals) byId.set(d.id, d);
+  const active: ListItem[] = [];
+  const dismissed: DismissedListEntry[] = [];
+  for (const item of items) {
+    const d = item.dismissId ? byId.get(item.dismissId) : undefined;
+    if (d) dismissed.push({ item, dismissal: d });
+    else active.push(item);
+  }
+  return { active, dismissed };
 }
 
 /** The tab badge counts Problems only. */

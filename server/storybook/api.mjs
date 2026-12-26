@@ -18,6 +18,8 @@ import { diffChanges, readSeen, seenRecord, writeSeen } from "./changes.mjs";
 import { buildGlossary } from "./glossary.mjs";
 import { buildProgress } from "./progress.mjs";
 import { readDismissed, readSuggestions, updateDismissed, writeSuggestions } from "./suggestions.mjs";
+import { findingDismissId, readCheckDismissals, updateCheckDismissal } from "./check-dismissals.mjs";
+import { addStorybookInboxCard } from "../inbox.mjs";
 import { studioRequest, STUDIO_ROUTE, clearStudioCache } from "./studio-api.mjs";
 export { STUDIO_ROUTE };
 
@@ -240,6 +242,7 @@ export function auditLine(snap) {
 
 const CHANGES_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/changes(\/seen)?\/?$/;
 const SUGGESTIONS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/suggestions(\/dismiss)?\/?$/;
+const CHECKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/checks\/(dismissals|dismiss|send-to-lane)\/?$/;
 
 const sendJson = (res, status, body) => {
   res.statusCode = status;
@@ -325,6 +328,85 @@ function handleSuggestionsRoute(req, res, project, isDismiss, deps) {
   return true;
 }
 
+/** B2: GET .../checks/dismissals, POST .../checks/dismiss (owner-only), POST .../checks/send-to-lane (owner-only). */
+function handleChecksRoute(req, res, project, action, deps) {
+  const storeOpts = { home: deps.dismissalsHome ?? deps.suggestionsHome ?? deps.seenHome };
+  const method = action === "dismissals" ? "GET" : "POST";
+  if (req.method !== method) {
+    res.setHeader("allow", method);
+    sendJson(res, 405, { error: "method not allowed" });
+    return true;
+  }
+  const key = project.toLowerCase();
+  (async () => {
+    const proj = await (deps.resolveProject ?? resolveProject)(key, deps);
+    if (!proj) throw new StorybookError(404, `unknown storybook project: ${project}`);
+    if (action === "dismissals") {
+      const state = readCheckDismissals(key, storeOpts);
+      return sendJson(res, 200, {
+        exists: state.exists,
+        damaged: state.damaged,
+        error: state.error,
+        dismissals: state.dismissals,
+      });
+    }
+    if (deps.caller?.kind !== "owner") {
+      throw new StorybookError(403, "owner-only");
+    }
+    const body = await readJsonBody(req, 16384, { rejectForbiddenKeys: true });
+    if (action === "dismiss") {
+      const out = updateCheckDismissal(key, {
+        id: body?.id,
+        reason: body?.reason,
+        undo: Boolean(body?.undo),
+        by: "owner",
+      }, storeOpts);
+      return sendJson(res, 200, out);
+    }
+    // send-to-lane: reuse addStorybookInboxCard and verify the finding against the project snapshot
+    const laneId = typeof body?.laneId === "string" ? body.laneId.trim() : "";
+    const findingId = typeof body?.id === "string" ? body.id.trim() : "";
+    if (!laneId || laneId.length > 256) throw new StorybookError(400, "laneId required");
+    if (!findingId || findingId.length > 512) throw new StorybookError(400, "finding id required");
+    const requestedRef = typeof body?.ref === "string" && body.ref.trim() ? body.ref.trim() : undefined;
+    const snap = await buildSnapshot(key, { ...deps, ref: requestedRef });
+    const finding = (snap.findings ?? []).find((f) => findingDismissId(f) === findingId);
+    if (!finding) throw new StorybookError(404, "unknown finding");
+    const origin = ownOrigin(req);
+    if (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::[0-9]{1,5})?$/.test(origin ?? "")) {
+      throw new StorybookError(400, "invalid Storybook server origin");
+    }
+    const url = new URL(`/api/storybook/${encodeURIComponent(key)}`, origin);
+    if (requestedRef) url.searchParams.set("ref", requestedRef);
+    const subject = finding.entityRef ?? { kind: "check", id: finding.check };
+    const location = finding.source?.path
+      ? { file: finding.source.path, pointer: finding.source.line != null ? `L${finding.source.line}` : "" }
+      : null;
+    const handoff = await addStorybookInboxCard({
+      project: key,
+      laneId,
+      subject,
+      location,
+      deepLink: url.href,
+      finding: {
+        id: findingId,
+        rule: finding.check,
+        severity: finding.severity,
+        message: finding.msg,
+      },
+      label: finding.msg,
+    }, deps.rootDir);
+    return sendJson(res, 200, { ok: true, ...handoff });
+  })().catch((e) => {
+    const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) console.warn(`[storybook] ${project} checks/${action}: ${e?.message ?? e}`);
+    const payload = { error: status >= 500 ? "storybook check action failed; see the server log" : scrubPaths(String(e?.message ?? e), null) };
+    if (typeof e?.code === "string" && e.code) payload.code = e.code;
+    sendJson(res, status, payload);
+  });
+  return true;
+}
+
 const PROJECT_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})(\/refresh)?\/?$/;
 
 /**
@@ -371,6 +453,8 @@ export function handleStorybookRoute(req, res, deps = {}) {
   if (cm) return handleChangesRoute(req, res, cm[1], Boolean(cm[2]), deps);
   const sm = SUGGESTIONS_RE.exec(p);
   if (sm) return handleSuggestionsRoute(req, res, sm[1], Boolean(sm[2]), deps);
+  const ckm = CHECKS_RE.exec(p);
+  if (ckm) return handleChecksRoute(req, res, ckm[1], ckm[2], deps);
   const m = PROJECT_RE.exec(p);
   if (!m) return false;
   const send = (status, body) => {
