@@ -930,6 +930,9 @@ test('no-verdict-label: quoted/historical prose failure counts never trigger FAI
     'Progress: 1 failed before the fix, all green now.',
     'Before the fix: fail 2. Verified after patch.',
     'Before the fix: fail 2',
+    'Progress: 1 failed before the fixes, all green now.',
+    'Before the fixes: fail 2. Verified after patch.',
+    '2 tests failed prior to the fixes; 0 failures now.',
   ]) {
     const d = formatInlineDigest(msg, impl);
     assert.ok(d && !d.startsWith('FAIL:'), `${msg} -> ${d}`);

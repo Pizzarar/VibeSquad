@@ -155,4 +155,22 @@ test("idea-2628: MCP handoff_lead surfaces redacted pool reason from server and 
       return true;
     },
   );
+
+  // L3: returned { ok: false, error } (not thrown) must also pass redactHostPaths.
+  await assert.rejects(
+    callTool(
+      mkCtx(async () => ({
+        ok: false,
+        error: `could not retire the old lead: open '${hostPath}' failed Bearer sk-live-999999999999999999`,
+      })),
+      "handoff_lead",
+      {},
+    ),
+    (err) => {
+      assert.match(err.message, /handoff failed:/);
+      assert.doesNotMatch(err.message, /secret-dispatch-ledger\.json/);
+      assert.doesNotMatch(err.message, /sk-live-999999999999999999/);
+      return true;
+    },
+  );
 });

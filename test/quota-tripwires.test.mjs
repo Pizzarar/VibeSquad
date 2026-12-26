@@ -610,6 +610,15 @@ test("r1 L6: resolveOverlord passes --team vibesquad", async () => {
   assert.deepEqual(who, ["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"]);
 });
 
+test("w23-wakes L4: resolveOverlord never returns an ASLEEP Overlord even if runVs reports ok=true", async () => {
+  const { resolveOverlord } = await import("../server/quota-alert.mjs");
+  const asleepOut = "ASLEEP\n★ Overlord (rn-deadbeef1234)\n";
+  assert.equal(await resolveOverlord(async () => ({ ok: false, out: asleepOut })), null);
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: asleepOut })), null, "ASLEEP header must not wake Overlord");
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "CONFLICT\n★ Overlord (rn-deadbeef1234)\n" })), null);
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "★ Overlord (rn-deadbeef1234)\n" })), "rn-deadbeef1234");
+});
+
 test("idea-2665: revalidates stored wow alerts after ledger backfill, preserves valid alerts, and unblocks later genuine alerts", async () => {
   const r = rig();
   // Fire W50 tokensPerUnit on incomplete ledger (600/6 = 100 vs 360/6 = 60, +67%)

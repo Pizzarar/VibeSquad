@@ -1272,7 +1272,7 @@ const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
-const INLINE_HISTORICAL_EVENT_SRC = "(?:(?:the[ \\t]+)?(?:fix|rebase|patch|change|edit|refactor|update)|my[ \\t]+change)";
+const INLINE_HISTORICAL_EVENT_SRC = "(?:(?:the[ \\t]+)?(?:fix(?:es)?|rebase|patch|change|edit|refactor|update)|my[ \\t]+change)";
 const INLINE_FIXED_PREFIX_RE = new RegExp(
   `\\b(?:fixed|resolved|repaired|previously|earlier|formerly|before[ \\t]+${INLINE_HISTORICAL_EVENT_SRC})(?:[ \\t]+(?:the|a))?(?:[ \\t]+[:—\\-]?|[:—\\-])[ \\t]*$`,
   "i",
@@ -2692,6 +2692,7 @@ interface AgentSnap {
   lastProgressAt?: string;
   lastUserMessageAt?: string;
   lastTurnAt?: string;
+  turns?: number;
   requiresAttention?: boolean;
   errorTurnId?: string | null;
   bgHeld?: boolean;
@@ -7330,7 +7331,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const parts = isReviewerAgent(workerDesc) ? await lastReviewTurnParts(paseo, workerId) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId);
         const text = formatInlineDigest(last, workerDesc, parts ? { finalMessage: parts.final } : undefined);
-        if (!text) return;
+        if (!text) {
+          const reason = !last.trim() ? "empty assistant text" : "suppressed by inline digest";
+          log(`inline digest skipped for ${workerId}${tid ? ` turn ${tid}` : ""}: ${reason}`);
+          return;
+        }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
         if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
@@ -7657,6 +7662,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
         if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
         if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
+        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns) return;
         doneReported.delete(agentId);
         try {
           await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
@@ -8806,10 +8812,10 @@ ${detail}` : text, refs: [d.setId] };
           const deliveredWorkers = new Set<string>();
           for (const e of plain) {
             if (e.type !== "done") continue;
-            for (const id of [e.agent, ...(e.refs ?? [])]) {
-              const s = String(id ?? "").trim();
-              if (s && s !== "plugin" && s !== "you" && s !== "vibesquad-server") deliveredWorkers.add(s);
-            }
+            const a = String(e.agent ?? "").trim();
+            if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
+            if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
+            deliveredWorkers.add(a);
           }
           if (deliveredWorkers.size) {
             const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
