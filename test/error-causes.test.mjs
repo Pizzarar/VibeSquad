@@ -13,6 +13,8 @@ import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { Runner } from '../runner/runner.mjs';
 import { reduceTurn, providerFaultOf } from '../server/backend/runner-backend.mjs';
 import { getUsage, clearUsageCache, buildUsageReviewPrompt } from '../server/providers-catalog.mjs';
+import { redactStderr, formatStderrTail } from '../runner/provider-errors.mjs';
+import { providerLimitKind } from '../runner/provider-limit.mjs';
 
 const tmp = () => {
   const base = process.env.VS_TEST_TMPDIR || os.tmpdir();
@@ -331,4 +333,288 @@ test('idea-1473 / idea-2858: buildUsageReviewPrompt falls back from unknown prof
   }, { home: tmp() });
   assert.match(prompt, /- worker \[antigravity-cli\/gemini-4-hydrogen-low\] \(rn-unk\): exit code 143 \(stopped by runner-shutdown\)/);
   assert.doesNotMatch(prompt, /- unknown \(rn-unk\)/);
+});
+
+// --- Review follow-up tests (5023a223c findings 1, 2, 3) ---
+
+test('runner stopCause: cancel then idle then natural crash has no stoppedBy; review-timeout then fresh turn then crash has none', async () => {
+  const dir = tmp();
+  const children = new Map();
+  const adapter = {
+    name: 'fake',
+    canPark: false,
+    start({ id, emit, onExit }) {
+      children.set(id, { emit, onExit });
+      emit('status', { status: 'running' });
+      return {
+        pid: 88881,
+        send() { return true; },
+        cancel() {}, // simulate interrupt that lets process stay alive
+        kill() { onExit({ code: 143, signal: 'SIGTERM' }); },
+      };
+    },
+  };
+  const runner = new Runner({ dir, adapters: { fake: adapter }, archiveKillMs: 20 });
+
+  // 1) cancel -> idle -> natural crash (no fresh turn in between)
+  const idCancelIdle = runner.create({ provider: 'fake', model: 'm1', cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.cancel(idCancelIdle);
+  children.get(idCancelIdle).emit('status', { status: 'idle' });
+  children.get(idCancelIdle).onExit({ code: 143, signal: 'SIGTERM' });
+  await tick();
+  const exCancelIdle = runner.timeline(idCancelIdle).find((e) => e.type === 'exit');
+  assert.ok(exCancelIdle, 'exit logged after cancel+idle');
+  assert.equal(exCancelIdle.stoppedBy, undefined, 'cancel cleared on idle before natural crash');
+
+  // 2) review-timeout -> idle -> fresh turn -> natural crash
+  const idTimeout = runner.create({ provider: 'fake', model: 'm1', cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.cancel(idTimeout, 'review-timeout');
+  children.get(idTimeout).emit('status', { status: 'idle' });
+  children.get(idTimeout).emit('status', { status: 'running' });
+  children.get(idTimeout).onExit({ code: 143, signal: 'SIGTERM' });
+  await tick();
+  const exTimeout = runner.timeline(idTimeout).find((e) => e.type === 'exit');
+  assert.ok(exTimeout, 'exit logged after review-timeout+fresh turn');
+  assert.equal(exTimeout.stoppedBy, undefined, 'review-timeout cleared when fresh turn starts');
+
+  // 3) kill() overwrites stale review-timeout instead of keeping it
+  const idKillAfter = runner.create({ provider: 'fake', model: 'm1', cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.cancel(idKillAfter, 'review-timeout');
+  runner.kill(idKillAfter);
+  await tick();
+  const exKillAfter = runner.timeline(idKillAfter).find((e) => e.type === 'exit');
+  assert.ok(exKillAfter, 'exit logged after kill');
+  assert.equal(exKillAfter.stoppedBy, 'kill', 'kill() overwrites prior turn-interrupt stopCause');
+});
+
+test('runner stopCause: archive, kill, runner-shutdown, attested-mismatch, review-timeout keep their cause when idle precedes exit', async () => {
+  const dir = tmp();
+  const children = new Map();
+  let nextModel = 'expected-model';
+  const adapter = {
+    name: 'fake',
+    canPark: false,
+    start({ id, emit, onExit }) {
+      const state = { emit, onExit, killEmitsIdle: true };
+      children.set(id, state);
+      emit('status', { status: 'running' });
+      return {
+        pid: 88882,
+        send() { return true; },
+        cancel() {
+          emit('status', { status: 'idle' });
+          if (state.exitOnCancel) onExit({ code: 143, signal: 'SIGTERM' });
+        },
+        kill() {
+          if (state.killEmitsIdle) emit('status', { status: 'idle' });
+          onExit({ code: 143, signal: 'SIGTERM' });
+        },
+      };
+    },
+  };
+  const runner = new Runner({ dir, adapters: { fake: adapter }, archiveKillMs: 20 });
+
+  // archive (mid-turn) with idle emitted during cancel
+  const idArchive = runner.create({ provider: 'fake', model: nextModel, cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.archive(idArchive);
+  await tick(50);
+  const exArchive = runner.timeline(idArchive).find((e) => e.type === 'exit');
+  assert.equal(exArchive?.stoppedBy, 'archive', 'archive kept across idle');
+
+  // kill with idle emitted before exit
+  const idKill = runner.create({ provider: 'fake', model: nextModel, cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.kill(idKill);
+  await tick();
+  const exKill = runner.timeline(idKill).find((e) => e.type === 'exit');
+  assert.equal(exKill?.stoppedBy, 'kill', 'kill kept across idle');
+
+  // review-timeout where cancel emits idle then exits
+  const idRev = runner.create({ provider: 'fake', model: nextModel, cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  children.get(idRev).exitOnCancel = true;
+  runner.cancel(idRev, 'review-timeout');
+  await tick();
+  const exRev = runner.timeline(idRev).find((e) => e.type === 'exit');
+  assert.equal(exRev?.stoppedBy, 'review-timeout', 'review-timeout kept when cancel emits idle before exit');
+
+  // attested-mismatch with idle emitted before exit
+  const idMismatch = runner.create({
+    provider: 'fake',
+    model: 'claude-sonnet-4-6',
+    cwd: dir,
+    prompt: 'work',
+    meta: { role: 'worker', labels: { 'vs.attested-model': 'claude-sonnet-4-6', 'vs.tier': 'A' } },
+  });
+  await tick();
+  children.get(idMismatch).emit('session', { sessionId: 's-bad', model: 'wrong-model' });
+  await tick();
+  const exMismatch = runner.timeline(idMismatch).find((e) => e.type === 'exit');
+  assert.equal(exMismatch?.stoppedBy, 'attested-mismatch', 'attested-mismatch kept across idle');
+
+  // runner-shutdown with idle emitted before exit
+  const idShut = runner.create({ provider: 'fake', model: nextModel, cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  runner.shutdown({ keepResumable: false });
+  await tick();
+  const shutExits = runner.timeline(idShut).filter((e) => e.type === 'exit');
+  assert.ok(shutExits.some((e) => e.reason === 'runner-shutdown' || e.stoppedBy === 'runner-shutdown'), 'runner-shutdown recorded');
+});
+
+test('providers-catalog fold: stale cancel/review-timeout cleared, real stops kept across idle, unarchive clears archive', () => {
+  const home = tmp();
+  clearUsageCache();
+  const d = Date.UTC(2026, 11, 21, 12);
+
+  // 1) cancel -> idle -> natural crash: no stoppedBy
+  writeAgentLog(home, 'rn-cat-cancel', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'status', status: 'running' },
+    { ts: d + 200, type: 'cancel' },
+    { ts: d + 300, type: 'status', status: 'idle' },
+    { ts: d + 400, type: 'exit', code: 143 },
+  ]);
+
+  // 2) review-timeout -> idle -> fresh turn -> natural crash: no stoppedBy
+  writeAgentLog(home, 'rn-cat-rt-fresh', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'status', status: 'running' },
+    { ts: d + 200, type: 'error', code: 'REVIEW_TIMEOUT', message: 'timed out' },
+    { ts: d + 300, type: 'cancel', reason: 'review-timeout' },
+    { ts: d + 400, type: 'status', status: 'idle' },
+    { ts: d + 500, type: 'status', status: 'running' },
+    { ts: d + 600, type: 'exit', code: 143 },
+  ]);
+
+  // 3) review-timeout -> idle -> exit: keeps review-timeout
+  writeAgentLog(home, 'rn-cat-rt-exit', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'status', status: 'running' },
+    { ts: d + 200, type: 'error', code: 'REVIEW_TIMEOUT', message: 'timed out' },
+    { ts: d + 300, type: 'cancel', reason: 'review-timeout' },
+    { ts: d + 400, type: 'status', status: 'idle' },
+    { ts: d + 500, type: 'exit', code: 143 },
+  ]);
+
+  // 4) archive -> idle -> exit (old log without stoppedBy): keeps archive
+  writeAgentLog(home, 'rn-cat-arch', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'status', status: 'running' },
+    { ts: d + 200, type: 'archive' },
+    { ts: d + 300, type: 'cancel', reason: 'archive' },
+    { ts: d + 400, type: 'status', status: 'idle' },
+    { ts: d + 500, type: 'exit', code: 143 },
+  ]);
+
+  // 5) archive -> unarchive -> running -> crash: no stoppedBy
+  writeAgentLog(home, 'rn-cat-unarch', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'archive' },
+    { ts: d + 200, type: 'unarchive' },
+    { ts: d + 300, type: 'status', status: 'running' },
+    { ts: d + 400, type: 'exit', code: 143 },
+  ]);
+
+  // 6) attested mismatch -> idle -> exit (old log without stoppedBy): keeps attested-mismatch
+  writeAgentLog(home, 'rn-cat-mismatch', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'error', code: 'ATTESTED_MODEL_MISMATCH', message: 'mismatch' },
+    { ts: d + 200, type: 'status', status: 'idle' },
+    { ts: d + 300, type: 'exit', code: 143 },
+  ]);
+
+  // 7) runner-shutdown exit reason
+  writeAgentLog(home, 'rn-cat-shut', [
+    { ts: d, type: 'created', provider: 'claude', model: 'm1', meta: { lane: 'solid', role: 'worker' } },
+    { ts: d + 100, type: 'exit', code: 143, reason: 'runner-shutdown' },
+  ]);
+
+  const u = getUsage({ home, git: () => '' });
+  const byId = Object.fromEntries(u.recentErrors.map((e) => [e.agentId, e]));
+
+  assert.equal(byId['rn-cat-cancel'].stoppedBy, undefined, 'catalog clears cancel on idle');
+  assert.equal(byId['rn-cat-cancel'].message, 'exit code 143');
+  assert.equal(byId['rn-cat-rt-fresh'].stoppedBy, undefined, 'catalog clears review-timeout on fresh running');
+  assert.equal(byId['rn-cat-rt-fresh'].message, 'exit code 143');
+  assert.equal(byId['rn-cat-rt-exit'].stoppedBy, 'review-timeout', 'catalog keeps review-timeout across idle');
+  assert.equal(byId['rn-cat-arch'].stoppedBy, 'archive', 'catalog keeps archive across idle');
+  assert.equal(byId['rn-cat-unarch'].stoppedBy, undefined, 'catalog clears archive on unarchive');
+  assert.equal(byId['rn-cat-mismatch'].stoppedBy, 'attested-mismatch', 'catalog records attested-mismatch across idle');
+  assert.equal(byId['rn-cat-shut'].stoppedBy, 'runner-shutdown', 'catalog records runner-shutdown');
+});
+
+test('redactStderr: large KEY/TOKEN/kv inputs finish quickly and secrets straddling the cut never leak', () => {
+  const t0 = Date.now();
+  const keyFlood = redactStderr('KEY'.repeat(100_000));
+  const tokFlood = redactStderr('TOKEN'.repeat(100_000));
+  const kvFlood = redactStderr('a='.repeat(50_000) + 'TOKEN=sk-secret9876543210'); // gitleaks:allow fake token
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `large redaction must finish quickly (took ${elapsed} ms)`);
+  assert.ok(!kvFlood.includes('sk-secret9876543210'), 'secret after large prefix not leaked');
+  assert.equal(keyFlood, '[redacted]', 'single unbroken overlong token replaced with [redacted]');
+  assert.equal(tokFlood, '[redacted]', 'single unbroken overlong token replaced with [redacted]');
+
+  // Head cut straddling secret at maxChars boundary
+  const headSecret = 'hello '.repeat(10) + 'sk-secret9876543210abcdef'; // gitleaks:allow fake token
+  const headCut = redactStderr(headSecret, { keep: 'head', maxChars: 66 }); // cuts inside sk-secret...
+  assert.ok(!headCut.includes('sk-sec'), `head cut must not leak partial sk- token (got: ${headCut})`);
+
+  // Tail cut straddling sk-, TOKEN=, Bearer (inside token, right after Bearer, and inside Bearer)
+  const tailSk = 'sk-secret9876543210abcdef ' + 'ok '.repeat(30); // gitleaks:allow fake token
+  const cutSk = redactStderr(tailSk, { keep: 'tail', maxChars: tailSk.length - 3 }); // cuts right after sk-
+  assert.ok(!cutSk.includes('secret9876543210'), `tail cut after sk- must not leak (got: ${cutSk})`);
+
+  const tailTok = 'API_KEY=mysecretvalue12345 ' + 'ok '.repeat(30); // gitleaks:allow fake token
+  const cutTok = redactStderr(tailTok, { keep: 'tail', maxChars: tailTok.length - 8 }); // cuts right after API_KEY=
+  assert.ok(!cutTok.includes('mysecretvalue12345'), `tail cut after API_KEY= must not leak (got: ${cutTok})`);
+
+  const tailBearer = 'Authorization: Bearer mybearertok9999 ' + 'ok '.repeat(30); // gitleaks:allow fake token
+  const cutBearerInside = redactStderr(tailBearer, { keep: 'tail', maxChars: tailBearer.length - 17 }); // cuts inside "Bearer"
+  assert.ok(!cutBearerInside.includes('mybearertok9999'), `tail cut inside Bearer must not leak (got: ${cutBearerInside})`);
+  const cutBearerAfter = redactStderr(tailBearer, { keep: 'tail', maxChars: tailBearer.length - 22 }); // cuts right after "Bearer "
+  assert.ok(!cutBearerAfter.includes('mybearertok9999'), `tail cut after Bearer must not leak (got: ${cutBearerAfter})`);
+
+  // Whole kept window is one unbroken token
+  const unbroken = formatStderrTail(['Bearer ' + 'z'.repeat(10_000)], 600); // gitleaks:allow fake token
+  assert.equal(unbroken, '[redacted]', 'unbroken overlong tail becomes [redacted]');
+  assert.ok(!unbroken.includes('zzzz'), 'no partial unbroken secret leaked');
+});
+
+test('claude non-error_* subtype with empty result keeps subtype as message for classification and puts detail separately', async () => {
+  const root = tmp();
+  const child = fakeChild();
+  const events = [];
+  const adapter = createClaudeAdapter({
+    spawnImpl: () => child,
+    command: process.execPath,
+    mcp: false,
+    promptsDir: path.join(root, 'prompts'),
+  });
+  const handle = adapter.start({
+    id: 'rn-claude-classify',
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit: () => {},
+  });
+  handle.send('go');
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: true,
+    errors: ['429 rate limit exceeded token=sk-secret12345678'], // gitleaks:allow fake token
+  }) + '\n');
+  await tick();
+  const err = events.find((e) => e.type === 'error');
+  assert.ok(err, 'error event emitted');
+  assert.equal(err.message, 'success', 'message stays subtype for providerLimitKind/providerFaultOf');
+  assert.equal(providerLimitKind(err.message), null, 'limit classification unchanged');
+  assert.equal(providerFaultOf({ type: 'error', ...err }), null, 'fault classification unchanged');
+  assert.match(err.detail ?? '', /429 rate limit exceeded/, 'redacted detail carried separately');
+  assert.ok(!String(err.detail ?? '').includes('sk-secret12345678'), 'secret in detail redacted');
+  handle.kill();
 });

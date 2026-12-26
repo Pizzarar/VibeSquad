@@ -11,7 +11,7 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
-import { formatStderrTail, redactStderr } from '../provider-errors.mjs';
+import { DEFAULT_REDACT_MAX_CHARS, clipForRedact, formatStderrTail, redactStderr } from '../provider-errors.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
@@ -258,33 +258,37 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (isError) {
             const subtype = m.subtype ? String(m.subtype) : '';
             const isTaskSubtype = /^error_/i.test(subtype);
-            const resultText = typeof m.result === 'string' && m.result.trim() ? m.result.trim() : '';
+            const rawResult = typeof m.result === 'string' ? m.result : '';
+            const resultText = rawResult.trim();
             const errorList = Array.isArray(m.errors)
-              ? m.errors.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean).map(redactStderr).join(' | ').slice(-600)
+              ? formatStderrTail(m.errors.slice(-10).filter((x) => typeof x === 'string'), 600)
               : '';
-            const errStr = typeof m.error === 'string' && m.error.trim() ? redactStderr(m.error.trim()).slice(-600) : '';
-            const detail = resultText || errorList || errStr;
+            const errStr = typeof m.error === 'string' && m.error.trim()
+              ? redactStderr(m.error.trim(), { keep: 'tail', maxChars: 600 })
+              : '';
+            const extraDetail = errorList || errStr;
+            const detail = resultText || extraDetail;
             const stderr = formatStderrTail(stderrTail);
             let message;
             if (resultText) message = resultText;
-            else if (detail) message = isTaskSubtype ? `${subtype}: ${detail}` : detail;
-            else {
-              const base = subtype || 'turn failed';
-              if (isTaskSubtype) {
+            else if (isTaskSubtype) {
+              if (extraDetail) message = `${subtype}: ${extraDetail}`;
+              else {
                 const notes = [];
                 if (typeof m.stop_reason === 'string' && m.stop_reason.trim() && m.stop_reason.trim() !== subtype) {
-                  notes.push(`stop_reason=${redactStderr(m.stop_reason.trim()).slice(0, 64)}`);
+                  notes.push(`stop_reason=${redactStderr(m.stop_reason.trim(), { keep: 'head', maxChars: 64 })}`);
                 }
                 if (stderr) notes.push(`stderr: ${stderr}`);
-                message = notes.length ? `${base} (${notes.join('; ')})` : base;
-              } else {
-                // Preserve non-error_* message text so providerFaultOf / providerLimitKind classification is unchanged.
-                message = base;
+                message = notes.length ? `${subtype} (${notes.join('; ')})` : subtype;
               }
+            } else {
+              // Preserve non-error_* message text (raw result or subtype or 'turn failed') so providerFaultOf / providerLimitKind match unchanged.
+              message = rawResult || subtype || 'turn failed';
             }
             emit('error', {
               message,
               ...(subtype ? { subtype } : {}),
+              ...(!isTaskSubtype && !resultText && extraDetail ? { detail: extraDetail } : {}),
               ...(!detail && stderr ? { stderr } : {}),
             }); // subtype: server providerFaultOf tells a task failure from a provider one
           }
@@ -293,7 +297,11 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (pending > 0 && !stopped) emit('status', { status: 'running' }); // a follow-up turn (steer/interrupt) now runs
         }
       });
-      lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
+      lineReader(child.stderr, (line) => {
+        stderrTail.push(line.length > DEFAULT_REDACT_MAX_CHARS ? clipForRedact(line, DEFAULT_REDACT_MAX_CHARS, 'tail') : line);
+        if (stderrTail.length > 5) stderrTail.shift();
+        emit('stderr', { line });
+      });
       child.on('error', (err) => { clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
       child.on('exit', (code, signal) => {
         clearCompact();

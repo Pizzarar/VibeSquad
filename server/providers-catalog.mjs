@@ -585,11 +585,14 @@ function foldEvent(st, ev) {
     // working intervals run from status "running" to "idle"/"parked"/"exited"; an open interval is closed at lastTs.
     if (ev.status === "running") {
       if (st.runningSince === undefined && t !== null) st.runningSince = t;
-      if (st.lastStopCause === "cancel") st.lastStopCause = undefined;
+      if (st.lastStopCause && !PROCESS_STOP_CAUSES.has(st.lastStopCause)) st.lastStopCause = undefined;
     } else if (WORKING_END_STATUSES.has(ev.status)) {
       if (st.runningSince !== undefined && t !== null) {
         st.workingMs += Math.max(0, t - st.runningSince);
         st.runningSince = undefined;
+      }
+      if (ev.status === "idle" && st.lastStopCause && st.lastStopCause !== "review-timeout" && !PROCESS_STOP_CAUSES.has(st.lastStopCause)) {
+        st.lastStopCause = undefined;
       }
     }
   } else if (ev.type === "cancel") {
@@ -597,8 +600,11 @@ function foldEvent(st, ev) {
     if (!st.lastStopCause || st.lastStopCause === "cancel") st.lastStopCause = reason;
   } else if (ev.type === "archive") {
     st.lastStopCause = "archive";
+  } else if (ev.type === "unarchive") {
+    if (st.lastStopCause === "archive") st.lastStopCause = undefined;
   } else if (ev.type === "exit" || ev.type === "error") {
     if (ev.type === "error" && ev.code === "REVIEW_TIMEOUT") st.lastStopCause = "review-timeout";
+    else if (ev.type === "error" && (ev.code === "ATTESTED_MODEL_MISMATCH" || ev.code === "ATTESTED_MODEL_UNVERIFIED")) st.lastStopCause = "attested-mismatch";
     if (ev.type === "exit") {
       if (typeof ev.profile === "string" && ev.profile.trim() && !st.profile) {
         const raw = ev.profile.trim();
@@ -1106,6 +1112,7 @@ const COORDINATION_ROLES = new Set(["brainstorm", "lead"]);
 const ROLE_ORDER = ["brainstorm", "lead", "worker"];
 // v2 efficiency signals (usa-5): statuses that close a working interval, spawn-storm windows/thresholds, fix-after-merge.
 const WORKING_END_STATUSES = new Set(["idle", "parked", "exited"]);
+const PROCESS_STOP_CAUSES = new Set(["archive", "kill", "runner-shutdown", "attested-mismatch", "stop"]);
 const SPAWN_BURST_WINDOW_MS = 2 * 60_000;
 const SPAWN_BURST_MIN = 3;
 // usa-40: lead turns past this index are the "long tail"; mirrors RESPAWN_OF_LABEL in server/hooks/agent-duties.ts (a .ts module this .mjs can't import).
