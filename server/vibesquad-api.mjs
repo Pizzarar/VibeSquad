@@ -705,6 +705,9 @@ function bindCallerId(caller, body, what) {
 const RETURN_PATH = "/__vibesquad/return";
 const SCHEDULER_PATH = "/__vibesquad/scheduler";
 const isSchedulerPath = path => path === SCHEDULER_PATH || String(path).startsWith(SCHEDULER_PATH + "/");
+// Explicit read-only scheduler endpoints verified agents may GET (idea-2978, idea-3170).
+const SCHEDULER_AGENT_READ_RE = /^\/__vibesquad\/scheduler\/(?:status|slots|work|work\/wrk_[a-z0-9]+_[a-f0-9]{6})$/;
+const isSchedulerAgentReadPath = path => SCHEDULER_AGENT_READ_RE.test(String(path ?? ""));
 
 export function isGatedRead(pathOrMethod, urlOrPath = "") {
   const path =
@@ -2596,7 +2599,8 @@ async function handleTimelinePromises(req, res, caller, rootDir, opts) {
 }
 
 async function handleScheduler(req, res, path, caller, rootDir, opts) {
-  if (caller.kind !== "owner") return sendJson(res, 403, { error: "scheduler requires owner" });
+  const agentRead = caller.kind === "agent" && req.method === "GET" && isSchedulerAgentReadPath(path);
+  if (caller.kind !== "owner" && !agentRead) return sendJson(res, 403, { error: "scheduler requires owner" });
   const route = path.slice(SCHEDULER_PATH.length);
   const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
   const storage = { rootDir, homeDir: opts.homeDir };
@@ -4718,6 +4722,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
+      if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);

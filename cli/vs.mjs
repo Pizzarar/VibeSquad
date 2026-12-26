@@ -5303,8 +5303,23 @@ export async function commandController(flags, ctx = createContext(), out = s =>
   return 0;
 }
 
+const SCHEDULER_WORK_ID_RE = /^wrk_[a-z0-9]+_[a-f0-9]{6}$/;
+
+/** Explicit allowlist of read-only `vs scheduler` actions agents may run; everything else stays owner-only. */
+export function isSchedulerReadAction(flags) {
+  const [action = "status", target, value, extra] = flags._;
+  if (extra || flags.workId) return false;
+  if (action === "slots") return !target;
+  if (action === "status") return !value;
+  if (action === "work" && target === "list") return !value;
+  if (action === "work" && target === "show") return SCHEDULER_WORK_ID_RE.test(value);
+  return false;
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
-  assertOwnerShell("vs scheduler", ctx.env);
+  if (!isSchedulerReadAction(flags)) assertOwnerShell("vs scheduler", ctx.env);
+  // Ensure a partial ctx ({ env, fetch }) still resolves agent identity from ctx.env so an agent shell never falls back to owner auth.
+  if (ctx?.identity === undefined) ctx = { ...ctx, identity: createContext({ env: ctx?.env }).identity };
   const [action = "status", target, value, extra] = flags._;
   const base = "/__vibesquad/scheduler";
   const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
@@ -5333,7 +5348,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     if (project) query.set("project", project);
     if (flags.lane) query.set("lane", flags.lane);
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
-  } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
+  } else if (action === "work" && SCHEDULER_WORK_ID_RE.test(value)) {
     const path = base + "/work/" + value;
     if (target === "dispatch" || target === "reset-dispatch") {
       const reset = target === "reset-dispatch";
