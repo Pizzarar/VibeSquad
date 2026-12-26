@@ -408,3 +408,17 @@ test("source, tests and docs keep one area without weakening scope floors", asyn
   assert.ok(records[3].excludedReasons.includes("multiple-areas"));
   assert.equal(records[4].stakes, "tierA-security");
 });
+
+test("narrowed normal review stamped vs.review-evidence=delta is excluded from earned trust (idea-3173)", async t => {
+  const f = fixture(t);
+  f.unit(1, { labels: { "vs.review-evidence": "delta" } });
+  f.unit(2, { labels: { "vs.review-evidence": "usage" } });
+  const s = await f.read();
+  assert.equal(s.records.length, 2);
+  assert.equal(s.records[0].eligible, false);
+  assert.equal(s.records[0].clean, false);
+  assert.ok(s.records[0].excludedReasons.includes("partial-review"));
+  assert.equal(s.records[1].eligible, true);
+  assert.equal(s.records[1].clean, true);
+  assert.equal(s.groups[0].streak, 1);
+});
