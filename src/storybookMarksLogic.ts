@@ -21,6 +21,7 @@ export type StaleMark = {
   newText: string | null;
   reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
   sourceBranch?: string;
+  contentHash?: string;
 };
 export type MarksState = {
   exists: boolean;

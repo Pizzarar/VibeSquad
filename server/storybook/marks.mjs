@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { runGit, defaultBranch, inspectGitDir } from "./git-read.mjs";
 
@@ -738,17 +739,33 @@ async function addWorktree(repo, args, branch) {
  * The linked worktree that has branch `b` checked out, or null. Never the main checkout: git lists the main worktree
  * first, and a review branch checked out there (or in `repo` itself) is refused with a 409 rather than written into.
  */
-export async function worktreeFor(repo, b) {
+async function worktreeMap(repo) {
   const r = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  const map = new Map();
   let p = null, first = true, isMain = false;
   for (const line of r.out.split("\n")) {
     if (line.startsWith("worktree ")) { p = line.slice(9); isMain = first || samePath(p, repo); first = false; }
-    else if (line === `branch refs/heads/${b}` && p) {
-      if (isMain) throw new MarkError(`${b} is checked out in the project's main checkout; Storybook only writes marks in a linked review worktree. Switch the main checkout back to its own branch, then retry.`, 409);
-      return p;
+    else if (line.startsWith("branch refs/heads/") && p) {
+      const b = line.slice("branch refs/heads/".length);
+      if (isMain) {
+        map.set(b, { error: new MarkError(`${b} is checked out in the project's main checkout; Storybook only writes marks in a linked review worktree. Switch the main checkout back to its own branch, then retry.`, 409) });
+      } else {
+        map.set(b, p);
+      }
     }
   }
-  return null;
+  return map;
+}
+
+function lookupWorktree(wtMap, b) {
+  const v = wtMap.get(b);
+  if (!v) return null;
+  if (typeof v === "object" && v.error) throw v.error;
+  return v;
+}
+
+export async function worktreeFor(repo, b) {
+  return lookupWorktree(await worktreeMap(repo), b);
 }
 
 async function resolveMainRef(repo) {
@@ -761,9 +778,9 @@ async function resolveMainRef(repo) {
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-async function todayReviewBranches(repo, now) {
+async function todayReviewBranches(repo, now, allBranches = null) {
   const base = reviewBranch(now);
-  const all = await reviewBranches(repo);
+  const all = allBranches ?? await reviewBranches(repo);
   const re = new RegExp(`^${escapeRe(base)}(?:-r(\\d+))?$`);
   const existing = all
     .filter((b) => re.test(b))
@@ -789,16 +806,88 @@ async function readSheetAtRef(repo, ref) {
   return r.ok ? r.out : null;
 }
 
+function staleMarkContentHash(m, { branchBlob = "", mergeBaseBlob = "" } = {}) {
+  const h = createHash("sha256");
+  if (m?.reason === "edit-needs-look") {
+    h.update(JSON.stringify({
+      v: 1,
+      reason: "edit-needs-look",
+      file: String(m?.file ?? ""),
+      branchBlob: String(branchBlob ?? ""),
+      mergeBaseBlob: String(mergeBaseBlob ?? ""),
+    }));
+  } else {
+    h.update(JSON.stringify({
+      v: 1,
+      reason: String(m?.reason ?? ""),
+      status: String(m?.status ?? ""),
+      note: String(m?.note ?? ""),
+      rewrite: String(m?.rewrite ?? ""),
+      contracts: Object.fromEntries(
+        Object.entries(m?.contracts ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      ),
+      oldText: m?.oldText ?? null,
+    }));
+  }
+  return h.digest("hex");
+}
+
 function tagStaleMarks(staleMarks, branch) {
-  return (staleMarks ?? []).map((m) => ({ ...m, sourceBranch: branch }));
+  return (staleMarks ?? []).map((m) => ({
+    ...m,
+    sourceBranch: branch,
+    contentHash: staleMarkContentHash(m),
+  }));
 }
 
 const ZERO_SHA = "0".repeat(40);
 const MAX_APPLIED_LOG_COMMITS = 500;
 const MAX_APPLIED_PATCH_COMMITS = 200;
 const MAX_APPLIED_DIFF_BYTES = 2 * 1024 * 1024;
+const MAX_BRANCH_INSPECT_CACHE = 200;
 const STALE_DISMISSED_FILE = "vs-storybook-stale-dismissed.json";
 const MAX_DISMISSED_BYTES = 2 * 1024 * 1024;
+
+// M2: Bounded LRU cache of pure committed branch-vs-main inspections, keyed by (repo, branchSha, mainSha).
+const branchInspectCache = new Map();
+let branchInspectCacheHits = 0;
+let branchInspectCacheMisses = 0;
+
+function getCachedInspect(cacheKey) {
+  if (!branchInspectCache.has(cacheKey)) {
+    branchInspectCacheMisses++;
+    return null;
+  }
+  const val = branchInspectCache.get(cacheKey);
+  branchInspectCache.delete(cacheKey);
+  branchInspectCache.set(cacheKey, val);
+  branchInspectCacheHits++;
+  return val;
+}
+
+function setCachedInspect(cacheKey, val) {
+  if (branchInspectCache.has(cacheKey)) branchInspectCache.delete(cacheKey);
+  branchInspectCache.set(cacheKey, val);
+  while (branchInspectCache.size > MAX_BRANCH_INSPECT_CACHE) {
+    const oldest = branchInspectCache.keys().next().value;
+    branchInspectCache.delete(oldest);
+  }
+}
+
+export function clearBranchInspectCache() {
+  branchInspectCache.clear();
+  branchInspectCacheHits = 0;
+  branchInspectCacheMisses = 0;
+}
+
+export function branchInspectCacheStats() {
+  return {
+    size: branchInspectCache.size,
+    max: MAX_BRANCH_INSPECT_CACHE,
+    hits: branchInspectCacheHits,
+    misses: branchInspectCacheMisses,
+  };
+}
 
 function readDismissedStale(commonDirReal) {
   if (!commonDirReal) return new Set();
@@ -829,36 +918,43 @@ function writeDismissedStale(commonDirReal, dismissedSet) {
   }
 }
 
-function staleDismissKey(sourceBranch, key) {
-  return `${String(sourceBranch ?? "")}\u0000${String(key ?? "")}`;
+function staleDismissKey(sourceBranch, key, contentHash = "") {
+  return `${String(sourceBranch ?? "")}\u0000${String(key ?? "")}\u0000${String(contentHash ?? "")}`;
 }
 
 function filterDismissedStale(staleMarks, dismissed) {
   if (!dismissed?.size || !staleMarks?.length) return staleMarks ?? [];
-  return staleMarks.filter((m) => !dismissed.has(staleDismissKey(m.sourceBranch ?? "", m.key)));
+  return staleMarks.filter((m) => !dismissed.has(staleDismissKey(m.sourceBranch ?? "", m.key, m.contentHash ?? "")));
 }
 
-function undecidedEditMarks(branch, files) {
-  return (files ?? []).map((f) => ({
-    key: `applied\u0000${branch}\u0000${f}`,
-    id: path.basename(f),
-    file: f,
-    line: "",
-    data_path: "",
-    where_seen: "",
-    status: "APPLIED",
-    note: "Check whether this edit from the older review is already in the latest game.",
-    contracts: {},
-    rewrite: "",
-    oldText: null,
-    newText: null,
-    reason: "edit-needs-look",
-    sourceBranch: branch,
-  }));
+function undecidedEditMarks(branch, files, undecidedMeta = {}) {
+  return (files ?? []).map((f) => {
+    const meta = undecidedMeta?.[f] ?? {};
+    const m = {
+      key: `applied\u0000${branch}\u0000${f}`,
+      id: path.basename(f),
+      file: f,
+      line: "",
+      data_path: "",
+      where_seen: "",
+      status: "APPLIED",
+      note: "Check whether this edit from the older review is already in the latest game.",
+      contracts: {},
+      rewrite: "",
+      oldText: null,
+      newText: null,
+      reason: "edit-needs-look",
+      sourceBranch: branch,
+    };
+    return { ...m, contentHash: staleMarkContentHash(m, meta) };
+  });
 }
+
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
 /**
- * Parse a single-file unified diff into normalized hunk signatures (sha256 of hunk body lines with @@/index stripped).
+ * Parse a single-file unified diff into hunk records:
+ *   { sig: sha256(body), oldStart, newStart, preLines: string[] }.
  * Returns null for binary diffs or diffs that exceed MAX_APPLIED_DIFF_BYTES.
  */
 function parseFileDiffHunks(diffText) {
@@ -868,18 +964,31 @@ function parseFileDiffHunks(diffText) {
   const lines = src.replace(/\r\n?/g, "\n").split("\n");
   const hunks = [];
   let cur = null;
+  let preLines = null;
+  let oldStart = 0;
+  let newStart = 0;
   let hasChange = false;
   const flush = () => {
     if (cur && hasChange) {
-      hunks.push(createHash("sha256").update(cur.join("\n"), "utf8").digest("hex"));
+      hunks.push({
+        sig: createHash("sha256").update(cur.join("\n"), "utf8").digest("hex"),
+        oldStart,
+        newStart,
+        preLines,
+      });
     }
     cur = null;
+    preLines = null;
     hasChange = false;
   };
   for (const line of lines) {
     if (line.startsWith("@@ ")) {
       flush();
+      const hm = HUNK_HEADER_RE.exec(line);
+      oldStart = hm ? Number(hm[1]) : 0;
+      newStart = hm ? Number(hm[2]) : 0;
       cur = [];
+      preLines = [];
       continue;
     }
     if (!cur) continue;
@@ -887,17 +996,59 @@ function parseFileDiffHunks(diffText) {
       flush();
       continue;
     }
-    if (line.startsWith("+") || line.startsWith("-")) {
+    if (line.startsWith("+")) {
       cur.push(line);
+      hasChange = true;
+    } else if (line.startsWith("-")) {
+      cur.push(line);
+      preLines.push(line.slice(1));
       hasChange = true;
     } else if (line.startsWith(" ")) {
       cur.push(line);
+      preLines.push(line.slice(1));
     } else if (line.startsWith("\\ No newline at end of file")) {
       cur.push(line);
     }
   }
   flush();
   return hunks;
+}
+
+/** Count occurrences of `needleLines` in `haystackLines`, stopping at 2 (sufficient to detect ambiguity). */
+function countLineSeqOccurrences(haystackLines, needleLines) {
+  if (!haystackLines || !needleLines.length || needleLines.length > haystackLines.length) return 0;
+  let count = 0;
+  const last = haystackLines.length - needleLines.length;
+  for (let i = 0; i <= last; i++) {
+    if (haystackLines[i] !== needleLines[0]) continue;
+    let match = true;
+    for (let j = 1; j < needleLines.length; j++) {
+      if (haystackLines[i + j] !== needleLines[j]) { match = false; break; }
+    }
+    if (match) {
+      count++;
+      if (count >= 2) return count;
+    }
+  }
+  return count;
+}
+
+/**
+ * L1: Verify every hunk in `hunks` matches a hunk in `mainHunksBySig` unambiguously.
+ * An exact oldStart match always counts; if a hunk only matches at a different line number
+ * (e.g. shifted by edits above), require its pre-image block to occur exactly once in mergeBase.
+ */
+async function hunksMatchMainUnambiguously(hunks, mainHunksBySig, getMbLines) {
+  if (!hunks || !hunks.length) return false;
+  for (const h of hunks) {
+    const cands = mainHunksBySig.get(h.sig);
+    if (!cands || !cands.length) return false;
+    if (h.oldStart > 0 && cands.some((c) => c.oldStart === h.oldStart)) continue;
+    const mbLines = await getMbLines();
+    if (!mbLines || !h.preLines.length) return false;
+    if (countLineSeqOccurrences(mbLines, h.preLines) !== 1) return false;
+  }
+  return true;
 }
 
 /**
@@ -934,8 +1085,9 @@ function parseRawLogBlobs(out, targetFiles) {
 async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
   const unmerged = [];
   const undecided = [];
-  if (!candidates.length) return { unmerged, undecided };
-  if (!mergeBase) return { unmerged: [], undecided: [...candidates] };
+  const undecidedMeta = {};
+  if (!candidates.length) return { unmerged, undecided, undecidedMeta };
+  if (!mergeBase) return { unmerged: [], undecided: [...candidates], undecidedMeta };
 
   const differing = [];
   const blobInfo = new Map(); // f -> { bSha, mSha, mbSha }
@@ -952,7 +1104,13 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     differing.push(f);
     blobInfo.set(f, { bSha, mSha, mbSha });
   }
-  if (!differing.length) return { unmerged, undecided };
+  if (!differing.length) return { unmerged, undecided, undecidedMeta };
+
+  const markUndecided = (f) => {
+    const info = blobInfo.get(f);
+    undecided.push(f);
+    undecidedMeta[f] = { branchBlob: info?.bSha ?? "", mergeBaseBlob: info?.mbSha ?? "" };
+  };
 
   // Check exact blob history across mergeBase..main in one git log call.
   const rawRes = await runGit(repo, [
@@ -960,11 +1118,13 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     "--format=%x1e%H", "--raw", "--no-abbrev", "-z", `${mergeBase}..${main}`, "--", ...differing,
   ], { literalPathspecs: true });
   const rawParsed = rawRes.ok ? parseRawLogBlobs(rawRes.out, differing) : null;
-  const rawTruncated = !rawRes.ok || rawParsed.commitCount >= MAX_APPLIED_LOG_COMMITS;
 
   for (const f of differing) {
     const { bSha, mSha, mbSha } = blobInfo.get(f);
-    if (rawParsed?.blobsByFile.get(f)?.has(bSha)) continue; // exact blob landed on main at some point since mergeBase
+    // L2: Deliberate policy — if the branch's exact blob landed in mergeBase..main and main later
+    // reverted it, the edit still counts as "landed" (not re-surfaced as unmerged or needing a look),
+    // because the revert on main was intentional and the old branch must not resurrect reverted text.
+    if (rawParsed?.blobsByFile.get(f)?.has(bSha)) continue;
 
     // Check if ANY commit (including merge commits) touched this file on main since mergeBase.
     const anyTouch = await runGit(repo, ["log", "-n", "1", "--format=%H", `${mergeBase}..${main}`, "--", f], { literalPathspecs: true });
@@ -975,38 +1135,48 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
 
     // Main touched this file. Compare unified diff hunks (handles squash merges where main edited other lines).
     const branchDiff = await runGit(repo, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U3", mergeBase, branch, "--", f], { literalPathspecs: true });
-    if (!branchDiff.ok) { undecided.push(f); continue; }
+    if (!branchDiff.ok) { markUndecided(f); continue; }
     const branchHunks = parseFileDiffHunks(branchDiff.out);
     if (!branchHunks || !branchHunks.length) {
-      if (rawTruncated) undecided.push(f);
-      else undecided.push(f);
+      markUndecided(f);
       continue;
     }
-    const branchFullSig = branchHunks.join("\0");
 
     const mainLog = await runGit(repo, [
       "log", "--no-merges", "--no-color", "--no-ext-diff", "--no-renames",
       `--max-count=${MAX_APPLIED_PATCH_COMMITS}`, "-U3", "-p", "--format=%x1e%H", `${mergeBase}..${main}`, "--", f,
     ], { literalPathspecs: true });
-    if (!mainLog.ok) { undecided.push(f); continue; }
+    if (!mainLog.ok) { markUndecided(f); continue; }
 
     const mainChunks = mainLog.out.split("\x1e").filter(Boolean);
-    const mainFullSigs = new Set();
-    const mainHunkSigs = new Set();
+    const mainHunksBySig = new Map();
     let mainParseOk = true;
     for (const chunk of mainChunks) {
       const nl = chunk.indexOf("\n");
       const patch = nl === -1 ? "" : chunk.slice(nl + 1);
       const hunks = parseFileDiffHunks(patch);
       if (!hunks) { mainParseOk = false; continue; }
-      if (hunks.length) {
-        mainFullSigs.add(hunks.join("\0"));
-        for (const hs of hunks) mainHunkSigs.add(hs);
+      for (const h of hunks) {
+        const list = mainHunksBySig.get(h.sig);
+        if (list) list.push(h);
+        else mainHunksBySig.set(h.sig, [h]);
       }
     }
 
-    // Combined squash-merge match (or every hunk of branch's diff appeared in mergeBase..main).
-    if (mainFullSigs.has(branchFullSig) || branchHunks.every((hs) => mainHunkSigs.has(hs))) {
+    let mbLinesLoaded = false;
+    let mbLinesCache = null;
+    const getMbLines = async () => {
+      if (mbLinesLoaded) return mbLinesCache;
+      mbLinesLoaded = true;
+      if (!mbSha) return null;
+      const mbRes = await runGit(repo, ["show", `${mergeBase}:${f}`]);
+      if (!mbRes.ok) return null;
+      mbLinesCache = mbRes.out.replace(/\r\n?/g, "\n").split("\n");
+      return mbLinesCache;
+    };
+
+    // Combined squash-merge match (L1: checks line position and pre-image uniqueness on shifted hunks).
+    if (await hunksMatchMainUnambiguously(branchHunks, mainHunksBySig, getMbLines)) {
       continue;
     }
 
@@ -1024,7 +1194,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
           const nl = chunk.indexOf("\n");
           const patch = nl === -1 ? "" : chunk.slice(nl + 1);
           const hunks = parseFileDiffHunks(patch);
-          if (!hunks || !hunks.length || (!mainFullSigs.has(hunks.join("\0")) && !hunks.every((hs) => mainHunkSigs.has(hs)))) {
+          if (!hunks || !hunks.length || !(await hunksMatchMainUnambiguously(hunks, mainHunksBySig, getMbLines))) {
             allMatched = false;
             break;
           }
@@ -1034,83 +1204,149 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     }
 
     // Could not confirm the edit landed -> never silently use the old branch as base; surface as needing a look.
-    undecided.push(f);
+    markUndecided(f);
   }
 
-  return { unmerged, undecided };
+  return { unmerged, undecided, undecidedMeta };
 }
 
-async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSheet = undefined, expectedCommonDir = null } = {}) {
+function isStaleDealtWith(m, todayIdx, mainIdx) {
+  if (!todayIdx || m.reason === "edit-needs-look" || m.reason === "row-missing") return false;
+  const tRow = todayIdx.byKey.get(m.key);
+  if (!tRow || !isMarkedRow(tRow)) return false;
+  const mRow = mainIdx?.byKey.get(m.key);
+  return !mRow || markSignature(mRow) !== markSignature(tRow);
+}
+
+function filterStaleDealtWith(staleMarks, todaySheet, mainSheet) {
+  if (!staleMarks?.length || todaySheet == null) return staleMarks ?? [];
+  const todayIdx = indexSheetRows(todaySheet);
+  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
+  return staleMarks.filter((m) => !isStaleDealtWith(m, todayIdx, mainIdx));
+}
+
+async function resolveCommitSha(repo, ref) {
+  if (!ref) return "";
+  const r = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  return r.ok ? r.out.trim() : "";
+}
+
+async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSha = null, mainSheet = undefined, expectedCommonDir = null } = {}) {
   const live = livePath && fs.existsSync(livePath) ? livePath : null;
-  const isAncestor = (await runGit(repo, ["merge-base", "--is-ancestor", branch, main])).ok;
-  // L3: Always count commits behind main, even when branch is already an ancestor (merged while main moved on).
-  const revCnt = await runGit(repo, ["rev-list", "--count", `${branch}..${main}`]);
-  const behindCount = revCnt.ok ? Number(revCnt.out.trim()) || 0 : 0;
-  const pending = live ? await pendingRows(live) : 0;
-  if (isAncestor && pending === 0) {
+  const [branchSha, resolvedMainSha, pending] = await Promise.all([
+    resolveCommitSha(repo, branch),
+    mainSha ? Promise.resolve(mainSha) : resolveCommitSha(repo, main),
+    live ? pendingRows(live) : Promise.resolve(0),
+  ]);
+  const cacheKey = branchSha && resolvedMainSha ? `${lockKey(repo)}\0${branchSha}\0${resolvedMainSha}` : null;
+  let cached = cacheKey ? getCachedInspect(cacheKey) : null;
+
+  if (!cached) {
+    const isAncestor = (await runGit(repo, ["merge-base", "--is-ancestor", branch, main])).ok;
+    // L3: Always count commits behind main, even when branch is already an ancestor (merged while main moved on).
+    const revCnt = await runGit(repo, ["rev-list", "--count", `${branch}..${main}`]);
+    const behindCount = revCnt.ok ? Number(revCnt.out.trim()) || 0 : 0;
+
+    if (isAncestor) {
+      cached = {
+        isAncestor: true,
+        behindCount,
+        mergeBase: branchSha || branch,
+        appliedFiles: [],
+        undecidedAppliedFiles: [],
+        undecidedMeta: {},
+        analysis: { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 },
+        hasRevSheet: false,
+      };
+    } else {
+      const mbRes = await runGit(repo, ["merge-base", branch, main]);
+      const mergeBase = mbRes.ok ? mbRes.out.trim() : null;
+      let appliedFiles = [];
+      let undecidedAppliedFiles = [];
+      let undecidedMeta = {};
+      if (mergeBase) {
+        const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
+        if (diffRes.ok) {
+          const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
+          const classified = await classifyAppliedFiles(repo, branch, main, mergeBase, candidates);
+          appliedFiles = classified.unmerged;
+          undecidedAppliedFiles = classified.undecided;
+          undecidedMeta = classified.undecidedMeta;
+        }
+      }
+      const committedSheet = await readSheetAtRef(repo, branch);
+      let analysis;
+      if (committedSheet == null) {
+        analysis = { openCount: 1, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+      } else {
+        const baseSheet = mergeBase ? await readSheetAtRef(repo, mergeBase) : null;
+        if (baseSheet != null && committedSheet === baseSheet) {
+          analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+        } else {
+          const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+          analysis = analyzeReviewMarks(baseSheet, committedSheet, resolvedMainSheet);
+        }
+      }
+      cached = {
+        isAncestor: false,
+        behindCount,
+        mergeBase,
+        appliedFiles,
+        undecidedAppliedFiles,
+        undecidedMeta,
+        analysis,
+        hasRevSheet: committedSheet != null,
+      };
+    }
+    if (cacheKey) setCachedInspect(cacheKey, cached);
+  }
+
+  if (cached.isAncestor && pending === 0) {
     return {
-      branch, path: live, isAncestor: true, behindCount, pending: 0, mergeBase: branch,
+      branch, path: live, isAncestor: true, behindCount: cached.behindCount, pending: 0, mergeBase: branch,
       appliedFiles: [], undecidedAppliedFiles: [], hasAppliedEdits: false, openMarks: 0, carryMarks: [], staleMarks: [],
       alreadyInMain: 0, isOpen: false,
     };
   }
-  const mbRes = await runGit(repo, ["merge-base", branch, main]);
-  const mergeBase = mbRes.ok ? mbRes.out.trim() : null;
 
-  let appliedFiles = [];
-  let undecidedAppliedFiles = [];
-  if (!isAncestor) {
-    if (mergeBase) {
-      const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
-      if (diffRes.ok) {
-        const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
-        const classified = await classifyAppliedFiles(repo, branch, main, mergeBase, candidates);
-        appliedFiles = classified.unmerged;
-        undecidedAppliedFiles = classified.undecided;
-      }
-    }
-  }
-
-  let revSheet = null;
-  if (live) {
+  let analysis = cached.analysis;
+  if (pending > 0 && live) {
+    let revSheet = null;
     try {
       if (expectedCommonDir) assertSafeRepo(live, { expectedCommonDir });
       revSheet = readSheet(live);
     } catch (err) {
       if (err?.code !== "ENOENT") throw err;
     }
-  }
-  if (revSheet == null) revSheet = await readSheetAtRef(repo, branch);
-
-  let analysis;
-  if (revSheet == null) {
-    analysis = { openCount: pending > 0 ? pending : (!isAncestor ? 1 : 0), carryMarks: [], staleMarks: [], alreadyInMain: 0 };
-  } else {
-    const baseSheet = mergeBase ? await readSheetAtRef(repo, mergeBase) : null;
-    if (baseSheet != null && revSheet === baseSheet) {
-      analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+    if (revSheet == null) {
+      analysis = { openCount: pending, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
     } else {
-      const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
-      analysis = analyzeReviewMarks(baseSheet, revSheet, resolvedMainSheet);
+      const baseSheet = cached.mergeBase ? await readSheetAtRef(repo, cached.mergeBase) : null;
+      if (baseSheet != null && revSheet === baseSheet) {
+        analysis = { openCount: 0, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
+      } else {
+        const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+        analysis = analyzeReviewMarks(baseSheet, revSheet, resolvedMainSheet);
+      }
     }
   }
 
   const staleMarks = [
     ...tagStaleMarks(analysis.staleMarks, branch),
-    ...undecidedEditMarks(branch, undecidedAppliedFiles),
+    ...undecidedEditMarks(branch, cached.undecidedAppliedFiles, cached.undecidedMeta),
   ];
   const openMarks = analysis.carryMarks.length + staleMarks.length;
-  const hasAppliedEdits = appliedFiles.length > 0;
+  const hasAppliedEdits = cached.appliedFiles.length > 0;
   const isOpen = pending > 0 || hasAppliedEdits || openMarks > 0;
   return {
     branch,
     path: live,
-    isAncestor,
-    behindCount,
+    isAncestor: cached.isAncestor,
+    behindCount: cached.behindCount,
     pending,
-    mergeBase,
-    appliedFiles,
-    undecidedAppliedFiles,
+    mergeBase: cached.mergeBase,
+    appliedFiles: cached.appliedFiles,
+    undecidedAppliedFiles: cached.undecidedAppliedFiles,
     hasAppliedEdits,
     openMarks,
     carryMarks: analysis.carryMarks,
@@ -1121,39 +1357,55 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
 }
 
 /**
- * M1: Collect stale marks from older review branches that are NOT ancestors of `todayBranch`,
- * filtering out any mark the owner has dismissed or already marked on `todayBranch`.
+ * M1: Collect stale marks from `seedStale` plus older review branches that are NOT ancestors of the
+ * active/handled branch(es), filtering out any mark the owner has dismissed or already marked on `todaySheet`.
  */
-async function collectCarryoverStaleMarks(repo, todayBranch, todaySheet, main, { mainSheet, expectedCommonDir, dismissed }) {
-  const all = await reviewBranches(repo);
-  const older = all.filter((b) => b !== todayBranch);
-  if (!older.length) return [];
-  const todayIdx = todaySheet != null ? indexSheetRows(todaySheet) : null;
-  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
+async function collectCarryoverStaleMarks(
+  repo,
+  excludeBranches,
+  todaySheet,
+  main,
+  { mainSha = null, mainSheet, expectedCommonDir, dismissed, seedStale = [], allBranches = null, wtMap = null, ancestorOfBranches = null } = {},
+) {
+  const skipSet = new Set(
+    (Array.isArray(excludeBranches) ? excludeBranches : (excludeBranches ? [excludeBranches] : [])).filter(Boolean),
+  );
+  const ancTargets = (ancestorOfBranches ?? [...skipSet]).filter(Boolean);
   const collected = [];
   const seenKeys = new Set();
+
+  for (const m of filterDismissedStale(seedStale, dismissed)) {
+    if (seenKeys.has(m.key)) continue;
+    seenKeys.add(m.key);
+    collected.push(m);
+  }
+
+  const all = allBranches ?? await reviewBranches(repo);
+  const older = all.filter((b) => !skipSet.has(b));
+  if (!older.length) return collected;
+
+  const todayIdx = todaySheet != null ? indexSheetRows(todaySheet) : null;
+  const mainIdx = mainSheet != null ? indexSheetRows(mainSheet) : null;
+  const resolvedWtMap = wtMap ?? await worktreeMap(repo);
   let scanned = 0;
   let openChecked = 0;
   for (const b of older) {
     if (scanned >= 20 || openChecked >= 5) break;
     scanned++;
-    if ((await runGit(repo, ["merge-base", "--is-ancestor", b, todayBranch])).ok) continue;
-    const wt = await worktreeFor(repo, b);
+    let isAnc = false;
+    for (const target of ancTargets) {
+      if ((await runGit(repo, ["merge-base", "--is-ancestor", b, target])).ok) { isAnc = true; break; }
+    }
+    if (isAnc) continue;
+    const wt = lookupWorktree(resolvedWtMap, b);
     const live = wt && fs.existsSync(wt) ? wt : null;
-    const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSheet, expectedCommonDir });
+    const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet, expectedCommonDir });
     if (!info.isOpen) continue;
     openChecked++;
     for (const m of info.staleMarks) {
-      if (dismissed?.has(staleDismissKey(m.sourceBranch ?? b, m.key))) continue;
+      if (dismissed?.has(staleDismissKey(m.sourceBranch ?? b, m.key, m.contentHash ?? ""))) continue;
       if (seenKeys.has(m.key)) continue;
-      // If the owner already placed/changed a mark on this exact row on today's branch, consider it dealt with.
-      if (todayIdx && m.reason !== "edit-needs-look" && m.reason !== "row-missing") {
-        const tRow = todayIdx.byKey.get(m.key);
-        if (tRow && isMarkedRow(tRow)) {
-          const mRow = mainIdx?.byKey.get(m.key);
-          if (!mRow || markSignature(mRow) !== markSignature(tRow)) continue;
-        }
-      }
+      if (isStaleDealtWith(m, todayIdx, mainIdx)) continue;
       seenKeys.add(m.key);
       collected.push(m);
     }
@@ -1242,71 +1494,81 @@ async function carryMarksOntoWorktree(wt, branch, sourceInfo, { expectedCommonDi
  *   - An existing review branch from today that is behind origin/<default> with no applied edits is left untouched;
  *     reads compare with origin/<default>, and writes allocate a fresh sibling branch (storybook/review-<date>-r02, ...).
  */
-export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
-  const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
-  if (create) await assertSupportedRefFormat(repo);
-  const main = await resolveMainRef(repo);
-  const { base, existing } = await todayReviewBranches(repo, now);
-  const dismissed = readDismissedStale(repoInfo.commonDirReal);
+async function resolveSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed } = {}) {
+  const allBranches = await reviewBranches(repo);
+  const wtMap = await worktreeMap(repo);
+  const { base, existing } = await todayReviewBranches(repo, now, allBranches);
+  const mainSha = await resolveCommitSha(repo, main);
+  const mainSheet = await readSheetAtRef(repo, main);
   const { resolveManagedWorktreePath } = create ? await import("../team-worktrees.mjs") : { resolveManagedWorktreePath: null };
   const makeDest = (b) => wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, b);
+  const readBranchSheet = async (branch, p) => {
+    if (p) {
+      try { return readSheet(p); } catch (err) { if (err?.code !== "ENOENT") throw err; }
+    }
+    return readSheetAtRef(repo, branch);
+  };
 
   // 1. Existing branch(es) from today
   if (existing.length > 0) {
     const todayB = existing[0];
-    const wt = await worktreeFor(repo, todayB);
+    const wt = lookupWorktree(wtMap, todayB);
     const live = wt && fs.existsSync(wt) ? wt : null;
-    const mainSheet = await readSheetAtRef(repo, main);
-    const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, mainSheet, expectedCommonDir: repoInfo.commonDirReal });
+    const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, mainSha, mainSheet, expectedCommonDir: repoInfo.commonDirReal });
 
     // Up to date with main, OR holds genuinely unmerged applied edits that must not vanish or be overwritten.
     if (info.behindCount === 0 || info.hasAppliedEdits) {
-      const readTodaySheet = async (p) => {
-        if (p) {
-          try { return readSheet(p); } catch (err) { if (err?.code !== "ENOENT") throw err; }
-        }
-        return readSheetAtRef(repo, todayB);
-      };
-      const todaySheet = await readTodaySheet(live);
-      const persistentStale = await collectCarryoverStaleMarks(repo, todayB, todaySheet, main, {
+      const todaySheet = await readBranchSheet(todayB, live);
+      const common = {
+        skipBranches: [todayB],
+        ancestorOfBranches: [todayB],
+        currentSheet: todaySheet,
+        allBranchesEmpty: false,
         mainSheet,
-        expectedCommonDir: repoInfo.commonDirReal,
-        dismissed,
-      });
+        mainSha,
+        allBranches,
+        wtMap,
+      };
       if (live) {
         const wtInfo = assertSafeRepo(live, { expectedCommonDir: repoInfo.commonDirReal });
         if (create) assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, todayB);
         return {
-          branch: todayB,
-          path: live,
-          created: false,
-          base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
-          baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
-          compareRef: todayB,
-          behindMain: info.behindCount,
-          hasAppliedEdits: info.hasAppliedEdits,
-          appliedFiles: info.appliedFiles,
-          staleMarks: persistentStale,
-          carryMarkCount: 0,
-          carriedMarks: 0,
-          sourceReviewBranch: todayB,
+          ...common,
+          session: {
+            branch: todayB,
+            path: live,
+            created: false,
+            base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+            baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+            compareRef: todayB,
+            behindMain: info.behindCount,
+            hasAppliedEdits: info.hasAppliedEdits,
+            appliedFiles: info.appliedFiles,
+            staleMarks: [],
+            carryMarkCount: 0,
+            carriedMarks: 0,
+            sourceReviewBranch: todayB,
+          },
         };
       }
       if (!create) {
         return {
-          branch: todayB,
-          path: null,
-          created: false,
-          base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
-          baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
-          compareRef: info.hasAppliedEdits ? todayB : main,
-          behindMain: info.behindCount,
-          hasAppliedEdits: info.hasAppliedEdits,
-          appliedFiles: info.appliedFiles,
-          staleMarks: persistentStale,
-          carryMarkCount: 0,
-          carriedMarks: 0,
-          sourceReviewBranch: info.hasAppliedEdits ? todayB : null,
+          ...common,
+          session: {
+            branch: todayB,
+            path: null,
+            created: false,
+            base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+            baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+            compareRef: info.hasAppliedEdits ? todayB : main,
+            behindMain: info.behindCount,
+            hasAppliedEdits: info.hasAppliedEdits,
+            appliedFiles: info.appliedFiles,
+            staleMarks: [],
+            carryMarkCount: 0,
+            carriedMarks: 0,
+            sourceReviewBranch: info.hasAppliedEdits ? todayB : null,
+          },
         };
       }
       assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, todayB);
@@ -1317,19 +1579,22 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
       const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
       assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, todayB);
       return {
-        branch: todayB,
-        path: dest,
-        created: false,
-        base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
-        baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
-        compareRef: todayB,
-        behindMain: info.behindCount,
-        hasAppliedEdits: info.hasAppliedEdits,
-        appliedFiles: info.appliedFiles,
-        staleMarks: persistentStale,
-        carryMarkCount: 0,
-        carriedMarks: 0,
-        sourceReviewBranch: todayB,
+        ...common,
+        session: {
+          branch: todayB,
+          path: dest,
+          created: false,
+          base: info.hasAppliedEdits && info.behindCount > 0 ? todayB : main,
+          baseKind: info.hasAppliedEdits && info.behindCount > 0 ? "open-review-behind" : "open-review",
+          compareRef: todayB,
+          behindMain: info.behindCount,
+          hasAppliedEdits: info.hasAppliedEdits,
+          appliedFiles: info.appliedFiles,
+          staleMarks: [],
+          carryMarkCount: 0,
+          carriedMarks: 0,
+          sourceReviewBranch: todayB,
+        },
       };
     }
 
@@ -1341,21 +1606,31 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
     const freshBranch = nextTodayBranchName(base, existing);
     if (!create) {
       return {
-        branch: carrySource && live ? todayB : freshBranch,
-        freshBranch,
-        path: carrySource ? live : null,
-        created: false,
-        base: main,
-        baseKind: carrySource ? "main-plus-carry" : "main",
-        compareRef: main,
-        behindMain: info.behindCount,
-        hasAppliedEdits: false,
-        appliedFiles: [],
-        staleMarks: visibleStale,
-        carryMarks: carrySource ? info.carryMarks : [],
-        carryMarkCount: carrySource ? info.carryMarks.length : 0,
-        carriedMarks: 0,
-        sourceReviewBranch: carrySource ? todayB : null,
+        skipBranches: [todayB],
+        ancestorOfBranches: [todayB],
+        currentSheet: null, // todayB is behind main; don't let its stale marks suppress older branches
+        allBranchesEmpty: false,
+        mainSheet,
+        mainSha,
+        allBranches,
+        wtMap,
+        session: {
+          branch: carrySource && live ? todayB : freshBranch,
+          freshBranch,
+          path: carrySource ? live : null,
+          created: false,
+          base: main,
+          baseKind: carrySource ? "main-plus-carry" : "main",
+          compareRef: main,
+          behindMain: info.behindCount,
+          hasAppliedEdits: false,
+          appliedFiles: [],
+          staleMarks: visibleStale,
+          carryMarks: carrySource ? info.carryMarks : [],
+          carryMarkCount: carrySource ? info.carryMarks.length : 0,
+          carriedMarks: 0,
+          sourceReviewBranch: carrySource ? todayB : null,
+        },
       };
     }
     assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
@@ -1369,74 +1644,115 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
     const carried = carrySource
       ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
       : { carriedMarks: 0, staleMarks: [] };
-    const finalStale = filterDismissedStale(carried.staleMarks, dismissed);
+    const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
     return {
-      branch: freshBranch,
-      path: dest,
-      created: true,
-      base: main,
-      baseKind: carrySource ? "main-plus-carry" : "main",
-      compareRef: freshBranch,
-      behindMain: 0,
-      hasAppliedEdits: false,
-      appliedFiles: [],
-      baseline,
-      carriedMarks: carried.carriedMarks,
-      carryMarkCount: carried.carriedMarks,
-      staleMarks: finalStale,
-      sourceReviewBranch: carrySource ? todayB : null,
+      skipBranches: [freshBranch, todayB],
+      ancestorOfBranches: [freshBranch, todayB],
+      currentSheet: destSheet,
+      allBranchesEmpty: false,
+      mainSheet,
+      mainSha,
+      allBranches,
+      wtMap,
+      session: {
+        branch: freshBranch,
+        path: dest,
+        created: true,
+        base: main,
+        baseKind: carrySource ? "main-plus-carry" : "main",
+        compareRef: freshBranch,
+        behindMain: 0,
+        hasAppliedEdits: false,
+        appliedFiles: [],
+        baseline,
+        carriedMarks: carried.carriedMarks,
+        carryMarkCount: carried.carriedMarks,
+        staleMarks: carried.staleMarks,
+        sourceReviewBranch: carrySource ? todayB : null,
+      },
     };
   }
 
   // 2. No branch from today yet: look for the newest review branch with real open work.
-  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal });
+  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches, wtMap, mainSha, mainSheet });
   const openNeedsMainBase = Boolean(open && !open.hasAppliedEdits && (open.behindCount > 0 || (open.undecidedAppliedFiles?.length ?? 0) > 0));
   if (!create) {
     if (!open) {
       return {
-        branch: base, path: null, created: false, base: main, baseKind: "main", compareRef: main,
-        behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarks: [], carryMarkCount: 0,
-        carriedMarks: 0, sourceReviewBranch: null,
+        skipBranches: [],
+        ancestorOfBranches: [],
+        currentSheet: null,
+        allBranchesEmpty: true,
+        mainSheet,
+        mainSha,
+        allBranches,
+        wtMap,
+        session: {
+          branch: base, path: null, created: false, base: main, baseKind: "main", compareRef: main,
+          behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarks: [], carryMarkCount: 0,
+          carriedMarks: 0, sourceReviewBranch: null,
+        },
       };
     }
     const visibleOpenStale = filterDismissedStale(open.staleMarks, dismissed);
     if (openNeedsMainBase) {
       // Review page still sees open.path's marks; vault and Apply start from origin/<default> (never from the old branch).
       return {
-        branch: open.path ? open.branch : base,
-        freshBranch: base,
-        path: open.path,
-        created: false,
-        base: main,
-        baseKind: "main-plus-carry",
-        compareRef: main,
-        behindMain: open.behindCount,
-        hasAppliedEdits: false,
-        appliedFiles: [],
-        staleMarks: visibleOpenStale,
-        carryMarks: open.carryMarks,
-        carryMarkCount: open.carryMarks.length,
-        carriedMarks: 0,
-        sourceReviewBranch: open.branch,
+        skipBranches: [open.branch],
+        ancestorOfBranches: [open.branch],
+        currentSheet: null,
+        allBranchesEmpty: false,
+        mainSheet,
+        mainSha,
+        allBranches,
+        wtMap,
+        session: {
+          branch: open.path ? open.branch : base,
+          freshBranch: base,
+          path: open.path,
+          created: false,
+          base: main,
+          baseKind: "main-plus-carry",
+          compareRef: main,
+          behindMain: open.behindCount,
+          hasAppliedEdits: false,
+          appliedFiles: [],
+          staleMarks: visibleOpenStale,
+          carryMarks: open.carryMarks,
+          carryMarkCount: open.carryMarks.length,
+          carriedMarks: 0,
+          sourceReviewBranch: open.branch,
+        },
       };
     }
     // Open branch is either up to date with main OR has genuinely unmerged applied edits that must stay visible.
     if (open.path) assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
+    const openSheet = await readBranchSheet(open.branch, open.path);
     return {
-      branch: open.path || open.hasAppliedEdits ? open.branch : base,
-      path: open.path,
-      created: false,
-      base: open.branch,
-      baseKind: open.behindCount > 0 && open.hasAppliedEdits ? "open-review-behind" : "open-review",
-      compareRef: open.branch,
-      behindMain: open.behindCount,
-      hasAppliedEdits: open.hasAppliedEdits,
-      appliedFiles: open.appliedFiles,
-      staleMarks: open.behindCount > 0 ? visibleOpenStale : [],
-      carryMarks: open.behindCount > 0 ? open.carryMarks : [],
-      carryMarkCount: open.behindCount > 0 ? open.carryMarks.length : 0,
-      carriedMarks: 0,
-      sourceReviewBranch: open.branch,
+      skipBranches: [open.branch],
+      ancestorOfBranches: [open.branch],
+      currentSheet: openSheet,
+      allBranchesEmpty: false,
+      mainSheet,
+      mainSha,
+      allBranches,
+      wtMap,
+      session: {
+        branch: open.path || open.hasAppliedEdits ? open.branch : base,
+        path: open.path,
+        created: false,
+        base: open.branch,
+        baseKind: open.behindCount > 0 && open.hasAppliedEdits ? "open-review-behind" : "open-review",
+        compareRef: open.branch,
+        behindMain: open.behindCount,
+        hasAppliedEdits: open.hasAppliedEdits,
+        appliedFiles: open.appliedFiles,
+        staleMarks: open.behindCount > 0 ? visibleOpenStale : [],
+        carryMarks: open.behindCount > 0 ? open.carryMarks : [],
+        carryMarkCount: open.behindCount > 0 ? open.carryMarks.length : 0,
+        carriedMarks: 0,
+        sourceReviewBranch: open.branch,
+      },
     };
   }
 
@@ -1475,22 +1791,61 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
     }
   }
 
+  const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
+  const skipBranches = open ? [base, open.branch] : [base];
   return {
-    branch: base,
-    path: dest,
-    created: true,
-    base: startRef,
-    baseKind: !open ? "main" : (startFromMain ? "main-plus-carry" : (open.behindCount > 0 ? "open-review-behind" : "open-review")),
-    compareRef: base,
-    behindMain: startFromMain ? 0 : (open?.behindCount ?? 0),
-    hasAppliedEdits: startFromMain ? false : Boolean(open?.hasAppliedEdits),
-    appliedFiles: startFromMain ? [] : (open?.appliedFiles ?? []),
-    baseline,
-    carriedMarks: carried.carriedMarks,
-    carryMarkCount: carried.carriedMarks,
-    staleMarks: filterDismissedStale(carried.staleMarks, dismissed),
-    sourceReviewBranch: open ? open.branch : null,
+    skipBranches,
+    ancestorOfBranches: skipBranches,
+    currentSheet: destSheet,
+    allBranchesEmpty: !open,
+    mainSheet,
+    mainSha,
+    allBranches,
+    wtMap,
+    session: {
+      branch: base,
+      path: dest,
+      created: true,
+      base: startRef,
+      baseKind: !open ? "main" : (startFromMain ? "main-plus-carry" : (open.behindCount > 0 ? "open-review-behind" : "open-review")),
+      compareRef: base,
+      behindMain: startFromMain ? 0 : (open?.behindCount ?? 0),
+      hasAppliedEdits: startFromMain ? false : Boolean(open?.hasAppliedEdits),
+      appliedFiles: startFromMain ? [] : (open?.appliedFiles ?? []),
+      baseline,
+      carriedMarks: carried.carriedMarks,
+      carryMarkCount: carried.carriedMarks,
+      staleMarks: carried.staleMarks,
+      sourceReviewBranch: open ? open.branch : null,
+    },
   };
+}
+
+export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
+  const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
+  if (create) await assertSupportedRefFormat(repo);
+  const main = await resolveMainRef(repo);
+  const dismissed = readDismissedStale(repoInfo.commonDirReal);
+  const resolved = await resolveSession(repo, { now, create, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed });
+
+  // M1: Single place that completes `staleMarks` for EVERY session state so older marks needing a look
+  // never disappear in behind-main or new-day states until dealt with or dismissed.
+  const staleMarks = resolved.allBranchesEmpty
+    ? filterDismissedStale(resolved.session.staleMarks, dismissed)
+    : await collectCarryoverStaleMarks(repo, resolved.skipBranches, resolved.currentSheet, main, {
+      mainSha: resolved.mainSha,
+      mainSheet: resolved.mainSheet,
+      expectedCommonDir: repoInfo.commonDirReal,
+      dismissed,
+      seedStale: resolved.session.staleMarks,
+      allBranches: resolved.allBranches,
+      wtMap: resolved.wtMap,
+      ancestorOfBranches: resolved.ancestorOfBranches,
+    });
+
+  const out = { ...resolved.session, staleMarks };
+  Object.defineProperty(out, "_mainSheet", { value: resolved.mainSheet, enumerable: false });
+  return out;
 }
 
 /**
@@ -1498,12 +1853,13 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
  * docs/review/, or net open marks vs its merge-base that are not already in origin/<default>.
  * Branches whose marks are all cleared or already in main (and with no applied edits) count as finished.
  */
-async function newestOpenReview(repo, main, { expectedCommonDir = null } = {}) {
-  const mainSheet = await readSheetAtRef(repo, main);
-  for (const b of await reviewBranches(repo)) {
-    const p = await worktreeFor(repo, b);
+async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined } = {}) {
+  const resolvedMainSheet = mainSheet !== undefined ? mainSheet : await readSheetAtRef(repo, main);
+  const resolvedWtMap = wtMap ?? await worktreeMap(repo);
+  for (const b of (allBranches ?? await reviewBranches(repo))) {
+    const p = lookupWorktree(resolvedWtMap, b);
     const live = p && fs.existsSync(p) ? p : null;
-    const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSheet, expectedCommonDir });
+    const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet: resolvedMainSheet, expectedCommonDir });
     if (info.isOpen) return info;
   }
   return null;
@@ -1865,6 +2221,29 @@ function computeApplyDigest(head, sheetBuf, dataFileBufs) {
   return h.digest("hex");
 }
 
+async function runToolDryRun(cwd, changes, skipped, toolOpts = {}) {
+  const dry = await runReviewTool(cwd, ["tools/review_pack.py", "--apply", SHEET], toolOpts);
+  if (dry.missing) return { missing: true };
+  if (dry.timedOut) {
+    throw new MarkError("Preview timed out while running the project's review tool.", 504);
+  }
+  const { refused, aborted } = parseToolRefusals(dry.out);
+  if (refused.length || aborted.size) {
+    const refMap = new Map(refused.map((x) => [`${x.file}\0${x.dataPath}`, x.reason]));
+    const kept = [];
+    for (const ch of changes) {
+      const why = refMap.get(`${ch.file}\0${normDataPath(ch.dataPath)}`) ?? aborted.get(ch.file);
+      if (why) skipped.push({ ...ch, reason: why });
+      else kept.push(ch);
+    }
+    changes.length = 0;
+    changes.push(...kept);
+  } else if (!dry.ok) {
+    throw new MarkError(`review_pack --apply preview failed (exit ${dry.code ?? "?"}): ${tail(dry.out) || "no output"}`, 409);
+  }
+  return { missing: false };
+}
+
 function parseToolRefusals(out) {
   const refused = [];
   const aborted = new Map();
@@ -1976,7 +2355,7 @@ async function previewIn(wt, branch, toolOpts = {}) {
   }
 
   // Dry-run the project's own review tool (no --yes) so tool-specific refusals or missing python are caught before apply.
-  const dry = await runReviewTool(wt, ["tools/review_pack.py", "--apply", SHEET], toolOpts);
+  const dry = await runToolDryRun(wt, changes, skipped, toolOpts);
   if (dry.missing) {
     return {
       branch, exists: true, hasTool: false,
@@ -1984,23 +2363,6 @@ async function previewIn(wt, branch, toolOpts = {}) {
       digest: null, changes: [], skipped: [],
       counts: { files: 0, changes: 0, skipped: 0 },
     };
-  }
-  if (dry.timedOut) {
-    throw new MarkError("Preview timed out while running the project's review tool.", 504);
-  }
-  const { refused, aborted } = parseToolRefusals(dry.out);
-  if (refused.length || aborted.size) {
-    const refMap = new Map(refused.map((x) => [`${x.file}\0${x.dataPath}`, x.reason]));
-    const kept = [];
-    for (const ch of changes) {
-      const why = refMap.get(`${ch.file}\0${normDataPath(ch.dataPath)}`) ?? aborted.get(ch.file);
-      if (why) skipped.push({ ...ch, reason: why });
-      else kept.push(ch);
-    }
-    changes.length = 0;
-    changes.push(...kept);
-  } else if (!dry.ok) {
-    throw new MarkError(`review_pack --apply preview failed (exit ${dry.code ?? "?"}): ${tail(dry.out) || "no output"}`, 409);
   }
 
   const head = await git(wt, ["rev-parse", "HEAD"]);
@@ -2341,7 +2703,7 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
   }
 }
 
-async function previewFromRef(repo, ref, branch, carryMarks = []) {
+async function previewFromRef(repo, ref, branch, carryMarks = [], toolOpts = {}) {
   const shaRes = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (!shaRes.ok) {
     return {
@@ -2441,6 +2803,48 @@ async function previewFromRef(repo, ref, branch, carryMarks = []) {
     }
     dataFileBufs.set(r.file, parsed.buf);
     changes.push(baseItem);
+  }
+
+  // L4: Run the project's review tool dry run (no --yes) in a throwaway temp dir so tool refusals are
+  // caught on the preview itself instead of failing after creating the fresh branch.
+  if (changes.length > 0) {
+    const toolRes = await runGit(repo, ["show", `${sha}:tools/review_pack.py`]);
+    if (!toolRes.ok) {
+      return {
+        branch, exists: true, hasTool: false,
+        reason: "This project does not have tools/review_pack.py.",
+        digest: null, changes: [], skipped: [],
+        counts: { files: 0, changes: 0, skipped: 0 },
+        baseRef: ref, freshBase: true,
+      };
+    }
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-sb-preview-"));
+    try {
+      const writeTmp = (rel, content) => {
+        if (!isSafeTxRelPath(rel)) return;
+        const full = path.join(tmpDir, ...rel.split("/"));
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      writeTmp("tools/review_pack.py", toolRes.out);
+      writeTmp(SHEET, sheetBuf);
+      for (const rel of new Set(changes.map((c) => c.file))) {
+        const buf = dataFileBufs.get(rel);
+        if (buf) writeTmp(rel, buf);
+      }
+      const dry = await runToolDryRun(tmpDir, changes, skipped, toolOpts);
+      if (dry.missing) {
+        return {
+          branch, exists: true, hasTool: false,
+          reason: "Python was not found on this machine.",
+          digest: null, changes: [], skipped: [],
+          counts: { files: 0, changes: 0, skipped: 0 },
+          baseRef: ref, freshBase: true,
+        };
+      }
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
   }
 
   const activeBufs = new Map();
@@ -2601,7 +3005,16 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       const s = session();
       if (!ses.path) {
         if (s) s.autoError = null;
-        return { branch: ses.branch, exists: false, head: null, pending: 0, marks: [], hasApplyTool: hasReviewTool(repo), applyableCount: 0 };
+        return {
+          branch: ses.branch, exists: false, head: null, pending: 0, marks: [],
+          hasApplyTool: hasReviewTool(repo), applyableCount: 0,
+          ...(ses.staleMarks?.length ? {
+            staleMarks: ses.staleMarks,
+            ...(ses.baseKind ? { compareKind: ses.baseKind } : {}),
+            ...(ses.sourceReviewBranch ? { sourceReviewBranch: ses.sourceReviewBranch } : {}),
+          } : {}),
+          ...(ses.behindMain > 0 ? { behindMain: ses.behindMain } : {}),
+        };
       }
       const pending = await pendingRows(ses.path);
       if (!pending && s) s.autoError = null;
@@ -2638,14 +3051,17 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
         const s = session();
         if (s) s.autoError = null;
         schedule();
-        const refreshed = await ensureSession(repo, { ...o, now: now(), create: false });
+        // M2: Filter existing staleMarks in memory instead of re-running ensureSession a second time.
+        const staleMarks = res.changed
+          ? filterStaleDealtWith(ses.staleMarks, res.text, ses._mainSheet)
+          : (ses.staleMarks ?? []);
         return {
           branch: ses.branch, results: res.results, changed: res.changed,
           pending: await pendingRows(ses.path), marks: listMarks(res.text),
           hasApplyTool: hasReviewTool(ses.path),
           applyableCount: countApplyable(res.text),
           created: ses.created, baseline: ses.baseline ?? null,
-          ...(refreshed.staleMarks?.length ? { staleMarks: refreshed.staleMarks } : {}),
+          ...(staleMarks.length ? { staleMarks } : {}),
           ...(ses.carriedMarks ? { carriedMarks: ses.carriedMarks } : {}),
         };
       });
@@ -2667,24 +3083,40 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       if (!rawItems.length || rawItems.length > MAX_BATCH) {
         throw new MarkError("dismiss-stale needs 1 or more items", 400);
       }
+      const ses = await ensureSession(repo, { ...o, now: now(), create: false });
+      const currentStale = ses.staleMarks ?? [];
+      const currentMap = new Map(currentStale.map((m) => [`${m.sourceBranch ?? ""}\u0000${m.key}`, m]));
       const dismissed = readDismissedStale(repoInfo.commonDirReal);
+      let wrote = false;
       for (const item of rawItems) {
         const sb = typeof item?.sourceBranch === "string" ? item.sourceBranch.trim() : "";
         const key = typeof item?.key === "string" ? item.key : "";
         if (!sb || !key || sb.length > 256 || key.length > 2048 || /[\r\n]/.test(sb) || /[\r\n]/.test(key)) {
           throw new MarkError("dismiss-stale item needs sourceBranch and key", 400);
         }
-        dismissed.add(staleDismissKey(sb, key));
+        const hasExplicitHash = item?.contentHash !== undefined && item?.contentHash !== null && item?.contentHash !== "";
+        let contentHash = "";
+        if (hasExplicitHash) {
+          if (typeof item.contentHash !== "string" || item.contentHash.length > 128 || /[\r\n]/.test(item.contentHash)) {
+            throw new MarkError("dismiss-stale item has invalid contentHash", 400);
+          }
+          contentHash = item.contentHash;
+        } else {
+          const found = currentMap.get(`${sb}\u0000${key}`);
+          if (!found?.contentHash) continue; // never store a contentless dismissal that could hide future content
+          contentHash = found.contentHash;
+        }
+        dismissed.add(staleDismissKey(sb, key, contentHash));
+        wrote = true;
       }
-      writeDismissedStale(repoInfo.commonDirReal, dismissed);
-      const refreshed = await ensureSession(repo, { ...o, now: now(), create: false });
-      return { ok: true, staleMarks: refreshed.staleMarks ?? [] };
+      if (wrote) writeDismissedStale(repoInfo.commonDirReal, dismissed);
+      return { ok: true, staleMarks: filterDismissedStale(currentStale, dismissed) };
     }),
     previewApply: () => locked(repo, async () => {
       const ses = await ensureSession(repo, { ...o, now: now(), create: false });
       // L4: When an older/behind branch is being carried over, preview against the latest game (never the old branch's copy).
       if (ses.baseKind === "main-plus-carry") {
-        return previewFromRef(repo, ses.base, ses.freshBranch ?? ses.branch, ses.carryMarks ?? []);
+        return previewFromRef(repo, ses.base, ses.freshBranch ?? ses.branch, ses.carryMarks ?? [], toolOpts);
       }
       if (!ses.path) {
         return {
@@ -2705,7 +3137,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
         if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
           throw new MarkError("Preview the changes first before applying.", 400);
         }
-        const expected = await previewFromRef(repo, ses.base, ses.freshBranch ?? ses.branch, ses.carryMarks ?? []);
+        const expected = await previewFromRef(repo, ses.base, ses.freshBranch ?? ses.branch, ses.carryMarks ?? [], toolOpts);
         if (!expected.hasTool) {
           throw new MarkError(expected.reason || "This project does not have tools/review_pack.py.", 409);
         }

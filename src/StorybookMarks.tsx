@@ -43,7 +43,7 @@ export type MarksApi = {
   confirmApply: (digest: string) => Promise<ApplyResult | null>;
   clearApplyPreview: () => void;
   dismissApplyResult: () => void;
-  dismissStale?: (sourceBranch: string, key: string) => Promise<boolean>;
+  dismissStale?: (sourceBranch: string, key: string, contentHash?: string) => Promise<boolean>;
   author?: (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   undoAuthor?: () => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   authorBusy?: boolean;
@@ -244,13 +244,13 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   }, [url, reload]);
   const clearApplyPreview = useCallback(() => { setApplyPreview(null); setApplyError(null); setApplyErrorDetails(null); }, []);
   const dismissApplyResult = useCallback(() => setLastApply(null), []);
-  const dismissStale = useCallback(async (sourceBranch: string, key: string) => {
+  const dismissStale = useCallback(async (sourceBranch: string, key: string, contentHash?: string) => {
     const forUrl = url;
     try {
       const r = await fetch(`${forUrl}/dismiss-stale`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sourceBranch, key }),
+        body: JSON.stringify(contentHash ? { sourceBranch, key, contentHash } : { sourceBranch, key }),
       });
       const b = await r.json().catch(() => null);
       if (cur.current !== forUrl) return false;
@@ -665,12 +665,12 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
     setApplyOpen(false);
     m.clearApplyPreview();
   };
-  const handleDismissStale = async (sourceBranch: string, key: string) => {
+  const handleDismissStale = async (sourceBranch: string, key: string, contentHash?: string) => {
     if (!m.dismissStale || dismissingStaleKey) return;
     const rk = `${sourceBranch}:${key}`;
     setDismissingStaleKey(rk);
     try {
-      await m.dismissStale(sourceBranch, key);
+      await m.dismissStale(sourceBranch, key, contentHash);
     } finally {
       setDismissingStaleKey(null);
     }
@@ -854,7 +854,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
                         className="sb-mbtn sb-stale-mark-dismiss"
                         data-testid="sb-stale-mark-dismiss"
                         disabled={dismissingStaleKey === rk}
-                        onClick={() => void handleDismissStale(sm.sourceBranch!, sm.key)}
+                        onClick={() => void handleDismissStale(sm.sourceBranch!, sm.key, sm.contentHash)}
                       >
                         {dismissingStaleKey === rk ? "Dismissing…" : "Dismiss"}
                       </button>

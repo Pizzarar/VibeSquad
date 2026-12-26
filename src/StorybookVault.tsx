@@ -105,6 +105,7 @@ export type VaultStaleMark = {
   newText: string | null;
   reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
   sourceBranch?: string;
+  contentHash?: string;
 };
 
 export type VaultStatus = {
@@ -781,7 +782,7 @@ export function StorybookVault({
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sourceBranch: sb, key: m.key }),
+          body: JSON.stringify(m.contentHash ? { sourceBranch: sb, key: m.key, contentHash: m.contentHash } : { sourceBranch: sb, key: m.key }),
         },
         VAULT_WRITE_TIMEOUT_MS,
       );

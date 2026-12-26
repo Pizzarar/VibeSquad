@@ -11,6 +11,7 @@ import {
   parseNulPaths, pendingRows, snapshotWorktreeFiles, statusEntries, snapshotIndexTree,
   writeStagedTx, recoverStagedTx, STAGED_TX_FILE,
   analyzeReviewMarks, applyCarriedMarks, ensureSession,
+  clearBranchInspectCache, branchInspectCacheStats,
 } from "../server/storybook/marks.mjs";
 import { runGit, fetchRepo } from "../server/storybook/git-read.mjs";
 import { scrubPaths } from "../server/storybook/api.mjs";
@@ -2233,6 +2234,365 @@ test("L5: Apply commit includes only files Apply wrote; unrelated staged file st
     assert.ok(committedFiles.includes("docs/review/text_review.csv"), "review sheet in commit");
     assert.equal(committedFiles.includes("user-staged.txt"), false, "unrelated staged file NOT in Apply commit");
     assert.equal(git(wt, "show", ":user-staged.txt"), "keep staged", "unrelated staged file stays staged");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("M1 round 3: older stale marks stay listed when today's branch falls behind without applied edits, and on a new day with a newer open branch", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    // Old 12-01 branch edits squad.json to something main changes differently -> edit-needs-look.
+    const wtOld = path.join(wtRoot, "storybook-review-2026-12-01");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-01", wtOld, "origin/main");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Old 12-01 draft."),
+      "utf8",
+    );
+    git(wtOld, "add", "data/squad.json");
+    git(wtOld, "commit", "-q", "-m", "old 12-01 edit");
+
+    // Advance main so 12-01's edit is undecided (edit-needs-look).
+    fs.writeFileSync(
+      path.join(fake.origin, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Main changed squad."),
+      "utf8",
+    );
+    git(fake.origin, "add", "data/squad.json");
+    git(fake.origin, "commit", "-q", "-m", "main edits squad differently");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // Newer 12-20 branch has a clean mark on DOCK_TITLE (no applied edits, up to date after fetch? No, behind main next).
+    const api20 = marksFor(fake.clone, { now: () => new Date("2026-12-20T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api20.set([{ target: DOCK_TITLE, action: "ok" }]);
+    await api20.commit();
+
+    // Advance main unrelatedly so 12-20 is behind main.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "unrelated 1\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "unrelated 1");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // State 2: New day (12-26) before first write, with newer open branch 12-20 and older branch 12-01.
+    const api26 = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const gState2 = await api26.get();
+    assert.ok(
+      (gState2.staleMarks ?? []).some((m) => m.reason === "edit-needs-look" && m.sourceBranch === "storybook/review-2026-12-01"),
+      "State 2: older 12-01 edit-needs-look stays visible alongside newer open branch 12-20",
+    );
+
+    // Now test State 2 when newer open branch has NO live worktree (!ses.path).
+    const wt20 = path.join(wtRoot, "storybook-review-2026-12-20");
+    git(fake.clone, "worktree", "remove", "--force", wt20);
+    const gNoWt = await api26.get();
+    assert.equal(gNoWt.exists, false);
+    assert.ok(
+      (gNoWt.staleMarks ?? []).some((m) => m.reason === "edit-needs-look" && m.sourceBranch === "storybook/review-2026-12-01"),
+      "State 2 without live worktree: marksFor.get() still returns staleMarks",
+    );
+
+    // State 1: Today's branch exists (12-26), has no applied edits, and falls behind main after an unrelated commit.
+    await api26.set([{ target: DOCK_TITLE, action: "ok" }]);
+    await api26.commit();
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "unrelated 2\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "unrelated 2");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const sesState1 = await ensureSession(fake.clone, { now: new Date("2026-12-26T13:00:00Z"), create: false, managedPath: mp });
+    assert.equal(sesState1.hasAppliedEdits, false);
+    assert.ok(sesState1.behindMain > 0);
+    assert.ok(
+      sesState1.staleMarks.some((m) => m.reason === "edit-needs-look" && m.sourceBranch === "storybook/review-2026-12-01"),
+      "State 1: today's branch behind main without applied edits still lists older 12-01 stale mark",
+    );
+    const gState1 = await api26.get();
+    assert.ok(
+      (gState1.staleMarks ?? []).some((m) => m.reason === "edit-needs-look" && m.sourceBranch === "storybook/review-2026-12-01"),
+      "State 1: marksFor.get() still lists older 12-01 stale mark",
+    );
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("M2 round 3: branch classification is cached by (branchSha, mainSha), bounded, and set() does not run ensureSession twice", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    // Create an old branch so inspectReviewBranch does real work.
+    const wtOld = path.join(wtRoot, "storybook-review-2026-12-01");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-01", wtOld, "origin/main");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Old edit."),
+      "utf8",
+    );
+    git(wtOld, "add", "data/squad.json");
+    git(wtOld, "commit", "-q", "-m", "old edit");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api.get();
+    const afterFirst = branchInspectCacheStats();
+    assert.ok(afterFirst.misses >= 1, "first GET populates cache");
+    assert.ok(afterFirst.size >= 1 && afterFirst.size <= afterFirst.max, "cache is populated and bounded");
+
+    await api.get();
+    const afterSecond = branchInspectCacheStats();
+    assert.equal(afterSecond.misses, afterFirst.misses, "second GET on unchanged SHAs causes zero cache misses");
+    assert.ok(afterSecond.hits > afterFirst.hits, "second GET hits cache");
+
+    // Advance main -> cache misses once for the new mainSha.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "move main\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "move main");
+    git(fake.clone, "fetch", "-q", "origin");
+    await api.get();
+    const afterMainMove = branchInspectCacheStats();
+    assert.ok(afterMainMove.misses > afterSecond.misses, "new mainSha invalidates cache entry");
+
+    // Prime today's session so set() hits the existing branch.
+    await api.set([{ target: BIO, action: "ok" }]);
+    const beforeSave = branchInspectCacheStats();
+    await api.set([{ target: DOCK_TITLE, action: "ok" }]);
+    const afterSave = branchInspectCacheStats();
+    const deltaLookups = (afterSave.hits + afterSave.misses) - (beforeSave.hits + beforeSave.misses);
+    assert.equal(deltaLookups, 1, "set() calls ensureSession only once (today branch only; old ancestor skipped)");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("L1 round 3: duplicate identical block modified elsewhere on main is treated as needing a look, while shifted unique block still counts as landed", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    const dupContent = [
+      "{",
+      '  "a": {',
+      '    "lead": "Same intro.",',
+      '    "body": "Repeat line.",',
+      '    "tail": "Same outro.",',
+      '    "pad1": "1",',
+      '    "pad2": "2",',
+      '    "pad3": "3",',
+      '    "pad4": "4",',
+      '    "pad5": "5"',
+      "  },",
+      '  "b": {',
+      '    "lead": "Same intro.",',
+      '    "body": "Repeat line.",',
+      '    "tail": "Same outro.",',
+      '    "pad1": "1",',
+      '    "pad2": "2",',
+      '    "pad3": "3",',
+      '    "pad4": "4",',
+      '    "pad5": "5"',
+      "  },",
+      '  "u": {',
+      '    "lead": "Unique intro.",',
+      '    "body": "Unique line.",',
+      '    "tail": "Unique outro."',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(fake.origin, "data/dup.json"), dupContent, "utf8");
+    git(fake.origin, "add", "data/dup.json");
+    git(fake.origin, "commit", "-q", "-m", "add dup file");
+    git(fake.clone, "fetch", "-q", "origin");
+    git(fake.clone, "merge", "--ff-only", "origin/main");
+
+    // Branch edits block "a".
+    const wt1 = path.join(wtRoot, "storybook-review-2026-12-10");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-10", wt1, "origin/main");
+    fs.writeFileSync(
+      path.join(wt1, "data/dup.json"),
+      dupContent.replace('"body": "Repeat line.",', '"body": "Changed line.",'),
+      "utf8",
+    );
+    git(wt1, "add", "data/dup.json");
+    git(wt1, "commit", "-q", "-m", "branch edits block a");
+
+    // Main edits block "b" (NOT "a") with the exact same hunk body and 3 lines of context!
+    const lastIdx = dupContent.lastIndexOf('"body": "Repeat line.",');
+    const mainDup = dupContent.slice(0, lastIdx) + '"body": "Changed line.",' + dupContent.slice(lastIdx + '"body": "Repeat line.",'.length);
+    fs.writeFileSync(path.join(fake.origin, "data/dup.json"), mainDup, "utf8");
+    git(fake.origin, "add", "data/dup.json");
+    git(fake.origin, "commit", "-q", "-m", "main edits block b instead of a");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const sesAmbig = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.equal(sesAmbig.baseKind, "main-plus-carry", "ambiguous duplicate block must not count as landed");
+    assert.ok(
+      sesAmbig.staleMarks.some((m) => m.reason === "edit-needs-look" && m.file === "data/dup.json"),
+      "ambiguous hunk is listed as needing a look",
+    );
+
+    // Unique block shifted by lines inserted at top on main MUST still count as landed.
+    const wt2 = path.join(wtRoot, "storybook-review-2026-12-20");
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-20", wt2, "origin/main");
+    fs.writeFileSync(
+      path.join(wt2, "data/dup.json"),
+      mainDup.replace('"body": "Unique line."', '"body": "Unique updated."'),
+      "utf8",
+    );
+    git(wt2, "add", "data/dup.json");
+    git(wt2, "commit", "-q", "-m", "branch edits unique block");
+    // Main inserts lines near the top and also applies the unique block edit.
+    const shiftedMain = mainDup
+      .replace('  "a": {', '  "top": "extra",\n  "top2": "extra2",\n  "a": {')
+      .replace('"body": "Unique line."', '"body": "Unique updated."');
+    fs.writeFileSync(path.join(fake.origin, "data/dup.json"), shiftedMain, "utf8");
+    git(fake.origin, "add", "data/dup.json");
+    git(fake.origin, "commit", "-q", "-m", "main inserts header and applies unique block");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const sesUnique = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.ok(
+      !sesUnique.staleMarks.some((m) => m.sourceBranch === "storybook/review-2026-12-20" && m.file === "data/dup.json"),
+      "shifted unique block still counts as landed",
+    );
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("L2 round 3: landed edit that main later reverted still counts as landed (deliberate policy)", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    const wt1 = path.join(wtRoot, "storybook-review-2026-12-10");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-10", wt1, "origin/main");
+    fs.writeFileSync(
+      path.join(wt1, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Temporary rewrite."),
+      "utf8",
+    );
+    git(wt1, "add", "data/squad.json");
+    git(wt1, "commit", "-q", "-m", "branch edit");
+
+    // Squash-merge into origin/main, then explicitly revert it on main.
+    git(fake.origin, "fetch", "-q", fake.clone, "storybook/review-2026-12-10:refs/heads/tmp-rv");
+    git(fake.origin, "merge", "--squash", "tmp-rv");
+    git(fake.origin, "commit", "-q", "-m", "squash branch edit");
+    git(fake.origin, "branch", "-D", "tmp-rv");
+    git(fake.origin, "revert", "--no-edit", "HEAD");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const ses = await ensureSession(fake.clone, { now: new Date("2026-12-26T12:00:00Z"), create: false, managedPath: mp });
+    assert.equal(ses.baseKind, "main", "reverted squash-merged branch still counts as finished");
+    assert.equal(ses.hasAppliedEdits, false);
+    assert.equal(ses.staleMarks.length, 0);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("L3 round 3: dismissals are keyed by content so recreated branch with different content shows again", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    // Old branch with an edit-needs-look file edit and a stale sheet mark.
+    const wtOld = path.join(wtRoot, "storybook-review-2026-12-01");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-01", wtOld, "origin/main");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Old draft v1."),
+      "utf8",
+    );
+    git(wtOld, "add", "data/squad.json");
+    git(wtOld, "commit", "-q", "-m", "old v1 edit");
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-12-01T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: WARY, action: "redo", note: "note v1" }]);
+    await apiOld.commit();
+
+    // Advance main so both become stale / edit-needs-look.
+    fs.writeFileSync(path.join(fake.origin, "data/squad.json"), FILES["data/squad.json"].replace("A former paramedic.", "Main squad."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), FILES["data/trader_relations.json"].replace("Doc frowns.", "Doc nods."), "utf8");
+    fs.writeFileSync(path.join(fake.origin, SHEET), FILES[SHEET].replace("Doc frowns.", "Doc nods."), "utf8");
+    git(fake.origin, "add", "data/squad.json", "data/trader_relations.json", SHEET);
+    git(fake.origin, "commit", "-q", "-m", "main diverges");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const g0 = await api.get();
+    assert.equal(g0.staleMarks?.length, 2);
+    for (const m of g0.staleMarks) assert.ok(m.contentHash, "staleMark includes contentHash");
+
+    // Dismiss both items (using legacy body without contentHash too, proving server-side lookup works).
+    await api.dismissStale({ sourceBranch: g0.staleMarks[0].sourceBranch, key: g0.staleMarks[0].key });
+    await api.dismissStale({ sourceBranch: g0.staleMarks[1].sourceBranch, key: g0.staleMarks[1].key, contentHash: g0.staleMarks[1].contentHash });
+    const gDismissed = await api.get();
+    assert.equal(gDismissed.staleMarks?.length ?? 0, 0);
+
+    // Recreate storybook/review-2026-12-01 with DIFFERENT content under the same branch name.
+    git(fake.clone, "worktree", "remove", "--force", wtOld);
+    git(fake.clone, "branch", "-D", "storybook/review-2026-12-01");
+    git(fake.clone, "worktree", "add", "-b", "storybook/review-2026-12-01", wtOld, "origin/main~1");
+    fs.writeFileSync(
+      path.join(wtOld, "data/squad.json"),
+      FILES["data/squad.json"].replace("A former paramedic.", "Completely different draft v2."),
+      "utf8",
+    );
+    const oldSheetV2 = applyMarks(
+      fs.readFileSync(path.join(wtOld, SHEET), "utf8"),
+      [{ target: WARY, action: "redo", note: "note v2" }],
+    ).text;
+    fs.writeFileSync(path.join(wtOld, SHEET), oldSheetV2, "utf8");
+    git(wtOld, "add", "data/squad.json", SHEET);
+    git(wtOld, "commit", "-q", "-m", "old v2 edit");
+
+    const gAfter = await api.get();
+    assert.equal(gAfter.staleMarks?.length, 2, "old dismissals must NOT carry over to different content under the same branch name");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("L4 round 3: Review page preview on main-plus-carry runs tool dry run and catches refusals before creating a branch", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const refusingPack = FAKE_REVIEW_PACK.replace(
+    '            if cur_val != csv_unsafe(r["current_text"]):',
+    '            print(f"  REFUSED {rp} {r[\'data_path\']}: policy blocked")\n            problems += 1\n            continue\n            if cur_val != csv_unsafe(r["current_text"]):',
+  );
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": refusingPack });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-12-20T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: DOCK_TITLE, action: "edit", text: "Harbor Runs" }]);
+    await apiOld.commit();
+
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "main moved\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "main moved");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const prev = await api.previewApply();
+    assert.equal(prev.hasTool, true);
+    assert.equal(prev.freshBase, true);
+    assert.equal(prev.counts.changes, 0, "refused edit is NOT listed as ready");
+    assert.equal(prev.counts.skipped, 1, "refused edit is moved to skipped");
+    assert.match(prev.skipped[0].reason, /policy blocked/);
+    assert.equal(
+      git(fake.clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/storybook/review-2026-12-26"),
+      "",
+      "preview does not create today's branch",
+    );
   } finally {
     fake.cleanup();
   }
