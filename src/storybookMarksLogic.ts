@@ -6,7 +6,29 @@ export type MarkAction = "ok" | "redo" | "edit" | "clear";
 export type MarkTarget = { file: string; data_path: string; where_seen: string; line: string; seen: string };
 export type Mark = { target: MarkTarget; action: MarkAction; note?: string; text?: string; contract?: string };
 export type ServerMark = { key: string; file: string; line: string; data_path: string; where_seen: string; status: string; note: string; contracts: Record<string, string>; rewrite: string; text: string; hashOk: boolean };
-export type MarksState = { exists: boolean; branch: string | null; pending: number; marks: ServerMark[]; head?: string | null; autoCommitError?: string };
+export type MarksState = { exists: boolean; branch: string | null; pending: number; marks: ServerMark[]; head?: string | null; autoCommitError?: string; hasApplyTool?: boolean; applyableCount?: number };
+export type ApplyPreviewChange = { file: string; line: string; dataPath: string; id: string; speaker: string; before: string; after: string };
+export type ApplyPreviewSkipped = ApplyPreviewChange & { reason: string };
+export type ApplyPreview = {
+  branch: string;
+  exists: boolean;
+  hasTool: boolean;
+  reason?: string;
+  digest: string | null;
+  changes: ApplyPreviewChange[];
+  skipped: ApplyPreviewSkipped[];
+  counts: { files: number; changes: number; skipped: number };
+};
+export type ApplyResult = {
+  branch: string;
+  committed: string;
+  subject: string;
+  files: string[];
+  allCommittedFiles?: string[];
+  appliedCount: number;
+  skippedCount: number;
+  pending: number;
+};
 /**
  * What a row shows: ok / redo / edit (OWNER-OK with the owner's own rewrite), or none. `draft`: an OK that approved the
  * drafted rewrite (owner_rewrite equals the draft the row carried before review), shown as "OK (draft)", not "Edited".
@@ -189,3 +211,39 @@ export const isSessionStatus = (status: number): boolean => status === 404 || st
 /** Mark buttons disable only on a real session error (V7 friction 8), never on a per-mark refusal such as a stale row. */
 export const hasSessionError = (error: MarksError | null | undefined, state: Pick<MarksState, "autoCommitError"> | null | undefined): boolean =>
   Boolean(error?.session || state?.autoCommitError);
+
+/** Count of OWNER-OK rewrites ready to apply, preferring the server's exact count when present. */
+export function readyApplyCount(state: Pick<MarksState, "applyableCount" | "marks">): number {
+  if (typeof state.applyableCount === "number") return state.applyableCount;
+  return state.marks.filter((m) => m.status === "OWNER-OK" && m.rewrite.trim() !== "").length;
+}
+
+/** Whether "Put edits into the game files" is enabled, and the plain reason when disabled. */
+export function applyButtonState(
+  state: Pick<MarksState, "exists" | "hasApplyTool" | "applyableCount" | "marks">,
+  busy: boolean,
+  errBlocked: boolean,
+): { disabled: boolean; reason: string; count: number } {
+  if (!state.exists) return { disabled: true, reason: "Start a review and edit a line first", count: 0 };
+  if (state.hasApplyTool === false) return { disabled: true, reason: "This project has no review tool to put edits into game files", count: 0 };
+  const count = readyApplyCount(state);
+  if (count === 0) return { disabled: true, reason: "No approved edits to put into game files yet — use Edit on a line first", count: 0 };
+  if (errBlocked) return { disabled: true, reason: "Resolve the review session error first", count };
+  if (busy) return { disabled: true, reason: "Working…", count };
+  return { disabled: false, reason: "Preview which game files will change on the review branch", count };
+}
+
+/** Plain one-line heading for the apply preview dialog. */
+export function applyPreviewHeading(p: Pick<ApplyPreview, "branch" | "counts">): string {
+  const nc = p.counts.changes;
+  const nf = p.counts.files;
+  return `${nc} edit${nc === 1 ? "" : "s"} in ${nf} game file${nf === 1 ? "" : "s"} on side branch ${p.branch}`;
+}
+
+/** Plain post-apply summary naming changed files, the side branch, and that the main game is untouched. */
+export function applyResultSummary(r: ApplyResult | null | undefined): string {
+  if (!r?.committed) return "";
+  const fileList = r.files.length ? r.files.join(", ") : "game files";
+  const edits = `${r.appliedCount} edit${r.appliedCount === 1 ? "" : "s"}`;
+  return `Updated ${fileList} (${edits}) on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — not in the main game yet.`;
+}
