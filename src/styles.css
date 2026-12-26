@@ -4621,6 +4621,37 @@ button.file-chip { cursor: pointer; font: inherit; }
   border-radius: 6px;
 }
 
+.dropped-queued-banner {
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dropped-queued-banner > div {
+  min-width: 0;
+}
+
+.dropped-queued-banner [data-testid^="dropped-queued-item-"] {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.dropped-queued-banner pre {
+  min-width: min(100%, 14rem);
+  color: inherit;
+}
+
+.dropped-queued-banner .btn {
+  flex: none;
+  color: inherit;
+}
+
 .read-only-banner {
   font-size: 13px;
 }
@@ -5844,7 +5875,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
   border: 1px solid var(--hot-pink);
   box-shadow: var(--bevel), var(--hard);
 }
-.lint-bar, .hard-bar.warn, .brainstorm-warn-banner, .topic-cap-banner, .warning-banner, .skills-warn, .stale-build-banner {
+.lint-bar, .hard-bar.warn, .brainstorm-warn-banner, .topic-cap-banner, .warning-banner, .skills-warn, .stale-build-banner, .dropped-queued-banner {
   background: linear-gradient(180deg, var(--pastel-amber), color-mix(in srgb, var(--amber) 18%, var(--panel-hi)));
   color: var(--text);
   border: 1px solid var(--amber);

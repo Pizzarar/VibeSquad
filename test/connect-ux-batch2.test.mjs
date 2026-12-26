@@ -8,19 +8,25 @@ test("userName.ts: setLocalAccess checks !isRemote(), dismissStaleBuild persists
   const userName = read("src/userName.ts");
   assert.match(userName, /const next = !isRemote\(\) && access === "read-only";/);
   assert.match(userName, /=> \(isRemote\(\) \? false : localReadOnly\);/);
+  assert.match(userName, /export type StaleBuildState =\s*\|\s*\{ built: string; head: string; behind: number \}\s*\|\s*\{ unknown: true; reason: string \};/);
+  assert.match(userName, /export const isStaleBuildUnknown =/);
+  assert.match(userName, /export const staleBuildReasonLabel =/);
   assert.match(userName, /DISMISSED_STALE_BUILD_KEY = "vs\.dismissedStaleBuild";/);
   assert.match(userName, /localStorage\.setItem\(DISMISSED_STALE_BUILD_KEY, dismissedStaleBuildKey\)/);
   assert.match(userName, /export const getStaleBuild = \(\) => staleBuild;/);
-  assert.match(userName, /export function staleBuildKey\(s: \{ built: string; head: string \} \| null\): string/);
+  assert.match(userName, /export function staleBuildKey\(s: StaleBuildState \| null\): string/);
+  assert.match(userName, /return isStaleBuildUnknown\(s\) \? `unknown:\$\{s\.reason\}` : `\$\{s\.built\}\.\.\$\{s\.head\}`;/);
   assert.match(userName, /export function dismissStaleBuild\(\): void/);
   assert.match(userName, /export function useStaleBuildDismissed\(\): boolean/);
 });
 
 test("DiagnosticsModal.tsx: bundle includes staleBuild and modal renders diagnostics-build-status", () => {
   const modal = read("src/DiagnosticsModal.tsx");
-  assert.match(modal, /staleBuild: \{ built: string; head: string; behind: number \} \| null;/);
+  assert.match(modal, /staleBuild: StaleBuildState \| null;/);
   assert.match(modal, /staleBuild: getStaleBuild\(\),/);
+  assert.match(modal, /className=\{`diag-build-status \$\{isStaleBuildUnknown\(staleBuild\) \? "unknown" : staleBuild \? "stale" : "ok"\}`\}/);
   assert.match(modal, /data-testid="diagnostics-build-status"/);
+  assert.match(modal, /Runtime build freshness unknown \(\$\{staleBuildReasonLabel\(staleBuild\.reason\)\}\)/);
   assert.match(modal, /const staleBuild = useStaleBuild\(\);/);
   assert.match(modal, /const updaterStatus = useUpdaterStatus\(\);/);
 });
@@ -28,8 +34,14 @@ test("DiagnosticsModal.tsx: bundle includes staleBuild and modal renders diagnos
 test("App.tsx: stale-build popup is a role=status, gated, dismissible and floats", () => {
   const app = read("src/App.tsx");
   assert.match(app, /staleBuild && !isRemote\(\) && !staleBuildDismissed/);
-  assert.match(app, /className="stale-build-banner"\s+data-testid="stale-build-banner"\s+role="status"/);
+  assert.match(
+    app,
+    /className="stale-build-banner"\s+data-testid="stale-build-banner"\s+data-unknown=\{isStaleBuildUnknown\(staleBuild\) \? "true" : undefined\}\s+role="status"/,
+  );
+  assert.match(app, /Build freshness unknown \(\$\{staleBuildReasonLabel\(staleBuild\.reason\)\}\)\./);
+  assert.match(app, /Running an older build: \$\{staleBuild\.behind\} commit/);
   assert.match(app, /data-testid="dismiss-stale-build-btn"/);
+  assert.match(app, /onClick=\{\(\) => dismissStaleBuild\(\)\}/);
   assert.match(app, /localReadOnly && !isRemote\(\)/);
 });
 

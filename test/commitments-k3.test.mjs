@@ -1375,6 +1375,12 @@ test("H1 regression (rn-6b1323d277f2): restartRuntime captures pending deferrals
     );
 
     const vsCalls = [];
+    let runnerAlive = true;
+    let runnerPid = 1999;
+    let runnerHash = "old-hash";
+    writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: runnerPid, token: "tok-test" }), "utf8");
+    writeFileSync(join(home, "token"), "tok-test", "utf8");
+
     const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_RUNNER_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
     const opts = {
       home,
@@ -1394,17 +1400,26 @@ test("H1 regression (rn-6b1323d277f2): restartRuntime captures pending deferrals
     const deps = {
       now: () => ++nowMs,
       sleep: async (ms = 50) => { nowMs += ms; },
-      pidAlive: (pid) => pid === 2001 || pid === 2002,
-      procInfo: () => null,
+      pidAlive: (pid) => (pid === runnerPid ? runnerAlive : pid === 2002),
+      procInfo: (pid) => (pid === runnerPid && runnerAlive ? { pid, ppid: 1, cmd: "node runner/server.mjs" } : null),
       listenerPid: () => null,
       spawnDetached: () => {
-        writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: 2001, token: "tok-test" }), "utf8");
+        runnerPid = 2001;
+        runnerHash = "new-hash";
+        runnerAlive = true;
+        writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: runnerPid, token: "tok-test" }), "utf8");
         writeFileSync(join(home, "token"), "tok-test", "utf8");
         return 2002;
       },
-      httpCall: async (url) => {
+      httpCall: async (url, reqOpts) => {
         const u = new URL(url);
-        if (u.pathname === "/health") return { status: 200, body: { ok: true, pid: 2001, hash: "new-hash", running: 0 } };
+        if (u.pathname === "/shutdown" && reqOpts?.method === "POST") {
+          runnerAlive = false;
+          return { status: 200, body: { ok: true } };
+        }
+        if (u.pathname === "/health") {
+          return { status: 200, body: { ok: true, pid: runnerPid, hash: runnerHash, running: 0, held: 0, heldAgents: [], heldWork: {} } };
+        }
         if (u.pathname === "/api/health") return { status: 200, body: { ok: true } };
         if (u.pathname === "/agents") {
           return {
@@ -1432,4 +1447,121 @@ test("H1 regression (rn-6b1323d277f2): restartRuntime captures pending deferrals
 
   await runCase(true);
   await runCase(false);
+});
+
+test("H1 drainGuard fail-closed: restartRuntime refuses when rn-a is still held or heldAgents is missing", async () => {
+  const runRefusalCase = async (label, healthBody) => {
+    const tmp = mkdtempSync(join(tmpdir(), `commitments-h1-drainguard-${label}-`));
+    const home = join(tmp, "runner");
+    const configDir = join(tmp, "config");
+    const outDir = join(tmp, "out");
+    const runtimeDir = join(tmp, "runtime");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(join(runtimeDir, "server"), { recursive: true });
+    mkdirSync(join(runtimeDir, "scripts"), { recursive: true });
+    writeFileSync(join(runtimeDir, "server", "serve.mjs"), "// stub\n", "utf8");
+    writeFileSync(join(runtimeDir, "scripts", "runner.mjs"), "// stub\n", "utf8");
+    writeFileSync(join(home, "runner.json"), JSON.stringify({ port: 14180, pid: 1999, token: "tok-test" }), "utf8");
+    writeFileSync(join(home, "token"), "tok-test", "utf8");
+
+    let nowMs = Date.parse("2026-12-21T03:30:00.000Z");
+    const priorAt = new Date(nowMs - 5 * 60000).toISOString();
+    writeFileSync(
+      join(outDir, `restart-${priorAt.replace(/[:.]/g, "-")}.json`),
+      JSON.stringify({
+        startedAt: priorAt,
+        finishedAt: priorAt,
+        dryRun: false,
+        ok: false,
+        deferred: {
+          held: 1,
+          heldAgents: ["rn-a"],
+          running: 0,
+          leads: [{ team: "vibesquad", lane: "mod", leadId: "rn-lead-1", heldAgents: ["rn-a"] }],
+          unresolved: [],
+        },
+      }),
+      "utf8",
+    );
+
+    let shutdownCalls = 0;
+    let spawnCalls = 0;
+    let healthCalls = 0;
+    const vsCalls = [];
+    const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_RUNNER_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
+    const opts = {
+      home,
+      runtimeDir,
+      configDir,
+      outDir,
+      vsHome: outDir,
+      port: 4180,
+      wait: false,
+      resume: false,
+      force: false,
+      bootTimeoutSec: 5,
+      stopTimeoutSec: 1,
+      resumeVerifySec: 1,
+    };
+    const deps = {
+      now: () => ++nowMs,
+      sleep: async (ms = 50) => { nowMs += ms; },
+      pidAlive: (pid) => pid === 1999,
+      procInfo: (pid) => (pid === 1999 ? { pid, ppid: 1, cmd: "node runner/server.mjs" } : null),
+      listenerPid: () => null,
+      spawnDetached: () => { spawnCalls++; return 2002; },
+      httpCall: async (url, reqOpts) => {
+        const u = new URL(url);
+        if (u.pathname === "/shutdown" || reqOpts?.method === "POST") {
+          shutdownCalls++;
+          return { status: 200, body: { ok: true } };
+        }
+        if (u.pathname === "/health") {
+          healthCalls++;
+          return { status: 200, body: healthBody };
+        }
+        if (u.pathname === "/agents") {
+          return {
+            status: 200,
+            body: { agents: [{ id: "rn-lead-1", status: "idle", labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1" } }] },
+          };
+        }
+        return { status: 404, body: {} };
+      },
+      coord: async () => {
+        const c = await import("../server/restart-coord.mjs");
+        return {
+          ...c,
+          drainGuard: (vsHome, guardOpts) => c.drainGuard(vsHome, {
+            ...guardOpts,
+            teams: [{ id: "vibesquad", lanes: [{ id: "mod" }] }],
+          }),
+        };
+      },
+      runVs: (args) => {
+        vsCalls.push(args);
+        return { ok: true };
+      },
+    };
+
+    const result = await restartRuntime(opts, deps, env, () => {});
+    assert.equal(result.ok, false, `${label}: restart must be refused`);
+    assert.ok(healthCalls > 0, `${label}: /health must be probed`);
+    assert.ok(result.drainGuardRefused, `${label}: result.drainGuardRefused must be set`);
+    assert.equal(result.drainGuardRefused.skipped.length, 0, `${label}: live lead must not be skipped`);
+    assert.equal(result.drainGuardRefused.cleared.length, 0, `${label}: held/unknown lead must not be cleared`);
+    const pendingLead = result.drainGuardRefused.pending.find((l) => l.leadId === "rn-lead-1");
+    assert.ok(pendingLead, `${label}: rn-lead-1 must be pending`);
+    assert.equal(shutdownCalls, 0, `${label}: must not stop runner`);
+    assert.equal(spawnCalls, 0, `${label}: must not spawn replacement`);
+    assert.equal(vsCalls.length, 0, `${label}: must not broadcast restart-done`);
+    return pendingLead;
+  };
+
+  const heldPending = await runRefusalCase("held", { ok: true, pid: 1999, hash: "old-hash", running: 0, held: 1, heldAgents: ["rn-a"], heldWork: { "rn-a": [{ pid: 999, cmd: "sleep 10" }] } });
+  assert.deepEqual(heldPending.stillHeld, ["rn-a"], "held case must cite rn-a from /health heldAgents");
+  const missingPending = await runRefusalCase("missing-heldAgents", { ok: true, pid: 1999, hash: "old-hash", running: 0 });
+  assert.equal(missingPending.stillHeld, undefined, "missing-heldAgents case must fail closed without treating heldAgents as empty");
 });
