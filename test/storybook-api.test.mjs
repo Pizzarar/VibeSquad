@@ -15,6 +15,7 @@ const fake = makeFakeRepo();
 after(() => { fake.cleanup(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 const { buildSnapshot, buildSnapshotDetailed, clearStorybookCache, probeProject, resolveProject, summaryLine } = await import("../server/storybook/api.mjs");
+const { isSafeGitDir, inspectGitDir } = await import("../server/storybook/git-read.mjs");
 const { validateSnapshot } = await import("../server/storybook/schema.mjs");
 const { commandStorybook } = await import("../cli/vs.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
@@ -249,4 +250,50 @@ test("M2: a refresh never skips fetchRepo by joining a plain build that a third 
   await p3;
   assert.equal(fetches, 1, "refresh ran fetchRepo exactly once");
   assert.equal(rr.fetch?.fetched, true);
+});
+
+test("security: resolveProject and isSafeGitDir refuse symlinked .git, crafted gitfiles, commondir, and out-of-root worktrees", async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, "git-confine-"));
+  const other = makeFakeRepo();
+  const real = makeFakeRepo();
+  try {
+    // 1. Symlinked .git directory -> refused
+    const symRepo = path.join(dir, "sym-repo");
+    fs.mkdirSync(symRepo);
+    fs.symlinkSync(path.join(other.clone, ".git"), path.join(symRepo, ".git"));
+    assert.equal(isSafeGitDir(symRepo), false);
+    assert.equal(inspectGitDir(symRepo).status, 403);
+    assert.equal(await resolveProject("efi", { teams: [{ id: "efi", paths: ["s"] }], resolvePath: () => symRepo }), null);
+
+    // 2. Crafted .git file pointing directly to another repo's .git -> refused
+    const craftRepo = path.join(dir, "craft-repo");
+    fs.mkdirSync(craftRepo);
+    fs.writeFileSync(path.join(craftRepo, ".git"), `gitdir: ${path.join(other.clone, ".git")}\n`);
+    assert.equal(isSafeGitDir(craftRepo, { allowedRoots: [dir, other.root] }), false);
+    assert.equal(inspectGitDir(craftRepo, { allowedRoots: [dir, other.root] }).status, 403);
+    assert.equal(await resolveProject("efi", { teams: [{ id: "efi", paths: ["c"] }], resolvePath: () => craftRepo, allowedGitRoots: [dir, other.root] }), null);
+
+    // 3. Regular .git directory with a commondir file -> refused
+    const commonRepo = makeFakeRepo();
+    try {
+      fs.writeFileSync(path.join(commonRepo.clone, ".git", "commondir"), `${path.join(other.clone, ".git")}\n`);
+      assert.equal(isSafeGitDir(commonRepo.clone), false);
+      assert.equal(inspectGitDir(commonRepo.clone).status, 403);
+    } finally {
+      commonRepo.cleanup();
+    }
+
+    // 4. Genuine linked worktree: refused when outside allowedRoots (or none passed), accepted when inside allowedRoots
+    const linked = path.join(dir, "linked-wt");
+    git(real.clone, "worktree", "add", "-q", "-b", "wt-branch", linked, "main");
+    assert.equal(isSafeGitDir(linked), false, "no allowedRoots fails closed for linked worktree");
+    assert.equal(isSafeGitDir(linked, { allowedRoots: [dir] }), false, "commonDirReal outside allowedRoots is refused");
+    assert.equal(await resolveProject("efi", { teams: [{ id: "efi", paths: ["l"] }], resolvePath: () => linked, allowedGitRoots: [dir] }), null);
+    assert.equal(isSafeGitDir(linked, { allowedRoots: [real.root] }), true, "valid linked worktree inside allowedRoots succeeds");
+    assert.equal((await resolveProject("efi", { teams: [{ id: "efi", paths: ["l"] }], resolvePath: () => linked, allowedGitRoots: [real.root] }))?.repoPath, linked);
+  } finally {
+    other.cleanup();
+    real.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

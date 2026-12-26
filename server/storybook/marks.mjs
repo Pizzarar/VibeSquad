@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { runGit, defaultBranch } from "./git-read.mjs";
+import { runGit, defaultBranch, inspectGitDir } from "./git-read.mjs";
 
 export const SHEET = "docs/review/text_review.csv";
 export const REVIEW_DIR = "docs/review";
@@ -301,6 +301,151 @@ const samePath = (a, b) => {
   const norm = (p) => (process.platform === "win32" ? real(p).toLowerCase() : real(p));
   return norm(a) === norm(b);
 };
+const sameReal = (a, b) => (process.platform === "win32" ? String(a).toLowerCase() === String(b).toLowerCase() : a === b);
+
+function isRefClashError(msg) {
+  return /cannot lock ref|cannot create 'refs\/|'refs\/[^']+' exists|branch named '[^']+' already exists|already checked out at|already used by worktree|file exists|directory not empty/i.test(String(msg ?? ""));
+}
+
+function assertNotSymlinkFile(filePath, message) {
+  const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isFile()) throw new MarkError(message, 403);
+}
+
+function assertNoSymlinkPath(baseDir, relParts, label) {
+  for (let i = 0; i < relParts.length; i++) {
+    const cur = path.join(baseDir, ...relParts.slice(0, i + 1));
+    const isLast = i === relParts.length - 1;
+    assertNotSymlinkFile(`${cur}.lock`, `Repository ${label} lock file is a symlink or invalid`);
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new MarkError(`Repository ${label} path contains a symlink and cannot be written safely`, 403);
+    }
+    if (st.isDirectory()) {
+      if (!sameReal(fs.realpathSync.native(cur), cur)) {
+        throw new MarkError(`Repository ${label} directory escapes the repository`, 403);
+      }
+      continue;
+    }
+    if (!st.isFile()) {
+      throw new MarkError(`Repository ${label} path contains an invalid entry`, 403);
+    }
+    // A regular file at an intermediate segment (e.g. refs/heads/storybook) cannot redirect writes;
+    // let the ref-clash handler return 409 for it.
+    if (!isLast) break;
+  }
+}
+
+function assertNoSymlinkDirEntries(dirPath, label) {
+  for (const name of fs.readdirSync(dirPath)) {
+    const entryPath = path.join(dirPath, name);
+    const entrySt = fs.lstatSync(entryPath, { throwIfNoEntry: false });
+    if (!entrySt) continue;
+    if (entrySt.isSymbolicLink()) {
+      throw new MarkError(`Repository ${label} contains a symlink and cannot be written safely`, 403);
+    }
+    if (entrySt.isDirectory() && !sameReal(fs.realpathSync.native(entryPath), entryPath)) {
+      throw new MarkError(`Repository ${label} subdirectory escapes the repository`, 403);
+    }
+  }
+}
+
+/**
+ * Verify that gitDir, commonDir, objects/, packed-refs, logs/, worktrees/, and target ref path components
+ * under refs/ and logs/ do not traverse symlinks (and refuse objects/info alternates).
+ */
+export function assertNoGitRedirections(gitDirReal, commonDirReal, branchName = null) {
+  const dirs = sameReal(gitDirReal, commonDirReal) ? [commonDirReal] : [commonDirReal, gitDirReal];
+  for (const dir of dirs) {
+    const dirSt = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory() || !sameReal(fs.realpathSync.native(dir), dir)) {
+      throw new MarkError("Repository git directory escapes the repository", 403);
+    }
+    const objectsPath = path.join(dir, "objects");
+    const objSt = fs.lstatSync(objectsPath, { throwIfNoEntry: false });
+    if (objSt) {
+      if (objSt.isSymbolicLink() || !objSt.isDirectory() || !sameReal(fs.realpathSync.native(objectsPath), objectsPath)) {
+        throw new MarkError("Repository objects directory escapes the repository", 403);
+      }
+      assertNoSymlinkDirEntries(objectsPath, "objects directory");
+      const objPackPath = path.join(objectsPath, "pack");
+      const objPackSt = fs.lstatSync(objPackPath, { throwIfNoEntry: false });
+      if (objPackSt) {
+        if (objPackSt.isSymbolicLink() || !objPackSt.isDirectory() || !sameReal(fs.realpathSync.native(objPackPath), objPackPath)) {
+          throw new MarkError("Repository objects/pack directory escapes the repository", 403);
+        }
+        assertNoSymlinkDirEntries(objPackPath, "objects/pack directory");
+      }
+      const objInfoPath = path.join(objectsPath, "info");
+      const objInfoSt = fs.lstatSync(objInfoPath, { throwIfNoEntry: false });
+      if (objInfoSt) {
+        if (objInfoSt.isSymbolicLink() || !objInfoSt.isDirectory() || !sameReal(fs.realpathSync.native(objInfoPath), objInfoPath)) {
+          throw new MarkError("Repository objects/info directory escapes the repository", 403);
+        }
+        assertNoSymlinkDirEntries(objInfoPath, "objects/info directory");
+        if (
+          fs.lstatSync(path.join(objInfoPath, "alternates"), { throwIfNoEntry: false }) ||
+          fs.lstatSync(path.join(objInfoPath, "http-alternates"), { throwIfNoEntry: false })
+        ) {
+          throw new MarkError("Repository object alternates are not allowed", 403);
+        }
+      }
+    }
+    const infoPath = path.join(dir, "info");
+    const infoSt = fs.lstatSync(infoPath, { throwIfNoEntry: false });
+    if (infoSt && (infoSt.isSymbolicLink() || !infoSt.isDirectory() || !sameReal(fs.realpathSync.native(infoPath), infoPath))) {
+      throw new MarkError("Repository info directory is not allowed", 403);
+    }
+    const shallowSt = fs.lstatSync(path.join(dir, "shallow"), { throwIfNoEntry: false });
+    if (shallowSt?.isSymbolicLink()) throw new MarkError("Repository shallow file symlink is not allowed", 403);
+    assertNotSymlinkFile(path.join(dir, "packed-refs"), "Repository packed-refs file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(dir, "packed-refs.lock"), "Repository packed-refs lock file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(dir, "HEAD"), "Repository HEAD file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(dir, "HEAD.lock"), "Repository HEAD lock file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(dir, "index"), "Repository index file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(dir, "index.lock"), "Repository index lock file is a symlink or invalid");
+    const refsPath = path.join(dir, "refs");
+    const refsSt = fs.lstatSync(refsPath, { throwIfNoEntry: false });
+    if (refsSt && (refsSt.isSymbolicLink() || !refsSt.isDirectory() || !sameReal(fs.realpathSync.native(refsPath), refsPath))) {
+      throw new MarkError("Repository refs directory is a symlink or invalid", 403);
+    }
+    const logsPath = path.join(dir, "logs");
+    const logsSt = fs.lstatSync(logsPath, { throwIfNoEntry: false });
+    if (logsSt && (logsSt.isSymbolicLink() || !logsSt.isDirectory() || !sameReal(fs.realpathSync.native(logsPath), logsPath))) {
+      throw new MarkError("Repository logs directory is a symlink or invalid", 403);
+    }
+    assertNotSymlinkFile(path.join(logsPath, "HEAD"), "Repository logs/HEAD file is a symlink or invalid");
+    assertNotSymlinkFile(path.join(logsPath, "HEAD.lock"), "Repository logs/HEAD lock file is a symlink or invalid");
+  }
+  const worktreesDir = path.join(commonDirReal, "worktrees");
+  const wtDirSt = fs.lstatSync(worktreesDir, { throwIfNoEntry: false });
+  if (wtDirSt && (wtDirSt.isSymbolicLink() || !wtDirSt.isDirectory() || !sameReal(fs.realpathSync.native(worktreesDir), worktreesDir))) {
+    throw new MarkError("Repository worktrees directory is a symlink or invalid", 403);
+  }
+  const refParts = branchName
+    ? (branchName.startsWith("refs/") ? branchName.split("/").filter(Boolean) : ["refs", "heads", ...branchName.split("/").filter(Boolean)])
+    : ["refs", "heads"];
+  assertNoSymlinkPath(commonDirReal, refParts, "refs");
+  assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
+}
+
+function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir = null } = {}) {
+  const info = inspectGitDir(repo, { allowedRoots: allowedGitRoots, expectedCommonDir });
+  if (!info.ok) throw new MarkError(info.reason, info.status);
+  return info;
+}
+
+async function addWorktree(repo, args, branch) {
+  const r = await runGit(repo, args);
+  if (r.ok) return r.out.trim();
+  const raw = `${r.err || ""}\n${r.out || ""}`;
+  if (isRefClashError(raw)) {
+    throw new MarkError(`Cannot create review branch ${branch} because a conflicting branch or ref already exists.`, 409);
+  }
+  throw new MarkError(`git ${args[0]} failed: ${tail(r.err || r.out)}`, 500);
+}
 /**
  * The linked worktree that has branch `b` checked out, or null. Never the main checkout: git lists the main worktree
  * first, and a review branch checked out there (or in `repo` itself) is refused with a 409 rather than written into.
@@ -324,31 +469,43 @@ export async function worktreeFor(repo, b) {
  * (so yesterday's unmerged marks carry over; its pending marks are committed first), else origin/<default>.
  * On creation, a stale review pack gets one `review_pack --write` baseline commit, so later session commits only hold marks.
  */
-export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath } = {}) {
+export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
+  const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
   const branch = reviewBranch(now);
   const wt = await worktreeFor(repo, branch);
-  if (wt && fs.existsSync(wt)) return { branch, path: wt, created: false };
+  if (wt && fs.existsSync(wt)) {
+    const wtInfo = assertSafeRepo(wt, { expectedCommonDir: repoInfo.commonDirReal });
+    if (create) assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+    return { branch, path: wt, created: false };
+  }
   const main = `origin/${await defaultBranch(repo)}`;
   const open = await newestOpenReview(repo, main);
   if (!create) {
     // Read side: no session today yet, so show the newest open review branch's marks (they carry into today's).
-    return open?.path ? { branch: open.branch, path: open.path, created: false } : { branch, path: null, created: false };
+    if (!open?.path) return { branch, path: null, created: false };
+    assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
+    return { branch: open.branch, path: open.path, created: false };
   }
+  assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, branch);
   const { resolveManagedWorktreePath } = await import("../team-worktrees.mjs");
   const dest = wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, branch);
   if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${branch}; remove it or finish that session`, 409);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   if (await branchExists(repo, branch)) {
-    await git(repo, ["worktree", "add", dest, branch]);
+    await addWorktree(repo, ["worktree", "add", dest, branch], branch);
+    const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
+    assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
     return { branch, path: dest, created: false };
   }
   let base = main;
   if (open) {
-    if (open.path) await commitIn(open.path, open.branch, { reason: "carried into the next day's review branch" });
+    if (open.path) await commitIn(open.path, open.branch, { reason: "carried into the next day's review branch", expectedCommonDir: repoInfo.commonDirReal });
     base = open.branch;
   }
-  await git(repo, ["worktree", "add", "-b", branch, dest, base]);
-  const baseline = await baselinePack(dest);
+  await addWorktree(repo, ["worktree", "add", "-b", branch, dest, base], branch);
+  const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  const baseline = await baselinePack(dest, branch, repoInfo.commonDirReal);
   return { branch, path: dest, created: true, base, baseline };
 }
 
@@ -368,10 +525,12 @@ async function newestOpenReview(repo, main) {
   return null;
 }
 
-async function baselinePack(wt) {
+async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   const chk = await reviewPack(wt, "--check");
   if (chk.missing) return { ran: false, reason: "python or tools/review_pack.py not found; review pack not regenerated" };
   if (chk.ok) return { ran: false, reason: "review pack already current" };
+  const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const w = await reviewPack(wt, "--write");
   if (!w.ok) {
     await runGit(wt, ["checkout", "HEAD", "--", REVIEW_DIR]); // a fresh worktree: nothing of the owner's to keep yet
@@ -394,7 +553,9 @@ async function pendingRows(wt) {
 }
 
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
-async function commitIn(wt, branch, { reason = "" } = {}) {
+async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
+  const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const pending = await pendingRows(wt);
   if (!pending) return { committed: null, pending: 0 };
   const sheetBefore = readSheet(wt);
@@ -433,6 +594,8 @@ async function commitIn(wt, branch, { reason = "" } = {}) {
   }
   const afterKeys = new Set(after.map((m) => m.key));
   for (const k of prev.keys()) if (!afterKeys.has(k)) n.cleared++;
+  const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
+  assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
   await git(wt, ["add", "--", w.missing ? SHEET : REVIEW_DIR]); // no --write ran: only the sheet is ours to commit
   if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) return { committed: null, pending: 0 };
   const subject = `storybook review ${branch.replace(/^storybook\/review-/, "")}: ${n.ok} OK, ${n.redo} redo, ${n.edit} edit${n.cleared ? `, ${n.cleared} cleared` : ""}`;
@@ -768,10 +931,12 @@ async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
   }
 }
 
-async function applyIn(wt, branch, expectedDigest, toolOpts = {}) {
+async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommonDir = null) {
   if (typeof expectedDigest !== "string" || !/^[0-9a-f]{64}$/.test(expectedDigest)) {
     throw new MarkError("Preview the changes first before applying.", 400);
   }
+  const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const preview = await previewIn(wt, branch, toolOpts);
   if (!preview.hasTool) {
     throw new MarkError(preview.reason || "This project does not have tools/review_pack.py.", 409);
@@ -827,6 +992,8 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}) {
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
       throw new MarkError("Nothing changed to commit. Your saved marks are kept.", 409);
     }
+    const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
+    assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
     const n = preview.changes.length;
     const nf = changedDataFiles.length;
     const subject = `storybook apply ${branch.replace(/^storybook\/review-/, "")}: ${n} edit${n === 1 ? "" : "s"} in ${nf} file${nf === 1 ? "" : "s"}`;
@@ -875,7 +1042,10 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
     s.timer = setTimeout(() => {
       locked(repo, async () => {
         const ses = await ensureSession(repo, { ...o, now: now(), create: false });
-        if (ses.path) await commitIn(ses.path, ses.branch, { reason: "auto-commit after the owner went idle" });
+        if (ses.path) {
+          const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+          await commitIn(ses.path, ses.branch, { reason: "auto-commit after the owner went idle", expectedCommonDir: repoInfo.commonDirReal });
+        }
         s.autoError = null;
       }).catch((e) => { s.autoError = String(e?.message ?? e); console.warn(`[storybook] auto-commit failed: ${s.autoError}`); });
     }, autoCommitMs);
@@ -936,7 +1106,8 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       const s = session();
       if (!ses.path) { if (s) s.autoError = null; return { branch: ses.branch, committed: null, pending: 0 }; }
       clearTimeout(s?.timer);
-      const out = { branch: ses.branch, ...(await commitIn(ses.path, ses.branch)) };
+      const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+      const out = { branch: ses.branch, ...(await commitIn(ses.path, ses.branch, { expectedCommonDir: repoInfo.commonDirReal })) };
       if (s) s.autoError = null;
       return out;
     }),
@@ -956,7 +1127,8 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       if (!ses.path) throw new MarkError("No active review session.", 409);
       const s = session();
       clearTimeout(s?.timer);
-      const out = await applyIn(ses.path, ses.branch, digest, toolOpts);
+      const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+      const out = await applyIn(ses.path, ses.branch, digest, toolOpts, repoInfo.commonDirReal);
       if (s) s.autoError = null;
       return out;
     }),

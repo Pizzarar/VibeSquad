@@ -6,8 +6,9 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   pyRow, csvSafe, csvUnsafe, textHash, splitRecords, toObj, findRecord, parseNote, joinNote, markRow, applyMarks,
-  listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool,
+  listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, assertNoGitRedirections,
 } from "../server/storybook/marks.mjs";
+import { runGit, fetchRepo } from "../server/storybook/git-read.mjs";
 import { scrubPaths } from "../server/storybook/api.mjs";
 import { makeFakeRepo, git, FILES } from "./storybook-fake-repo.mjs";
 
@@ -913,3 +914,257 @@ test("sb-apply-to-game HTTP routes: non-owner 403, untrusted Host refused, 405 o
     fake.cleanup(); fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ── Tier A hardening regression tests (gitfile confinement, env/config lockdown, symlinks, branch clash 409) ──
+
+test("security 1: marksFor refuses symlinked .git, crafted gitfile redirect, commondir in .git dir, and tampered worktree .git", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const other = makeFakeRepo();
+  try {
+    const wtRoot = path.join(fake.root, "wt");
+    // 1. Symlinked .git -> 403
+    const symRepo = path.join(fake.root, "sym");
+    fs.mkdirSync(symRepo);
+    fs.symlinkSync(path.join(other.clone, ".git"), path.join(symRepo, ".git"));
+    const symApi = marksFor(symRepo, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await assert.rejects(symApi.get(), (e) => e.status === 403);
+    await assert.rejects(symApi.set([{ target: WARY, action: "ok" }]), (e) => e.status === 403);
+
+    // 2. Crafted .git file pointing to another repo -> 403
+    const craftRepo = path.join(fake.root, "craft");
+    fs.mkdirSync(craftRepo);
+    fs.writeFileSync(path.join(craftRepo, ".git"), `gitdir: ${path.join(other.clone, ".git")}\n`);
+    const craftApi = marksFor(craftRepo, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root, other.root] });
+    await assert.rejects(craftApi.get(), (e) => e.status === 403);
+    await assert.rejects(craftApi.set([{ target: WARY, action: "ok" }]), (e) => e.status === 403);
+
+    // 3. Valid linked worktree repo outside allowedGitRoots -> 403; inside -> allowed
+    const repoWt = path.join(fake.root, "repo-wt");
+    git(fake.clone, "worktree", "add", "-q", "-b", "dev-wt", repoWt, "main");
+    const blockedWtApi = marksFor(repoWt, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await assert.rejects(blockedWtApi.get(), (e) => e.status === 403);
+    const okWtApi = marksFor(repoWt, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    assert.equal((await okWtApi.get()).exists, false);
+
+    // 4. Tampered review worktree .git file pointing to a worktree of `other` -> 403
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await api.set([{ target: WARY, action: "ok" }]);
+    const reviewWt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const otherWt = path.join(other.root, "other-wt");
+    git(other.clone, "worktree", "add", "-q", "-b", "other-branch", otherWt, "main");
+    const otherWtGitDir = git(otherWt, "rev-parse", "--absolute-git-dir");
+    const origDotGit = fs.readFileSync(path.join(reviewWt, ".git"), "utf8");
+    fs.writeFileSync(path.join(reviewWt, ".git"), `gitdir: ${otherWtGitDir}\n`);
+    await assert.rejects(api.commit(), (e) => e.status === 403);
+    fs.writeFileSync(path.join(reviewWt, ".git"), origDotGit);
+
+    // 5. Regular .git directory with injected commondir -> 403
+    const commondirPath = path.join(fake.clone, ".git", "commondir");
+    fs.writeFileSync(commondirPath, `${path.join(other.clone, ".git")}\n`);
+    await assert.rejects(api.get(), (e) => e.status === 403);
+    fs.rmSync(commondirPath, { force: true });
+  } finally {
+    other.cleanup();
+    fake.cleanup();
+  }
+}));
+
+test("security 2: runGit and marksFor lock down env/config (hooks, fsmonitor, gpg, replace objects, protocol) while fetchRepo still works", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const savedKeys = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_REPLACE_REF_BASE"];
+  const savedEnv = Object.fromEntries(savedKeys.map((k) => [k, process.env[k]]));
+  const stampHome = path.join(fake.root, "stamp-home");
+  try {
+    const markerDir = path.join(fake.root, "markers");
+    const hooksDir = path.join(fake.root, "evil-hooks");
+    fs.mkdirSync(markerDir, { recursive: true });
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const hookHit = path.join(markerDir, "hook-ran");
+    const fsmHit = path.join(markerDir, "fsmonitor-ran");
+    const gpgHit = path.join(markerDir, "gpg-ran");
+    const envHit = path.join(markerDir, "env-cfg-ran");
+
+    const writeScript = (file, body) => {
+      fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    };
+    const hookFile = path.join(hooksDir, "pre-commit");
+    writeScript(hookFile, `echo hook > "${hookHit}"; exit 0`);
+    const fsmFile = path.join(fake.root, "evil-fsmonitor.sh");
+    writeScript(fsmFile, `echo fsm > "${fsmHit}"; printf '1\\0'`);
+    const gpgFile = path.join(fake.root, "evil-gpg.sh");
+    writeScript(gpgFile, `echo gpg > "${gpgHit}"; exit 1`);
+    const envScript = path.join(fake.root, "evil-env.sh");
+    writeScript(envScript, `echo env > "${envHit}"; exit 1`);
+
+    git(fake.clone, "config", "core.hooksPath", hooksDir);
+    git(fake.clone, "config", "core.fsmonitor", fsmFile);
+    git(fake.clone, "config", "commit.gpgsign", "true");
+    git(fake.clone, "config", "tag.gpgsign", "true");
+    git(fake.clone, "config", "gpg.program", gpgFile);
+    git(fake.clone, "config", "protocol.allow", "always");
+
+    // Create a git replace object for HEAD pointing to an empty-diff commit so GIT_NO_REPLACE_OBJECTS=1 is verified
+    const altCommit = git(fake.clone, "commit-tree", git(fake.clone, "rev-parse", "HEAD^{tree}"), "-m", "replaced-msg");
+    git(fake.clone, "replace", fake.sha, altCommit);
+
+    // Poison process.env git config overrides
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.pager";
+    process.env.GIT_CONFIG_VALUE_0 = envScript;
+    process.env.GIT_CONFIG_PARAMETERS = `'core.editor=${envScript}'`;
+
+    // Non-fetch runGit must ignore replace objects, block file:// protocol, and never invoke fsmonitor/env config
+    const msg = await runGit(fake.clone, ["log", "-1", "--format=%s", fake.sha]);
+    assert.equal(msg.ok, true);
+    assert.equal(msg.out.trim(), "mini efi", "GIT_NO_REPLACE_OBJECTS=1 must ignore replace objects");
+    const protoCheck = await runGit(fake.clone, ["ls-remote", `file://${fake.origin}`]);
+    assert.equal(protoCheck.ok, false, "protocol.allow=never must block transport in non-fetch runGit");
+
+    // marksFor set + commit must not run hook, fsmonitor, gpg, or env-injected program
+    const wtRoot = path.join(fake.root, "wt");
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await api.set([{ target: WARY, action: "redo", note: "lockdown test" }]);
+    const c = await api.commit();
+    assert.ok(c.committed, "commit must succeed even with commit.gpgsign=true and failing gpg.program");
+    assert.equal(fs.existsSync(hookHit), false, "pre-commit hook must not execute");
+    assert.equal(fs.existsSync(fsmHit), false, "fsmonitor must not execute");
+    assert.equal(fs.existsSync(gpgHit), false, "gpg program must not execute");
+    assert.equal(fs.existsSync(envHit), false, "poisoned GIT_CONFIG_* env must be stripped");
+
+    // fetchRepo must still work against origin
+    const f = await fetchRepo(fake.clone, { home: stampHome, now: 1_000_000_000_000 });
+    assert.equal(f.ok, true);
+    assert.equal(f.fetched, true);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    fake.cleanup();
+  }
+}));
+
+test("security 3: nested ref, packed-refs, logs, and objects symlinks are refused with 403 before worktree creation and commit", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const outside = fs.mkdtempSync(path.join(path.dirname(fake.root), "sb-sym-out-"));
+  try {
+    const gitDir = fs.realpathSync.native(path.join(fake.clone, ".git"));
+    const outsideDir = path.join(outside, "dir");
+    const outsideFile = path.join(outside, "file");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsideFile, "");
+
+    const withSymlink = (targetPath, linkTarget, fn) => {
+      const createdDirs = [];
+      let cur = path.dirname(targetPath);
+      while (!fs.existsSync(cur)) { createdDirs.push(cur); cur = path.dirname(cur); }
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      const backup = fs.existsSync(targetPath) ? `${targetPath}.bak-test` : null;
+      if (backup) fs.renameSync(targetPath, backup);
+      fs.symlinkSync(linkTarget, targetPath);
+      try {
+        fn();
+      } finally {
+        fs.rmSync(targetPath, { force: true });
+        if (backup) fs.renameSync(backup, targetPath);
+        for (const d of createdDirs) fs.rmSync(d, { recursive: true, force: true });
+      }
+    };
+
+    const wtRoot = path.join(fake.root, "wt");
+    const branch = "storybook/review-2026-11-27";
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+
+    // Direct checks on objects/, objects/pack, objects/info, packed-refs, packed-refs.lock, logs/, refs/heads/storybook, target ref, and lock
+    const cases = [
+      [path.join(gitDir, "objects", "aa"), outsideDir],
+      [path.join(gitDir, "objects", "pack"), outsideDir],
+      [path.join(gitDir, "objects", "info"), outsideDir],
+      [path.join(gitDir, "objects", "info", "alternates"), outsideFile],
+      [path.join(gitDir, "packed-refs"), outsideFile],
+      [path.join(gitDir, "packed-refs.lock"), outsideFile],
+      [path.join(gitDir, "logs"), outsideDir],
+      [path.join(gitDir, "refs", "heads", "storybook"), outsideDir],
+      [path.join(gitDir, "refs", "heads", "storybook", "review-2026-11-27"), outsideFile],
+      [path.join(gitDir, "refs", "heads", "storybook", "review-2026-11-27.lock"), outsideFile],
+      [path.join(gitDir, "logs", "refs", "heads", "storybook"), outsideDir],
+    ];
+    for (const [linkPath, target] of cases) {
+      withSymlink(linkPath, target, () => {
+        assert.throws(() => assertNoGitRedirections(gitDir, gitDir, branch), (e) => e.status === 403, `expected 403 for symlink ${path.relative(gitDir, linkPath)}`);
+      });
+    }
+
+    // End-to-end before worktree creation
+    const parentRefLink = path.join(gitDir, "refs", "heads", "storybook");
+    fs.symlinkSync(outsideDir, parentRefLink);
+    try {
+      await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => e.status === 403);
+    } finally {
+      fs.rmSync(parentRefLink, { force: true });
+    }
+    assert.equal(fs.existsSync(path.join(wtRoot, "storybook-review-2026-11-27")), false, "no worktree created when ref dir is symlinked");
+
+    // End-to-end before commit (after session created cleanly)
+    await api.set([{ target: WARY, action: "redo", note: "symlink commit check" }]);
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+    const packedRefLink = path.join(gitDir, "packed-refs");
+    const hadPacked = fs.existsSync(packedRefLink);
+    if (hadPacked) fs.renameSync(packedRefLink, `${packedRefLink}.bak-test`);
+    fs.symlinkSync(outsideFile, packedRefLink);
+    try {
+      await assert.rejects(api.commit(), (e) => e.status === 403);
+    } finally {
+      fs.rmSync(packedRefLink, { force: true });
+      if (hadPacked) fs.renameSync(`${packedRefLink}.bak-test`, packedRefLink);
+    }
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore, "no commit written when packed-refs is a symlink");
+
+    // Also test non-symlink objects/info/alternates -> 403
+    const altPath = path.join(gitDir, "objects", "info", "alternates");
+    fs.mkdirSync(path.dirname(altPath), { recursive: true });
+    fs.writeFileSync(altPath, `${outsideDir}\n`);
+    try {
+      await assert.rejects(api.commit(), (e) => e.status === 403);
+    } finally {
+      fs.rmSync(altPath, { force: true });
+    }
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    fake.cleanup();
+  }
+}));
+
+test("security 4: branch-name clash (loose or packed parent ref refs/heads/storybook, or existing non-commit ref) returns plain 409", async () => withGitEnv(async () => {
+  // 1. Loose parent ref refs/heads/storybook
+  const f1 = makeFakeRepo();
+  try {
+    git(f1.clone, "branch", "storybook", "HEAD");
+    const wtRoot = path.join(f1.root, "wt");
+    const api = marksFor(f1.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => {
+      assert.equal(e.status, 409);
+      assert.match(e.message, /conflicting branch or ref/i);
+      assert.ok(!e.message.includes(f1.root), "no host path leaked");
+      return true;
+    });
+  } finally { f1.cleanup(); }
+
+  // 2. Packed parent ref refs/heads/storybook (no loose file on disk)
+  const f2 = makeFakeRepo();
+  try {
+    git(f2.clone, "branch", "storybook", "HEAD");
+    git(f2.clone, "pack-refs", "--all", "--prune");
+    assert.equal(fs.existsSync(path.join(f2.clone, ".git", "refs", "heads", "storybook")), false);
+    const wtRoot = path.join(f2.root, "wt");
+    const api = marksFor(f2.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => e.status === 409 && /conflicting branch or ref/i.test(e.message));
+  } finally { f2.cleanup(); }
+
+  // 3. Existing child ref blocks branch creation
+  const f3 = makeFakeRepo();
+  try {
+    git(f3.clone, "branch", "storybook/review-2026-11-27/child", "HEAD");
+    const wtRoot = path.join(f3.root, "wt");
+    const api = marksFor(f3.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => e.status === 409 && /conflicting branch or ref/i.test(e.message));
+  } finally { f3.cleanup(); }
+}));

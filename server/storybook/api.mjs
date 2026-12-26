@@ -5,10 +5,11 @@
 // team.paths that resolves to a git checkout (brief-path.mjs resolveProjectPath, the same resolver schedules/spawn use).
 // ADAPTERS maps team id -> adapter; a project with no adapter (or no resolvable repo) is "unknown" (404).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ownOrigin } from "../auth.mjs";
 import { ADAPTERS as engineAdapters, assertAdapter } from "./adapter.mjs";
-import { defaultBranch, fetchRepo, makeReader, resolveRef } from "./git-read.mjs";
+import { defaultBranch, fetchRepo, isSafeGitDir, makeReader, resolveRef } from "./git-read.mjs";
 import { makeSnapshot } from "./schema.mjs";
 import { SIGNALS } from "../registry/audit.mjs";
 import { buildArc } from "./unlocks.mjs";
@@ -42,13 +43,29 @@ function remember(project, sha, snap) {
   order.set(project, list);
 }
 
-const isGitDir = (p) => { try { return fs.existsSync(path.join(p, ".git")); } catch { return false; } };
+async function resolveAllowedGitRoots(rootDir, allowedGitRoots) {
+  if (Array.isArray(allowedGitRoots)) return allowedGitRoots;
+  if (!rootDir) return [];
+  const [{ resolveWorktreeRootPath }, { resolveManagedWorktreeRoot }] = await Promise.all([
+    import("../identity.mjs"),
+    import("../scratch-paths.mjs"),
+  ]);
+  const mainRoot = resolveWorktreeRootPath(rootDir) || rootDir;
+  return [
+    ...new Set([
+      path.dirname(path.resolve(mainRoot)),
+      path.dirname(path.resolve(rootDir)),
+      path.join(os.homedir(), "projects"),
+      resolveManagedWorktreeRoot(),
+    ]),
+  ];
+}
 
 /**
  * projectKey -> {adapter, repoPath, key} from teams.json, or null. Injectable: opts.teams (array), opts.adapters,
- * opts.resolvePath(p) (default resolveProjectPath).
+ * opts.resolvePath(p) (default resolveProjectPath), opts.allowedGitRoots.
  */
-export async function resolveProject(projectKey, { rootDir, teams, adapters = ADAPTERS, resolvePath } = {}) {
+export async function resolveProject(projectKey, { rootDir, teams, adapters = ADAPTERS, resolvePath, allowedGitRoots } = {}) {
   const key = String(projectKey ?? "").trim().toLowerCase();
   if (!key || !Object.hasOwn(adapters, key)) return null;
   const adapter = adapters[key];
@@ -64,10 +81,11 @@ export async function resolveProject(projectKey, { rootDir, teams, adapters = AD
     const { resolveProjectPath } = await import("../brief-path.mjs");
     rp = (p) => resolveProjectPath(p, rootDir);
   }
+  const allowedRoots = await resolveAllowedGitRoots(rootDir, allowedGitRoots);
   let repoPath = null;
   for (const p of team.paths ?? []) {
     const full = rp(String(p ?? "").trim());
-    if (full && isGitDir(full)) { repoPath = full; break; }
+    if (full && isSafeGitDir(full, { allowedRoots })) { repoPath = full; break; }
   }
   repoPath ??= adapter.defaultRepoPath ?? null;
   return repoPath ? { adapter, repoPath, key } : null;
@@ -415,8 +433,9 @@ export function handleStorybookMarksRoute(req, res, deps = {}) {
     repoPath = proj.repoPath;
     const { marksFor } = await import("./marks.mjs");
     const make = deps.marksFor ?? marksFor;
+    const allowedGitRoots = await resolveAllowedGitRoots(deps.rootDir, deps.allowedGitRoots);
     let api = marksApis.get(repoPath);
-    if (!api || deps.marksFor) { api = make(repoPath); if (!deps.marksFor) marksApis.set(repoPath, api); }
+    if (!api || deps.marksFor) { api = make(repoPath, { allowedGitRoots }); if (!deps.marksFor) marksApis.set(repoPath, api); }
     if (req.method === "GET") {
       const out = await api.get();
       return out?.autoCommitError ? { ...out, autoCommitError: scrubPaths(out.autoCommitError, repoPath) } : out;
