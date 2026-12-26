@@ -1841,3 +1841,32 @@ test("2067-30: Bug703 M2 — startup recovery keeps entry on list outage and ret
     hostB.dispose();
   }
 });
+
+// ---- 10. Bug707 review fixes: M1, M2, M3, L1-L3, L5, L6 ----
+
+test("2067-31: Bug707 M1 — all sections at cap plus 5000-char late message keeps brief <= 32k and preserves end of 12k original prompt", () => {
+  const promptEndMarker = "PROMPT_END_MUST_SURVIVE_BUG707_M1";
+  const prompt12k = `${"P".repeat(12_000 - promptEndMarker.length)}${promptEndMarker}`;
+  assert.equal(prompt12k.length, 12_000);
+  const late5k = `LATE_START ${"L".repeat(4980)} LATE_END`;
+  const brief = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-b707-m1",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "finish remaining tests",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: `${"abc1234 commit line\n".repeat(200)}`,
+    status: `${" M src/file-status-line.ts\n".repeat(200)}`,
+    diffStat: `${" src/file-stat-line.ts | 10 +++++-----\n".repeat(200)}`,
+    diff: `${"+const diffLine = 'x';\n".repeat(400)}`,
+    lastReport: `REPORT_START\n${"progress line\n".repeat(400)}CONTINUE: finish tests`,
+    originalPrompt: prompt12k,
+    droppedInputs: [late5k],
+  });
+  assert.ok(brief.length <= MIDRUN_BRIEF_MAX_CHARS, `brief length ${brief.length} must be <= ${MIDRUN_BRIEF_MAX_CHARS}`);
+  assert.ok(brief.includes(promptEndMarker), "end of 12,000-char original prompt must survive in finished brief");
+  assert.ok(brief.includes("LATE_START") && brief.includes("LATE_END"), "late message head and tail must survive");
+  assert.ok(brief.includes("CONTINUE: finish tests"), "handoff CONTINUE line must survive");
+});

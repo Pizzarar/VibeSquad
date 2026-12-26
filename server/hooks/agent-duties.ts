@@ -569,13 +569,24 @@ export function formatMidRunResumeBrief(spec: {
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
     : spec.originalPrompt;
   const reportMax = spec.mode === "context" ? MIDRUN_CONTEXT_REPORT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
+  const lateClipped = spec.droppedInputs?.length
+    ? clampHeadTail(
+        spec.droppedInputs
+          .map((m, i) => (spec.droppedInputs!.length > 1 ? `${i + 1}. ${m}` : m))
+          .join("\n\n"),
+        3_000,
+      )
+    : "";
+  // Bug707 M1: carve any late-message section out of the diff budget so all capped sections + 12k prompt stay under MIDRUN_BRIEF_MAX_CHARS.
+  const lateReserve = lateClipped ? lateClipped.length + 140 : (spec.interruptedTurn ? 160 : 0);
+  const diffMax = Math.max(1_000, MIDRUN_DIFF_MAX_CHARS - lateReserve);
   // idea-1101 M2: every section is bounded here too (the formatter is exported; callers may pass raw git output).
   spec = {
     ...spec,
     commits: clampLines(spec.commits, MIDRUN_COMMITS_MAX_CHARS, "commits"),
     status: clampLines(spec.status, MIDRUN_STATUS_MAX_CHARS, "status lines"),
     diffStat: clampLines(spec.diffStat, MIDRUN_DIFFSTAT_MAX_CHARS, "diff-stat lines"),
-    diff: spec.diff.length > MIDRUN_DIFF_MAX_CHARS ? `${spec.diff.slice(0, MIDRUN_DIFF_MAX_CHARS)}\n...(diff truncated)` : spec.diff,
+    diff: spec.diff.length > diffMax ? `${spec.diff.slice(0, diffMax)}\n...(diff truncated)` : spec.diff,
     lastReport: clampHeadTail(spec.lastReport, reportMax),
   };
   const header = spec.mode === "context"
@@ -601,11 +612,8 @@ export function formatMidRunResumeBrief(spec: {
   if (spec.diff) sections.push("### Diff so far", "```diff", spec.diff, "```");
   if (!spec.commits && !spec.status && !spec.diff) sections.push("(no commits or uncommitted diff yet)");
   if (spec.lastReport) sections.push("", "## Previous worker's last message", spec.lastReport);
-  if (spec.droppedInputs?.length) {
-    const joined = spec.droppedInputs
-      .map((m, i) => (spec.droppedInputs!.length > 1 ? `${i + 1}. ${m}` : m))
-      .join("\n\n");
-    sections.push("", `## Late message(s) sent to ${spec.deadId} during archive (handle these too)`, clampHeadTail(joined, 4_000));
+  if (lateClipped) {
+    sections.push("", `## Late message(s) sent to ${spec.deadId} during archive (handle these too)`, lateClipped);
   } else if (spec.interruptedTurn) {
     sections.push("", `## Note: ${spec.deadId} had an in-flight turn interrupted during archive; check with the lead if any follow-up was sent.`);
   }
