@@ -180,7 +180,6 @@ import {
   fromBase64Url,
   writePushSubscriptions,
 } from "./push.mjs";
-import { nativePushEnabled } from "./push-flag.mjs";
 import { clearNativePushEndpoint, getNativePushConfig, setNativePushEndpoint } from "./push-native.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isLiveOverlordWinner, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
@@ -4821,7 +4820,13 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     // Verified agents reach the refusal logger. The handler rejects them before preparing an action.
     if (ownerActionPath && caller.kind === "agent") return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
-    if ((path === "/__vibesquad/push/pending" || path === "/__vibesquad/push/act") && !nativePushEnabled()) {
+    if (
+      (path === "/__vibesquad/push/pending"
+        || path === "/__vibesquad/push/act"
+        || path === "/__vibesquad/push/native/config"
+        || path === "/__vibesquad/push/native/endpoint")
+      && !nativePushEnabled()
+    ) {
       return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
     }
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
