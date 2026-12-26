@@ -107,6 +107,41 @@ for (const width of [320, 390]) {
       const dialog = await checkSettings(page, bar.getByRole("button", { name: "Settings", exact: true }), width, true);
       assert.equal(await dialog.getByTestId("settings-search").evaluate(el => el === document.activeElement), false);
       assert.ok(await dialog.getByTestId("ui-scale-slider").isVisible());
+
+      // UX M2: touch target >= 44px and right-edge fade active while more items exist to the right.
+      const navBefore = await dialog.evaluate(root => {
+        const items = root.querySelector(".settings-nav-items");
+        const firstBtn = root.querySelector(".settings-nav-item");
+        return {
+          overflows: Boolean(items && items.scrollWidth > items.clientWidth + 1),
+          isEnd: Boolean(items?.classList.contains("is-end")),
+          afterContent: items ? getComputedStyle(items).maskImage : "none",
+          btnHeight: firstBtn ? Math.round(firstBtn.getBoundingClientRect().height) : 0,
+        };
+      });
+      assert.ok(navBefore.btnHeight >= 44, `at ${width}px: expected >=44px nav item height, got ${navBefore.btnHeight}`);
+      assert.equal(navBefore.overflows, true, `at ${width}px: expected nav row to scroll sideways`);
+      assert.equal(navBefore.isEnd, false, `at ${width}px: expected right-edge fade while scrolled to start`);
+      assert.notEqual(navBefore.afterContent, "none", `at ${width}px: expected mask-image right-edge fade`);
+
+      // UX M1: jumping to About via search scrolls the active nav item into view and clears the end fade.
+      await dialog.getByTestId("settings-search").fill("update channel");
+      await dialog.getByTestId("settings-search-hit").getByRole("button").first().click();
+      await page.waitForTimeout(100);
+      const navAfter = await dialog.evaluate(root => {
+        const items = root.querySelector(".settings-nav-items");
+        const about = root.querySelector('[data-testid="settings-nav-about"]');
+        const ir = items?.getBoundingClientRect();
+        const ar = about?.getBoundingClientRect();
+        return {
+          scrollLeft: items ? Math.round(items.scrollLeft) : 0,
+          aboutVisible: Boolean(ir && ar && ar.left >= ir.left - 1 && ar.right <= ir.right + 1),
+          isEnd: Boolean(items?.classList.contains("is-end")),
+        };
+      });
+      assert.ok(navAfter.scrollLeft > 0, `at ${width}px: expected nav row to scroll after search jump`);
+      assert.equal(navAfter.aboutVisible, true, `at ${width}px: expected active About nav item visible after search jump`);
+      assert.equal(navAfter.isEnd, true, `at ${width}px: expected end fade hidden once scrolled to About`);
     });
   });
 }

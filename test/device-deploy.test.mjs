@@ -4,7 +4,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -5184,5 +5184,64 @@ test("idea-3708: getDeployById handles record removal and a new lock appearing b
       rmSync(jobFile, { force: true });
       await mgr.closeAll();
     }
+  }
+});
+
+test("review L2/L3: lock write failure throws LOCK_FAILED (not peer busy), and practice-stop lock reports stopping", async (t) => {
+  const repo = makeGitRepo("repo-l2l3-lock");
+  const { home, scratchRoot } = makeSandbox("sb-l2l3-lock");
+  const devId = "dev_l2l3emu01";
+  const devKey = `dk_${"a".repeat(64)}`;
+  const host = { deviceKey: () => devKey, listDevices: async () => [{ id: devId, kind: "emulator", state: "device" }] };
+  const realStateDir = deployStateDir(repo.dir.split(/[\\/]/).pop(), home);
+  mkdirSync(realStateDir, { recursive: true });
+  const lockPath = join(realStateDir, `device-${devKey}.lock`);
+
+  // L3: live peer holds a practice-stop-* lock -> message says "stopping this device", not "deploying to this device".
+  const peer = spawnSleeper();
+  t.after(async () => {
+    try { peer.kill("SIGKILL"); } catch {}
+    await new Promise((r) => {
+      if (peer.exitCode !== null || peer.signalCode !== null) r();
+      else peer.once("exit", r);
+    });
+  });
+  writeFileSync(lockPath, JSON.stringify({
+    pid: peer.pid,
+    startedAt: Date.now(),
+    token: "tok-l3-stop", // gitleaks:allow
+    processStart: processStart(peer.pid),
+    jobId: "practice-stop-abcdef123456",
+    deviceKey: devKey,
+  }));
+  const mgr = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+  try {
+    assert.throws(
+      () => mgr.acquireDeviceStopLock(devId, host),
+      (err) => err?.code === "DEPLOY_BUSY" && err?.otherServer === true && /stopping this device/i.test(err.message) && !/deploying/i.test(err.message),
+      "peer meeting a practice-stop-* lock must be told the device is being stopped",
+    );
+  } finally {
+    rmSync(lockPath, { force: true });
+    await mgr.closeAll();
+  }
+
+  // L2: unwritable lock folder so tryCreateLock fails with no real lock owner -> must throw LOCK_FAILED, not DEPLOY_BUSY/otherServer.
+  const roHome = makeSandbox("sb-l2-ro").home;
+  const roStateDir = deployStateDir(repo.dir.split(/[\\/]/).pop(), roHome);
+  mkdirSync(roStateDir, { recursive: true });
+  const mgr2 = createDeviceDeployManager({ repoRoot: repo.dir, home: roHome, scratchRoot });
+  try {
+    if (process.getuid?.() !== 0) {
+      chmodSync(roStateDir, 0o555);
+      assert.throws(
+        () => mgr2.acquireDeviceStopLock(devId, host),
+        (err) => err?.code === "LOCK_FAILED" && !err?.otherServer && !/another VibeSquad server/i.test(err.message),
+        "unwritable lock folder must throw LOCK_FAILED, not report another VibeSquad server",
+      );
+    }
+  } finally {
+    try { chmodSync(roStateDir, 0o755); } catch {}
+    await mgr2.closeAll();
   }
 });

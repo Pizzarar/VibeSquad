@@ -336,4 +336,12 @@ test("formatPracticeError aligns Press Stop prompts with Stop practice phone but
     formatPracticeError("The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again."),
     "The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again.",
   );
+  assert.equal(
+    formatPracticeError("The practice phone couldn't be confirmed stopped yet. Press Stop to try again.", "Stop phone"),
+    "The practice phone couldn't be confirmed stopped yet. Press Stop phone to try again.",
+  );
+  assert.equal(
+    formatPracticeError("The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again.", "Stop phone"),
+    "The practice phone couldn't be confirmed stopped yet. Press Stop phone to try again.",
+  );
 });

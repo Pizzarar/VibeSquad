@@ -1411,7 +1411,7 @@
   .pp-bar {
     gap: 6px;
     min-height: 36px;
-    padding: 2px 8px;
+    padding: 2px 8px 3px;
   }
 
   .pp-select {

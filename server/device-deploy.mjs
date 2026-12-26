@@ -761,12 +761,29 @@ export function createDeviceDeployManager({
     mkdirSync(dirname(lockFile), { recursive: true });
     const token = randomBytes(8).toString("hex");
     const body = { token, processStart: ownProcessStart, jobId, deviceKey };
+    const isStopLock = (info) => typeof info?.jobId === "string" && info.jobId.startsWith("practice-stop-");
+    const busyLockMessage = (info, running, isPeer) => {
+      if (running?.code === "CANCELLED_INSTALL_IN_FLIGHT") {
+        return "a previous install for this device is still in progress";
+      }
+      if (isStopLock(info)) {
+        return isPeer
+          ? "another VibeSquad server is stopping this device"
+          : "this device is currently stopping";
+      }
+      return isPeer
+        ? "another VibeSquad server is already deploying to this device"
+        : "a deploy is already running for this device";
+    };
 
+    let lastCreateError = null;
+    let sawLockFile = false;
     for (let attempt = 0; attempt < 4; attempt++) {
       let created = false;
       try {
         created = tryCreateLock(lockFile, process.pid, { body, budgetMs: 0 });
-      } catch {
+      } catch (e) {
+        lastCreateError = e;
         created = false;
       }
       if (created) {
@@ -800,26 +817,27 @@ export function createDeviceDeployManager({
       let mtime = null;
       try { mtime = statSync(lockFile).mtimeMs; } catch {}
       if (mtime === null) continue;
+      sawLockFile = true;
       if (isLockStale(info, mtime, deviceLockStaleOpts)) {
         if (reapStaleLock(lockFile, info, mtime, deviceLockStaleOpts)) continue;
       }
       const running = readBusyJobFromLock(info, deviceKey);
       const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
-      const msg = running?.code === "CANCELLED_INSTALL_IN_FLIGHT"
-        ? "a previous install for this device is still in progress"
-        : isPeer
-          ? "another VibeSquad server is already deploying to this device"
-          : "a deploy is already running for this device";
-      throw new DeployError("DEPLOY_BUSY", msg, {
+      throw new DeployError("DEPLOY_BUSY", busyLockMessage(info, running, isPeer), {
         status: 409,
         otherServer: isPeer,
         job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,
       });
     }
+    if (!sawLockFile && lastCreateError) {
+      throw new DeployError("LOCK_FAILED", `could not acquire device lock: ${String(lastCreateError?.code || lastCreateError?.message || lastCreateError)}`, {
+        status: 503,
+      });
+    }
     const info = readLock(lockFile);
     const running = readBusyJobFromLock(info, deviceKey);
     const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
-    throw new DeployError("DEPLOY_BUSY", isPeer ? "another VibeSquad server is already deploying to this device" : "a deploy is already running for this device", {
+    throw new DeployError("DEPLOY_BUSY", busyLockMessage(info, running, isPeer), {
       status: 409,
       otherServer: isPeer,
       job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,
@@ -1879,6 +1897,27 @@ export function createDeviceDeployManager({
     return jobs.filter((j) => j.rec && !j.reserving).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));
   }
 
+  /**
+   * Acquire the cross-server per-device occupancy lock for stopping a practice phone.
+   * Reuses the same `device-<deviceKey>.lock` file and stale-reap rules as deploy.
+   */
+  function acquireDeviceStopLock(deviceId, host) {
+    const deviceKey = resolveDeviceKey(deviceId, host);
+    if (!deviceKey) {
+      throw new DeployError("DEVICE_KEY_UNAVAILABLE", "cannot compute a stable device key for deploy locking", { status: 503 });
+    }
+    const existingByKey = activeByDeviceKey.get(deviceKey);
+    if (existingByKey) {
+      throw new DeployError("DEPLOY_BUSY", "a deploy is already running for this device", {
+        status: 409,
+        otherServer: false,
+        job: existingByKey.rec ? publicView(existingByKey.rec, { busy: true, deviceId }) : null,
+      });
+    }
+    const jobId = `practice-stop-${randomBytes(6).toString("hex")}`;
+    return acquireDeviceSlotLock(deviceKey, jobId, deviceId);
+  }
+
   /** Wait for an active deploy on deviceId to settle (test helper). */
   async function waitForDeploy(deviceId) {
     const live = activeByDevice.get(deviceId);
@@ -1895,6 +1934,7 @@ export function createDeviceDeployManager({
     cancelDeploy,
     rememberDeviceKey,
     readBusyJobFromLock,
+    acquireDeviceStopLock,
     reconcileOnStart,
     closeAll,
     listCachedApks,

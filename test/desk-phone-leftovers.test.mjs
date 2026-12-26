@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
-import { Children, isValidElement } from "react";
+import { Children, createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
 
@@ -431,4 +431,244 @@ test("L3: PhoneCockpit clears retryFocusPendingRef when Retry settles without ch
   globalThis.document.activeElement = globalThis.document.body;
   render({ teamsLoaded: true, teamsError: false });
   assert.deepEqual(focused, [], "settled Retry that did not change teamsLoaded/teamsError must not steal focus on a later reload");
+});
+
+test("idea-3668: ProposalApplyCard read-only cancel wording notes prior authorized revision", () => {
+  const staleItem = {
+    laneId: "solid",
+    authorizationState: "stale",
+    proposal: {
+      id: "prop-3668",
+      revision: 3,
+      title: "Add shortcut",
+      status: "ready",
+      buildAuthorization: { revision: 2 },
+      promise: { kind: "explore", direction: "Add one shortcut", caps: {} },
+    },
+  };
+  const techHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: staleItem,
+    owner: true,
+    phase: "idle",
+    cancelledByReadOnly: true,
+  }));
+  assert.match(techHtml, /r2 is still authorized/);
+  assert.doesNotMatch(techHtml, /Nothing was approved\./);
+
+  const plainHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: staleItem,
+    owner: true,
+    phase: "idle",
+    plain: true,
+    cancelledByReadOnly: true,
+  }));
+  assert.match(plainHtml, /your earlier approval still stands/);
+  assert.doesNotMatch(plainHtml, /Nothing was approved\./);
+
+  // Review L4: never say "not approved; rN is still authorized" when N is the current revision.
+  const sameRevStale = {
+    laneId: "solid",
+    authorizationState: "stale",
+    proposal: {
+      id: "prop-3668-same",
+      revision: 3,
+      title: "Add shortcut",
+      status: "ready",
+      buildAuthorization: { revision: 3 },
+      promise: { kind: "explore", direction: "Add one shortcut", caps: {} },
+    },
+  };
+  const sameRevHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: sameRevStale,
+    owner: true,
+    phase: "idle",
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(sameRevHtml, /r3 is still authorized/);
+  assert.match(sameRevHtml, /not approved; an earlier version is still authorized\./);
+
+  const authorizedItem = {
+    laneId: "solid",
+    authorizationState: "authorized",
+    proposal: {
+      id: "prop-3668-auth",
+      revision: 4,
+      title: "Add shortcut",
+      status: "ready",
+      buildAuthorization: { revision: 4 },
+      promise: { kind: "explore", direction: "Add one shortcut", caps: {} },
+    },
+  };
+  const authTechHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: authorizedItem,
+    owner: true,
+    phase: "idle",
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(authTechHtml, /not approved/i);
+  assert.match(authTechHtml, /already authorized\./);
+
+  const authPlainHtml = renderToStaticMarkup(createElement(ProposalApplyView, {
+    item: authorizedItem,
+    owner: true,
+    phase: "idle",
+    plain: true,
+    cancelledByReadOnly: true,
+  }));
+  assert.doesNotMatch(authPlainHtml, /not approved/i);
+  assert.match(authPlainHtml, /already approved\./);
+});
+
+test("idea-3668: Retry projects focus handoff waits for props when callback returns true", async (t) => {
+  const pcSource = readFileSync(new URL("../src/PhoneCockpit.tsx", import.meta.url), "utf8");
+  const { code: pcCode } = transformSync("PhoneCockpit.tsx", pcSource, { lang: "tsx", jsx: { runtime: "automatic" } });
+  const namedImports = new Map();
+  for (const m of pcCode.matchAll(/import\s+(?:[\w$]+,\s*)?\{([^}]+)\}\s+from\s+"([^"]+)"/g)) {
+    const spec = m[2];
+    const set = namedImports.get(spec) ?? new Set();
+    for (const part of m[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/)[0].trim();
+      if (name) set.add(name);
+    }
+    namedImports.set(spec, set);
+  }
+  const makeStubUrl = (spec) => {
+    const names = [...(namedImports.get(spec) ?? [])];
+    const exports = names.map((name) => {
+      if (name === "useCockpitAttention") return `export const ${name} = () => ({ canDecide: true, now: 0, counts: {}, total: 0, observers: null });`;
+      if (name === "useDecisionScope") return `export const ${name} = () => ({ visibleIds: new Set() });`;
+      if (name === "useProposalCounts") return `export const ${name} = () => ({});`;
+      if (name === "useProposalStatus") return `export const ${name} = () => "ok";`;
+      if (name === "useOwnerActionItems" || name === "useOpenDecisions" || name === "needsYouRows" || name === "blockedWorkNeeds" || name === "heldWorkNeeds" || name === "filterAwakeViews" || name === "orderViews" || name === "phoneLaneRows" || name === "coordinatorProviderRows" || name === "coordinatorSwitchChoices" || name === "providerSwitchOptions") return `export const ${name} = () => [];`;
+      if (name === "useSchedulerStatus") return `export const ${name} = () => ({ status: null, error: false, refresh: () => {} });`;
+      if (name === "useProfiles") return `export const ${name} = () => ({});`;
+      if (name === "usePref") return `export const ${name} = () => ["boring"];`;
+      if (name === "readShell") return `export const ${name} = () => "v2";`;
+      if (name === "defaultSurface") return `export const ${name} = () => "decide";`;
+      if (name === "effectiveSurface") return `export const ${name} = (s) => s;`;
+      if (name === "isPhoneShell") return `export const ${name} = () => true;`;
+      if (name === "phoneBugsSurface") return `export const ${name} = () => ({ laneId: null, member: null, pin: null, needsYou: 0 });`;
+      if (name === "skyZonesFor") return `export const ${name} = () => ({ hub: null, overlord: { member: null }, riffbot: { member: null } });`;
+      if (name === "hostHealthLine") return `export const ${name} = () => ({ text: "Fixture PC", tone: "ok" });`;
+      if (name === "UNASSIGNED") return `export const ${name} = { id: "unassigned" };`;
+      if (name === "NO_ACTIVE_PROVIDERS") return `export const ${name} = "none";`;
+      if (name === "OPEN_DECIDE_EVENT") return `export const ${name} = "open-decide";`;
+      if (name === "PhoneProposalApprovalContext") return `export const ${name} = { Provider: ({ children }) => children };`;
+      return `export const ${name} = (...args) => null;`;
+    });
+    return moduleUrl(exports.join("\n"));
+  };
+  const pcImports = {
+    react: moduleUrl(`
+      export const useState = (init) => {
+        const h = globalThis.pcHooks;
+        const slot = h.cursor++;
+        if (!(slot in h.state)) h.state[slot] = typeof init === "function" ? init() : init;
+        return [h.state[slot], (v) => { h.state[slot] = typeof v === "function" ? v(h.state[slot]) : v; }];
+      };
+      export const useRef = (init) => {
+        const [ref] = useState({ current: init });
+        return ref;
+      };
+      export const useCallback = (fn) => fn;
+      export const useMemo = (fn) => fn();
+      export const useSyncExternalStore = (_sub, snap) => snap();
+      export const useLayoutEffect = () => {};
+      export const useEffect = (fn, deps) => {
+        const [eff] = useState({});
+        const same = eff.deps?.length === deps?.length && eff.deps.every((v, i) => Object.is(v, deps[i]));
+        if (same) return;
+        globalThis.pcHooks.effects.push(() => {
+          eff.cleanup?.();
+          Object.assign(eff, { deps, cleanup: fn() });
+        });
+      };
+    `),
+  };
+  const { PhoneCockpit } = await import(moduleUrl(
+    pcCode.replace(/from\s+"([^"]+)"/g, (_, spec) => {
+      if (pcImports[spec]) return `from ${JSON.stringify(pcImports[spec])}`;
+      if (spec.startsWith("react/")) return `from ${JSON.stringify(import.meta.resolve(spec))}`;
+      return `from ${JSON.stringify(makeStubUrl(spec))}`;
+    }),
+  ));
+
+  const hooks = { cursor: 0, state: [], effects: [] };
+  const focused = [];
+  const retryEl = {
+    isConnected: true,
+    matches: (sel) => sel.includes("phone-teams-retry") || sel.includes(".phone-empty .btn"),
+  };
+  const targetEl = {
+    isConnected: true,
+    closest: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ width: 100, height: 40 }),
+    focus: () => focused.push("pill"),
+  };
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.pcHooks = hooks;
+  globalThis.document = {
+    activeElement: retryEl,
+    body: {},
+    querySelector: (sel) => (sel === '[data-testid="phone-squad-pill"]' ? targetEl : null),
+  };
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    innerWidth: 390,
+  };
+  t.after(() => {
+    delete globalThis.pcHooks;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  });
+
+  const retryDeferred = Promise.withResolvers();
+  const baseProps = {
+    views: [],
+    view: undefined,
+    onSquad: () => {},
+    runnerConn: "up",
+    onSuccessor: () => {},
+    onHandoffCreated: () => {},
+    onSpinUp: () => {},
+    onSpinUpOverlord: () => {},
+    onRetryTeams: () => retryDeferred.promise,
+  };
+  const render = (props) => {
+    hooks.cursor = 0;
+    const tree = PhoneCockpit({ ...baseProps, ...props });
+    for (const eff of hooks.effects.splice(0)) eff();
+    return tree;
+  };
+
+  const initial = render({ teamsLoaded: false, teamsError: true });
+  const findRetryBtn = (tree) => {
+    if (!isValidElement(tree)) return null;
+    if (tree.type?.name === "Empty") return findRetryBtn(tree.type(tree.props));
+    if (tree.type === "button" && tree.props.children === "Retry projects") return tree;
+    for (const child of Children.toArray(tree.props.children)) {
+      const hit = findRetryBtn(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const retryBtn = findRetryBtn(initial);
+  assert.ok(retryBtn, "Retry projects button rendered");
+  retryBtn.props.onClick();
+  render({ teamsLoaded: false, teamsError: true });
+
+  // Callback resolves true BEFORE teamsLoaded/teamsError props update.
+  retryDeferred.resolve(true);
+  await setImmediate();
+  await setImmediate();
+  render({ teamsLoaded: false, teamsError: true });
+  assert.deepEqual(focused, [], "must wait until teamsLoaded=true before moving focus");
+
+  // Props catch up and remove the Retry button (focus drops to body).
+  globalThis.document.activeElement = globalThis.document.body;
+  render({ teamsLoaded: true, teamsError: false });
+  assert.deepEqual(focused, ["pill"], "focus must move to labelled target once props catch up");
 });

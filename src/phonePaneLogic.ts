@@ -802,7 +802,7 @@ export function describePracticeNotSetUp(_status: PracticePhoneStatus): string {
   return "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.";
 }
 
-/** Normalizes server error text so "Press Stop ..." matches the "Stop practice phone" button label. */
-export function formatPracticeError(message: string): string {
-  return message.replace(/\b([Pp])ress Stop(?=\s+to\s+(?:try again|clear it)\b)/g, "$1ress Stop practice phone");
+/** Normalizes server error text so "Press Stop ..." matches the visible Stop button label. */
+export function formatPracticeError(message: string, stopLabel: "Stop practice phone" | "Stop phone" = "Stop practice phone"): string {
+  return message.replace(/\b([Pp])ress Stop(?:\s+practice\s+phone|\s+phone)?(?=\s+to\s+(?:try again|clear it)\b)/g, `$1ress ${stopLabel}`);
 }

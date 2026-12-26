@@ -249,6 +249,7 @@ test("browser flow: start practice phone, elapsed starting status, ready without
 
         // Minor 7: Clicking Stop shows "Stopping… (Ns)" with non-live counter, and hides Connect.
         host.practice.stopFail = 1;
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await stopBtn.click();
         await page.waitForFunction(() => {
           const el = document.querySelector('[data-testid="phone-practice-elapsed"]');
@@ -495,6 +496,7 @@ test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/ex
         await page.setViewportSize({ width: 1085, height: 640 });
         await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
         await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await page.keyboard.press("Enter");
         await page.waitForFunction(() => /couldn't be confirmed stopped/i.test(document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || ""), null, { timeout: 8_000 });
         await waitFrames(page, 2);
@@ -559,6 +561,7 @@ test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/ex
           if (el) { el.style.width = ""; el.style.maxWidth = ""; }
         });
         await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await page.keyboard.press("Enter");
         await startBtn.waitFor({ state: "visible", timeout: 10_000 });
         await waitFrames(page, 2);
@@ -791,13 +794,14 @@ test("browser: short-window 900x420 header bar actions work without scrolling (i
 
         // 2. STOP_FAILED at 900x420: Stop practice phone is in header, uncovered, no scroll needed; pressing it retries & focuses visible Start practice phone.
         host.practice.stopFail = 1;
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
         await pane.getByTestId("phone-practice-stop-btn").click();
-        await page.waitForFunction(() => /stop failed/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
+        await page.waitForFunction(() => /stop failed, retry/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
         await waitFrames(page, 3);
         await assertBtnDirectlyClickable(page, "phone-practice-stop-btn", "Stop practice phone", "stop_failed 900x420");
         await assertBarClean(page, "stop_failed 900x420");
         const stopFailChip = (await pane.getByTestId("phone-header-status-chip").innerText()).trim();
-        assert.match(stopFailChip, /Stop failed/i);
+        assert.match(stopFailChip, /Stop failed, retry/i);
         const stopFailFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
         assert.equal(stopFailFocus, "phone-practice-stop-btn", "focus should land on visible header Stop practice phone after stop_failed");
 
@@ -1032,6 +1036,174 @@ test("browser: idea-3692 Cancel while starting aborts boot cleanly at 1085x640, 
       },
     );
   } finally {
+    await srv.close();
+  }
+});
+
+test("browser: crossing 520px mid-start moves Cancel cleanly and direct running Start hands focus to Stop (idea-3730)", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [] });
+  let releaseBoot;
+  const origBoot = host.bootEmulator.bind(host);
+  host.bootEmulator = async (avd, opts) => {
+    await new Promise((resolve) => {
+      releaseBoot = resolve;
+      opts?.signal?.addEventListener("abort", resolve, { once: true });
+    });
+    if (opts?.signal?.aborted) throw Object.assign(new Error("aborted"), { code: "ABORTED" });
+    return origBoot(avd, opts);
+  };
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) => new Promise((resolve) => {
+              let left = n;
+              const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+              requestAnimationFrame(step);
+            }),
+            count,
+          );
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 640 });
+        const startBtn = pane.getByTestId("phone-practice-start-btn");
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+        await startBtn.click();
+        await pane.getByTestId("phone-practice-cancel-btn").waitFor({ state: "visible", timeout: 5_000 });
+
+        // Cross below 520px mid-start: Cancel moves into the header bar.
+        await page.setViewportSize({ width: 900, height: 420 });
+        await page.waitForFunction(() => innerWidth === 900 && innerHeight === 420);
+        await waitFrames(page, 3);
+        const below = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-cancel-btn"]');
+          const chip = document.querySelector('[data-testid="phone-header-status-chip"]');
+          return {
+            inBar: Boolean(el?.closest(".pp-bar")),
+            chipText: chip?.textContent?.trim() || "",
+            count: document.querySelectorAll('[data-testid="phone-practice-cancel-btn"]').length,
+          };
+        });
+        assert.equal(below.count, 1);
+        assert.equal(below.inBar, true, `expected Cancel in header bar below 520px: ${JSON.stringify(below)}`);
+        assert.match(below.chipText, /Starting phone/i);
+
+        // Cross back above 520px mid-start: Cancel moves back to the overlay.
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        await waitFrames(page, 3);
+        const above = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-cancel-btn"]');
+          return {
+            inBar: Boolean(el?.closest(".pp-bar")),
+            count: document.querySelectorAll('[data-testid="phone-practice-cancel-btn"]').length,
+          };
+        });
+        assert.equal(above.count, 1);
+        assert.equal(above.inBar, false, `expected Cancel back in overlay above 520px: ${JSON.stringify(above)}`);
+
+        // Complete boot and verify streaming + Stop button works.
+        releaseBoot?.();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await pane.getByTestId("phone-practice-stop-btn").waitFor({ state: "visible", timeout: 5_000 });
+        await page.waitForTimeout(450); // past UX M4 auto-focus guard window
+        await pane.getByTestId("phone-practice-stop-btn").click();
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+
+        // Now simulate server answering POST /practice/start with state: "running" directly.
+        const directDevId = "dev_directrun01";
+        host.setDevices([{ id: directDevId, serial: directDevId, state: "device", kind: "emulator" }]);
+        await page.route("**/__vibesquad/device/practice/start", async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              configured: true,
+              state: "running",
+              deviceId: directDevId,
+              startedAt: null,
+              elapsedMs: null,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              stopUnavailableReason: null,
+              error: null,
+              errorCode: null,
+              unconfirmed: false,
+              lastEvent: null,
+            }),
+          });
+        });
+        await page.route("**/__vibesquad/device/practice", async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              configured: true,
+              state: "running",
+              deviceId: directDevId,
+              startedAt: null,
+              elapsedMs: null,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              stopUnavailableReason: null,
+              error: null,
+              errorCode: null,
+              unconfirmed: false,
+              lastEvent: null,
+            }),
+          });
+        });
+        await startBtn.focus();
+        await startBtn.click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await waitFrames(page, 3);
+        const directFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
+        assert.equal(directFocus, "phone-practice-stop-btn", "direct running Start must hand focus to Stop phone");
+
+        // UX M4: accidental double-tap / Enter right after auto-focus on Stop (< 400 ms) is ignored.
+        let stopHits = 0;
+        await page.route("**/__vibesquad/device/practice/stop", async (route) => {
+          stopHits++;
+          await route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              ok: false,
+              configured: true,
+              state: "stop_failed",
+              deviceId: directDevId,
+              canStart: false,
+              canCancel: false,
+              canStop: true,
+              error: "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.",
+              lastEvent: null,
+              elapsedMs: 0,
+            }),
+          });
+        });
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(120);
+        assert.equal(stopHits, 0, "immediate Enter right after Start auto-focuses Stop must be ignored (400 ms guard)");
+
+        // After the 400 ms window, Enter stops normally (here returning stop_failed while still live).
+        await page.waitForTimeout(350);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => /stop failed, retry/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 5_000 });
+        assert.equal(stopHits, 1, "Enter after 400 ms guard must send POST /practice/stop");
+
+        // UX M3: when live + stop_failed, status pill ("Live · In control") is hidden beside "Stop failed, retry",
+        // and the inline error matches the visible "Stop phone" button label.
+        assert.equal(await pane.getByTestId("phone-status-pill").count(), 0, "Live pill must not show beside Stop failed, retry");
+        const liveErrText = (await pane.getByTestId("phone-practice-error").innerText()).trim();
+        assert.match(liveErrText, /Press Stop phone to try again/i, `expected Stop phone label match while live, got: ${liveErrText}`);
+      },
+    );
+  } finally {
+    releaseBoot?.();
     await srv.close();
   }
 });

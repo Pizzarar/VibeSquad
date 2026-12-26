@@ -4660,6 +4660,7 @@ button.file-chip { cursor: pointer; font: inherit; }
 .settings-home .modal-body { display: flex; gap: 0; padding: 0; overflow: hidden; }
 .settings-nav { width: 200px; flex-shrink: 0; border-right: 1px solid var(--line); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
 .settings-nav input { margin-bottom: 8px; }
+.settings-nav-items { display: flex; flex-direction: column; gap: 2px; min-height: 0; }
 .settings-nav-item { text-align: left; background: none; border: 1px solid transparent; color: var(--text); padding: 6px 8px; font: inherit; cursor: pointer; }
 .settings-nav-item:hover { border-color: var(--line); }
 .settings-nav-item.on { border-color: var(--cyan); color: var(--cyan-t); background: var(--cyan-dim); }
@@ -4690,8 +4691,11 @@ button.file-chip { cursor: pointer; font: inherit; }
   .modal-back:has(> .settings-home) { z-index: 90; }
   .settings-home { width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border: none; }
   .settings-home .modal-body { flex-direction: column; }
-  .settings-nav { width: auto; flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--line); }
-  .settings-nav input { flex-basis: 100%; }
+  .settings-nav { width: auto; flex-shrink: 0; flex-direction: column; flex-wrap: nowrap; gap: 6px; padding: 8px; overflow: visible; border-right: none; border-bottom: 1px solid var(--line); }
+  .settings-nav input { flex-basis: auto; width: 100%; margin-bottom: 0; }
+  .settings-nav-items { flex-direction: row; flex-wrap: nowrap; gap: 4px; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .settings-nav-items:not(.is-end) { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); }
+  .settings-nav-item { flex: none; white-space: nowrap; padding: 6px 10px; min-height: 44px; display: inline-flex; align-items: center; }
   .settings-row { flex-wrap: wrap; }
   .settings-row-control input:not([type="checkbox"]), .settings-row-control select { width: 100%; }
 }
