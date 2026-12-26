@@ -192,7 +192,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(p.pairIpUrl, new RegExp(`^https://${esc(MESH_IP)}:4180/pair\\?code=`));
     assert.equal(p.caHttpUrl, `http://${MESH_IP}:4180/ca.crt`);
     assert.equal(p.desktopSetupHttpUrl, `https://${MESH_IP}:4180/VibeSquad-setup.exe`);
-    assert.equal(p.androidApkHttpUrl, `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.equal(p.androidApkHttpUrl, `http://${MESH_IP}:4180/VibeSquad.apk`);
 
     const authStatus = auth.getAuthStatus();
     assert.equal(authStatus.lanCertCovered, false);
@@ -230,7 +230,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.doesNotMatch(html, /Restart VibeSquad/i, "never suggest restart when Meshnet exists");
     assert.doesNotMatch(html, /certificate phones trust/i, "plain wording in modal banner");
     assert.doesNotMatch(html, /href="https?:\/\/192\.0\.2\.20/);
-    assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
     assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad-setup\\.exe"`));
     assert.match(html, /Meshnet only right now/);
     assert.doesNotMatch(html, /auto-discovers Home (?:LAN|Wi-Fi) first/);
@@ -260,7 +260,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.doesNotMatch(resolved.activeQrSvg, /bad-lan|bad-ip/);
     assert.equal(resolved.caUrl, `http://${MESH_IP}:4180/ca.crt`);
     assert.equal(resolved.setupUrl, `https://${MESH_IP}:4180/VibeSquad-setup.exe`);
-    assert.equal(resolved.apkUrl, `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.equal(resolved.apkUrl, `http://${MESH_IP}:4180/VibeSquad.apk`);
 
     // phonePairLinkAndQr never falls back to LAN when lanCertCovered === false.
     assert.deepEqual(
@@ -303,12 +303,12 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanHttpsUrl, `https://${LAN_OLD}:4180`);
     assert.equal(p.lanCaUrl, `http://${LAN_OLD}:4180/ca.crt`);
     assert.equal(p.lanDesktopInstallerUrl, `https://${LAN_OLD}:4180/VibeSquad-setup.exe`);
-    assert.equal(p.lanAndroidApkUrl, `https://${LAN_OLD}:4180/VibeSquad.apk`);
+    assert.equal(p.lanAndroidApkUrl, `http://${LAN_OLD}:4180/VibeSquad.apk`);
 
     const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
-    assert.match(html, new RegExp(`href="https://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
     assert.match(html, /Found automatically on your network/);
     assert.match(html, /auto-discovers Home Wi-Fi first/);
   });
@@ -328,7 +328,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const html = renderModal({ ...p, androidApkAvailable: true });
     assert.doesNotMatch(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
-    assert.match(html, new RegExp(`href="https://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
+    assert.match(html, new RegExp(`href="http://${esc(LAN_OLD)}:4180/VibeSquad\\.apk"`));
   });
 
   test("4. No Meshnet AND served leaf doesn't cover LAN IP: 503 from pair/start, no dead QR or LAN links", async () => {

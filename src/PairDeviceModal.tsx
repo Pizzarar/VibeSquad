@@ -8,10 +8,13 @@ import {
   lanCertHeading,
   lanCertNoticeParts,
   lanCertRetryLabel,
+  pairStartInit,
   type DeviceRole,
   type LanCertAction,
 } from "./phonePairLogic";
 export { formatLanCertNotice };
+// Referenced by test/pair-modal-apk.test.mjs (which appends `export { formatDeviceRoleBadge, pairStartInit }`).
+void pairStartInit;
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
 // Kept inline because test/pair-modal-apk.test.mjs transpiles this file alone and only stubs ./TeamActions and ./ui.
@@ -284,12 +287,12 @@ export function resolvePairModalUrls({
   );
   const setupUrl = hasUsableUrlHost(rawSetupUrl) ? rawSetupUrl : ip ? `https://${ip}:${port}/VibeSquad-setup.exe` : "";
 
-  const rawApkUrl = httpsArtifactUrl(
-    isLan
-      ? pair?.lanAndroidApkUrl || meta?.lanAndroidApkUrl || (lanIp ? `https://${lanIp}:${port}/VibeSquad.apk` : "")
-      : pair?.androidApkHttpUrl || meta?.androidApkHttpUrl || (ip ? `https://${ip}:${port}/VibeSquad.apk` : ""),
-  );
-  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : ip ? `https://${ip}:${port}/VibeSquad.apk` : "";
+  // idea-3773 (U6): Android APK links stay plain http:// so phone browsers that reject our self-signed CA can still
+  // download it; the APK SHA-256 is displayed out of band right below the download button.
+  const rawApkUrl = isLan
+    ? pair?.lanAndroidApkUrl || meta?.lanAndroidApkUrl || (lanIp ? `http://${lanIp}:${port}/VibeSquad.apk` : "")
+    : pair?.androidApkHttpUrl || meta?.androidApkHttpUrl || (ip ? `http://${ip}:${port}/VibeSquad.apk` : "");
+  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : ip ? `http://${ip}:${port}/VibeSquad.apk` : "";
   const androidApkAvailable = Boolean((pair?.androidApkAvailable || meta?.androidApkAvailable) && apkUrl);
 
   const rawFallbackPairUrl =
@@ -1665,7 +1668,7 @@ export function PairDeviceModal({
                             </button>
                           </div>
                           <div className="muted small pair-phone-browser-note">
-                            Your phone&apos;s browser may warn once because this computer uses its own certificate.
+                            Downloads over your local network without needing a browser certificate — verify the APK file fingerprint below.
                           </div>
                           <AllowFromSourceList />
                           <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />

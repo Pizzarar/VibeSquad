@@ -68,7 +68,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
   test("idea-69: with both a Meshnet IP and a LAN IP the dialog defaults to Meshnet by IP (APK, pair link and QR)", () => {
     const html = renderModal(basePair());
     assert.match(html, /data-testid="download-android-apk"/);
-    assert.match(html, /href="https:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
+    assert.match(html, /href="http:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>NordVPN Meshnet<\/b>/);
     assert.match(html, /https:\/\/100\.64\.0\.10:4180\/pair\?code=123456/, "pair link is the Meshnet IP URL (pairIpUrl)");
     assert.match(html, /id='ip-qr'/, "QR is the Meshnet IP QR (qrSvgIp)");
@@ -87,7 +87,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
   test("idea-69: Home LAN is the default only when there is no Meshnet IP", () => {
     const html = renderModal(basePair({ meshnetIp: "", meshnetHost: "", pairUrl: "https://192.0.2.10:4180/pair?code=123456", pairIpUrl: "https://192.0.2.10:4180/pair?code=123456" }));
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
-    assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
+    assert.match(html, /href="http:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /id='lan-qr'/);
   });
 
@@ -98,7 +98,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?Owner \(full access\)/);
     assert.match(html, /id='lan-qr'/);
     assert.match(html, /data-testid="download-android-apk"/);
-    assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
+    assert.match(html, /href="http:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /download="VibeSquad\.apk"/);
     assert.match(html, /⬇ Download VibeSquad\.apk \(Android\)/);
     assert.match(html, /The VibeSquad app needs no security certificate/);
@@ -117,7 +117,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
   test("renders Meshnet APK URL when lanIp is absent and androidApkAvailable=true", () => {
     const html = renderModal(basePair({ lanIp: null, lanPairUrl: null, lanAndroidApkUrl: null }));
     assert.match(html, /data-testid="download-android-apk"/);
-    assert.match(html, /href="https:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
+    assert.match(html, /href="http:\/\/100\.64\.0\.10:4180\/VibeSquad\.apk"/);
   });
 
   test("folds the full CA SHA-256 fingerprint by default, showing Show full security code and Show full fingerprint", () => {
@@ -204,20 +204,20 @@ describe("PairDeviceModal rendered APK download & gating", () => {
 });
 
 describe("resolvePairModalUrls — LAN & Meshnet APK URLs and availability", () => {
-  test("selects lanAndroidApkUrl in Home LAN mode and androidApkHttpUrl in Meshnet mode (an old server's http:// is upgraded to https, idea-384)", () => {
+  test("selects lanAndroidApkUrl in Home LAN mode and androidApkHttpUrl in Meshnet mode (plain http for APK, idea-3773)", () => {
     const sample = basePair();
     const lan = resolvePairModalUrls({ pair: sample, meta: null, networkMode: "lan", useIpMode: false });
     assert.equal(lan.isLan, true);
     assert.equal(lan.androidApkAvailable, true);
-    assert.equal(lan.apkUrl, "https://192.0.2.10:4180/VibeSquad.apk");
+    assert.equal(lan.apkUrl, "http://192.0.2.10:4180/VibeSquad.apk");
 
     const mesh = resolvePairModalUrls({ pair: sample, meta: null, networkMode: "meshnet", useIpMode: false });
     assert.equal(mesh.isLan, false);
     assert.equal(mesh.androidApkAvailable, true);
-    assert.equal(mesh.apkUrl, "https://100.64.0.10:4180/VibeSquad.apk");
+    assert.equal(mesh.apkUrl, "http://100.64.0.10:4180/VibeSquad.apk");
   });
 
-  test("falls back to synthesized https://<ip>:<port>/VibeSquad.apk and meta fields when pair is loading", () => {
+  test("falls back to synthesized http://<ip>:<port>/VibeSquad.apk and meta fields when pair is loading", () => {
     const fromMetaLan = resolvePairModalUrls({
       pair: null,
       meta: { lanIp: "192.0.2.20", meshnetIp: "100.64.0.20", port: 4180, androidApkAvailable: true },
@@ -225,7 +225,7 @@ describe("resolvePairModalUrls — LAN & Meshnet APK URLs and availability", () 
       useIpMode: false,
     });
     assert.equal(fromMetaLan.androidApkAvailable, true);
-    assert.equal(fromMetaLan.apkUrl, "https://192.0.2.20:4180/VibeSquad.apk");
+    assert.equal(fromMetaLan.apkUrl, "http://192.0.2.20:4180/VibeSquad.apk");
 
     const fromMetaMesh = resolvePairModalUrls({
       pair: null,
@@ -234,7 +234,7 @@ describe("resolvePairModalUrls — LAN & Meshnet APK URLs and availability", () 
       useIpMode: false,
     });
     assert.equal(fromMetaMesh.androidApkAvailable, false);
-    assert.equal(fromMetaMesh.apkUrl, "https://100.64.0.20:4180/VibeSquad.apk");
+    assert.equal(fromMetaMesh.apkUrl, "http://100.64.0.20:4180/VibeSquad.apk");
   });
 });
 
@@ -319,34 +319,34 @@ describe("resolvePairModalUrls — empty meshnetHost QR & URL fallback", () => {
   });
 });
 
-describe("idea-384: rendered dialog links installer/APK over https only and shows each SHA-256", () => {
-  test("LAN path: no http:// installer/APK href or text; installer + APK SHA-256 rows in the CA-fingerprint pattern", () => {
+describe("idea-384 + idea-3773: desktop installer over https only, Android APK over plain http with SHA-256", () => {
+  test("LAN path: installer is https, APK is plain http, and both show SHA-256 rows", () => {
     const html = renderModal(
       basePair({
         lanDesktopInstallerUrl: "https://192.0.2.10:4180/VibeSquad-setup.exe",
-        lanAndroidApkUrl: "https://192.0.2.10:4180/VibeSquad.apk",
+        lanAndroidApkUrl: "http://192.0.2.10:4180/VibeSquad.apk",
         desktopInstallerSha256: { full: "AB".repeat(32), short: "AB".repeat(8) },
         androidApkSha256: { full: "CD".repeat(32), short: "CD".repeat(8) },
       }),
       undefined,
       "lan",
     );
-    assert.doesNotMatch(html, /http:\/\/[^"<\s]*(VibeSquad-setup\.exe|VibeSquad\.apk)/i);
+    assert.doesNotMatch(html, /http:\/\/[^"<\s]*VibeSquad-setup\.exe/i);
     assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad-setup\.exe"/);
-    assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
+    assert.match(html, /href="http:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /data-testid="desktop-installer-sha256"[^>]*>.*?ABABABABABABABAB/s);
     assert.match(html, /data-testid="android-apk-sha256"[^>]*>.*?CDCDCDCDCDCDCDCD/s);
     assert.doesNotMatch(html, /Direct HTTP link/);
   });
 
-  test("an old server's http:// links (and the synthesized fallbacks) still render as https", () => {
+  test("an old server's http:// desktop installer link still upgrades to https, while APK stays plain http", () => {
     const html = renderModal(basePair({ lanDesktopInstallerUrl: "http://192.0.2.10:4180/VibeSquad-setup.exe" }));
-    assert.doesNotMatch(html, /http:\/\/[^"<\s]*(VibeSquad-setup\.exe|VibeSquad\.apk)/i);
+    assert.doesNotMatch(html, /http:\/\/[^"<\s]*VibeSquad-setup\.exe/i);
     assert.match(html, /data-testid="desktop-installer-sha256"[^>]*>.*?not available yet/s);
     for (const networkMode of ["lan", "meshnet"]) {
       const u = resolvePairModalUrls({ pair: null, meta: { lanIp: "192.0.2.20", meshnetIp: "100.64.0.20", port: 4180, androidApkAvailable: true }, networkMode, useIpMode: false });
       assert.match(u.setupUrl, /^https:\/\//, networkMode);
-      assert.match(u.apkUrl, /^https:\/\//, networkMode);
+      assert.match(u.apkUrl, /^http:\/\//, networkMode);
     }
   });
 });
