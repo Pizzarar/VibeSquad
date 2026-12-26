@@ -6,6 +6,29 @@
 // No imports and type-erasable syntax only, so node tests import it directly.
 
 export const RESUME_BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
+/** Consecutive failed terminal subscribes before printing a visible reconnecting notice (~7.5 s with RESUME_BACKOFF_MS). */
+export const TERMINAL_RETRY_NOTICE_AFTER = 5;
+/** Consecutive HTTP 401 subscribes before a stream stops retrying (~1.5 min with RESUME_BACKOFF_MS). */
+export const TERMINAL_AUTH_MAX_FAILURES = 12;
+
+/** Notice printed once per outage after repeated failed terminal re-subscribes. */
+export const terminalRetryNotice = (status: number | null): string =>
+  status == null
+    ? "\r\n[connection lost — retrying…]\r\n"
+    : status === 401
+      ? "\r\n[connection refused (HTTP 401: sign in or re-pair) — retrying…]\r\n"
+      : `\r\n[connection refused (HTTP ${status}) — retrying…]\r\n`;
+
+/** Notice printed once a terminal stream stops retrying (e.g. repeated HTTP 401 refusals). */
+export const terminalGiveUpNotice = (status: number | null): string =>
+  status === 401
+    ? "\r\n[connection stopped after repeated HTTP 401 refusals: sign in or re-pair, then reopen this terminal.]\r\n"
+    : status == null
+      ? "\r\n[connection stopped after repeated drops. Reopen this terminal to try again.]\r\n"
+      : `\r\n[connection stopped after repeated refusals (HTTP ${status}). Reopen this terminal to try again.]\r\n`;
+
+/** Notice printed when a terminal stream delivers data or a ping again after `terminalRetryNotice`. */
+export const TERMINAL_RECONNECTED_NOTICE = "\r\n[reconnected]\r\n";
 
 export type TerminalStreamHandlers = {
   onData: (d: string) => void;
@@ -21,7 +44,11 @@ export type TerminalStreamHandlers = {
    * when the server answered (403 over the relay can be its per-session stream cap, idea-2384), null for a network drop.
    */
   onRetry?: (status: number | null, ms: number) => void;
-  /** `maxFailures` subscribes in a row failed to open: no more retries. `status` is the last answer (null: no answer). */
+  /** Fired once per outage after `retryNoticeAfter` consecutive failed subscribes (never on a brief single drop). */
+  onRetryNotice?: (status: number | null) => void;
+  /** Fired once when a stream becomes healthy again (data, event or ping) after `onRetryNotice` fired. */
+  onRetryRecovered?: () => void;
+  /** `maxFailures` subscribes in a row (or `authMaxFailures` HTTP 401s in a row) failed: no more retries. */
   onGiveUp?: (status: number | null) => void;
 };
 
@@ -30,8 +57,12 @@ export type TerminalStreamDeps = {
   /** Waits ms, resolving early when signal aborts. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   backoffMs?: number[];
-  /** Subscribes in a row that may fail to open before giving up (onGiveUp). Default: never give up (terminals). */
+  /** Subscribes in a row that may fail to open before giving up (onGiveUp). Default: never give up on drops/5xx/403 (terminals). */
   maxFailures?: number;
+  /** Consecutive failed subscribes before firing onRetryNotice once per outage. Default: TERMINAL_RETRY_NOTICE_AFTER. */
+  retryNoticeAfter?: number;
+  /** Consecutive HTTP 401 refusals before giving up (onGiveUp). Default: TERMINAL_AUTH_MAX_FAILURES. */
+  authMaxFailures?: number;
 };
 
 const abortableSleep = (ms: number, signal: AbortSignal) =>
@@ -58,6 +89,8 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
   const sleep = deps.sleep ?? abortableSleep;
   const backoff = deps.backoffMs ?? RESUME_BACKOFF_MS;
   const maxFailures = deps.maxFailures ?? Infinity;
+  const retryNoticeAfter = Math.max(1, deps.retryNoticeAfter ?? TERMINAL_RETRY_NOTICE_AFTER);
+  const authMaxFailures = deps.authMaxFailures ?? TERMINAL_AUTH_MAX_FAILURES;
   const ctl = new AbortController();
   const live = () => !ctl.signal.aborted;
   let cursor: number | null = null;
@@ -102,9 +135,16 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
   void (async () => {
     let attempt = 0;
     let failures = 0; // subscribes in a row that did not open, or opened and closed before sending a byte
+    let authFailures = 0; // subscribes in a row refused with HTTP 401
+    let notified = false; // true once onRetryNotice fired for this outage; reset only when healthy()
     // Healthy = the stream delivered its first chunk (data, an event or a ping). Only that resets the backoff and the
     // give-up count: a server that opens and closes with nothing in between must not drive a 0.5 s resubscribe loop.
-    const healthy = () => { attempt = 0; failures = 0; };
+    const healthy = () => {
+      attempt = 0;
+      failures = 0;
+      authFailures = 0;
+      if (notified) { notified = false; h.onRetryRecovered?.(); }
+    };
     while (live()) {
       let res: Response | null = null;
       try { res = await fetchImpl(terminalStreamUrl(baseUrl, cursor), { signal: ctl.signal, headers: STREAM_ACCEPT }); } catch { res = null; }
@@ -117,13 +157,22 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
         let gotBytes = false;
         try { if (await readEvents(res.body, () => { gotBytes = true; healthy(); })) return; } catch { /* dropped mid-read */ }
         // Opened then closed without a byte: a failure for the backoff. It also counts toward maxFailures (log panes give
-        // up after LOG_STREAM_MAX_FAILURES such loops; terminals keep maxFailures=Infinity and never give up).
-        if (!gotBytes && ++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
+        // up after LOG_STREAM_MAX_FAILURES such loops; terminals keep maxFailures=Infinity and never give up on drops/5xx/403).
+        if (!gotBytes) {
+          authFailures = 0;
+          if (++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
+        }
       } else {
         res?.body?.cancel().catch(() => {});
-        if (++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
+        if (status === 401) authFailures++; else authFailures = 0;
+        if (++failures >= maxFailures || authFailures >= authMaxFailures) { if (live()) h.onGiveUp?.(status); return; }
       }
       if (!live()) return;
+      if (failures >= retryNoticeAfter && !notified) {
+        notified = true;
+        h.onRetryNotice?.(status);
+        if (!live()) return;
+      }
       const ms = backoff[Math.min(attempt, backoff.length - 1)];
       h.onRetry?.(status, ms);
       await sleep(ms, ctl.signal);

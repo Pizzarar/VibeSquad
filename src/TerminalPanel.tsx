@@ -9,6 +9,7 @@ import { captureFileName, captureText } from "./fileOps";
 import {
   vsCreateTerminal, vsKillTerminal, vsListTerminals, vsTerminalInput, vsTerminalOutput, vsTerminalRename, vsTerminalResize, vsTerminalStream,
 } from "./vsShells";
+import { TERMINAL_RECONNECTED_NOTICE, terminalGiveUpNotice, terminalRetryNotice } from "./terminalStream";
 import {
   detectPortsInText,
   dismissWorkspacePort,
@@ -126,12 +127,15 @@ export function TerminalPanel({ agent }: { agent: PaseoAgent }) {
     }
   }, []);
 
-  /** Streams a terminal into its pane. A dropped stream resumes quietly; the lost notice only shows once the shell is gone. */
+  /** Streams a terminal into its pane. Brief drops resume quietly; sustained failures print a notice; 404 shows lost. */
   const streamTerminal = useCallback((id: string) => vsTerminalStream(id, {
     onData: (d) => writeToTerm(id, d),
     onExit: (code, reason) => writeToTerm(id, exitNotice(code, reason)),
     onGone: () => writeToTerm(id, LOST_NOTICE),
     onGap: () => writeToTerm(id, RESUME_GAP_NOTICE),
+    onRetryNotice: (status) => writeToTerm(id, terminalRetryNotice(status)),
+    onRetryRecovered: () => writeToTerm(id, TERMINAL_RECONNECTED_NOTICE),
+    onGiveUp: (status) => writeToTerm(id, terminalGiveUpNotice(status)),
   }), [writeToTerm]);
 
   const mountXterm = useCallback((terminalId: string, el: HTMLDivElement) => {
