@@ -6531,7 +6531,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   }
   const savings = buildSavings(windowUnits, totalsFinal, lanes, agents, rows, { dated, unknownMergeDate, coverage: ledgerCoverage });
   yield;
-  const cohorts = buildCohorts(merged, ledgerCoverage);
+  const cohortsCoverage = dated ? assessLedgerCoverage(ledger, { merged }) : ledgerCoverage; // idea-3531 L4: cohorts span all history
+  const cohorts = buildCohorts(merged, cohortsCoverage);
   const burstCohorts = buildBurstCohorts(merged);
   yield;
   const floor = buildFloor(merged, agents, totalsFinal);

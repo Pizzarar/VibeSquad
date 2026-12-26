@@ -439,3 +439,32 @@ test("idea-2645: syncUsageLedger recovers incomplete unit LOC on later complete 
   assert.equal(zEff.find((r) => r.kind === "day").locIncompleteUnits, undefined);
   assert.equal(syncUsageLedger(homeZero, zSnap, now), 0);
 });
+
+test("idea-3531 L4: buildCohorts holds comparison when a gap overlaps the cohort span outside [since, until]", () => {
+  const home = tmp("cohort-out-of-window");
+  const units = [
+    ...mkDayUnits("2026-12-13", 10, 2000, 0),
+    ...mkDayUnits("2026-12-16", 10, 2000, 0),
+  ];
+  writeLedger(home, [
+    ...units,
+    mkDay("2026-12-13", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { coverageGap: true } }),
+    mkDay("2026-12-16", { unitsMerged: 10, locChanged: 2000, costUsd: 50 }),
+  ]);
+  const sha = "a".repeat(40);
+  const p1 = "b".repeat(40);
+  const p2 = "c".repeat(40);
+  const ct = Math.floor(Date.parse("2026-12-16T23:00:00Z") / 1000);
+  const oneGit = (args) => {
+    if (args[0] === "rev-parse") return sha;
+    if (args.includes("--numstat")) return `${sha}\n50\t10\ta.mjs\n`;
+    return `${sha}\u001f${p1} ${p2}\u001f${ct}\u001fMerge branch 'unit-extra' (@usage)\n`;
+  };
+  clearUsageCache();
+  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's coverageGap).
+  const u = getUsage({ home, since: "2026-12-16", until: "2026-12-16", now: () => Date.parse("2026-12-17T12:00:00Z"), git: oneGit });
+  assert.equal(u.ledgerCoverage.hasUnitGap, false, "scoped ledgerCoverage stays clean for Dec 16");
+  assert.equal(u.cohorts.comparisonHeld, true, "cohort comparison must hold on out-of-window Dec 13 gap");
+  assert.deepEqual(u.cohorts.gapDays, ["2026-12-13"]);
+  for (const v of Object.values(u.cohorts.delta)) assert.equal(v, null);
+});
