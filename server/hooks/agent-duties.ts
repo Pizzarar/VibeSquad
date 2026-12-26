@@ -1630,12 +1630,89 @@ export function formatInlineDigest(
   }
   if (!opts?.includeFindings || !reviewer) return safeHeader;
   const maxChars = opts.maxChars ?? REVIEW_FINDINGS_MAX;
-  const source = opts.finalMessage ? opts.finalMessage : last;
-  const findings = extractReviewFindings(source);
+  const primaryFindings = opts.finalMessage ? extractReviewFindings(opts.finalMessage) : [];
+  const findings = primaryFindings.length ? primaryFindings : extractReviewFindings(last);
   if (!findings.length) return safeHeader;
   const room = maxChars - safeHeader.length - 1; // "\n"
   const block = formatFindingsWithinBudget(findings, room);
   return block ? `${safeHeader}\n${block}` : safeHeader;
+}
+
+/** Deterministic inbox requestId for one review's PASS-with-Mediums card (<= 80 chars, idempotent per reviewer + range). */
+export function reviewMediumCardRequestId(reviewerId: string, rangeKey: string): string {
+  const rev = String(reviewerId ?? "").trim() || "rev";
+  const key = String(rangeKey ?? "").trim().toLowerCase() || "unknown";
+  const digest = createHash("sha256").update(`${rev}\0${key}`).digest("hex").slice(0, 16);
+  const safeRev = rev.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 24) || "rev";
+  return `review-med:${safeRev}:${digest}`;
+}
+
+export interface ReviewMediumsCardSpec {
+  requestId: string;
+  title: string;
+  text: string;
+  meta: {
+    branch: string;
+    tip: string;
+    base?: string;
+    reviewerId: string;
+    mediumCount: number;
+    verdict: string;
+  };
+}
+
+/**
+ * Build the single follow-up inbox card for a PASS review with one or more Mediums.
+ * Reuses `entryVerdict` (never writes a second verdict reader). Returns null for FAIL,
+ * lows-only, or clean PASS reviews.
+ */
+export function buildReviewMediumsCard(input: {
+  verdict: LogEntry["verdict"] | null | undefined;
+  workerText: string;
+  workerLabels?: Labels;
+  reviewerId: string;
+}): ReviewMediumsCardSpec | null {
+  if (!input.verdict) return null;
+  const parsed = entryVerdict({ type: "done", verdict: input.verdict });
+  if (!parsed || parsed.verdict !== "PASS") return null;
+  const mediumCount = parsed.v.medium ?? 0;
+  if (mediumCount <= 0) return null;
+  const reviewerId = String(input.reviewerId || parsed.reviewer || "").trim();
+  const tip = String(parsed.hash || input.workerLabels?.["vs.review-tip"] || "").trim() || "unknown";
+  const base = String(parsed.v.base || input.workerLabels?.["vs.review-base"] || "").trim().toLowerCase();
+  const branch = String(
+    parsed.branch || input.workerLabels?.["vs.review-branch"] || input.workerLabels?.branch || input.workerLabels?.unit || "",
+  ).trim() || "unknown";
+  const rangeKey = base ? `${base}..${tip.toLowerCase()}` : tip.toLowerCase();
+  const rangeDisplay = base ? `${base.slice(0, 12)}..${tip.slice(0, 12)}` : tip;
+  const mediums = extractReviewFindings(input.workerText).filter((f) => f.severity === "M");
+  const requestId = reviewMediumCardRequestId(reviewerId, rangeKey);
+  const title = `Review mediums on ${branch}: ${mediumCount}M (${reviewerId})`.slice(0, 120);
+  const lines = [
+    `PASS with ${mediumCount} Medium${mediumCount === 1 ? "" : "s"} — follow-up card`,
+    `Branch: ${branch}`,
+    `Tip: ${tip}${base ? ` (range ${rangeDisplay})` : ""}`,
+    `Reviewer: ${reviewerId}`,
+    `Verdict: ${parsed.line}`,
+    "",
+    "Mediums:",
+    ...(mediums.length
+      ? mediums.map((m) => m.text)
+      : [`- ${mediumCount} Medium finding${mediumCount === 1 ? "" : "s"} reported; run \`vs status ${reviewerId}\` for details.`]),
+  ];
+  return {
+    requestId,
+    title,
+    text: lines.join("\n"),
+    meta: {
+      branch,
+      tip,
+      ...(base ? { base } : {}),
+      reviewerId,
+      mediumCount,
+      verdict: parsed.line,
+    },
+  };
 }
 
 function inlineDigestText(
@@ -1668,8 +1745,10 @@ function inlineDigestText(
       if (stamped.length > INLINE_DIGEST_MAX) {
         return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
       }
-      if (opts?.includeFindings && extractReviewFindings(opts.finalMessage ? opts.finalMessage : raw).length) {
-        return stamped;
+      if (opts?.includeFindings) {
+        const hasFindings = (opts.finalMessage ? extractReviewFindings(opts.finalMessage).length : 0) > 0
+          || extractReviewFindings(raw).length > 0;
+        if (hasFindings) return stamped;
       }
       const verdictTrimmed = verdictLine.trim();
       const extra = displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
@@ -3410,6 +3489,62 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       } catch (err) {
         if (reviewOverride && !reviewOverride.cause) throw err; // never dispatch an unaudited exception
         log(`profile metric write failed: ${err}`);
+      }
+    };
+
+    const queueReviewMediumsCard = async (args: {
+      teamId: string;
+      lane: string;
+      workerId: string;
+      workerLabels?: Labels;
+      verdict: LogEntry["verdict"] | null | undefined;
+      workerText: string;
+    }): Promise<{ ok: boolean; skipped?: boolean; replayed?: boolean; error?: string }> => {
+      const spec = buildReviewMediumsCard({
+        verdict: args.verdict,
+        workerText: args.workerText,
+        workerLabels: args.workerLabels,
+        reviewerId: args.workerId,
+      });
+      if (!spec) return { ok: true, skipped: true };
+      try {
+        const add = deps.queueInboxCard
+          ?? ((body: any, scope: any) => addInboxCardsAsync({ ...body, baseHome: baseDir() }, REPO_ROOT, scope));
+        const res = await add(
+          {
+            ideas: [spec.text],
+            requestId: spec.requestId,
+            teamId: args.teamId,
+            laneId: args.lane,
+            source: "review-mediums",
+          },
+          {
+            teamId: args.teamId,
+            laneId: args.lane,
+            source: "review-mediums",
+            title: spec.title,
+            exactTitle: spec.title,
+            preserveText: true,
+            skipRelated: true,
+            meta: { reviewMediums: spec.meta },
+          },
+        );
+        return { ok: true, replayed: Boolean(res?.replayed) };
+      } catch (err) {
+        const errMsg = String((err as any)?.message ?? err).slice(0, 160);
+        log(`review mediums inbox card failed for ${args.workerId} (${spec.meta.branch}): ${errMsg}`);
+        try {
+          appendLog(args.teamId, {
+            agent: "plugin",
+            lane: args.lane,
+            type: "blocker",
+            text: `FAIL: failed to file review mediums inbox card for ${spec.meta.branch} (${args.workerId}): ${errMsg}`,
+            refs: [args.workerId],
+          });
+        } catch (logErr) {
+          log(`review mediums failure blocker log failed for ${args.workerId}: ${logErr}`);
+        }
+        return { ok: false, error: errMsg };
       }
     };
 
@@ -6844,6 +6979,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const isRev = isReviewerAgent(workerDesc);
       const text = formatInlineDigest(entry.rawLast, workerDesc, isRev ? { includeFindings: true } : undefined);
       if (!text) return;
+      const verdict = isRev ? attestedVerdict({ worker: workerDesc, workerText: entry.rawLast }) : null;
       const teamId = teamIdOf(entry.where.team, currentTeams());
       try {
         appendLog(teamId, {
@@ -6852,7 +6988,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           type: "done",
           text,
           refs: [entry.deadId],
+          ...(verdict ? { verdict } : {}),
         }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+        if (verdict) {
+          void queueReviewMediumsCard({
+            teamId,
+            lane: entry.where.lane,
+            workerId: entry.deadId,
+            workerLabels: entry.labels,
+            verdict,
+            workerText: entry.rawLast,
+          });
+        }
         if (tid) persistDigestedTurn(entry.deadId, tid);
       } catch (e) {
         log(`context-resume fallback digest failed for ${entry.deadId}: ${e}`);
@@ -7844,12 +7991,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           log(`inline digest skipped for ${workerId}${tid ? ` turn ${tid}` : ""}: ${reason}`);
           return;
         }
+        if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
+        const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
+        if (verdict) {
+          await queueReviewMediumsCard({
+            teamId,
+            lane,
+            workerId,
+            workerLabels: labels,
+            verdict,
+            workerText: parts?.final ? parts.final : last,
+          });
+        }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
         if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
         // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
         appendLog(teamId, {
           agent: workerId,
           lane,
@@ -10279,6 +10437,16 @@ ${detail}` : text, refs: [d.setId] };
                     ...completedField,
                   };
                   appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+                  if (inspected.verdict) {
+                    await queueReviewMediumsCard({
+                      teamId,
+                      lane: where.lane,
+                      workerId: a.id,
+                      workerLabels: a.labels,
+                      verdict: inspected.verdict,
+                      workerText: inspected.raw,
+                    });
+                  }
                   logIndex.get(where.team)?.set(a.id, entry);
                   if (!deps.startWatcher) queueWake(teamId, entry);
                   keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
@@ -10303,6 +10471,16 @@ ${detail}` : text, refs: [d.setId] };
                   silent: true,
                 };
                 appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+                if (inspected.verdict) {
+                  await queueReviewMediumsCard({
+                    teamId,
+                    lane: where.lane,
+                    workerId: a.id,
+                    workerLabels: a.labels,
+                    verdict: inspected.verdict,
+                    workerText: inspected.raw,
+                  });
+                }
                 logIndex.get(where.team)?.set(a.id, entry);
                 done = entry;
                 at = completedAt;
