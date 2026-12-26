@@ -181,3 +181,25 @@ test("return digest tracks environment caps without a saved cap", async t => {
     assert.equal(status.stoppedAtBudget, false);
   }
 });
+
+test("portfolio return digest survives a damaged inbox.json with visible warning instead of silent zero", async t => {
+  const { home, file } = await directionServer(t);
+  writeFileSync(file, JSON.stringify({ teams: [team], folders: [] }));
+  const options = { homeDir: home };
+  const version = await registerVersion({ project: "studio", kind: "ref", commit: "deadbeef", label: "Preview build" }, options);
+  await registerEvidence({ project: "studio", versionId: version.versionId, kind: "playable", uri: "https://example.org/build" }, options);
+  writeFileSync(join(home, "inbox.json"), "{damaged", "utf8");
+
+  const digest = await buildReturnDigest({
+    portfolio: true,
+    rootDir: home,
+    homeDir: home,
+    backend: { listAgents: async () => [] },
+  });
+  assert.match(String(digest.inboxWarning ?? ""), /could not be read/i);
+  assert.equal(digest.projects.length, 1);
+  const item = digest.projects[0].playable.find(p => p.versionId === version.versionId);
+  assert.ok(item, "playable version is still included in digest");
+  assert.equal(item.noteCount, null, "must not report a silent zero when inbox cannot be read");
+  assert.equal(item.noteCountUnavailable, true);
+});

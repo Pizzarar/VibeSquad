@@ -30,17 +30,23 @@ function webUrl(value) {
 }
 
 function playtestNoteCounts(homeDir) {
-  const counts = new Map();
-  for (const card of readInboxCards(homeDir)) {
-    const versionId = card.telemetry?.versionId;
-    if (card.intent !== "note" || !versionId || !card.teamId || !(isTesterCard(card) || isOwnerPlaytestCard(card))) continue;
-    const key = JSON.stringify([card.teamId.toLowerCase(), versionId]);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+  try {
+    const counts = new Map();
+    for (const card of readInboxCards(homeDir)) {
+      const versionId = card.telemetry?.versionId;
+      if (card.intent !== "note" || !versionId || !card.teamId || !(isTesterCard(card) || isOwnerPlaytestCard(card))) continue;
+      const key = JSON.stringify([card.teamId.toLowerCase(), versionId]);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return { counts, error: null };
+  } catch (err) {
+    const msg = `inbox.json could not be read; playtest note counts are unavailable (${err?.message ?? err})`;
+    console.warn(`[vibesquad] return digest: ${msg}`);
+    return { counts: null, error: msg };
   }
-  return counts;
 }
 
-async function playableResults(team, since, options, teams, noteCounts) {
+async function playableResults(team, since, options, teams, noteCounts, portfolio = false) {
   const project = team.id;
   const versions = listVersions(project, options).filter(version => timeOf(version.createdAt) > since);
   if (versions.length) {
@@ -58,7 +64,9 @@ async function playableResults(team, since, options, teams, noteCounts) {
       return {
         kind: "version", versionId: version.versionId, label: version.meta?.title || version.label || version.versionId,
         status: version.status, createdAt: version.createdAt,
-        ...(noteCounts && { noteCount: noteCounts.get(JSON.stringify([project.toLowerCase(), version.versionId])) ?? 0 }),
+        ...(portfolio && (noteCounts
+          ? { noteCount: noteCounts.get(JSON.stringify([project.toLowerCase(), version.versionId])) ?? 0 }
+          : { noteCount: null, noteCountUnavailable: true })),
         ...(preview && { branch: version.branch, commit: version.commit, fixes: fixedCards(project, version.commit, preview.repoRoot, { home: options.homeDir }) }),
         href: version.status === "ready" ? webUrl(version.meta?.playtestUrl) ?? webUrl(preview?.url) ??
           records.filter(record => record.kind === "playable" && record.status === "active")
@@ -70,7 +78,7 @@ async function playableResults(team, since, options, teams, noteCounts) {
         rejectHistory: verdicts.filter(judgment => judgment.kind === "reject"),
       };
     });
-    if (!noteCounts || results.some(item => item.href)) return results;
+    if (!portfolio || results.some(item => item.href)) return results;
   }
 
   const links = [];
@@ -146,7 +154,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
   const options = { rootDir, homeDir };
   const scheduler = readSchedulerState(options);
   const registry = loadRegistry(config);
-  const noteCounts = portfolio ? playtestNoteCounts(homeDir) : null;
+  const { counts: noteCounts, error: inboxWarning } = portfolio ? playtestNoteCounts(homeDir) : { counts: null, error: null };
   let agents = [];
   try {
     agents = await backend.listAgents();
@@ -160,7 +168,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
     const key = id.toLowerCase();
     const [entries, playable] = await Promise.all([
       readSquadLog(join(homeDir || vibesquadHome(), "teams", id, "log.jsonl"), cutoff),
-      playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts),
+      playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts, portfolio),
     ]);
     const direction = directionOf(team);
     const pause = projectPause(scheduler, registry, id);
@@ -192,7 +200,9 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
   }));
   return {
     since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(),
-    studioBudget: studioBudgetLabel(scheduler, { env }), registryFault: registryFaultCard(registry), projects: cards,
+    studioBudget: studioBudgetLabel(scheduler, { env }), registryFault: registryFaultCard(registry),
+    ...(inboxWarning ? { inboxWarning } : {}),
+    projects: cards,
   };
 }
 
