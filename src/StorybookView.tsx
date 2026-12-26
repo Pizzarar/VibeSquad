@@ -9,7 +9,7 @@ import {
   SB_CATEGORIES, SB_CATEGORY_LABEL, NO_STORYBOOK,
   SB_CATEGORY_HELP, signalCard, buildListItems, chainToMermaid, checkLabel, characterViews, groupCharacterViews, countByCategory, entityCard, entityNavTarget, filterItems, fmtSource,
   FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, problemCount, scopeCounts, scopeItems, type FindingScope,
-  entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, toggleCategory, cleanTodo,
+  entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, describeFreshness, refDisplayLabel, snapshotUrl, toggleCategory, cleanTodo,
   speakerKeyOf,
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbStationView, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
@@ -1911,6 +1911,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [flagsHistory, setFlagsHistory] = useState<string[][]>([[]]);
   const [mockChatNote, setMockChatNote] = useState<string | null>(null);
   const [loadTry, setLoadTry] = useState(0);
+  const [selectedRef, setSelectedRef] = useState<string | null>(null);
+  const [lastKnownDefaultRef, setLastKnownDefaultRef] = useState<string | null>(null);
+  const [lastKnownAvailableRefs, setLastKnownAvailableRefs] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [checked, setChecked] = useState<string | null>(null);
   const [jump, setJump] = useState<{ key: string; focus: boolean } | null>(null);
@@ -2056,7 +2059,14 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     }
   }, []);
 
-  // One request sequence shared by the initial GET and refresh(): only the newest response may write state, and a project
+  // Reset selected ref when switching projects so a review branch name never leaks across repos.
+  useEffect(() => {
+    setSelectedRef(null);
+    setLastKnownDefaultRef(null);
+    setLastKnownAvailableRefs([]);
+  }, [projectId]);
+
+  // One request sequence shared by the initial GET, ref switches, and refresh(): only the newest response may write state, and a project
   // change (or unmount) invalidates everything in flight.
   const seq = useRef(0);
   useEffect(() => {
@@ -2065,13 +2075,43 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     setState({ kind: "loading" });
     setNotice(null);
     setChecked(null);
-    call(api(projectId))
+    call(snapshotUrl(projectId, selectedRef))
       .then((r) => { if (seq.current === my) setState(interpretLoad(r.status, r.body)); })
       .catch((e) => { if (seq.current === my) setState({ kind: "error", message: e instanceof Error ? e.message : String(e) }); });
     return () => { seq.current++; };
-  }, [projectId, initial, loadTry]);
+  }, [projectId, initial, loadTry, selectedRef]);
 
   const snap = state.kind === "ok" ? state.snap : null;
+  useEffect(() => {
+    if (snap?.defaultRef) setLastKnownDefaultRef(snap.defaultRef);
+    if (snap?.availableRefs?.length) setLastKnownAvailableRefs(snap.availableRefs);
+  }, [snap?.defaultRef, snap?.availableRefs]);
+  const defaultRef = snap?.defaultRef ?? lastKnownDefaultRef;
+  const availableRefs = useMemo(() => {
+    if (snap?.availableRefs?.length) return snap.availableRefs;
+    if (lastKnownAvailableRefs.length) return lastKnownAvailableRefs;
+    return snap?.ref ? [snap.ref] : [];
+  }, [snap?.availableRefs, snap?.ref, lastKnownAvailableRefs]);
+  const freshness = useMemo(() => (snap ? describeFreshness(snap) : null), [snap]);
+  const isLoading = state.kind === "loading";
+  const activeRefValue = isLoading
+    ? (selectedRef ?? defaultRef ?? "")
+    : (snap?.ref ?? selectedRef ?? defaultRef ?? "");
+  const isReviewRef = Boolean(freshness?.isReviewBranch);
+  const activeRefIsReview = activeRefValue.startsWith("storybook/review-");
+  const showRefSelect = availableRefs.length > 1;
+  const refSelectTitle = activeRefValue
+    ? `${activeRefValue}${activeRefIsReview ? " (read-only review copy)" : ""} — switch Storybook branch`
+    : "Switch between the game branch and a local review branch (read-only)";
+  const loadingRef = selectedRef ?? defaultRef;
+  const loadingText = loadingRef
+    ? `Loading ${refDisplayLabel(loadingRef, defaultRef)}…${loadingRef.startsWith("storybook/review-") ? " (read-only)" : ""}`
+    : "Loading Storybook…";
+  const defaultRefLabel = defaultRef ? refDisplayLabel(defaultRef, defaultRef) : "game branch";
+  const switchRef = useCallback((nextRef: string) => {
+    const target = !nextRef || (defaultRef && nextRef === defaultRef) ? null : nextRef;
+    setSelectedRef(target);
+  }, [defaultRef]);
   const changesSeq = useRef(0);
   useEffect(() => {
     changesSeq.current++;
@@ -2139,6 +2179,29 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     setFollowKey(prev => (prev && storyMap.cast.some(c => c.key === prev) ? prev : null));
   }, [storyMap]);
   const marks = useMarks(projectId, idx); // V6 owner marks
+  const syncedBranchRef = useRef<string | null>(null);
+  const syncedApplyShaRef = useRef<string | null>(null);
+  // Silently refresh snapshot metadata when a review branch first appears (so it shows in the ref selector)
+  // or when edits are applied while previewing that review branch.
+  useEffect(() => {
+    if (initial || !snap) return;
+    const branch = marks.state.branch;
+    const applySha = marks.lastApply?.committed ?? null;
+    const applyBranch = marks.lastApply?.branch ?? branch;
+    const needsBranchList = Boolean(branch && branch !== syncedBranchRef.current && !availableRefs.includes(branch));
+    const needsApplyReload = Boolean(applySha && applySha !== syncedApplyShaRef.current && snap.ref === applyBranch);
+    if (!needsBranchList && !needsApplyReload) return;
+    if (needsBranchList) syncedBranchRef.current = branch;
+    if (needsApplyReload) syncedApplyShaRef.current = applySha;
+    const my = ++seq.current;
+    call(snapshotUrl(projectId, selectedRef, defaultRef))
+      .then((r) => {
+        if (seq.current !== my) return;
+        const next = interpretLoad(r.status, r.body);
+        if (next.kind === "ok") setState(next);
+      })
+      .catch(() => { /* silent background sync */ });
+  }, [initial, projectId, snap, marks.state.branch, marks.lastApply?.committed, marks.lastApply?.branch, availableRefs, selectedRef, defaultRef]);
   const items = useMemo(() => (snap ? buildListItems(snap, (e) => marks.stateOf(e).kind) : []), [snap, marks.stateOf]);
   const problems = useMemo(() => problemCount(items), [items]);
   const pick = useCallback((t: Tab) => (s: string) => pushNav({ tab: t, sel: { [t]: s } }), [pushNav]);
@@ -2218,14 +2281,17 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     setNotice(null);
     setMockChatNote(null); // it shows in place of the notice, so an older one would hide this refresh's result
     try {
-      const r = await call(`${api(projectId)}/refresh`, { method: "POST" });
+      const refreshUrl = selectedRef
+        ? `${api(projectId)}/refresh?ref=${encodeURIComponent(selectedRef)}`
+        : `${api(projectId)}/refresh`;
+      const r = await call(refreshUrl, { method: "POST" });
       if (seq.current !== my) return;
       const out = interpretRefresh(r.status, r.body);
       if (out.error) setNotice(out.error);
       else {
         if (out.snap) setState({ kind: "ok", snap: out.snap });
         else {
-          const g = await call(api(projectId));
+          const g = await call(snapshotUrl(projectId, selectedRef, defaultRef));
           if (seq.current !== my) return;
           setState(interpretLoad(g.status, g.body));
         }
@@ -2570,8 +2636,43 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           {needsYou > 0 && onNeedsYou && (
             <button type="button" className="mock-t sb-mock-needs" data-testid="sb-needs-you" onClick={onNeedsYou}>{needsYou} need{needsYou === 1 ? "s" : ""} you</button>
           )}
+          {showRefSelect && (
+            <select
+              className="sb-ref-select sb-mock-ref-select"
+              data-testid="sb-ref-select"
+              aria-label="Storybook branch"
+              aria-busy={isLoading || undefined}
+              title={refSelectTitle}
+              value={activeRefValue}
+              onChange={(e) => switchRef(e.target.value)}
+            >
+              {availableRefs.map((r) => (
+                <option key={r} value={r} title={r}>{refDisplayLabel(r, defaultRef)}</option>
+              ))}
+            </select>
+          )}
+          {snap && isReviewRef && (
+            <span
+              className="sb-readonly-tag sb-mock-readonly-tag"
+              data-testid="sb-readonly-tag"
+              title={`Viewing local review branch ${snap.ref} (read-only)`}
+            >
+              Read-only review copy
+            </span>
+          )}
+          {snap && freshness && (
+            <span
+              className={`sb-freshness sb-mock-freshness${freshness.stale || freshness.unfetched ? " sb-freshness-stale" : ""}${isReviewRef ? " sb-freshness-review" : ""}`}
+              data-testid="sb-freshness"
+              aria-label={freshness.ariaLabel}
+              title={freshness.tooltip}
+            >
+              {(freshness.stale || freshness.unfetched) && <span aria-hidden="true">⚠ </span>}
+              {freshness.badgeText}
+            </span>
+          )}
           {snap && mockSummaryText && (
-            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={`Read from the game ${new Date(snap.generatedAt).toLocaleString()} (${snap.ref} ${shortSha(snap.sha)})`}>
+            <span className="sb-mock-summary" data-testid="sb-mock-summary" title={freshness?.tooltip ?? `${snap.ref} ${shortSha(snap.sha)}`}>
               {mockSummaryText}
             </span>
           )}
@@ -2602,7 +2703,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           </div>
         )}
 
-        {state.kind === "loading" && <p className="sb-mock-empty">Loading Storybook…</p>}
+        {isLoading && <p className="sb-mock-empty" data-testid="sb-loading">{loadingText}</p>}
         {state.kind === "none" && (
           <div className="sb-mock-empty-wrap">
             <p className="sb-mock-empty" data-testid="sb-none">{noStory.why}</p>
@@ -2612,7 +2713,14 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {state.kind === "error" && (
           <div className="sb-mock-empty-wrap">
             <p className="sb-mock-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>
-            <button type="button" className="mock-b2" data-testid="sb-mock-retry" onClick={() => setLoadTry(n => n + 1)}>Try again</button>
+            <div className="sb-err-actions">
+              {selectedRef && (
+                <button type="button" className="mock-b2" data-testid="sb-ref-reset" onClick={() => setSelectedRef(null)}>
+                  Back to {defaultRefLabel}
+                </button>
+              )}
+              <button type="button" className="mock-b2" data-testid="sb-mock-retry" onClick={() => setLoadTry(n => n + 1)}>Try again</button>
+            </div>
           </div>
         )}
 
@@ -2666,17 +2774,104 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
               <span className="sb-needs-txt"> need{needsYou === 1 ? "s" : ""} you</span>
             </button>
           )}
-          {snap && <span className="sb-sha sb-mono" title={`${snap.ref} @ ${snap.sha} · generated ${snap.generatedAt}`} data-testid="sb-sha">{snap.ref} @ {shortSha(snap.sha)}</span>}
+          {showRefSelect && (
+            <select
+              className="sb-ref-select"
+              data-testid="sb-ref-select"
+              aria-label="Storybook branch"
+              aria-busy={isLoading || undefined}
+              title={refSelectTitle}
+              value={activeRefValue}
+              onChange={(e) => switchRef(e.target.value)}
+            >
+              {availableRefs.map((r) => (
+                <option key={r} value={r} title={r}>{refDisplayLabel(r, defaultRef)}</option>
+              ))}
+            </select>
+          )}
+          {snap && isReviewRef && (
+            <span
+              className="sb-readonly-tag"
+              data-testid="sb-readonly-tag"
+              title={`Viewing local review branch ${snap.ref} (read-only)`}
+            >
+              Read-only review copy
+            </span>
+          )}
+          {snap && (
+            <span className={`sb-sha sb-mono${isReviewRef ? " sb-sha-review" : ""}`} title={freshness?.tooltip ?? `${snap.ref} @ ${snap.sha}`} data-testid="sb-sha">
+              {refDisplayLabel(snap.ref, defaultRef)} @ {shortSha(snap.sha)}
+            </span>
+          )}
+          {snap && freshness && (
+            <span
+              className={`sb-freshness${freshness.stale || freshness.unfetched ? " sb-freshness-stale" : ""}${isReviewRef ? " sb-freshness-review" : ""}`}
+              data-testid="sb-freshness"
+              aria-label={freshness.ariaLabel}
+              title={freshness.tooltip}
+            >
+              {(freshness.stale || freshness.unfetched) && <span aria-hidden="true">⚠ </span>}
+              {freshness.badgeText}
+            </span>
+          )}
           {checked && <span className="sb-checked" role="status" data-testid="sb-checked">{checked}</span>}
           {snap && <button type="button" className="sb-btn sb-guide-btn" data-testid="sb-guide-btn" aria-label="How to use Storybook" title="How to use Storybook" onClick={() => setGuideOpen(true)}>?</button>}
-          <button type="button" className={`sb-btn sb-refresh${busy ? " sb-busy" : ""}`} data-testid="sb-refresh" aria-label="Refresh" aria-busy={busy} title="Re-snapshot Storybook" onClick={() => void refresh()} disabled={busy || state.kind === "loading"}><span className="sb-refresh-icon" aria-hidden="true">↻</span><span className="sb-refresh-text" aria-hidden="true">{busy ? "Refreshing…" : "Refresh"}</span></button>
+          <button type="button" className={`sb-btn sb-refresh${busy ? " sb-busy" : ""}`} data-testid="sb-refresh" aria-label="Refresh" aria-busy={busy} title="Re-snapshot Storybook" onClick={() => void refresh()} disabled={busy || isLoading}><span className="sb-refresh-icon" aria-hidden="true">↻</span><span className="sb-refresh-text" aria-hidden="true">{busy ? "Refreshing…" : "Refresh"}</span></button>
         </div>
       </header>
+      {(showRefSelect || (snap && freshness)) && (
+        <div className="sb-ref-row" data-testid="sb-ref-row">
+          {showRefSelect && (
+            <select
+              className="sb-ref-select"
+              data-testid="sb-ref-select-mobile"
+              aria-label="Storybook branch"
+              aria-busy={isLoading || undefined}
+              title={refSelectTitle}
+              value={activeRefValue}
+              onChange={(e) => switchRef(e.target.value)}
+            >
+              {availableRefs.map((r) => (
+                <option key={r} value={r} title={r}>{refDisplayLabel(r, defaultRef)}</option>
+              ))}
+            </select>
+          )}
+          {snap && freshness && (
+            <span
+              className={`sb-freshness${freshness.stale || freshness.unfetched ? " sb-freshness-stale" : ""}${isReviewRef ? " sb-freshness-review" : ""}`}
+              data-testid="sb-freshness-mobile"
+              aria-label={freshness.ariaLabel}
+              title={freshness.tooltip}
+            >
+              {(freshness.stale || freshness.unfetched) && <span aria-hidden="true">⚠ </span>}
+              {freshness.badgeText}
+            </span>
+          )}
+          {snap && isReviewRef && (
+            <span
+              className="sb-readonly-tag"
+              data-testid="sb-readonly-tag-mobile"
+              title={`Viewing local review branch ${snap.ref} (read-only)`}
+            >
+              Read-only review copy
+            </span>
+          )}
+        </div>
+      )}
       {checked && <div className="sb-checked sb-checked-row" role="status" data-testid="sb-checked-row">{checked}</div>}
       {notice && <div className="sb-notice" role="status" data-testid="sb-notice">{notice}</div>}
-      {state.kind === "loading" && <p className="sb-empty">Loading Storybook…</p>}
+      {isLoading && <p className="sb-empty" data-testid="sb-loading">{loadingText}</p>}
       {state.kind === "none" && <p className="sb-empty" data-testid="sb-none">{NO_STORYBOOK}. Storybook needs a registered adapter for the project’s repo; ask the squad lead to add one.</p>}
-      {state.kind === "error" && <p className="sb-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>}
+      {state.kind === "error" && (
+        <div className="sb-err-wrap">
+          <p className="sb-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>
+          {selectedRef && (
+            <button type="button" className="sb-btn" data-testid="sb-ref-reset" onClick={() => setSelectedRef(null)}>
+              Back to {defaultRefLabel}
+            </button>
+          )}
+        </div>
+      )}
       {activeTabContent}
       <StorybookGuide open={guideOpen} onClose={closeGuide} onShowMe={onGuideShowMe} />
       {card.node}

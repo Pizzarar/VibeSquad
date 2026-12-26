@@ -78,6 +78,13 @@ export function makeSchema(table) {
     if (!isObj(s)) return { ok: false, errors: ["snapshot is not an object"] };
     if (s.schemaVersion !== SCHEMA_VERSION) errors.push(`schemaVersion must be ${SCHEMA_VERSION}`);
     for (const k of ["project", "ref", "sha", "generatedAt"]) if (!isStr(s[k]) || !s[k]) errors.push(`${k} must be a non-empty string`);
+    for (const k of ["commitDate", "fetchedAt"]) {
+      if (s[k] !== undefined && s[k] !== null && (!isStr(s[k]) || !Number.isFinite(Date.parse(s[k])))) {
+        errors.push(`${k} must be an ISO timestamp string or null`);
+      }
+    }
+    if (s.defaultRef !== undefined && (!isStr(s.defaultRef) || !s.defaultRef)) errors.push("defaultRef must be a non-empty string");
+    if (s.availableRefs !== undefined && (!Array.isArray(s.availableRefs) || !s.availableRefs.every(isStr))) errors.push("availableRefs must be string[]");
     if (isStr(s.sha) && !/^[0-9a-f]{7,64}$/.test(s.sha)) errors.push("sha must be hex");
     if (!Array.isArray(s.entities)) errors.push("entities must be an array");
     else {
@@ -169,8 +176,11 @@ export function makeRegistry(entities = []) {
 }
 
 /** Assemble a snapshot object (does not validate; call validateSnapshot). */
-export function makeSnapshot({ project, ref, sha, entities, findings = [], warnings = [], generatedAt = new Date().toISOString() }) {
-  return { schemaVersion: SCHEMA_VERSION, project, ref, sha, generatedAt, entities, findings, warnings };
+export function makeSnapshot({ project, ref, sha, entities, findings = [], warnings = [], generatedAt = new Date().toISOString(), commitDate, fetchedAt }) {
+  const snap = { schemaVersion: SCHEMA_VERSION, project, ref, sha, generatedAt, entities, findings, warnings };
+  if (commitDate !== undefined) snap.commitDate = commitDate;
+  if (fetchedAt !== undefined) snap.fetchedAt = fetchedAt;
+  return snap;
 }
 
 /** Convenience constructor with defaults so adapters stay terse. */
