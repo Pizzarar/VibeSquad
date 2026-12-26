@@ -1876,20 +1876,29 @@ export function leadThresholdsForCwd(cwd: string): LeadThresholds {
 export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
-    let base = leadFallbackPack(leadThresholdsForCwd(cwd));
-    let hasCustomRules = false;
+    const base = leadFallbackPack(leadThresholdsForCwd(cwd));
+    let projectRules = "";
     try {
-      const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
-      if (text) {
-        base = text;
-        hasCustomRules = true;
+      const root = findProjectRoot(cwd);
+      const res = readProjectFileSafe(root, path.join("docs", "LEAD_RULES.md"));
+      const raw = res.exists && !res.unsafeSymlink && res.content != null ? res.content.trim() : "";
+      if (raw) {
+        const cleaned = raw
+          .split(/\r?\n/)
+          .filter((l) => l.trim() !== CONFERENCE_FENCE_RULE.trim())
+          .join("\n")
+          .trim();
+        if (cleaned) {
+          projectRules = [
+            "## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win)",
+            cleaned,
+          ].join("\n");
+        }
       }
     } catch {
       // fall through
     }
-    const conferenceRule =
-      hasCustomRules && !base.includes(CONFERENCE_FENCE_RULE) && !base.includes("```vs:conference") ? CONFERENCE_FENCE_RULE : "";
-    return [base, conferenceRule, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
+    return [base, projectRules, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
   }
   if (role === "brainstorm") return [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
   if (role === "worker") return WORKER_PACK;
