@@ -3208,6 +3208,7 @@ export class RunnerBackend {
     for (;;) {
       const { agent } = await this.fetchAgent(id);
       if (agent.status === "idle") return { status: "idle", agent };
+      if (agent.status === "error") return { status: "error", error: String(agent.error || agent.lastMessage || "agent error"), agent };
       if (agent.status === "closed") return { status: "error", error: "agent exited", agent };
       if (Date.now() >= deadline) return { status: "timeout", agent };
       await new Promise((r) => setTimeout(r, 500));

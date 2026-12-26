@@ -200,6 +200,29 @@ test('RunnerBackend: create maps first-class fields, labels, status and timeline
   } finally { b.close(); }
 });
 
+test('RunnerBackend.waitForFinish returns error promptly on status "error" (with or without timeout)', async () => {
+  const b = new RunnerBackend({ client: { async request() { return {}; }, async startOwned() {}, async requireRunning() {} } });
+  let cur = { id: 'rn-err', status: 'error', lastMessage: 'provider boom' };
+  b.fetchAgent = async () => ({ agent: cur });
+
+  const t0 = Date.now();
+  const r1 = await b.waitForFinish('rn-err', 5000);
+  assert.ok(Date.now() - t0 < 1000, 'should return promptly instead of timing out');
+  assert.equal(r1.status, 'error');
+  assert.equal(r1.error, 'provider boom');
+  assert.equal(r1.agent.id, 'rn-err');
+
+  cur = { id: 'rn-err2', status: 'error', error: 'explicit error', lastMessage: 'ignored' };
+  const r2 = await b.waitForFinish('rn-err2');
+  assert.equal(r2.status, 'error');
+  assert.equal(r2.error, 'explicit error');
+
+  cur = { id: 'rn-err3', status: 'error' };
+  const r3 = await b.waitForFinish('rn-err3');
+  assert.equal(r3.status, 'error');
+  assert.equal(r3.error, 'agent error');
+});
+
 test('RunnerBackend.createAgent records per-await timing (slow hook + post) under SPAWN_TIMING', async () => {
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
   const client = {
