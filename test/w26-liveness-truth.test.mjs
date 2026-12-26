@@ -201,7 +201,7 @@ test("idea-3576 & idea-3221: Waves, Board, and Header gate Wave number, All/Card
   assert.match(tl, /const count = gate\.known \? rawCount : "—";/);
   assert.match(tl, /\["Cards", gate\.known \? model\.cards\.length : "—"\]/);
   assert.match(tl, /\["Cards", gate\.known \? spaceCards\.length : "—"\]/);
-  assert.match(tl, /\["Needs you", gate\.known \? selectedSpace\.needsCount : "—"\]/);
+  assert.match(tl, /\["Agents needing you", gate\.known \? selectedSpace\.needsCount : "—"\]/);
   assert.match(tl, /\["Agents building", !gate\.known \? "—" :/);
   assert.match(tl, /gate\.known && model\.waveNumber \? ` · Wave \$\{model\.waveNumber\}` : ""/);
 

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { leadFallbackPack } from "../server/hooks/agent-duties.ts";
 import { VS_TOOLS } from "../server/mcp/tools.mjs";
-import { RunnerBackend, redactRosterText, scanLastMessage } from "../server/backend/runner-backend.mjs";
+import { ROSTER_LAST_MESSAGE_CAP, RunnerBackend, redactRosterText, scanLastMessage } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { createWork, readSchedulerState, retireWork, schedulerStatus } from "../server/studio-scheduler.mjs";
 import { runAgentVerb } from "../cli/vs.mjs";
@@ -641,4 +641,135 @@ test("overlay/_withLastMessage fails closed without live or live.known", (t) => 
 
   noKnown.live.known = new Map();
   assert.equal(noKnown.overlay(baseAgent).lastMessage, "boom failure");
+});
+
+// ---------------------------------------------------------------------------
+// w26-redaction-lows: items 1-4 (Solid178 M1, M2, L1, L2, L3)
+// ---------------------------------------------------------------------------
+
+test("w26-redaction-lows item 1: maskPemBlocks stays linear on BEGIN..END floods with and without trailing quote", () => {
+  const pemBegin5 = ["-----", "BEGIN", " PRIVATE KEY-----"].join("");
+  const pemEndX = ["-----", "END", " X-----"].join("");
+  const block = `${pemBegin5}x${pemEndX} `;
+  const smallCount = 1_500; // ~66 KB
+  const largeCount = 6_000; // ~264 KB (4x)
+  for (const suffix of ["", '"']) {
+    const small = block.repeat(smallCount) + suffix;
+    const large = block.repeat(largeCount) + suffix;
+    const t0 = performance.now();
+    const outSmall = redactRosterText(small);
+    const msSmall = performance.now() - t0;
+    const t1 = performance.now();
+    const outLarge = redactRosterText(large);
+    const msLarge = performance.now() - t1;
+    assert.ok(!outSmall.includes("BEGIN PRIVATE KEY"), `small flood leaked BEGIN (suffix=${suffix})`);
+    assert.ok(!outLarge.includes("BEGIN PRIVATE KEY"), `large flood leaked BEGIN (suffix=${suffix})`);
+    assert.ok(msLarge < 250, `264 KB BEGIN..END flood (suffix=${JSON.stringify(suffix)}) took ${msLarge.toFixed(1)}ms (expected < 250ms; 66 KB took ${msSmall.toFixed(1)}ms)`);
+  }
+});
+
+test("w26-redaction-lows item 2: => and U+21D2 arrow separators mask the value", () => {
+  const cases = [
+    ["single-quoted =>", "'password' => 'FakeSecret9'", "FakeSecret9"],
+    ["double-quoted =>", '"api_key" => "FakeKey9"', "FakeKey9"],
+    ["ruby symbol =>", ':secret => "FakeSec9"', "FakeSec9"],
+    ["unicode double arrow", "password \u21d2 FakeP9", "FakeP9"],
+  ];
+  for (const [label, input, leaked] of cases) {
+    const out = redactRosterText(input);
+    assert.ok(!out.includes(leaked), `${label} leaked "${leaked}" in: ${out}`);
+    assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
+  }
+});
+
+test("w26-redaction-lows item 3: additional prose forms and PEM edge cases are masked", () => {
+  const pemBegin5 = ["-----", "BEGIN", " PRIVATE KEY-----"].join("");
+  const pemEnd5 = ["-----", "END", " PRIVATE KEY-----"].join("");
+  const pemBegin4 = ["----", "BEGIN", " PRIVATE KEY----"].join("");
+  const pemEnd4 = ["----", "END", " PRIVATE KEY----"].join("");
+  const mustMask = [
+    ["lowercase prose password", "The password is hunterfake", "hunterfake"],
+    ["prose password is:", "the password is: Hunter2Fake", "Hunter2Fake"],
+    ["bare password is", "password is Hunter2Fake", "Hunter2Fake"],
+    ["use the password", "use the password Hunter2Fake", "Hunter2Fake"],
+    ["log in with password", "log in with password Hunter2Fake", "Hunter2Fake"],
+    ["short key pw:", "pw: Hunter2Fake", "Hunter2Fake"],
+    ["query ?pass= lowercase", "GET https://example.com/login?pass=fakelower&u=1", "fakelower"],
+    ["session_id kv", "session_id: FakeSess9", "FakeSess9"],
+    ["cookie kv", "cookie: session=FakeCookie9", "FakeCookie9"],
+    [
+      "PEM with stray apostrophe in body",
+      `${pemBegin5}\npart1'apostrophe'restFAKE2\n${pemEnd5}\nafter`,
+      "restFAKE2",
+    ],
+    [
+      "4-dash PEM block",
+      `${pemBegin4}\nMIIEfakeFourDashBody99\n${pemEnd4}\ndone`,
+      "MIIEfakeFourDashBody99",
+    ],
+    [
+      "orphan PEM body whose BEGIN was in an earlier segment",
+      `MIIEorphanBodySecret99\n${pemEnd5}\nafter`,
+      "MIIEorphanBodySecret99",
+    ],
+  ];
+  for (const [label, input, leaked] of mustMask) {
+    const out = redactRosterText(input);
+    assert.ok(!out.includes(leaked), `${label} leaked "${leaked}" in: ${out}`);
+    assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
+  }
+  // Trailing text after PEM blocks is preserved.
+  const pemTail = redactRosterText(`${pemBegin5}\npart1'apostrophe'restFAKE2\n${pemEnd5}\nafter`);
+  assert.ok(pemTail.includes("after"), `text after PEM dropped: ${pemTail}`);
+  const orphanTail = redactRosterText(`MIIEorphanBodySecret99\n${pemEnd5}\nafter`);
+  assert.ok(orphanTail.includes("after"), `text after orphan PEM dropped: ${orphanTail}`);
+});
+
+test("w26-redaction-lows item 4: reason codes and benign short-key values stay readable", () => {
+  const mustKeep = [
+    "(code: SPAWN_FEATURE_REQUIRED)",
+    "code = UNKNOWN_ERROR",
+    "code: OPEN_FINDINGS",
+    "code: 12/34",
+    "tests: 3/3 passed",
+    "auth: OAuth2 flow",
+  ];
+  for (const input of mustKeep) {
+    assert.equal(redactRosterText(input), input, `over-masked: ${input}`);
+  }
+  assert.equal(redactRosterText("pass: 3/3 suites"), "pass: *** suites");
+});
+
+test("w26-redaction-lows item 5: pre-set lastMessage is redacted and clipped, and real RunnerBackend has live.known as Map", (t) => {
+  const runnerHome = mkTempDir("solid-w26-preset-");
+  t.after(() => fs.rmSync(runnerHome, { recursive: true, force: true }));
+  const backend = new RunnerBackend({
+    client: { home: runnerHome, request: async () => { throw new Error("unused"); } },
+    hooks: false,
+  });
+  assert.ok(backend.live.known instanceof Map, "real RunnerBackend must initialize live.known as a Map");
+
+  const secret = "FakePresetSecret99";
+  const longPreset = `failed with password=${secret} ${"detail ".repeat(50)}`;
+  const agent = {
+    id: "rn-preset1",
+    status: "error",
+    updatedAt: "2026-12-26T00:00:05.000Z",
+    labels: { role: "worker" },
+    lastMessage: longPreset,
+  };
+  const out = backend._withLastMessage(agent);
+  assert.ok(typeof out.lastMessage === "string" && out.lastMessage.length > 0, "redacted lastMessage kept");
+  assert.ok(!out.lastMessage.includes(secret), `pre-set lastMessage leaked secret: ${out.lastMessage}`);
+  assert.ok(out.lastMessage.includes("***"), `pre-set lastMessage missing mask: ${out.lastMessage}`);
+  assert.ok(out.lastMessage.length <= ROSTER_LAST_MESSAGE_CAP, `pre-set lastMessage exceeds cap: ${out.lastMessage.length}`);
+
+  // If a pre-set lastMessage redacts to empty (single >4KB token), lastMessage must be dropped, never left raw.
+  const hugeTokenAgent = {
+    ...agent,
+    id: "rn-preset2",
+    lastMessage: ["sk", "-proj-"].join("") + "A".repeat(5000),
+  };
+  const outEmpty = backend._withLastMessage(hugeTokenAgent);
+  assert.equal(outEmpty.lastMessage, undefined, "pre-set lastMessage that redacts to empty must be omitted");
 });

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DEFAULT_CAP_BYTES, capCompileCache, resolveCapBytes, verifyCacheEntry } from "../server/compile-cache-cap.mjs";
+import { hermeticizeEnv, sharedCompileCacheDir } from "../scripts/test-child-env.mjs";
 
 const BASE = join(homedir(), ".cache", "vs-test-tmp", "bug-3470b");
 const NOW = Date.parse("2026-12-22T20:00:00Z");
@@ -176,6 +177,31 @@ test("android-sdk under a root is untouched even with capBytes=0", () => {
   assert.deepEqual(r.removed, []);
   assert.equal(r.totalBefore, 0);
   assert.ok(existsSync(adb));
+});
+
+test("idea-3478: test harness points NODE_COMPILE_CACHE at one shared dir across per-run vs-t-* TMPDIRs", () => {
+  const fakeHome = join(BASE, "fake-home");
+  const testTmp = join(BASE, "shared-tmp");
+  // VS_TEST_TMPDIR sets the shared node-compile-cache directly under it.
+  assert.equal(
+    sharedCompileCacheDir({ VS_TEST_TMPDIR: testTmp, TMPDIR: join(testTmp, "vs-t-aaa111") }, { home: fakeHome, platform: "linux" }),
+    join(testTmp, "node-compile-cache"),
+  );
+  // Inherited per-run vs-t-* scratch dir resolves back up to its parent directory.
+  assert.equal(
+    sharedCompileCacheDir({ TMPDIR: join(testTmp, "vs-t-bbb222") }, { home: fakeHome, platform: "linux" }),
+    join(testTmp, "node-compile-cache"),
+  );
+  // Valid caller-supplied NODE_COMPILE_CACHE outside ~/.vibesquad is preserved.
+  const custom = join(BASE, "custom-cache");
+  assert.equal(
+    sharedCompileCacheDir({ NODE_COMPILE_CACHE: custom, TMPDIR: testTmp }, { home: fakeHome, platform: "linux" }),
+    null,
+  );
+  // A NODE_COMPILE_CACHE inside ~/.vibesquad is replaced with the safe shared dir.
+  const env = { NODE_COMPILE_CACHE: join(fakeHome, ".vibesquad", "cache"), VS_TEST_TMPDIR: testTmp, TMPDIR: join(testTmp, "vs-t-ccc333") };
+  hermeticizeEnv(env, { home: fakeHome, platform: "linux" });
+  assert.equal(env.NODE_COMPILE_CACHE, join(testTmp, "node-compile-cache"));
 });
 
 test.after(() => rmSync(BASE, { recursive: true, force: true }));

@@ -74,8 +74,7 @@ export function selectCoordinator(
 ) {
   return choices.find(choice => choice.name === preferred)
     ?? choices.find(choice => choice.profile.provider === provider)
-    ?? choices.find(choice => choice.automatic)
-    ?? choices[0];
+    ?? choices.find(choice => choice.automatic);
 }
 
 /** idea-3109 r17 H3: the profile a Lead successor (dialog, Resume Overlord) prefers: the predecessor's owner choice (or the

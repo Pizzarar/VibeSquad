@@ -33,10 +33,26 @@ export type FocusOneChatOpts = {
   atEnd?: boolean;
 };
 
+const FOCUS_WAIT_MS = 1500;
+let nextFocusToken = 0;
+const pendingFocus = new Map<number, number>();
+
+/** True while a `focusOneChat` call is still waiting to focus the docked One Chat composer. */
+export function oneChatFocusPending(): boolean {
+  const now = Date.now();
+  for (const [token, until] of pendingFocus) {
+    if (until <= now) pendingFocus.delete(token);
+  }
+  return pendingFocus.size > 0;
+}
+
 /** Put the cursor in the docked One Chat once it is showing. With `targetId`, only while the chat is addressed to that agent. */
 export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): void {
   const { flash = false, minLen = 0, atEnd = false } = opts;
   const started = Date.now();
+  const token = ++nextFocusToken;
+  pendingFocus.set(token, started + FOCUS_WAIT_MS);
+  const done = () => { pendingFocus.delete(token); };
   const startActive = document.activeElement;
   // Focus is ours to take only while the user has not moved it somewhere else since the call.
   const free = (box: HTMLElement) => {
@@ -51,37 +67,37 @@ export function focusOneChat(targetId?: string, opts: FocusOneChatOpts = {}): vo
     const to = panel?.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId;
     const box = panel?.querySelector<HTMLTextAreaElement>(".composer textarea");
     const ready = !!box && !!to && (!targetId || to === targetId) && box.offsetParent !== null;
-    const live = Date.now() - started < 1500;
+    const live = Date.now() - started < FOCUS_WAIT_MS;
     if (ready && box && box.checkVisibility?.({ visibilityProperty: true }) === false) {
       if (!asked) { asked = true; showOneChat(); }
       if (live) window.setTimeout(tick, 20);
+      else done();
       return;
     }
     if (ready && box) {
       // Once we focused this very box (a remounted box is a new node), a later tick never takes focus back, even if the user returned to where they started.
       // Keep waiting within the deadline so a Tab-return to this box still places the caret at the end of the committed draft.
-      if (focusedBox === box && document.activeElement !== box) {
-        if (live) window.setTimeout(tick, 20);
-        return;
-      }
-      if (!atEnd) { box.focus({ preventScroll: true }); return; }
+      if (focusedBox === box && document.activeElement !== box) { if (live) window.setTimeout(tick, 20); else done(); return; }
+      if (!atEnd) { done(); box.focus({ preventScroll: true }); return; }
       if (box.value.length < minLen) {
-        if (!live) return; // gave up: leave focus alone
+        if (!live) { done(); return; } // gave up: leave focus alone
         // Take focus once so early keystrokes land; the caret waits for the commit. Stop waiting if focus moved elsewhere.
         if (focusedBox !== box) {
-          if (!free(box)) return;
+          if (!free(box)) { done(); return; }
           box.focus({ preventScroll: true });
           focusedBox = box;
         }
         window.setTimeout(tick, 20);
         return;
       }
+      done();
       if (!free(box)) return;
       focusAtEnd(box);
       if (flash) flashPark(box);
       return;
     }
     if (live) window.setTimeout(tick, 50);
+    else done();
   };
   tick();
 }

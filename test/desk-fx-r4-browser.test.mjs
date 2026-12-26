@@ -58,6 +58,7 @@ for (const link of ["none", "disconnected"]) {
       const overview = await page.getByTestId("shell-v2-build-overview").innerText();
       assert.doesNotMatch(overview, /Active \/ Ready\s*0/);
       assert.doesNotMatch(overview.replace("Active / Ready", ""), /\bReady\b|\bQueued\b/, "no scheduler Ready claim under unknown status");
+      assert.match(overview, /last known: ready/i, "ready row is relabeled as last known under unknown status");
       { const tl = await page.getByTestId("shell-v2-build-timeline").innerText(); assert.doesNotMatch(tl, /\bQueued\b|\bBuilding\b|\d+ ready/, tl); }
     });
   });

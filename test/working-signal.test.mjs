@@ -101,9 +101,25 @@ test("M2: runner offline -> Build flow has no live claim; scheduler state is las
 test("no scheduler snapshot (status unavailable) makes no Building claim, even with the link up", async () => {
   const { modelFor } = await loadStrip();
   const view = { running: 2, team: { id: "p", lanes: [] }, lanes: [{ lane: { id: "b" }, members: [{ kind: "worker", agent: { status: "running" } }] }] };
-  const m = modelFor({ projectId: "p", owner: true, status: undefined, lanes: [{ id: "b", name: "B" }] }, view, [], [], "up");
-  assert.equal(m.loading, true);
-  assert.ok(!m.nodes.some(n => n.label === "Building" || /in flight/.test(n.title)), "no Building card");
+  const loading = modelFor({ projectId: "p", owner: true, status: undefined, lanes: [{ id: "b", name: "B" }] }, view, [], [], "up");
+  assert.equal(loading.loading, true);
+  assert.equal(loading.unavailable, false);
+  assert.ok(!loading.nodes.some(n => n.label === "Building" || /in flight/.test(n.title)), "no Building card");
+  const unavailable = modelFor({ projectId: "p", owner: true, status: undefined, error: true, lanes: [{ id: "b", name: "B" }] }, view, [], [], "up");
+  assert.equal(unavailable.loading, false);
+  assert.equal(unavailable.unavailable, true);
+  assert.ok(!unavailable.nodes.some(n => n.label === "Building" || /in flight/.test(n.title)), "no Building card on error");
+});
+
+test("WorkingSignal omits role=status when announce=false while keeping sr-only label", () => {
+  const src = readFileSync(new URL("../src/WorkingSignal.tsx", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("const role = announce"));
+  assert.match(fn, /const role = announce \? "status" : undefined;/);
+  assert.doesNotMatch(fn, /role="status"/);
+  assert.match(fn, /role=\{role\}/);
+  for (const file of ["TimelineBoardView.tsx", "ShellV2ProjectRail.tsx", "ShellV2Timeline.tsx"]) {
+    assert.match(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), /<WorkingSignal[^>]*announce=\{false\}/, file);
+  }
 });
 
 const pw = resolvePlaywright({ npx: false });

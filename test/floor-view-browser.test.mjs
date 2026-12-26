@@ -1,0 +1,1314 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createServer } from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
+import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const DIST_DIR = path.join(REPO_ROOT, "dist");
+const DIST_FONTS_DIR = path.join(DIST_DIR, "fonts");
+const SHOTS_DIR = process.env.FLOOR_SHOTS_DIR || "";
+
+async function maybeShot(page, name) {
+  if (!SHOTS_DIR) return;
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SHOTS_DIR, name) });
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".svg": "image/svg+xml",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+async function serveDist() {
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    let filePath = path.join(DIST_DIR, pathname === "/" ? "index.html" : pathname);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(DIST_DIR, "index.html");
+    res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
+    fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => {
+      server.closeAllConnections?.();
+      server.close(() => r());
+    }),
+  };
+}
+
+const P = "harborworks";
+const DEMO_TEAMS = [
+  {
+    id: P,
+    name: "HarborWorks",
+    color: "#4fd6cf",
+    lanes: [
+      { id: "hub", name: "Hub", hub: true },
+      { id: "dock", name: "Dock" },
+    ],
+  },
+];
+
+function makeFixtures(mode) {
+  const now = Date.now();
+  const min = (m) => new Date(now - m * 60_000).toISOString();
+  const msAgo = (m) => now - m * 60_000;
+  const baseAgents = [
+    {
+      id: "hw-overlord",
+      provider: "gemini",
+      title: "Overlord",
+      status: "idle",
+      cwd: `/workspace/${P}`,
+      labels: { team: P, lane: "hub", role: "lead" },
+    },
+  ];
+  const basePromises = [
+    {
+      id: "prom-crane",
+      title: "Pier Crane",
+      detail: "Lift crates smoothly across the south dock with counterweight braking.",
+      order: 1,
+      updatedAt: min(10),
+      groups: [{ id: "g1", title: "Rigging" }],
+      parts: [
+        { id: "pc-1", title: "Cable tension", groupId: "g1", image: null, pieces: [{ id: "p1", text: "Tension loop", done: true }], ready: true, working: [] },
+        { id: "pc-2", title: "Boom swing", groupId: "g1", image: null, pieces: [{ id: "p2", text: "Swing stop", done: false }], ready: false, working: [{ agentId: "hw-b1", title: "Builder" }] },
+      ],
+    },
+    {
+      id: "prop-horn",
+      title: "Fog Horn",
+      detail: "Low-frequency harbor warning blast triggered automatically on thick mist.",
+      order: 2,
+      updatedAt: min(25),
+      groups: [{ id: "g2", title: "Audio" }],
+      parts: [
+        { id: "fh-1", title: "Horn synth", groupId: "g2", image: null, pieces: [{ id: "p3", text: "Resonator", done: false }], ready: false, working: [] },
+        { id: "fh-2", title: "Mist sensor", groupId: "g2", image: null, pieces: [{ id: "p4", text: "Humidity gate", done: false }], ready: false, working: [] },
+      ],
+    },
+    {
+      id: "prop-winch",
+      title: "Anchor Winch",
+      detail: "Dual-speed drum hoist with automatic pawl lock during swell spikes.",
+      order: 3,
+      updatedAt: min(30),
+      groups: [{ id: "g3", title: "Deck" }],
+      parts: [
+        { id: "aw-1", title: "Drum torque", groupId: "g3", image: null, pieces: [{ id: "p5", text: "Gear curve", done: false }], ready: false, working: [] },
+      ],
+    },
+    {
+      id: "prop-drydock",
+      title: "Dry Dock",
+      detail: "Floodgate valve sequence and keel cradle alignment for hull repair.",
+      order: 4,
+      updatedAt: min(40),
+      groups: [{ id: "g4", title: "Basin" }],
+      parts: [
+        { id: "dd-1", title: "Valve timer", groupId: "g4", image: null, pieces: [{ id: "p6", text: "Drain curve", done: false }], ready: false, working: [] },
+      ],
+    },
+  ];
+
+  const limits = {
+    costsPending: true,
+    providers: [
+      {
+        id: "claude",
+        label: "Claude",
+        status: "ok",
+        spendTodayUsd: 0,
+        spend7dUsd: 0,
+        limits: [{ provider: "claude", window: "5h", usedPct: 36, resetsAt: new Date(now + 2 * 3600_000).toISOString() }],
+      },
+      {
+        id: "gemini",
+        label: "Gemini",
+        status: "ok",
+        spendTodayUsd: 0,
+        spend7dUsd: 0,
+        limits: [{ provider: "gemini", window: "daily", usedPct: 22, resetsAt: new Date(now + 5 * 3600_000).toISOString() }],
+      },
+    ],
+  };
+
+  if (mode === "empty") {
+    return {
+      agents: baseAgents,
+      promisesPayload: { promises: [] },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: { ok: true, projects: { [P]: { waveNumber: 1 } }, work: [], promises: [], laneNext: {} },
+    };
+  }
+
+  if (mode === "one-moving") {
+    const liveTitles = [
+      ["u-ramp", "Boat Ramp"],
+      ["u-shed", "Bait Shed"],
+      ["u-wall", "Seawall"],
+      ["u-loft", "Net Loft"],
+    ];
+    return {
+      agents: [
+        ...baseAgents,
+        {
+          id: "hw-b1",
+          provider: "claude",
+          model: "claude-opus-4",
+          title: "Builder",
+          status: "running",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/u-crane-flex`,
+          activeTurn: { turnId: "t1", startedAt: min(4) },
+          lastActivityAt: min(0.1),
+          updatedAt: min(0.1),
+          openToolName: "Check boom swing",
+          openToolSince: msAgo(1),
+          lastMessage: "Passed counterweight test; tuning final brake damping and latch cue",
+          labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Pier crane swing", unit: "u-crane-flex", feature: "Pier Crane" },
+        },
+      ],
+      promisesPayload: { promises: basePromises },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 3 } },
+        work: [
+          {
+            workId: "u-crane-flex",
+            project: P,
+            lane: "dock",
+            state: "active",
+            nextAction: "Pier crane swing",
+            dispatch: { attempts: [{ agentId: "hw-b1", ts: min(4) }] },
+          },
+          ...liveTitles.map(([id, title], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: "done",
+            nextAction: title,
+            publish: { state: "published", finishedAt: min(20 + i * 18) },
+          })),
+        ],
+        promises: [
+          { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
+        ],
+        laneNext: {
+          [`${P}/dock`]: [
+            { id: "u-crane-frame", status: "done", goal: "Crane base frame", feature: "Pier Crane" },
+            { id: "u-crane-joist", status: "done", goal: "Counterweight beam", feature: "Pier Crane" },
+            { id: "u-crane-flex", status: "running", goal: "Pier crane swing", feature: "Pier Crane" },
+            { id: "u-crane-save", status: "todo", goal: "Cable latch save state", feature: "Pier Crane" },
+            ...liveTitles.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+          ],
+        },
+        history: {
+          generatedAt: now,
+          units: liveTitles.map(([id, title], i) => ({
+            unit: id,
+            feature: title,
+            kind: "feature",
+            writerStartAt: msAgo(55 + i * 18),
+            lastEventAt: msAgo(20 + i * 18),
+            landedAt: msAgo(20 + i * 18),
+            landedSha: `one000${i}`,
+          })),
+        },
+      },
+    };
+  }
+
+  if (mode === "busy") {
+    const liveDefs = Array.from({ length: 17 }, (_, i) => [`u-live-${i + 1}`, `Harbor Module ${String(i + 1).padStart(2, "0")}`]);
+    const movingDefs = [
+      ["u-mv-1", "Pier crane swing", "Pier Crane", "claude", "claude-opus-4", "implement", "Check boom swing", 2],
+      ["u-mv-2", "Tide gauge float", "Tide Gauge", "gemini", "gemini-pro", "implement", "Calibrate sensor", 1],
+      ["u-mv-3", "Ferry bell review", "Ferry Bell", "gemini", "gemini-pro", "review", "Review chime cues", 1],
+      ["u-mv-4", "Dock lamp timer", "Dock Lamp", "claude", "claude-sonnet-4", "implement", "Tune dusk fade", 1],
+      ["u-mv-5", "Signal flag rig", "Signal Flag", "gemini", "gemini-pro", "implement", "Animate wind wave", 1],
+      ["u-mv-6", "Mooring cleat test", "Mooring Cleat", "claude", "claude-opus-4", "review", "Verify load curve", 1],
+    ];
+    const blockedDefs = [
+      ["u-bk-1", "Pick harbor toll rule with very long descriptive title for wrapping check", "Harbor Toll", "permission"],
+      ["u-bk-2", "Approve night flare brightness cap before switching to live harbor build", "Night Flare", "permission"],
+      ["u-bk-3", "Anchor winch solver exited with code 1", "Anchor Winch", "error"],
+      ["u-bk-4", "Breakwater surge mesh export timed out", "Breakwater", "error"],
+      ["u-bk-5", "Cargo chute latch check failed twice", "Cargo Chute", "error"],
+    ];
+    const queuedDefs = Array.from({ length: 9 }, (_, i) => [`u-q-${i + 1}`, `Queued task ${i + 1}: harbor fixture`, `Queued ${String(i + 1).padStart(2, "0")}`]);
+
+    const busyAgents = [
+      ...baseAgents,
+      ...movingDefs.map(([id, job, feat, prov, model, prof, tool], i) => ({
+        id: `ag-${id}`,
+        provider: prov,
+        model,
+        title: prof === "review" ? "Reviewer" : "Builder",
+        status: "running",
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+        activeTurn: { turnId: `t-${i}`, startedAt: min(3 + i * 2) },
+        lastActivityAt: min(0.2),
+        updatedAt: min(0.2),
+        openToolName: tool,
+        openToolSince: msAgo(1),
+        lastMessage: `Working on ${tool.toLowerCase()} for ${feat}`,
+        labels: { team: P, lane: "dock", role: "worker", profile: prof, job, unit: id, feature: feat },
+      })),
+      ...blockedDefs.map(([id, text, feat, kind], i) =>
+        kind === "permission"
+          ? {
+              id: `ag-${id}`,
+              provider: "claude",
+              title: "Worker",
+              status: "idle",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+              pendingPermissions: [{ id: `perm-${i}`, toolName: "bash", title: text }],
+              requiresAttention: true,
+              attentionReason: "permission",
+              lastActivityAt: min(8 + i * 4),
+              updatedAt: min(8 + i * 4),
+              lastMessage: text,
+              labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: text, unit: id, feature: feat },
+            }
+          : {
+              id: `ag-${id}`,
+              provider: "gemini",
+              title: "Worker",
+              status: "error",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/${id}`,
+              lastError: text,
+              updatedAt: min(3 + i * 2),
+              labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: text, unit: id, feature: feat },
+            },
+      ),
+    ];
+
+    return {
+      agents: busyAgents,
+      promisesPayload: { promises: basePromises },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 9 } },
+        work: [
+          ...movingDefs.map(([id, job, , , , prof, , attempts], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: prof === "review" ? "review" : "active",
+            nextAction: job,
+            dispatch: {
+              attempts: Array.from({ length: attempts }, (_, ai) => ({
+                agentId: ai === attempts - 1 ? `ag-${id}` : `old-${id}`,
+                ts: min(12 + i - ai * 6),
+              })),
+            },
+          })),
+          ...liveDefs.map(([id, title], i) => ({
+            workId: id,
+            project: P,
+            lane: "dock",
+            state: "done",
+            nextAction: title,
+            publish: { state: "published", finishedAt: min(10 + i * 9) },
+          })),
+        ],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            ...liveDefs.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+            ...movingDefs.map(([id, job, feat]) => ({ id, status: "running", goal: job, feature: feat })),
+            ...blockedDefs.map(([id, text, feat]) => ({ id, status: "blocked", goal: text, feature: feat })),
+            ...queuedDefs.map(([id, goal, feat]) => ({ id, status: "todo", goal, feature: feat })),
+          ],
+        },
+        history: {
+          generatedAt: now,
+          units: liveDefs.map(([id, title], i) => ({
+            unit: id,
+            feature: title,
+            kind: "feature",
+            writerStartAt: msAgo(35 + i * 9),
+            lastEventAt: msAgo(10 + i * 9),
+            landedAt: msAgo(10 + i * 9),
+            landedSha: `bsy0${String(i).padStart(2, "0")}`,
+          })),
+        },
+      },
+    };
+  }
+
+  if (mode === "quiet") {
+    const liveTitles = [
+      ["u-ramp", "Boat Ramp"],
+      ["u-bell", "Ferry Bell"],
+      ["u-lantern", "Dock Lanterns"],
+      ["u-mast", "Signal Mast"],
+      ["u-wall", "Seawall"],
+      ["u-gauge", "Tide Gauge"],
+      ["u-loft", "Net Loft"],
+      ["u-shed", "Bait Shed"],
+    ];
+    return {
+      agents: baseAgents,
+      promisesPayload: { promises: basePromises },
+      limits,
+      runnerUp: true,
+      schedulerFail: false,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 6 } },
+        work: liveTitles.map(([id, title], i) => ({
+          workId: id,
+          project: P,
+          lane: "dock",
+          state: "done",
+          nextAction: title,
+          publish: { state: "published", finishedAt: min(15 + i * 12) },
+        })),
+        promises: [
+          { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
+          { proposalId: "prop-winch", project: P, lane: "dock", title: "Anchor Winch", state: "awaiting-start", workIds: [] },
+          { proposalId: "prop-drydock", project: P, lane: "dock", title: "Dry Dock", state: "awaiting-start", workIds: [] },
+        ],
+        laneNext: {
+          [`${P}/dock`]: [
+            ...liveTitles.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+            { id: "u-beacon", status: "todo", goal: "Coastal beacon mirror alignment", feature: "Beacon" },
+            { id: "u-buoy", status: "todo", goal: "Channel buoy solar battery pack", feature: "Buoy Pack" },
+            { id: "u-paint", status: "todo", goal: "Weatherproof pier stripe markings", feature: "Pier Paint" },
+            { id: "u-rope", status: "todo", goal: "Braided mooring line dispenser", feature: "Mooring Line" },
+          ],
+        },
+        history: {
+          generatedAt: now,
+          units: liveTitles.map(([id, title], i) => ({
+            unit: id,
+            feature: title,
+            kind: "feature",
+            writerStartAt: msAgo(45 + i * 12),
+            lastEventAt: msAgo(15 + i * 12),
+            landedAt: msAgo(15 + i * 12),
+            landedSha: `abc000${i}`,
+          })),
+        },
+      },
+    };
+  }
+
+  // Normal / Disconnected active day with 13 features, 3 moving (1 rework r2, 1 checking), 1 needs-you, 1 failed
+  const activeAgents = [
+    ...baseAgents,
+    {
+      id: "hw-b1",
+      provider: "claude",
+      model: "claude-opus-4",
+      title: "Builder",
+      status: "running",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/u-crane`,
+      activeTurn: { turnId: "t1", startedAt: min(4) },
+      lastActivityAt: min(0.2),
+      updatedAt: min(0.2),
+      openToolName: "Check boom swing",
+      openToolSince: msAgo(1),
+      lastMessage: "Passed counterweight test; tuning final brake damping",
+      labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Pier crane swing", unit: "u-crane", feature: "Pier Crane" },
+    },
+    {
+      id: "hw-b2",
+      provider: "gemini",
+      model: "gemini-pro",
+      title: "Builder",
+      status: "running",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/u-gauge`,
+      activeTurn: { turnId: "t2", startedAt: min(6) },
+      lastActivityAt: min(0.4),
+      updatedAt: min(0.4),
+      openToolName: "Calibrate tide float",
+      openToolSince: msAgo(2),
+      lastMessage: "Tuned low-water sensor curve against harbor chart",
+      labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Tide gauge float", unit: "u-gauge", feature: "Tide Gauge" },
+    },
+    {
+      id: "hw-r1",
+      provider: "gemini",
+      model: "gemini-pro",
+      title: "Reviewer",
+      status: "running",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/u-bell`,
+      activeTurn: { turnId: "t3", startedAt: min(2) },
+      lastActivityAt: min(0.1),
+      updatedAt: min(0.1),
+      openToolName: "Review chime cues",
+      openToolSince: msAgo(1),
+      lastMessage: "Walking boarding bell transitions and silence window",
+      labels: { team: P, lane: "dock", role: "worker", profile: "review", job: "Ferry bell review", unit: "u-bell", feature: "Ferry Bell" },
+    },
+    {
+      id: "hw-ask",
+      provider: "claude",
+      title: "Worker",
+      status: "idle",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/u-toll`,
+      pendingPermissions: [{ id: "perm-1", toolName: "bash", title: "Pick harbor toll rule: flat fee or tonnage band" }],
+      requiresAttention: true,
+      attentionReason: "permission",
+      lastActivityAt: min(14),
+      updatedAt: min(14),
+      lastMessage: "Pick harbor toll rule: flat fee or tonnage band",
+      labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Harbor toll rule", unit: "u-toll", feature: "Harbor Toll" },
+    },
+    {
+      id: "hw-err",
+      provider: "gemini",
+      title: "Worker",
+      status: "error",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/u-winch`,
+      lastError: "Anchor winch solver exited with code 1",
+      updatedAt: min(3),
+      labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Anchor winch", unit: "u-winch", feature: "Anchor Winch" },
+    },
+  ];
+  const liveTitles = [
+    ["u-ramp", "Boat Ramp"],
+    ["u-lantern", "Dock Lanterns"],
+    ["u-wall", "Seawall"],
+    ["u-loft", "Net Loft"],
+    ["u-shed", "Bait Shed"],
+  ];
+  return {
+    agents: activeAgents,
+    promisesPayload: { promises: basePromises },
+    limits,
+    runnerUp: mode !== "disconnected",
+    schedulerFail: mode === "disconnected",
+    status: {
+      ok: true,
+      projects: { [P]: { waveNumber: 5 } },
+      work: [
+        {
+          workId: "u-crane",
+          project: P,
+          lane: "dock",
+          state: "active",
+          nextAction: "Pier crane swing",
+          dispatch: {
+            attempts: [
+              { agentId: "hw-old", outcome: "failed", ts: min(16) },
+              { agentId: "hw-b1", ts: min(4) },
+            ],
+          },
+        },
+        {
+          workId: "u-gauge",
+          project: P,
+          lane: "dock",
+          state: "active",
+          nextAction: "Tide gauge float",
+          dispatch: { attempts: [{ agentId: "hw-b2", ts: min(6) }] },
+        },
+        {
+          workId: "u-bell",
+          project: P,
+          lane: "dock",
+          state: "review",
+          nextAction: "Ferry bell review",
+          dispatch: { attempts: [{ agentId: "hw-r1", ts: min(2) }] },
+        },
+        ...liveTitles.map(([id, title], i) => ({
+          workId: id,
+          project: P,
+          lane: "dock",
+          state: "done",
+          nextAction: title,
+          publish: { state: "published", finishedAt: min(20 + i * 15) },
+        })),
+      ],
+      promises: [
+        { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
+      ],
+      laneNext: {
+        [`${P}/dock`]: [
+          ...liveTitles.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+          { id: "u-crane", status: "running", goal: "Pier crane swing", feature: "Pier Crane" },
+          { id: "u-gauge", status: "running", goal: "Tide gauge float", feature: "Tide Gauge" },
+          { id: "u-bell", status: "running", goal: "Ferry bell review", feature: "Ferry Bell" },
+          { id: "u-toll", status: "blocked", goal: "Harbor toll rule", feature: "Harbor Toll" },
+          { id: "u-winch", status: "blocked", goal: "Anchor winch", feature: "Anchor Winch" },
+          { id: "u-beacon", status: "todo", goal: "Coastal beacon mirror alignment", feature: "Beacon" },
+          { id: "u-drydock", status: "todo", goal: "Dry dock keel cradle", feature: "Dry Dock" },
+        ],
+      },
+      history: {
+        generatedAt: now,
+        units: liveTitles.map(([id, title], i) => ({
+          unit: id,
+          feature: title,
+          kind: "feature",
+          writerStartAt: msAgo(55 + i * 15),
+          lastEventAt: msAgo(20 + i * 15),
+          landedAt: msAgo(20 + i * 15),
+          landedSha: `def000${i}`,
+        })),
+      },
+    },
+  };
+}
+
+function makeRoutes(fx, { schedulerFailOverride = null } = {}) {
+  const failSched = schedulerFailOverride ?? fx.schedulerFail;
+  return [
+    ["**/fonts/*.woff2", (r) => {
+      const fname = path.basename(new URL(r.request().url()).pathname);
+      const fpath = path.join(DIST_FONTS_DIR, fname);
+      if (fs.existsSync(fpath)) {
+        return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+      }
+      return r.continue();
+    }],
+    ["**/api/teams", (r) => r.fulfill({ json: { teams: DEMO_TEAMS, folders: [] } })],
+    [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+    ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: [P] } })],
+    ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: fx.runnerUp } })],
+    [/\/__vibesquad\/scheduler\/status(?:\?|$)/, (r) => {
+      if (failSched) return r.fulfill({ status: 503, json: { error: "offline" } });
+      return r.fulfill({ json: fx.status });
+    }],
+    [/\/__vibesquad\/providers\/usage-limits(?:\?|$)/, (r) => r.fulfill({ json: fx.limits })],
+    [/\/__vibesquad\/bugs\/hits(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+    [/\/__vibesquad\/leave(?:\?|$)/, (r) => r.fulfill({ json: { projects: [{ id: P, keepBuilding: false }] } })],
+    [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+    ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+    [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+    ["**/__vibesquad/proposals/find?*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+    [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+    [/\/__vibesquad\/timeline-promises(?:\?|$)/, (r) => r.fulfill({ json: fx.promisesPayload })],
+  ];
+}
+
+function makeInitScript(agents, extra = "", theme = "dark") {
+  return `
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+    ${extra}
+    window.__floorEventSources = [];
+    window.EventSource = class {
+      constructor() {
+        window.__floorEventSources.push(this);
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+        }, 0);
+      }
+      close() {}
+    };
+    window.__floorPushRoster = (nextAgents) => {
+      for (const es of window.__floorEventSources) {
+        es.onmessage && es.onmessage({ data: JSON.stringify({ kind: "roster", agents: nextAgents }) });
+      }
+    };
+  `;
+}
+
+/** Check no page scroll, no clipped cards, and no empty region > ~160px inside .floor-body. */
+async function checkFloorLayout(page, label) {
+  const report = await page.evaluate(() => {
+    const sh = document.documentElement.scrollHeight;
+    const ih = window.innerHeight;
+    const sw = document.documentElement.scrollWidth;
+    const iw = window.innerWidth;
+
+    const clipped = [];
+    const containers = [
+      [".floor-map-grid", ".floor-tile"],
+      [".floor-unblock-box", ".floor-unblock-row"],
+      [".floor-stations-box", ".floor-station"],
+      [".floor-approved-grid", ".floor-approved-card"],
+      [".floor-next-box", ".floor-next-item"],
+      [".floor-done-box", ".floor-fin-item"],
+    ];
+    for (const [cSel, iSel] of containers) {
+      const c = document.querySelector(cSel);
+      if (!c) continue;
+      const cr = c.getBoundingClientRect();
+      for (const el of c.querySelectorAll(iSel)) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.bottom > cr.bottom + 3 || r.top < cr.top - 3) {
+          clipped.push({
+            container: cSel,
+            item: el.getAttribute("data-testid") || el.textContent?.slice(0, 24),
+            itemBottom: Math.round(r.bottom),
+            containerBottom: Math.round(cr.bottom),
+          });
+        }
+      }
+    }
+
+    // Check internal dead space inside main boxes & between work area and finish strip.
+    const voids = [];
+    const boxSelectors = [".floor-stations-box", ".floor-next-box", ".floor-done-box", ".floor-approved-grid"];
+    for (const sel of boxSelectors) {
+      const box = document.querySelector(sel);
+      if (!box) continue;
+      const br = box.getBoundingClientRect();
+      let maxBottom = br.top;
+      for (const child of box.children) {
+        const cr = child.getBoundingClientRect();
+        if (cr.height > 0 && cr.bottom > maxBottom) maxBottom = cr.bottom;
+      }
+      const gap = Math.round(br.bottom - maxBottom);
+      if (gap > 160) voids.push({ area: sel, gap });
+    }
+    const strip = document.querySelector(".floor-finish-strip");
+    const work = document.querySelector(".floor-work");
+    if (strip && work) {
+      const gap = Math.round(strip.getBoundingClientRect().top - work.getBoundingClientRect().bottom);
+      if (gap > 160) voids.push({ area: "work-to-strip", gap });
+    }
+
+    const floorText = document.querySelector(".floor-win")?.textContent ?? "";
+    const hasLanePrefix = /\bLane:/i.test(floorText);
+    const hasRawPerm = /permission request\(s\)/i.test(floorText);
+
+    // Check every visible .floor-btn label is not clipped and stays inside its enclosing card/row/bar.
+    const clippedBtns = [];
+    let footerBtnCount = 0;
+    const btnContainers = [".floor-station", ".floor-unblock-row", ".floor-ticker-wrap", ".floor-disconn-banner", ".floor-drawer-head"];
+    for (const btn of document.querySelectorAll(".floor-win .floor-btn")) {
+      const br = btn.getBoundingClientRect();
+      if (br.width === 0 || br.height === 0) continue;
+      if (btn.closest(".floor-st-foot")) footerBtnCount++;
+      if (btn.scrollHeight > btn.clientHeight + 1 || btn.scrollWidth > btn.clientWidth + 1) {
+        clippedBtns.push({
+          reason: "label-clipped",
+          text: (btn.textContent ?? "").trim(),
+          scrollH: btn.scrollHeight,
+          clientH: btn.clientHeight,
+          scrollW: btn.scrollWidth,
+          clientW: btn.clientWidth,
+        });
+      }
+      for (const cSel of btnContainers) {
+        const host = btn.closest(cSel);
+        if (!host) continue;
+        const hr = host.getBoundingClientRect();
+        if (br.top < hr.top - 1 || br.bottom > hr.bottom + 1 || br.left < hr.left - 1 || br.right > hr.right + 1) {
+          clippedBtns.push({
+            reason: "outside-host",
+            host: cSel,
+            text: (btn.textContent ?? "").trim(),
+            btnRect: { t: Math.round(br.top), b: Math.round(br.bottom), l: Math.round(br.left), r: Math.round(br.right) },
+            hostRect: { t: Math.round(hr.top), b: Math.round(hr.bottom), l: Math.round(hr.left), r: Math.round(hr.right) },
+          });
+        }
+        break;
+      }
+    }
+
+    return { sh, ih, sw, iw, clipped, clippedBtns, footerBtnCount, voids, hasLanePrefix, hasRawPerm };
+  });
+
+  assert.ok(report.sh <= report.ih + 2, `${label} vertical scroll: ${JSON.stringify(report)}`);
+  assert.ok(report.sw <= report.iw + 2, `${label} horizontal scroll: ${JSON.stringify(report)}`);
+  assert.deepEqual(report.clipped, [], `${label} clipped cards: ${JSON.stringify(report.clipped)}`);
+  assert.deepEqual(report.clippedBtns, [], `${label} clipped/overflowing buttons: ${JSON.stringify(report.clippedBtns)}`);
+  assert.deepEqual(report.voids, [], `${label} empty region > 160px: ${JSON.stringify(report.voids)}`);
+  assert.equal(report.hasLanePrefix, false, `${label} must not show "Lane:" text`);
+  assert.equal(report.hasRawPerm, false, `${label} must not show raw "permission request(s)" text`);
+  return report;
+}
+
+async function readSwitchMetrics(page) {
+  return page.evaluate(() => {
+    const sw = document.querySelector('[data-testid="pv-switch"]');
+    if (!sw) return null;
+    const pressed = sw.querySelector('.pv-switch-btn[aria-pressed="true"]');
+    const inactive = sw.querySelector('.pv-switch-btn[aria-pressed="false"]');
+    const swCs = getComputedStyle(sw);
+    const prCs = pressed ? getComputedStyle(pressed) : null;
+    const inCs = inactive ? getComputedStyle(inactive) : null;
+    return {
+      gap: swCs.gap,
+      padding: swCs.padding,
+      pressedBorderTop: prCs?.borderTopWidth ?? null,
+      pressedFontWeight: prCs?.fontWeight ?? null,
+      inactiveBorderTop: inCs?.borderTopWidth ?? null,
+    };
+  });
+}
+
+function routeListOnly(routes) {
+  return routes.filter(Array.isArray);
+}
+
+test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @ 1080p & 4K), highlight flash, inspector, disconnected, light", { skip }, async (t) => {
+  if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+
+    // 1. Default unchanged, switch to Floor, clear active switch, inspector ~320px, highlight flash clears & re-fires, reload & switch back
+    let normal1080Metrics = null;
+    {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(
+          fx.agents,
+          `if (!sessionStorage.getItem("__floor_init")) { sessionStorage.setItem("__floor_init", "1"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)}); }`,
+        ),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+
+      page.on("pageerror", (err) => console.error("[floor-browser pageerror]", err.stack || err.message));
+      page.on("console", (msg) => { if (msg.type() === "error") console.error("[floor-browser console.error]", msg.text()); });
+
+      // Default stays Map — verify switch metrics match base (ccb082f5e) outside Floor
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("floor-view").count(), 0);
+      const mapSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(mapSwitchMetrics, {
+        gap: "1px",
+        padding: "2px",
+        pressedBorderTop: "0px",
+        pressedFontWeight: "400",
+        inactiveBorderTop: "0px",
+      }, `Map switch metrics unchanged from base: ${JSON.stringify(mapSwitchMetrics)}`);
+
+      // Donut switch metrics match base
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 10_000 });
+      const donutSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(donutSwitchMetrics, mapSwitchMetrics, `Donut switch metrics unchanged from base: ${JSON.stringify(donutSwitchMetrics)}`);
+
+      // Timeline switch metrics match base
+      await page.getByTestId("pv-switch-timeline").click();
+      await page.getByTestId("pv-switch-timeline").waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForTimeout(150);
+      const timelineSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(timelineSwitchMetrics, mapSwitchMetrics, `Timeline switch metrics unchanged from base: ${JSON.stringify(timelineSwitchMetrics)}`);
+
+      // Switch to Floor — Floor-scoped switch style applies
+      await page.getByTestId("pv-switch-floor").click();
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "floor");
+      assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
+      const floorSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(floorSwitchMetrics, {
+        gap: "2px",
+        padding: "2px",
+        pressedBorderTop: "1px",
+        pressedFontWeight: "700",
+        inactiveBorderTop: "1px",
+      }, `Floor-scoped switch metrics preserved: ${JSON.stringify(floorSwitchMetrics)}`);
+
+      // Active view switch button is visually distinct from inactive buttons
+      const switchStyle = await page.evaluate(() => {
+        const active = document.querySelector('[data-testid="pv-switch-floor"]');
+        const inactive = document.querySelector('[data-testid="pv-switch-map"]');
+        const a = getComputedStyle(active);
+        const b = getComputedStyle(inactive);
+        return {
+          activeBg: a.backgroundColor,
+          inactiveBg: b.backgroundColor,
+          activeShadow: a.boxShadow,
+          inactiveShadow: b.boxShadow,
+        };
+      });
+      assert.notEqual(switchStyle.activeBg, switchStyle.inactiveBg, "Active view switch bg differs from inactive");
+      assert.notEqual(switchStyle.activeShadow, switchStyle.inactiveShadow, "Active view switch indicator differs");
+
+      await page.waitForTimeout(500);
+
+      // No Try button inside Floor
+      assert.equal(await page.getByTestId("floor-view").locator("button", { hasText: /^try$/i }).count(), 0);
+
+      // Layout check & screenshot 1920x1080 normal
+      const normal1080Report = await checkFloorLayout(page, "1920x1080 normal");
+      assert.ok(normal1080Report.footerBtnCount >= 1, "1920x1080 normal has footer Chat button(s)");
+      const ticker1080Text = await page.locator(".floor-ticker-text").textContent();
+      assert.match(ticker1080Text ?? "", /\b1 permission request$/, "Singular permission request wording");
+      normal1080Metrics = await page.evaluate(() => ({
+        stName: parseFloat(getComputedStyle(document.querySelector(".floor-st-name")).fontSize),
+        nextName: parseFloat(getComputedStyle(document.querySelector(".floor-next-name")).fontSize),
+        finName: parseFloat(getComputedStyle(document.querySelector(".floor-fin-name")).fontSize),
+        chunksH: document.querySelector(".floor-chunks").getBoundingClientRect().height,
+      }));
+      await maybeShot(page, "1920x1080_normal.png");
+
+      // Highlight flash test (Item 5): clean on first load, flashes on change, clears past 1s tick, flashes again on 2nd change
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "No highlight on first load");
+      const change1Agents = fx.agents.map((a) =>
+        a.id === "hw-b2"
+          ? { ...a, status: "error", lastError: "Sensor drift check failed", activeTurn: undefined }
+          : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), change1Agents);
+      await page.locator('[data-changed="true"]').first().waitFor({ state: "visible", timeout: 5_000 });
+      // Wait past 1s clock tick + 900ms clear timer
+      await page.waitForTimeout(1_400);
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "Highlight clears after ~900ms despite 1s tick");
+
+      // Second change flashes again and clears
+      const change2Agents = change1Agents.map((a) =>
+        a.id === "hw-b2"
+          ? { ...a, status: "running", lastError: undefined, activeTurn: { turnId: "t2b", startedAt: new Date().toISOString() } }
+          : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), change2Agents);
+      await page.locator('[data-changed="true"]').first().waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForTimeout(1_400);
+      assert.equal(await page.locator('[data-changed="true"]').count(), 0, "Second highlight clears after ~900ms");
+
+      // Clicking a map tile opens Inspector (~320px wide) WITHOUT moving the map, and moves focus in!
+      const mapBefore = await page.getByTestId("floor-map").boundingBox();
+      const firstTile = page.locator('[data-testid^="floor-tile-"]').first();
+      const firstTileId = await firstTile.getAttribute("data-testid");
+      await firstTile.click();
+      await page.getByTestId("floor-inspector").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("floor-inspector").getAttribute("aria-modal"), null, "Inspector drawer is non-modal");
+      assert.equal(
+        await page.evaluate(() => {
+          const d = document.querySelector('[data-testid="floor-inspector"]');
+          return Boolean(d && d.contains(document.activeElement));
+        }),
+        true,
+        "Inspector takes focus on open",
+      );
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-inspector-close",
+        "Tab inside inspector moves to Close button",
+      );
+      // Live refresh must NOT steal focus from inside the open inspector
+      const refreshAgents = fx.agents.map((a) =>
+        a.id === "hw-b1" ? { ...a, lastMessage: "Live refresh check while inspector focused" } : a,
+      );
+      await page.evaluate((next) => window.__floorPushRoster(next), refreshAgents);
+      await page.waitForTimeout(150);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-inspector-close",
+        "Live refresh must not steal focus inside inspector",
+      );
+      const inspBox = await page.getByTestId("floor-inspector").boundingBox();
+      assert.ok(inspBox.width <= 330, `Inspector should be ~320px wide, got ${inspBox.width}`);
+      const mapAfter = await page.getByTestId("floor-map").boundingBox();
+      assert.equal(Math.round(mapBefore.y), Math.round(mapAfter.y), "Map Y unchanged when inspector opens");
+      assert.equal(Math.round(mapBefore.width), Math.round(mapAfter.width), "Map width unchanged when inspector opens");
+      assert.equal(Math.round(mapBefore.height), Math.round(mapAfter.height), "Map height unchanged when inspector opens");
+      await maybeShot(page, "1920x1080_inspector.png");
+
+      // Escape in an open modal <dialog> (ApprovalDialog) must NOT also close the inspector
+      await page.evaluate(() => {
+        const d = document.createElement("dialog");
+        d.className = "shell-v2-approval";
+        d.setAttribute("data-testid", "test-approval-dialog");
+        const b = document.createElement("button");
+        b.textContent = "Close approval";
+        b.onclick = () => d.close();
+        d.appendChild(b);
+        d.addEventListener("close", () => d.remove());
+        document.body.appendChild(d);
+        d.showModal();
+        b.focus();
+      });
+      await page.getByTestId("test-approval-dialog").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await page.getByTestId("test-approval-dialog").waitFor({ state: "detached", timeout: 2_000 }).catch(() => {});
+      const diagDebug = await page.evaluate(() => {
+        const d = document.querySelector('[data-testid="test-approval-dialog"]');
+        return { count: d ? 1 : 0, open: d?.open ?? false };
+      });
+      assert.equal(diagDebug.count, 0, `Modal dialog closes on first Escape: ${JSON.stringify(diagDebug)}`);
+      assert.equal(await page.getByTestId("floor-inspector").count(), 1, "Inspector stays open when Escape closes ApprovalDialog");
+
+      // Escape while typing in the chat box must NOT close the inspector or lose typed text
+      const chatBoxState = await page.evaluate(() => {
+        let ta = document.querySelector('#shell-v2-overlord-chat .composer textarea, .shell-v2-center footer.composer textarea');
+        let injected = false;
+        if (!ta) {
+          ta = document.createElement("textarea");
+          ta.setAttribute("data-testid", "test-chat-input");
+          document.body.appendChild(ta);
+          injected = true;
+        }
+        ta.focus();
+        return { injected, selector: injected ? '[data-testid="test-chat-input"]' : "" };
+      });
+      const chatInput = chatBoxState.injected
+        ? page.getByTestId("test-chat-input")
+        : page.locator('#shell-v2-overlord-chat .composer textarea, .shell-v2-center footer.composer textarea').first();
+      await chatInput.fill("keep this draft text");
+      await chatInput.press("Escape");
+      assert.equal(await page.getByTestId("floor-inspector").count(), 1, "Inspector stays open on Escape in chat box");
+      assert.equal(await chatInput.inputValue(), "keep this draft text", "Typed text preserved on Escape in chat box");
+      if (chatBoxState.injected) {
+        await page.evaluate(() => document.querySelector('[data-testid="test-chat-input"]')?.remove());
+      } else {
+        await chatInput.fill("");
+      }
+
+      // Focus back in inspector, Escape closes inspector and returns focus to opener tile
+      await page.getByTestId("floor-inspector-close").focus();
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("floor-inspector").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        firstTileId,
+        "Inspector returns focus to opener tile on close",
+      );
+
+      // Opener removed while inspector is open: Escape falls back safely to floor-view (not body)
+      await firstTile.click();
+      await page.getByTestId("floor-inspector").waitFor({ state: "visible" });
+      await page.evaluate((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`);
+        if (el) el.remove();
+      }, firstTileId);
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("floor-inspector").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-view",
+        "Inspector falls back to floor-view when opener is gone",
+      );
+
+      // Feed opens with focus inside (non-modal) and returns focus to Feed toggle on Escape
+      await page.getByTestId("floor-feed-toggle").click();
+      await page.getByTestId("floor-feed-drawer").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("floor-feed-drawer").getAttribute("aria-modal"), null, "Feed drawer is non-modal");
+      assert.equal(
+        await page.evaluate(() => {
+          const d = document.querySelector('[data-testid="floor-feed-drawer"]');
+          return Boolean(d && d.contains(document.activeElement));
+        }),
+        true,
+        "Feed drawer takes focus on open",
+      );
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("floor-feed-drawer").count(), 0);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "floor-feed-toggle",
+        "Feed drawer returns focus to Feed button on close",
+      );
+
+      // Reload remembers Floor
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
+
+      // Switch back to Map
+      await page.getByTestId("pv-switch-map").click();
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "map");
+
+      await context.close();
+    }
+
+    // 2. Matrix: normal at 1440/1920/2560/3200; quiet/one-moving/busy at 1920x1080 and 3200x1800
+    const matrix = [
+      ["normal", "normal", [{ width: 1440, height: 900 }, { width: 2560, height: 1440 }, { width: 3200, height: 1800 }]],
+      ["quiet", "quiet", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
+      ["one-moving", "one_moving", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
+      ["busy", "busy", [{ width: 1920, height: 1080 }, { width: 3200, height: 1800 }]],
+    ];
+    for (const [mode, fileSlug, viewports] of matrix) {
+      for (const vp of viewports) {
+        const fx = makeFixtures(mode);
+        const { page, context } = await openPage({
+          contextOptions: { viewport: vp, colorScheme: "dark" },
+          initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
+          routeHandlers: routeListOnly(makeRoutes(fx)),
+          url,
+        });
+        await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+        if (mode === "quiet") {
+          await page.getByTestId("floor-approved").waitFor({ state: "visible", timeout: 10_000 });
+          assert.equal(await page.getByTestId("floor-unblock").count(), 0, "Unblock takes zero space when empty");
+        }
+        await page.waitForTimeout(550);
+        const layoutReport = await checkFloorLayout(page, `${vp.width}x${vp.height} ${mode}`);
+        if (mode === "normal") {
+          assert.ok(layoutReport.footerBtnCount >= 1, `${vp.width}x${vp.height} normal has footer Chat button(s)`);
+        }
+
+        if (mode === "normal" && vp.width === 3200) {
+          const metrics4k = await page.evaluate(() => ({
+            stName: parseFloat(getComputedStyle(document.querySelector(".floor-st-name")).fontSize),
+            nextName: parseFloat(getComputedStyle(document.querySelector(".floor-next-name")).fontSize),
+            finName: parseFloat(getComputedStyle(document.querySelector(".floor-fin-name")).fontSize),
+            chunksH: document.querySelector(".floor-chunks").getBoundingClientRect().height,
+          }));
+          assert.ok(metrics4k.stName > normal1080Metrics.stName + 6, `4K moving title scales up (${metrics4k.stName} vs ${normal1080Metrics.stName})`);
+          assert.ok(metrics4k.nextName > normal1080Metrics.nextName + 6, `4K next title scales up (${metrics4k.nextName} vs ${normal1080Metrics.nextName})`);
+          assert.ok(metrics4k.finName > normal1080Metrics.finName + 6, `4K finished title scales up (${metrics4k.finName} vs ${normal1080Metrics.finName})`);
+          assert.ok(metrics4k.chunksH > normal1080Metrics.chunksH + 8, `4K progress bar scales up (${metrics4k.chunksH} vs ${normal1080Metrics.chunksH})`);
+        }
+
+        if (mode === "quiet" && vp.width === 3200) {
+          const apBox = await page.getByTestId("floor-approved").boundingBox();
+          const nxBox = await page.getByTestId("floor-next").boundingBox();
+          assert.ok(apBox && nxBox && apBox.height > nxBox.height, `Quiet 4K Approved (${apBox?.height}) must be taller than Next up (${nxBox?.height})`);
+        }
+
+        if (mode === "busy") {
+          const ubRows = await page.locator('[data-testid^="floor-ub-"]').count();
+          const hasMore = await page.getByTestId("floor-unblock-more").count();
+          assert.ok(ubRows === 5 || hasMore === 1, `Busy day must show all 5 unblock items or +N more (rows=${ubRows}, more=${hasMore})`);
+          if (vp.width === 1920) {
+            const compactStations = await page.locator('.floor-station[data-compact="true"]').count();
+            assert.ok(compactStations >= 1, `1920x1080 busy day must collapse overflowing moving cards to 1-row compact (got ${compactStations})`);
+            const busyDoneCheck = await page.evaluate(() => {
+              const box = document.querySelector(".floor-done-box");
+              const items = Array.from(box?.querySelectorAll(".floor-fin-item") ?? []);
+              const inSecondLine = items.every((el) => !!el.querySelector(".floor-fin-sub-row .floor-fin-time"));
+              const truncated = items
+                .map((el) => el.querySelector(".floor-fin-name"))
+                .filter((n) => n && n.scrollWidth > n.clientWidth + 2)
+                .map((n) => n.textContent);
+              return { count: items.length, isCols3: !!box?.classList.contains("cols-3"), inSecondLine, truncated };
+            });
+            assert.ok(busyDoneCheck.isCols3 && busyDoneCheck.count > 0, `1920x1080 busy uses 3 cols (${JSON.stringify(busyDoneCheck)})`);
+            assert.equal(busyDoneCheck.inSecondLine, true, "3-col busy finished cards put time on second line beside Live");
+            assert.deepEqual(busyDoneCheck.truncated, [], `3-col busy finished names must fit without truncation: ${JSON.stringify(busyDoneCheck.truncated)}`);
+          }
+        }
+
+        if (mode === "busy" && vp.width === 1920) {
+          const moreBtn = page.locator('[data-testid="floor-moving-more"], [data-testid="floor-done-more"], [data-testid="floor-next-more"]').first();
+          const moreId = await moreBtn.getAttribute("data-testid");
+          await moreBtn.click();
+          await page.getByTestId("floor-list-drawer").waitFor({ state: "visible" });
+          assert.equal(await page.getByTestId("floor-list-drawer").getAttribute("aria-modal"), null, "List drawer is non-modal");
+          assert.equal(
+            await page.evaluate(() => {
+              const d = document.querySelector('[data-testid="floor-list-drawer"]');
+              return Boolean(d && d.contains(document.activeElement));
+            }),
+            true,
+            "List drawer takes focus on open",
+          );
+          await page.keyboard.press("Escape");
+          assert.equal(await page.getByTestId("floor-list-drawer").count(), 0);
+          assert.equal(
+            await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+            moreId,
+            "List drawer returns focus to opener button on close",
+          );
+        }
+
+        if (vp.width === 1920 || vp.width === 3200) {
+          await maybeShot(page, `${vp.width}x${vp.height}_${fileSlug}.png`);
+        }
+        await context.close();
+      }
+    }
+
+    // 3. Disconnected state (no duplicate 'disconnected' in ticker)
+    {
+      const fx = makeFixtures("disconnected");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("floor-disconnected-banner").waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await page.getByTestId("floor-view").getAttribute("data-disconnected"), "true");
+      const tickerText = await page.getByTestId("floor-ticker").textContent();
+      assert.doesNotMatch(tickerText ?? "", /disconnected/i, "Ticker must not duplicate banner's disconnected wording");
+      await page.waitForTimeout(350);
+      await maybeShot(page, "1920x1080_disconnected.png");
+      await context.close();
+    }
+
+    // 4. Zero-features empty state (centered)
+    {
+      const fx = makeFixtures("empty");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-empty").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(300);
+      await maybeShot(page, "1920x1080_empty.png");
+      await context.close();
+    }
+
+    // 5. Light theme live tile contrast
+    {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "light" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor");`, "light"),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(450);
+      const liveOpacity = await page.locator('.floor-tile.tone-live').first().evaluate((el) => parseFloat(getComputedStyle(el).opacity));
+      assert.ok(liveOpacity >= 0.85, `Light theme live tile opacity should be raised for contrast, got ${liveOpacity}`);
+      await maybeShot(page, "1920x1080_light.png");
+      await context.close();
+    }
+  });
+});
+
+test("Timeline toolbar pv-switch renders with opaque well/border, distinct active button, and >=4.5:1 contrast (dark and light)", { skip }, async (t) => {
+  if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+
+    for (const theme of ["dark", "light"]) {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        initScript: makeInitScript(
+          fx.agents,
+          `localStorage.setItem("vs.skin", "off"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");`,
+          theme,
+        ),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+
+      await page.locator(".tb-viewtoggle .pv-switch").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(400);
+
+      const report = await page.evaluate(() => {
+        const parseRgba = (s) => {
+          if (!s) return null;
+          const m = s.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+          if (!m) return null;
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+        };
+        const over = (fg, bg) => {
+          const a = fg.a + bg.a * (1 - fg.a);
+          if (a === 0) return { r: 0, g: 0, b: 0, a: 0 };
+          return {
+            r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a,
+            g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a,
+            b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a,
+            a,
+          };
+        };
+        const effectiveBg = (el) => {
+          const layers = [];
+          let cur = el;
+          while (cur) {
+            const c = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (c && c.a > 0) layers.push(c);
+            cur = cur.parentElement;
+          }
+          let base = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = layers.length - 1; i >= 0; i--) base = over(layers[i], base);
+          return base;
+        };
+        const lum = ({ r, g, b }) => {
+          const ch = (v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+        };
+        const contrast = (fg, bg) => {
+          const l1 = lum(fg);
+          const l2 = lum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const sw = document.querySelector(".tb-viewtoggle .pv-switch");
+        const active = sw.querySelector('.pv-switch-btn[aria-pressed="true"]');
+        const inactive = Array.from(sw.querySelectorAll('.pv-switch-btn[aria-pressed="false"]'));
+        const swCs = getComputedStyle(sw);
+        const aCs = getComputedStyle(active);
+        const wellRgba = parseRgba(swCs.backgroundColor);
+        const borderRgba = parseRgba(swCs.borderTopColor);
+        const aBg = effectiveBg(active);
+        const aFg = over(parseRgba(aCs.color), aBg);
+
+        const inactiveDetails = inactive.map((btn) => {
+          const cs = getComputedStyle(btn);
+          const bg = effectiveBg(btn);
+          const fg = over(parseRgba(cs.color), bg);
+          return {
+            text: (btn.textContent ?? "").trim(),
+            bg: cs.backgroundColor,
+            color: cs.color,
+            shadow: cs.boxShadow,
+            contrast: Number(contrast(fg, bg).toFixed(2)),
+          };
+        });
+
+        return {
+          inPvWin: Boolean(sw.closest(".pv-win")),
+          wellBg: swCs.backgroundColor,
+          wellAlpha: wellRgba?.a ?? 0,
+          borderColor: swCs.borderTopColor,
+          borderWidth: swCs.borderTopWidth,
+          borderAlpha: borderRgba?.a ?? 0,
+          gap: swCs.gap,
+          activeText: (active.textContent ?? "").trim(),
+          activeBg: aCs.backgroundColor,
+          activeColor: aCs.color,
+          activeShadow: aCs.boxShadow,
+          activeBorderTop: aCs.borderTopWidth,
+          activeContrast: Number(contrast(aFg, aBg).toFixed(2)),
+          inactive: inactiveDetails,
+        };
+      });
+
+      assert.equal(report.inPvWin, false, `${theme} Timeline toolbar switch is outside .pv-win`);
+      assert.ok(report.wellAlpha > 0, `${theme} switch well must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(parseFloat(report.borderWidth) >= 1 && report.borderAlpha > 0, `${theme} switch border must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(report.activeShadow !== "none" || report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button must be visually distinct: ${JSON.stringify(report)}`);
+      assert.ok(report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button bg must differ from inactive: ${JSON.stringify(report)}`);
+      assert.ok(report.activeContrast >= 4.5, `${theme} active button contrast must be >= 4.5:1 (got ${report.activeContrast}): ${JSON.stringify(report)}`);
+      for (const b of report.inactive) {
+        assert.ok(b.contrast >= 4.5, `${theme} inactive button "${b.text}" contrast must be >= 4.5:1 (got ${b.contrast}): ${JSON.stringify(report)}`);
+      }
+
+      await maybeShot(page, `timeline_toolbar_${theme}.png`);
+      await context.close();
+    }
+  });
+});

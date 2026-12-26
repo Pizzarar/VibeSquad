@@ -455,6 +455,7 @@ export function parseArgs(argv) {
     "background",
     "serverPing",
     "full",
+    "orphan",
     "force",
     "print",
     "stdin",
@@ -843,7 +844,7 @@ Usage:
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
-  vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
+  vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (healthy self-handoff is refused; pass --reason if wedged; --profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--server-only] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). --server-only bounces serve.mjs only (zero drain on POSIX when runner closure + pending["runner-restart"] are clean; promotes to full on win32 or when runner needs restart). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. --force-full skips the server-only fast path and runs a full drain + runner restart. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
     Only if the owner asks, --window queues for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides). Window requests batch while queued and are refused during a drain or fire. An immediate request promotes queued tips.
@@ -884,7 +885,7 @@ Usage:
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
-  vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -1363,7 +1364,7 @@ async function commandHandoff(flags) {
   if (!judgment) {
     process.stderr.write("Judgment not filled: rerun with `vs handoff --judgment-file <file>` or `vs handoff --judgment -` (never hand-edit the packet).\n");
   }
-  process.stderr.write("Packet written. This does NOT start a successor: run `vs lead handoff` (or the handoff_lead MCP tool) to transfer the lane.\n");
+  process.stderr.write("Packet written. This does NOT start a successor: run `vs lead handoff` (pass `--reason \"<why>\"` if wedged) or `handoff_lead` to transfer the lane.\n");
   return 0;
 }
 
@@ -2889,6 +2890,7 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.leadAction === "retire" ? { action: "retire" } : {}),
       ...(flags.lane ? { lane: String(flags.lane) } : {}),
       ...(flags.steer ? { steer: String(flags.steer) } : {}),
+      ...(flags.reason ? { reason: String(flags.reason) } : {}),
       ...(flags.force ? { force: true } : {}),
       ...(flags.profile !== undefined ? { profile: String(flags.profile) } : {}),
     };
@@ -3049,7 +3051,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
   if (verb === "lead") {
     const sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub !== "handoff" && sub !== "retire") {
-      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
+      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
     }
     if (flags.profile === true || (flags.profile !== undefined && !String(flags.profile).trim())) throw new Error('vs lead handoff --profile needs a lead profile name (see `vs profiles --role lead`)');
     if (sub === "retire" && flags.profile !== undefined) throw new Error("vs lead retire does not take --profile (it only applies to vs lead handoff)");
@@ -5096,7 +5098,7 @@ function commandWorktree(flags) {
   if (sub === "help" || sub === "-h") {
     process.stdout.write(
       "Usage:\n" +
-      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]\n" +
+      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]\n" +
       "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
@@ -5107,11 +5109,11 @@ function commandWorktree(flags) {
   }
 
   if (sub === "create" || sub === "add") {
-    const allowedCreateFlags = new Set(["_", "base", "branch", "full", "json", "ref", "alt"]);
+    const allowedCreateFlags = new Set(["_", "base", "branch", "full", "json", "orphan", "ref", "alt"]);
     for (const [k, v] of Object.entries(flags)) {
       if (!allowedCreateFlags.has(k) || ((k === "ref" || k === "alt") && Array.isArray(v) && v.length > 0)) {
         const cliFlag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
-        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
       }
     }
     const posBranch = flags._[1];
@@ -5125,21 +5127,21 @@ function commandWorktree(flags) {
     }
     const branch = String(posBranch ?? flagBranch).trim();
     if (!branch) {
-      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]");
+      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]");
     }
     if (branch.startsWith("-")) {
-      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
     }
     const posBase = flags._[2] !== undefined ? String(flags._[2]).trim() : "";
     if (flags._[2] !== undefined && !posBase) {
       throw new Error("worktree create: base ref cannot be empty");
     }
     if (posBase.startsWith("-")) {
-      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
     }
     if (flags._.length > 3) {
       throw new Error(
-        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`,
+        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`,
       );
     }
     const hasFlagBase = Object.hasOwn(flags, "base");
@@ -5152,9 +5154,14 @@ function commandWorktree(flags) {
     }
     // idea-1376 + idea-3000: base new units on origin/<default> after a bounded fetch, or an explicit <base-ref> / --base <ref>.
     // idea-3483 + idea-3526: omit heavy root review/media dirs by default via per-worktree sparse checkout; --full opts out.
+    // idea-561: --orphan creates an unborn branch (also auto-selected when the repo has no commits yet).
     const explicitBase = flagBase || posBase;
+    if (flags.orphan && explicitBase) {
+      throw new Error("worktree create: cannot pass both --orphan and a base ref");
+    }
     const res = createManagedWorktree(repoRoot, branch, {
       ...(explicitBase ? { baseRef: explicitBase } : {}),
+      ...(flags.orphan ? { orphan: true } : {}),
       ...(flags.full ? { full: true } : {}),
       warn: (line) => process.stderr.write(`${String(line).replace(/[\r\n]+/g, " ").trim()}\n`),
     });

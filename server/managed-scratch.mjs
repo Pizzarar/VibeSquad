@@ -905,7 +905,7 @@ function purgeTrash(rootR) {
 }
 
 /** Rename into .trash (fails on an open handle on Windows), then delete without following links. */
-function removeLocalUnit(real, rootR, project, unit) {
+function removeLocalUnit(real, rootR, project, unit, onBeat = null) {
   let trash;
   try {
     trash = ensureRealDir(rootR, SCRATCH_TRASH_DIR);
@@ -920,7 +920,7 @@ function removeLocalUnit(real, rootR, project, unit) {
     return { action: "kept", reason: c === "EBUSY" || c === "EPERM" || c === "EACCES" ? "open-handle" : `rename-failed (${c})` };
   }
   try {
-    removeTreeNoFollow(dest, normPath(trash));
+    removeTreeNoFollow(dest, normPath(trash), undefined, Infinity, onBeat);
   } catch (e) {
     return { action: "trashed", reason: `trash-partial (${errCode(e)})` };
   }
@@ -1433,9 +1433,9 @@ export function sweepScratch({
       } catch {
         return keep("escape");
       }
-      const remove = () => {
+      const remove = (onBeat = null) => {
         const finalPin = pinReason();
-        return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit);
+        return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit, onBeat);
       };
       // idea-3793 L2: when no outer guardRemoval holds the runner lock, take lockUnusedWorktree here so the delete step
       // always checks a fresh complete roster under the runner create/unarchive lock.
@@ -1446,7 +1446,11 @@ export function sweepScratch({
           pick: (agents) => liveAgentCwds(agents, { now }),
           pickIds: (agents) => sweepLiveAgentIds(agents, { now, idleMs }),
         });
-        if (guard.reason) return { action: "kept", reason: guard.reason };
+        if (guard.reason) {
+          return guard.holdingAgentIds?.length
+            ? { action: "kept", reason: guard.reason, holders: guard.holdingAgentIds }
+            : { action: "kept", reason: guard.reason };
+        }
         try {
           if (!unregistered && rec.file) {
             const recReason = recheckScratchRecordForRemoval(rec, {
@@ -1455,7 +1459,7 @@ export function sweepScratch({
             });
             if (recReason) return { action: "kept", reason: recReason };
           }
-          return remove();
+          return remove(() => guard.release.beat?.(false));
         } finally {
           guard.release();
         }

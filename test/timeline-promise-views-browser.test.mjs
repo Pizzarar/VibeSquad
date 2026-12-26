@@ -359,7 +359,10 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       release();
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(250);
-      assert.equal(await page.getByTestId("pv-switch").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-map").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-donut").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-timeline").isVisible(), true);
+      assert.equal(await page.getByTestId("pv-switch-floor").isVisible(), true);
       await context.close();
     }
 
@@ -1533,7 +1536,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
       assert.equal(afterComposerShiftTab.isTextarea, false, "Shift+Tab from chat composer did not move focus");
 
       // Covered map content behind backdrop is not reachable by Tab from either side.
-      await page.getByTestId("pv-switch-timeline").focus();
+      await page.getByTestId("pv-switch-floor").focus();
       await page.keyboard.press("Tab");
       const fromBeforeMap = await page.evaluate(() => {
         const sc = document.querySelector(".pv-map-scroll");
@@ -3712,5 +3715,61 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
         await context.close();
       }
     }
+  });
+});
+
+test("Donut preview renders picture cleanly at 390x844 and ImageLightbox shows fallback on image error", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const svgImg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#2b3a67"/></svg>`;
+    const payload = makeDemoPromisesPayload();
+
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "dark" },
+      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+      routeHandlers: [
+        ["**/ui/promise/*.webp", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: svgImg })],
+        ...makeRoutes((r) => r.fulfill({ json: payload })),
+      ],
+      url: `${baseUrl}/?team=vibesquad`,
+    });
+
+    const tlTab = page.locator("#shell-v2-phone-tab-timeline");
+    await tlTab.waitFor({ state: "visible", timeout: 20_000 });
+    await tlTab.tap();
+    await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForFunction(() => {
+      const img = document.querySelector(".pv-phone-preview-media .pv-thumb-lg img:not(.pv-worker-sprite)");
+      return img && img.complete && img.naturalWidth === 800;
+    });
+    const layout = await page.evaluate(() => {
+      const img = document.querySelector(".pv-phone-preview-media .pv-thumb-lg img:not(.pv-worker-sprite)");
+      const card = document.querySelector(".pv-phone-preview-media");
+      const ir = img?.getBoundingClientRect();
+      const cr = card?.getBoundingClientRect();
+      return {
+        imgW: ir ? ir.width : 0,
+        imgH: ir ? ir.height : 0,
+        fitsX: Boolean(ir && cr && ir.left >= cr.left - 2 && ir.right <= cr.right + 2),
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert.ok(layout.imgW > 0 && layout.imgH > 0, `Donut preview picture should have non-zero size at 390x844: ${JSON.stringify(layout)}`);
+    assert.equal(layout.fitsX, true, `Donut preview picture must fit inside its preview card at 390x844: ${JSON.stringify(layout)}`);
+    assert.ok(layout.docOverflow <= 0, `No horizontal overflow on Donut at 390x844: ${JSON.stringify(layout)}`);
+
+    // Open lightbox and verify ImageLightbox shows fallback on image error instead of broken <img>.
+    await page.locator(".pv-phone-preview-media [data-testid='pv-preview-open']").tap();
+    const lightbox = page.getByTestId("pv-image-lightbox");
+    await lightbox.waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      const img = document.querySelector(".pv-lightbox-img");
+      if (img) img.dispatchEvent(new Event("error"));
+    });
+    await page.getByTestId("pv-image-lightbox-error").waitFor({ state: "visible" });
+    assert.match(await page.getByTestId("pv-image-lightbox-error").innerText(), /Preview could not be loaded/);
+    assert.equal(await page.locator(".pv-lightbox-img").count(), 0, "broken img must be replaced by fallback");
+    await page.keyboard.press("Escape");
+    await lightbox.waitFor({ state: "hidden" });
+    await context.close();
   });
 });

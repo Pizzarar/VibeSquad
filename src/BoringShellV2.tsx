@@ -22,7 +22,7 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, onShellStorage, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  applyPlain, cockpitTrack, formatUsd, hasRecordedSpend, holdTargets, onShellStorage, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { featureName } from "./featureTimelineLogic";
@@ -681,7 +681,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest, navGen = 0 }: {
+export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest, navGen = 0 }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -862,12 +862,6 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   const revert = owner && project && <RevertToClassic key={project.id} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
-  const exploring = parseExploringLaneKey(effectiveSelected);
-  // Selection follows what the track shows (same trackMode as the track): once Promise slots replace the Live rows without any
-  // scheduled work (a proposal arrived), a selected lane row no longer exists, so its card is dropped.
-  const mode = trackMode(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
-  const laneRowGone = !!exploring && mode.showSlots && !mode.hasScheduledWork;
-  useEffect(() => { if (laneRowGone) setSelected(null); }, [laneRowGone, setSelected]);
   // New look: one chat for every page, moved into place by the dock. Old looks render it inside each layout.
   const chatHost = useChatHost();
   const publishedExtras = usePublishedExtras();

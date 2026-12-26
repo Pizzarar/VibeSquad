@@ -288,29 +288,39 @@ test("nothing is applied after unmount (pending flush and late responses)", asyn
   }
 });
 
-test("newer revision drops pending flush for that project", async () => {
+test("arrived result is not dropped when a reload hangs; newer arrival supersedes and slow older response is dropped", async () => {
   const { useHomeProjectStatuses } = await loadHook();
   const h = createHarness();
   try {
     const api = h.render(useHomeProjectStatuses, ["a"]);
     const first = h.fetches[0];
-    h.resolveProject(first, { projects: {}, work: [{ workId: "stale" }] });
+    h.resolveProject(first, { projects: {}, work: [{ workId: "rev1" }] });
     await h.flushMicrotasks();
     assert.equal(h.rafs.size, 1);
 
-    // Start a newer revision before the first flush fires.
+    // Start a reload (rev 2) that hangs before the first flush fires.
     api.refresh();
     assert.equal(h.fetches.length, 2);
     h.runRafs();
-    h.runTimers();
-    assert.equal(h.stateUpdates.length, 0, "stale rev 1 entry must be dropped when rev 2 starts");
+    assert.equal(h.stateUpdates.length, 1, "already-arrived rev 1 must still be drawn when rev 2 hangs");
+    assert.equal(h.state.get("a").status.work[0].workId, "rev1");
 
-    // Rev 2 resolves and applies cleanly.
-    h.resolveProject(h.fetches[1], { projects: {}, work: [{ workId: "fresh" }] });
+    // Rev 2 eventually resolves and applies cleanly.
+    h.resolveProject(h.fetches[1], { projects: {}, work: [{ workId: "rev2" }] });
     await h.flushMicrotasks();
     h.runRafs();
-    assert.equal(h.stateUpdates.length, 1);
-    assert.equal(h.state.get("a").status.work[0].workId, "fresh");
+    assert.equal(h.stateUpdates.length, 2);
+    assert.equal(h.state.get("a").status.work[0].workId, "rev2");
+
+    // Rev 3 arrives before flush, then rev 4 also arrives before flush -> only rev 4 draws.
+    api.refresh();
+    api.refresh();
+    h.resolveProject(h.fetches[2], { projects: {}, work: [{ workId: "rev3-late" }] });
+    h.resolveProject(h.fetches[3], { projects: {}, work: [{ workId: "rev4" }] });
+    await h.flushMicrotasks();
+    h.runRafs();
+    assert.equal(h.stateUpdates.length, 3);
+    assert.equal(h.state.get("a").status.work[0].workId, "rev4");
   } finally {
     h.restore();
   }

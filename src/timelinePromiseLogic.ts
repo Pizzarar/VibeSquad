@@ -6,7 +6,7 @@ export const PROMISE_VIEW_KEY = "vs.timeline.promiseView.v1";
 export const PROMISE_SORT_KEY = "vs.timeline.promiseSort.v1";
 export const PROMISE_REFRESH_MS = 10_000;
 
-export type TimelinePromiseViewMode = "map" | "donut" | "timeline";
+export type TimelinePromiseViewMode = "map" | "donut" | "timeline" | "floor";
 export type TimelinePromiseSortMode = "order" | "closest" | "recent" | "working";
 
 export const PROMISE_SORT_OPTIONS: readonly { id: TimelinePromiseSortMode; label: string }[] = [
@@ -84,7 +84,7 @@ type StorageLike = Pick<Storage, "getItem" | "setItem"> | null | undefined;
 export function readPromiseViewMode(store: StorageLike): TimelinePromiseViewMode {
   try {
     const raw = store?.getItem(PROMISE_VIEW_KEY);
-    if (raw === "map" || raw === "donut" || raw === "timeline") return raw;
+    if (raw === "map" || raw === "donut" || raw === "timeline" || raw === "floor") return raw;
   } catch {
     // storage may be unavailable
   }

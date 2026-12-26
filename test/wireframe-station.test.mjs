@@ -599,3 +599,39 @@ test("build requests persist, validate, isolate projects, and gate captureAfterB
   // valid: picture strictly after build request for current artifact and version
   assert.equal(m.captureAfterBuildRequest(afterCap, reqV1, "ma_1", 1), true);
 });
+
+test("pending build requests are only recorded when matching text is sent to the drafted target", () => {
+  const m = L;
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+  m.resetPendingBuildRequestsForTest();
+
+  const text = m.buildRequestText({ screenName: "Usage", screenId: "usage", version: 2, artifactId: "ma_usage" });
+  const match = text.split("\n")[0];
+  m.stagePendingBuildRequest({ project: "vibesquad", artifactId: "ma_usage", version: 2, targetId: "rn-lead", match });
+
+  // Unsent draft does not record anything
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {});
+
+  // Unrelated message or wrong target does not record it
+  assert.deepEqual(m.commitPendingBuildRequests("rn-lead", "hello there", store, "2026-12-26T10:00:00.000Z"), []);
+  assert.deepEqual(m.commitPendingBuildRequests("rn-other", text, store, "2026-12-26T10:00:00.000Z"), []);
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {});
+
+  // Matching send (with minor owner edit appended) records it once
+  const sent = `${text}\nUse slightly bigger buttons.`;
+  assert.deepEqual(
+    m.commitPendingBuildRequests("rn-lead", sent, store, "2026-12-26T10:01:00.000Z"),
+    [{ project: "vibesquad", artifactId: "ma_usage", version: 2, saved: true }],
+  );
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {
+    ma_usage: { version: 2, at: "2026-12-26T10:01:00.000Z" },
+  });
+
+  // Subsequent send does not re-record
+  assert.deepEqual(m.commitPendingBuildRequests("rn-lead", text, store, "2026-12-26T10:02:00.000Z"), []);
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {
+    ma_usage: { version: 2, at: "2026-12-26T10:01:00.000Z" },
+  });
+  m.resetPendingBuildRequestsForTest();
+});

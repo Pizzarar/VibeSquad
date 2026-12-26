@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
-import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams } from "./studio-scheduler.mjs";
+import { isWorkWakeBlocked, listWakeWork, readSchedulerState, teams as schedulerTeams } from "./studio-scheduler.mjs";
 import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
 import { liveReplyLead, withReplyLane } from "./owner-replies.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -350,11 +350,11 @@ async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, unitsOnly 
 
 // Like a cold lead handoff, supply only the current position for each eligible
 // work item. Recheck the same authorization and slot gates as an ordinary kick.
-function classicResumeContext(active, storage) {
+function classicResumeContext(active, storage, readTickState) {
   const context = [];
   for (const w of active) {
     const { project: team, lane, workId, kind, promiseRef } = w;
-    if (!checkStudioSpawnGate({ ...storage, team, lane, role: "kick", workId, kind, promiseRef }).allowed) continue;
+    if (!checkStudioSpawnGate({ ...storage, team, lane, role: "kick", workId, kind, promiseRef, state: readTickState() }).allowed) continue;
     const checkpoint = w.checkpoints?.at(-1);
     const { nextAction, lastPlayableRef, directionRef, verificationSha } = checkpoint ?? w;
     context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: defangPromptFences(checkpoint?.summary?.slice(0, 500)),
@@ -384,6 +384,7 @@ export function createIdleLaneKick({
   log = ({ teamId, laneId, text }) => appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type: "metric", text }),
   // B11a: lowercased ids of asleep Squads, read EVERY tick (mtime-cached).
   asleepTeams = () => asleepTeamIds(readTeamsConfig(rootDir)),
+  readState = (opts) => readSchedulerState(opts),
   stateFile = null, // unit nudge state kept across server restarts; null = memory only
 } = {}) {
   const idleSince = new Map(); // agent id -> ms first seen idle (or its lastProgressAt)
@@ -464,13 +465,13 @@ export function createIdleLaneKick({
   const idOf = (i) => String(i.unit.id ?? "").toLowerCase();
 
   /** The units nothing holds: not named by an open owner question, and allowed by the project's work gate. */
-  async function freeUnits(lane, units) {
+  async function freeUnits(lane, units, readTickState) {
     const mates = lane.agents.map((x) => x.a);
     if (await openNeedsYou(lane.teamId, lane.laneId, mates)) {
       const held = await heldUnits(lane.teamId, lane.laneId, mates, units.map((i) => i.unit));
       units = units.filter((i) => !held.has(idOf(i)));
     }
-    return units.filter((i) => checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick", kickItem: i.unit, ...storage }).allowed);
+    return units.filter((i) => checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick", kickItem: i.unit, ...storage, state: readTickState() }).allowed);
   }
 
   /** The lane's open work, read again once the cached read is older than workTtlMs. */
@@ -504,7 +505,7 @@ export function createIdleLaneKick({
   }
 
   /** Open units in a lane with no live lead: nobody there can own them, so the Overlord hears it, once per unit list. */
-  async function reportNoLead({ k, lane, team, reg, agents, items, t0, results }) {
+  async function reportNoLead({ k, lane, team, reg, agents, items, t0, results, readTickState }) {
     const listOf = (list) => list.filter((i) => i.unit).map(idOf).sort().join("|");
     const cached = listOf(items);
     if (!cached || noLeadTold.get(k) === cached || t0 - noLeadSince.get(k) < idleMs) return;
@@ -514,7 +515,7 @@ export function createIdleLaneKick({
     workCache.set(k, { at: t0, items: fresh });
     const list = listOf(fresh);
     if (!list || noLeadTold.get(k) === list) return;
-    const units = await freeUnits(lane, fresh.filter((i) => i.unit));
+    const units = await freeUnits(lane, fresh.filter((i) => i.unit), readTickState);
     if (!units.length || paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return;
     const sent = await send(ov.id, noLeadText(lane.laneId, units.map((i) => i.text)), { serverPing: true });
     if (sent?.delivered === false) return;
@@ -524,7 +525,7 @@ export function createIdleLaneKick({
   }
 
   /** Nudge an idle lead about its open units. True when the lane has nudgeable units (so its cards wait), whether or not one was sent now. */
-  async function nudgeUnits({ k, lane, target, team, reg, hub, agents, items, t0, results }) {
+  async function nudgeUnits({ k, lane, target, team, reg, hub, agents, items, t0, results, readTickState }) {
     const keyOfUnits = (list) => list.map((i) => `${idOf(i)}=${i.unit.status ?? ""}`).sort().join("|");
     // The list moved since the last nudge: that is progress, so the clock and the gaps start again.
     const moved = (run, list) => {
@@ -557,7 +558,7 @@ export function createIdleLaneKick({
     }
     if (moved(run, units)) return true;
     const all = keyOfUnits(units);
-    units = await freeUnits(lane, units);
+    units = await freeUnits(lane, units, readTickState);
     if (!units.length) {
       if (!due) return true; // held for now: the run and its gaps stay
       endRun(k);
@@ -672,6 +673,18 @@ export function createIdleLaneKick({
     await forgetNoLead(byLane, reg, t0);
     const results = [];
     const asleep = asleepTeams() ?? new Set();
+    let tickState;
+    const readTickState = () => {
+      if (tickState === undefined) {
+        try {
+          tickState = readState(storage) ?? {};
+        } catch {
+          // Non-null invalid object avoids re-reading disk per item while still enforcing pause and STUDIO_STATE_INVALID.
+          tickState = {};
+        }
+      }
+      return tickState;
+    };
     for (const [k, lane] of byLane) {
       // B11a: an asleep Squad gets no kick and no Overlord escalation. The episode resets so a wake can kick on the next tick.
       const scope = { project: lane.teamId, lane: lane.laneId, role: "kick" };
@@ -735,7 +748,7 @@ export function createIdleLaneKick({
         if (await asked()) continue;
         if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
         const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
-        const context = classicResumeContext(active, storage);
+        const context = classicResumeContext(active, storage, readTickState);
         const replyScope = { teamId: lane.teamId, laneId: lane.laneId, baseHome };
         const sent = await withReplyLane(replyScope, async store => {
           const reply = store.savedFor(target, { restore: true });
@@ -768,8 +781,8 @@ export function createIdleLaneKick({
         if (busyWorkers || t0 - idleSince.get(target.id) < idleMs) continue;
       }
       let wc = await cachedWork(k, lane.teamId, lane.laneId, t0, { unitsOnly: hub });
-      if (!lead) await reportNoLead({ k, lane, team, reg, agents, items: wc.items, t0, results });
-      else if (await nudgeUnits({ k, lane, target, team, reg, hub, agents, items: wc.items, t0, results })) continue;
+      if (!lead) await reportNoLead({ k, lane, team, reg, agents, items: wc.items, t0, results, readTickState });
+      else if (await nudgeUnits({ k, lane, target, team, reg, hub, agents, items: wc.items, t0, results, readTickState })) continue;
       if (hub || ep.acted) continue;
       wc = workCache.get(k) ?? wc;
       const work = lead ? wc.items : wc.items.filter((i) => !i.unit); // units are the lead's work, never a Buddy's
@@ -789,7 +802,7 @@ export function createIdleLaneKick({
         }
         const gate = checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
           workId: candidate.workId, promiseRef: candidate.promiseRef, kind: candidate.kind,
-          kickItem: card ?? candidate.unit ?? candidate, rootDir, homeDir: baseHome });
+          kickItem: card ?? candidate.unit ?? candidate, rootDir, homeDir: baseHome, state: readTickState() });
         if (gate.allowed) {
           top = candidate;
           break;

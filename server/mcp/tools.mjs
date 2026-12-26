@@ -1199,7 +1199,9 @@ async function handoffLead(ctx, args = {}) {
   }
   // idea-359: optional successor profile (a role=lead profile); validated by the shared lead-handoff path. Default: inherit.
   if (args.profile !== undefined && args.profile !== null && typeof args.profile !== "string") throw new Error("handoff_lead profile must be a string");
+  if (args.reason !== undefined && args.reason !== null && typeof args.reason !== "string") throw new Error("handoff_lead reason must be a string");
   const profile = clean(args.profile).slice(0, 120);
+  const reason = clean(args.reason).slice(0, 200);
   if (profile && action === "retire") throw new Error("handoff_lead profile applies to a handoff, not a retire (spawn the new lead with that profile instead)");
   const force = args.force === true;
   // A fresh successor already carrying the requested profile is the same request again; another profile is a real new handoff.
@@ -1285,6 +1287,7 @@ async function handoffLead(ctx, args = {}) {
   }
   let target;
   let trigger;
+  let selfVerdict = null;
   if (callerRole === "brainstorm") {
     const { team, lane } = ctx.identity;
     if (!team || !lane) throw new Error("cannot hand off a lead: caller has no team and lane");
@@ -1361,11 +1364,30 @@ async function handoffLead(ctx, args = {}) {
     if (target.archivedAt || (target.status === "closed" && target.resumable !== true) || (known && (effectiveAgentRole(target) !== "lead" || isRetiredAgent(target)))) {
       throw new Error(`cannot hand off a lead: ${callerId} is not a live lead`);
     }
+    const { checkLeadSelfHandoff, selfHandoffVerdict } = await import("../lead-handoff.mjs");
+    if (!known) {
+      selfVerdict = selfHandoffVerdict(target, { reason, force, stateUnreadable: true });
+      console.warn(`[vibesquad] handoff_lead ${callerId}: caller state unreadable; allowing handoff`);
+    } else {
+      selfVerdict = checkLeadSelfHandoff(target, { reason, force, rootDir: ctx.rootDir, baseHome: ctx.baseHome });
+    }
+    if (selfVerdict.refuse) throw new Error(`cannot hand off a lead: ${selfVerdict.message}`);
   } else {
     throw new Error(`cannot hand off a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or a lead may`);
   }
   const steer = clean(args.steer).slice(0, 2000);
-  const body = { trigger, agentId: target.id, callerId, retireImmediately: true, httpWaitMs: 180_000, ...(profile ? { profile } : {}), ...(trigger === "overlord" && steer ? { steer } : {}), ...(trigger === "overlord" && force ? { force: true } : {}) };
+  const forwardReason = trigger === "self" ? (reason || (selfVerdict?.allowReason === "state-unreadable" ? selfVerdict.logReason : "")) : "";
+  const body = {
+    trigger,
+    agentId: target.id,
+    callerId,
+    retireImmediately: true,
+    httpWaitMs: 180_000,
+    ...(profile ? { profile } : {}),
+    ...(trigger === "overlord" && steer ? { steer } : {}),
+    ...((trigger === "overlord" || trigger === "self") && force ? { force: true } : {}),
+    ...(forwardReason ? { reason: forwardReason } : {}),
+  };
   let res;
   let via = "server";
   if (ctx.performHandoff) {
@@ -1714,8 +1736,8 @@ export const VS_TOOLS = {
     run: reportTool,
   },
   handoff_lead: {
-    description: "Hand the lane's lead over to a successor (the lead-handoff flow: spawns it, re-parents workers, marks the old lead former-lead), or retire stale predecessor leads in the lane (action=\"retire\"). A Buddy hands off its own lane's live lead; a lead hands off itself (run `vs handoff --judgment-file <file>` first; never edit ~/.vibesquad files by hand); the Squad's Overlord (hub lead) may hand off any lane's lead in its Squad with an optional steer note for the successor. Optional profile: the role name \"lead\" (the tier ladder picks the model, skipping capped providers) instead of inheriting the old lead's profile; an old lead alias from `vs profiles --role lead` pins its provider/model. Unknown or non-lead profiles are refused. action=\"retire\" with force=true retires a LIVE lead too (the Squad's Overlord on another lane, or the owner; logged as a decision). Returns {id, title, oldLeadId}.",
-    inputSchema: obj({ action: { type: "string", enum: ["handoff", "retire"] }, lane: S, steer: S, force: { type: "boolean" }, profile: S }),
+    description: "Hand the lane's lead over to a successor (the lead-handoff flow: spawns it, re-parents workers, marks the old lead former-lead), or retire stale predecessor leads in the lane (action=\"retire\"). A Buddy hands off its own lane's live lead; a lead hands off itself only when compaction failed/stayed over, VS asked, or wedged with a non-empty reason (healthy leads compact in place; run `vs handoff --judgment-file <file>` first); the Squad's Overlord (hub lead) may hand off any lane's lead in its Squad with an optional steer note. Optional profile: the role name \"lead\" (the tier ladder picks the model, skipping capped providers) instead of inheriting the old lead's profile; an old lead alias from `vs profiles --role lead` pins its provider/model. Unknown or non-lead profiles are refused. action=\"retire\" with force=true retires a LIVE lead too (the Squad's Overlord on another lane, or the owner; logged as a decision). Returns {id, title, oldLeadId}.",
+    inputSchema: obj({ action: { type: "string", enum: ["handoff", "retire"] }, lane: S, steer: S, reason: S, force: { type: "boolean" }, profile: S }),
     run: handoffLead,
   },
   restart_buddy: {

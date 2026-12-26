@@ -180,14 +180,24 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       } else if (isBs) {
         await doRestart("provider-switch", undefined, nextProfile);
       } else {
+        const baseLabels = { ...nextLabels } as Record<string, string>;
+        delete baseLabels["vs.profile-derived"];
+        const derivedModel = Boolean(target.model && !target.modelPicked);
         const spawned = await runnerSpawn({
           config: {
             ...providerSwitchConfig(target),
             cwd: agent.cwd,
             title: agent.title ?? agent.id,
           },
-          labels: { ...nextLabels, "profile-override": "1" },
-          env: { VS_PROFILE_OVERRIDE: "1" },
+          labels: {
+            ...baseLabels,
+            "profile-override": "1",
+            ...(derivedModel ? { "vs.profile-derived": "model" } : {}),
+          },
+          env: {
+            VS_PROFILE_OVERRIDE: "1",
+            ...(derivedModel ? { VS_PROFILE_DERIVED: "model" } : {}),
+          },
         });
         const newId = spawned?.id;
         if (spawned) upsertLocalAgent(spawned);

@@ -437,7 +437,12 @@ test("Case (c) idea-2490: all worktree deletion paths keep worktrees held by idl
 
   for (const s of specs) {
     const [delRow] = removeTeamWorktrees([{ path: wts[s.branch], branch: s.branch }]);
-    assert.deepEqual([delRow.worktree, delRow.reason], ["kept", "live-cwd"], `removeTeamWorktrees should keep ${s.branch}`);
+    assert.equal(delRow.worktree, "kept", `removeTeamWorktrees should keep ${s.branch}`);
+    if (s.opts.autoArchived) {
+      assert.match(delRow.reason, /^auto-archive follow-up hold until \d{4}-\d{2}-\d{2}T/, `removeTeamWorktrees should explain auto-archive hold for ${s.branch}`);
+    } else {
+      assert.equal(delRow.reason, "live-cwd", `removeTeamWorktrees should keep ${s.branch}`);
+    }
     assert.ok(existsSync(wts[s.branch]), `${s.branch} still exists after removeTeamWorktrees`);
   }
 

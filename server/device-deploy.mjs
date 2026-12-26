@@ -32,7 +32,7 @@ import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
 import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
 import { killTree } from "./proc-tree.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
-import { pruneWorktreeEntry } from "./team-worktrees.mjs";
+import { guardScratchWorktreeRemoval, pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 export const DEPLOY_PHASES = Object.freeze(["queued", "preparing", "building", "installing", "launching", "done", "failed", "cancelled"]);
 export const TERMINAL_PHASES = Object.freeze(new Set(["done", "failed", "cancelled"]));
@@ -336,19 +336,26 @@ function cleanupScratch(repoRoot, scratchPath, scratchRoot) {
       }
     }
   }
-  if (repoRoot) {
-    try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not registered or already gone */ }
-  }
-  try { rmSync(join(scratchPath, "node_modules"), { force: true }); } catch {}
-  if (scratchRoot) {
-    try {
-      removeLocalScratch({ root: scratchRoot, path: scratchPath, project: info?.project ?? null, unit: info?.unit ?? null });
-    } catch { /* already gone or refused */ }
-  } else {
-    try { rmSync(scratchPath, { recursive: true, force: true }); } catch {}
-  }
-  if (repoRoot) {
-    pruneWorktreeEntry(repoRoot, scratchPath);
+  const guard = guardScratchWorktreeRemoval(scratchPath);
+  if (!guard.ok) return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  try {
+    if (repoRoot) {
+      try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not registered or already gone */ }
+    }
+    try { rmSync(join(scratchPath, "node_modules"), { force: true }); } catch {}
+    if (scratchRoot) {
+      try {
+        removeLocalScratch({ root: scratchRoot, path: scratchPath, project: info?.project ?? null, unit: info?.unit ?? null });
+      } catch { /* already gone or refused */ }
+    } else {
+      try { rmSync(scratchPath, { recursive: true, force: true }); } catch {}
+    }
+    if (repoRoot) {
+      pruneWorktreeEntry(repoRoot, scratchPath);
+    }
+    return { removed: true };
+  } finally {
+    guard.release();
   }
 }
 

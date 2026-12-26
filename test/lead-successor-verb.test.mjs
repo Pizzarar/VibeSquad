@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { seedDefaultPack } from "../server/profiles.mjs";
 import { createLeadHandoffCoordinator, performLeadHandoffHttp, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 import { callTool, createContext, VS_TOOLS } from "../server/mcp/tools.mjs";
-import { commandAgentVerb, runAgentVerb } from "../cli/vs.mjs";
+import { commandAgentVerb, parseArgs, runAgentVerb } from "../cli/vs.mjs";
 import { tokenFor, verifiedIdentity } from "./helpers/agent-token.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -133,13 +133,14 @@ test("Buddy on another lane is refused", async () => {
   } finally { t.cleanup(); }
 });
 
-test("lead on itself is ok (trigger self); lead on another lead is refused", async () => {
+test("lead on itself requires reason / failed compaction / VS request (trigger self); lead on another lead is refused", async () => {
   const t = setup({ callerRole: "lead", callerId: "rn-lead" });
   try {
     await assert.rejects(callTool(t.ctx, "handoff_lead", { id: "rn-lead-b" }), /only hand off itself/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { lane: "other" }), /only hand off itself/);
+    await assert.rejects(callTool(t.ctx, "handoff_lead", {}), /compacts.*in place.*keep working/i);
     assert.equal(t.calls.createAgent.length, 0);
-    const r = await callTool(t.ctx, "handoff_lead", {});
+    const r = await callTool(t.ctx, "handoff_lead", { reason: "wedged on tool loop" });
     assert.equal(r.id, "rn-succ-1");
     assert.equal(r.oldLeadId, "rn-lead");
     assert.equal(t.agents.get("rn-succ-1").labels["vs.handoff-trigger"], "self");
@@ -215,9 +216,9 @@ test("createAgent throws: old lead stays live and a retry spawns", async () => {
     const s = setup({ callerRole: "lead", callerId: "rn-lead" });
     try {
       s.behavior.createAgent = "throw";
-      await assert.rejects(callTool(s.ctx, "handoff_lead", {}), /spawn exploded/);
+      await assert.rejects(callTool(s.ctx, "handoff_lead", { reason: "wedged" }), /spawn exploded/);
       s.behavior.createAgent = null;
-      assert.equal((await callTool(s.ctx, "handoff_lead", {})).id, "rn-succ-1");
+      assert.equal((await callTool(s.ctx, "handoff_lead", { reason: "wedged" })).id, "rn-succ-1");
     } finally { s.cleanup(); }
   } finally { t.cleanup(); }
 });
@@ -388,7 +389,7 @@ test("Overlord handoff needs a lane, a same-Squad lane with a live lead; steer i
   } finally { t.cleanup(); }
   const s = setup({ callerRole: "lead", callerId: "rn-lead" });
   try {
-    await callTool(s.ctx, "handoff_lead", { steer: "ignored" });
+    await callTool(s.ctx, "handoff_lead", { steer: "ignored", reason: "wedged" });
     assert.doesNotMatch(s.calls.createAgent[0].initialPrompt, /OVERLORD STEER/);
   } finally { s.cleanup(); }
 });
@@ -563,7 +564,7 @@ test("O6: unknown token count fails open; self and Buddy triggers ignore the flo
   const s = setup({ callerRole: "lead", callerId: "rn-lead" });
   try {
     setTokens(s, "rn-lead", 1_000);
-    assert.equal((await callTool(s.ctx, "handoff_lead", {})).trigger, "self");
+    assert.equal((await callTool(s.ctx, "handoff_lead", { reason: "wedged" })).trigger, "self");
   } finally { s.cleanup(); }
 });
 
@@ -797,4 +798,51 @@ test("idea-360 review: settleDeduped evicts a slot entry from another old lead o
     assert.equal(t.agents.get("rn-rep").labels.role, "former-lead");
     assert.equal(t.agents.get(r.successorId).labels.role, "lead");
   } finally { t.cleanup(); }
+});
+
+test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff gate and forward --reason", async () => {
+  // 1. CLI healthy lead refused without --reason; allowed with --reason
+  {
+    const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+    try {
+      await assert.rejects(
+        commandAgentVerb("lead", parseArgs(["handoff"]), () => t.ctx, () => {}),
+        /compacts.*in place.*keep working/i,
+      );
+      let out = "";
+      await commandAgentVerb("lead", parseArgs(["handoff", "--reason", "wedged after rebase"]), () => t.ctx, (s) => { out += s; });
+      const res = JSON.parse(out);
+      assert.equal(res.id, "rn-succ-1");
+      assert.equal(t.agents.get("rn-lead").labels.role, "former-lead");
+    } finally { t.cleanup(); }
+  }
+
+  // 2. MCP allowed when VS asked (handoff-nudged) or latest compaction failed (vs.compact-outcome)
+  for (const labels of [{ "handoff-nudged": "1" }, { "vs.compact-outcome": "still-over" }]) {
+    const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+    try {
+      Object.assign(t.agents.get("rn-lead").labels, labels);
+      const r = await callTool(t.ctx, "handoff_lead", {});
+      assert.equal(r.id, "rn-succ-1");
+    } finally { t.cleanup(); }
+  }
+
+  // 3. MCP fails open when caller state cannot be read (fetchAgent returns null for caller)
+  {
+    const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+    try {
+      const seenBodies = [];
+      const origPerform = t.ctx.performHandoff;
+      t.ctx.performHandoff = async (body) => {
+        seenBodies.push(body);
+        return origPerform(body);
+      };
+      const origWithBackend = t.ctx.withBackend;
+      t.ctx.withBackend = (opts, fn) =>
+        origWithBackend(opts, (b) => fn({ ...b, fetchAgent: async () => ({ agent: null }) }));
+      const r = await callTool(t.ctx, "handoff_lead", {});
+      assert.equal(r.id, "rn-succ-1");
+      assert.match(seenBodies[0]?.reason ?? "", /state-unreadable/);
+    } finally { t.cleanup(); }
+  }
 });

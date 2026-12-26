@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, leadTurns, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, checkLeadSelfHandoff, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, latestCompactOutcomeFromLog, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/backend/runner-backend.mjs";
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
@@ -2090,9 +2090,9 @@ function compactFirstCoordinator(env, compactStep) {
   return { coordinator, agents, messages, created, addLead };
 }
 
-test("idea-2880: lead coordinator default tracker is on (life cap 5): compact-first at the flag, no nudge on ok", async () => {
-  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
-  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+test("idea-2880 / idea-3849: lead coordinator default tracker is on (no life cap): compact-first at the flag, no nudge on ok", async () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);
+  assert.equal(COMPACT_LIFE_CAP, 5);
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -2147,18 +2147,18 @@ for (const [kind, res] of [
   });
 }
 
-test("idea-2880: a lead past the compact life cap hands off instead (nudge), with no 6th attempt", async () => {
+test("idea-3849: a lead past 5 compactions keeps compacting in place (no life cap), no wrap-up nudge", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
   try {
     let calls = 0;
     const h = compactFirstCoordinator(env, async () => { calls += 1; return { outcome: "ok", after: 40_000 }; });
-    const lead = h.addLead("lead-cap", { [COMPACT_COUNT_LABEL]: String(LEAD_COMPACT_LIFE_CAP) });
+    const lead = h.addLead("lead-cap", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) });
     const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
-    assert.equal(calls, 0);
-    assert.equal(res.stage, "flag-150");
-    assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+    assert.equal(calls, 1);
+    assert.equal(res.stage, "compact");
+    assert.deepEqual(h.messages, []);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();
@@ -2182,7 +2182,7 @@ test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still 
   }
 });
 
-test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF env override, and disable via 0", (t) => {
+test("idea-3051 / idea-3850: lead turn-rotation threshold defaults to 0 (off), with top-level, Squad-level, and VS_LEAD_TURN_HANDOFF overrides", (t) => {
   const env = makeTempEnv();
   const prev = process.env.VS_LEAD_TURN_HANDOFF;
   t.after(() => {
@@ -2191,8 +2191,29 @@ test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF
     env.cleanup();
   });
   delete process.env.VS_LEAD_TURN_HANDOFF;
-  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 80);
+  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 0);
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
+
+  // Top-level leadTurnHandoff turns it on for Squads without a team override.
+  const teamsFile = join(env.dir, "teams.json");
+  const baseCfg = JSON.parse(readFileSync(teamsFile, "utf8"));
+  writeFileSync(teamsFile, JSON.stringify({ ...baseCfg, leadTurnHandoff: 80 }), "utf8");
   assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 80);
+
+  // Squad-level leadTurnHandoff overrides top-level (both positive and 0 = off).
+  writeFileSync(teamsFile, JSON.stringify({
+    ...baseCfg,
+    leadTurnHandoff: 80,
+    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 60 } : tm),
+  }), "utf8");
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 60);
+
+  writeFileSync(teamsFile, JSON.stringify({
+    ...baseCfg,
+    leadTurnHandoff: 80,
+    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 0 } : tm),
+  }), "utf8");
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
 
   process.env.VS_LEAD_TURN_HANDOFF = "45";
   assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 45);
@@ -2205,12 +2226,36 @@ test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF
   assert.equal(leadTurns({ turns: 12 }, 90), 90);
 });
 
-test("idea-3051: classic lead at 79 turns does not rotate; at >= 80 turns prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+test("idea-3850: classic lead at 80+ turns does NOT rotate when leadTurnHandoff is unset (default 0)", async (t) => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
   process.env.VIBESQUAD_HOME = env.vsHome;
   delete process.env.VS_LEAD_TURN_HANDOFF;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
+    env.cleanup();
+  });
+
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 40_000 }));
+  const lead = h.addLead("lead-turn-default-off", {}, "claude");
+  lead.status = "idle";
+  lead.turns = 200;
+
+  const r = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r.stage, "none");
+  assert.equal(r.triggered, false);
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.created.length, 0);
+});
+
+test("idea-3051: classic lead with explicit leadTurnHandoff=80 does not rotate at 79; at >= 80 prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  process.env.VS_LEAD_TURN_HANDOFF = "80";
   t.after(() => {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
@@ -2377,4 +2422,236 @@ test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an autom
   // An automatic predecessor's provider never steers the default chain (same as Resume Overlord, r14 H2).
   // r17 H3: one pick shared with Resume Overlord (successorCoordinatorChoice); no predecessor-provider argument.
   assert.match(modal, /successorCoordinatorChoice\(profilesState, laneId, preferred\)/);
+});
+
+test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/still-over compaction, VS-requested, wedged reason, unreadable state, and owner-started", async () => {
+  const mkCase = (leadLabels = {}) => {
+    const env = makeTempEnv();
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = env.vsHome;
+    resetLeadHandoffState();
+    const lead = {
+      id: "rn-lead-self",
+      title: "★ SITE POLISH ord2",
+      cwd: env.dir,
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "2", profile: "Lead", ...leadLabels },
+    };
+    const agents = new Map([[lead.id, lead]]);
+    let seq = 0;
+    const client = {
+      listAgents: async () => [...agents.values()],
+      fetchAgents: async () => ({ agents: [...agents.values()] }),
+      fetchAgent: async (id) => ({ agent: agents.get(id) ?? null }),
+      createAgent: async (p) => {
+        const a = { id: `rn-succ-${++seq}`, status: "idle", title: p.title, labels: { ...p.labels }, prompt: p.initialPrompt };
+        agents.set(a.id, a);
+        return { ...a, agent: a };
+      },
+      updateAgent: async (id, patch) => {
+        const a = agents.get(id);
+        if (a && patch?.labels) a.labels = { ...a.labels, ...patch.labels };
+        if (a && patch?.name) a.title = patch.name;
+        return { agent: a };
+      },
+      sendAgentPrompt: async () => ({ ok: true }),
+    };
+    const logPath = join(env.vsHome, "teams", "site", "log.jsonl");
+    const readLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+    const run = (body) =>
+      performLeadHandoffHttp(
+        { trigger: "self", agentId: lead.id, agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath, ...body },
+        env.dir,
+        { agentsForTest: [...agents.values()] },
+      );
+    const cleanup = () => {
+      if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prevHome;
+      env.cleanup();
+    };
+    return { env: { ...env, cleanup }, lead, agents, logPath, readLog, run };
+  };
+
+  // 1. Healthy lead with callerId and no reason -> 409 refused
+  {
+    const c = mkCase();
+    try {
+      await assert.rejects(
+        c.run({ callerId: c.lead.id }),
+        (e) => e.status === 409 && /compacts.*in place/i.test(e.message) && /keep working/i.test(e.message),
+      );
+      await assert.rejects(
+        c.run({ callerId: c.lead.id, force: true }),
+        (e) => e.status === 409 && /reason/i.test(e.message),
+      );
+    } finally { c.env.cleanup(); }
+  }
+
+  // 2. Latest compaction failed or stayed over (via label) -> allowed, reason logged
+  for (const outcome of ["failed", "still-over", "timeout"]) {
+    const c = mkCase({ "vs.compact-outcome": outcome });
+    try {
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true, outcome);
+      assert.match(c.readLog(), new RegExp(`reason=compact-${outcome}`));
+    } finally { c.env.cleanup(); }
+  }
+
+  // 3. Latest compaction failed (via lane log fallback when label is absent) -> allowed, reason logged
+  {
+    const c = mkCase();
+    try {
+      mkdirSync(join(c.env.vsHome, "teams", "site"), { recursive: true });
+      writeFileSync(
+        c.logPath,
+        JSON.stringify({ ts: new Date().toISOString(), lane: "site-polish", agent: c.lead.id, type: "metric", text: `compact-step lead agent=${c.lead.id} outcome=still-over before=160000 after=155000 cap=150000 ms=1000 attempts=1` }) + "\n",
+      );
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=compact-still-over/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 4. VS itself asked for the handoff (handoff-nudged or handoff-write-prompted) -> allowed, reason logged
+  for (const label of ["handoff-nudged", "handoff-write-prompted"]) {
+    const c = mkCase({ [label]: "1" });
+    try {
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true, label);
+      assert.match(c.readLog(), /reason=vs-requested/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 5. Lead declares itself wedged with non-empty reason -> allowed, reason logged
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({ callerId: c.lead.id, reason: "wedged on circular tool error" });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=wedged on circular tool error/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 6. Owner-started (no callerId) always works even when healthy
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({});
+      assert.equal(r.ok, true);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 7. Unreadable state -> fails open (allowed) and logs state-unreadable
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({ callerId: c.lead.id, readCompactOutcome: () => { throw new Error("EACCES"); } });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=state-unreadable/);
+    } finally { c.env.cleanup(); }
+  }
+});
+
+test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounded tail read, and owner-asked hint", async (t) => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+
+  // L3: refusal hint mentions "the owner asked" for both normal and --force paths.
+  const healthyLead = { id: "rn-hint-1", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" } };
+  const vNormal = selfHandoffVerdict(healthyLead);
+  assert.equal(vNormal.refuse, true);
+  assert.match(vNormal.message, /the owner asked/i);
+  const vForce = selfHandoffVerdict(healthyLead, { force: true });
+  assert.equal(vForce.refuse, true);
+  assert.match(vForce.message, /the owner asked/i);
+
+  // L1: after a failed compaction is logged, re-arming writes an explicit cleared outcome so checkLeadSelfHandoff
+  // does NOT fall back to the old log entry and allow a healthy lead's handoff.
+  const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+  mkdirSync(dirname(logPath), { recursive: true });
+  writeFileSync(
+    logPath,
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      lane: "vibesquad",
+      agent: "lead-rearm-l1",
+      type: "metric",
+      text: "compact-step lead agent=lead-rearm-l1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+    }) + "\n",
+    "utf8",
+  );
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "failed" }));
+  const lead = h.addLead("lead-rearm-l1", {}, "claude");
+  lead.status = "idle";
+
+  // Crossing triggers failed compaction -> stamps vs.compact-outcome="failed"
+  await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 10_000 });
+  assert.equal(h.agents.get(lead.id).labels["vs.compact-outcome"], "failed");
+
+  // Drop below re-arm line -> re-arms and writes an explicit cleared outcome (not "")
+  await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 40_000 });
+  const afterRearm = h.agents.get(lead.id);
+  assert.ok(afterRearm.labels["vs.compact-outcome"] && afterRearm.labels["vs.compact-outcome"] !== "failed", "cleared outcome must be explicit non-empty value");
+  const verdictAfterRearm = checkLeadSelfHandoff(afterRearm, { rootDir: env.dir, baseHome: env.vsHome });
+  assert.equal(verdictAfterRearm.refuse, true, "re-armed healthy lead must be refused despite old outcome=failed in log");
+
+  // L1b: ok compaction also overwrites a prior failed outcome explicitly (not "").
+  const hOk = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 45_000 }));
+  const leadOk = hOk.addLead("lead-ok-l1", { "vs.compact-outcome": "failed" }, "claude");
+  leadOk.status = "idle";
+  writeFileSync(
+    logPath,
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      lane: "vibesquad",
+      agent: "lead-ok-l1",
+      type: "metric",
+      text: "compact-step lead agent=lead-ok-l1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+    }) + "\n",
+    { flag: "a", encoding: "utf8" },
+  );
+  await hOk.coordinator.evaluateLead(leadOk, { usedTokens: LEAD_FLAG_DEFAULT + 10_000 });
+  const afterOk = hOk.agents.get(leadOk.id);
+  assert.equal(afterOk.labels["vs.compact-outcome"], "ok");
+  assert.equal(checkLeadSelfHandoff(afterOk, { rootDir: env.dir, baseHome: env.vsHome }).refuse, true);
+
+  // L2: latestCompactOutcomeFromLog reads a bounded tail instead of the whole file.
+  const bigLog = join(env.vsHome, "teams", "bigteam", "log.jsonl");
+  mkdirSync(dirname(bigLog), { recursive: true });
+  const oldFailed = JSON.stringify({
+    ts: "2026-12-01T00:00:00.000Z",
+    lane: "biglane",
+    agent: "rn-tail-1",
+    type: "metric",
+    text: "compact-step lead agent=rn-tail-1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+  }) + "\n";
+  const noiseLine = JSON.stringify({ ts: "2026-12-26T00:00:00.000Z", lane: "biglane", agent: "rn-other", type: "note", text: "x".repeat(200) }) + "\n";
+  // > 2500 lines of noise after the ancient failed entry pushes it outside the bounded tail.
+  writeFileSync(bigLog, oldFailed + noiseLine.repeat(3000), "utf8");
+  assert.equal(
+    latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
+    null,
+    "ancient entry outside bounded tail should not be read",
+  );
+  // Appending a recent entry in the tail is found immediately.
+  const recentStillOver = JSON.stringify({
+    ts: "2026-12-26T12:00:00.000Z",
+    lane: "biglane",
+    agent: "rn-tail-1",
+    type: "metric",
+    text: "compact-step lead agent=rn-tail-1 outcome=still-over before=160000 after=155000 cap=150000 ms=500 attempts=1",
+  }) + "\n";
+  writeFileSync(bigLog, recentStillOver, { flag: "a", encoding: "utf8" });
+  assert.equal(
+    latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
+    "still-over",
+  );
 });

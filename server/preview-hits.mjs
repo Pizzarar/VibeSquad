@@ -16,7 +16,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
 import { checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
-import { pruneWorktreeEntry } from "./team-worktrees.mjs";
+import { guardScratchWorktreeRemoval, pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 export const REPRO_COMMANDS = Object.freeze(["node", "npm"]);
 export const REPRO_TIMEOUT_MS = 120_000;
@@ -483,10 +483,17 @@ export async function verifyHit({ project, id, repoRoot, root = resolveManagedSc
     if (script && existsSync(script) && !insideReal(sc.path, script)) throw new HitError("UNSAFE_REPRO", "unsafe repro: script resolves outside the worktree");
     result = script && !existsSync(script) ? { code: 1, timedOut: false } : await run(argv, sc.path, timeoutMs, join(sc.path, ".vs-run"));
   } finally {
-    rmSync(join(sc.path, "node_modules"), { force: true });
-    git(repoRoot, "worktree", "remove", "--force", sc.path);
-    rmSync(sc.path, { recursive: true, force: true });
-    pruneWorktreeEntry(repoRoot, sc.path);
+    const guard = guardScratchWorktreeRemoval(sc.path, { env: home ? { ...process.env, VIBESQUAD_HOME: home } : process.env });
+    if (guard.ok) {
+      try {
+        rmSync(join(sc.path, "node_modules"), { force: true });
+        git(repoRoot, "worktree", "remove", "--force", sc.path);
+        rmSync(sc.path, { recursive: true, force: true });
+        pruneWorktreeEntry(repoRoot, sc.path);
+      } finally {
+        guard.release();
+      }
+    }
   }
   const passed = result.code === 0;
   const at = new Date().toISOString();

@@ -11,7 +11,7 @@ import { Runner } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
-import { ARCHIVE_LEDGER_FILE, archiveWorktree, cleanupProjectsFolder, defaultGit, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
+import { ARCHIVE_LEDGER_FILE, archiveWorktree, cleanupProjectsFolder, defaultGit, guardScratchWorktreeRemoval, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
 import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
 import { runHeavyInWorker } from "../server/worktree-autosweep.mjs";
 
@@ -104,19 +104,29 @@ test("projects cleanup keeps a live linked checkout when merged or unmerged", (t
   assert.equal(check().merged, false);
 });
 
-test("runner create and unarchive cannot register a live run during removal", (t) => {
-  const { repo, wt } = fixture(t);
+test("runner create and unarchive cannot register a live run during removal, and unrelated spawns are not blocked by slow remove", (t) => {
+  const { root, repo, wt } = fixture(t);
+  const otherCwd = join(root, "other");
+  mkdirSync(otherCwd, { recursive: true });
   recordAgent(wt, "parked", { archived: true });
   const runner = new Runner({ dir: agentsDir, adapters: { claude: {} }, bgProbe: null });
   t.after(() => runner.closeRosterWatch());
+  let createdDuringRemove = null;
   const guardedGit = (args, cwd, options) => {
-    if (args.includes("remove")) {
+    if (args.includes("worktree") && args.includes("move")) {
       assert.throws(() => runner.create({ provider: "claude", cwd: wt }), { status: 409 });
       assert.throws(() => runner.unarchive(agentId), { status: 409 });
+    }
+    if (args.includes("worktree") && args.includes("remove")) {
+      // idea-2785 M1: after the atomic move, the runner lock is released so spawns elsewhere proceed immediately.
+      createdDuringRemove = runner.create({ provider: "claude", cwd: otherCwd });
     }
     return git(args, cwd, options);
   };
   assert.deepEqual(removeSweptWorktree(repo, wt, { git: guardedGit }), { removed: true });
+  assert.equal(typeof createdDuringRemove, "string", "unrelated spawn succeeded while git worktree remove ran");
+  assert.match(createdDuringRemove, /^rn-/);
+  rmSync(join(agentsDir, `${createdDuringRemove}.jsonl`), { force: true });
   assert.throws(() => runner.unarchive(agentId), { status: 410, message: "worktree swept; spawn a fresh worker" });
 });
 
@@ -263,4 +273,46 @@ test("worktree removal honors a parked run in a runner's custom log directory", 
   rmSync(custom, { recursive: true });
   assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd-unknown (cannot read runner log directory custom-agent-dir)" });
   assert.ok(existsSync(wt));
+});
+
+test("idea-2785 L3: removeTeamWorktrees explains auto-archive follow-up hold expiry instead of generic live-cwd", (t) => {
+  const { repo, wt } = fixture(t);
+  const archiveTime = Date.now() - 10 * 60_000;
+  recordAgent(wt, "parked", { autoArchived: true, archiveTime });
+  const [row] = removeTeamWorktrees([{ path: wt, branch: "unit" }]);
+  assert.equal(row.worktree, "kept");
+  assert.match(row.reason, /^auto-archive follow-up hold until \d{4}-\d{2}-\d{2}T/);
+  assert.ok(existsSync(wt));
+  assert.ok(git(["branch", "--list", "unit"], repo));
+});
+
+test("idea-2785 M1: failed git worktree remove after atomic move restores the checkout to its original path", (t) => {
+  const { repo, wt } = fixture(t);
+  const failingGit = (args, cwd, opts) => {
+    if (args.includes("worktree") && args.includes("remove")) {
+      throw Object.assign(new Error("boom"), { stderr: "fatal: simulated dirty failure" });
+    }
+    return defaultGit(args, cwd, opts);
+  };
+  const res = removeSweptWorktree(repo, wt, { git: failingGit });
+  assert.equal(res.removed, false);
+  assert.match(res.reason, /simulated dirty failure/);
+  assert.ok(existsSync(wt), "worktree restored after remove failure");
+});
+
+test("idea-3232: guardScratchWorktreeRemoval refuses removal while a live lead/agent holds the scratch worktree", (t) => {
+  const { root, wt } = fixture(t);
+  recordAgent(wt, "idle");
+  const warnings = [];
+  const kept = guardScratchWorktreeRemoval(wt, { warn: (line) => warnings.push(line) });
+  assert.equal(kept.ok, false);
+  assert.equal(kept.reason, "live-cwd");
+  assert.deepEqual(kept.holdingAgentIds, [agentId]);
+  assert.match(warnings[0], new RegExp(agentId));
+
+  // No runner agents dir yet (isolated environment with no runner started): allowed.
+  const emptyHome = join(root, "empty-home");
+  const open = guardScratchWorktreeRemoval(wt, { env: { ...process.env, VIBESQUAD_HOME: emptyHome } });
+  assert.equal(open.ok, true);
+  open.release();
 });
