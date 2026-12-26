@@ -300,19 +300,31 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
 
 const isLinkedWorktreeModule = (gitDir, { readFile, sameDir }) => {
   // Submodules initialized inside a linked worktree store their gitdir at <commonDir>/worktrees/<wt>/modules/<name>
-  // (nested submodules: .../modules/<a>/modules/<b>) with no commondir of their own. Walk up to <wt> and verify its
-  // commondir points elsewhere so main-checkout submodules (<main>/.git/modules/<name>) stay 'main'.
+  // (names may contain slashes, e.g. modules/libs/foo; nested submodules: .../modules/<a>/modules/<b>) with no commondir
+  // of their own. Climb only through `modules/<name>` pairs starting at `gitDir` so main-checkout submodules
+  // (<main>/.git/modules/<name>) and unrelated paths stay 'main'.
   let cur = path.resolve(gitDir);
   try { cur = realpathSync.native(cur); } catch { /* keep resolved */ }
   for (;;) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return false;
-    if (path.basename(cur).toLowerCase() === 'modules' && path.basename(path.dirname(parent)).toLowerCase() === 'worktrees') {
+    let scan = path.dirname(cur);
+    if (scan === cur) return false;
+    while (path.basename(scan).toLowerCase() !== 'modules') {
+      if (exists(path.join(scan, 'HEAD')) || exists(path.join(scan, '.git'))) return false;
+      const up = path.dirname(scan);
+      if (up === scan) return false;
+      scan = up;
+    }
+    const parent = path.dirname(scan);
+    if (parent === scan) return false;
+    if (path.basename(path.dirname(parent)).toLowerCase() === 'worktrees') {
+      if (!exists(path.join(parent, 'HEAD'))) return false;
       try {
         const wtCommon = readFile(path.join(parent, 'commondir'), 'utf8').trim();
         if (wtCommon && !sameDir(parent, path.resolve(parent, wtCommon))) return true;
       } catch { /* not a linked worktree dir */ }
+      return false;
     }
+    if (!exists(path.join(parent, 'HEAD'))) return false;
     cur = parent;
   }
 };

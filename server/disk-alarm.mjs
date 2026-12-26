@@ -357,28 +357,45 @@ export function createDiskAlarm({
 } = {}) {
   let sweptAt = -Infinity;
   let lastSweepRetry = false;
-  async function kickSweep(reason) {
-    if (typeof autosweep !== "function") return { retry: false };
+  let lastQueuedSweep = null;
+  function trackQueued(p) {
+    const rec = { state: "pending" };
+    Promise.resolve(p).then(
+      (r) => { rec.state = r?.skipped || r?.queued ? "retry" : "ok"; },
+      () => { rec.state = "retry"; },
+    );
+    return rec;
+  }
+  async function kickSweep(reason, queuedSweep = null) {
+    if (typeof autosweep !== "function") return { retry: false, queuedSweep: null };
+    if (queuedSweep?.state === "ok") return { retry: false, queuedSweep: null };
+    if (queuedSweep?.state === "pending") return { retry: true, queuedSweep };
     const t = now();
-    if (t - sweptAt < SWEEP_KICK_MS) return { retry: lastSweepRetry };
+    if (t - sweptAt < SWEEP_KICK_MS) return { retry: lastSweepRetry, queuedSweep: lastQueuedSweep };
     sweptAt = t;
     lastSweepRetry = false;
+    lastQueuedSweep = null;
     try {
       await log("metric", `autosweep kicked: ${reason}`);
       const res = await autosweep();
-      if (res?.skipped || res?.queued) {
+      if (res?.queued) {
         lastSweepRetry = true;
-        return { retry: true };
+        lastQueuedSweep = res.result && typeof res.result.then === "function" ? trackQueued(res.result) : null;
+        return { retry: true, queuedSweep: lastQueuedSweep };
       }
-      return { retry: false };
+      if (res?.skipped) {
+        lastSweepRetry = true;
+        return { retry: true, queuedSweep: null };
+      }
+      return { retry: false, queuedSweep: null };
     } catch (e) {
       console.warn(`[vibesquad] disk-alarm: autosweep failed: ${e?.message ?? e}`);
       lastSweepRetry = true;
-      return { retry: true };
+      return { retry: true, queuedSweep: null };
     }
   }
-  const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
-  const scratchState = new Map(); // budget key -> { alarmed, loggedAt, loggedBytes }
+  const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed, retryPending, queuedSweep }
+  const scratchState = new Map(); // budget key -> { alarmed, retryPending, queuedSweep, loggedAt, loggedBytes }
   let probedAt = -Infinity;
 
   async function judgeScratch(dirs) {
@@ -396,7 +413,7 @@ export function createDiskAlarm({
     const t0 = now();
     const over = [];
     for (const d of budgets) {
-      const st = scratchState.get(d.name) ?? { alarmed: false, loggedAt: -Infinity, loggedBytes: 0 };
+      const st = scratchState.get(d.name) ?? { alarmed: false, retryPending: false, queuedSweep: null, loggedAt: -Infinity, loggedBytes: 0 };
       scratchState.set(d.name, st);
       if (!d.unit) {
         const delta = Math.abs(d.bytes - st.loggedBytes);
@@ -409,7 +426,11 @@ export function createDiskAlarm({
         }
       }
       if (!st.alarmed && d.bytes > d.budget) over.push(d);
-      if (!d.partial && d.bytes < d.budget * SCRATCH_REARM_RATIO) st.alarmed = false;
+      if (!d.partial && d.bytes < d.budget * SCRATCH_REARM_RATIO) {
+        st.alarmed = false;
+        st.retryPending = false;
+        st.queuedSweep = null;
+      }
     }
     if (!budgets.some((d) => d.partial)) {
       const present = new Set(budgets.map((d) => d.name));
@@ -424,13 +445,28 @@ export function createDiskAlarm({
     }
     for (const [project, exceeded] of overByProject) {
       // idea-3134: no needs-you card (the owner's Review click errored and the cleanup is automatic). Metric only, then autosweep.
-      const sizes = exceeded.map((d) => `${d.name} bytes=${d.bytes}`).join(" ");
-      await log("metric", `scratch-budget exceeded (${project}): ${sizes}`);
+      // Avoid repeating the metric line on every retry tick while an earlier kick is still pending.
+      const newExceeded = exceeded.filter((d) => !scratchState.get(d.name).retryPending);
+      if (newExceeded.length) {
+        const sizes = newExceeded.map((d) => `${d.name} bytes=${d.bytes}`).join(" ");
+        await log("metric", `scratch-budget exceeded (${project}): ${sizes}`);
+        if (!shouldRun()) return;
+      }
+      const existingQueued = newExceeded.length ? null : (exceeded.map((d) => scratchState.get(d.name).queuedSweep).find(Boolean) ?? null);
+      const sweepRes = await kickSweep(`scratch budget ${project}`, existingQueued);
       if (!shouldRun()) return;
-      const sweepRes = await kickSweep(`scratch budget ${project}`);
-      if (!shouldRun()) return;
-      // idea-3137: only consume the episode when autosweep actually ran (not skipped/failed), so next tick retries.
-      if (!sweepRes?.retry) for (const d of exceeded) scratchState.get(d.name).alarmed = true;
+      // idea-3137: only consume the episode when autosweep actually ran (not skipped/queued/failed), so next tick retries.
+      for (const d of exceeded) {
+        const st = scratchState.get(d.name);
+        if (sweepRes?.retry) {
+          st.retryPending = true;
+          st.queuedSweep = sweepRes.queuedSweep ?? null;
+        } else {
+          st.alarmed = true;
+          st.retryPending = false;
+          st.queuedSweep = null;
+        }
+      }
     }
   }
 
@@ -440,7 +476,7 @@ export function createDiskAlarm({
     // NTFS, btrfs and friends report no inode table (files = 0): blocks only there.
     const ipct = s.inodes > 0 ? Math.round((s.inodesFree / s.inodes) * 100) : null;
     const t0 = now();
-    const st = state.get(key) ?? { loggedAt: -Infinity, loggedPct: null, loggedIpct: null, alarmed: false };
+    const st = state.get(key) ?? { loggedAt: -Infinity, loggedPct: null, loggedIpct: null, alarmed: false, retryPending: false, queuedSweep: null };
     state.set(key, st);
     let logged = false, raised = false;
     const moved = Math.abs(pct - st.loggedPct) > DISK_LOG_DELTA_PTS || (ipct !== null && Math.abs(ipct - st.loggedIpct) > DISK_LOG_DELTA_PTS);
@@ -454,21 +490,34 @@ export function createDiskAlarm({
     }
     const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
     if (!st.alarmed && worst < DISK_LOW_PCT) {
-      const head = `Disk low on ${drive.replace(/:$/, "")}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
-      let dirs = [];
-      try {
-        dirs = (await topDirs?.()) ?? [];
-      } catch (e) {
-        console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
+      if (!st.retryPending) {
+        const head = `Disk low on ${drive.replace(/:$/, "")}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
+        let dirs = [];
+        try {
+          dirs = (await topDirs?.()) ?? [];
+        } catch (e) {
+          console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
+        }
+        if (!shouldRun()) return null;
+        await log("metric", formatTop(`${head} Biggest:`, dirs) ?? head); // idea-3134: metric only, never a card
+        if (!shouldRun()) return null;
+        raised = true;
       }
+      const sweepRes = await kickSweep(`disk low ${drive}`, st.queuedSweep);
       if (!shouldRun()) return null;
-      await log("metric", formatTop(`${head} Biggest:`, dirs) ?? head); // idea-3134: metric only, never a card
-      if (!shouldRun()) return null;
-      const sweepRes = await kickSweep(`disk low ${drive}`);
-      if (!shouldRun()) return null;
-      if (!sweepRes?.retry) st.alarmed = true; // only after the log and sweep succeeded: a failed/skipped kick retries next tick
-      raised = true;
-    } else if (st.alarmed && worst > DISK_REARM_PCT) st.alarmed = false;
+      if (sweepRes?.retry) {
+        st.retryPending = true;
+        st.queuedSweep = sweepRes.queuedSweep ?? null;
+      } else {
+        st.alarmed = true; // only after the log and sweep succeeded: a failed/skipped/queued kick retries next tick
+        st.retryPending = false;
+        st.queuedSweep = null;
+      }
+    } else if ((st.alarmed || st.retryPending) && worst > DISK_REARM_PCT) {
+      st.alarmed = false;
+      st.retryPending = false;
+      st.queuedSweep = null;
+    }
     return { drive, pct, ipct, logged, raised };
   }
 

@@ -308,4 +308,59 @@ test("idea-1423 M3: gitCheckoutKind classifies a submodule of a linked worktree 
   assert.equal(wtSub.repoRoot, fs.realpathSync(host));
   assert.equal(wtSub.worktreeRoot, fs.realpathSync(path.join(hostWt, "lib")));
   assert.equal((await gitCheckoutKind(hostWt)).kind, "worktree");
+
+  // Slash-named submodule (libs/foo) and nested submodule (libs/foo -> vendor/bar) inside a linked worktree.
+  const innerSrc = path.join(base, "inner-src");
+  fs.mkdirSync(innerSrc);
+  git(innerSrc, "init", "-q", "-b", "main");
+  git(innerSrc, "config", "user.email", "t@example.invalid");
+  git(innerSrc, "config", "user.name", "t");
+  fs.writeFileSync(path.join(innerSrc, "in.txt"), "in\n");
+  git(innerSrc, "add", ".");
+  git(innerSrc, "commit", "-q", "-m", "inner init");
+  const outerSrc = path.join(base, "outer-src");
+  fs.mkdirSync(outerSrc);
+  git(outerSrc, "init", "-q", "-b", "main");
+  git(outerSrc, "config", "user.email", "t@example.invalid");
+  git(outerSrc, "config", "user.name", "t");
+  git(outerSrc, "-c", "protocol.file.allow=always", "submodule", "add", "-q", innerSrc, "vendor/bar");
+  git(outerSrc, "commit", "-q", "-m", "add nested submodule");
+  git(host, "-c", "protocol.file.allow=always", "submodule", "add", "-q", outerSrc, "libs/foo");
+  git(host, "commit", "-q", "-m", "add slash submodule");
+  git(hostWt, "merge", "--ff-only", "-q", "main");
+  git(hostWt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q");
+
+  assert.equal((await gitCheckoutKind(path.join(host, "libs/foo"))).kind, "main-checkout");
+  const wtSlash = await gitCheckoutKind(path.join(hostWt, "libs/foo"));
+  assert.equal(wtSlash.kind, "worktree");
+  assert.equal(wtSlash.repoRoot, fs.realpathSync(host));
+  const wtNested = await gitCheckoutKind(path.join(hostWt, "libs/foo/vendor/bar"));
+  assert.equal(wtNested.kind, "worktree");
+  assert.equal(wtNested.repoRoot, fs.realpathSync(host));
+
+  // M1 repro: a plain checkout (.git dir) or a separate-git-dir repo under a crafted worktrees/W/modules path
+  // stays main-checkout.
+  const crafted = path.join(base, "X", "worktrees", "W", "modules", "proj");
+  fs.mkdirSync(crafted, { recursive: true });
+  fs.writeFileSync(path.join(base, "X", "worktrees", "W", "HEAD"), "ref: refs/heads/wt\n");
+  fs.writeFileSync(path.join(base, "X", "worktrees", "W", "commondir"), "../../elsewhere\n");
+  git(crafted, "init", "-q", "-b", "main");
+  assert.equal((await gitCheckoutKind(crafted)).kind, "main-checkout");
+
+  // Crafted separate-git-dir nested under a gitdir with HEAD (not inside a modules/ pair).
+  const fakeParentGitDir = path.join(base, "X", "worktrees", "W", "modules", "holder");
+  const sepGit = path.join(fakeParentGitDir, "sub", "sep-git");
+  const sepWork = path.join(base, "sep-work");
+  fs.mkdirSync(path.join(fakeParentGitDir, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(fakeParentGitDir, "HEAD"), "ref: refs/heads/main\n");
+  git(base, "init", "-q", `-b`, "main", `--separate-git-dir=${sepGit}`, sepWork);
+  assert.equal((await gitCheckoutKind(sepWork)).kind, "main-checkout");
+
+  // Crafted separate-git-dir under a working tree checkout containing .git.
+  const fakeCheckout = path.join(base, "X", "worktrees", "W", "modules", "wt-dir");
+  fs.mkdirSync(path.join(fakeCheckout, ".git"), { recursive: true });
+  const sepGit2 = path.join(fakeCheckout, "other-git");
+  const sepWork2 = path.join(base, "sep-work-2");
+  git(base, "init", "-q", "-b", "main", `--separate-git-dir=${sepGit2}`, sepWork2);
+  assert.equal((await gitCheckoutKind(sepWork2)).kind, "main-checkout");
 });

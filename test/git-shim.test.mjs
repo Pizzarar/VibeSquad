@@ -603,10 +603,11 @@ test('F5 (Low): reset --merge/--keep/--soft and a branch-moving reset are refuse
 });
 
 test('idea-2907: worker git shim skips */source-shim dirs when finding real git', { skip: !posix }, () => {
-  const env = { ...workerEnv, PATH: `${GIT_SHIM_DIR}:${SOURCE_SHIM_DIR}:${process.env.PATH}`, VS_SOURCE_NODE: '/nonexistent/node' };
-  const r = run(WT, ['commit', '--allow-empty', '-m', 'via-both-shims'], env);
+  const env = { ...workerEnv, PATH: `${GIT_SHIM_DIR}:${SOURCE_SHIM_DIR}:${process.env.PATH}` };
+  const extra = { VS_SOURCE_NODE: '/nonexistent/node' };
+  const r = run(WT, ['commit', '--allow-empty', '-m', 'via-both-shims'], env, extra);
   assert.equal(r.status, 0, `expected real git (not source-shim/git exit 77): status=${r.status} stderr=${r.stderr}`);
-  const refusedMain = run(MAIN, ['reset', '--hard'], env);
+  const refusedMain = run(MAIN, ['reset', '--hard'], env, extra);
   assert.equal(refusedMain.status, 128, `expected worker git-guard exit 128 (not source-shim exit 77): ${refusedMain.stderr}`);
   assert.match(refusedMain.stderr, /vs git-guard/);
 });
