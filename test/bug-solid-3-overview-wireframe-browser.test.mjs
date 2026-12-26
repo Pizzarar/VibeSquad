@@ -104,6 +104,7 @@ for (const skin of ["off", "on"]) {
 
       await clickStationTab(page, "wireframe");
       await page.waitForFunction(() => !document.querySelector('[data-testid="shell-v2-station-panel"]')?.hasAttribute("hidden"));
+      assert.equal(await toggle.isVisible(), false, "Project overview must close when returning to Wireframe");
       const urlAfter = page.url();
       console.log(`skin=${skin} urls: before=${urlBefore} during=${urlDuring} after=${urlAfter}`);
       const after = await page.evaluate(() => ({
@@ -127,6 +128,14 @@ for (const skin of ["off", "on"]) {
         sameChild: (document.querySelector('[data-testid="shell-v2-station-panel"]')?.querySelector(".wf-body, .wireframe-body, .wireframe-station, .wf-shell, .wf-station") ?? document.querySelector('[data-testid="shell-v2-station-panel"]')?.firstElementChild) === window.__idea3570.child,
       }));
       console.log(`skin=${skin} hasBoxes=${hasBoxes} afterTabSwitch.sameChild=${afterTabSwitch.sameChild}`);
+
+      // Opening Project overview and clicking a different station must close overview and switch to that station.
+      if (skin === "on") await openMockOverview(page);
+      else await openClassicOverview(page);
+      await toggle.waitFor({ state: "visible" });
+      await clickStationTab(page, "usage");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="shell-v2-station-panel"]')?.hasAttribute("hidden") && document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+      assert.equal(await toggle.isVisible(), false, "Project overview must close when switching to another station");
     }, { skin });
   });
 }
