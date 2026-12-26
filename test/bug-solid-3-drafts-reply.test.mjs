@@ -56,10 +56,12 @@ function walk(node, pred, out = []) {
   return out;
 }
 
-function makeStorage() {
-  const data = new Map();
+function makeStorage(initial = new Map()) {
+  const data = new Map(initial);
   return {
     data,
+    get length() { return data.size; },
+    key(i) { return [...data.keys()][i] ?? null; },
     getItem(k) { return data.has(k) ? data.get(k) : null; },
     setItem(k, v) { data.set(k, String(v)); },
     removeItem(k) { data.delete(k); },
@@ -181,10 +183,11 @@ test("idea-2605: ContextAnswerForm preserves typed text on failure after form un
   rejectSend(new Error("network down"));
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.equal(getDraft("ctx-answer:42"), "Keep this important reply", `expected failed text saved in ctx-answer draft, got ${JSON.stringify(getDraft("ctx-answer:42"))}`);
+  assert.equal(getDraft("ctx-answer:42"), "", "ContextAnswerForm must not persist drafts to localStorage");
+  assert.equal([...storage.data.keys()].some((k) => k.includes("ctx-answer:")), false, "localStorage must not receive ctx-answer keys");
   assert.ok(toasts.some((m) => m.includes("network down") && /draft/i.test(m)), `expected toast to mention failure and saved draft, got ${JSON.stringify(toasts)}`);
 
-  // Reopening the form shows the saved draft.
+  // Reopening the same request in the same page shows the in-memory draft.
   const h2 = makeHookHarness();
   globalThis.__h = h2;
   const reopened = (() => { h2.begin(); const t = AnswerForm({ answer }); h2.flushEffects(); return t; })();
@@ -216,8 +219,109 @@ test("idea-2605: ContextAnswerForm preserves typed text on failure after form un
   walk(t4, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "Newer typed text" } });
   rejectOld(new Error("timeout"));
   await new Promise((r) => setTimeout(r, 20));
-  const afterRace = getDraft("ctx-answer:43");
+  const h5 = makeHookHarness();
+  globalThis.__h = h5;
+  const afterRaceTree = (() => { h5.begin(); const t = AnswerForm({ answer: answerRace }); h5.flushEffects(); return t; })();
+  const afterRace = walk(afterRaceTree, (n) => n.type === "textarea")[0].props.value;
   assert.ok(afterRace.includes("First attempt") && afterRace.includes("Newer typed text"), `expected both texts kept without overwrite, got ${JSON.stringify(afterRace)}`);
+});
+
+let ctxReloadSeq = 0;
+async function loadContextFormWithChat(storage) {
+  setupGlobals(storage);
+  const sub = join(dir, `ctx-reload-${++ctxReloadSeq}`);
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(sub, { recursive: true });
+  writeReactHooksStub(sub);
+  const stub = (name, body) => writeFileSync(join(sub, name), body);
+  stub("panes.mjs", `export const openAgent = () => {};`);
+  stub("IdeaInbox.mjs", `export const isImeComposing = () => false; export const shouldComposerSubmit = () => false;`);
+  stub("oneChatFoldReady.mjs", `export const foldTarget = () => null; export const useFoldReady = () => false;`);
+  stub("oneChatPrefill.mjs", `export const getOneChatArmed = () => ({ chip: null }); export const setOneChatChip = () => {};`);
+  stub("oneChatReceipts.mjs", `export const addOneChatReceipt = () => {};`);
+  stub("PinIdeas.mjs", `export const showPinToast = (msg) => globalThis.__toasts?.push(msg);`);
+  stub("prefillOverlordChat.mjs", `export const focusOneChat = () => {}; export const prefillOverlordChat = () => {};`);
+  stub("prefs.mjs", `export const usePref = () => ["enter"];`);
+  stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useLocalReadOnly = () => false;`);
+  stub("sendGuard.mjs", transformSync("sendGuard.ts", readFileSync(join(ROOT, "src", "sendGuard.ts"), "utf8"), { lang: "ts" }).code);
+
+  const chatSrc = readFileSync(join(ROOT, "src", "chatContext.ts"), "utf8");
+  const chatCode = transformSync("chatContext.ts", chatSrc, { lang: "ts" }).code
+    .replace(/from "react"/g, 'from "./react-hooks.mjs"')
+    .replace(/from "\.\/([A-Za-z0-9_-]+)"/g, 'from "./$1.mjs"');
+  writeFileSync(join(sub, "chatContext.mjs"), chatCode);
+
+  const formSrc = readFileSync(join(ROOT, "src", "ContextAnswerForm.tsx"), "utf8");
+  const formCode = transformSync("ContextAnswerForm.tsx", formSrc, { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+    .replace(/from "react"/g, 'from "./react-hooks.mjs"')
+    .replace(/from "\.\/([A-Za-z0-9_-]+)"/g, 'from "./$1.mjs"')
+    + "\nexport { AnswerForm };\n";
+  writeFileSync(join(sub, "ContextAnswerForm.mjs"), formCode);
+
+  const chat = await import(pathToFileURL(join(sub, "chatContext.mjs")).href);
+  const form = await import(pathToFileURL(join(sub, "ContextAnswerForm.mjs")).href);
+  return { chat, form };
+}
+
+test("ContextAnswerForm: never leaks across reload counter reset, agent/question change, and purges legacy localStorage keys", async () => {
+  const storage = makeStorage(new Map([
+    ["vs.draft:ctx-answer:1", "Stale secret for agent A"],
+    ["ctx-answer:2", "Legacy raw key"],
+    ["vs.draft:pin-reply:keep", "Unrelated draft stays"],
+  ]));
+
+  const page1 = await loadContextFormWithChat(storage);
+  assert.equal(storage.getItem("vs.draft:ctx-answer:1"), null, "legacy vs.draft:ctx-answer key must be purged on load");
+  assert.equal(storage.getItem("ctx-answer:2"), null, "legacy ctx-answer key must be purged on load");
+  assert.equal(storage.getItem("vs.draft:pin-reply:keep"), "Unrelated draft stays", "unrelated drafts must remain");
+
+  // Agent A opens first request -> requestId 1.
+  page1.chat.openContextAnswer({
+    agentId: "agent-a",
+    question: "Deploy prod?",
+    send: async () => {},
+  }, () => {});
+  const h1 = makeHookHarness();
+  globalThis.__h = h1;
+  const render1 = () => { h1.begin(); const t = page1.form.ContextAnswerForm({ agentId: "agent-a" }); h1.flushEffects(); return t; };
+  const inner1 = render1();
+  const h1Inner = makeHookHarness();
+  globalThis.__h = h1Inner;
+  const render1Inner = () => { h1Inner.begin(); const t = page1.form.AnswerForm({ answer: inner1.props.answer }); h1Inner.flushEffects(); return t; };
+  assert.equal(inner1.props.answer.requestId, 1);
+  let t1 = render1Inner();
+  walk(t1, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "Agent A confidential draft" } });
+  t1 = render1Inner();
+  assert.equal(walk(t1, (n) => n.type === "textarea")[0].props.value, "Agent A confidential draft");
+  assert.equal([...storage.data.keys()].some((k) => k.includes("ctx-answer:")), false, "typing must not write ctx-answer to localStorage");
+
+  // Same-page different agent or different question with colliding requestId must not see A's draft.
+  for (const other of [
+    { requestId: 1, agentId: "agent-b", question: "Deploy prod?", send: async () => {} },
+    { requestId: 1, agentId: "agent-a", question: "Delete database?", send: async () => {} },
+  ]) {
+    const ho = makeHookHarness();
+    globalThis.__h = ho;
+    const to = (() => { ho.begin(); const t = page1.form.AnswerForm({ answer: other }); ho.flushEffects(); return t; })();
+    assert.equal(walk(to, (n) => n.type === "textarea")[0].props.value, "", "colliding requestId for other agent/question must start empty");
+  }
+
+  // Real reload: fresh module instances share the same localStorage, counter restarts at 1 for agent B.
+  const page2 = await loadContextFormWithChat(storage);
+  page2.chat.openContextAnswer({
+    agentId: "agent-b",
+    question: "Approve refund?",
+    send: async () => {},
+  }, () => {});
+  const h2 = makeHookHarness();
+  globalThis.__h = h2;
+  const inner2 = (() => { h2.begin(); const t = page2.form.ContextAnswerForm({ agentId: "agent-b" }); h2.flushEffects(); return t; })();
+  assert.equal(inner2.props.answer.requestId, 1, "counter restarted at 1 after reload");
+  const h2Inner = makeHookHarness();
+  globalThis.__h = h2Inner;
+  const t2 = (() => { h2Inner.begin(); const t = page2.form.AnswerForm({ answer: inner2.props.answer }); h2Inner.flushEffects(); return t; })();
+  assert.equal(walk(t2, (n) => n.type === "textarea")[0].props.value, "", "agent B must never see agent A's draft after reload");
 });
 
 test("idea-2605: PinGrid QuickReply sends once on same-tick double submit and keeps text on failure after unmount", async () => {
