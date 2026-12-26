@@ -220,3 +220,337 @@ export const assetKeyAndStatus = (asset: BoardAsset, verdicts: Readonly<Record<s
   key: assetKey(asset),
   status: assetStatus(asset, verdicts),
 });
+
+export type UsageMatch = {
+  file: string;
+  line: number;
+  matchKind: string;
+  preview: string | null;
+  redacted?: boolean;
+  binary?: boolean;
+  folder?: string;
+};
+
+export type UsageResult = {
+  ok: boolean;
+  path: string;
+  uid: string | null;
+  state: "used" | "incomplete" | "maybe" | "none-found";
+  inGame: "yes" | "unsure" | "no";
+  usedBy: UsageMatch[];
+  possibleUses: UsageMatch[];
+  unused: boolean;
+  truncated: boolean;
+  incomplete: boolean;
+  incompleteReasons: string[];
+  skipped: string[];
+  note: string;
+};
+
+export type ApplySummary = {
+  action: "replaced" | "new";
+  oldDimensions: { width: number; height: number } | null;
+  newDimensions: { width: number; height: number } | null;
+  oldBytes: number | null;
+  newBytes: number;
+  sha256: string;
+  preservedImport: boolean;
+};
+
+export type ApplyResult = {
+  ok: boolean;
+  branch: string;
+  commit: string;
+  baseBranch: string;
+  baseRef: string;
+  baseCommit: string;
+  targetPath: string;
+  alreadyApplied: boolean;
+  summary: ApplySummary;
+  manifestUpdated: boolean;
+  manifestWarning?: string;
+};
+
+export type TrashEntry = {
+  id: string;
+  originalRelPath: string;
+  source: string;
+  sha256: string;
+  bytes: number;
+  deletedAt: string;
+};
+
+export type TrashUnreadable = {
+  source: string;
+  id: string;
+  reason: string;
+};
+
+export type TrashListResult = {
+  ok: boolean;
+  items: TrashEntry[];
+  totalBytes: number;
+  count: number;
+  unreadable?: TrashUnreadable[];
+};
+
+export type EmptyTrashResult = {
+  ok: boolean;
+  reclaimedCount: number;
+  reclaimedBytes: number;
+  unreadable?: TrashUnreadable[];
+};
+
+export type DarkroomApiAction = "usage" | "apply" | "trash" | "restore" | "empty-trash";
+
+export class DarkroomApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code = "") {
+    super(message);
+    this.name = "DarkroomApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function projectFromCwd(cwd: string): string {
+  return new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project") ?? "";
+}
+
+/** Turns server status codes and raw errors into plain sentences with a next step. */
+export function plainDarkroomError(status: number, rawError: string, action: DarkroomApiAction): string {
+  const lower = (rawError || "").toLowerCase();
+
+  if (status === 403 && lower === "owner-only") {
+    return "Only your own device can do this. Open Darkroom on the owner computer to make changes.";
+  }
+  if (status === 501) {
+    return "This server version does not support that action yet. Update or restart VibeSquad, then try again.";
+  }
+  if (status === 503) {
+    if (lower.includes("busy") || lower.includes("lock")) {
+      return "Darkroom is busy right now. Wait a moment and try again.";
+    }
+    if (action === "usage") {
+      return "Too many checks are running right now. Wait a moment and try checking again.";
+    }
+    return "Darkroom could not reach that service right now. Wait a moment and try again.";
+  }
+  if (status === 504) {
+    return "That took too long and stopped. Try again in a moment.";
+  }
+  if (status === 409) {
+    if (action === "apply") {
+      if (lower.includes("identical bytes")) {
+        return "That spot already has this exact picture on the main branch. Pick a different picture or target path.";
+      }
+      if (lower.includes("already exists") || lower.includes("conflicting git ref")) {
+        return "A branch with that name already exists with different changes. Check your git branches before trying again.";
+      }
+      if (lower.includes("missing a required git object")) {
+        return "The game folder is missing saved git history needed to build the branch. Fetch or repair the repo, then try again.";
+      }
+      return "That conflicts with existing files or branches. Refresh and pick another target path or check your branches.";
+    }
+    if (action === "restore") {
+      return "A file is already at that spot. Move or rename that file first, then try restoring again.";
+    }
+    return "That changed while Darkroom was working on it. Refresh and try again.";
+  }
+  if (status === 404) {
+    if (action === "usage") return "That picture is not in the game folder right now. Refresh the board and try again.";
+    if (action === "restore") return "That trashed item could not be found. Refresh Trash to see what is left.";
+    if (action === "empty-trash") return "One or more shown items were already removed. Refresh Trash before emptying again.";
+    return "That file could not be found. Refresh the board and try again.";
+  }
+  if (status === 403) {
+    if (action === "apply") return "That spot is not allowed for game pictures. Pick a normal folder inside the game repo.";
+    if (action === "trash") return "That file cannot be moved to trash because it is protected or linked outside its folder.";
+    return "Permission was refused for that file. Check the folder and try again.";
+  }
+  if (status === 413) {
+    return "That request was too large. Try with fewer items at once.";
+  }
+  if (status === 400 && action === "apply" && lower.includes("no commits")) {
+    return "This game folder has no git commits yet. Make a first commit before putting pictures on a branch.";
+  }
+  if (rawError && rawError.length < 180) {
+    const cleaned = rawError.replace(/\.$/, "");
+    return `${cleaned}. Check your selection and try again.`;
+  }
+  return "That did not finish. Refresh and try again.";
+}
+
+async function readJsonSafe(response: Response): Promise<Record<string, unknown>> {
+  try {
+    const data = await response.json();
+    return data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function throwApiError(response: Response, payload: Record<string, unknown>, action: DarkroomApiAction): never {
+  const raw = typeof payload.error === "string" ? payload.error : "";
+  throw new DarkroomApiError(plainDarkroomError(response.status, raw, action), response.status, raw);
+}
+
+/** Checks where a project picture is referenced in the game folder. */
+export async function fetchDarkroomUsage(cwd: string, path: string, signal?: AbortSignal): Promise<UsageResult> {
+  const params = new URLSearchParams({
+    project: projectFromCwd(cwd),
+    cwd,
+    path,
+  });
+  const response = await fetch(`/__vibesquad/darkroom/usage?${params.toString()}`, { signal });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "usage");
+  const hasArrays = Array.isArray(payload.usedBy) && Array.isArray(payload.possibleUses);
+  if (!hasArrays) {
+    return {
+      ok: true,
+      path,
+      uid: null,
+      state: "incomplete",
+      inGame: "unsure",
+      usedBy: Array.isArray(payload.usedBy) ? (payload.usedBy as UsageMatch[]) : [],
+      possibleUses: Array.isArray(payload.possibleUses) ? (payload.possibleUses as UsageMatch[]) : [],
+      unused: false,
+      truncated: true,
+      incomplete: true,
+      incompleteReasons: ["partial"],
+      skipped: [],
+      note: "Could not read the full usage check result.",
+    };
+  }
+  return {
+    ...(payload as unknown as UsageResult),
+    incompleteReasons: Array.isArray(payload.incompleteReasons) ? (payload.incompleteReasons as string[]) : [],
+    skipped: Array.isArray(payload.skipped) ? (payload.skipped as string[]) : [],
+  };
+}
+
+/** Applies a picture onto a new git side branch without touching the game checkout. */
+export async function applyDarkroomToBranch(
+  cwd: string,
+  source: string,
+  path: string,
+  targetPath: string,
+): Promise<ApplyResult> {
+  const response = await fetch("/__vibesquad/darkroom/apply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project: projectFromCwd(cwd),
+      cwd,
+      source,
+      path,
+      targetPath,
+    }),
+  });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "apply");
+  return payload as unknown as ApplyResult;
+}
+
+/** Lists entries currently sitting inside Darkroom's confined .trash/ folders. */
+export async function fetchDarkroomTrash(cwd: string, signal?: AbortSignal): Promise<TrashListResult> {
+  const params = new URLSearchParams({
+    project: projectFromCwd(cwd),
+    cwd,
+  });
+  const response = await fetch(`/__vibesquad/darkroom/trash?${params.toString()}`, { signal });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "trash");
+  const items = Array.isArray(payload.items) ? (payload.items as TrashEntry[]) : [];
+  const totalBytes = typeof payload.totalBytes === "number"
+    ? payload.totalBytes
+    : items.reduce((sum, item) => sum + (typeof item.bytes === "number" ? item.bytes : 0), 0);
+  const count = typeof payload.count === "number" ? payload.count : items.length;
+  return {
+    ok: true,
+    items,
+    totalBytes,
+    count,
+    ...(Array.isArray(payload.unreadable) ? { unreadable: payload.unreadable as TrashUnreadable[] } : {}),
+  };
+}
+
+/** Moves a single picture into .trash/ (reversible; does not free disk space). */
+export async function moveAssetToTrash(
+  cwd: string,
+  source: string,
+  path: string,
+): Promise<{ ok: true; item: TrashEntry }> {
+  const response = await fetch("/__vibesquad/darkroom/trash", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project: projectFromCwd(cwd),
+      cwd,
+      source,
+      path,
+    }),
+  });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "trash");
+  return payload as unknown as { ok: true; item: TrashEntry };
+}
+
+/** Restores a trashed entry back to its original path. */
+export async function restoreTrashEntry(
+  cwd: string,
+  source: string,
+  id: string,
+): Promise<{ ok: true } & TrashEntry> {
+  const response = await fetch("/__vibesquad/darkroom/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project: projectFromCwd(cwd),
+      cwd,
+      source,
+      id,
+    }),
+  });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "restore");
+  return payload as unknown as { ok: true } & TrashEntry;
+}
+
+/** Permanently deletes only the specified trash entry IDs. */
+export async function emptyDarkroomTrash(cwd: string, ids: string[]): Promise<EmptyTrashResult> {
+  const response = await fetch("/__vibesquad/darkroom/empty-trash", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project: projectFromCwd(cwd),
+      cwd,
+      ids,
+    }),
+  });
+  const payload = await readJsonSafe(response);
+  if (!response.ok || !payload.ok) throwApiError(response, payload, "empty-trash");
+  return payload as unknown as EmptyTrashResult;
+}
+
+/** Formats an ISO timestamp for owner display in US Eastern time (R15). */
+export function formatTrashTimeEt(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(date);
+    return `${formatted} ET`;
+  } catch {
+    return iso;
+  }
+}
