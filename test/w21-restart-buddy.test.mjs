@@ -565,3 +565,43 @@ test("L3: holdoff leads and withdrawn auto-drains respect per-wave cap, update a
   assert.equal(w3.filter((a) => a.kind === "ask").length, 2);
   assert.equal(Object.values(reqWith.asked).filter((a) => a.askDeferred).length, 0);
 });
+
+test("L4: dedupe ignores and prunes future or non-number ts entries and writes atomically", async () => {
+  resetBrainstormRestartState();
+  const vsHome = tmp();
+  const { dir, profilesPath } = makeBuddyRoot(vsHome);
+  const dedupeFile = path.join(vsHome, "buddy-restart-dedupe.json");
+  writeFileSync(dedupeFile, JSON.stringify({
+    "vibesquad:feat:": { newAgentId: "bs-future", ts: Date.now() + 3_600_000 },
+    "vibesquad:other-future:": { newAgentId: "bs-of", ts: Date.now() + 3_600_000 },
+    "vibesquad:str:": { newAgentId: "bs-str", ts: String(Date.now()) },
+    "vibesquad:bad:": { newAgentId: "bs-bad", ts: null },
+  }), "utf8");
+
+  const agents = new Map([
+    ["bs-fut-old", { id: "bs-fut-old", title: "Feat Buddy", provider: "claude", model: "sonnet", cwd: dir, status: "idle", labels: { team: "vibesquad", lane: "feat", role: "brainstorm" } }],
+  ]);
+  const client = makeFakeClient(agents);
+  const r = await performBrainstormRestart({
+    agentId: "bs-fut-old",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "auto-token-limit",
+    usedTokens: 160_000,
+    oldAgent: agents.get("bs-fut-old"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, undefined, "future ts entry must not trigger cooldown skip");
+  assert.equal(client.creates.length, 1);
+
+  const saved = JSON.parse(readFileSync(dedupeFile, "utf8"));
+  assert.equal(saved["vibesquad:other-future:"], undefined, "future ts entry on another lane must be pruned");
+  assert.equal(saved["vibesquad:str:"], undefined, "non-number ts entry must be pruned");
+  assert.equal(saved["vibesquad:bad:"], undefined, "null ts entry must be pruned");
+  assert.equal(saved["vibesquad:feat:"]?.newAgentId, r.newAgentId);
+  assert.ok(typeof saved["vibesquad:feat:"].ts === "number" && saved["vibesquad:feat:"].ts <= Date.now());
+});
