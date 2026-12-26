@@ -650,6 +650,7 @@ export function Composer({
                     type="button"
                     className="btn small ok composer-send-now-btn"
                     data-testid="composer-send-now-btn"
+                    disabled={!queueWait.canSteerNow}
                     title={queueWait.steerEffect}
                     onClick={onSendQueuedNow}
                   >
@@ -661,6 +662,7 @@ export function Composer({
                     type="button"
                     className="btn ghost small composer-queued-cancel-btn"
                     data-testid="composer-queued-cancel-btn"
+                    aria-label="Remove queued message and restore to draft"
                     title="Remove queued message and restore to draft"
                     onClick={() => onCancelQueued()}
                   >
@@ -670,12 +672,20 @@ export function Composer({
               </div>
             )}
           </div>
-          <div className="one-chat-queue-meta" data-testid="composer-queue-wait">
+          <div
+            className="one-chat-queue-meta"
+            data-testid="composer-queue-wait"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
             <span className="one-chat-queue-why" data-testid="composer-queue-why">{queueWait.why}</span>
             <span className="one-chat-queue-next" data-testid="composer-queue-next">{queueWait.next}</span>
             {onSendQueuedNow && (
               <span className="one-chat-queue-steer" data-testid="composer-queue-steer">
-                Send this now: {queueWait.steerEffect}
+                {queueWait.canSteerNow
+                  ? `Send this now: ${queueWait.steerEffect}`
+                  : `Send now unavailable: ${queueWait.steerEffect}`}
               </span>
             )}
           </div>
