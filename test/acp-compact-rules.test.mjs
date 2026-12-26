@@ -62,7 +62,14 @@ function makeHarness(provider, handlers, { resumeCaps = true, adapterOpts = {}, 
             },
           });
         } else if (m.method === "session/resume") {
-          child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              ...(provider === "grok" ? { models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] } } : {}),
+              ...(grokModes ? { modes: grokModes } : {}),
+            },
+          });
         } else if (m.method === "session/prompt") {
           const text = m.params.prompt.map((p) => p.text ?? "").join("");
           prompts.push(text);
@@ -822,4 +829,354 @@ test("repeated auto compaction without start marker -> park -> resume sends rule
   assert.deepEqual(compEvents.map((e) => e.trigger), ["manual"]);
   const parked = timeline.filter((e) => e.type === "parked");
   assert.equal(parked.at(-1)?.resendRules, true);
+});
+
+test("M1: rate-limit during resume handshake after compact-park keeps resendRules:true and sends rules once", async () => {
+  const prompts = [];
+  let spawnCount = 0;
+  const adapter = createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const n = ++spawnCount;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", 1, null);
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            if (n === 2) {
+              child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "429 rate limit exceeded" } });
+              continue;
+            }
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+          } else if (m.method === "session/new") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S" } });
+          } else if (m.method === "session/resume") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+          } else if (m.method === "session/prompt") {
+            const text = m.params.prompt.map((p) => p.text ?? "").join("");
+            prompts.push(text);
+            if (text === "/compact") {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } });
+            } else {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            }
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { "antigravity-cli": adapter } });
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  assert.equal(runner.timeline(id).filter((e) => e.type === "parked").at(-1)?.resendRules, true);
+
+  // Resume hits 429 during initialize handshake before sessionReady.
+  runner.send(id, "during rl");
+  await settle();
+  assert.equal(spawnCount, 2);
+  assert.equal(runner.status(id).status, "parked");
+  const parkedAfterRl = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parkedAfterRl?.resendRules, true, "rate-limit park during handshake must keep resendRules:true");
+
+  // Next resume succeeds: rules go out once.
+  runner.send(id, "after recovery");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter recovery`);
+  assert.equal(prompts[3], "later turn");
+});
+
+test("M1: stop during resume handshake after compact-park keeps resendRules:true and sends rules once", async () => {
+  const prompts = [];
+  let spawnCount = 0;
+  const adapter = createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const n = ++spawnCount;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            if (n === 2) continue; // stall handshake while stop runs
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+          } else if (m.method === "session/new") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S" } });
+          } else if (m.method === "session/resume") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+          } else if (m.method === "session/prompt") {
+            const text = m.params.prompt.map((p) => p.text ?? "").join("");
+            prompts.push(text);
+            if (text === "/compact") {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } });
+            } else {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            }
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { "antigravity-cli": adapter } });
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+
+  // Promptless resume stays in handshake (inflight=0), then archive stops it via _stopKeepingSession.
+  runner.resume(id);
+  await settle(2);
+  assert.equal(spawnCount, 2);
+  assert.equal(runner.status(id).status, "starting");
+  runner.archive(id);
+  await settle();
+  const parkedAfterStop = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parkedAfterStop?.resendRules, true, "stop during handshake must keep resendRules:true");
+
+  runner.unarchive(id);
+  runner.send(id, "after stop");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nafter stop`);
+  assert.equal(prompts[3], "later turn");
+});
+
+test("M1: rulesPending before sessionReady reports given flag, undefined when unknown or on first start", async () => {
+  const mkStalled = () => createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      return child;
+    },
+  });
+  const adapter = mkStalled();
+  const hUnknown = adapter.start({ id: "rn-u", cwd: ".", resume: "S", systemPrompt: RULES, env: {}, emit() {}, onExit() {} });
+  assert.equal(hUnknown.rulesPending, undefined, "resume with no flags must not default to false");
+  hUnknown.kill();
+
+  const hCompact = adapter.start({ id: "rn-c", cwd: ".", resume: "S", afterCompact: true, systemPrompt: RULES, env: {}, emit() {}, onExit() {} });
+  assert.equal(hCompact.rulesPending, true, "resume with afterCompact:true must report true during handshake");
+  hCompact.kill();
+
+  const hExplicitFalse = adapter.start({ id: "rn-ef", cwd: ".", resume: "S", afterCompact: true, resendRules: false, systemPrompt: RULES, env: {}, emit() {}, onExit() {} });
+  assert.equal(hExplicitFalse.rulesPending, false, "explicit resendRules overrides afterCompact during handshake");
+  hExplicitFalse.kill();
+
+  const hFirst = adapter.start({ id: "rn-f", cwd: ".", systemPrompt: RULES, env: {}, emit() {}, onExit() {} });
+  assert.equal(hFirst.rulesPending, undefined, "first start during handshake must report undefined");
+  hFirst.kill();
+
+  // First start rate-limit parked during handshake must not write a resendRules flag.
+  let firstSpawn = 0;
+  const rlAdapter = createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      firstSpawn++;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", 1, null);
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "429 rate limit exceeded" } });
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { "antigravity-cli": rlAdapter } });
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "hi", systemPrompt: RULES });
+  await settle();
+  assert.equal(firstSpawn, 1);
+  const parked = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parked?.sessionId, null);
+  assert.equal("resendRules" in parked, false, "first-start handshake park must omit resendRules");
+});
+
+test("L1: parked resendRules flag is honoured when systemPrompt is null", async () => {
+  const { runner, prompts } = makeHarness("grok", [
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => {
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } });
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ], { grokModes: { currentModeId: "default", availableModes: [{ id: "default" }, { id: "ask" }] } });
+  const id = runner.create({
+    provider: "grok",
+    cwd: ".",
+    model: "grok-4.7",
+    prompt: "review 1",
+    meta: { role: "worker", profile: "Review", labels: { role: "worker", profile: "Review" } },
+  });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.park(id);
+  await settle();
+  const parked = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parked?.systemPrompt, null);
+  assert.equal(parked?.resendRules, true);
+  runner._fold(id); // warm the incremental fold so we measure _parkedSpec's own reads only
+  const origRead = runner.store.read.bind(runner.store);
+  const origReadFrom = runner.store.readFrom.bind(runner.store);
+  let reads = 0;
+  runner.store.read = (...a) => { reads++; return origRead(...a); };
+  runner.store.readFrom = (...a) => { reads++; return origReadFrom(...a); };
+  assert.equal(runner._parkedSpec(id)?.resendRules, true, "_parkedSpec must honour resendRules even when systemPrompt is null");
+  assert.equal(reads, 0, "_parkedSpec must read resendRules from the fold with no extra log read when systemPrompt is null");
+  runner.store.read = origRead;
+  runner.store.readFrom = origReadFrom;
+
+  runner.send(id, "review 2");
+  await settle();
+  runner.send(id, "review 3");
+  await settle();
+
+  assert.equal(prompts[0], `${READ_ONLY_DENY_NOTE}\n\nreview 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${READ_ONLY_DENY_NOTE}\n\nreview 2`);
+  assert.equal(prompts[3], "review 3");
+
+  // Also verify explicit resendRules:false with systemPrompt:null overrides usage.compacted:true.
+  const id2 = runner.create({
+    provider: "grok",
+    cwd: ".",
+    model: "grok-4.7",
+    prompt: "first",
+    meta: { role: "worker", profile: "Review", labels: { role: "worker", profile: "Review" } },
+  });
+  await settle();
+  runner.store.append(id2, "usage", { contextTokens: 50, compacted: true });
+  runner.store.append(id2, "parked", { sessionId: "S", systemPrompt: null, resendRules: false });
+  runner.store.append(id2, "status", { status: "parked" });
+  runner.live.get(id2).parked = true;
+  runner.kill(id2);
+  runner.live.delete(id2);
+  assert.equal(runner._parkedSpec(id2)?.resendRules, false);
+});
+
+test("L2: fallback to session/new, park before first turn, then resume sends rules and primer once", async () => {
+  const prompts = [];
+  let spawnCount = 0;
+  let resumeCalls = 0;
+  const adapter = createAcpAdapter({
+    provider: "antigravity-cli",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const n = ++spawnCount;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+          } else if (m.method === "session/new") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: n === 1 ? "S-old" : "S-new" } });
+          } else if (m.method === "session/resume") {
+            resumeCalls++;
+            if (m.params.sessionId === "S-old") {
+              child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "session gone" } });
+            } else {
+              child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+            }
+          } else if (m.method === "session/prompt") {
+            const text = m.params.prompt.map((p) => p.text ?? "").join("");
+            prompts.push(text);
+            if (n === 1) {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "S-old", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "assistant reply 1" } } } });
+            }
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { "antigravity-cli": adapter } });
+  const id = runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.park(id);
+  await settle();
+
+  // Promptless resume falls back from S-old to S-new; park before any turn runs in S-new.
+  runner.resume(id);
+  await settle();
+  assert.equal(spawnCount, 2);
+  assert.equal(runner.status(id).status, "idle");
+  runner.park(id);
+  await settle();
+  const parkedAfterFallback = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parkedAfterFallback?.sessionId, "S-new");
+  assert.equal(parkedAfterFallback?.resendRules, true);
+
+  // Next resume of empty S-new succeeds: rules AND primer must each go out once.
+  runner.send(id, "continue after fallback park");
+  await settle();
+  runner.send(id, "later turn");
+  await settle();
+
+  assert.equal(resumeCalls, 2);
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.ok(prompts[1].startsWith(`${RULES}\n\n`), "rules must lead first turn after resuming empty fallback session");
+  assert.match(prompts[1], /User: turn 1/, "primer must include prior user turn");
+  assert.match(prompts[1], /Assistant: assistant reply 1/, "primer must include prior assistant reply");
+  assert.ok(prompts[1].endsWith("\n\ncontinue after fallback park"));
+  assert.equal(prompts[2], "later turn", "rules and primer must not repeat on later turns");
+
+  runner.park(id);
+  await settle();
+  const parkedAfterTurn = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
+  assert.equal(parkedAfterTurn?.resendRules, false);
+  assert.equal(parkedAfterTurn?.resendPrimer, undefined);
 });

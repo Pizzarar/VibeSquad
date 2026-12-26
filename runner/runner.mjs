@@ -807,7 +807,10 @@ function usageTablePools(provider, usageProvider) {
   return pools;
 }
 
-const parkedRulesField = (handle) => (typeof handle?.rulesPending === 'boolean' ? { resendRules: handle.rulesPending } : {});
+const parkedRulesField = (handle) => ({
+  ...(typeof handle?.rulesPending === 'boolean' ? { resendRules: handle.rulesPending } : {}),
+  ...(handle?.primerPending === true ? { resendPrimer: true } : {}),
+});
 
 export class Runner {
   #inputReceipts = new Map();
@@ -1642,7 +1645,7 @@ export class Runner {
   }
 
   // The only place an agent process is started (create and resume-from-park).
-  _start(id, { provider, model, cwd, meta, systemPrompt, resume, resendRules }) {
+  _start(id, { provider, model, cwd, meta, systemPrompt, resume, resendRules, resendPrimer }) {
     // idea-3109 r16 H2: every launch (fresh, queued, parked resume, lost / restart rehydrate) funnels here: the Lead model
     // rule (server/lead-model-guard.mjs, the same one the spawn hook runs last) re-checks the folded model. A Hydrogen Lead
     // with no recorded owner pin (LEAD_PIN_LABEL; e.g. a pre-upgrade Lead) launches the default chain's Gemini rung, and
@@ -1785,9 +1788,10 @@ export class Runner {
     }
     const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
     const shouldResendRules = resume ? (typeof resendRules === 'boolean' ? resendRules : afterCompact) : undefined;
+    const shouldResendPrimer = resume && resendPrimer === true ? true : undefined;
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), ...(shouldResendPrimer ? { resendPrimer: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
@@ -2192,7 +2196,7 @@ export class Runner {
       const reparkSpec = this.live.get(id) ? null : job.spec?.resume ? job.spec : (this._parkedSpec(id) ?? this._lostSpec(id));
       if (this.live.get(id)) this.store.append(id, 'status', { status: 'idle' });
       else if (reparkSpec?.resume) {
-        this.store.append(id, 'parked', { sessionId: reparkSpec.resume, systemPrompt: reparkSpec.systemPrompt ?? null, ...(typeof reparkSpec.resendRules === 'boolean' ? { resendRules: reparkSpec.resendRules } : {}) });
+        this.store.append(id, 'parked', { sessionId: reparkSpec.resume, systemPrompt: reparkSpec.systemPrompt ?? null, ...(typeof reparkSpec.resendRules === 'boolean' ? { resendRules: reparkSpec.resendRules } : {}), ...(reparkSpec.resendPrimer === true ? { resendPrimer: true } : {}) });
         this.store.append(id, 'status', { status: 'parked' });
       } else if (!this._fold(id)?.exit) this.store.append(id, 'exit', { code: null, error: err.message });
     } catch { /* log gone */ }
@@ -2570,8 +2574,9 @@ export class Runner {
     const meta = Runner._metaCopy(f);
     const { refused, stopped } = f;
     const parkedEv = parked.prompt ? this._parkedEvent(id, f) : null;
-    const resendRules = typeof parkedEv?.resendRules === 'boolean' ? parkedEv.resendRules : undefined;
-    return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: parkedEv?.systemPrompt ?? undefined, resume: parked.sessionId, ...(resendRules !== undefined ? { resendRules } : {}), ...(refused ? { drainNotice: drainNoticeText(refused.drain ?? {}, Array.isArray(refused.work) ? refused.work : []) } : {}), ...(stopped?.work?.length ? { bgStopNotice: bgStopNoticeText(stopped.work) } : {}) };
+    const resendRules = typeof parked.resendRules === 'boolean' ? parked.resendRules : (typeof parkedEv?.resendRules === 'boolean' ? parkedEv.resendRules : undefined);
+    const resendPrimer = parked.resendPrimer === true || parkedEv?.resendPrimer === true;
+    return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: parkedEv?.systemPrompt ?? undefined, resume: parked.sessionId, ...(resendRules !== undefined ? { resendRules } : {}), ...(resendPrimer ? { resendPrimer: true } : {}), ...(refused ? { drainNotice: drainNoticeText(refused.drain ?? {}, Array.isArray(refused.work) ? refused.work : []) } : {}), ...(stopped?.work?.length ? { bgStopNotice: bgStopNoticeText(stopped.work) } : {}) };
   }
 
   // idea-2821: closed and cannot come back in place (server toAgent: exited/lost -> "closed", and resumable false), read now.
