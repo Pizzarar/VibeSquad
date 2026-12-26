@@ -2086,7 +2086,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           undoStackRef.current = next;
           return next;
         });
-        if (!allFailed.length) setSortNotice(`${label}: ${entries.length}.`);
+        if (!allFailed.length) setSortNotice(label.startsWith("Redo:") ? `Marked ${label}.` : `${label}: ${entries.length}.`);
         if (sortOpen && stayCursor) {
           if (browseFilter === "all") {
             setSortCursor((c) => clampSortCursor(c + 1, sortEntries.length));
@@ -2391,11 +2391,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           error={sortError}
           notice={sortNotice}
           lastUndo={lastUndo}
-          onKeep={(entry) => void applyVerdictBatch([entry], "PASS", "Kept", true)}
-          onRemove={(entry) => void applyVerdictBatch([entry], "REMOVED", "Removed", true)}
-          onRestore={(entry) => void applyVerdictBatch([entry], "NEEDS_REVIEW", "Restored", true)}
-          onRedo={openRedoFromSort}
-          onUndo={() => void undoLastSortAction()}
+          onKeep={(entry) => applyVerdictBatch([entry], "PASS", "Kept", true)}
+          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Removed", true)}
+          onRestore={(entry) => applyVerdictBatch([entry], "NEEDS_REVIEW", "Restored", true)}
+          onRedoNote={(entry, note) => applyVerdictBatch([entry], "REDO", note ? `Redo: ${note}` : "Redo", true)}
+          onAnnotate={openRedoFromSort}
+          onUndo={() => undoLastSortAction()}
           onClose={closeSort}
         />
       )}

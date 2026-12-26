@@ -625,7 +625,74 @@ html:root .dr-root .dr-browse-quick button {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+}
+
+.dr-sort-saving {
+  font-size: 12px;
+  color: var(--dr-muted);
+  white-space: nowrap;
+}
+
+.dr-sort-fit-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--dr-line);
+}
+
+.dr-sort-fit-group button {
+  min-width: 34px;
+}
+
+.dr-sort-stage[data-fit-mode="1x"] {
+  overflow: auto;
+}
+
+.dr-sort-inline-redo {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--dr-control);
+  border-top: 1px solid var(--dr-active);
+}
+
+.dr-sort-inline-redo label {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dr-sort-inline-redo input {
+  flex: 1 1 240px;
+  min-width: 160px;
+  background: var(--dr-bg);
+  color: var(--dr-ink);
+  border: 1px solid var(--dr-line);
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.dr-sort-inline-redo kbd {
+  font-size: 12px;
+  opacity: 0.78;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.dr-sort-remove-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.dr-sort-remove-hint {
+  font-size: 12px;
+  line-height: 1.1;
+  color: var(--dr-muted);
+  white-space: nowrap;
 }
 
 .dr-sort-alert {

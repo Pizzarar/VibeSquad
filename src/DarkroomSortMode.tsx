@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { generatedMediaUrl, type MediaAsset } from "./darkroomLogic";
 import { vsReadMedia } from "./vsFiles";
@@ -6,10 +6,17 @@ import {
   TEMPLATES_GROUP_LABEL,
   clampSortCursor,
   classifySortStatus,
+  computeSortMediaScale,
+  loadSortFitMode,
   preloadSlice,
+  saveSortFitMode,
   type DedupedAsset,
+  type SortFitMode,
   type UndoEntry,
 } from "./darkroomSortLogic";
+
+export type SortActionOutcome = { ok: boolean; succeededCount: number; failedCount: number };
+type QueuedSortAction = "keep" | "remove" | "restore" | "undo" | "next" | "prev";
 
 type MediaEntry = { url: string; size: number } | { error: string };
 
@@ -105,7 +112,8 @@ export function DarkroomSortMode({
   onKeep,
   onRemove,
   onRestore,
-  onRedo,
+  onRedoNote,
+  onAnnotate,
   onUndo,
   onClose,
 }: {
@@ -120,17 +128,30 @@ export function DarkroomSortMode({
   error?: string;
   notice?: string;
   lastUndo?: UndoEntry;
-  onKeep: (entry: DedupedAsset) => void;
-  onRemove: (entry: DedupedAsset) => void;
-  onRestore: (entry: DedupedAsset) => void;
-  onRedo: (entry: DedupedAsset) => void;
-  onUndo: () => void;
+  onKeep: (entry: DedupedAsset) => Promise<SortActionOutcome> | void;
+  onRemove: (entry: DedupedAsset) => Promise<SortActionOutcome> | void;
+  onRestore: (entry: DedupedAsset) => Promise<SortActionOutcome> | void;
+  onRedoNote: (entry: DedupedAsset, note: string) => Promise<SortActionOutcome> | void;
+  onAnnotate: (entry: DedupedAsset) => void;
+  onUndo: () => Promise<SortActionOutcome> | void;
   onClose: () => void;
 }) {
   const [checker, setChecker] = useState(true);
   const [pixelated, setPixelated] = useState(true);
+  const [fitMode, setFitMode] = useState<SortFitMode>(() => loadSortFitMode(localStorage));
   const [dims, setDims] = useState<{ key: string; width: number; height: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [redoOpen, setRedoOpen] = useState(false);
+  const [redoNote, setRedoNote] = useState("");
+  const [queuedCount, setQueuedCount] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const redoInputRef = useRef<HTMLInputElement>(null);
+
+  const queueRef = useRef<QueuedSortAction[]>([]);
+  const drainingRef = useRef(false);
+  const lastMutatedKeyRef = useRef<string | null>(null);
+  const renderWaitersRef = useRef<Array<() => void>>([]);
 
   const safeCursor = clampSortCursor(cursor, entries.length);
   const current = entries[safeCursor];
@@ -145,10 +166,198 @@ export function DarkroomSortMode({
   const goPrev = () => { if (canPrev) onCursor(safeCursor - 1); };
   const goNext = () => { if (canNext) onCursor(safeCursor + 1); };
 
-  const actionsRef = useRef({ goPrev, goNext, current, isRemoved, writable, busy, canSend, lastUndo, onKeep, onRemove, onRestore, onRedo, onUndo, onClose });
+  // Resolve any queue step waiting for React to commit the next item after a mutation.
   useEffect(() => {
-    actionsRef.current = { goPrev, goNext, current, isRemoved, writable, busy, canSend, lastUndo, onKeep, onRemove, onRestore, onRedo, onUndo, onClose };
+    const waiters = renderWaitersRef.current;
+    if (!waiters.length) return;
+    renderWaitersRef.current = [];
+    for (const resolve of waiters) resolve();
+  }, [current?.key, entries.length, safeCursor, lastUndo?.id, busy]);
+
+  // Close inline redo box if the picture changes underneath us.
+  useEffect(() => {
+    if (redoOpen && !current) {
+      setRedoOpen(false);
+      setRedoNote("");
+    }
+  }, [redoOpen, current]);
+
+  useEffect(() => {
+    if (redoOpen) {
+      requestAnimationFrame(() => redoInputRef.current?.focus());
+    }
+  }, [redoOpen]);
+
+  useLayoutEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const style = getComputedStyle(el);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const width = Math.max(0, Math.floor(el.clientWidth - padX));
+      const height = Math.max(0, Math.floor(el.clientHeight - padY));
+      setStageSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const updateFitMode = (next: SortFitMode) => {
+    setFitMode(next);
+    saveSortFitMode(localStorage, next);
+  };
+
+  const waitForRender = () =>
+    new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      renderWaitersRef.current.push(finish);
+      window.setTimeout(finish, 80);
+    });
+
+  const actionsRef = useRef({ goPrev, goNext, current, isRemoved, writable, busy, canSend, lastUndo, redoOpen, onKeep, onRemove, onRestore, onRedoNote, onUndo, onClose });
+  useEffect(() => {
+    actionsRef.current = { goPrev, goNext, current, isRemoved, writable, busy, canSend, lastUndo, redoOpen, onKeep, onRemove, onRestore, onRedoNote, onUndo, onClose };
   });
+
+  const clearQueue = useCallback(() => {
+    queueRef.current.length = 0;
+    setQueuedCount(0);
+  }, []);
+
+  const drainQueue = useCallback(async () => {
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    try {
+      while (queueRef.current.length > 0) {
+        const nextAction = queueRef.current[0];
+        const a = actionsRef.current;
+
+        if (nextAction === "next" || nextAction === "prev") {
+          queueRef.current.shift();
+          setQueuedCount(queueRef.current.length);
+          lastMutatedKeyRef.current = null;
+          if (nextAction === "next") a.goNext();
+          else a.goPrev();
+          await waitForRender();
+          continue;
+        }
+
+        if (nextAction === "undo") {
+          if (!a.canSend || !a.lastUndo) {
+            queueRef.current.shift();
+            setQueuedCount(queueRef.current.length);
+            continue;
+          }
+          queueRef.current.shift();
+          setQueuedCount(queueRef.current.length);
+          lastMutatedKeyRef.current = null;
+          const res = await a.onUndo();
+          if (res && !res.ok) {
+            clearQueue();
+            break;
+          }
+          await waitForRender();
+          continue;
+        }
+
+        // Mutation action: keep / remove / restore
+        if (!a.current || !a.canSend || !a.writable) {
+          clearQueue();
+          break;
+        }
+        // Never apply two queued mutations to the same picture: wait for cursor advance first.
+        if (lastMutatedKeyRef.current === a.current.key) {
+          await waitForRender();
+          const refreshed = actionsRef.current;
+          if (!refreshed.current || refreshed.current.key === lastMutatedKeyRef.current) {
+            clearQueue();
+            break;
+          }
+          continue;
+        }
+
+        const latest = actionsRef.current;
+        if (!latest.current || !latest.writable || !latest.canSend) {
+          clearQueue();
+          break;
+        }
+        if (nextAction === "remove" && latest.isRemoved) {
+          queueRef.current.shift();
+          setQueuedCount(queueRef.current.length);
+          continue;
+        }
+
+        queueRef.current.shift();
+        setQueuedCount(queueRef.current.length);
+        const target = latest.current;
+        lastMutatedKeyRef.current = target.key;
+
+        let res: SortActionOutcome | void;
+        if (nextAction === "remove") res = await latest.onRemove(target);
+        else if (nextAction === "restore" || latest.isRemoved) res = await latest.onRestore(target);
+        else res = await latest.onKeep(target);
+
+        if (res && !res.ok) {
+          lastMutatedKeyRef.current = null;
+          clearQueue();
+          break;
+        }
+        await waitForRender();
+        if (actionsRef.current.current?.key !== target.key) {
+          lastMutatedKeyRef.current = null;
+        }
+      }
+    } finally {
+      drainingRef.current = false;
+      setQueuedCount(queueRef.current.length);
+    }
+  }, [clearQueue]);
+
+  const enqueueAction = useCallback((action: QueuedSortAction) => {
+    queueRef.current.push(action);
+    setQueuedCount(queueRef.current.length);
+    void drainQueue();
+  }, [drainQueue]);
+
+  const openRedoBox = () => {
+    if (!current) return;
+    clearQueue();
+    setRedoNote("");
+    setRedoOpen(true);
+  };
+
+  const cancelRedoBox = () => {
+    setRedoOpen(false);
+    setRedoNote("");
+    requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
+  };
+
+  const submitRedoBox = async () => {
+    if (!current) return;
+    const note = redoNote.trim();
+    const target = current;
+    setRedoOpen(false);
+    setRedoNote("");
+    lastMutatedKeyRef.current = target.key;
+    const res = await onRedoNote(target, note);
+    requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
+    if (res && res.ok) {
+      await waitForRender();
+      if (actionsRef.current.current?.key !== target.key) {
+        lastMutatedKeyRef.current = null;
+      }
+    } else {
+      lastMutatedKeyRef.current = null;
+    }
+  };
 
   useEffect(() => {
     rootRef.current?.focus({ preventScroll: true });
@@ -161,53 +370,75 @@ export function DarkroomSortMode({
       if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
 
       const a = actionsRef.current;
+      if (a.redoOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelRedoBox();
+        }
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        clearQueue();
         a.onClose();
         return;
       }
       if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         e.preventDefault();
-        a.goNext();
+        enqueueAction("next");
         return;
       }
       if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
         e.preventDefault();
-        a.goPrev();
+        enqueueAction("prev");
         return;
       }
       const k = e.key.toLowerCase();
       if (k === "u") {
-        if (!a.busy && a.lastUndo) {
+        if (a.lastUndo && a.canSend) {
           e.preventDefault();
-          a.onUndo();
+          enqueueAction("undo");
         }
         return;
       }
       if (!a.current) return;
       if (k === "r") {
         e.preventDefault();
-        a.onRedo(a.current);
+        openRedoBox();
         return;
       }
-      if (a.busy) return;
       if (k === "k" && a.canSend && a.writable) {
         e.preventDefault();
-        if (a.isRemoved) a.onRestore(a.current);
-        else a.onKeep(a.current);
+        enqueueAction(a.isRemoved ? "restore" : "keep");
       } else if (k === "x" && a.canSend && a.writable && !a.isRemoved) {
         e.preventDefault();
-        a.onRemove(a.current);
+        enqueueAction("remove");
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [clearQueue, enqueueAction]);
 
   const folderLabel = current ? (current.template ? TEMPLATES_GROUP_LABEL : current.folder) : "";
   const statusLabel = status === "kept" ? "Kept" : status === "removed" ? "Removed" : status === "redo" ? "Redo" : "To review";
   const currentDims = current && dims?.key === current.key ? dims : null;
+  const displayScale = useMemo(() => {
+    if (!currentDims) return null;
+    return computeSortMediaScale({
+      naturalWidth: currentDims.width,
+      naturalHeight: currentDims.height,
+      stageWidth: stageSize.width,
+      stageHeight: stageSize.height,
+      fitMode,
+    });
+  }, [currentDims, stageSize.width, stageSize.height, fitMode]);
+  const scaleLabel = displayScale
+    ? displayScale.scale >= 1
+      ? `${displayScale.scale}×`
+      : `${Math.max(1, Math.round(displayScale.scale * 100))}%`
+    : null;
 
   return (
     <section
@@ -241,14 +472,32 @@ export function DarkroomSortMode({
           )}
         </div>
         <div className="dr-sort-top-tools">
+          {(busy || queuedCount > 0) && (
+            <span className="dr-sort-saving" role="status" data-testid="dr-sort-saving">
+              {queuedCount > 0 ? `Saving (${queuedCount} queued)` : "Saving…"}
+            </span>
+          )}
+          <div className="dr-sort-fit-group" role="group" aria-label="Picture size">
+            <button type="button" className="mock-t" aria-pressed={fitMode === "1x"} onClick={() => updateFitMode("1x")}>
+              1x
+            </button>
+            <button type="button" className="mock-t" aria-pressed={fitMode === "fit"} onClick={() => updateFitMode("fit")}>
+              Fit
+            </button>
+          </div>
           <button type="button" className="mock-t" aria-pressed={checker} onClick={() => setChecker(!checker)}>
             Grid
           </button>
           <button type="button" className="mock-t" aria-pressed={pixelated} onClick={() => setPixelated(!pixelated)}>
             Crisp
           </button>
+          {current && (
+            <button type="button" className="mock-t" onClick={() => onAnnotate(current)}>
+              Annotate
+            </button>
+          )}
           {lastUndo && (
-            <button type="button" className="mock-b2" disabled={busy || !canSend} onClick={onUndo}>
+            <button type="button" className="mock-b2" disabled={!canSend} onClick={() => enqueueAction("undo")}>
               Undo
             </button>
           )}
@@ -260,14 +509,14 @@ export function DarkroomSortMode({
         </div>
       )}
 
-      <div className={`dr-sort-stage ${checker ? "dr-checker" : ""}`}>
+      <div ref={stageRef} className={`dr-sort-stage ${checker ? "dr-checker" : ""}`} data-fit-mode={fitMode}>
         {!current ? (
           <div className="dr-sort-done">
             <h2 className="mock-px">All done here</h2>
             <p>Nothing left in {filterLabel.toLowerCase()}.</p>
             <div className="dr-sort-done-actions">
               {lastUndo && (
-                <button type="button" className="mock-b2" disabled={busy || !canSend} onClick={onUndo}>
+                <button type="button" className="mock-b2" disabled={busy || !canSend} onClick={() => enqueueAction("undo")}>
                   Undo last action
                 </button>
               )}
@@ -288,6 +537,13 @@ export function DarkroomSortMode({
           <img
             className="dr-sort-media"
             data-pixelated={pixelated || undefined}
+            data-scaled={displayScale?.integerScaled || undefined}
+            data-scale={displayScale?.scale}
+            style={displayScale ? (
+              displayScale.contain
+                ? { maxWidth: "100%", maxHeight: "100%", width: "auto", height: "auto" }
+                : { width: `${displayScale.width}px`, height: `${displayScale.height}px`, maxWidth: "none", maxHeight: "none" }
+            ) : undefined}
             src={media.url}
             alt={current.asset.name}
             draggable={false}
@@ -300,47 +556,88 @@ export function DarkroomSortMode({
           />
         )}
         {current && (currentDims || (media && "size" in media)) && (
-          <div className="dr-sort-meta">
+          <div className="dr-sort-meta" data-testid="dr-sort-meta">
             {currentDims && <span>{currentDims.width} × {currentDims.height}</span>}
+            {scaleLabel && <span>{scaleLabel}</span>}
             {media && "size" in media && <span>{formatFileSize(media.size)}</span>}
           </div>
         )}
       </div>
 
+      {redoOpen && current && (
+        <form
+          className="dr-sort-inline-redo"
+          data-testid="dr-sort-inline-redo"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitRedoBox();
+          }}
+        >
+          <label htmlFor="dr-sort-redo-input">Redo note</label>
+          <input
+            id="dr-sort-redo-input"
+            ref={redoInputRef}
+            aria-label="Redo note"
+            placeholder="What should change? (optional)"
+            value={redoNote}
+            maxLength={500}
+            onChange={(e) => setRedoNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                cancelRedoBox();
+              }
+            }}
+          />
+          <button type="submit" className="mock-b1" disabled={!canSend || !writable}>
+            Mark Redo <kbd>Enter</kbd>
+          </button>
+          <button type="button" className="mock-b2" onClick={cancelRedoBox}>
+            Cancel <kbd>Esc</kbd>
+          </button>
+        </form>
+      )}
+
       <footer className="dr-sort-actions" role="toolbar" aria-label="Sort actions">
-        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canPrev} onClick={goPrev} aria-label="Previous picture">
+        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canPrev} onClick={() => enqueueAction("prev")} aria-label="Previous picture">
           ← Prev
         </button>
         <button
           type="button"
           className="mock-b1 dr-sort-btn-keep"
-          disabled={!current || !canSend || !writable || busy}
-          onClick={() => current && (isRemoved ? onRestore(current) : onKeep(current))}
+          disabled={!current || !canSend || !writable}
+          onClick={() => current && enqueueAction(isRemoved ? "restore" : "keep")}
         >
           {isRemoved ? "Restore" : "Keep"} <kbd>K</kbd>
         </button>
         {!isRemoved && (
-          <button
-            type="button"
-            className="mock-b2 dr-sort-btn-remove"
-            disabled={!current || !canSend || !writable || busy}
-            onClick={() => current && onRemove(current)}
-          >
-            Remove <kbd>X</kbd>
-          </button>
+          <span className="dr-sort-remove-wrap">
+            <button
+              type="button"
+              className="mock-b2 dr-sort-btn-remove"
+              title="Hides it here only. Restore or undo any time."
+              disabled={!current || !canSend || !writable}
+              onClick={() => current && enqueueAction("remove")}
+            >
+              Remove <kbd>X</kbd>
+            </button>
+            <span className="dr-sort-remove-hint">Hides only · undo any time</span>
+          </span>
         )}
         <button
           type="button"
           className="mock-b2 dr-sort-btn-redo"
           disabled={!current}
-          onClick={() => current && onRedo(current)}
+          aria-expanded={redoOpen}
+          onClick={openRedoBox}
         >
           Redo <kbd>R</kbd>
         </button>
-        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canNext} onClick={goNext}>
+        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canNext} onClick={() => enqueueAction("next")}>
           Skip <kbd>→</kbd>
         </button>
-        <button type="button" className="mock-b2 dr-sort-btn-undo" disabled={!lastUndo || !canSend || busy} onClick={onUndo}>
+        <button type="button" className="mock-b2 dr-sort-btn-undo" disabled={!lastUndo || !canSend} onClick={() => enqueueAction("undo")}>
           Undo <kbd>U</kbd>
         </button>
       </footer>

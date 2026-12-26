@@ -495,6 +495,71 @@ export function formatSkippedWarning(skipped?: readonly SkippedFolder[], filesTr
   return parts.join(" ");
 }
 
+export type SortFitMode = "fit" | "1x";
+export const SORT_FIT_KEY = "vs.darkroom.sortFit";
+
+export function loadSortFitMode(storage: Pick<Storage, "getItem">): SortFitMode {
+  try {
+    return storage.getItem(SORT_FIT_KEY) === "1x" ? "1x" : "fit";
+  } catch {
+    return "fit";
+  }
+}
+
+export function saveSortFitMode(storage: Pick<Storage, "setItem">, mode: SortFitMode): void {
+  try {
+    storage.setItem(SORT_FIT_KEY, mode);
+  } catch {
+    // Ignore storage quota/privacy failures.
+  }
+}
+
+/**
+ * Computes displayed dimensions for sort mode:
+ * - In "1x" mode, show natural pixel dimensions.
+ * - In "fit" mode, small pictures scale up to the largest whole-number factor that fits (capped at maxIntegerScale).
+ * - Pictures larger than the stage stay fit-to-stage ("contain").
+ */
+export function computeSortMediaScale({
+  naturalWidth,
+  naturalHeight,
+  stageWidth,
+  stageHeight,
+  fitMode,
+  maxIntegerScale = 16,
+}: {
+  naturalWidth: number;
+  naturalHeight: number;
+  stageWidth: number;
+  stageHeight: number;
+  fitMode: SortFitMode;
+  maxIntegerScale?: number;
+}): { width: number; height: number; scale: number; contain: boolean; integerScaled: boolean } {
+  const nw = Math.max(1, naturalWidth);
+  const nh = Math.max(1, naturalHeight);
+  if (fitMode === "1x" || stageWidth <= 0 || stageHeight <= 0) {
+    return { width: nw, height: nh, scale: 1, contain: false, integerScaled: false };
+  }
+  if (nw > stageWidth || nh > stageHeight) {
+    const scale = Math.min(stageWidth / nw, stageHeight / nh);
+    return {
+      width: Math.max(1, Math.round(nw * scale)),
+      height: Math.max(1, Math.round(nh * scale)),
+      scale,
+      contain: true,
+      integerScaled: false,
+    };
+  }
+  const scale = Math.min(maxIntegerScale, Math.max(1, Math.floor(Math.min(stageWidth / nw, stageHeight / nh))));
+  return {
+    width: nw * scale,
+    height: nh * scale,
+    scale,
+    contain: false,
+    integerScaled: true,
+  };
+}
+
 /** Collects every file path to include in a delete request (including folded duplicate copies). */
 export function collectRemovedPaths(entries: readonly DedupedAsset[]): string[] {
   const paths = new Set<string>();

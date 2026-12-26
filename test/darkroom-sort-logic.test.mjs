@@ -8,6 +8,7 @@ import {
   clampSortCursor,
   classifySortStatus,
   collectRemovedPaths,
+  computeSortMediaScale,
   computeVisibleWindow,
   countByFilter,
   dedupeAssets,
@@ -18,11 +19,13 @@ import {
   groupEntriesByFolder,
   isTemplateOrGuide,
   loadCollapsedGroups,
+  loadSortFitMode,
   pickDefaultSortFilter,
   popUndo,
   preloadSlice,
   pushUndo,
   saveCollapsedGroups,
+  saveSortFitMode,
   toggleFolderSelection,
 } from "../src/darkroomSortLogic.ts";
 import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
@@ -309,4 +312,33 @@ test("mutateBoardStatusBatch preserves earlier chunk progress on later failure a
   assert.equal(throwRes.updatedCount, 1000);
   assert.equal(throwRes.failed.length, 200);
   assert.equal(throwRes.failed[0].error, "connection reset");
+});
+
+test("computeSortMediaScale scales small sprites to largest whole-number fit, caps at 16x, keeps large sheets contain, and remembers 1x/fit", () => {
+  // 66x90 sprite in 1300x800 stage -> floor(min(1300/66=19.6, 800/90=8.88)) = 8x
+  const small = computeSortMediaScale({ naturalWidth: 66, naturalHeight: 90, stageWidth: 1300, stageHeight: 800, fitMode: "fit" });
+  assert.deepEqual(small, { width: 528, height: 720, scale: 8, contain: false, integerScaled: true });
+
+  // Tiny 8x8 icon in huge stage -> capped at 16x
+  const tiny = computeSortMediaScale({ naturalWidth: 8, naturalHeight: 8, stageWidth: 1800, stageHeight: 1200, fitMode: "fit" });
+  assert.deepEqual(tiny, { width: 128, height: 128, scale: 16, contain: false, integerScaled: true });
+
+  // Large contact sheet 2257x4718 in 1300x800 stage -> contain (non-integer downscale)
+  const big = computeSortMediaScale({ naturalWidth: 2257, naturalHeight: 4718, stageWidth: 1300, stageHeight: 800, fitMode: "fit" });
+  assert.equal(big.contain, true);
+  assert.equal(big.integerScaled, false);
+  assert.ok(big.scale < 1 && big.height <= 800 && big.width <= 1300);
+
+  // 1x mode always returns natural dimensions
+  const oneX = computeSortMediaScale({ naturalWidth: 66, naturalHeight: 90, stageWidth: 1300, stageHeight: 800, fitMode: "1x" });
+  assert.deepEqual(oneX, { width: 66, height: 90, scale: 1, contain: false, integerScaled: false });
+
+  // Persisted 1x / fit preference
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.equal(loadSortFitMode(storage), "fit");
+  saveSortFitMode(storage, "1x");
+  assert.equal(loadSortFitMode(storage), "1x");
+  saveSortFitMode(storage, "fit");
+  assert.equal(loadSortFitMode(storage), "fit");
 });
