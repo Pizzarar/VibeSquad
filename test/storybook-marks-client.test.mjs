@@ -337,3 +337,17 @@ test("sb-author-branch items 2 & 5: plain title summary, tooltip carries id+bran
   assert.doesNotMatch(undoText, /broker_2/);
   assert.doesNotMatch(undoText, /storybook\/review-/);
 });
+
+test("C9: deriveStepId builds valid, unique ids from titles", () => {
+  const re = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  assert.equal(M.deriveStepId("Night Signal", "broker", []), "night_signal");
+  assert.equal(M.deriveStepId("  Café & Dock!  ", "broker", []), "cafe_dock");
+  assert.equal(M.deriveStepId("!!!", "broker", []), "broker_step");
+  assert.equal(M.deriveStepId("Night Signal", "broker", ["night_signal"]), "night_signal_2");
+  assert.equal(M.deriveStepId("Night Signal", "broker", ["night_signal", "night_signal_2"]), "night_signal_3");
+  const longTitle = "Very Long Harbor Watch Quest Step Title That Exceeds Sixty Four Characters Easily";
+  const long1 = M.deriveStepId(longTitle, "broker", []);
+  const long2 = M.deriveStepId(longTitle, "broker", [long1]);
+  assert.ok(re.test(long1) && long1.length <= 64, `invalid long1: ${long1}`);
+  assert.ok(re.test(long2) && long2.length <= 64 && long2 !== long1, `invalid long2: ${long2}`);
+});

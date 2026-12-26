@@ -845,3 +845,129 @@ sys.exit(0)
     fake.cleanup();
   }
 }));
+
+test("S1: similar-content rename (~200 lines) in docs/review commits cleanly on edit and undo and allows a second edit", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const sharedLines = Array.from({ length: 200 }, (_, i) => `Shared review line number ${i + 1}: harbor watch manifest entry ${i * 3}.`).join("\n") + "\n";
+  const toolScript = `import json, os, sys
+if "--write" in sys.argv:
+  with open("data/questlines.json", "r", encoding="utf-8") as f:
+    ql = json.load(f)
+  has_rename = any(s["id"] == "popper_rename" for v in ql.get("questlines", {}).values() for s in v.get("steps", []))
+  old_path = "docs/review/pack_old.txt"
+  new_path = "docs/review/pack_new.txt"
+  if has_rename:
+    if os.path.exists(old_path):
+      with open(old_path, "r", encoding="utf-8") as f:
+        body = f.read()
+      os.remove(old_path)
+      with open(new_path, "w", encoding="utf-8") as f:
+        f.write(body + "Renamed header marker.\\n")
+  else:
+    if os.path.exists(new_path):
+      with open(new_path, "r", encoding="utf-8") as f:
+        body = f.read()
+      os.remove(new_path)
+      with open(old_path, "w", encoding="utf-8") as f:
+        f.write(body.replace("Renamed header marker.\\n", ""))
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript, "docs/review/pack_old.txt": sharedLines });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    // Edit 1 triggers a ~200-line similar-content rename (delete pack_old.txt + add pack_new.txt).
+    const edit1 = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_rename", title: "Rename Test", story: "Testing rename detection." });
+    assert.ok(edit1.files.includes("docs/review/pack_old.txt"), `expected deleted old file in edit1.files, got ${JSON.stringify(edit1.files)}`);
+    assert.ok(edit1.files.includes("docs/review/pack_new.txt"), `expected added new file in edit1.files, got ${JSON.stringify(edit1.files)}`);
+    assert.equal(git(wt, "diff", "--cached", "--name-only", "--no-renames"), "", "index must be clean after edit 1");
+    assert.equal(git(wt, "status", "--porcelain"), "", "worktree must be clean after edit 1");
+    const edit1Body = git(wt, "show", "-s", "--format=%b", edit1.committed);
+    assert.match(edit1Body, /docs\/review\/pack_old\.txt/);
+    assert.match(edit1Body, /docs\/review\/pack_new\.txt/);
+
+    // Undo edit 1 must revert BOTH files and leave the index clean.
+    const undone = await api.mutate({ action: "undo", commit: edit1.committed });
+    assert.ok(undone.files.includes("docs/review/pack_old.txt"), `expected restored old file in undone.files, got ${JSON.stringify(undone.files)}`);
+    assert.ok(undone.files.includes("docs/review/pack_new.txt"), `expected removed new file in undone.files, got ${JSON.stringify(undone.files)}`);
+    assert.equal(git(wt, "diff", "--cached", "--name-only", "--no-renames"), "", "index must be clean after undo");
+    assert.equal(git(wt, "status", "--porcelain"), "", "worktree must be clean after undo");
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/pack_old.txt")), true, "pack_old.txt restored");
+    assert.equal(fs.existsSync(path.join(wt, "docs/review/pack_new.txt")), false, "pack_new.txt removed");
+
+    // Second edit after rename + undo must succeed (no stuck 409).
+    const edit2 = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_after_rename", title: "After Rename", story: "Still works." });
+    assert.equal(edit2.action, "quest-step-add");
+    assert.equal(git(wt, "diff", "--cached", "--name-only", "--no-renames"), "", "index must be clean after edit 2");
+    assert.equal(git(wt, "status", "--porcelain"), "", "worktree must be clean after edit 2");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("S2: failed review_pack --write restores pre-existing untracked docs/review file byte-for-byte", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const toolScript = `import sys
+if "--write" in sys.argv:
+  with open("docs/review/extra_notes.md", "w", encoding="utf-8") as f:
+    f.write("CLOBBERED BY FAILED TOOL\\n")
+  sys.stderr.write("boom after clobber\\n")
+  sys.exit(2)
+sys.exit(0)
+`;
+  const okTool = `import sys\nsys.exit(0)\n`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": okTool });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    // Seed session first with a passing no-op tool.
+    await api.mutate({ action: "line-add", speaker: "popper", key: "seed_s2", text: "Seed." });
+
+    // Install failing tool in the review worktree and commit it, then create an untracked docs/review file.
+    fs.writeFileSync(path.join(wt, "tools/review_pack.py"), toolScript);
+    git(wt, "add", "tools/review_pack.py");
+    git(wt, "commit", "-q", "-m", "failing tool");
+    const origBytes = "Owner scratch notes — DO NOT LOSE.\nLine 2: 100% intact.\n";
+    const extraPath = path.join(wt, "docs/review/extra_notes.md");
+    fs.writeFileSync(extraPath, origBytes);
+
+    await assert.rejects(
+      api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_s2", title: "Should Rollback" }),
+      (e) => e.status === 409 && /review_pack --write failed/.test(e.message),
+    );
+    assert.equal(fs.readFileSync(extraPath, "utf8"), origBytes, "untracked docs/review file restored byte-for-byte on rollback");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("S3: commit body states truthfully when pre-existing dirty docs/review files are left out", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const toolScript = `import sys
+if "--write" in sys.argv:
+  sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript, "docs/review/dirty.md": "clean baseline\n" });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    await api.mutate({ action: "line-add", speaker: "popper", key: "seed_s3", text: "Seed." });
+
+    // Dirty an existing docs/review file that review_pack --write leaves untouched.
+    fs.writeFileSync(path.join(wt, "docs/review/dirty.md"), "owner uncommitted draft\n");
+    fs.writeFileSync(path.join(wt, "docs/review/untracked_note.md"), "untracked note\n");
+
+    const res = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_s3", title: "With Dirty Review" });
+    assert.equal(res.reviewPack, "ok");
+    const body = git(wt, "show", "-s", "--format=%b", res.committed);
+    assert.doesNotMatch(body, /keep the review pack in sync/i, "must not claim review pack is in sync when dirty review files were skipped");
+    assert.match(body, /left pre-existing dirty review file\(s\) out of this commit/i);
+    assert.match(body, /docs\/review\/dirty\.md/);
+    assert.match(body, /docs\/review\/untracked_note\.md/);
+  } finally {
+    fake.cleanup();
+  }
+}));

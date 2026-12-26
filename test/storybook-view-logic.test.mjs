@@ -926,7 +926,7 @@ describe("V2 Home + findings split", () => {
     assert.equal(reviewFresh.unfetched, false);
     assert.equal(reviewFresh.stale, false);
     assert.equal(reviewFresh.badgeText, "1h ago");
-    assert.match(reviewFresh.ariaLabel, /read-only review copy/);
+    assert.match(reviewFresh.ariaLabel, /your review copy: edits go here, not the game/);
 
     const reviewStale = L.describeFreshness({
       ref: "storybook/review-2026-12-20",
@@ -955,8 +955,9 @@ describe("V2 Home + findings split", () => {
     assert.ok(view.includes("lastKnownAvailableRefs"), "caches availableRefs across loading transitions");
     assert.ok(view.includes('data-testid="sb-ref-row"'), "renders phone ref/freshness row under header");
     assert.ok(view.includes('data-testid="sb-ref-select-mobile"'), "phone ref select present");
-    assert.ok(view.includes('data-testid="sb-readonly-tag"'), "renders visible read-only review copy tag");
-    assert.ok(view.includes("Read-only review copy"), "read-only review copy wording present");
+    assert.ok(view.includes('data-testid="sb-readonly-tag"'), "renders visible review copy tag");
+    assert.ok(view.includes("Your review copy: edits go here, not the game"), "editable review copy wording present");
+    assert.ok(!view.includes("Read-only review copy"), "review copy is not mislabelled read-only");
     assert.ok(view.includes("title={refSelectTitle}"), "select uses dynamic full-ref title");
     assert.ok(view.includes("title={r}"), "each option carries full ref in title");
     assert.ok(view.includes('data-testid="sb-loading"'), "loading state renders ref-specific message");

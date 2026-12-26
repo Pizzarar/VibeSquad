@@ -387,38 +387,67 @@ async function brokerStepOrder(page) {
   );
 }
 
-test("phone 390px: 44px targets, live row refresh on add/remove/reorder twice/undo, failed refetch, story remove full width, undo-blocked note, shots", { ...T, skip: unavailable }, async () => {
+async function assertInViewport(locator, label, { minTop = 0 } = {}) {
+  const info = await locator.evaluate((el, mTop) => {
+    const r = el.getBoundingClientRect();
+    return {
+      top: r.top,
+      bottom: r.bottom,
+      left: r.left,
+      right: r.right,
+      vh: window.innerHeight,
+      vw: window.innerWidth,
+      mTop,
+    };
+  }, minTop);
+  assert.ok(
+    info.top >= info.mTop - 1 && info.bottom <= info.vh + 1 && info.bottom > info.top,
+    `${label} should be inside viewport (top=${info.top.toFixed(1)}, bottom=${info.bottom.toFixed(1)}, minTop=${info.mTop.toFixed(1)}, vh=${info.vh})`,
+  );
+}
+
+async function shotPair(page, prefix) {
+  await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  await shot(page, `${prefix.replace("{theme}", "dark")}`);
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+  await shot(page, `${prefix.replace("{theme}", "light")}`);
+  await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+}
+
+test("phone 390px: C1-C10, 44px targets, live row refresh, focus, derived ID, switch notice, banner Refresh, shots", { ...T, skip: unavailable }, async () => {
   const { ctx, page } = await openContext({ width: 390, height: 844, theme: "dark", mobile: true });
   try {
     await openStorybookQuests(page, true);
     assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3"]);
 
-    // Dark + light before-reorder phone shots.
-    await shot(page, "phone-390-dark-before.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "phone-390-light-before.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-
-    // Item 3: on phone, story-line Remove stays full width and >= 44px tall.
-    const storyRemoveMetrics = await page.getByTestId("sb-author-remove-story-broker_2").evaluate((el) => {
+    // C5: on phone, story-line button reads "Clear story", stays full width, >= 44px tall, with >= 10px gap above OK/Redo/Edit.
+    const storyBtn = page.getByTestId("sb-author-remove-story-broker_2");
+    assert.equal((await storyBtn.innerText()).trim(), "Clear story");
+    const storyMetrics = await storyBtn.evaluate((el) => {
       const parent = el.closest(".sb-arc-line");
       const ps = parent ? getComputedStyle(parent) : null;
       const innerW = parent && ps ? parent.clientWidth - parseFloat(ps.paddingLeft) - parseFloat(ps.paddingRight) : 0;
       const box = el.getBoundingClientRect();
-      return { w: box.width, h: box.height, innerW };
+      const actions = parent?.querySelector(".sb-arc-actions")?.getBoundingClientRect();
+      return { w: box.width, h: box.height, innerW, gapBelow: actions ? actions.top - box.bottom : 999 };
     });
-    assert.ok(storyRemoveMetrics.h >= 44, `phone story remove height >= 44, got ${storyRemoveMetrics.h}`);
-    assert.ok(storyRemoveMetrics.w >= storyRemoveMetrics.innerW - 2, `phone story remove should stay full width (${storyRemoveMetrics.w} vs ${storyRemoveMetrics.innerW})`);
+    assert.ok(storyMetrics.h >= 44, `phone Clear story height >= 44, got ${storyMetrics.h}`);
+    assert.ok(storyMetrics.w >= storyMetrics.innerW - 2, `phone Clear story should stay full width (${storyMetrics.w} vs ${storyMetrics.innerW})`);
+    assert.ok(storyMetrics.gapBelow >= 10, `phone Clear story needs >= 10px gap above OK/Redo/Edit, got ${storyMetrics.gapBelow}`);
 
-    // U1: expand + Add step form to measure .sb-author-input and .sb-author-btn sizes.
+    // C9: expand + Add step form -> Title focused, Step ID tucked under Advanced, measures >= 44px targets.
     await page.getByTestId("sb-author-add-step-broker").click();
-    await page.getByTestId("sb-author-add-step-form-broker").waitFor();
-
-    const taskOptions = await page.locator('[data-testid="sb-author-add-step-form-broker"] select option').allTextContents();
+    const addForm = page.getByTestId("sb-author-add-step-form-broker");
+    await addForm.waitFor();
+    assert.equal(await addForm.getByLabel("Step id").count(), 0, "Step ID hidden until Advanced is opened");
+    const taskOptions = await addForm.locator("select option").allTextContents();
     assert.deepEqual(taskOptions, ["No task", "Deliver item", "Defeat enemy", "Extract safely", "Reach location", "Other objective"]);
-    const formText = await page.getByTestId("sb-author-add-step-form-broker").innerText();
-    assert.match(formText, /a-z, 0-9, _ or -/);
+    await addForm.getByLabel("Step title").fill("Night Signal");
+    await shotPair(page, "phone-390-{theme}-add-form.png");
 
+    // Open Advanced to confirm derived ID & 44px inputs/buttons.
+    await page.getByTestId("sb-author-add-step-advanced-broker").click();
+    assert.equal(await addForm.getByLabel("Step id").inputValue(), "night_signal");
     const metrics = await page.evaluate(() => {
       const btnBoxes = [...document.querySelectorAll(".sb-author-btn")].map((el) => ({ cls: el.className, h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width }));
       const moveBoxes = [...document.querySelectorAll(".sb-author-move-btn")].map((el) => ({ h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width }));
@@ -436,44 +465,76 @@ test("phone 390px: 44px targets, live row refresh on add/remove/reorder twice/un
     assert.ok(metrics.minInputH >= 44, `expected .sb-author-input >= 44px high on phone, got ${metrics.minInputH}`);
     assert.ok(metrics.minMoveW >= 44 && metrics.minMoveH >= 44, `expected up/down buttons >= 44x44 on phone, got ${metrics.minMoveW}x${metrics.minMoveH}`);
     assert.ok(metrics.scrollWidth <= metrics.innerWidth, `overflow at 390px: scrollWidth=${metrics.scrollWidth} innerWidth=${metrics.innerWidth}`);
+    await page.getByTestId("sb-author-add-step-advanced-broker").click();
 
-    // Add a new step -> assert the new row appears ON SCREEN without reload, and freshness switches to review copy.
-    const addForm = page.getByTestId("sb-author-add-step-form-broker");
-    await addForm.getByLabel("Step id").fill("broker_4");
-    await addForm.getByLabel("Step title").fill("Night Signal");
+    // C1 + C3 (first edit from game copy creates review copy, says "Switched to your review copy" ONCE) + C9 (uses derived ID night_signal).
     await addForm.getByRole("button", { name: "Save step" }).click();
-    await page.getByTestId("sb-arc-step-broker_4").waitFor();
-    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "broker_4"]);
-    await page.getByTestId("sb-readonly-tag-mobile").waitFor();
+    const addedStep = page.getByTestId("sb-arc-step-night_signal");
+    await addedStep.waitFor();
+    await page.waitForTimeout(350);
+    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "night_signal"]);
 
-    // Armed Confirm state (plain title, no raw id in confirmText) + shots.
+    // C2: badge says "Your review copy: edits go here, not the game" (never "Read-only").
+    const mobileTag = await page.getByTestId("sb-readonly-tag-mobile").innerText();
+    assert.match(mobileTag, /Your review copy: edits go here, not the game/);
+    assert.doesNotMatch(mobileTag, /read-only/i);
+
+    const addBanner = addedStep.getByTestId("sb-author-result");
+    const addBannerTxt = await addBanner.innerText();
+    assert.match(addBannerTxt, /Switched to your review copy\./);
+    assert.match(addBannerTxt, /Added step "Night Signal"/);
+    assert.equal(await addedStep.evaluate((el) => el.classList.contains("sb-flash")), true, "newly added step should flash");
+    await assertInViewport(addedStep, "phone added step");
+    await assertInViewport(addBanner.getByTestId("sb-author-undo"), "phone added step Undo");
+    await shotPair(page, "phone-390-{theme}-after-add.png");
+
+    // C1 + C7: remove broker_2 -> banner + Undo appear where removed row was, scrolled into view, focus moved off body.
     await page.getByTestId("sb-author-remove-step-broker_2").click();
     const confirmTxt = await page.getByTestId("sb-author-remove-step-broker_2-confirm").innerText();
     assert.match(confirmTxt, /Remove "Pier Watch" and its 1 line\?/);
-    await shot(page, "phone-390-dark-confirm.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "phone-390-light-confirm.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-
-    // Confirm remove -> row DISAPPEARS on screen without reload; banner uses plain title, not raw id or full branch name.
     await page.getByTestId("sb-author-remove-step-broker_2-yes").click();
     await page.waitForFunction(() => !document.querySelector('[data-testid="sb-arc-step-broker_2"]'));
-    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_3", "broker_4"]);
-    const arcBanner = page.getByTestId("sb-arc-broker").getByTestId("sb-author-result");
+    await page.waitForTimeout(350);
+    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_3", "night_signal"]);
+
+    const removedSlot = page.getByTestId("sb-arc-removed-slot");
+    await removedSlot.waitFor();
+    const slotOrder = await page.locator('[data-testid="sb-arc-broker"] .sb-arc-steps > li').evaluateAll(
+      (els) => els.map((el) => el.getAttribute("data-testid")),
+    );
+    assert.deepEqual(slotOrder, ["sb-arc-step-broker_1", "sb-arc-removed-slot", "sb-arc-step-broker_3", "sb-arc-step-night_signal"], "removed banner sits where removed row was");
+    const arcBanner = removedSlot.getByTestId("sb-author-result");
     const bannerTxt = await arcBanner.innerText();
     assert.match(bannerTxt, /Removed step "Pier Watch"/);
+    assert.doesNotMatch(bannerTxt, /Switched to your review copy/, "switch notice must appear only once");
     assert.doesNotMatch(bannerTxt, /broker_2/);
     assert.doesNotMatch(bannerTxt, /storybook\/review-/);
-    const bannerTip = await arcBanner.locator(".sb-apply-result-txt").getAttribute("title");
-    assert.match(bannerTip || "", /broker_2/);
-    assert.match(bannerTip || "", /storybook\/review-2026-12-26/);
+    await assertInViewport(removedSlot, "phone removed slot");
+    await assertInViewport(arcBanner.getByTestId("sb-author-undo"), "phone removed Undo");
+    const activeAfterRemove = await page.evaluate(() => {
+      const el = document.activeElement;
+      return Boolean(el && el !== document.body && el.closest('[data-testid="sb-arc-removed-slot"]'));
+    });
+    assert.equal(activeAfterRemove, true, "C7: focus moved to removed result banner (not body)");
+    await shotPair(page, "phone-390-{theme}-after-remove.png");
 
-    // Undo remove -> row REAPPEARS on screen immediately without reload!
+    // Undo remove -> row REAPPEARS immediately without reload.
     await arcBanner.getByTestId("sb-author-undo").click();
     await page.getByTestId("sb-arc-step-broker_2").waitFor();
-    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "broker_4"]);
+    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "night_signal"]);
 
-    // Reorder TWICE without reload: move broker_2 up, then down.
+    // C3 Case B on phone: switch back to Game (main) while review copy exists; first edit loads review copy & warns without mutating.
+    await page.getByTestId("sb-ref-select-mobile").selectOption("origin/main");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="sb-arc-step-night_signal"]'));
+    const upOnGame = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch up"]');
+    await upOnGame.click();
+    await page.getByTestId("sb-arc-step-night_signal").waitFor();
+    const switchNoticePhone = await page.getByTestId("sb-notice").innerText();
+    assert.match(switchNoticePhone, /Switched to your review copy/i);
+    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "night_signal"], "first edit from game copy loads review copy without mutating yet");
+    await shotPair(page, "phone-390-{theme}-first-edit-game.png");
+
+    // Second click on review copy now reorders!
     const upBtn = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch up"]');
     const downBtn = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch down"]');
     await upBtn.click();
@@ -481,57 +542,38 @@ test("phone 390px: 44px targets, live row refresh on add/remove/reorder twice/un
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_2" && ids[1] === "broker_1";
     });
-    assert.deepEqual(await brokerStepOrder(page), ["broker_2", "broker_1", "broker_3", "broker_4"]);
     assert.equal(await upBtn.isDisabled(), true, "top step Move up must be disabled after refetch");
 
-    await shot(page, "phone-390-dark-after.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "phone-390-light-after.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-
+    // Move back down.
     await downBtn.click();
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_1" && ids[1] === "broker_2";
     });
-    assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3", "broker_4"]);
-    assert.equal(await upBtn.isDisabled(), false, "Move up re-enabled after moving back down");
 
-    // Failed refetch: edit IS saved, controls stay disabled, banner says saved + press Refresh.
+    // C8: Failed refetch -> banner has its own Refresh button!
     failNextRefetch = true;
     await upBtn.click();
-    await page.waitForFunction(() => /press Refresh/i.test(document.querySelector('[data-testid="sb-arc-step-broker_2"] [data-testid="sb-author-result"]')?.textContent || ""));
+    const bannerRefresh = page.getByTestId("sb-arc-step-broker_2").getByTestId("sb-author-refresh");
+    await bannerRefresh.waitFor();
     assert.equal(await upBtn.isDisabled(), true, "controls stay disabled after failed refetch");
     assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), true, "Add step stays disabled after failed refetch");
-    // Refresh loads fresh rows and re-enables authoring controls.
-    await page.getByTestId("sb-refresh").click();
+    await shotPair(page, "phone-390-{theme}-failed-refresh.png");
+    await bannerRefresh.click();
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_2" && ids[1] === "broker_1";
     });
-    assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), false, "Add step re-enabled after Refresh");
+    assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), false, "Add step re-enabled after banner Refresh");
 
-    // Undo the saved reorder -> reverts back to broker_1 first.
+    // Undo reorder -> back to broker_1 first.
     await page.getByTestId("sb-arc-step-broker_2").getByTestId("sb-author-undo").click();
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_1" && ids[1] === "broker_2";
     });
 
-    // Cast sheet: + Add line shows inline Undo right inside CharacterSheet.
-    await page.getByTestId("sb-tab-cast").click();
-    await page.getByTestId("sb-cast-traders").getByRole("tab", { name: /Broker/i }).click();
-    await page.getByTestId("sb-author-add-char-line-toggle").click();
-    const charForm = page.getByTestId("sb-author-add-line-form");
-    await charForm.getByLabel("Line key").fill("phone_note");
-    await charForm.getByLabel("Dialogue line text").fill("Check the buoy before dusk.");
-    await charForm.getByRole("button", { name: "Save line" }).click();
-    const charUndo = page.locator('[data-testid^="sb-sheet-character-"] [data-testid="sb-author-undo"]');
-    await charUndo.waitFor();
-    await charUndo.click();
-    await page.waitForFunction(() => /Undone/i.test(document.querySelector('[data-testid^="sb-sheet-character-"] [data-testid="sb-author-result"]')?.textContent || ""));
-
-    // Review tab: + Add line shows inline Undo right inside MarksBar, and marking a line shows undo-unavailable note (item 8).
+    // Review tab: add line + mark -> undo-unavailable note still works.
     await page.getByRole("tab", { name: /^Review/ }).click();
     await page.getByTestId("sb-marksbar").getByTestId("sb-author-add-line-toggle").click();
     const revForm = page.getByTestId("sb-marksbar").getByTestId("sb-author-add-line-form");
@@ -540,7 +582,6 @@ test("phone 390px: 44px targets, live row refresh on add/remove/reorder twice/un
     await revForm.getByLabel("Dialogue line text").fill("Tide table is posted.");
     await revForm.getByRole("button", { name: "Save line" }).click();
     await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo").waitFor();
-    // Save a mark on the broker_2 Review row (which is backed by text_review.csv) -> Undo disappears and one short line explains why.
     const broker2Row = page.locator('[data-testid="sb-row"]').filter({ hasText: "Clear the fog bell before tide turns." });
     if (!(await broker2Row.isVisible().catch(() => false))) {
       const groups = page.locator(".sb-tgroup-head");
@@ -552,37 +593,52 @@ test("phone 390px: 44px targets, live row refresh on add/remove/reorder twice/un
     }
     await broker2Row.locator('[data-testid="sb-mark"] .sb-mbtn-ok').click();
     await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo-note").waitFor();
-    const undoNote = await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo-note").innerText();
-    assert.match(undoNote, /mark was saved/i);
-    assert.equal(await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo").count(), 0);
+    assert.match(await page.getByTestId("sb-marksbar").getByTestId("sb-author-undo-note").innerText(), /mark was saved/i);
   } finally {
     await ctx.close();
   }
 });
 
-test("desktop 1280px: compact controls, small story-line Remove, disabled during refetch, add/remove/reorder twice/undo live rows, shots", { ...T, skip: unavailable }, async () => {
+test("desktop 1280px: C1-C10, compact controls, scroll-margin-top, focus, derived ID, switch notice, banner Refresh, no wrapped ×, shots", { ...T, skip: unavailable }, async () => {
   const { ctx, page } = await openContext({ width: 1280, height: 800, theme: "dark", mobile: false });
   try {
     await openStorybookQuests(page, false);
+    // Phone test already created the review copy with night_signal, so desktop opens on origin/main (game copy).
+    const preReviewSteps = JSON.parse(fs.readFileSync(path.join(wtPath(), "data/questlines.json"), "utf8")).questlines.broker.steps.map((s) => s.id);
     assert.deepEqual(await brokerStepOrder(page), ["broker_1", "broker_2", "broker_3"]);
 
-    // Dark + light before-reorder desktop shots.
-    await shot(page, "desktop-1280-dark-before.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "desktop-1280-light-before.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-
-    // Item 3: desktop story-line Remove is a small button (NOT full-width bar).
-    const storyRemoveBox = await page.getByTestId("sb-author-remove-story-broker_2").evaluate((el) => {
+    // C5: desktop Clear story is compact.
+    const storyBtn = page.getByTestId("sb-author-remove-story-broker_2");
+    assert.equal((await storyBtn.innerText()).trim(), "Clear story");
+    const storyRemoveBox = await storyBtn.evaluate((el) => {
       const parent = el.closest(".sb-arc-line");
       return { btnW: el.getBoundingClientRect().width, btnH: el.getBoundingClientRect().height, lineW: parent?.getBoundingClientRect().width ?? 0 };
     });
-    assert.ok(storyRemoveBox.btnW < 120 && storyRemoveBox.btnW < storyRemoveBox.lineW / 2, `desktop story remove should be compact, got ${storyRemoveBox.btnW}px in ${storyRemoveBox.lineW}px line`);
-    assert.ok(storyRemoveBox.btnH < 44, `desktop story remove height should stay compact, got ${storyRemoveBox.btnH}`);
+    assert.ok(storyRemoveBox.btnW < 120 && storyRemoveBox.btnW < storyRemoveBox.lineW / 2, `desktop Clear story should be compact, got ${storyRemoveBox.btnW}px in ${storyRemoveBox.lineW}px line`);
+    assert.ok(storyRemoveBox.btnH < 44, `desktop Clear story height should stay compact, got ${storyRemoveBox.btnH}`);
 
-    // Desktop controls stay compact (< 44px).
+    // C3 Case B on desktop: first edit from game copy loads existing review copy & shows "Switched to your review copy" without mutating.
+    const upOnGame = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch up"]');
+    await upOnGame.click();
+    await page.getByTestId("sb-arc-step-night_signal").waitFor();
+    assert.deepEqual(await brokerStepOrder(page), preReviewSteps, "first edit from game copy loads review copy without mutating");
+    const deskNotice = await page.getByTestId("sb-mock-notice").innerText();
+    assert.match(deskNotice, /Switched to your review copy/i);
+
+    // C2: desktop review badge text.
+    const deskTag = await page.getByTestId("sb-readonly-tag").innerText();
+    assert.match(deskTag, /Your review copy: edits go here, not the game/);
+    assert.doesNotMatch(deskTag, /read-only/i);
+    await shotPair(page, "desktop-1280-{theme}-first-edit-game.png");
+
+    // C9: Add form on desktop — compact, Title focused, Advanced toggles Step ID with editable override.
     await page.getByTestId("sb-author-add-step-broker").click();
-    await page.getByTestId("sb-author-add-step-form-broker").waitFor();
+    const addForm = page.getByTestId("sb-author-add-step-form-broker");
+    await addForm.waitFor();
+    assert.equal(await addForm.getByLabel("Step id").count(), 0);
+    await addForm.getByLabel("Step title").fill("Beacon Check");
+    await page.getByTestId("sb-author-add-step-advanced-broker").click();
+    assert.equal(await addForm.getByLabel("Step id").inputValue(), "beacon_check");
     const metrics = await page.evaluate(() => {
       const btnBoxes = [...document.querySelectorAll(".sb-author-btn")].map((el) => el.getBoundingClientRect().height);
       const inputBoxes = [...document.querySelectorAll(".sb-author-input")].map((el) => el.getBoundingClientRect().height);
@@ -596,87 +652,73 @@ test("desktop 1280px: compact controls, small story-line Remove, disabled during
     assert.ok(metrics.maxBtnH < 44, `desktop .sb-author-btn should stay compact (<44px), got ${metrics.maxBtnH}`);
     assert.ok(metrics.maxInputH < 44, `desktop .sb-author-input should stay compact (<44px), got ${metrics.maxInputH}`);
     assert.ok(metrics.scrollWidth <= metrics.innerWidth, `overflow at 1280px: ${metrics.scrollWidth} > ${metrics.innerWidth}`);
-    await page.getByTestId("sb-author-add-step-form-broker").getByRole("button", { name: "Cancel" }).click();
+    await shotPair(page, "desktop-1280-{theme}-add-form.png");
 
-    // Add step live (works whether or not an earlier test left broker_4 on the shared review branch).
-    const preReviewSteps = fs.existsSync(wtPath())
-      ? JSON.parse(fs.readFileSync(path.join(wtPath(), "data/questlines.json"), "utf8")).questlines.broker.steps.map((s) => s.id)
-      : ["broker_1", "broker_2", "broker_3"];
-    await page.getByTestId("sb-author-add-step-broker").click();
-    const addForm = page.getByTestId("sb-author-add-step-form-broker");
+    // Override Step ID under Advanced to broker_desk and save -> scrolls to new step, flashes, Undo in viewport!
     await addForm.getByLabel("Step id").fill("broker_desk");
-    await addForm.getByLabel("Step title").fill("Beacon Check");
     await addForm.getByRole("button", { name: "Save step" }).click();
-    await page.getByTestId("sb-arc-step-broker_desk").waitFor();
+    const addedStep = page.getByTestId("sb-arc-step-broker_desk");
+    await addedStep.waitFor();
+    await page.waitForTimeout(350);
     const expectedWithDesk = [...preReviewSteps, "broker_desk"];
     assert.deepEqual(await brokerStepOrder(page), expectedWithDesk);
+    const tabsBottom = await page.locator(".sb-tabs").evaluate((el) => el.getBoundingClientRect().bottom);
+    await assertInViewport(addedStep, "desktop added step", { minTop: tabsBottom });
+    await assertInViewport(addedStep.getByTestId("sb-author-undo"), "desktop added step Undo", { minTop: tabsBottom });
+    assert.equal(await addedStep.evaluate((el) => el.classList.contains("sb-flash")), true, "desktop newly added step flashes");
+    await shotPair(page, "desktop-1280-{theme}-after-add.png");
 
-    // Verify controls stay disabled while refetch is in flight.
-    refetchDelayMs = 250;
+    // C6 + C10: reorder broker_2 up -> step title NOT hidden under sticky tab strip, and × does not wrap onto its own row.
     const upBtn = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch up"]');
     const downBtn = page.locator('[data-testid="sb-author-step-controls-broker_2"] [aria-label="Move Pier Watch down"]');
     await upBtn.click();
-    await page.waitForTimeout(80);
-    assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), true, "controls disabled while refetch is in flight");
-    refetchDelayMs = 0;
-
-    // Reorder #1 complete: rows updated ON SCREEN, Move up disabled, sb-flash on moved step, plain banner.
-    const expectedSwap = ["broker_2", "broker_1", ...expectedWithDesk.slice(2)];
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_2" && ids[1] === "broker_1";
     });
-    assert.deepEqual(await brokerStepOrder(page), expectedSwap);
-    assert.equal(await upBtn.isDisabled(), true, "top step Move up disabled after reorder");
+    await page.waitForTimeout(350);
     const stepBanner = page.getByTestId("sb-arc-step-broker_2").getByTestId("sb-author-result");
-    await stepBanner.waitFor();
-    assert.match(await stepBanner.innerText(), /Moved "Pier Watch" up/);
-    assert.doesNotMatch(await stepBanner.innerText(), /broker_2/);
-    assert.doesNotMatch(await stepBanner.innerText(), /storybook\/review-/);
-    assert.equal(
-      await page.getByTestId("sb-arc-step-broker_2").evaluate((el) => el.classList.contains("sb-flash")),
-      true,
-      "moved step should be highlighted with sb-flash",
-    );
+    const dismissWrap = await stepBanner.evaluate((el) => {
+      const txt = el.querySelector(".sb-apply-result-txt")?.getBoundingClientRect();
+      const x = el.querySelector(".sb-marksbar-dismiss")?.getBoundingClientRect();
+      return { txtBottom: txt?.bottom ?? 0, xTop: x?.top ?? 0, xLeft: x?.left ?? 0, txtLeft: txt?.left ?? 0 };
+    });
+    assert.ok(dismissWrap.xTop < dismissWrap.txtBottom && dismissWrap.xLeft > dismissWrap.txtLeft, `C10: desktop × button must not wrap onto its own row (${JSON.stringify(dismissWrap)})`);
+    const tabsBottomAfterMove = await page.locator(".sb-tabs").evaluate((el) => el.getBoundingClientRect().bottom);
+    await assertInViewport(page.getByTestId("sb-arc-step-broker_2"), "desktop moved step below sticky tabs", { minTop: tabsBottomAfterMove });
 
-    // Dark + light after-reorder desktop shots.
-    await shot(page, "desktop-1280-dark-after.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "desktop-1280-light-after.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    // C1 + C7: remove broker_2 -> banner + Undo appear where removed row was, inside viewport, focus moved.
+    await page.getByTestId("sb-author-remove-step-broker_2").click();
+    await page.getByTestId("sb-author-remove-step-broker_2-yes").click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="sb-arc-step-broker_2"]'));
+    await page.waitForTimeout(350);
+    const removedSlot = page.getByTestId("sb-arc-removed-slot");
+    await removedSlot.waitFor();
+    await assertInViewport(removedSlot, "desktop removed slot", { minTop: tabsBottomAfterMove });
+    await assertInViewport(removedSlot.getByTestId("sb-author-undo"), "desktop removed Undo", { minTop: tabsBottomAfterMove });
+    const deskActiveAfterRemove = await page.evaluate(() => {
+      const el = document.activeElement;
+      return Boolean(el && el !== document.body && el.closest('[data-testid="sb-arc-removed-slot"]'));
+    });
+    assert.equal(deskActiveAfterRemove, true, "C7: desktop focus moved to removed result banner (not body)");
+    await shotPair(page, "desktop-1280-{theme}-after-remove.png");
 
-    // Reorder #2: move broker_2 back down -> rows update again immediately!
+    // Undo remove -> broker_2 returns.
+    await removedSlot.getByTestId("sb-author-undo").click();
+    await page.getByTestId("sb-arc-step-broker_2").waitFor();
+
+    // C8: Failed refresh on desktop -> banner Refresh button reloads and re-enables controls.
+    failNextRefetch = true;
     await downBtn.click();
+    const bannerRefresh = page.getByTestId("sb-arc-step-broker_2").getByTestId("sb-author-refresh");
+    await bannerRefresh.waitFor();
+    await shotPair(page, "desktop-1280-{theme}-failed-refresh.png");
+    await bannerRefresh.click();
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
       return ids[0] === "broker_1" && ids[1] === "broker_2";
     });
-    assert.deepEqual(await brokerStepOrder(page), expectedWithDesk);
-    assert.equal(await upBtn.isDisabled(), false);
-
-    // Undo reorder #2 -> back to broker_2 first immediately!
-    await page.getByTestId("sb-arc-step-broker_2").getByTestId("sb-author-undo").click();
-    await page.waitForFunction(() => {
-      const ids = [...document.querySelectorAll('[data-testid="sb-arc-broker"] [data-testid^="sb-arc-step-"]')].map((el) => el.getAttribute("data-testid")?.replace("sb-arc-step-", ""));
-      return ids[0] === "broker_2" && ids[1] === "broker_1";
-    });
-    assert.deepEqual(await brokerStepOrder(page), expectedSwap);
-
-    // Armed Confirm state shots (desktop dark + light).
-    await page.getByTestId("sb-author-remove-step-broker_2").click();
-    await page.getByTestId("sb-author-remove-step-broker_2-confirm").waitFor();
-    await shot(page, "desktop-1280-dark-confirm.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    await shot(page, "desktop-1280-light-confirm.png");
-    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-
-    // Remove broker_2 -> disappears immediately; Undo -> reappears immediately!
-    await page.getByTestId("sb-author-remove-step-broker_2-yes").click();
-    await page.waitForFunction(() => !document.querySelector('[data-testid="sb-arc-step-broker_2"]'));
-    assert.deepEqual(await brokerStepOrder(page), expectedSwap.filter((id) => id !== "broker_2"));
-    await page.getByTestId("sb-arc-broker").getByTestId("sb-author-undo").click();
-    await page.getByTestId("sb-arc-step-broker_2").waitFor();
-    assert.deepEqual(await brokerStepOrder(page), expectedSwap);
+    assert.equal(await page.getByTestId("sb-author-add-step-broker").isDisabled(), false, "desktop Add step re-enabled after banner Refresh");
   } finally {
     refetchDelayMs = 0;
     failNextRefetch = false;

@@ -563,7 +563,7 @@ export async function commitIn(wt, branch, { reason = "", expectedCommonDir = nu
   const w = await reviewPack(wt, "--write");
   if (!w.ok && !w.missing) {
     // A failed regeneration is never committed: put the owner's marked sheet back, drop the half-written pack files.
-    const dirty = (await runGit(wt, ["diff", "--name-only", "HEAD", "--", REVIEW_DIR])).out.split("\n").map((x) => x.trim()).filter((x) => x && x !== SHEET);
+    const dirty = (await runGit(wt, ["diff", "--name-only", "--no-renames", "HEAD", "--", REVIEW_DIR])).out.split("\n").map((x) => x.trim()).filter((x) => x && x !== SHEET);
     if (dirty.length) await runGit(wt, ["checkout", "HEAD", "--", ...dirty]);
     fs.writeFileSync(path.join(wt, SHEET), sheetBefore, "utf8");
     throw new MarkError(`review_pack --write failed (exit ${w.code ?? "?"}): ${tail(w.out) || "no output"}. Nothing committed; your marks are kept in the review worktree.`, 409);
@@ -884,7 +884,7 @@ async function previewIn(wt, branch, toolOpts = {}) {
 }
 
 export async function statusEntries(wt) {
-  const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall"]);
+  const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall", "--no-renames"]);
   if (!r.ok) return [];
   const entries = [];
   const parts = r.out.split("\0");

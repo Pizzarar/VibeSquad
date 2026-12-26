@@ -610,7 +610,7 @@ function applyMutation(wt, cmd) {
 }
 
 async function getStagedFiles(wt) {
-  const r = await runGit(wt, ["diff", "--cached", "--name-only", "-z"]);
+  const r = await runGit(wt, ["diff", "--cached", "--name-only", "--no-renames", "-z"]);
   if (!r.ok) {
     throw new MarkError("Could not inspect staged files in the review worktree.", 500);
   }
@@ -667,14 +667,20 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   const savedBuffers = new Map();
   for (const { xy, file } of preStatus) {
     const full = resolveInsideWorktree(wt, file);
+    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+    const isReg = Boolean(lst && !lst.isSymbolicLink() && lst.isFile());
     if (file.startsWith(`${REVIEW_DIR}/`)) {
-      preReviewDirty.set(file, full && fs.existsSync(full) && fs.statSync(full).isFile() ? fs.readFileSync(full) : null);
+      preReviewDirty.set(file, isReg ? fs.readFileSync(full) : null);
     }
     if (xy === "??") continue;
-    if (full && fs.existsSync(full) && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+    if (isReg) savedBuffers.set(file, fs.readFileSync(full));
   }
   const targetFull = resolveInsideWorktree(wt, relFile);
   if (targetFull && !savedBuffers.has(relFile)) savedBuffers.set(relFile, fs.readFileSync(targetFull));
+  const rollbackBuffers = new Map(savedBuffers);
+  for (const [rel, buf] of preReviewDirty.entries()) {
+    if (buf !== null && !rollbackBuffers.has(rel)) rollbackBuffers.set(rel, buf);
+  }
 
   const marksSnapBefore = readMarksIfPresent(wt);
 
@@ -738,12 +744,19 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       throw new MarkError(`Unexpected staged file${unexpected.length === 1 ? "" : "s"} (${unexpected.slice(0, 5).join(", ")}). Nothing was committed.`, 409);
     }
 
+    const stagedSet = new Set(staged);
+    const skippedReviewDirty = [...preReviewDirty.keys()]
+      .filter((f) => !stagedSet.has(f))
+      .sort();
+
     const subject = `storybook author ${branch.replace(/^storybook\/review-/, "")}: ${mutated.summary}`;
     const body = [
       `Authoring action: ${cmd.action}`,
       `Changed files: ${staged.join(", ")}`,
       reviewPackState === "ok"
-        ? "Ran tools/review_pack.py --write to keep the review pack in sync."
+        ? (skippedReviewDirty.length
+          ? `Ran tools/review_pack.py --write; left pre-existing dirty review file(s) out of this commit: ${skippedReviewDirty.join(", ")}.`
+          : "Ran tools/review_pack.py --write to keep the review pack in sync.")
         : reviewPackState === "missing"
           ? "review_pack --write NOT run (python not found)."
           : "No tools/review_pack.py present in repository.",
@@ -753,6 +766,10 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
     ].filter(Boolean).join("\n");
     await assertOnReviewBranch(wt, branch);
     await git(wt, ["commit", "--only", "-q", "-m", subject, "-m", body, "--", ...staged], { literalPathspecs: true });
+    const leftStaged = (await getStagedFiles(wt)).filter((f) => stagedSet.has(f));
+    if (leftStaged.length) {
+      throw new MarkError(`Commit left file(s) staged in the index (${leftStaged.slice(0, 5).join(", ")}). Nothing was kept.`, 500);
+    }
     const committed = await git(wt, ["rev-parse", "HEAD"]);
     return {
       branch,
@@ -767,7 +784,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
       ...(lostMarks.length ? { lostMarks, lostCount: lostMarks.length } : {}),
     };
   } catch (err) {
-    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    await rollbackWorktree(wt, headBefore, preUntracked, rollbackBuffers);
     if (marksCommitted?.committed) {
       const mcLost = marksCommitted.lost ?? 0;
       const lostNote = mcLost > 0 ? ` (${mcLost} mark${mcLost === 1 ? "" : "s"} lost in review_pack --write)` : "";
@@ -816,7 +833,7 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   const origAction = actionMatch[1];
 
   // Every touched file must be in the fixed data allowlist or docs/review/.
-  const touchedRes = await runGit(wt, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", targetCommit]);
+  const touchedRes = await runGit(wt, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", targetCommit]);
   if (!touchedRes.ok) {
     throw new MarkError(STALE_UNDO_MSG, 409);
   }
@@ -896,6 +913,11 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
     ].join("\n");
     await assertOnReviewBranch(wt, branch);
     await git(wt, ["commit", "--only", "-q", "-m", undoSubject, "-m", undoBody, "--", ...staged], { literalPathspecs: true });
+    const stagedSet = new Set(staged);
+    const leftStaged = (await getStagedFiles(wt)).filter((f) => stagedSet.has(f));
+    if (leftStaged.length) {
+      throw new MarkError(`Undo left file(s) staged in the index (${leftStaged.slice(0, 5).join(", ")}). Nothing was undone.`, 500);
+    }
     const committed = await git(wt, ["rev-parse", "HEAD"]);
     const dataFiles = staged.filter((f) => ALLOWED_DATA_FILES.has(f));
     return {

@@ -376,6 +376,29 @@ export function authorResultSummary(r: AuthorResult | null | undefined, meta?: A
   return parts.join(" ");
 }
 
+/** Derive a valid, unique lowercase step ID from a human title (max 64 chars, matches ^[a-z0-9][a-z0-9_-]{0,63}$). */
+export function deriveStepId(title: string, trader: string, existingIds: Iterable<string>): string {
+  const taken = new Set<string>();
+  for (const x of existingIds) taken.add(String(x).toLowerCase());
+  const baseTrader = trader.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "step";
+  let slug = title
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!slug) slug = `${baseTrader}_step`;
+  else if (!/^[a-z0-9]/.test(slug)) slug = `s_${slug}`;
+  slug = slug.slice(0, 64).replace(/[_-]+$/, "") || "step";
+  if (!taken.has(slug)) return slug;
+  for (let n = 2; n < 10_000; n++) {
+    const suffix = `_${n}`;
+    const candidate = `${slug.slice(0, 64 - suffix.length).replace(/[_-]+$/, "") || "step"}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${slug.slice(0, 56)}_${Date.now().toString(36).slice(-7)}`;
+}
+
 export function authorResultTooltip(r: AuthorResult | null | undefined, meta?: AuthorDisplayMeta | null): string {
   if (!r?.committed) return "";
   const short = String(r.committed).slice(0, 8);

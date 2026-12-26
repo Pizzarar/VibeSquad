@@ -6,9 +6,13 @@ import { entityKey, type EntityIndex, type SbEntity } from "./storybookLogic";
 import { allLines, applyButtonState, applyPreviewHeading, applyResultSummary, authorResultSummary, authorResultTooltip, batchMarks, commitSummary, draftRewrite, entityTarget, formMark, hasSessionError, isSessionStatus, markLabel, markState, marksByKey, nextSiblingOks, openContractsHint, progress, siblingOkHint, type ApplyPreview, type ApplyResult, type AuthorDisplayMeta, type AuthorPayload, type AuthorResult, type Mark, type MarkState, type MarksError, type MarksState, type ServerMark } from "./storybookMarksLogic";
 import "./StorybookApply.css";
 
-export type AuthorSyncResult = { ok: boolean; error?: string };
+export type AuthorSyncResult = { ok: boolean; error?: string; switched?: boolean };
+export type AuthorBeforeResult = { proceed: true } | { proceed: false; switched?: boolean; error?: string };
 export type UseMarksOptions = {
   onAuthorCommitted?: (branch: string, committedSha: string) => Promise<AuthorSyncResult>;
+  onBeforeAuthor?: (targetBranch: string | null) => Promise<AuthorBeforeResult>;
+  onRefreshSnapshot?: () => Promise<void> | void;
+  refreshBusy?: boolean;
 };
 
 export type MarksApi = {
@@ -49,6 +53,9 @@ export type MarksApi = {
   authorSlot?: string | null;
   lastAuthor?: AuthorResult | null;
   lastAuthorMeta?: AuthorDisplayMeta | null;
+  authorSwitchedNotice?: boolean;
+  refreshSnapshot?: () => void;
+  authorRefreshBusy?: boolean;
   dismissAuthorStatus?: () => void;
 };
 
@@ -61,6 +68,8 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const [starting, setStarting] = useState(false);
   const existsRef = useRef(false);
   existsRef.current = state.exists;
+  const stateRef = useRef<MarksState>(state);
+  stateRef.current = state;
   const [error, setErrorState] = useState<MarksError | null>(null);
   const setError = useCallback((msg: string | null, session = false) => setErrorState(msg ? { msg, session } : null), []);
   const [lastCommit, setLastCommit] = useState<string | null>(null);
@@ -79,6 +88,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const [authorSlot, setAuthorSlot] = useState<string | null>(null);
   const [lastAuthor, setLastAuthor] = useState<AuthorResult | null>(null);
   const [lastAuthorMeta, setLastAuthorMeta] = useState<AuthorDisplayMeta | null>(null);
+  const [authorSwitchedNotice, setAuthorSwitchedNotice] = useState(false);
   const lastAuthorRef = useRef<AuthorResult | null>(null);
   lastAuthorRef.current = lastAuthor;
   const lastAuthorMetaRef = useRef<AuthorDisplayMeta | null>(null);
@@ -87,6 +97,13 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   authorSlotRef.current = authorSlot;
   const onAuthorCommittedRef = useRef(opts?.onAuthorCommitted);
   onAuthorCommittedRef.current = opts?.onAuthorCommitted;
+  const onBeforeAuthorRef = useRef(opts?.onBeforeAuthor);
+  onBeforeAuthorRef.current = opts?.onBeforeAuthor;
+  const onRefreshSnapshotRef = useRef(opts?.onRefreshSnapshot);
+  onRefreshSnapshotRef.current = opts?.onRefreshSnapshot;
+  const refreshSnapshot = useCallback(() => {
+    void onRefreshSnapshotRef.current?.();
+  }, []);
   const authorUrl = `/api/storybook/${encodeURIComponent(projectId)}/author`;
   // The project this hook is bound to right now: a response for a project the owner has since switched away from is dropped.
   const cur = useRef(url);
@@ -106,7 +123,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setState(EMPTY); setError(null); setLastCommit(null); setBusy(false); setStarting(false); setSiblingOks(new Set());
     setApplyBusy(false); setApplyPreview(null); setApplyError(null); setLastApply(null);
     setAuthorBusy(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
-    setAuthorError(null); setAuthorSlot(null); setLastAuthor(null); setLastAuthorMeta(null);
+    setAuthorError(null); setAuthorSlot(null); setLastAuthor(null); setLastAuthorMeta(null); setAuthorSwitchedNotice(false);
     void reload(url);
   }, [url, reload]);
   const lines = useMemo(() => allLines(idx), [idx]);
@@ -199,15 +216,25 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setLastAuthorMeta(null);
     setAuthorSlot(null);
     setAuthorUndoBlockedReason(null);
+    setAuthorSwitchedNotice(false);
   }, []);
   const author = useCallback(async (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => {
     if (authorStaleRef.current) return null;
-    setAuthorBusy(true); setAuthorError(null);
+    setAuthorBusy(true); setAuthorError(null); setAuthorSwitchedNotice(false);
     if (slot !== undefined) setAuthorSlot(slot);
     else if (payload.action !== "undo") setAuthorSlot(null);
     if (payload.action !== "undo") setAuthorUndoBlockedReason(null);
     const nextMeta = payload.action === "undo" ? lastAuthorMetaRef.current : (meta ?? null);
     try {
+      if (onBeforeAuthorRef.current) {
+        const targetBranch = stateRef.current.exists ? stateRef.current.branch : null;
+        const pre = await onBeforeAuthorRef.current(targetBranch);
+        if (cur.current !== url) return null;
+        if (!pre.proceed) {
+          if (pre.error) setAuthorError(pre.error);
+          return null;
+        }
+      }
       const r = await fetch(authorUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
       const b = await r.json().catch(() => null);
       if (cur.current !== url) return null;
@@ -228,6 +255,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
       if (onAuthorCommittedRef.current) {
         const synced = await onAuthorCommittedRef.current(res.branch, res.committed);
         if (cur.current !== url) return null;
+        if (synced.switched) setAuthorSwitchedNotice(true);
         if (!synced.ok) {
           refreshFailed = true;
           setAuthorStale(true);
@@ -252,7 +280,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     if (authorUndoBlockedReason) return authorUndoBlockedReason;
     if (authorBusy) return null;
     if (state.pending > 0) return "Undo unavailable — a mark was saved after this change.";
-    if (state.head && state.head !== lastAuthor.committed) return "Undo unavailable — something else changed after this edit.";
+    if (state.head && state.head !== lastAuthor.committed) return "Undo unavailable — something else changed after this edit. Refresh and edit or remove it manually to change it back.";
     return null;
   }, [lastAuthor, authorUndoBlockedReason, authorBusy, state.pending, state.head]);
   const dismissError = useCallback(() => {
@@ -264,7 +292,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setBusy(true);
     try { await reload(url); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
-  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, dismissAuthorStatus };
+  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus };
 }
 
 
@@ -432,9 +460,21 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
       role="status"
     >
       <span className="sb-apply-result-txt" title={tip || undefined}>
+        {m.authorSwitchedNotice ? "Switched to your review copy. " : ""}
         {authorResultSummary(m.lastAuthor, m.lastAuthorMeta)}
         {m.authorStale && m.authorRefreshError ? ` ${m.authorRefreshError}` : ""}
       </span>
+      {m.authorStale && m.refreshSnapshot && (
+        <button
+          type="button"
+          className="sb-mbtn sb-author-btn sb-author-refresh"
+          data-testid="sb-author-refresh"
+          disabled={Boolean(m.authorRefreshBusy)}
+          onClick={() => m.refreshSnapshot!()}
+        >
+          {m.authorRefreshBusy ? "Refreshing…" : "Refresh"}
+        </button>
+      )}
       {canUndo && (
         <button
           type="button"

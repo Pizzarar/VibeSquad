@@ -584,13 +584,13 @@ export function describeFreshness(
   if (stale) ariaParts.push("stale (older than 24 hours)");
   if (unfetched) ariaParts.push("not updated yet");
   else if (fetchedMs !== null) ariaParts.push(`last updated ${fetchedLabel}`);
-  if (isReviewBranch) ariaParts.push("read-only review copy");
+  if (isReviewBranch) ariaParts.push("your review copy: edits go here, not the game");
 
   const tooltip = [
     `${snap.ref} @ ${snap.sha}`,
     `Commit: ${commitMs !== null ? `${etDateTime(commitMs)} (${ageLabel})` : "unknown"}`,
     isReviewBranch
-      ? "Source: read-only local review branch"
+      ? "Source: your local review copy (edits go here, not the game)"
       : `Last updated: ${fetchedMs !== null ? `${etDateTime(fetchedMs)} (${fetchedLabel})` : "not updated yet"}`,
     `Snapshot read: ${etDateTime(snap.generatedAt) || snap.generatedAt}`,
   ].join("\n");

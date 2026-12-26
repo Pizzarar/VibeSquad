@@ -22,7 +22,7 @@ import type { TextChanges, TextPreset } from "./StorybookText";
 import { StorybookText, type TextFocus } from "./StorybookText";
 import { buildReviewRows } from "./storybookReview";
 import { StorybookArc } from "./StorybookArc";
-import { MarkBatch, MarkButtons, MarksBar, useMarks, type MarksApi } from "./StorybookMarks";
+import { MarkBatch, MarkButtons, MarksBar, useMarks, type AuthorBeforeResult, type MarksApi } from "./StorybookMarks";
 import { StorybookItems } from "./StorybookItems";
 import { StorybookGlossary } from "./StorybookGlossary";
 import { CharacterSheet, EnemySheet, MapSheet, type ChipRenderer } from "./StorybookSheet";
@@ -2064,14 +2064,27 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   selectedRefRef.current = selectedRef;
   const curProjectRef = useRef(projectId);
   curProjectRef.current = projectId;
-  const skipLoadForRef = useRef<string | null>(null);
+  const skipLoadRef = useRef<{ ref: string; token: number } | null>(null);
+  const skipTokenRef = useRef(0);
   const syncedBranchRef = useRef<string | null>(null);
   const syncedApplyShaRef = useRef<string | null>(null);
+  const setSelectedRefWithoutLoad = useCallback((nextRef: string) => {
+    const token = ++skipTokenRef.current;
+    setSelectedRef((cur) => {
+      if (cur === nextRef) {
+        skipLoadRef.current = null;
+        return cur;
+      }
+      skipLoadRef.current = { ref: nextRef, token };
+      return nextRef;
+    });
+  }, []);
   useEffect(() => {
     setSelectedRef(null);
     setLastKnownDefaultRef(null);
     setLastKnownAvailableRefs([]);
-    skipLoadForRef.current = null;
+    skipLoadRef.current = null;
+    skipTokenRef.current++;
     syncedBranchRef.current = null;
     syncedApplyShaRef.current = null;
   }, [projectId]);
@@ -2081,8 +2094,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const seq = useRef(0);
   useEffect(() => {
     if (initial) { setState({ kind: "ok", snap: initial }); return; }
-    if (selectedRef && skipLoadForRef.current === selectedRef) {
-      skipLoadForRef.current = null;
+    const skip = skipLoadRef.current;
+    skipLoadRef.current = null;
+    if (skip && selectedRef === skip.ref && skip.token === skipTokenRef.current) {
       return;
     }
     const my = ++seq.current;
@@ -2096,6 +2110,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [projectId, initial, loadTry, selectedRef]);
 
   const snap = state.kind === "ok" ? state.snap : null;
+  const snapRef = useRef<SbSnapshot | null>(null);
+  snapRef.current = snap;
   useEffect(() => {
     if (snap?.defaultRef) setLastKnownDefaultRef(snap.defaultRef);
     if (snap?.availableRefs?.length) setLastKnownAvailableRefs(snap.availableRefs);
@@ -2117,14 +2133,15 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const activeRefIsReview = activeRefValue.startsWith("storybook/review-");
   const showRefSelect = availableRefs.length > 1;
   const refSelectTitle = activeRefValue
-    ? `${activeRefValue}${activeRefIsReview ? " (read-only review copy)" : ""} — switch Storybook branch`
-    : "Switch between the game branch and a local review branch (read-only)";
+    ? `${activeRefValue}${activeRefIsReview ? " (your review copy: edits go here, not the game)" : ""} — switch Storybook branch`
+    : "Switch between the game branch (read-only) and your local review copy";
   const loadingRef = selectedRef ?? defaultRef;
   const loadingText = loadingRef
-    ? `Loading ${refDisplayLabel(loadingRef, defaultRef)}…${loadingRef.startsWith("storybook/review-") ? " (read-only)" : ""}`
+    ? `Loading ${refDisplayLabel(loadingRef, defaultRef)}…${loadingRef.startsWith("storybook/review-") ? " (your review copy)" : ""}`
     : "Loading Storybook…";
   const defaultRefLabel = defaultRef ? refDisplayLabel(defaultRef, defaultRef) : "game branch";
   const switchRef = useCallback((nextRef: string) => {
+    skipLoadRef.current = null;
     const target = !nextRef || (defaultRef && nextRef === defaultRef) ? null : nextRef;
     setSelectedRef(target);
   }, [defaultRef]);
@@ -2194,32 +2211,65 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     });
     setFollowKey(prev => (prev && storyMap.cast.some(c => c.key === prev) ? prev : null));
   }, [storyMap]);
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+  // Before editing from another copy (game copy or older review copy), load the active review copy and show it so the
+  // owner always edits the rows on screen. If no review copy exists yet, the first edit creates it as before.
+  const beforeAuthor = useCallback(async (targetBranch: string | null): Promise<AuthorBeforeResult> => {
+    if (initial || !targetBranch) return { proceed: true };
+    const curRef = snapRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
+    if (curRef === targetBranch) return { proceed: true };
+    const myProject = curProjectRef.current;
+    const my = ++seq.current;
+    try {
+      const r = await call(snapshotUrl(myProject, targetBranch, defaultRefRef.current));
+      if (seq.current !== my || curProjectRef.current !== myProject) return { proceed: false };
+      const next = interpretLoad(r.status, r.body);
+      if (next.kind !== "ok") {
+        return { proceed: false, error: next.kind === "error" ? next.message : "Could not load your review copy before editing." };
+      }
+      setSelectedRefWithoutLoad(targetBranch);
+      setState(next);
+      setMockChatNote(null);
+      setNotice("Switched to your review copy. Review these rows, then try your edit again.");
+      return { proceed: false, switched: true };
+    } catch (e) {
+      if (seq.current !== my || curProjectRef.current !== myProject) return { proceed: false };
+      return { proceed: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [initial, setSelectedRefWithoutLoad]);
   // After an author or undo commit succeeds, reload the snapshot from the review branch inline (without flashing loading or
   // losing scroll position / open arc). Switches selectedRef to that branch cleanly if the user was viewing the game copy.
   const syncAfterAuthor = useCallback(async (branch: string) => {
-    if (initial) return { ok: true };
+    if (initial) return { ok: true, switched: false };
+    const curRefBefore = snapRef.current?.ref ?? selectedRefRef.current ?? defaultRefRef.current;
+    const switched = curRefBefore !== branch;
     const myProject = curProjectRef.current;
     const my = ++seq.current;
     syncedBranchRef.current = branch;
     try {
       const r = await call(snapshotUrl(myProject, branch, defaultRefRef.current));
-      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true };
+      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true, switched: false };
       const next = interpretLoad(r.status, r.body);
       if (next.kind !== "ok") {
         return { ok: false, error: next.kind === "error" ? next.message : "Could not load the updated snapshot." };
       }
-      if (selectedRefRef.current !== branch) {
-        skipLoadForRef.current = branch;
-        setSelectedRef(branch);
-      }
+      setSelectedRefWithoutLoad(branch);
       setState(next);
-      return { ok: true };
+      if (!switched) {
+        setNotice((n) => (n && n.startsWith("Switched to your review copy") ? null : n));
+      }
+      return { ok: true, switched };
     } catch (e) {
-      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true };
+      if (seq.current !== my || curProjectRef.current !== myProject) return { ok: true, switched: false };
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
-  }, [initial]);
-  const marks = useMarks(projectId, idx, { onAuthorCommitted: syncAfterAuthor }); // V6 owner marks
+  }, [initial, setSelectedRefWithoutLoad]);
+  const marks = useMarks(projectId, idx, {
+    onAuthorCommitted: syncAfterAuthor,
+    onBeforeAuthor: beforeAuthor,
+    onRefreshSnapshot: () => refreshRef.current(),
+    refreshBusy: busy,
+  }); // V6 owner marks
   // Silently refresh snapshot metadata when a review branch first appears (so it shows in the ref selector)
   // or when edits are applied while previewing that review branch.
   useEffect(() => {
@@ -2315,6 +2365,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [pushNav]);
 
   const refresh = async () => {
+    skipLoadRef.current = null;
     const my = ++seq.current;
     const myProject = curProjectRef.current;
     const targetRef = selectedRef ?? (marks.authorStale && marks.lastAuthor?.branch ? marks.lastAuthor.branch : null);
@@ -2331,10 +2382,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       if (out.error) setNotice(out.error);
       else {
         if (out.snap) {
-          if (targetRef && selectedRefRef.current !== targetRef) {
-            skipLoadForRef.current = targetRef;
-            setSelectedRef(targetRef);
-          }
+          if (targetRef) setSelectedRefWithoutLoad(targetRef);
           setState({ kind: "ok", snap: out.snap });
           marks.clearAuthorStale?.();
         } else {
@@ -2343,10 +2391,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           const next = interpretLoad(g.status, g.body);
           setState(next);
           if (next.kind === "ok") {
-            if (targetRef && selectedRefRef.current !== targetRef) {
-              skipLoadForRef.current = targetRef;
-              setSelectedRef(targetRef);
-            }
+            if (targetRef) setSelectedRefWithoutLoad(targetRef);
             marks.clearAuthorStale?.();
           }
         }
@@ -2360,6 +2405,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       if (seq.current === my && curProjectRef.current === myProject) setBusy(false);
     }
   };
+  refreshRef.current = refresh;
 
   // Open a line/contract's Review queue row directly (V3 "→ line", V5 "Review row →", V4 sheet "→ Review").
   const openReviewRow = useCallback((e: SbEntity) => {
@@ -2710,9 +2756,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <span
               className="sb-readonly-tag sb-mock-readonly-tag"
               data-testid="sb-readonly-tag"
-              title={`Viewing local review branch ${snap.ref} (read-only)`}
+              title={`Viewing your review copy (${snap.ref}): edits go here, not the game`}
             >
-              Read-only review copy
+              Your review copy: edits go here, not the game
             </span>
           )}
           {snap && freshness && (
@@ -2770,7 +2816,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <p className="sb-mock-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>
             <div className="sb-err-actions">
               {selectedRef && (
-                <button type="button" className="mock-b2" data-testid="sb-ref-reset" onClick={() => setSelectedRef(null)}>
+                <button type="button" className="mock-b2" data-testid="sb-ref-reset" onClick={() => switchRef("")}>
                   Back to {defaultRefLabel}
                 </button>
               )}
@@ -2848,9 +2894,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <span
               className="sb-readonly-tag"
               data-testid="sb-readonly-tag"
-              title={`Viewing local review branch ${snap.ref} (read-only)`}
+              title={`Viewing your review copy (${snap.ref}): edits go here, not the game`}
             >
-              Read-only review copy
+              Your review copy: edits go here, not the game
             </span>
           )}
           {snap && (
@@ -2906,9 +2952,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <span
               className="sb-readonly-tag"
               data-testid="sb-readonly-tag-mobile"
-              title={`Viewing local review branch ${snap.ref} (read-only)`}
+              title={`Viewing your review copy (${snap.ref}): edits go here, not the game`}
             >
-              Read-only review copy
+              Your review copy: edits go here, not the game
             </span>
           )}
         </div>
@@ -2921,7 +2967,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         <div className="sb-err-wrap">
           <p className="sb-empty sb-err" role="alert">Couldn’t load Storybook: {state.message}</p>
           {selectedRef && (
-            <button type="button" className="sb-btn" data-testid="sb-ref-reset" onClick={() => setSelectedRef(null)}>
+            <button type="button" className="sb-btn" data-testid="sb-ref-reset" onClick={() => switchRef("")}>
               Back to {defaultRefLabel}
             </button>
           )}
