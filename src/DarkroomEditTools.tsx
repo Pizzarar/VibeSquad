@@ -619,8 +619,8 @@ export function DarkroomEditOverlay({
   const sliceGrid = state.mode === "slice" ? computeSliceGrid(image, gridSpecFromState(state), state.skipEmpty) : null;
   const resizeResult = state.mode === "resize" ? computeWholePixelResize(image, state.resizeWidth, state.resizeHeight) : null;
   const { x, y, width, height } = state.crop;
-  const hitW = Math.min(targetHitPx, Math.max(12, (width * scale) / 2 - 1)) / scale;
-  const hitH = Math.min(targetHitPx, Math.max(12, (height * scale) / 2 - 1)) / scale;
+  const hitW = Math.min(targetHitPx, Math.max(4, (width * scale) / 2 - 1)) / scale;
+  const hitH = Math.min(targetHitPx, Math.max(4, (height * scale) / 2 - 1)) / scale;
 
   const maskPath = `M0,0 H${image.width} V${image.height} H0 Z M${x},${y} V${y + height} H${x + width} V${y} Z`;
 

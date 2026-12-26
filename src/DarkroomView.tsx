@@ -2168,7 +2168,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     }
   }, [activeRedos, assets, redoSubjects, subject, editOpen, addHighlightedKeys]);
   useEffect(() => {
-    if (editOpen && stageTriageRef.current) stageTriageRef.current.scrollLeft = 0;
+    if (editOpen && stageTriageRef.current) {
+      stageTriageRef.current.scrollLeft = 0;
+      if (stageTriageRef.current.parentElement) stageTriageRef.current.parentElement.scrollLeft = 0;
+    }
   }, [editOpen]);
   const refreshRedoRef = useRef(refreshArt);
   useEffect(() => { refreshRedoRef.current = refreshArt; });
@@ -2816,28 +2819,30 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             </div>
             {needsButton}
           </div>
-          <div ref={stageTriageRef} className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
-            {!isStageAssetTrashed && asset.manifest?.source !== "repo-scratch" &&
-              <button type="button" disabled={!canSend || !!pending || DEMO}
-                onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
-            {!isStageAssetTrashed && asset.manifest?.source === "generated" &&
-              <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
-                onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
-            <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
-            {asset.kind === "image" && !isStageAssetTrashed && (
-              <button type="button" aria-pressed={Boolean(activeEdit)} disabled={!image || DEMO}
-                data-testid="dr-fix-picture-btn" onClick={handleToggleEdit}>✂ Fix picture</button>
-            )}
-            <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
-              <button type="submit" disabled={!canSend || !stageAgent || sendingTake || DEMO}
-                title={!canSend ? SEND_BLOCKED : !stageAgent ? "Nobody is working in this project to ask" : undefined}>↻ New Take</button>
-              <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
-                disabled={!canSend || !stageAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
-            </form>
-            {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
-              disabled={!canSend || !!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
-              label={`Delete Other ${pruneOthers.length} ${pruneOthers.length === 1 ? "Take" : "Takes"} (${formatFileSize(pruneBytes)})`} />}
-            {feedback && <span role={feedback.error ? "alert" : "status"} title={feedback.title}>{feedback.message}</span>}
+          <div className="dr-stage-triage" role="group" aria-label="Take triage">
+            <div ref={stageTriageRef} className="dr-toolbar dr-stage-triage-actions">
+              {!isStageAssetTrashed && asset.manifest?.source !== "repo-scratch" &&
+                <button type="button" disabled={!canSend || !!pending || DEMO}
+                  onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
+              {!isStageAssetTrashed && asset.manifest?.source === "generated" &&
+                <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
+                  onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
+              <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
+              {asset.kind === "image" && !isStageAssetTrashed && (
+                <button type="button" aria-pressed={Boolean(activeEdit)} disabled={!image || DEMO}
+                  data-testid="dr-fix-picture-btn" onClick={handleToggleEdit}>✂ Fix picture</button>
+              )}
+              <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
+                <button type="submit" disabled={!canSend || !stageAgent || sendingTake || DEMO}
+                  title={!canSend ? SEND_BLOCKED : !stageAgent ? "Nobody is working in this project to ask" : undefined}>↻ New Take</button>
+                <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
+                  disabled={!canSend || !stageAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
+              </form>
+              {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
+                disabled={!canSend || !!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
+                label={`Delete Other ${pruneOthers.length} ${pruneOthers.length === 1 ? "Take" : "Takes"} (${formatFileSize(pruneBytes)})`} />}
+            </div>
+            {feedback && <span className="dr-stage-feedback" role={feedback.error ? "alert" : "status"} title={feedback.title}>{feedback.message}</span>}
           </div>
         </header>
         {activeEdit && image && cwd && (

@@ -403,6 +403,7 @@ html:root .dr-root .dr-board-triage button[aria-pressed="true"] {
 .dr-stage-header {
   flex: none;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--dr-line);
@@ -424,9 +425,26 @@ html:root .dr-root .dr-board-triage button[aria-pressed="true"] {
   white-space: nowrap;
 }
 .dr-take-strip, .dr-stage-triage { overflow-x: auto; }
-.dr-stage-triage { flex-wrap: nowrap; white-space: nowrap; }
-.dr-stage-triage > * { flex: none; }
+.dr-stage-triage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.dr-stage-triage-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.dr-stage-triage-actions > *,
+.dr-stage-feedback { flex: none; }
 .dr-stage-triage [role="status"] { color: var(--dr-active); }
+.dr-stage-triage [role="alert"] { color: var(--dr-reject, #ffb6ad); }
 html:root .dr-root .dr-stage-header :is(button, input) {
   background: var(--dr-panel);
   color: var(--dr-ink);
@@ -2571,5 +2589,70 @@ html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-use-d
   }
   .dr-trash-backdrop {
     place-items: end stretch;
+  }
+}
+
+/* Phone stage polish (<= 620px): separate take strip from title, keep feedback on-screen, 44px tap targets */
+@media (max-width: 620px) {
+  .dr-stage-header {
+    padding: 6px 8px;
+    gap: 4px;
+  }
+  .dr-stage-navigation {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .dr-stage-navigation h1 {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+  }
+  .dr-take-strip {
+    order: 3;
+    flex: 1 1 100%;
+    padding-block: 2px;
+  }
+  .dr-stage-triage {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    overflow-x: visible;
+    white-space: normal;
+  }
+  .dr-stage-triage-actions {
+    min-width: 0;
+    width: 100%;
+    overflow-x: auto;
+    padding-block: 2px;
+  }
+  .dr-stage-feedback {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  html:root .dr-root .dr-stage-header :is(button, input),
+  html:root .dr-root .dr-preview .dr-toolbar button {
+    min-height: 44px;
+    padding-inline: 10px;
+  }
+  html:root .dr-root .dr-preview .dr-toolbar button {
+    min-width: 44px;
+  }
+  .dr-preview {
+    padding: 6px 8px;
+    gap: 4px;
+  }
+  .dr-preview > .dr-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    min-width: 0;
+    padding-block: 2px;
+  }
+  .dr-preview > .dr-toolbar > * {
+    flex: none;
   }
 }
