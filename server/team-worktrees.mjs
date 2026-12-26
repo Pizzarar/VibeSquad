@@ -475,16 +475,55 @@ const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
   return { baseRef: "HEAD", defaultBranch, fetched, localSha, originSha };
 }
 
+// idea-3483, idea-3526: root-scoped non-cone sparse excludes for heavy committed review/media directories.
+// Leading `/` anchors every rule to the repo root so public/, src-tauri/icons/, docs/guide/, docs/art/,
+// docs/lanes/, test/ fixtures, and nested paths like assets/docs/shots/ always stay on disk.
+export const SPARSE_EXCLUDE_PATTERNS = Object.freeze([
+  "/docs/shots/**",
+  "/docs/ux-*/**",
+  "/artifacts/**",
+  "/scratch/**",
+]);
+export const SPARSE_WIDEN_HINT =
+  "sparse worktree (review/media dirs omitted: /docs/shots, /docs/ux-*, /artifacts, /scratch); widen with `git sparse-checkout disable`, or create with --full";
+
+const SPARSE_EXCLUDE_DIR_RE = /^(?:artifacts|scratch|docs\/shots|docs\/ux-.+)$/;
+
+/** True when `ref` has at least one tracked directory matched by SPARSE_EXCLUDE_PATTERNS. */
+function hasSparseExcludeDirs(git, repoRoot, ref) {
+  const out = tryGit(git, ["ls-tree", "-d", "--name-only", ref, "--", "artifacts", "scratch", "docs/"], repoRoot);
+  if (!out) return false;
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .some((line) => SPARSE_EXCLUDE_DIR_RE.test(line));
+}
+
+function applySparse(git, dest, repoRoot) {
+  // Ensure per-worktree config is enabled before writing sparse settings so core.sparseCheckout never leaks to main.
+  if (tryGit(git, ["config", "--local", "--get", "extensions.worktreeConfig"], repoRoot)?.trim() !== "true") {
+    git(["config", "--local", "extensions.worktreeConfig", "true"], repoRoot);
+  }
+  const patterns = ["/*", ...SPARSE_EXCLUDE_PATTERNS.map((p) => `!${p}`)].join("\n") + "\n";
+  git(["sparse-checkout", "set", "--no-cone", "--stdin"], dest, { input: patterns });
+  if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() !== "true") {
+    throw new Error("core.sparseCheckout was not enabled in worktree config");
+  }
+  git(["checkout", "--force", "HEAD"], dest);
+}
+
 /**
  * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
  * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
  * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
- * Returns { path, branch, repoRoot, nodeModules, venv }.
+ * When `full` is false (default) and the target ref contains heavy review/media dirs (SPARSE_EXCLUDE_PATTERNS),
+ * configures per-worktree non-cone root-scoped sparse checkout without touching the main checkout.
+ * Returns { path, branch, repoRoot, sparse, sparseNote?, nodeModules, venv }.
  */
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules } = {},
+  { baseRef, full = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -504,18 +543,50 @@ export function createManagedWorktree(
   }
   const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
   const existingTip = tryGit(git, ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], repoRoot)?.trim() || null;
+  let useSparse = false;
   if (existingTip) {
     if (explicitBaseCommit && existingTip !== explicitBaseCommit) {
       throw new Error(
         `worktree branch ${JSON.stringify(cleanBranch)} already exists at ${existingTip.slice(0, 8)}, which differs from baseRef ${JSON.stringify(explicitBase)} (${explicitBaseCommit.slice(0, 8)}); omit baseRef to check out the existing branch as-is`,
       );
     }
+    useSparse = !full && hasSparseExcludeDirs(git, repoRoot, existingTip);
     mkdirSync(dirname(dest), { recursive: true });
-    git(["worktree", "add", dest, cleanBranch], repoRoot);
+    git(["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], repoRoot);
   } else {
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
+    useSparse = !full && hasSparseExcludeDirs(git, repoRoot, resolvedBase);
     mkdirSync(dirname(dest), { recursive: true });
-    git(["worktree", "add", "--no-track", "-b", cleanBranch, dest, resolvedBase], repoRoot);
+    git(["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], repoRoot);
+  }
+  let sparse = false;
+  if (useSparse) {
+    try {
+      applySparse(git, dest, repoRoot);
+      sparse = true;
+    } catch (e) {
+      // Fall back to a full checkout rather than leaving an empty tree; never unset core.sparseCheckout without --worktree.
+      warn?.(`worktree ${cleanBranch}: sparse checkout failed (${String(e?.message ?? e).split(/\r?\n/)[0]}); using full checkout`);
+      try {
+        try { git(["sparse-checkout", "disable"], dest); } catch {}
+        if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true") {
+          try { git(["config", "--worktree", "--unset", "core.sparseCheckout"], dest); } catch {}
+          if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true") {
+            throw new Error("core.sparseCheckout still true in worktree config after disable");
+          }
+        }
+        git(["checkout", "--force", "HEAD"], dest);
+      } catch (e2) {
+        // Never leave a registered worktree with an empty or still-sparse index.
+        let removed = true;
+        try { git(["worktree", "remove", "--force", dest], repoRoot); } catch { removed = false; }
+        let branchNote = "";
+        if (!existingTip) {
+          try { git(["branch", "-D", cleanBranch], repoRoot); } catch { branchNote = `; new branch ${cleanBranch} could not be deleted`; }
+        }
+        throw new Error(`worktree ${cleanBranch}: checkout failed after sparse fallback (${String(e2?.message ?? e2).split(/\r?\n/)[0]}); ${removed ? "worktree registration removed" : `worktree remove FAILED, ${dest} is still registered (git worktree remove --force)`}${branchNote}, retry with --full`);
+      }
+    }
   }
   let nodeModules = "none";
   let nodeModulesNote;
@@ -543,7 +614,7 @@ export function createManagedWorktree(
   } catch {
     // best-effort: a worker can still build its own venv
   }
-  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), nodeModules, ...(nodeModulesNote ? { nodeModulesNote } : {}), venv };
+  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), sparse, ...(sparse ? { sparseNote: SPARSE_WIDEN_HINT } : {}), nodeModules, ...(nodeModulesNote ? { nodeModulesNote } : {}), venv };
 }
 
 // Sync before linking so a successful first install also fixes a missing source directory.
@@ -2645,6 +2716,10 @@ export function planWip(wtPath, { git = defaultGit, links = [] } = {}) {
     indexMode.set(e.slice(tab + 1), mode);
     indexSha.set(e.slice(tab + 1), sha);
   }
+  // idea-3483, idea-3526: skip-worktree entries (sparse checkout) are absent from disk by design: not raw-hashable.
+  const flagged = tryGit(git, ["ls-files", "-v", "-z"], base);
+  if (flagged === null) return fail("unreadable");
+  const skipped = new Set(flagged.split("\0").filter((l) => /^[Ss] /.test(l)).map((l) => l.slice(2)));
   const untrackedLinks = links.filter((l) => indexMode.get(l.rel) !== "120000");
   // An untracked link must not stand at or over a tracked path (a tracked file or folder replaced by a link or junction):
   // the WIP cannot hold that change and a restore would collide with the recreated link. Fail closed.
@@ -2698,7 +2773,7 @@ export function planWip(wtPath, { git = defaultGit, links = [] } = {}) {
       entries.set(rel, { rel, op: "del" }); // a tracked file replaced by a folder: the folder's files are listed on their own
     } else return fail("special-file");
   }
-  return { ok: true, head, entries: [...entries.values()], dirtyFiles: entries.size, untrackedBytes, untrackedLinks, indexMode, indexSha };
+  return { ok: true, head, entries: [...entries.values()], dirtyFiles: entries.size, untrackedBytes, untrackedLinks, indexMode, indexSha, skipped };
 }
 
 /**
@@ -2710,7 +2785,7 @@ export function planWip(wtPath, { git = defaultGit, links = [] } = {}) {
 function rawIdenticalClean(base, plan, git) {
   const dirty = new Set(plan.entries.map((e) => e.rel));
   const clean = [...plan.indexMode]
-    .filter(([rel, mode]) => (mode === "100644" || mode === "100755") && !dirty.has(rel) && !/[\r\n]/.test(rel))
+    .filter(([rel, mode]) => (mode === "100644" || mode === "100755") && !dirty.has(rel) && !plan.skipped?.has(rel) && !/[\r\n]/.test(rel))
     .map(([rel]) => rel);
   if (!clean.length) return [];
   const raw = String(git(["hash-object", "--no-filters", "--stdin-paths"], base, { input: clean.join("\n") + "\n" }))
