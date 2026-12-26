@@ -91,8 +91,8 @@ async function digestLog(digestId, text) {
 
 // ---------------------------------------------------------------------------- (1) standing rule
 
-test("standing rule: merge only on the reviewer's own first-line verdict (verbatim, rendered into the lessons digest)", () => {
-  const rule = "Merge only on the reviewer's own first-line verdict PASS|FAIL H/M/L <tip-hash>, never a digest summary; the hash must match the branch tip.";
+test("standing rule: merge only on the reviewer's own final-turn verdict (verbatim, rendered into the lessons digest)", () => {
+  const rule = "Merge only on the reviewer's own final-turn verdict PASS|FAIL H/M/L <tip-hash>, never a digest summary; the hash must match the branch tip.";
   assert.ok(STANDING_RULES.includes(rule));
   assert.ok(renderLessonsDigest({ storePath: path.join(HOME, "no-lessons.jsonl") }).includes(`- ${rule}`));
 });

@@ -232,10 +232,13 @@ const burnText = (l, now) => {
 };
 const wowText = (w) => `Week over week: ${w.metric === "tokensPerUnit" ? "tokens" : "runs"} per merged unit +${w.pct}% (${fmtNum(w.current)} vs ${fmtNum(w.prior)}, ${w.curUnits}/${w.priorUnits} units)`;
 
-/** Resolve the hub Overlord (`vs who lead --lane vibesquad`) at fire time: first rn-id in the output, or null. */
+/** Resolve the hub Overlord (`vs who lead --lane vibesquad`) at fire time: first rn-id in the output, or null (never wakes ASLEEP). */
 export async function resolveOverlord(runVs) {
   const r = await Promise.resolve(runVs(["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"])).catch(() => null);
-  return r?.ok ? (/\brn-[0-9a-f]+\b/.exec(r.out ?? "")?.[0] ?? null) : null;
+  if (!r?.ok) return null;
+  const out = String(r.out ?? "");
+  if (/^\s*(?:ASLEEP|NONE|CONFLICT)\b/i.test(out)) return null;
+  return /\brn-[0-9a-f]+\b/.exec(out)?.[0] ?? null;
 }
 
 async function deliverTripwire({ text, tag, url, extra, push, pushEnabled, runVs, log }) {

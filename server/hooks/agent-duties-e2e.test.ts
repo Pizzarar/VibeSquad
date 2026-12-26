@@ -4294,9 +4294,9 @@ test(
         file,
         [
           JSON.stringify({ ts: new Date().toISOString(), agent: "w-ask", lane: "vibesquad", type: "needs-you", text: "Open ask?" }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111111", refs: ["w-clean"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222222", refs: ["w-dirty"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333333", refs: ["w-ask"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-clean", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111111", refs: ["w-clean"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-dirty", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222222", refs: ["w-dirty"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-ask", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333333", refs: ["w-ask"] }),
         ].join("\n") + "\n",
       );
       h.scanLogs(false);
@@ -4309,9 +4309,9 @@ test(
       writeFileSync(
         file,
         [
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111112", refs: ["w-clean"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222223", refs: ["w-dirty"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333334", refs: ["w-ask"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-clean", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111112", refs: ["w-clean"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-dirty", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222223", refs: ["w-dirty"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-ask", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333334", refs: ["w-ask"] }),
         ].join("\n") + "\n",
         { flag: "a" },
       );
@@ -4415,9 +4415,9 @@ test(
       writeFileSync(
         join(logDir, "log.jsonl"),
         [
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 111", refs: ["w-b1"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 222", refs: ["w-b2"] }),
-          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 333", refs: ["w-b3"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-b1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 111", refs: ["w-b1"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-b2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 222", refs: ["w-b2"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-b3", lane: "vibesquad", type: "done", text: "PASS 0/0/0 333", refs: ["w-b3"] }),
         ].join("\n") + "\n",
       );
       h.scanLogs(false);
@@ -4425,6 +4425,139 @@ test(
       assert.deepEqual(h.archivedIds.sort(), ["w-b1", "w-b2", "w-b3"]);
       assert.equal(dirtyCalls.length, 1, `expected 1 shared dirty check for shared cwd, got ${dirtyCalls.length}`);
     } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 review L1: follow-up turn during ask/dirty check (lastPromptAt or turns advances) aborts auto-archive",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const t0 = "2026-12-26T10:00:00.000Z";
+    const t1 = "2026-12-26T10:00:05.000Z";
+    const mk = (id: string) => ({
+      id,
+      title: id,
+      cwd: join(briefRoot, id),
+      status: "idle",
+      lastPromptAt: t0,
+      turns: 1,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-prompt-adv", mk("w-prompt-adv")],
+      ["w-turns-adv", mk("w-turns-adv")],
+      ["w-stable", mk("w-stable")],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      leadWakeCooldownMs: 10,
+      isWorktreeDirty: async (cwd?: string) => {
+        if (cwd?.endsWith("w-prompt-adv")) agents.get("w-prompt-adv").lastPromptAt = t1;
+        if (cwd?.endsWith("w-turns-adv")) agents.get("w-turns-adv").turns = 2;
+        return false;
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const logDir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, "log.jsonl"),
+        [
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-prompt-adv", lane: "vibesquad", type: "done", text: "PASS: turn 1", refs: ["w-prompt-adv"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-turns-adv", lane: "vibesquad", type: "done", text: "PASS: turn 1", refs: ["w-turns-adv"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-stable", lane: "vibesquad", type: "done", text: "PASS: turn 1", refs: ["w-stable"] }),
+        ].join("\n") + "\n",
+      );
+      h.scanLogs(false);
+      await wait(150);
+      assert.deepEqual(h.archivedIds, ["w-stable"], "only unchanged worker archives; follow-up turn workers stay live");
+      assert.equal(agents.get("w-prompt-adv").archivedAt, undefined, "worker whose lastPromptAt advanced stays live");
+      assert.equal(agents.get("w-turns-adv").archivedAt, undefined, "worker whose turns advanced stays live");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 review L2: delivered done archives only e.agent when refs is exactly [e.agent]",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const mk = (id: string) => ({
+      id,
+      title: id,
+      cwd: join(briefRoot, id),
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-lead-ref", mk("w-lead-ref")],
+      ["w-multi-ref", mk("w-multi-ref")],
+      ["w-other-ref", mk("w-other-ref")],
+      ["w-exact", mk("w-exact")],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      leadWakeCooldownMs: 10,
+      isWorktreeDirty: async () => false,
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const logDir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, "log.jsonl"),
+        [
+          // Another agent logging done referencing a worker (e.g. lead/buddy `vs log done --refs w-lead-ref`) must NOT archive it.
+          JSON.stringify({ ts: new Date().toISOString(), agent: "buddy-1", lane: "vibesquad", type: "done", text: "unit merged", refs: ["w-lead-ref"] }),
+          // Multi-ref done must NOT archive any worker.
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-multi-ref", lane: "vibesquad", type: "done", text: "PASS: ok", refs: ["w-multi-ref", "w-other-ref"] }),
+          // Digest-shaped done (agent === refs[0] && refs.length === 1) archives only that worker.
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-exact", lane: "vibesquad", type: "done", text: "PASS: ok", refs: ["w-exact"] }),
+        ].join("\n") + "\n",
+      );
+      h.scanLogs(false);
+      await wait(150);
+      assert.deepEqual(h.archivedIds, ["w-exact"], "only e.agent with refs === [e.agent] archives");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-1587: spawnDigest leaves a short server trace on empty/suppressed text without writing to team log or chat",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const workerEmpty = { id: "w-empty", title: "Implement", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", job: "implement" } };
+    const workerSuppressed = { id: "w-supp", title: "Implement", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", job: "implement" } };
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-empty", workerEmpty],
+      ["w-supp", workerSuppressed],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-empty", []],
+      ["w-supp", [{ item: { type: "assistant_message", text: "still running tests..." } }]],
+    ]);
+    const h = harness(agents, { briefRoot, timelineByAgent });
+    const captured: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: any[]) => {
+      captured.push(args.map(String).join(" "));
+    };
+    try {
+      await h.onTurnEnded(workerEmpty, { kind: "completed" }, "turn-e1");
+      await h.onTurnEnded(workerSuppressed, { kind: "completed" }, "turn-s1");
+      await wait(60);
+      assert.equal(readLogEntries(vsHome).length, 0, "no team log entry written");
+      assert.equal(h.sent.length, 0, "no chat message sent");
+      assert.ok(captured.some((m) => m.includes("w-empty") && /empty/i.test(m)), `expected empty-text trace, got: ${JSON.stringify(captured)}`);
+      assert.ok(captured.some((m) => m.includes("w-supp") && /suppressed|skipped/i.test(m)), `expected suppressed-text trace, got: ${JSON.stringify(captured)}`);
+    } finally {
+      console.log = origLog;
       h.stop?.();
     }
   }),
