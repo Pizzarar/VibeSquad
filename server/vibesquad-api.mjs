@@ -86,6 +86,7 @@ import { contentRevision, createWindowLimiter, defangPromptFences } from "./writ
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
+import { handleDarkroomApply } from "./darkroom-apply.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -4976,6 +4977,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/prune":
         // cwd is a request field here, confined like the media reads before any filesystem mutation.
         return handleDarkroomMutation(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
+      case "/__vibesquad/darkroom/apply":
+        return handleDarkroomApply(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
