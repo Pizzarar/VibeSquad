@@ -467,7 +467,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         }
         // Check settled one-line result on representative combos (and 390 default dark) so the full matrix stays fast.
         if (captureSeries || (look === "classic" && theme === "dark")) {
-          await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+          await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 2_000 });
           const settledText = await card.innerText();
           assert.doesNotMatch(settledText, RAW_NY_RE);
           assert.match(settledText, /Review skip allowed/i);
@@ -582,7 +582,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await page.waitForTimeout(120);
         assert.equal(await card.count(), 1, `404 gone card must stay mounted after feed drops it (${width})`);
         assert.match(await card.getByRole("alert").innerText(), /no longer open/i);
+        assert.match(await card.getByRole("alert").innerText(), /nothing to do/i);
         assert.match(await liveNode.innerText(), /no longer open/i, `live region must announce gone (${width})`);
+        assert.match(await liveNode.innerText(), /nothing to do/i, `live region must say nothing to do (${width})`);
         assert.equal(await card.getByRole("button").count(), 0, "gone card must hide action buttons");
         const afterNext = await nextMessageOffset(page);
         if (beforeNext && afterNext) {
@@ -593,8 +595,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         if (SHOTS_DIR && isPhone) {
           await page.screenshot({ path: join(SHOTS_DIR, "waiver-gone-phone-390-dark.png"), fullPage: false });
         }
-        await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 2_000 });
         assert.match(await card.innerText(), /no longer open/i);
+        assert.match(await card.innerText(), /nothing to do/i);
         const settledGeom = await cardGeometry(page);
         assert.ok(settledGeom && settledGeom.gap <= 2, `gone settled slot kept blank gap of ${settledGeom?.gap}px (${width})`);
         assert.ok(settledGeom && settledGeom.insideScroller, `gone settled card must be inside scroller (${width}): ${JSON.stringify(settledGeom)}`);
@@ -690,7 +693,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await card.getByRole("alert").waitFor({ timeout: 10_000 });
         const txt = await card.innerText();
         assert.match(txt, /limits are unknown|did not confirm/i);
-        assert.match(txt, /Check again/i, "limits-unknown alert must offer a next step");
+        assert.match(txt, /Try 'Check again' in a moment\./, "limits-unknown alert must quote Check again cleanly");
         assert.equal(await card.getByRole("button", { name: /Allow this skip|Approve/i }).count(), 0, "unknown limits must not offer approve button");
         await page.close?.();
       }
@@ -719,7 +722,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await page.close?.();
       }
 
-      // H. UX M3: Unconfirmed tap after /owner-actions/run error says "Not confirmed", offers "Open in Decide", hides Dismiss
+      // H. UX M3 / Solid284 L3 & L4 / Solid285 L2: Unconfirmed tap after /owner-actions/run error says
+      // "Not confirmed", offers "Open in Decide", hides Dismiss, focuses the alert (never dropping to BODY
+      // and never stealing from the composer), and persists across remounts.
       {
         const itemsRef = { items: [liveItem] };
         const { page } = await openPage({
@@ -737,12 +742,241 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await card.waitFor({ timeout: 20_000 });
         await card.getByRole("button", { name: "See the details" }).click();
         await card.getByRole("button", { name: "Allow this skip" }).click();
-        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        await card.getByRole("button", { name: "Yes, allow it" }).focus();
+        await page.keyboard.press("Enter");
         await card.getByRole("alert").waitFor({ timeout: 10_000 });
         const alertText = await card.getByRole("alert").innerText();
         assert.match(alertText, /not confirmed/i);
         assert.equal(await card.getByRole("button", { name: "Open in Decide" }).count(), 1, "must offer Open in Decide after unconfirmed tap");
         assert.equal(await card.getByRole("button", { name: "Dismiss" }).count(), 0, "must not offer Dismiss while state is unknown");
+        const focusAfterErr = await page.evaluate(() => {
+          const active = document.activeElement;
+          const cardEl = document.querySelector('[data-testid="tl-waiver-card"]');
+          return {
+            tag: active?.tagName,
+            role: active?.getAttribute?.("role"),
+            insideCard: Boolean(cardEl && active && cardEl.contains(active)),
+          };
+        });
+        assert.notEqual(focusAfterErr.tag, "BODY", "focus must not drop to BODY after unconfirmed run");
+        assert.equal(focusAfterErr.insideCard, true, `focus must land inside card on unconfirmed alert (got ${JSON.stringify(focusAfterErr)})`);
+        assert.equal(focusAfterErr.role, "alert", "focus must land on the unconfirmed alert");
+        await page.close?.();
+      }
+      // Unconfirmed run must not steal focus from the message box when owner moved on during /run.
+      {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onRun: async (route) => {
+              await new Promise((r) => setTimeout(r, 250));
+              return route.fulfill({ status: 500, body: "not-json" });
+            },
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        const box = page.locator("textarea").first();
+        await box.focus();
+        await card.getByRole("alert").waitFor({ timeout: 10_000 });
+        const activeIsBox = await box.evaluate((el) => document.activeElement === el);
+        assert.equal(activeIsBox, true, "unconfirmed run must not steal focus from message box");
+        await page.close?.();
+      }
+
+      // H1a (Solid284 H1): held Enter on chat "Open in Decide" with Decide at confirm step must never grant,
+      // and deliberate Enter / Space on "Yes, allow it" must still work.
+      {
+        const itemsRef = { items: [liveItem] };
+        let runCalls = 0;
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-overlord": liveEntries, "rn-feature-lead": [] },
+            itemsRef,
+            onPreview: (route) => route.fulfill({ json: makePreview(liveItem) }),
+            onRun: (route) => {
+              runCalls++;
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-h1", expires: Date.now() + 86_400_000 } } } });
+            },
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&view=decisions`);
+        const decide = page.locator(`[data-owner-action-card="${LIVE_CARD_ID}"][data-surface="decide"]`);
+        await decide.waitFor({ timeout: 20_000 });
+        await page.getByTestId("tl-waiver-card-linked").waitFor({ timeout: 20_000 });
+        await decide.getByRole("button", { name: /See the details|Review waiver/ }).click();
+        await decide.getByRole("button", { name: /Allow this skip|Approve/ }).click();
+        const grantBtn = decide.getByRole("button", { name: /Yes, allow it|Confirm waiver/ });
+        await grantBtn.waitFor({ timeout: 10_000 });
+
+        const openBtn = page.getByTestId("tl-waiver-open-decide");
+        await openBtn.focus();
+        await page.keyboard.down("Enter");
+        await page.waitForTimeout(50);
+        const focusedAfterOpen = await page.evaluate(() => ({
+          tag: document.activeElement?.tagName,
+          text: document.activeElement?.textContent?.trim() ?? "",
+          isGrantBtn: Boolean(document.activeElement?.classList?.contains("boring-waiver-approve")),
+        }));
+        assert.equal(focusedAfterOpen.isGrantBtn, false, `Open in Decide must not focus grant button (got ${JSON.stringify(focusedAfterOpen)})`);
+        // Simulate OS auto-repeat while Enter stays held.
+        await page.keyboard.down("Enter");
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await page.waitForTimeout(250);
+        assert.equal(runCalls, 0, "held Enter on Open in Decide must cause zero /owner-actions/run calls");
+
+        // Even if the grant button itself receives focus while Enter or Space is held from another element,
+        // trusted auto-repeat Enter and orphaned Space keyup must be ignored.
+        await openBtn.focus();
+        await page.keyboard.down("Enter");
+        await grantBtn.focus();
+        await page.keyboard.down("Enter"); // real trusted repeat:true on grant button
+        await page.keyboard.up("Enter");
+        await page.waitForTimeout(150);
+        assert.equal(runCalls, 0, "trusted repeat Enter on grant button must be ignored");
+
+        await openBtn.focus();
+        await page.keyboard.down(" ");
+        await grantBtn.focus();
+        await page.keyboard.up(" "); // real trusted Space keyup with no matching keydown on grant button
+        await page.waitForTimeout(150);
+        assert.equal(runCalls, 0, "trusted orphaned Space keyup on grant button must be ignored");
+
+        // Deliberate Enter on grant button still works.
+        await grantBtn.focus();
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(200);
+        assert.equal(runCalls, 1, "deliberate Enter on grant button must still grant");
+        await page.close?.();
+      }
+
+      // H1b (Solid284 H1): deliberate Space on "Yes, allow it" still works, and held Enter through each step
+      // of the chat card itself never grants.
+      {
+        const itemsRef = { items: [liveItem] };
+        let runCalls = 0;
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onPreview: (route) => route.fulfill({ json: makePreview(liveItem) }),
+            onRun: (route) => {
+              runCalls++;
+              itemsRef.items = [];
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-h1b", expires: Date.now() + 86_400_000 } } } });
+            },
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+
+        // Step 1: hold Enter on "See the details" through auto-repeats.
+        await card.getByRole("button", { name: "See the details" }).focus();
+        await page.keyboard.down("Enter");
+        await page.waitForTimeout(80);
+        await page.keyboard.down("Enter");
+        await page.waitForTimeout(80);
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await page.waitForTimeout(200);
+        assert.equal(runCalls, 0, "held Enter from step 1 of chat card must never grant");
+
+        // Ensure step 2 is visible, then hold Enter on "Allow this skip" through auto-repeats.
+        if (await card.getByRole("button", { name: "See the details" }).count()) {
+          await card.getByRole("button", { name: "See the details" }).click();
+        }
+        await card.getByRole("button", { name: "Allow this skip" }).waitFor({ timeout: 10_000 });
+        await card.getByRole("button", { name: "Allow this skip" }).focus();
+        await page.keyboard.down("Enter");
+        await page.waitForTimeout(80);
+        await page.keyboard.down("Enter");
+        await page.waitForTimeout(80);
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await page.waitForTimeout(200);
+        assert.equal(runCalls, 0, "held Enter from step 2 of chat card must never grant");
+
+        // Deliberately open confirm step and confirm with Space.
+        if (await card.getByRole("button", { name: "Allow this skip" }).count()) {
+          await card.getByRole("button", { name: "Allow this skip" }).click();
+        }
+        const yesBtn = card.getByRole("button", { name: "Yes, allow it" });
+        await yesBtn.waitFor({ timeout: 10_000 });
+        await yesBtn.focus();
+        await page.keyboard.press(" ");
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="done"]').waitFor({ timeout: 5_000 });
+        assert.equal(runCalls, 1, "deliberate Space on 'Yes, allow it' must still grant");
+        await page.close?.();
+      }
+
+      // H1c (Solid284 H1): phone keyboard equivalent button ignores repeat Enter & orphaned Space keyup,
+      // and accepts deliberate Space.
+      {
+        const itemsRef = { items: [liveItem] };
+        let runCalls = 0;
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onPreview: (route) => route.fulfill({ json: makePreview(liveItem) }),
+            onRun: (route) => {
+              runCalls++;
+              itemsRef.items = [];
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-h1c", expires: Date.now() + 86_400_000 } } } });
+            },
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        await card.getByTestId("phone-action-slide").waitFor({ timeout: 10_000 });
+        const phoneGrant = card.getByRole("button", { name: "Yes, allow it" });
+        const phoneCancel = card.getByRole("button", { name: "Cancel" });
+        // Hold Enter on another element, move focus to phone grant button, trigger trusted repeat:true.
+        await card.getByText(/Allow review skip\?/).evaluate((el) => { el.tabIndex = -1; el.focus(); });
+        await page.keyboard.down("Enter");
+        await phoneGrant.focus();
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await page.waitForTimeout(150);
+        assert.equal(runCalls, 0, "phone grant button must ignore trusted repeat Enter");
+
+        // Hold Space on another element, move focus to phone grant button, release Space.
+        await card.getByText(/Allow review skip\?/).evaluate((el) => el.focus());
+        await page.keyboard.down(" ");
+        await phoneGrant.focus();
+        await page.keyboard.up(" ");
+        await page.waitForTimeout(150);
+        assert.equal(runCalls, 0, "phone grant button must ignore orphaned Space keyup");
+
+        // Deliberate Space on phone grant button still grants.
+        await phoneCancel.focus();
+        await phoneGrant.focus();
+        await page.keyboard.press(" ");
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="done"]').waitFor({ timeout: 5_000 });
+        assert.equal(runCalls, 1, "deliberate Space on phone grant button must still grant");
         await page.close?.();
       }
 
@@ -767,8 +1001,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await page.close?.();
       }
 
-      // I2. Sec M1: Remounted kept card (backstage fold -> unfold) never shows approve buttons again for done OR audit
-      for (const mode of ["done", "audit"]) {
+      // I2. Sec M1 / Solid284 L3: Remounted kept card (backstage fold -> unfold) never shows approve buttons
+      // or Dismiss again for done, audit, OR unconfirmed.
+      for (const mode of ["done", "audit", "unconfirmed"]) {
         const itemsRef = { items: [foldedItem] };
         const { page } = await openPage({
           url: null,
@@ -779,6 +1014,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
             itemsRef,
             onPreview: (route) => route.fulfill({ json: makePreview(foldedItem) }),
             onRun: (route) => {
+              if (mode === "unconfirmed") return route.fulfill({ status: 500, body: "not-json" });
               if (mode === "done") itemsRef.items = [];
               return route.fulfill({
                 json: {
@@ -799,22 +1035,22 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await card.getByRole("button", { name: "See the details" }).click();
         await card.getByRole("button", { name: "Allow this skip" }).click();
         await card.getByRole("button", { name: "Yes, allow it" }).click();
-        if (mode === "done") {
-          await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="done"]').waitFor({ timeout: 5_000 });
-        } else {
-          await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="audit"]').waitFor({ timeout: 5_000 });
-        }
+        await page.locator(`[data-testid="tl-waiver-card"][data-waiver-outcome="${mode}"]`).waitFor({ timeout: 5_000 });
         // Fold and unfold to unmount & remount the card row
         await toggle.click();
         await page.waitForTimeout(100);
         assert.equal(await card.count(), 0);
         await toggle.click();
         await card.waitFor({ timeout: 10_000 });
-        assert.equal(await card.getByRole("button", { name: /See the details|Allow this skip|Yes, allow it|Approve/i }).count(), 0, `remounted ${mode} card must never show approve buttons`);
+        assert.equal(await card.getByRole("button", { name: /See the details|Allow this skip|Yes, allow it|Approve|Dismiss/i }).count(), 0, `remounted ${mode} card must never show approve or Dismiss buttons`);
         if (mode === "done") {
           assert.match(await card.innerText(), /Review skip allowed/i);
-        } else {
+        } else if (mode === "audit") {
           assert.match(await card.innerText(), /not saved/i);
+          assert.equal(await card.getByRole("button", { name: "Open in Decide" }).count(), 1);
+        } else {
+          assert.match(await card.innerText(), /not confirmed/i);
+          assert.equal(await card.getByRole("button", { name: "Open in Decide" }).count(), 1);
         }
         await page.close?.();
       }

@@ -60,7 +60,7 @@ stub("skin.mjs", `export const writeSkin = () => {};`);
 stub("useSkin.mjs", `export const useSkin = () => globalThis.__mockSkin === true; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
-stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
+stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null; export const useGrantKeyGuard = () => ({});");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);
 export const UNASSIGNED = { id: "_unassigned" };

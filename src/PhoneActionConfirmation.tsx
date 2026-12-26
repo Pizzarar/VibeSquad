@@ -1,8 +1,69 @@
-import { useId, useRef, useState, type PointerEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type Ref } from "react";
 import { usePhoneBackLayer } from "./phoneBack";
 import { shouldConfirmSlide, slideProgress } from "./phoneActionConfirmationLogic";
 
 const HANDLE_WIDTH = 44;
+
+/**
+ * Guards a grant/confirm button against key presses that began on another element,
+ * including held-key auto-repeat (`event.repeat`) and orphaned Space `keyup`.
+ * Deliberate Enter, Space, click, tap, and assistive virtual clicks still pass.
+ */
+export function useGrantKeyGuard() {
+  const pressedKeyRef = useRef<"Enter" | " " | null>(null);
+  const blockedRef = useRef(false);
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+  }, []);
+
+  const clearBlockedSoon = () => {
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      blockedRef.current = false;
+    }, 0);
+  };
+
+  return {
+    onKeyDown(event: KeyboardEvent<HTMLElement>) {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.repeat) {
+        event.preventDefault();
+        pressedKeyRef.current = null;
+        blockedRef.current = true;
+        clearBlockedSoon();
+        return;
+      }
+      pressedKeyRef.current = event.key;
+      blockedRef.current = false;
+    },
+    onKeyUp(event: KeyboardEvent<HTMLElement>) {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.key === " " && pressedKeyRef.current !== " ") {
+        event.preventDefault();
+        blockedRef.current = true;
+        clearBlockedSoon();
+        return;
+      }
+      pressedKeyRef.current = null;
+    },
+    onPointerDown() {
+      blockedRef.current = false;
+    },
+    onBlur() {
+      pressedKeyRef.current = null;
+      blockedRef.current = false;
+    },
+    onClickCapture(event: MouseEvent<HTMLElement>) {
+      if (!blockedRef.current) return;
+      blockedRef.current = false;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+  };
+}
 
 export function PhoneActionConfirmation({ title, label, children, disabled, onConfirm, onCancel, cancelRef }: {
   title: string;
@@ -17,6 +78,7 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
   const track = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; start: number; travel: number } | null>(null);
   const [offset, setOffset] = useState(0);
+  const grantKeyGuard = useGrantKeyGuard();
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const onCancelRef = useRef(onCancel);
@@ -65,7 +127,7 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
       </div>
       <div className="boring-decision-choices">
         <button type="button" className="boring-decision-choice" ref={cancelRef} disabled={disabled} onClick={onCancel}>Cancel</button>
-        <button type="button" className="boring-decision-choice" disabled={disabled} onClick={onConfirm}>{label}</button>
+        <button type="button" className="boring-decision-choice" {...grantKeyGuard} disabled={disabled} onClick={onConfirm}>{label}</button>
       </div>
     </section>
   );

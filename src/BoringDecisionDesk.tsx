@@ -23,7 +23,7 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
-import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
+import { PhoneActionConfirmation, useGrantKeyGuard } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { capsText, clip } from "./proposalApplyLogic";
 import { waitingKey, type WaitingRow } from "./proposalsWaiting";
@@ -1409,7 +1409,7 @@ function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: Wa
       </dl>
       {!hasKnownSkipLimits(preview) && (
         <div className="boring-owner-alert" role="alert">
-          The server did not confirm how long or how many times this skip works, so you cannot allow it yet. Try Check again in a moment. If it stays missing, ask the Overlord to send a fresh request.
+          The server did not confirm how long or how many times this skip works, so you cannot allow it yet. Try 'Check again' in a moment. If it stays missing, ask the Overlord to send a fresh request.
         </div>
       )}
       {preview.existingGrants.length > 0 && (
@@ -1608,7 +1608,7 @@ export function useDecideOwnsAction(id: string): boolean {
   );
 }
 
-export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onWaiverGone, onOpenDecide, slideConfirm = false, plain: plainLook = false, slotSurface = "decide" }: {
+export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onWaiverGone, onWaiverUnconfirmed, onOpenDecide, slideConfirm = false, plain: plainLook = false, slotSurface = "decide" }: {
   /** New-look words for sweeps and review skips. Changes no request. */
   plain?: boolean;
   slideConfirm?: boolean;
@@ -1620,6 +1620,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   onCatchUp: (result: CatchUpResult) => void;
   onWaiver: (result: WaiverResult) => void;
   onWaiverGone?: () => void;
+  onWaiverUnconfirmed?: () => void;
   onOpenDecide?: () => void;
 }) {
   const [preview, setPreview] = useState<OwnerActionPreview | null>(null);
@@ -1636,6 +1637,8 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   const cancelRef = useRef<HTMLButtonElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
+  const messageRef = useRef<HTMLDivElement>(null);
+  const grantKeyGuard = useGrantKeyGuard();
   const isWaiver = item.action?.verb === "review-waiver";
   const isCatchUp = item.action?.verb === "catch-up-shared-main";
   const supported = isCatchUp || isWaiver || item.action?.verb === "sweep-apply";
@@ -1652,7 +1655,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   const canReview = supported && !effectiveState && !item.actionFailed && !item.actionStarted;
   const failed = effectiveState === "failed" || item.actionFailed;
   const notice = effectiveState === "gone"
-    ? (plain ? "This request is no longer open. It may already be answered, expired, or withdrawn."
+    ? (plain ? "This request is no longer open. It may already be answered, expired, or withdrawn. Nothing to do."
       : "This action is no longer open. It may have been answered, expired, or withdrawn.")
     : plain ? (effectiveState === "audit" ? "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this."
     : failed ? "This did not work. Ask the Overlord to look into it and ask you again if it is still needed."
@@ -1669,7 +1672,13 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   useEffect(() => {
     if (busy || !focusNext.current) return;
     focusNext.current = false;
-    const control = confirm ? cancelRef.current : primaryRef.current ?? noticeRef.current;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const safeToFocus = !active
+      || active === document.body
+      || active === document.documentElement
+      || Boolean(cardRootRef.current?.contains(active));
+    if (!safeToFocus) return;
+    const control = confirm ? cancelRef.current : primaryRef.current ?? noticeRef.current ?? messageRef.current;
     control?.focus({ preventScroll: true });
     (confirm ? confirmRef.current : control)?.scrollIntoView({ block: "nearest" });
   }, [busy, confirm, preview, state, message]);
@@ -1766,6 +1775,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
       if (mode === "run") {
         setPreview(null);
         setUnconfirmed(true);
+        onWaiverUnconfirmed?.();
       }
       setMessage(plain && mode === "run"
         ? (slotSurface === "chat"
@@ -1824,7 +1834,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
   const confirmLabel = plain && isWaiver ? "Yes, allow it" : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion";
 
   return (
-    <div ref={cardRootRef} className="boring-owner-action" data-owner-action-card={item.id} data-surface={slotSurface}>
+    <div ref={cardRootRef} className="boring-owner-action" tabIndex={-1} data-owner-action-card={item.id} data-surface={slotSurface}>
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
       {effectiveState === "done" && <strong>{plain && isWaiver ? "Review skip allowed." : isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
@@ -1864,7 +1874,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
         </>
       )}
       {catchUpPreview?.blocked && canReview && <div className="boring-owner-alert" role="alert">{catchUpPreview.blocked}</div>}
-      {message && <div className="boring-owner-alert" role="alert">{message}</div>}
+      {message && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={messageRef}>{message}</div>}
       {busy === "run" && <span className="boring-decision-decides" role="status">{plain ? (isWaiver ? "Allowing the skip…" : "Deleting. Keep this page open to see the result.") : isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
       {phoneConfirm ? (
         <div ref={confirmRef}>
@@ -1900,7 +1910,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
-            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{plain ? (isWaiver ? "Yes, allow it" : targets.length === 1 ? "Yes, delete it" : "Yes, delete them") : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
+            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} {...grantKeyGuard} onClick={() => submit("run")}>{plain ? (isWaiver ? "Yes, allow it" : targets.length === 1 ? "Yes, delete it" : "Yes, delete them") : isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
@@ -2041,6 +2051,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const lock = useRef(false);
+  const grantKeyGuard = useGrantKeyGuard();
   const cancel = () => {
     setTeam("");
     setLane("");
@@ -2126,7 +2137,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
       <div className="boring-decision-choices">
         {review ? <>
           <button type="button" className="boring-decision-choice boring-waiver-approve"
-            disabled={disabled || busy || !!existingGrants.length} onClick={grant}>{busy ? "Granting…" : "Confirm waiver"}</button>
+            disabled={disabled || busy || !!existingGrants.length} {...grantKeyGuard} onClick={grant}>{busy ? "Granting…" : "Confirm waiver"}</button>
           <button type="button" className="boring-decision-choice" disabled={busy}
             onClick={() => { setError(""); setReview(null); }}>Edit</button>
         </> : <button type="button" className="boring-decision-choice" disabled={disabled || !valid}

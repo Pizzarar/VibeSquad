@@ -12,12 +12,16 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 import "./chatReviewWaiverCard.css";
 
 const NY_CARD_ID_RE = /\bny-[0-9a-f]{20}\b/gi;
-const SETTLE_MS = 2_500;
+const SETTLE_MS = 800;
 
 export type RetainedWaiverOutcome =
   | { kind: "done"; result: WaiverResult }
   | { kind: "audit"; result: WaiverResult }
-  | { kind: "gone" };
+  | { kind: "gone" }
+  | { kind: "unconfirmed" };
+
+const isStickyOutcome = (outcome: RetainedWaiverOutcome): boolean =>
+  outcome.kind === "audit" || outcome.kind === "unconfirmed";
 
 /** Extract unique lowercase server-format ny-... decision card IDs mentioned in message text. */
 export function extractWaiverCardIds(text: string): string[] {
@@ -78,8 +82,8 @@ function openInDecide(cardId: string, squad: string) {
   const host = document.querySelector<HTMLElement>(`[data-owner-action-card="${safe}"][data-surface="decide"]`);
   if (host) {
     host.scrollIntoView?.({ block: "center" });
-    const firstBtn = host.querySelector<HTMLElement>("button:not(:disabled)");
-    firstBtn?.focus({ preventScroll: true });
+    if (!host.hasAttribute("tabindex")) host.tabIndex = -1;
+    host.focus({ preventScroll: true });
     return;
   }
   const params = new URLSearchParams(window.location.search);
@@ -174,7 +178,7 @@ export function ChatReviewWaiverCard({
   const prevOutcomeRef = useRef<RetainedWaiverOutcome | undefined>(outcome);
   const shouldFocusOutcomeRef = useRef(false);
   const [reservedHeight, setReservedHeight] = useState<number | null>(null);
-  const [settled, setSettled] = useState(() => Boolean(outcome && outcome.kind !== "audit"));
+  const [settled, setSettled] = useState(() => Boolean(outcome && !isStickyOutcome(outcome)));
 
   const captureLiveHeight = useCallback(() => {
     if (outcome) return;
@@ -244,12 +248,12 @@ export function ChatReviewWaiverCard({
     }
     // Remounted cards with a retained outcome start settled/unreserved so they never show a blank gap or buttons.
     if (!recordedLocallyRef.current) {
-      if (outcome.kind !== "audit") setSettled(true);
+      if (!isStickyOutcome(outcome)) setSettled(true);
       setReservedHeight(null);
       return;
     }
     const timer = window.setTimeout(() => {
-      if (outcome.kind !== "audit") setSettled(true);
+      if (!isStickyOutcome(outcome)) setSettled(true);
       releaseReserve();
     }, SETTLE_MS);
     return () => window.clearTimeout(timer);
@@ -303,8 +307,11 @@ export function ChatReviewWaiverCard({
     }
     if (outcome.kind === "gone") {
       return settled
-        ? ["Review skip no longer open", branch || workLabel].filter(Boolean).join(" · ")
-        : "This request is no longer open. It may already be answered, expired, or withdrawn.";
+        ? ["Review skip no longer open", branch || workLabel, "nothing to do"].filter(Boolean).join(" · ")
+        : "This request is no longer open. It may already be answered, expired, or withdrawn. Nothing to do.";
+    }
+    if (outcome.kind === "unconfirmed") {
+      return "Not confirmed. Open in Decide to see if it was allowed.";
     }
     return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
   }, [outcome, settled, laneLabel, teamLabel, branch, workLabel]);
@@ -312,7 +319,8 @@ export function ChatReviewWaiverCard({
   const liveAnnouncement = useMemo(() => {
     if (!outcome) return "";
     if (outcome.kind === "done") return formatSettledDoneLine(outcome.result, laneLabel || teamLabel);
-    if (outcome.kind === "gone") return "This request is no longer open. It may already be answered, expired, or withdrawn.";
+    if (outcome.kind === "gone") return "This request is no longer open. It may already be answered, expired, or withdrawn. Nothing to do.";
+    if (outcome.kind === "unconfirmed") return "Not confirmed. Open in Decide to see if it was allowed.";
     return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
   }, [outcome, laneLabel, teamLabel]);
 
@@ -331,10 +339,10 @@ export function ChatReviewWaiverCard({
     </div>
   );
 
-  // Never mount interactive OwnerActionCard once an outcome (done, gone, or audit) is recorded —
+  // Never mount interactive OwnerActionCard once an outcome (done, gone, audit, or unconfirmed) is recorded —
   // including after remounts caused by backstage folding, chat collapse, or history shifts.
   if (outcome) {
-    const isSettled = settled && outcome.kind !== "audit";
+    const isSettled = settled && !isStickyOutcome(outcome);
     const className = isSettled
       ? "tl-waiver-card tl-waiver-card-settled"
       : outcome.kind === "done"
@@ -354,7 +362,11 @@ export function ChatReviewWaiverCard({
           {!isSettled && outcome.kind !== "done" && (
             <div className="tl-waiver-card-head">
               <strong className="tl-waiver-card-title">
-                {outcome.kind === "audit" ? "Review skip ran — result not saved" : "Review skip no longer open"}
+                {outcome.kind === "audit"
+                  ? "Review skip ran — result not saved"
+                  : outcome.kind === "unconfirmed"
+                    ? "Review skip not confirmed"
+                    : "Review skip no longer open"}
               </strong>
               {workLabel && <span className="tl-waiver-card-meta">{workLabel}</span>}
             </div>
@@ -367,7 +379,7 @@ export function ChatReviewWaiverCard({
           >
             {outcomeLine}
           </p>
-          {outcome.kind === "audit" && (
+          {isStickyOutcome(outcome) && (
             <div className="boring-decision-choices">
               <button
                 type="button"
@@ -455,6 +467,9 @@ export function ChatReviewWaiverCard({
           }}
           onWaiverGone={() => {
             recordOutcome({ kind: "gone" });
+          }}
+          onWaiverUnconfirmed={() => {
+            recordOutcome({ kind: "unconfirmed" });
           }}
         />
       </section>

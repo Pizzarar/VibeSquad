@@ -383,7 +383,7 @@ test("H11: decisionCoversHeldWork requires exact work reference and same resume/
     stub("pins.mjs", "export const isHubPin = () => false; export const isLive = () => true; export const liveBuddyId = () => null; export const pinsForSquad = () => ({ pinned: [] }); export const quickBugsChipState = () => ({});");
     stub("skyZonesLogic.mjs", "export const skyZonesFor = () => ({ overlord: { member: null } });");
     stub("ui.mjs", "export const cleanTitle = (s) => String(s ?? '');");
-    stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
+    stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null; export const useGrantKeyGuard = () => ({});");
     stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
     stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const useProposalStatus = () => 'ready';");
     stub("boringFolders.mjs", "export const isViewAsleep = () => false;");
