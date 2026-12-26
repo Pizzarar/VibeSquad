@@ -867,13 +867,39 @@ function sumDirectoryBytes(rootDir) {
   return total;
 }
 
+/** Shared live byte budget for concurrent gzip streams: counts bytes as chunks flow and refunds on abort/error. */
+export function createGzipByteBudget(maxFileBytes, maxTotalBytes) {
+  let total = 0;
+  return {
+    get total() { return total; },
+    createStream() {
+      let fileBytes = 0;
+      let reserved = 0;
+      return {
+        reserve(n) {
+          if (fileBytes + n > maxFileBytes || total + n > maxTotalBytes) return false;
+          fileBytes += n;
+          reserved += n;
+          total += n;
+          return true;
+        },
+        release() {
+          total = Math.max(0, total - reserved);
+          reserved = 0;
+        },
+        get bytes() { return fileBytes; },
+      };
+    },
+  };
+}
+
 /**
  * Precompress `.wasm`, `.pck`, `.js` assets inside `outDir` safely (no symlink follow on read or write),
  * enforcing per-file and total size caps and running at most `concurrency` (default 2) files at a time.
  * Over-cap files have any pre-existing `.gz` removed and are skipped so they are served plain.
  * Refuses the build if the total raw output directory exceeds `maxOutputBytes` (default 1 GB).
  */
-async function precompressWebAssets(outDir, cwd, {
+export async function precompressWebAssets(outDir, cwd, {
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   maxGzipFileBytes = DEFAULT_MAX_GZIP_FILE_BYTES,
   maxGzipTotalBytes = DEFAULT_MAX_GZIP_TOTAL_BYTES,
@@ -899,7 +925,7 @@ async function precompressWebAssets(outDir, cwd, {
     .sort((a, b) => a.name.localeCompare(b.name));
   const manifest = {};
   let totalRawCompressed = 0;
-  let totalGzBytes = 0;
+  const gzBudget = createGzipByteBudget(maxGzipFileBytes, maxGzipTotalBytes);
   let nextIdx = 0;
   const workers = Math.max(1, Math.min(2, Math.trunc(concurrency) || DEFAULT_GZIP_CONCURRENCY));
 
@@ -943,8 +969,8 @@ async function precompressWebAssets(outDir, cwd, {
 
     const srcHash = createHash("sha256");
     const gzHash = createHash("sha256");
+    const gzStream = gzBudget.createStream();
     let srcSize = 0;
-    let gzSize = 0;
     let overCap = false;
     const hashSrc = new Transform({
       transform(chunk, _enc, cb) {
@@ -959,8 +985,7 @@ async function precompressWebAssets(outDir, cwd, {
     });
     const hashGz = new Transform({
       transform(chunk, _enc, cb) {
-        gzSize += chunk.length;
-        if (gzSize > maxGzipFileBytes || totalGzBytes + gzSize > maxGzipTotalBytes) {
+        if (!gzStream.reserve(chunk.length)) {
           overCap = true;
           return cb(new Error("GZIP_CAP"));
         }
@@ -977,19 +1002,15 @@ async function precompressWebAssets(outDir, cwd, {
         hashGz,
         createWriteStream("", { fd: dstFd, autoClose: true }),
       );
-      if (totalGzBytes + gzSize > maxGzipTotalBytes) {
-        overCap = true;
-        throw new Error("GZIP_TOTAL_CAP");
-      }
-      totalGzBytes += gzSize;
       renameSync(tmpPath, dst);
       manifest[`/${entry.name}`] = {
         srcSize,
         srcSha256: srcHash.digest("hex"),
-        gzSize,
+        gzSize: gzStream.bytes,
         gzSha256: gzHash.digest("hex"),
       };
     } catch (err) {
+      gzStream.release();
       rmSync(tmpPath, { force: true });
       totalRawCompressed = Math.max(0, totalRawCompressed - srcStat.size);
       if (overCap) return;

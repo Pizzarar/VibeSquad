@@ -11,6 +11,7 @@ import { runGrouped, scrubbedEnv } from "../server/preview-safe.mjs";
 import {
   applyWebRendererOverride,
   buildGodotWeb,
+  createGzipByteBudget,
   createHeadTailCapture,
   discoverGodotEngines,
   extractBranchScriptErrorLocation,
@@ -18,6 +19,7 @@ import {
   isGodotProject,
   parseGodotVersion,
   pickGodotEngine,
+  precompressWebAssets,
   readGodotFeatures,
   requiredGodotMinor,
   upsertWebExportPreset,
@@ -633,4 +635,33 @@ test("M2: runGrouped never signals a negative process group after the leader exi
   assert.ok(groupSignals.length >= 1, "group kill fires while leader is verified alive");
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(existsSync(marker), false, "grandchild must be dead after timeout");
+});
+
+test("L2: gzip byte budget counts chunks while streaming so two compressors cannot both pass total cap", async (t) => {
+  const budget = createGzipByteBudget(80, 100);
+  const s1 = budget.createStream();
+  const s2 = budget.createStream();
+  assert.equal(s1.reserve(60), true);
+  assert.equal(budget.total, 60);
+  assert.equal(s2.reserve(50), false, "second concurrent stream must fail while first holds 60/100");
+  s2.release();
+  assert.equal(budget.total, 60, "failed stream release must only refund its own bytes");
+  assert.equal(s1.reserve(20), true);
+  assert.equal(budget.total, 80);
+
+  // Two small incompressible files (raw sum <= cap, gzip sum > cap due to header+trailer) via precompressWebAssets
+  const { proj } = makeWorkspace(t);
+  const outDir = join(proj, "dist");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "a.js"), Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+  writeFileSync(join(outDir, "b.js"), Buffer.from([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]));
+  const manifest = await precompressWebAssets(outDir, proj, {
+    maxOutputBytes: 1000,
+    maxGzipFileBytes: 100,
+    maxGzipTotalBytes: 40,
+    concurrency: 2,
+  });
+  const totalGz = Object.values(manifest).reduce((sum, entry) => sum + entry.gzSize, 0);
+  assert.ok(totalGz <= 40, `total gzip bytes ${totalGz} must stay <= 40`);
+  assert.equal(Object.keys(manifest).length, 1, "only one of the two concurrent files can fit inside 40B gzip cap");
 });
