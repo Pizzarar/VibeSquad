@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -701,21 +701,12 @@ export function drainedSince(home, { sinceMs, stopMs = sinceMs, tip, tips }) {
 }
 
 function matchingResult(results, req, now) {
-  const fired = Date.parse(req.firedAt ?? "") || now;
-  // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
-  const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
-  return results?.find((r) => r && !r.dryRun && (!req.previousResult || r.file !== req.previousResult)
-    && (Date.parse(r.startedAt ?? "") || 0) >= floor);
+  return matchRestartResult(results, req, { now, slackMs: RESULT_SLACK_MS });
 }
 
-/** restart-<ts>.json records in `home`, newest first (the newest `max`). */
+/** restart-<ts>.json records in `home`, newest first (the newest `max`). Delegates to server/restart-coord.mjs. */
 export function restartResults(home, max = 8) {
-  const dir = vsHomeOf(home);
-  let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
-  return names.filter((n) => /^restart-.*\.json$/.test(n)).sort().reverse().slice(0, max).map((n) => {
-    try { return { file: path.join(dir, n), ...JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")) }; } catch { return null; }
-  }).filter(Boolean);
+  return readRestartResults(vsHomeOf(home), max);
 }
 
 /**
@@ -730,9 +721,7 @@ export function readRestartProgress(home, req, { alive = pidAlive } = {}) {
   if (!req?.firedAt) return null;
   const p = readScriptProgress(home, { alive });
   if (!p) return null;
-  const fired = Date.parse(req.firedAt);
-  const floor = req.afterId ? fired : fired - RESULT_SLACK_MS;
-  return (Date.parse(p.startedAt ?? "") || 0) >= floor ? p : null;
+  return matchesProgressForRequest(p, req, { slackMs: RESULT_SLACK_MS }) ? p : null;
 }
 
 /** idea-653: one status line for a firing request's script progress. */
@@ -1637,10 +1626,14 @@ export function requesterHasRestartWatch(req, { home } = {}) {
   }
 }
 
-/** idea-695: `vs restart` args for a request's fire: `--requester <id>` when an agent (not the owner) requested it. */
+/** idea-695 / Calm Restarts S2: `vs restart` args for a request's fire: `--requester <id>` (agent) and `--request-id <req.id>`. */
 export function fireArgs(req) {
+  const args = [];
   const by = String(req?.requestedBy ?? "");
-  return by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by) ? ["--requester", by] : [];
+  if (by && by !== "owner" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(by)) args.push("--requester", by);
+  const id = String(req?.id ?? "");
+  if (id && REQUEST_ID_RE.test(id)) args.push("--request-id", id);
+  return args;
 }
 
 /**
@@ -1973,10 +1966,10 @@ export function createRestartRequestLoop({
         archive(doc);
         doc.current = successor;
         // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
-        successor.previousResult = req.result.file;
+        successor.previousResult = req.result?.file ?? null;
         successor.chainedAt = successor.createdAt;
         successor.createdAt = iso(ms);
-        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result.finishedAt, ms);
+        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, ms);
         if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", ms);
         else {
           startDrain(successor, ms);

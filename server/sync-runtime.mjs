@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
-import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
+import { checkDrainGuard, coversRunner, coversServer, DRAIN_OVERRIDE_FLAG, drainOverrideRequested, listRestartRecords } from "./restart-coord.mjs";
 import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs";
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
@@ -950,32 +950,16 @@ export function viteBuild(repoRoot, { exec = execFileSync, exists = existsSync }
   }
 }
 
-function restartRecordCovers(r, target) {
-  if (!r || r.ok !== true || r.dryRun) return false;
-  if (target === "server") {
-    if (typeof r.serverRestarted === "boolean") return r.serverRestarted;
-    return r.mode !== "build-only" && r.mode !== "runner-only";
-  }
-  if (target === "runner") {
-    if (typeof r.runnerRestarted === "boolean") return r.runnerRestarted;
-    return r.mode !== "build-only" && r.mode !== "server-only";
-  }
-  return false;
-}
-
 /**
  * Start time of the newest successful (non-dry) `vs restart` record that actually restarted `target`
  * (`"server"` or `"runner"`), from `~/.vibesquad/restart-<ts>.json`; 0 when none.
  */
 function lastRestartOkAt(vsHome, target = "server") {
+  const covers = target === "server" ? coversServer : target === "runner" ? coversRunner : () => false;
   let best = 0;
-  let names = [];
-  try { names = readdirSync(vsHome); } catch {}
-  for (const name of names) {
-    if (!/^restart-.*\.json$/.test(name)) continue;
-    const r = readJson(join(vsHome, name));
-    const at = Date.parse(r?.startedAt ?? "");
-    if (restartRecordCovers(r, target) && at > best) best = at;
+  for (const { rec } of listRestartRecords(vsHome)) {
+    const at = Date.parse(rec?.startedAt ?? "");
+    if (covers(rec) && at > best) best = at;
   }
   return best;
 }
