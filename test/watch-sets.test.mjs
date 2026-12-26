@@ -2832,6 +2832,70 @@ test(
 );
 
 test(
+  "idea-2458 M1: quoted PASS before a real FAIL never hides the FAIL in either order",
+  withPluginEnv(async (sb) => {
+    const quoted = "- PASS 0/0/0 abc1234 (round 1)";
+    const quotedThenFail = `${quoted}\nFAIL 0/1/0 abc1234`;
+    for (const [label, entries] of [
+      ["quoted-then-fail", [quoted, quotedThenFail]],
+      ["fail-then-quoted", [quotedThenFail, quoted]],
+    ]) {
+      const agents = new Map([
+        ["lead-1", mk("lead-1", "lead")],
+        ["w-1", mk("w-1", "worker")],
+      ]);
+      const h = await pluginHarness(sb, agents, {
+        timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: quotedThenFail } }] : []),
+      });
+      try {
+        const now = Date.now();
+        writeLog(
+          sb,
+          entries.map((text, i) => ({ ts: iso(now + i * 10), agent: `dig-${i + 1}`, lane: "vibesquad", type: "done", text, refs: ["w-1"] })),
+        );
+        h.scanLogs(false);
+        await wait(250);
+        const toLead = h.sent.filter((s) => s.to === "lead-1");
+        const forwards = toLead.map((s) => s.text).join("\n").split("auto-forwarded report").length - 1;
+        assert.equal(forwards, 2, `${label}: both entries must relay, got ${JSON.stringify(toLead)}`);
+        assert.match(toLead.map((s) => s.text).join("\n"), /FAIL 0\/1\/0 abc1234/, `${label}: FAIL relay must never be dropped`);
+      } finally {
+        h.stop();
+      }
+    }
+  }),
+);
+
+test(
+  "idea-2458 L1: distinct 4-count severities and contradictory twin PASS shas never merge in duplicateDoneRelay",
+  withPluginEnv(async (sb) => {
+    const agents = new Map([
+      ["lead-1", mk("lead-1", "lead")],
+      ["w-1", mk("w-1", "worker")],
+    ]);
+    const h = await pluginHarness(sb, agents, {
+      timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: "FAIL 1/0/0/0 abc1234" } }] : []),
+    });
+    try {
+      const now = Date.now();
+      writeLog(sb, [
+        { ts: iso(now), agent: "dig-1", lane: "vibesquad", type: "done", text: "FAIL 1/0/0/0 abc1234", refs: ["w-1"] },
+        { ts: iso(now + 10), agent: "dig-2", lane: "vibesquad", type: "done", text: "FAIL 0/1/0/0 abc1234", refs: ["w-1"] },
+        { ts: iso(now + 20), agent: "dig-3", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abc1234 def5678", refs: ["w-1"] },
+        { ts: iso(now + 30), agent: "dig-4", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abc1234 9999999", refs: ["w-1"] },
+      ]);
+      h.scanLogs(false);
+      await wait(250);
+      const toLead = h.sent.filter((s) => s.to === "lead-1");
+      const forwards = toLead.map((s) => s.text).join("\n").split("auto-forwarded report").length - 1;
+      assert.equal(forwards, 4, JSON.stringify(toLead));
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
   "idea-450 H1: an Overlord's watch ping and the lane lead's [done] relay each get the final (keyed by recipient, not worker)",
   withPluginEnv(async (sb) => {
     const agents = new Map([

@@ -7738,28 +7738,61 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      * log line): the re-route of a held wake through queueWake never re-runs this, so a retired lead's re-routed `[done]` is
      * still delivered once to the successor.
      */
+    function rawVerdictCounts(line: string): string | null {
+      // Keep 4-count C/H/M/L distinct when C > 0 so FAIL 1/0/0/0 and FAIL 0/1/0/0 never merge; fold crit=0 like parseVerdictLine.
+      const numCounts = /\b(?:PASS|FAIL)[ \t]+(\d+\/\d+\/\d+(?:\/\d+)?)\b/i.exec(line)?.[1];
+      if (numCounts) {
+        const parts = numCounts.split("/");
+        return parts.length === 4 && Number(parts[0]) === 0 ? parts.slice(1).join("/") : parts.join("/");
+      }
+      const kvMatch = /\b(?:PASS|FAIL)(?:[ \t]*[,:][ \t]*|[ \t]+)((?:(?:crit|major|minor|low)=\d+(?:[ \t]*,[ \t]*|[ \t]+)){2,3}(?:crit|major|minor|low)=\d+)/i.exec(line)?.[1];
+      if (kvMatch) {
+        const kv: Record<string, number> = {};
+        for (const pair of kvMatch.split(/[ \t,]+/)) {
+          const [k, val] = pair.toLowerCase().split("=");
+          kv[k] = Number(val);
+        }
+        if ((kv.crit ?? 0) > 0) return `${kv.crit}/${kv.major}/${kv.minor}/${kv.low ?? 0}`;
+      }
+      return null;
+    }
+
+    function contradictoryVerdictKey(text: string): string {
+      // Only reached when extractVerdictLine found no valid FAIL and no unambiguous PASS.
+      for (const line of text.split(/\r?\n/)) {
+        if (!contradictoryPass(line)) continue;
+        const asFail = parseVerdictLine(line.replace(/PASS/i, "FAIL"));
+        if (!asFail) continue;
+        const target = asFail.base ? `${asFail.base}..${asFail.hash}` : asFail.hash;
+        // Preserve any second sha on a contradictory twin PASS (`PASS 0/0/0 <a> <b>`) so different second shas never merge.
+        const twinTail = line.trim().split(/\s+/).slice(3).find((tok) => /^[0-9a-f]{7,64}$/.test(tok) && tok !== asFail.hash) ?? "";
+        const sev = asFail.severity ?? rawVerdictCounts(line) ?? `${asFail.high}/${asFail.medium}/${asFail.low}`;
+        return `CONTRADICTORY PASS ${sev} ${target}${twinTail ? ` ${twinTail}` : ""}`;
+      }
+      return "";
+    }
+
     function duplicateDoneRelay(entry: LogEntry): boolean {
       const worker = String(entry.refs?.[0] ?? entry.agent ?? "").trim();
       if (!worker) return false;
+      const rawText = String(entry.text ?? "");
+      // Digest [done] lines commonly follow the target with ": <summary>" (parseVerdictLine stops at whitespace/EOL).
+      const cleanedText = rawText
+        .split(/\r?\n/)
+        .map((line) => line.replace(/([0-9a-f]{7,64}|\.md):(?=\s|$)/, "$1"))
+        .join("\n");
+      const line = extractVerdictLine(cleanedText);
+      const v = line ? parseVerdictLine(line) : null;
       let verdict = "";
-      for (const line of String(entry.text ?? "").split(/\r?\n/)) {
-        // Digest [done] lines commonly follow the target with ": <summary>" (parseVerdictLine stops at whitespace/EOL).
-        const cleaned = line.replace(/([0-9a-f]{7,64}|\.md):(?=\s|$)/, "$1");
-        let v = parseVerdictLine(line) ?? parseVerdictLine(cleaned);
-        let tag = "";
-        if (!v && contradictoryPass(cleaned)) {
-          // Relay dedupe only (never a gate): reuse parseVerdictLine for contradictory PASS lines without conflating with FAIL.
-          v = parseVerdictLine(cleaned.replace(/PASS/i, "FAIL"));
-          tag = "CONTRADICTORY ";
-        }
-        if (!v) continue;
+      if (v && line) {
         const target = v.base ? `${v.base}..${v.hash}` : v.hash;
-        const sev = v.severity ?? `${v.high}/${v.medium}/${v.low}`;
-        verdict = `${tag}${v.verdict} ${sev} ${target}`;
-        break;
+        const sev = v.severity ?? rawVerdictCounts(line) ?? `${v.high}/${v.medium}/${v.low}`;
+        verdict = `${v.verdict} ${sev} ${target}`;
+      } else {
+        verdict = contradictoryVerdictKey(cleanedText);
       }
-      // Same worker + verdict is one completion; without a verdict line fall back to the exact text (non-reviewer worker).
-      const key = verdict ? `${worker}\n${verdict}` : `${worker}\n${String(entry.text ?? "").trim()}`;
+      // Same worker + verdict is one completion; without a verdict key fall back to the exact text (non-reviewer worker).
+      const key = verdict ? `${worker}\n${verdict}` : `${worker}\n${rawText.trim()}`;
       const now = Date.now();
       const at = relayedDone.get(key) ?? 0;
       if (now - at < DONE_RELAY_DEDUPE_MS) return true;
