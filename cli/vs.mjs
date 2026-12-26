@@ -4337,6 +4337,20 @@ function assertSafeLaunchArg(a) {
  */
 /** First line restart-runtime appends to its --log (mirrors scripts/restart-runtime.mjs STARTED_LINE; not imported, see above). */
 export const RESTART_STARTED_LINE = "restart-runtime started";
+/** Machine-readable guard outcome line emitted by scripts/restart-runtime.mjs after its pre-stop guard phase (mirrors GUARD_OUTCOME_PREFIX). */
+export const RESTART_GUARD_PREFIX = "restart-runtime guard: ";
+
+function parseRestartGuardOutcome(text) {
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const idx = line.indexOf(RESTART_GUARD_PREFIX);
+    if (idx < 0) continue;
+    try {
+      const parsed = JSON.parse(line.slice(idx + RESTART_GUARD_PREFIX.length));
+      if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") return parsed;
+    } catch { /* ignore partial/garbled line */ }
+  }
+  return null;
+}
 
 /**
  * idea-355: a `vs restart` that could not get the script going leaves a failed restart-<ts>.json, the same file a real run
@@ -4351,16 +4365,38 @@ export function writeRestartLaunchFailure(vsHome, error, extra = {}) {
 }
 
 /**
- * idea-355: wait (up to timeoutMs) for the launched script to append RESTART_STARTED_LINE to its log. 'started', 'exited'
- * (its pid is gone and it never wrote the line: it never ran) or 'unconfirmed' (still alive, slow to boot).
+ * idea-355 / S4 M1: wait (up to timeoutMs) for the launched script to start and (when `waitForGuard` is true)
+ * report its pre-stop guard outcome. Returns:
+ * - `"started"`: script started (and guard passed when `waitForGuard` is true, or guard check timed out after start)
+ * - `{ status: "refused", reason, message, resultFile }`: pre-stop guard (e.g. D2 drainGuard) refused in the child
+ * - `"exited"`: pid exited without starting or before reporting a guard outcome
+ * - `"unconfirmed"`: pid is still alive after timeoutMs and never wrote RESTART_STARTED_LINE
  */
-export async function confirmRestartStarted(logFile, pid, { timeoutMs = 10000, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
-  const seen = () => { try { return fs.readFileSync(logFile, "utf8").includes(RESTART_STARTED_LINE); } catch { return false; } };
+export async function confirmRestartStarted(logFile, pid, { timeoutMs = 10000, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+  const readLog = () => { try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; } };
+  const check = (text) => {
+    const guard = parseRestartGuardOutcome(text);
+    if (guard) {
+      if (guard.ok === true) return "started";
+      return { status: "refused", reason: guard.reason ?? "refused", message: guard.message ?? "vs restart: refused", resultFile: guard.resultFile ?? null };
+    }
+    if (!waitForGuard && text.includes(RESTART_STARTED_LINE)) return "started";
+    return null;
+  };
   const end = now() + timeoutMs;
   for (;;) {
-    if (seen()) return "started";
-    if (!(Number.isInteger(pid) && pid > 0 && alive(pid))) return seen() ? "started" : "exited";
-    if (now() >= end) return "unconfirmed";
+    const text = readLog();
+    const res = check(text);
+    if (res) return res;
+    if (!(Number.isInteger(pid) && pid > 0 && alive(pid))) {
+      const after = readLog();
+      const afterRes = check(after);
+      if (afterRes) return afterRes;
+      return "exited";
+    }
+    if (now() >= end) {
+      return waitForGuard && text.includes(RESTART_STARTED_LINE) ? "started" : "unconfirmed";
+    }
     await sleep(250);
   }
 }
@@ -4418,7 +4454,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
           : `extend to ${new Date(ctl.extendUntil).toISOString()} written for vs restart pid ${ctl.pid}; it reads it on its next 2 s poll (vs restart status shows the new wait deadline).\n`);
       return 0;
     }
-    process.stdout.write(req.state === "queued" ? `${req.id} (queued for ${req.cooldownUntil ?? req.windowAt}): the drain now runs ${req.deadlineMin} min after the ${req.cooldownUntil ? "cooldown" : "window"}.\n` : `${req.id} (${req.state}): deadline now ${req.deadline}.\n`);
+    process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;
   }
   if (sub === "abort") {
@@ -4435,8 +4471,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
           : `abort written for vs restart pid ${res.ctl.pid}; it reads it on its next 2 s poll and stops nothing (vs restart status).\n`);
       return 0;
     }
-    // idea-674: a request aborted while still queued never asked anyone, so nobody is messaged.
-    process.stdout.write(Object.keys(req.asked ?? {}).length ? `${req.id} aborted; the server tells the asked leads to lift their hold.\n` : `${req.id} aborted; no lead had been asked yet, so none is messaged.\n`);
+    process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;
   }
   if (flags._.length !== 2) throw new Error('usage: vs restart request <tip> [--deadline <min>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent]');
@@ -4444,38 +4479,13 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   const where = caller?.owner === false && caller.team ? { team: caller.team, lane: caller.lane } : ownerHubLane(teams);
   const deadlineMin = flags.deadline === undefined ? rr.DEFAULT_DEADLINE_MIN : /^\d+$/.test(String(flags.deadline)) ? Number(flags.deadline) : NaN;
   if (flags.window && env.VS_RESTART_WINDOWS && !rr.parseRestartWindows(env.VS_RESTART_WINDOWS)) process.stderr.write(`vs restart request: warning: VS_RESTART_WINDOWS=${JSON.stringify(String(env.VS_RESTART_WINDOWS).slice(0, 80))} is not a comma list of HH:MM UTC times; using the default windows ${rr.DEFAULT_WINDOWS_UTC.join(", ")}Z\n`);
-  let prev = null;
-  try { prev = rr.readRestartRequest(vsHome); } catch { prev = null; } // display only: the create below is the locked truth
   const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), urgent: Boolean(flags.urgent), reason: flags.reason ?? "", env, now: now() });
-  if (req.state === "chained") {
-    process.stdout.write(`${rr.formatRequestStatus(req, now())}\nAbort or failure of ${req.afterId} cancels this request. Progress: vs restart status\n`);
-    return 0;
-  }
-  const folded = prev?.id === req.id && prev?.state === "queued";
-  const who = req.scope === "team" ? ` of Squad ${req.team}` : " of every Squad (the restart is machine-wide; --team-only limits it to yours)";
-  const tips = Array.isArray(req.tips) && req.tips.length > 1 ? ` Batched tips: ${req.tips.join(", ")}.` : "";
-  if (req.state === "queued") {
-    if (req.cooldownUntil) {
-      process.stdout.write(`${rr.formatRequestStatus(req, now())}\nProgress: vs restart status\n`);
-      return 0;
-    }
-    process.stdout.write(`${req.id} ${folded ? "updated: folded into the queued request" : "queued"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}) for the restart window ${req.windowAt} (${rr.windowCountdown(req.windowAt, now())}).${tips} ` +
-      `Nothing happens before then: no lead is asked and no background work is held; further --window requests fold into this one. At the window the server sends the drain ask to every live lead${who}, ` +
-      `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or ${req.deadlineMin} min after the window, naming who did not), and logs restart-done. ` +
-      `To drain now: vs restart request ${req.tip} --urgent. No timer to hold: end your turn. Progress: vs restart status\n`);
-    return 0;
-  }
-  if (prev?.id === req.id && !folded) {
-    process.stdout.write(`${req.id} folded into active drain (tip ${req.tip}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} Existing drain acknowledgments still count. Progress: vs restart status\n`);
-    return 0;
-  }
-  const queuedFor = req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `window ${req.windowAt}`;
-  process.stdout.write(`${req.id} ${folded ? `promoted the queued request (${queuedFor}) to drain NOW` : "draining NOW"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} The server sends the drain ask to every live lead${who} within ~${rr.TICK_MS / 1000}s, ` +
-    `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or at the deadline, naming who did not), and logs restart-done. No timer to hold: end your turn. Progress: vs restart status\n`);
+  // Calm Restarts S5 (RC7): all CLI request replies format through rr.formatRequestStatus() so copy never contradicts the state machine.
+  process.stdout.write(`${rr.formatRequestStatus(req, now())}\nProgress: vs restart status\n`);
   return 0;
 }
 
-export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, confirmStart = spawnFn ? null : confirmRestartStarted } = {}) {
+export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, confirmStart = spawnFn ? null : (logFile, pid) => confirmRestartStarted(logFile, pid, { waitForGuard: true }) } = {}) {
   if (flags.timeout !== undefined && !/^[1-9]\d{0,6}$/.test(String(flags.timeout))) throw new Error("vs restart: --timeout must be a positive integer (seconds)");
   const caller = flags.dryRun ? null : await assertRestartCaller(identity, teams, env, { ...(hasOwnerProof ? { hasOwnerProof } : {}), ...(verify ? { verify } : {}) });
   if (flags.killBackground && !flags.dryRun) assertKillBackgroundOwner(env, hasOwnerProof ?? ownerProofFromEnv);
@@ -4564,6 +4574,9 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (!Number.isInteger(pid) || pid <= 0) throw launchFail(`the detached launch returned no pid (${JSON.stringify(pid)})`);
   if (confirmStart) {
     const st = await confirmStart(logFile, pid);
+    if (st && typeof st === "object" && st.status === "refused") {
+      throw new Error(st.message || "vs restart: refused");
+    }
     if (st === "exited") throw launchFail(`restart script pid ${pid} exited without starting (it never wrote "${RESTART_STARTED_LINE}" to the log)`);
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);
   }

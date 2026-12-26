@@ -587,6 +587,8 @@ export async function detectRunner(home, d = defaultDeps) {
 export const HEALTH_TIMEOUTS_MS = [3000, 5000, 5000];
 /** First line a launched restart-runtime appends to its --log (cli/vs.mjs RESTART_STARTED_LINE mirrors it, idea-355). */
 export const STARTED_LINE = 'restart-runtime started';
+/** Machine-readable guard outcome line emitted after the pre-stop guard phase (cli/vs.mjs RESTART_GUARD_PREFIX mirrors it, S4 M1). */
+export const GUARD_OUTCOME_PREFIX = 'restart-runtime guard: ';
 const HEALTH_BACKOFF_MS = [1000, 2000];
 /** idea-375: how long a restart whose waited-on runner vanished polls runner.json for a supervisor-started replacement. */
 export const REPLACEMENT_WAIT_MS = 10000;
@@ -1000,16 +1002,25 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const takeLock = () => {
     try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: d.now() }), { flag: 'wx' }); return true; } catch { return false; }
   };
+  const emitGuardOutcome = (payload) => {
+    log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
+  };
+
   if (!takeLock()) {
     const holder = readJson(lockFile);
     if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
       step('abort', { reason: `another restart is running (pid ${holder.pid})` });
+      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
       result.errors.push('already running');
       result.alreadyRunning = true;
       return result;
     }
     rmSync(lockFile, { force: true });
-    if (!takeLock()) { result.errors.push('could not take restart lock'); return result; }
+    if (!takeLock()) {
+      emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
+      result.errors.push('could not take restart lock');
+      return result;
+    }
   }
   // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
   const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });
@@ -1100,7 +1111,12 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     for (const w of det.systemd?.warnings ?? []) warn(w); // forge-host R1: show failed, KillMode, WorkingDirectory, EnvironmentFiles
     // R1 M1: the server is the MainPID of a unit without KillMode=process: stopping it would take the unit's whole cgroup down
     // (runner, agents, this script). Refuse before the marker, the drain or any stop: nothing has been touched.
-    if (det.systemd?.refuse) { result.relaunch = { mode: 'refused', unit: det.systemd.unit, detection: det.systemd }; fail('server stop', det.systemd.refuse); throw new Error('abort'); }
+    if (det.systemd?.refuse) {
+      result.relaunch = { mode: 'refused', unit: det.systemd.unit, detection: det.systemd };
+      emitGuardOutcome({ ok: false, reason: 'systemd-refused', message: `vs restart: refused: ${det.systemd.refuse}`, resultFile });
+      fail('server stop', det.systemd.refuse);
+      throw new Error('abort');
+    }
     // Calm Restarts S3 (RC1/RC4): verify build-stamp.json matches --expected-commit before touching the marker, drain, or processes.
     if (opts.expectedCommit) {
       result.expectedCommit = opts.expectedCommit;
@@ -1108,7 +1124,9 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       const want = opts.expectedCommit.toLowerCase();
       const matched = Boolean(got) && (got === want || got.startsWith(want) || want.startsWith(got));
       if (!matched) {
-        fail('expected-commit', new Error(`build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`));
+        const msg = `build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`;
+        emitGuardOutcome({ ok: false, reason: 'expected-commit', message: `vs restart: refused: ${msg}`, resultFile });
+        fail('expected-commit', new Error(msg));
         throw new Error('abort');
       }
     }
@@ -1148,6 +1166,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           result.drainGuardRefused = { pending: g.pending, skipped: g.skipped, cleared: g.cleared, since: g.since ?? null };
           step('refused: drain guard', { pending: g.pending.map((l) => l.leadId), skipped: g.skipped.map((l) => l.leadId) });
           result.errors.push(msg);
+          emitGuardOutcome({ ok: false, reason: 'drain-guard', message: msg, resultFile });
           throw new Error('abort');
         }
         const skip = guardCoord.drainSkippedNote?.(g.skipped);
@@ -1157,6 +1176,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         }
       }
     }
+    emitGuardOutcome({ ok: true });
     // 1. marker
     touchMarker();
     markerTimer = setInterval(touchMarker, 30000);

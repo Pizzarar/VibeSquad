@@ -940,10 +940,12 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
   assert.equal(readRestartRequest(home), null, "a refused --reason records nothing");
 
   let r = await cap(() => commandRestartRequest({ _: ["request", TIP], needs: "server-restart", window: true, reason: "later" }, opts()));
-  assert.match(r.out, /rr-\S+ queued \(tip abc1234def, needs server-restart\) for the restart window 2026-11-19T13:00:00\.000Z \(in 3h 00m\)\. Nothing happens before then: no lead is asked/);
+  assert.match(r.out, /restart request rr-\S+: queued \(tip abc1234def, needs server-restart,.*window 2026-11-19T13:00:00\.000Z \(in 3h 00m\)/);
+  assert.match(r.out, /queued: no lead is asked and the runner holds nothing until the window opens/);
   assert.equal(readRestartRequest(home).reason, "later");
   r = await cap(() => commandRestartRequest({ _: ["request", "fff0000aaa"], needs: "build", window: true }, opts()));
-  assert.match(r.out, /updated: folded into the queued request \(tip fff0000aaa, needs server-restart,build\) .* Batched tips: abc1234def, fff0000aaa\./);
+  assert.match(r.out, /restart request rr-\S+: queued \(tip fff0000aaa, needs server-restart,build,/);
+  assert.match(r.out, /batched tips: abc1234def, fff0000aaa/);
   r = await cap(() => commandRestartRequest({ _: ["status"] }, opts()));
   assert.match(r.out, /: queued \(tip fff0000aaa.*window 2026-11-19T13:00:00\.000Z \(in 3h 00m\)/);
   assert.match(r.out, /batched tips: abc1234def, fff0000aaa/);
@@ -952,11 +954,15 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
   assert.match(r.err, /is queued for the restart window 2026-11-19T13:00:00\.000Z; this manual restart goes ahead now, and the window will still drain/);
 
   r = await cap(() => commandRestartRequest({ _: ["request", "abc9999"], urgent: true, reason: "server broken" }, opts()));
-  assert.match(r.out, /promoted the queued request \(window 2026-11-19T13:00:00\.000Z\) to drain NOW \(tip abc9999, needs server-restart,build, deadline 2026-11-19T10:30:00\.000Z, reason: server broken\)/);
+  assert.match(r.out, /restart request rr-\S+: requested \(tip abc9999, needs server-restart,build,.*deadline 2026-11-19T10:30:00\.000Z/);
+  assert.match(r.out, /promoted from the 2026-11-19T13:00:00\.000Z window/);
+  assert.match(r.out, /reason: server broken/);
   const req = readRestartRequest(home);
   assert.deepEqual([req.state, req.urgent, req.urgentReason], ["requested", true, "server broken"]);
   r = await cap(() => commandRestartRequest({ _: ["request", TIP], reason: "merged" }, opts()));
-  assert.match(r.out, /folded into active drain .*reason: merged/);
+  assert.match(r.out, /restart request rr-\S+: requested \(tip abc1234def,/);
+  assert.match(r.out, /reason: merged/);
+  assert.match(r.out, /tip abc1234def folded in by owner/);
 
   const doc = JSON.parse(readFileSync(requestPath(home), "utf8"));
   doc.current.state = "firing";
@@ -968,7 +974,7 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
 
   const h2 = tmp();
   r = await cap(() => commandRestartRequest({ _: ["request", TIP] }, opts({ env: { VIBESQUAD_HOME: h2, VS_RESTART_WINDOWS: "nope" } })));
-  assert.match(r.out, /draining NOW \(tip abc1234def, deadline 2026-11-19T10:30:00\.000Z\)/);
+  assert.match(r.out, /restart request rr-\S+: requested \(tip abc1234def,.*deadline 2026-11-19T10:30:00\.000Z/);
   assert.equal(r.err, "");
   assert.doesNotMatch(r.out, /queued/);
   r = await cap(() => commandRestartRequest({ _: ["request", TIP], window: true }, opts({ env: { VIBESQUAD_HOME: tmp(), VS_RESTART_WINDOWS: "nope" } })));
@@ -978,7 +984,8 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
   await cap(() => commandRestartRequest({ _: ["request", TIP], window: true }, opts({ env: { VIBESQUAD_HOME: h3, VS_RESTART_WINDOWS: "10:30" } })));
   assert.equal(readRestartRequest(h3).windowAt, "2026-11-19T10:30:00.000Z", "VS_RESTART_WINDOWS steers the window");
   r = await cap(() => commandRestartRequest({ _: ["abort"] }, opts({ env: { VIBESQUAD_HOME: h3 } })));
-  assert.match(r.out, /aborted; no lead had been asked yet, so none is messaged/);
+  assert.match(r.out, /restart request rr-\S+: aborted/);
+  assert.match(r.out, /no lead had been asked yet, so none is messaged/);
 
   const h4 = tmp();
   const cooledOpts = opts({ env: { VIBESQUAD_HOME: h4 }, now: () => T0 + MIN });
@@ -988,7 +995,8 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
   assert.match(r.out, /queued .*cooldown until 2026-11-19T10:15:00\.000Z/);
   const queued = readRestartRequest(h4);
   r = await cap(() => commandRestartRequest(parseArgs(["request", "urgent-tip", "--urgent", "--needs", "runner-restart"]), cooledOpts));
-  assert.match(r.out, /promoted the queued request .* to drain NOW/);
+  assert.match(r.out, /restart request rr-\S+: requested \(tip urgent-tip, needs server-restart,runner-restart,/);
+  assert.match(r.out, /promoted from cooldown until 2026-11-19T10:15:00\.000Z/);
   const urgent = readRestartRequest(h4);
   assert.deepEqual([urgent.id, urgent.state, urgent.tip, urgent.needs], [queued.id, "requested", "urgent-tip", "server-restart,runner-restart"]);
 });

@@ -442,7 +442,7 @@ export function abortRestartRequest(home, { by = "owner", reason = "", now = Dat
     if (!cur || TERMINAL.has(cur.state)) throw Object.assign(new Error("vs restart abort: no open restart request."), { code: "NONE", status: 409 });
     // idea-673: the CLI then aborts the fired script if it is still in its idle wait (controlWaitingScript).
     if (cur.state === "firing") throw Object.assign(new Error(`vs restart abort: ${cur.id} already fired vs restart at ${cur.firedAt}; it cannot be called back.`), { code: "FIRING", status: 409, req: cur });
-    abort(cur, iso(now), `aborted by ${by}${reason ? `: ${clean(reason, 200)}` : ""}`);
+    finishRequest(doc, cur, { state: "aborted", reason: `aborted by ${by}${reason ? `: ${clean(reason, 200)}` : ""}` }, { now, notify: false });
     return cur;
   });
 }
@@ -822,15 +822,119 @@ function planLeadWake(active, agent, verifiedTip, now, policy) {
   return { labels, context };
 }
 
-function abort(req, at, reason) {
-  if (req.next) {
-    abort(req.next, at, `cancelled because ${req.id} aborted`);
-    event(req, at, `cancelled chained restart ${req.next.id} (tip ${req.next.tip})`);
+/**
+ * Calm Restarts S5 (RC2): single terminal transition for every `state = "done"` and `state = "aborted"` in this module.
+ * - For `"done"`: requires a successful result record (never persists `done` before its result exists), runs stamp
+ *   verification + `reconcileRestartWithWork`, respects `reconcileFailed` (commitment reconciliation guard), updates
+ *   `doc.lastSuccessfulFinishedAt`, atomically promotes `req.next`, and calls `notifyClosed`.
+ * - For `"aborted"`: records optional `outcome.result`, cancels any chained `req.next` recursively via `finishRequest`,
+ *   sets `abortedAt`/`abortReason`, and calls `notifyClosed` (unless `notify: false`, e.g. CLI abort before loop tick).
+ */
+export function finishRequest(doc, req, outcome, ctx = {}) {
+  const {
+    now = Date.now(),
+    actions = [],
+    asleep = null,
+    leads = null,
+    requesterWatched = false,
+    requester = true,
+    notify = true,
+    stamp = null,
+    workRecords = [],
+    reconcileFailed = false,
+  } = ctx;
+  const at = iso(now);
+  const targetState = outcome?.state;
+
+  if (targetState === "done") {
+    if (reconcileFailed) {
+      return { actions, successor: null, blocked: "reconcile-failed" };
+    }
+    const r = outcome?.result;
+    if (!r || typeof r !== "object" || r.ok !== true) {
+      return finishRequest(doc, req, {
+        state: "aborted",
+        reason: "cannot complete restart without a successful result record",
+      }, ctx);
+    }
+    // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
+    // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
+    // to the synced sha instead of re-resolving local refs at done time.
+    const workCheck = reconcileRestartWithWork(req, workRecords, { stamp });
+    if (workCheck.stampMismatch) {
+      const got = workCheck.stampCommit.slice(0, 7);
+      const want = workCheck.expectedTip.slice(0, 7);
+      return finishRequest(doc, req, {
+        state: "aborted",
+        result: {
+          file: r.file ?? null,
+          ok: false,
+          degraded: true,
+          stampCommit: workCheck.stampCommit,
+          expectedTip: workCheck.expectedTip,
+          finishedAt: r.finishedAt ?? null,
+        },
+        reason: `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`,
+      }, ctx);
+    }
+    if (!workCheck.ok) {
+      const details = cleanHead(workCheck.mismatches.map(w => w.workId + "=" + (w.verificationSha || "missing")).join(", "), 600);
+      return finishRequest(doc, req, {
+        state: "aborted",
+        result: { ...workCheck, file: r.file ?? null, degraded: true, finishedAt: r.finishedAt ?? null },
+        reason: `${DONE_TEXT} FAILED (work verificationSha mismatch: ${details}; tip ${workCheck.expectedTip}, stamp ${workCheck.stampCommit ?? "missing"})`,
+      }, ctx);
+    }
+    // Never persist `done` before its result record is populated on `req`.
+    req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
+    // idea-1856: leads the script's D3 done broadcast reached (scripts/restart-runtime.mjs doneBroadcast) are not told twice.
+    const told = (Array.isArray(r.doneBroadcast?.sent) ? r.doneBroadcast.sent : []).filter((x) => x?.ok && x.leadId).map((x) => String(x.leadId));
+    if (told.length) req.result.doneBroadcastLeads = told;
+    req.state = "done";
+    req.doneAt = at;
+    event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
+    if (doc && Number.isFinite(Date.parse(req.result?.finishedAt))) {
+      doc.lastSuccessfulFinishedAt = req.result.finishedAt;
+    }
+    // Commit both sides of the handoff under the same lock. A crash leaves either the firing
+    // parent with its successor or the successor as current, ready to start after any cooldown.
+    let successor = null;
+    if (doc && req.next) {
+      successor = req.next;
+      delete req.next;
+      archive(doc);
+      doc.current = successor;
+      // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
+      successor.previousResult = req.result?.file ?? null;
+      successor.chainedAt = successor.createdAt;
+      successor.createdAt = at;
+      const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, now);
+      if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", now);
+      else {
+        startDrain(successor, now);
+        event(successor, at, `draining after ${req.id} completed`);
+      }
+    }
+    if (notify !== false) notifyClosed(req, at, actions, asleep, leads, { requesterWatched, requester });
+    return { actions, successor };
   }
-  req.state = "aborted";
-  req.abortedAt = at;
-  req.abortReason = reason;
-  event(req, at, reason);
+
+  if (targetState === "aborted") {
+    const reason = String(outcome?.reason ?? "aborted");
+    if (outcome?.result !== undefined) req.result = outcome.result;
+    if (req.next) {
+      finishRequest(null, req.next, { state: "aborted", reason: `cancelled because ${req.id} aborted` }, { now, notify: false });
+      event(req, at, `cancelled chained restart ${req.next.id} (tip ${req.next.tip})`);
+    }
+    req.state = "aborted";
+    req.abortedAt = at;
+    req.abortReason = reason;
+    event(req, at, reason);
+    if (notify !== false) notifyClosed(req, at, actions, asleep, leads, { requesterWatched, requester });
+    return { actions, successor: null };
+  }
+
+  throw new Error(`finishRequest: unsupported terminal state ${JSON.stringify(targetState)}`);
 }
 const leadName = (l) => `${l.lane} lead ${l.leadId}${l.title ? ` (${l.title})` : ""}`;
 const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => (w.pid != null ? `pid ${w.pid}: ${w.cmd}` : w.cmd)).join(", ")})` : h.agentId)).join(", ");
@@ -869,20 +973,25 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS, deferFire = false } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS, deferFire = false, doc = null, onSuccessor = null, reconcileFailed = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
   req.drained ??= {};
   req.gone ??= {};
+  const finishCtx = () => ({ now, actions, asleep, leads, requesterWatched, stamp, workRecords, reconcileFailed });
+  const finish = (outcome) => {
+    const res = finishRequest(doc, req, outcome, finishCtx());
+    if (res.successor && typeof onSuccessor === "function") onSuccessor(res.successor);
+    return actions;
+  };
   const close = () => notifyClosed(req, at, actions, asleep, leads, { requesterWatched });
   if (TERMINAL.has(req.state)) return close();
   if (req.state === "queued") {
     // Nothing happens before the scheduled time: no asks, held list or running deadline.
     const win = Date.parse(queuedUntil(req) ?? "");
     if (!Number.isFinite(win)) {
-      abort(req, at, `queued request has no valid ${req.cooldownUntil ? "cooldownUntil" : "windowAt"}: nothing was asked, nothing fired; request again`);
-      return close();
+      return finish({ state: "aborted", reason: `queued request has no valid ${req.cooldownUntil ? "cooldownUntil" : "windowAt"}: nothing was asked, nothing fired; request again` });
     }
     if (now < win) return actions;
     const min = Number.isInteger(req.deadlineMin) && req.deadlineMin >= 1 ? req.deadlineMin : DEFAULT_DEADLINE_MIN;
@@ -911,8 +1020,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       }
       req.suite = suite;
       if (now >= Date.parse(req.deadline)) {
-        abort(req, at, `deadline passed with ${suiteDescription(suite)} still running, nothing fired`);
-        return close();
+        return finish({ state: "aborted", reason: `deadline passed with ${suiteDescription(suite)} still running, nothing fired` });
       }
       if (req.state === "ready") return actions;
     } else delete req.suite;
@@ -926,8 +1034,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       }
       req.conferences = liveConfs;
       if (now >= Date.parse(req.deadline)) {
-        abort(req, at, `deadline passed with ${conferenceDescription(liveConfs)} still running, nothing fired`);
-        return close();
+        return finish({ state: "aborted", reason: `deadline passed with ${conferenceDescription(liveConfs)} still running, nothing fired` });
       }
       if (req.state === "ready") return actions;
     } else delete req.conferences;
@@ -1061,8 +1168,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     const past = now >= Date.parse(req.deadline);
     if (req.state === "requested") {
       if (!past) return actions;
-      abort(req, at, "deadline passed before the runner listed any lead: no drain asks went out, nothing fired");
-      return close();
+      return finish({ state: "aborted", reason: "deadline passed before the runner listed any lead: no drain asks went out, nothing fired" });
     }
     const pend = pendingLeads(req);
     const deferredRemaining = Object.entries(req.asked).some(([id, a]) => a.askDeferred && !req.drained[id] && !req.gone[id]);
@@ -1117,52 +1223,28 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
 
   if (req.state === "firing") {
     if (req.launch && req.launch.ok === false) {
-      abort(req, at, `vs restart did not launch: ${req.launch.error}`);
-    } else {
-      const fired = Date.parse(req.firedAt ?? "") || now;
-      const r = matchingResult(results, req, now);
-      if (r?.ok) {
-        // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
-        // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
-        // to the synced sha instead of re-resolving local refs at done time.
-        const workCheck = reconcileRestartWithWork(req, workRecords, { stamp });
-        if (workCheck.stampMismatch) {
-          const got = workCheck.stampCommit.slice(0, 7);
-          const want = workCheck.expectedTip.slice(0, 7);
-          req.result = {
-            file: r.file ?? null,
-            ok: false,
-            degraded: true,
-            stampCommit: workCheck.stampCommit,
-            expectedTip: workCheck.expectedTip,
-            finishedAt: r.finishedAt ?? null,
-          };
-          abort(req, at, `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`);
-        } else if (!workCheck.ok) {
-          req.result = { ...workCheck, file: r.file ?? null, degraded: true, finishedAt: r.finishedAt ?? null };
-          const details = cleanHead(workCheck.mismatches.map(w => w.workId + "=" + (w.verificationSha || "missing")).join(", "), 600);
-          abort(req, at, `${DONE_TEXT} FAILED (work verificationSha mismatch: ${details}; tip ${workCheck.expectedTip}, stamp ${workCheck.stampCommit ?? "missing"})`);
-        } else {
-          req.state = "done";
-          req.doneAt = at;
-          req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
-          // idea-1856: leads the script's D3 done broadcast reached (scripts/restart-runtime.mjs doneBroadcast) are not told twice.
-          const told = (Array.isArray(r.doneBroadcast?.sent) ? r.doneBroadcast.sent : []).filter((x) => x?.ok && x.leadId).map((x) => String(x.leadId));
-          if (told.length) req.result.doneBroadcastLeads = told;
-          event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
-        }
-      } else if (r) {
-        req.result = { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null };
-        abort(req, at, r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
-          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`);
-      } else if (progress && progress.alive === false) {
-        // idea-653: the script that ran this fire has exited and left no result (a crash, a kill): nothing will finish it.
-        abort(req, at, `the vs restart script (pid ${progress.pid}) exited without a result (last phase: ${progress.phase ?? "?"} at ${progress.at ?? "?"}); nothing was restarted after that point. See its log in ~/.vibesquad/logs, then request again`);
-      } else if (now - fired > FIRING_TIMEOUT_MS) {
-        abort(req, at, `no restart result within ${FIRING_TIMEOUT_MS / 3600_000}h of the fire`);
-      }
+      return finish({ state: "aborted", reason: `vs restart did not launch: ${req.launch.error}` });
     }
-    if (TERMINAL.has(req.state)) return close();
+    const fired = Date.parse(req.firedAt ?? "") || now;
+    const r = matchingResult(results, req, now);
+    if (r?.ok) {
+      return finish({ state: "done", result: r });
+    }
+    if (r) {
+      return finish({
+        state: "aborted",
+        result: { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null },
+        reason: r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
+          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`,
+      });
+    }
+    if (progress && progress.alive === false) {
+      // idea-653: the script that ran this fire has exited and left no result (a crash, a kill): nothing will finish it.
+      return finish({ state: "aborted", reason: `the vs restart script (pid ${progress.pid}) exited without a result (last phase: ${progress.phase ?? "?"} at ${progress.at ?? "?"}); nothing was restarted after that point. See its log in ~/.vibesquad/logs, then request again` });
+    }
+    if (now - fired > FIRING_TIMEOUT_MS) {
+      return finish({ state: "aborted", reason: `no restart result within ${FIRING_TIMEOUT_MS / 3600_000}h of the fire` });
+    }
   }
   return actions;
 }
@@ -1375,6 +1457,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
     ? `${queueLabel(req)} ${queuedUntil(req)} (${windowCountdown(queuedUntil(req), now)}), drain deadline ${req.deadlineMin} min after the ${req.cooldownUntil ? "cooldown ends" : "window opens"}`
     : `deadline ${req.deadline}${TERMINAL.has(req.state) ? "" : ` (${mins(req.deadline) >= 0 ? `in ${mins(req.deadline)} min` : `${-mins(req.deadline)} min ago`})`}`;
   const lines = [`restart request ${req.id}: ${req.state} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, by ${req.requestedBy}${req.scope === "team" ? `, ${req.team} Squad only` : ", all Squads"}, created ${req.createdAt}, ${when})`];
+  if (req.state === "chained") lines.push(`  chained: abort or failure of ${req.afterId} cancels this request`);
   if (queued) lines.push(`  queued: no lead is asked and the runner holds nothing until the ${req.cooldownUntil ? "cooldown ends" : "window opens"} (vs restart abort cancels it; request again with --urgent to drain now)`);
   if (Array.isArray(req.tips) && req.tips.length > 1) lines.push(`  batched tips: ${req.tips.join(", ")} (restarting to ${req.tip})`);
   if (req.reason || req.urgentReason) lines.push(`  reason: ${req.reason || req.urgentReason}`);
@@ -1411,6 +1494,9 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
     lines.push(`  wake: ${(req.wake.woken ?? []).length} woken, ${(req.wake.skipped ?? []).length} skipped${reasons ? ` (${reasons})` : ""}`);
   }
   if (req.abortReason) lines.push(`  aborted: ${req.abortReason}`);
+  if (req.state === "aborted" && !req.notifiedAt) {
+    lines.push(Object.keys(req.asked ?? {}).length ? "  abort notice: the server tells the asked leads to lift their hold" : "  abort notice: no lead had been asked yet, so none is messaged");
+  }
   for (const e of (req.events ?? []).slice(-6)) lines.push(`  ${e.at}  ${e.text}`);
   return lines.join("\n");
 }
@@ -2020,32 +2106,16 @@ export function createRestartRequestLoop({
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
       const conferences = open && queueDue(req, ms) ? conferencesOf(ms) : null;
+      let promotedSuccessor = null;
       // S1 (RC3): when a runner drain is wired, pause at `ready` until drain admission succeeds so `firing` is never
       // persisted on disk before a 409 gate-closed check.
-      const actions = stepRequest(req, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: Boolean(drain) });
-      if (req.state === "done" && Number.isFinite(Date.parse(req.result?.finishedAt))) {
-        doc.lastSuccessfulFinishedAt = req.result.finishedAt;
-      }
-      // Commit both sides of the handoff under the same lock. A crash leaves either the firing
-      // parent with its successor or the successor as current, ready to start after any cooldown.
-      if (req.state === "done" && req.next) {
-        const successor = req.next;
-        delete req.next;
-        archive(doc);
-        doc.current = successor;
-        // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
-        successor.previousResult = req.result?.file ?? null;
-        successor.chainedAt = successor.createdAt;
-        successor.createdAt = iso(ms);
-        const cooldown = successor.bypassCooldown ? null : cooldownEnd(req.result?.finishedAt, ms);
-        if (cooldown) queueDrain(successor, cooldown, "cooldownUntil", ms);
-        else {
-          startDrain(successor, ms);
-          event(successor, iso(ms), `draining after ${req.id} completed`);
-        }
-        return { req, actions, successor };
-      }
-      return { req, actions };
+      // S5 (RC2): terminal transitions, doc.lastSuccessfulFinishedAt, and req.next promotion all happen inside finishRequest().
+      const actions = stepRequest(req, {
+        suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp,
+        requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: Boolean(drain),
+        doc, reconcileFailed, onSuccessor: (s) => { promotedSuccessor = s; },
+      });
+      return promotedSuccessor ? { req, actions, successor: promotedSuccessor } : { req, actions };
     });
     let req = steppedReq;
     const actions = [...steppedActions];
@@ -2139,12 +2209,16 @@ export function createRestartRequestLoop({
               event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
               for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
             } else {
-              doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
-              doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
+              const nowMs = now();
               const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
-              abort(doc.current, at, failReason);
+              doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
               syncRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
-              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // requesters get the needs-you below
+              const fin = finishRequest(doc, doc.current, {
+                state: "aborted",
+                reason: failReason,
+                result: { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at },
+              }, { now: nowMs, actions: [], asleep, leads, requester: false }); // requesters get the needs-you below
+              closeActions = fin.actions;
             }
           });
           log(text);

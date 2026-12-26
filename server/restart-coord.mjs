@@ -1091,10 +1091,11 @@ export function readRunnerLockState(home, {
     return { pid: info.pid, startedAt, alive: true, published: false, booting: false, wedged: false, recycled: true, stale: true, cmd: pi.cmd, parent: pi.ppid ?? null };
   }
   const isPublished = typeof published === "boolean" ? published : publishedBy(home, info);
-  const ageMs = startedAt !== null ? Math.max(0, now - startedAt) : 0;
-  const booting = !isPublished && ageMs < bootMaxMs;
+  const hasValidStart = startedAt !== null && startedAt > 0;
+  const ageMs = hasValidStart ? Math.max(0, now - startedAt) : Infinity;
+  const booting = !isPublished && hasValidStart && ageMs < bootMaxMs;
   const wedged = !isPublished && !booting;
-  return { pid: info.pid, startedAt, alive: true, published: isPublished, booting, wedged, recycled: false, stale: false, cmd: pi?.cmd ?? null, parent: pi?.ppid ?? null };
+  return { pid: info.pid, startedAt: hasValidStart ? startedAt : null, alive: true, published: isPublished, booting, wedged, recycled: false, stale: false, cmd: pi?.cmd ?? null, parent: pi?.ppid ?? null };
 }
 
 /**
