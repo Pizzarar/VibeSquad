@@ -65,17 +65,23 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
       try { process.kill(isWin ? child.pid : -child.pid, "SIGKILL"); } catch { /* already gone */ }
     };
     const waitGroupDead = async () => {
-      if (isWin || !child.pid) return;
+      if (isWin || !child.pid) return true;
       const deadline = Date.now() + 500;
       while (Date.now() < deadline) {
         try {
           process.kill(-child.pid, 0);
         } catch (err) {
-          if (err?.code === "ESRCH") return;
-          return;
+          if (err?.code === "ESRCH") return true;
+          return false;
         }
         killGroup();
         await new Promise((r) => setTimeout(r, 15));
+      }
+      try {
+        process.kill(-child.pid, 0);
+        return false;
+      } catch (err) {
+        return err?.code === "ESRCH";
       }
     };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
@@ -84,14 +90,16 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
       done = true;
       clearTimeout(timer);
       killGroup();
-      await waitGroupDead();
+      const groupDead = await waitGroupDead();
+      const finalCode = !groupDead && (code === 0 || code === null) ? 1 : code;
+      const extra = groupDead ? {} : { groupStillAlive: true };
       if (captureOutput) {
         await Promise.race([closed, new Promise((r) => setTimeout(r, 100))]);
         child.stdout?.destroy();
         child.stderr?.destroy();
-        ok({ code, signal, timedOut, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
+        ok({ code: finalCode, signal, timedOut, ...extra, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
       } else {
-        ok({ code, signal, timedOut });
+        ok({ code: finalCode, signal, timedOut, ...extra });
       }
     };
     child.once("error", () => { void finish(null, null); });

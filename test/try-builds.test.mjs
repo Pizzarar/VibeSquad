@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-
 import { buildReturnDigest } from "../server/return-digest.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
 import { fixedCards, listTryOptions, startTryBuild, stopTryBuild } from "../server/try-builds.mjs";
+import { buildGodotWeb } from "../server/try-godot.mjs";
 import { cancelActivePreviewBuild } from "../server/branch-preview.mjs";
 import { pinFile } from "../server/preview-read.mjs";
 import { ensureLocalToken, LOCAL_TOKEN_HEADER } from "../server/local-token.mjs";
@@ -392,4 +393,96 @@ test("listTryOptions search reaches past the newest 12 using literal substring m
   assert.equal(resp.status, 200);
   const json = await resp.json();
   assert.deepEqual(json.options.map(item => item.ref), ["ancient-lantern-fix"]);
+});
+
+test("stopTryBuild cancels a real bwrap Godot build without signaling parent pgrp or leaving scratch", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-bwrap-cancel-"));
+  const repoRoot = join(base, "repo");
+  const root = join(base, "scratch");
+  const home = join(base, "home");
+  const binDir = join(base, "bin");
+  const tplRoot = join(base, "templates");
+  const project = "bwrap-cancel-demo";
+  for (const dir of [repoRoot, root, home, binDir, join(tplRoot, "4.8.dev7")]) mkdirSync(dir, { recursive: true });
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(tplRoot, "4.8.dev7", "web_nothreads_release.zip"), "PK-fake-release");
+  writeFileSync(join(tplRoot, "4.8.dev7", "web_nothreads_debug.zip"), "PK-fake-debug");
+  const enginePath = join(binDir, "Godot_v4.8-dev7_linux.x86_64");
+  const readyFile = join(repoRoot, "marker");
+  // Stub engine writes a marker file inside the sandboxed checkout and sleeps (simulating long import/export).
+  // Also spawns a detached grandchild inside the bwrap PID namespace.
+  writeFileSync(enginePath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+if (process.argv.includes("--version")) { console.log("4.8.dev7.official"); process.exit(0); }
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+gc.unref();
+fs.writeFileSync("bwrap-started", String(process.pid));
+setInterval(() => {}, 1000);
+`);
+  chmodSync(enginePath, 0o755);
+
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "project.godot"), '[application]\nconfig/name="Demo"\nconfig/features=PackedStringArray("4.8")\n');
+  git(repoRoot, "add", "project.godot");
+  git(repoRoot, "commit", "-q", "-m", "feat: godot init");
+  git(repoRoot, "checkout", "-q", "-b", "slow-export");
+  git(repoRoot, "commit", "-q", "--allow-empty", "-m", "feat: slow export");
+
+  const scope = { project, repoRoot, home };
+  let bwrapSpawned = false;
+  const godotBuild = (cwd, ctx) => buildGodotWeb(cwd, ctx, {
+    engineDirs: [binDir],
+    templatesRoot: tplRoot,
+    timeoutMs: 30_000,
+  });
+
+  const started = await startTryBuild({ ...scope, root, ref: "slow-export", build: godotBuild });
+  assert.equal(started.state, "building");
+
+  // Wait until the stub engine inside bwrap creates bwrap-started in the scratch worktree.
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !bwrapSpawned) {
+    try {
+      const entries = readdirSync(root, { recursive: true });
+      if (entries.some(e => String(e).endsWith("bwrap-started"))) bwrapSpawned = true;
+    } catch {}
+    if (!bwrapSpawned) await new Promise(r => setTimeout(r, 40));
+  }
+  assert.equal(bwrapSpawned, true, "stub Godot engine should have started inside bwrap");
+  assert.equal(existsSync(readyFile), false);
+
+  const cancelRes = await stopTryBuild({ ...scope, root, ref: "slow-export" });
+  assert.equal(cancelRes.stopped, true);
+  assert.equal(cancelRes.cancelled, true);
+  // bwrap is NOT detached (shares parent pgrp), so findOwnedBuildGroups must NOT signal any group (never signal ourselves!).
+  assert.equal(cancelRes.killedGroups, 0, "must not signal non-detached bwrap/parent process group");
+  await started.done;
+
+  // Verify no preview record or half-made scratch build remains.
+  assert.equal(listPreviews(project, { home }).length, 0, "no preview record after cancelled bwrap build");
+  const leftoverWorktrees = existsSync(root)
+    ? readdirSync(root, { recursive: true }).filter(e => String(e).endsWith("bwrap-started"))
+    : [];
+  assert.deepEqual(leftoverWorktrees, [], "scratch worktree cleaned after cancelled bwrap build");
+
+  // Verify no bwrap/stub process holding this scratch path remains alive.
+  const survivors = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const cmd = readFileSync(`/proc/${name}/cmdline`, "utf8");
+      if (cmd.includes(root) && Number(name) !== process.pid) survivors.push(name);
+    } catch {}
+  }
+  assert.deepEqual(survivors, [], "no bwrap or Godot process should remain after cancel");
+
+  const afterCancel = (await listTryOptions(scope)).find(item => item.ref === "slow-export");
+  assert.equal(afterCancel.state, "ready", "GODOT_BUILD_CANCELLED leaves branch ready, not failed");
+  assert.equal(afterCancel.error, undefined);
 });

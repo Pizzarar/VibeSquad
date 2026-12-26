@@ -2,11 +2,18 @@
 // engines, writes a fresh single-threaded Web preset + gl_compatibility web renderer override in the preview's managed copy
 // only, imports, exports web release into the preview output folder, and precompresses large web assets (.wasm, .pck, .js).
 //
-// Security: Godot import runs branch scripts (@tool / EditorImportPlugin), so we reuse preview-safe.mjs (scrubbedEnv,
-// private HOME/XDG inside scratch, runGrouped process group, timeout, shell: false). We deliberately do NOT share a
-// per-project .godot/ import cache across branches because one branch's import scripts could poison another branch's cache.
-// Every write inside the managed copy refuses symlinks and uses O_CREAT|O_EXCL|O_NOFOLLOW temp files + atomic rename.
-// Raw Godot output is never forwarded to the UI or server logs.
+// Security: Godot import runs branch scripts (@tool / EditorImportPlugin), so every Godot import and export runs
+// inside bubblewrap (own PID/net/ipc/uts/cgroup/user namespaces, --unshare-all without --share-net, --die-with-parent,
+// --new-session, --cap-drop ALL, --clearenv). Only /usr, minimal system read-only paths (ld cache, fonts), the resolved
+// engine binary and web export templates are bound read-only; only the preview's own scratch checkout and private HOME
+// are writable, with fresh /tmp, /proc, /dev. Any worktree .git file or .git dir is masked so the host repo is never
+// exposed. Every bound path is resolved and checked against symlinks before binding. If bubblewrap is missing or fails
+// to start, the build is refused (never runs unboxed).
+//
+// We deliberately do NOT share a per-project .godot/ import cache across branches because one branch's import scripts
+// could poison another branch's cache. Every write inside the managed copy refuses symlinks and uses
+// O_CREAT|O_EXCL|O_NOFOLLOW temp files + atomic rename. Raw Godot output is never forwarded to the UI or server logs.
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
@@ -32,9 +39,21 @@ import { basename, dirname, extname, isAbsolute, join, normalize, posix, resolve
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
-import { PreviewError, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
+import { PreviewError } from "./preview-safe.mjs";
 
+const BWRAP_PATH = "/usr/bin/bwrap";
+const SANDBOX_WORK = "/work";
+const SANDBOX_HOME = "/work/.vs-home";
+const SANDBOX_ENGINE = "/opt/godot/engine";
+const SANDBOX_TPL_DIR = "/opt/godot/templates";
+const SANDBOX_TPL_RELEASE = `${SANDBOX_TPL_DIR}/web_nothreads_release.zip`;
+const SANDBOX_TPL_DEBUG = `${SANDBOX_TPL_DIR}/web_nothreads_debug.zip`;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+const CAPTURE_EDGE_BYTES = 64 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024; // 1 GB total raw output cap
+const DEFAULT_MAX_GZIP_FILE_BYTES = 128 * 1024 * 1024; // 128 MB per-file .gz cap
+const DEFAULT_MAX_GZIP_TOTAL_BYTES = 512 * 1024 * 1024; // 512 MB total .gz cap
+const DEFAULT_GZIP_CONCURRENCY = 2;
 const DEFAULT_OUTPUT_DIR = ".vs-godot-dist";
 const DEFAULT_PRESET_NAME = "Web";
 const PRESET_NAME_OK = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,60}$/;
@@ -63,6 +82,93 @@ function assertNotSymlink(target, label) {
   if (st.isSymbolicLink()) {
     throw new PreviewError("UNSAFE_SCRATCH", `${label} must not be a symlink.`);
   }
+}
+
+function assertNonSymlinkEntry(target, kind, label) {
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch {
+    throw new PreviewError("UNSAFE_SCRATCH", `${label} could not be verified.`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new PreviewError("UNSAFE_SCRATCH", `${label} must not be a symlink.`);
+  }
+  if (kind === "file" && !st.isFile()) {
+    throw new PreviewError("UNSAFE_SCRATCH", `${label} must be a regular file.`);
+  }
+  if (kind === "dir" && !st.isDirectory()) {
+    throw new PreviewError("UNSAFE_SCRATCH", `${label} must be a directory.`);
+  }
+  return realpathSync(target);
+}
+
+/** Format a timeout duration in plain words matching the actual limit used. */
+export function formatTimeoutMessage(timeoutMs) {
+  const ms = Math.max(1, Math.round(Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
+  if (ms >= 60_000 && ms % 60_000 === 0) {
+    const mins = ms / 60_000;
+    return `The build took longer than ${mins} ${mins === 1 ? "minute" : "minutes"} and was stopped.`;
+  }
+  if (ms >= 1000) {
+    const secs = Math.ceil(ms / 1000);
+    return `The build took longer than ${secs} ${secs === 1 ? "second" : "seconds"} and was stopped.`;
+  }
+  return `The build took longer than ${ms} ms and was stopped.`;
+}
+
+function formatByteLimit(bytes) {
+  if (bytes >= 1024 * 1024 * 1024) {
+    const gb = bytes / (1024 * 1024 * 1024);
+    return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    const kb = bytes / 1024;
+    return `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB`;
+  }
+  return `${bytes} bytes`;
+}
+
+/** Retain the first `edgeBytes` and last `edgeBytes` of a stream so both early and late script errors are visible. */
+export function createHeadTailCapture(edgeBytes = CAPTURE_EDGE_BYTES) {
+  const headChunks = [];
+  let headBytes = 0;
+  let tailBuf = Buffer.alloc(0);
+  let truncated = false;
+
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      let rest = buf;
+      if (headBytes < edgeBytes) {
+        const take = Math.min(edgeBytes - headBytes, rest.length);
+        headChunks.push(rest.subarray(0, take));
+        headBytes += take;
+        rest = rest.subarray(take);
+      }
+      if (rest.length > 0) {
+        truncated = true;
+        if (rest.length >= edgeBytes) {
+          tailBuf = Buffer.from(rest.subarray(rest.length - edgeBytes));
+        } else {
+          const combined = Buffer.concat([tailBuf, rest]);
+          tailBuf = combined.length > edgeBytes
+            ? Buffer.from(combined.subarray(combined.length - edgeBytes))
+            : combined;
+        }
+      }
+    },
+    toString() {
+      const head = Buffer.concat(headChunks).toString("utf8");
+      if (!truncated) return head;
+      return `${head}\n${tailBuf.toString("utf8")}`;
+    },
+  };
 }
 
 /**
@@ -461,9 +567,9 @@ export function extractBranchScriptErrorLocation(cwd, stderr, stdout = "") {
   return null;
 }
 
-function buildGodotEnv(cwd, baseEnv) {
-  const env = baseEnv ? { ...baseEnv } : scrubbedEnv(join(cwd, ".vs-home"));
-  const home = env.HOME || join(cwd, ".vs-home");
+function prepareGodotHome(cwd) {
+  assertNonSymlinkEntry(cwd, "dir", "preview directory");
+  const home = join(cwd, ".vs-home");
   assertNotSymlink(home, ".vs-home");
   const xdgData = join(home, ".local", "share");
   const xdgConfig = join(home, ".config");
@@ -471,48 +577,287 @@ function buildGodotEnv(cwd, baseEnv) {
   for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
     assertNotSymlink(d, basename(d));
     mkdirSync(d, { recursive: true });
+    assertNonSymlinkEntry(d, "dir", basename(d));
     if (!insideReal(cwd, d)) {
       throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes the preview directory.");
     }
   }
-  return {
-    ...env,
-    XDG_DATA_HOME: xdgData,
-    XDG_CONFIG_HOME: xdgConfig,
-    XDG_CACHE_HOME: xdgCache,
-  };
+  return realpathSync(home);
+}
+
+function buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
+  const args = [
+    "--unshare-all",
+    "--die-with-parent",
+    "--new-session",
+    "--cap-drop", "ALL",
+    "--clearenv",
+    "--proc", "/proc",
+    "--dev", "/dev",
+    "--tmpfs", "/tmp",
+  ];
+
+  // Minimal read-only host runtime paths (refuse symlinks on bound roots).
+  const usrReal = assertNonSymlinkEntry("/usr", "dir", "/usr");
+  args.push("--ro-bind", usrReal, "/usr");
+  for (const [link, target] of [
+    ["/bin", "usr/bin"],
+    ["/sbin", "usr/sbin"],
+    ["/lib", "usr/lib"],
+    ["/lib64", "usr/lib64"],
+  ]) {
+    if (existsSync(join(usrReal, target.slice(4)))) {
+      args.push("--symlink", target, link);
+    }
+  }
+  for (const [sysPath, kind] of [
+    ["/etc/ld.so.cache", "file"],
+    ["/etc/fonts", "dir"],
+  ]) {
+    let st = null;
+    try { st = lstatSync(sysPath); } catch { continue; }
+    if (st.isSymbolicLink()) {
+      throw new PreviewError("UNSAFE_SCRATCH", `${sysPath} must not be a symlink.`);
+    }
+    if ((kind === "file" && st.isFile()) || (kind === "dir" && st.isDirectory())) {
+      args.push("--ro-bind", realpathSync(sysPath), sysPath);
+    }
+  }
+
+  // Engine binary and single-threaded web export templates at fixed read-only paths.
+  args.push(
+    "--dir", "/opt/godot",
+    "--dir", SANDBOX_TPL_DIR,
+    "--ro-bind", engineReal, SANDBOX_ENGINE,
+    "--ro-bind", releaseTplReal, SANDBOX_TPL_RELEASE,
+    "--ro-bind", debugTplReal, SANDBOX_TPL_DEBUG,
+  );
+
+  // Only this build's own scratch checkout (including .vs-home) is writable.
+  args.push("--bind", cwdReal, SANDBOX_WORK);
+
+  // Hide .git completely so neither git history/hooks nor a worktree pointer to the host repo is exposed.
+  let maskGitFile = false;
+  const gitEntry = join(cwdReal, ".git");
+  let gitStat = null;
+  try { gitStat = lstatSync(gitEntry); } catch { /* no .git */ }
+  if (gitStat) {
+    if (gitStat.isSymbolicLink()) {
+      throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
+    }
+    if (gitStat.isDirectory()) {
+      args.push("--tmpfs", `${SANDBOX_WORK}/.git`);
+    } else if (gitStat.isFile()) {
+      args.push("--ro-bind-data", "3", `${SANDBOX_WORK}/.git`);
+      maskGitFile = true;
+    }
+  }
+
+  args.push(
+    "--chdir", SANDBOX_WORK,
+    "--setenv", "PATH", "/usr/bin:/bin",
+    "--setenv", "HOME", SANDBOX_HOME,
+    "--setenv", "TMPDIR", "/tmp",
+    "--setenv", "TEMP", "/tmp",
+    "--setenv", "TMP", "/tmp",
+    "--setenv", "XDG_DATA_HOME", `${SANDBOX_HOME}/.local/share`,
+    "--setenv", "XDG_CONFIG_HOME", `${SANDBOX_HOME}/.config`,
+    "--setenv", "XDG_CACHE_HOME", `${SANDBOX_HOME}/.cache`,
+    "--setenv", "CI", "1",
+    "--setenv", "LANG", "C.UTF-8",
+    "--",
+    SANDBOX_ENGINE,
+    ...commandArgs,
+  );
+
+  return { args, maskGitFile };
+}
+
+function assertBwrapAvailable(bwrapPath) {
+  if (process.platform !== "linux") {
+    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) is not available on this computer.");
+  }
+  try {
+    const st = statSync(bwrapPath);
+    if (!st.isFile()) throw new Error("not a file");
+    accessSync(bwrapPath, FS.X_OK);
+  } catch {
+    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) is not available on this computer.");
+  }
 }
 
 /**
- * Precompress `.wasm`, `.pck`, `.js` assets inside `outDir` safely (no symlink follow on read or write).
- * Removes any pre-existing `.gz` first, writes to a fresh O_CREAT|O_EXCL|O_NOFOLLOW temp file inside the
- * realpath-verified output directory, renames over `<file>.gz`, and returns a manifest of sizes + sha256 hashes.
+ * Run a single Godot command inside bubblewrap. Because bwrap creates a new PID namespace (--unshare-all) and runs with
+ * --die-with-parent, killing bwrap or having it exit kills every descendant (including detached/setsid processes).
+ * We always wait for bwrap itself to exit/close before returning. Never falls back to running unboxed.
  */
-async function precompressWebAssets(outDir, cwd) {
+function runGodotInBwrap({
+  bwrapPath = BWRAP_PATH,
+  cwdReal,
+  engineReal,
+  releaseTplReal,
+  debugTplReal,
+  commandArgs,
+  timeoutMs,
+  signal,
+  captureEdgeBytes = CAPTURE_EDGE_BYTES,
+}) {
+  assertBwrapAvailable(bwrapPath);
+  const { args, maskGitFile } = buildBwrapArgs({ cwdReal, engineReal, releaseTplReal, debugTplReal, commandArgs });
+
+  return new Promise((resolveRun) => {
+    if (signal?.aborted) {
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: true, bwrapFailed: false, stdout: "", stderr: "" });
+    }
+    const stdio = maskGitFile ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
+    let child;
+    try {
+      child = spawn(bwrapPath, args, {
+        cwd: cwdReal,
+        env: {},
+        stdio,
+        shell: false,
+      });
+    } catch {
+      return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, bwrapFailed: true, stdout: "", stderr: "" });
+    }
+    if (maskGitFile && child.stdio?.[3]) {
+      child.stdio[3].on("error", () => {});
+      try { child.stdio[3].end(); } catch {}
+    }
+
+    const outCap = createHeadTailCapture(captureEdgeBytes);
+    const errCap = createHeadTailCapture(captureEdgeBytes);
+    child.stdout?.on("data", (chunk) => outCap.push(chunk));
+    child.stderr?.on("data", (chunk) => errCap.push(chunk));
+
+    let timedOut = false;
+    let cancelled = false;
+    let spawnError = false;
+    let done = false;
+
+    const killBwrap = () => {
+      if (!child.pid) return;
+      try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ }
+    };
+
+    const closed = new Promise((r) => child.once("close", r));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killBwrap();
+    }, timeoutMs);
+    const onAbort = () => {
+      cancelled = true;
+      killBwrap();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const finish = async (code, exitSignal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      // Wait for bwrap itself to exit and close stdio before any post-build check.
+      await closed;
+      const stdout = outCap.toString();
+      const stderr = errCap.toString();
+      const bwrapFailed = spawnError || (code !== 0 && !timedOut && !cancelled && /^bwrap:\s/m.test(stderr));
+      resolveRun({ code, signal: exitSignal, timedOut, cancelled, bwrapFailed, stdout, stderr });
+    };
+
+    child.once("error", () => {
+      spawnError = true;
+      void finish(null, null);
+    });
+    child.once("exit", (code, exitSignal) => {
+      void finish(code, exitSignal);
+    });
+  });
+}
+
+function sumDirectoryBytes(rootDir) {
+  let total = 0;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      let st;
+      try { st = lstatSync(full); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        stack.push(full);
+      } else if (st.isFile()) {
+        total += st.size;
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Precompress `.wasm`, `.pck`, `.js` assets inside `outDir` safely (no symlink follow on read or write),
+ * enforcing per-file and total size caps and running at most `concurrency` (default 2) files at a time.
+ * Over-cap files have any pre-existing `.gz` removed and are skipped so they are served plain.
+ * Refuses the build if the total raw output directory exceeds `maxOutputBytes` (default 1 GB).
+ */
+async function precompressWebAssets(outDir, cwd, {
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+  maxGzipFileBytes = DEFAULT_MAX_GZIP_FILE_BYTES,
+  maxGzipTotalBytes = DEFAULT_MAX_GZIP_TOTAL_BYTES,
+  concurrency = DEFAULT_GZIP_CONCURRENCY,
+} = {}) {
   const cwdReal = realpathSync(cwd);
   const outDirReal = realpathSync(outDir);
   if (outDirReal !== cwdReal && !outDirReal.startsWith(cwdReal + sep)) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
-  const entries = readdirSync(outDirReal, { withFileTypes: true });
-  const targets = entries.filter((e) => e.isFile() && [".wasm", ".pck", ".js"].includes(extname(e.name).toLowerCase()));
-  const manifest = {};
+  const totalRawOutput = sumDirectoryBytes(outDirReal);
+  if (totalRawOutput > maxOutputBytes) {
+    throw new PreviewError(
+      "GODOT_OUTPUT_TOO_LARGE",
+      `The built game is larger than the ${formatByteLimit(maxOutputBytes)} preview limit.`,
+    );
+  }
 
-  await Promise.all(targets.map(async (entry) => {
+  const entries = readdirSync(outDirReal, { withFileTypes: true });
+  const targets = entries
+    .filter((e) => e.isFile() && [".wasm", ".pck", ".js"].includes(extname(e.name).toLowerCase()))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const manifest = {};
+  let totalRawCompressed = 0;
+  let totalGzBytes = 0;
+  let nextIdx = 0;
+  const workers = Math.max(1, Math.min(2, Math.trunc(concurrency) || DEFAULT_GZIP_CONCURRENCY));
+
+  const removeExistingGz = (name) => {
+    const dst = join(outDirReal, `${name}.gz`);
+    let dstStat = null;
+    try { dstStat = lstatSync(dst); } catch { return null; }
+    if (dstStat.isDirectory()) {
+      throw new PreviewError("UNSAFE_SCRATCH", `${name}.gz is a directory.`);
+    }
+    unlinkSync(dst);
+    return dst;
+  };
+
+  const compressOne = async (entry) => {
     const src = join(outDirReal, entry.name);
-    const srcStat = lstatSync(src);
+    let srcStat;
+    try { srcStat = lstatSync(src); } catch { return; }
     if (!srcStat.isFile() || srcStat.isSymbolicLink()) return;
 
     const dst = join(outDirReal, `${entry.name}.gz`);
-    let dstStat = null;
-    try { dstStat = lstatSync(dst); } catch { /* absent */ }
-    if (dstStat) {
-      if (dstStat.isDirectory()) {
-        throw new PreviewError("UNSAFE_SCRATCH", `${entry.name}.gz is a directory.`);
-      }
-      unlinkSync(dst);
+    removeExistingGz(entry.name);
+
+    // Reserve raw input budget up front (single-threaded JS before any await).
+    if (srcStat.size > maxGzipFileBytes || totalRawCompressed + srcStat.size > maxGzipTotalBytes) {
+      return;
     }
+    totalRawCompressed += srcStat.size;
 
     const level = extname(entry.name).toLowerCase() === ".pck" ? 1 : 6;
     const tmpPath = join(outDirReal, `.vs-gz-${randomBytes(8).toString("hex")}.tmp`);
@@ -521,6 +866,7 @@ async function precompressWebAssets(outDir, cwd) {
     try {
       dstFd = openSync(tmpPath, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0), 0o644);
     } catch (err) {
+      totalRawCompressed = Math.max(0, totalRawCompressed - srcStat.size);
       try { closeSync(srcFd); } catch {}
       throw err;
     }
@@ -529,9 +875,14 @@ async function precompressWebAssets(outDir, cwd) {
     const gzHash = createHash("sha256");
     let srcSize = 0;
     let gzSize = 0;
+    let overCap = false;
     const hashSrc = new Transform({
       transform(chunk, _enc, cb) {
         srcSize += chunk.length;
+        if (srcSize > maxGzipFileBytes) {
+          overCap = true;
+          return cb(new Error("GZIP_FILE_CAP"));
+        }
         srcHash.update(chunk);
         cb(null, chunk);
       },
@@ -539,6 +890,10 @@ async function precompressWebAssets(outDir, cwd) {
     const hashGz = new Transform({
       transform(chunk, _enc, cb) {
         gzSize += chunk.length;
+        if (gzSize > maxGzipFileBytes || totalGzBytes + gzSize > maxGzipTotalBytes) {
+          overCap = true;
+          return cb(new Error("GZIP_CAP"));
+        }
         gzHash.update(chunk);
         cb(null, chunk);
       },
@@ -552,6 +907,11 @@ async function precompressWebAssets(outDir, cwd) {
         hashGz,
         createWriteStream("", { fd: dstFd, autoClose: true }),
       );
+      if (totalGzBytes + gzSize > maxGzipTotalBytes) {
+        overCap = true;
+        throw new Error("GZIP_TOTAL_CAP");
+      }
+      totalGzBytes += gzSize;
       renameSync(tmpPath, dst);
       manifest[`/${entry.name}`] = {
         srcSize,
@@ -561,7 +921,16 @@ async function precompressWebAssets(outDir, cwd) {
       };
     } catch (err) {
       rmSync(tmpPath, { force: true });
+      totalRawCompressed = Math.max(0, totalRawCompressed - srcStat.size);
+      if (overCap) return;
       throw err;
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(workers, targets.length) }, async () => {
+    while (nextIdx < targets.length) {
+      const entry = targets[nextIdx++];
+      await compressOne(entry);
     }
   }));
 
@@ -597,9 +966,13 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   const engine = pickGodotEngine(requiredMinor, engines);
   const templates = opts.templates ?? findWebTemplates(engine.templateVersion, { templatesRoot: opts.templatesRoot, homeDir: opts.homeDir });
 
+  const engineReal = assertNonSymlinkEntry(engine.path, "file", "Godot engine binary");
+  const releaseTplReal = assertNonSymlinkEntry(templates.release, "file", "Godot release export template");
+  const debugTplReal = assertNonSymlinkEntry(templates.debug, "file", "Godot debug export template");
+
   // Validate and prepare the output directory inside cwd before running Godot (reject any symlink component).
+  const cwdReal = assertNonSymlinkEntry(cwd, "dir", "preview directory");
   const outDir = resolve(cwd, normOut);
-  const cwdReal = realpathSync(cwd);
   if (outDir !== cwdReal && !outDir.startsWith(cwdReal + sep)) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
@@ -613,13 +986,16 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
+  // Validate private HOME inside cwd before writing anything or binding into the sandbox (refuses committed .vs-home symlink).
+  prepareGodotHome(cwd);
+
   const exportHtmlRel = posix.join(normOut.replace(/\\/g, "/"), "index.html");
   const existingPresets = existsSync(presetsFile) ? readFileSync(presetsFile, "utf8") : "";
   const updatedPresets = upsertWebExportPreset(existingPresets, {
     presetName,
     exportPath: exportHtmlRel,
-    releaseTemplate: templates.release,
-    debugTemplate: templates.debug,
+    releaseTemplate: SANDBOX_TPL_RELEASE,
+    debugTemplate: SANDBOX_TPL_DEBUG,
   });
 
   // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
@@ -627,16 +1003,34 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
 
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
+  const timeoutMsg = formatTimeoutMessage(timeoutMs);
   const deadline = Date.now() + timeoutMs;
-  const env = buildGodotEnv(cwd, ctx?.env);
+  const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
+  const signal = opts.signal ?? ctx?.signal;
+  const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
+    ? opts.captureEdgeBytes
+    : CAPTURE_EDGE_BYTES;
 
-  // Step 1: headless import (isolated .godot/ in this managed worktree; never shared across branches).
-  const importRes = await runGrouped(
-    [engine.path, "--headless", "--path", ".", "--import"],
-    { cwd, env, timeoutMs: Math.max(1000, deadline - Date.now()), captureOutput: true },
-  );
+  // Step 1: headless import inside bubblewrap (isolated .godot/ in this managed worktree; never shared across branches).
+  const importRes = await runGodotInBwrap({
+    bwrapPath,
+    cwdReal,
+    engineReal,
+    releaseTplReal,
+    debugTplReal,
+    commandArgs: ["--headless", "--path", ".", "--import"],
+    timeoutMs: Math.max(1, deadline - Date.now()),
+    signal,
+    captureEdgeBytes,
+  });
+  if (importRes.cancelled) {
+    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+  }
   if (importRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+  }
+  if (importRes.bwrapFailed) {
+    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
   }
   if (importRes.code !== 0) {
     const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
@@ -650,16 +1044,29 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
 
   const remaining = deadline - Date.now();
   if (remaining <= 0) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
   }
 
-  // Step 2: headless single-threaded web release export.
-  const exportRes = await runGrouped(
-    [engine.path, "--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
-    { cwd, env, timeoutMs: remaining, captureOutput: true },
-  );
+  // Step 2: headless single-threaded web release export inside bubblewrap.
+  const exportRes = await runGodotInBwrap({
+    bwrapPath,
+    cwdReal,
+    engineReal,
+    releaseTplReal,
+    debugTplReal,
+    commandArgs: ["--headless", "--path", ".", "--export-release", presetName, exportHtmlRel],
+    timeoutMs: remaining,
+    signal,
+    captureEdgeBytes,
+  });
+  if (exportRes.cancelled) {
+    throw new PreviewError("GODOT_BUILD_CANCELLED", "The build was stopped.");
+  }
   if (exportRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", timeoutMsg);
+  }
+  if (exportRes.bwrapFailed) {
+    throw new PreviewError("GODOT_SANDBOX_UNAVAILABLE", "The build sandbox (bubblewrap) could not start.");
   }
   if (exportRes.code !== 0) {
     const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
@@ -683,6 +1090,13 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output escaped the preview directory or produced no index.html.");
   }
 
-  const gzManifest = opts.precompress !== false ? await precompressWebAssets(outDir, cwd) : {};
+  const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes >= 0 ? opts.maxOutputBytes : DEFAULT_MAX_OUTPUT_BYTES;
+  const maxGzipFileBytes = Number.isFinite(opts.maxGzipFileBytes) && opts.maxGzipFileBytes >= 0 ? opts.maxGzipFileBytes : DEFAULT_MAX_GZIP_FILE_BYTES;
+  const maxGzipTotalBytes = Number.isFinite(opts.maxGzipTotalBytes) && opts.maxGzipTotalBytes >= 0 ? opts.maxGzipTotalBytes : DEFAULT_MAX_GZIP_TOTAL_BYTES;
+  const gzipConcurrency = Number.isInteger(opts.gzipConcurrency) && opts.gzipConcurrency > 0 ? opts.gzipConcurrency : DEFAULT_GZIP_CONCURRENCY;
+
+  const gzManifest = opts.precompress !== false
+    ? await precompressWebAssets(outDir, cwd, { maxOutputBytes, maxGzipFileBytes, maxGzipTotalBytes, concurrency: gzipConcurrency })
+    : {};
   return { distDir: normOut, gzManifest, isGodot: true };
 }
