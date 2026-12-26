@@ -7991,16 +7991,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           log(`inline digest skipped for ${workerId}${tid ? ` turn ${tid}` : ""}: ${reason}`);
           return;
         }
-        if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
+        if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
         const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
         if (verdict) {
+          const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
           await queueReviewMediumsCard({
             teamId,
             lane,
             workerId,
             workerLabels: labels,
             verdict,
-            workerText: parts?.final ? parts.final : last,
+            workerText: finalHasMedium ? parts!.final : last,
           });
         }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
@@ -9720,7 +9721,13 @@ ${detail}` : text, refs: [d.setId] };
             body += b.text;
             wakeFinals.push({ worker: b.worker, hash: b.hash });
           }
-          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${last.text}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
+          const wakeLines = last.text.split(/\r?\n/);
+          const wakeHead = wakeLines[0] ?? last.text;
+          const findingLineCount = wakeLines.slice(1).filter((l) => l.trim() && !/^\(\.{3}\s/.test(l.trim())).length;
+          const findingHint = findingLineCount > 0
+            ? ` (${findingLineCount} finding${findingLineCount === 1 ? "" : "s"} in log)`
+            : "";
+          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${wakeHead}${findingHint}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
         }
         // idea-419: the whole wake is redacted at the send: the relayed [done]/log line (last.text) is raw worker text too.
         const text = (await redactReportText(parts.join("\n\n"), [liveLead.cwd])) || REDACTION_WITHHELD;
