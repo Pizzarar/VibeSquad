@@ -39,6 +39,7 @@ import { basename, dirname, extname, isAbsolute, join, normalize, posix, resolve
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
+import { gitExecOffLoop } from "./git-spawn.mjs";
 import { PreviewError } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
@@ -206,6 +207,55 @@ function safeWriteFileInRoot(rootDir, targetPath, content) {
     rmSync(tmpPath, { force: true });
     throw err;
   }
+}
+
+export const GODOT_MAINLINES = Object.freeze([
+  "refs/heads/master",
+  "refs/heads/main",
+  "refs/remotes/origin/master",
+  "refs/remotes/origin/main",
+]);
+
+/**
+ * Inspect `project.godot` in the git tree of `ref` (branch name or commit SHA), reading git objects only (never the checkout).
+ * Returns `{ isGodot, kind }` where `kind` is `"file"` (regular blob 100644/100755), `"missing"`, `"symlink"` (120000),
+ * `"dir"` (040000), or `"other"` (e.g. gitlink 160000).
+ */
+export async function inspectGodotRef(repoRoot, ref) {
+  if (!repoRoot || typeof ref !== "string" || !ref.trim() || ref.startsWith("-")) {
+    throw new PreviewError("BAD_REF", `invalid ref: ${JSON.stringify(ref)}`);
+  }
+  const res = await gitExecOffLoop(repoRoot, ["ls-tree", "-z", ref, "--", "project.godot"], 10_000, { maxBuffer: 64 * 1024 });
+  if (!res.ok) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not read project.godot from git history.");
+  }
+  const entries = res.out.split("\0").filter(Boolean);
+  if (!entries.length) return { isGodot: false, kind: "missing" };
+  const [meta, path] = entries[0].split("\t");
+  if (path !== "project.godot") return { isGodot: false, kind: "missing" };
+  const [mode, type] = (meta ?? "").trim().split(/\s+/);
+  if (type === "blob" && (mode === "100644" || mode === "100755")) {
+    return { isGodot: true, kind: "file" };
+  }
+  if (mode === "120000") return { isGodot: false, kind: "symlink" };
+  if (type === "tree" || mode === "040000") return { isGodot: false, kind: "dir" };
+  return { isGodot: false, kind: "other" };
+}
+
+/** True when the repository's newest mainline ref has a regular `project.godot` file in its git tree. */
+export async function isGodotMainline(repoRoot) {
+  const res = await gitExecOffLoop(
+    repoRoot,
+    ["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", ...GODOT_MAINLINES],
+    10_000,
+    { maxBuffer: 64 * 1024 },
+  );
+  if (!res.ok) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not read the project's mainline from git history.");
+  }
+  const baseSha = res.out.split("\n").map((s) => s.trim()).find(Boolean);
+  if (!baseSha) return false;
+  return (await inspectGodotRef(repoRoot, baseSha)).isGodot;
 }
 
 /** True when `dir` contains a regular (non-symlink) `project.godot` inside `dir`. */

@@ -1,12 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { listPreviews, plainSubject, stopPreview } from "../server/branch-preview.mjs";
+import { listPreviews, plainSubject, startPreview, stopPreview } from "../server/branch-preview.mjs";
 import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-hits.mjs";
 import { buildReturnDigest } from "../server/return-digest.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
@@ -207,4 +207,98 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     assert.doesNotMatch(w, /LEAKED_HOST_SECRET_999/, "server log must never leak raw error message");
     assert.doesNotMatch(w, /raw secret/, "server log must never leak raw error message");
   }
+});
+
+test("H1: Godot mainline never falls through to vite on missing/symlink/dir project.godot, and non-regular project.godot is refused on any mainline", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-h1-"));
+  const repoRoot = join(base, "repo");
+  const webRoot = join(base, "web-repo");
+  const badMainRoot = join(base, "bad-main-repo");
+  const root = join(base, "scratch");
+  const home = join(base, "home");
+  const marker = join(base, "vite-ran");
+  for (const dir of [repoRoot, webRoot, badMainRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const project of ["h1-godot", "h1-web", "h1-bad"]) {
+      for (const preview of listPreviews(project, { home })) {
+        await stopPreview({ project, ref: preview.ref, root, home }).catch(() => {});
+      }
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const plantVite = (dir, writeDist = false) => {
+    mkdirSync(join(dir, "node_modules", "vite", "bin"), { recursive: true });
+    writeFileSync(
+      join(dir, "node_modules", "vite", "bin", "vite.js"),
+      `const fs = require("node:fs");\nfs.writeFileSync(${JSON.stringify(marker)}, "ran");\n${writeDist ? 'fs.mkdirSync("dist", { recursive: true }); fs.writeFileSync("dist/index.html", "<!doctype html><h1>web</h1>");' : ""}\n`,
+    );
+  };
+
+  // Godot mainline repo: branch deletes project.godot and adds vite.js
+  git(repoRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(repoRoot, "project.godot"), '[application]\nconfig/name="Sample"\nconfig/features=PackedStringArray("4.8")\n');
+  git(repoRoot, "add", "project.godot");
+  git(repoRoot, "commit", "-q", "-m", "feat: godot main");
+  git(repoRoot, "checkout", "-q", "-b", "no-project");
+  git(repoRoot, "rm", "-q", "project.godot");
+  writeFileSync(join(repoRoot, "vite.config.js"), "export default {};\n");
+  plantVite(repoRoot);
+  git(repoRoot, "add", "-f", "vite.config.js", "node_modules/vite/bin/vite.js");
+  git(repoRoot, "commit", "-q", "-m", "chore: replace with vite");
+
+  await assert.rejects(
+    startPreview({ project: "h1-godot", ref: "no-project", repoRoot, root, home }),
+    { code: "GODOT_PROJECT_MISSING" },
+  );
+  assert.equal(existsSync(marker), false, "vite must never run on a Godot mainline branch missing project.godot");
+
+  // Plain failure sentence via startTryBuild
+  t.mock.method(console, "warn", () => {});
+  await (await startTryBuild({ project: "h1-godot", ref: "no-project", repoRoot, root, home })).done;
+  const missingRow = (await listTryOptions({ project: "h1-godot", repoRoot, home })).find(item => item.ref === "no-project");
+  assert.deepEqual([missingRow.state, missingRow.error], ["failed", "This branch is missing project.godot."]);
+
+  // Web mainline repo: branches with symlink or directory project.godot are refused; ordinary branch runs vite
+  git(webRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(webRoot, "vite.config.js"), "export default {};\n");
+  plantVite(webRoot, true);
+  git(webRoot, "add", "-f", "vite.config.js", "node_modules/vite/bin/vite.js");
+  git(webRoot, "commit", "-q", "-m", "feat: web main");
+
+  git(webRoot, "checkout", "-q", "-b", "sym-godot");
+  symlinkSync("vite.config.js", join(webRoot, "project.godot"));
+  git(webRoot, "add", "project.godot");
+  git(webRoot, "commit", "-q", "-m", "chore: symlink project.godot");
+
+  git(webRoot, "checkout", "-q", "main");
+  git(webRoot, "checkout", "-q", "-b", "dir-godot");
+  mkdirSync(join(webRoot, "project.godot"));
+  writeFileSync(join(webRoot, "project.godot", "x"), "1");
+  git(webRoot, "add", "project.godot/x");
+  git(webRoot, "commit", "-q", "-m", "chore: dir project.godot");
+
+  await assert.rejects(
+    startPreview({ project: "h1-web", ref: "sym-godot", repoRoot: webRoot, root, home }),
+    { code: "GODOT_PROJECT_INVALID" },
+  );
+  await assert.rejects(
+    startPreview({ project: "h1-web", ref: "dir-godot", repoRoot: webRoot, root, home }),
+    { code: "GODOT_PROJECT_INVALID" },
+  );
+  assert.equal(existsSync(marker), false, "vite must never run when project.godot is a symlink or directory");
+
+  // Ordinary web project keeps working with vite
+  const ok = await startPreview({ project: "h1-web", ref: "main", repoRoot: webRoot, root, home });
+  assert.equal(existsSync(marker), true, "ordinary web project still runs vite");
+  await stopPreview({ project: "h1-web", ref: "main", repoRoot: webRoot, root, home });
+  assert.ok(ok.url);
+
+  // Mainline with symlink project.godot is NOT offered by listTryOptions
+  git(badMainRoot, "init", "-q", "-b", "main");
+  symlinkSync("/etc/hosts", join(badMainRoot, "project.godot"));
+  git(badMainRoot, "add", "project.godot");
+  git(badMainRoot, "commit", "-q", "-m", "chore: symlink mainline");
+  assert.deepEqual(await listTryOptions({ project: "h1-bad", repoRoot: badMainRoot, home }), []);
 });
