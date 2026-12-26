@@ -273,6 +273,15 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-m
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-mock-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .try-mock-danger {
+  color: var(--hot-pink);
+  font-weight: 700;
+}
 
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tools {
   flex: 0 0 60px;

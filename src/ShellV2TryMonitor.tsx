@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { DiagnosticsModal } from "./DiagnosticsModal";
 import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
 import { getTeams, isHubLane, useTeams } from "./teams";
@@ -15,6 +15,7 @@ import {
   selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
+import { createIndexedDbTrySaveStore, createTrySaveHandler } from "./trySaveVault";
 import "./shellV2TryMonitor.css";
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
@@ -629,7 +630,17 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const [here, setHere] = useState<TryPlace | null>(null);
   const [sent, setSent] = useState<{ to: TryPlace | null; visit: number }>({ to: null, visit: 0 });
   const [putOff, setPutOff] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resettingSave, setResettingSave] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
+  const compareFrame = useRef<HTMLIFrameElement>(null);
+  const saveStore = useMemo(() => createIndexedDbTrySaveStore(), []);
+  const saveHandler = useMemo(() => createTrySaveHandler({
+    projectId,
+    store: saveStore,
+    getMainWindow: () => frame.current?.contentWindow,
+    getCompareWindow: () => compareFrame.current?.contentWindow,
+  }), [projectId, saveStore]);
   const { element: screen, setElement: setScreen, size } = useElementSize();
   const page = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLButtonElement>(null);
@@ -652,13 +663,17 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   useEffect(() => {
     // The frame has no origin of its own, so the window it came from is the only thing to check.
     const listen = (event: MessageEvent) => {
+      if (event.data?.vsTrySave === 1) {
+        void saveHandler.handleMessage(event);
+        return;
+      }
       if (!frame.current || event.source !== frame.current.contentWindow || event.data?.vsTry !== 1) return;
       const next = readTryPlace(event.data);
       if (next) setHere(next);
     };
     window.addEventListener("message", listen);
     return () => window.removeEventListener("message", listen);
-  }, []);
+  }, [saveHandler]);
   const talks = here !== null;
   useEffect(() => { if (talks) tell({ freeze: holding }); }, [talks, holding]);
   const wasDrafting = useRef(false);
@@ -720,6 +735,21 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     setTool("play");
     setShownCard(null);
     setFeedback(null);
+  }
+  async function resetSave() {
+    if (resettingSave) return;
+    setResettingSave(true);
+    setConfirmReset(false);
+    try {
+      await saveStore.delete(projectId.toLowerCase());
+      saveHandler.resetRateLimit();
+      restart(null);
+      if (mounted.current) setFeedback({ text: "Save reset for this project." });
+    } catch {
+      if (mounted.current) setFeedback({ text: "Could not reset the save. Try again.", failed: true });
+    } finally {
+      if (mounted.current) setResettingSave(false);
+    }
   }
   function switchTo(next: TryBuildEntry) {
     if (locked) return;
@@ -899,6 +929,17 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       {(options.length > 0 || branchSearch.trim().length > 0) && <button type="button" className="mock-t" aria-expanded={picking} disabled={locked} title={lockTitle}
         onClick={() => { setTool("play"); setPicking(value => !value); }}>More to try</button>}
       <button type="button" className="mock-t" disabled={locked || rebuilding} title={rebuilding ? "Wait for the newer build" : lockTitle} onClick={() => restart()}>Restart</button>
+      {confirmReset ? (
+        <span className="try-mock-confirm" role="group" aria-label="Confirm reset save">
+          <button type="button" className="mock-t try-mock-danger" disabled={resettingSave} onClick={() => void resetSave()}>
+            {resettingSave ? "Resetting…" : "Confirm reset"}
+          </button>
+          <button type="button" className="mock-t" disabled={resettingSave} onClick={() => setConfirmReset(false)}>Cancel</button>
+        </span>
+      ) : (
+        <button type="button" className="mock-t" disabled={locked || resettingSave} title="Clear saved progress for this project and reload"
+          onClick={() => setConfirmReset(true)}>Reset save</button>
+      )}
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
       {option?.state === "running" && <button type="button" className="mock-t" disabled={locked || stopping === option.ref}
@@ -978,7 +1019,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               {compare && previous && <span className="try-mock-side">This build</span>}
             </div>
             {compare && previous && <div className="try-mock-screen" data-last="" data-phone={phone || undefined}>
-              {previousTarget.href && <iframe src={previousTarget.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />}
+              {previousTarget.href && <iframe ref={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />}
               <span className="try-mock-side">Last build</span>
             </div>}
             {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
