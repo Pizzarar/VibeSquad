@@ -1012,10 +1012,14 @@ test("M4: the codex seat runs only on the CLI version the proof records (stub bi
   assert.equal(seat.reason, "unavailable: codex-cli 0.178.0 is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (docs/conf-2700-probe/codex-tools-off.txt)");
   const direct = await council.runGuestSeat({ provider: "codex", model: "gpt-6.2-sol" }, { capOpts: bumped, spawnImpl: fakeSpawn, prompt: "x" });
   assert.deepEqual({ ok: direct.ok, dispatched: direct.dispatched, error: direct.error }, { ok: false, dispatched: false, error: seat.reason });
-  // No binary on PATH, a failing binary, or the real-binary default under a test runner: unverified, never available.
+  // No binary on PATH is distinct ("is not installed") so the client won't retry it as transient; a failing binary or
+  // the real-binary default under a test runner stays unreadable.
   const failing = tmp("vs-codex-fail-");
   writeFileSync(path.join(failing, "codex"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
-  for (const opts of [{ ...base, guestCliEnv: { PATH: tmp("vs-codex-none-") } }, { ...base, guestCliEnv: { PATH: failing } }, base, { ...base, guestCliVersion: () => null }]) {
+  const missingSeat = await codexSeat({ ...base, guestCliEnv: { PATH: tmp("vs-codex-none-") } });
+  assert.equal(missingSeat.available, false);
+  assert.match(missingSeat.reason, /^unavailable: `codex` is not installed/);
+  for (const opts of [{ ...base, guestCliEnv: { PATH: failing } }, base, { ...base, guestCliVersion: () => null }]) {
     const s = await codexSeat(opts);
     assert.equal(s.available, false);
     assert.match(s.reason, /^unavailable: could not read `codex --version`/);

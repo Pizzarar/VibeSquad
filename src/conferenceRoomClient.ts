@@ -22,6 +22,8 @@ export type Reply = {
   status: "ok" | "timeout" | "error";
   text: string;
   error?: string;
+  timeoutMs?: number;
+  quotaExhausted?: boolean;
   usage: Usage;
   images?: ReplyImages;
 };

@@ -17,6 +17,7 @@ export type CouncilAsk = {
   status: "ok" | "timeout" | "error";
   text: string;
   error?: string;
+  quotaExhausted?: boolean;
   ms?: number;
   ts: string;
 };

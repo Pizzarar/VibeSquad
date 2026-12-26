@@ -41,14 +41,16 @@ test("transient app version check failure auto-retries (bounded) and recovers wi
   const UNREADABLE = { available: false, reason: "unavailable: could not read `codex --version` (the tools-off proof covers codex-cli 0.177.3)" };
   const CHANGED = { available: false, reason: "unavailable: `codex` changed while its version was read; retry" };
   const BAD_VER = { available: false, reason: "unavailable: codex-cli 0.178.0 is not the tools-off-probed version (codex-cli 0.177.3)" };
+  const MISSING = { available: false, reason: "unavailable: `codex` is not installed (the tools-off proof covers codex-cli 0.177.3)" };
   const CAPPED = { available: false, reason: "capped" };
   assert.equal(isTransientSeatCheckFailure(UNREADABLE), true);
   assert.equal(isTransientSeatCheckFailure(CHANGED), true);
   assert.equal(isTransientSeatCheckFailure(BAD_VER), false);
+  assert.equal(isTransientSeatCheckFailure(MISSING), false);
   assert.equal(isTransientSeatCheckFailure(CAPPED), false);
   assert.equal(isTransientSeatCheckFailure(OK), false);
   assert.equal(isTransientSeatCheckFailure({ ...UNREADABLE, pending: true }), false);
-  assert.equal(anySeatTransientFailure([OK, BAD_VER, CAPPED]), false);
+  assert.equal(anySeatTransientFailure([OK, BAD_VER, MISSING, CAPPED]), false);
   assert.equal(anySeatTransientFailure([OK, UNREADABLE]), true);
 
   // Recovers on the second check.

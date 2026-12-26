@@ -240,7 +240,7 @@ export function CouncilVerbHost() {
       focusOneChat();
       if (!ask) return "keep";
       if (ask.status === "ok") ctx.note(`${ask.guest.label} answered "${question}". Read it in RiffBot's chat.`);
-      else ctx.note(`${ask.guest.label} ${ask.status === "timeout" ? "did not answer in time" : `failed: ${ask.error || "the ask failed"}`}. You asked: ${question}`, "err");
+      else ctx.note(`${ask.guest.label} ${ask.status === "timeout" ? "did not answer in time" : ask.quotaExhausted ? "usage limit reached" : `failed: ${ask.error || "the ask failed"}`}. You asked: ${question}`, "err");
     });
     return () => { off(); cancel?.(); };
   }, []);

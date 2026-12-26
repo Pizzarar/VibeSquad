@@ -13,14 +13,35 @@ export function plainSeatReason(reason?: string): string {
   if (/no isolated auth/i.test(text)) return "its sign-in doesn't work in conferences yet";
   if (/tools-off mode|not covered by the tools-off probe/i.test(text)) return "not set up for conferences";
   if (/not the tools-off-probed version/i.test(text)) return "its app was updated and needs a safety check first";
+  if (/is not installed/i.test(text)) return "its app is not installed";
   if (/could not read|no recognizable version|launcher script|changed while/i.test(text)) return "its app didn't answer the check";
   return text;
 }
 
+/** Plain-language explanation for a timed-out seat (new replies include timeoutMs/error; older rooms fall back). */
+export function plainTimeoutText(reply: { error?: string; timeoutMs?: number }): string {
+  const err = reply.error?.trim() ?? "";
+  if (/^Ran out of time\b/i.test(err)) return err;
+  const ms = reply.timeoutMs;
+  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+    if (ms >= 60_000) {
+      const minutes = Math.round(ms / 60_000);
+      return `Ran out of time after ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+    }
+    if (ms >= 1000) {
+      const seconds = Math.round(ms / 1000);
+      return `Ran out of time after ${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+    }
+  }
+  return "Ran out of time";
+}
+
 /** Why a model gave no answer, in one plain clause. The full message stays in the opened reply. */
-export function plainReplyError(error?: string): string {
+export function plainReplyError(error?: string, quotaExhausted?: boolean): string {
+  if (quotaExhausted === true) return "usage limit reached";
   const text = error?.trim() ?? "";
-  if (/quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (quotaExhausted !== false && /quota|usage limit|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (/rate[ _-]?limit|\b429\b|too many requests/i.test(text)) return "busy, try again";
   if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(text)) return "it needs to be signed in again";
   if (/guest runner unavailable|ENOENT|spawn /i.test(text)) return "it could not be started";
   return text.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();
@@ -207,7 +228,7 @@ export function roomTranscript(room: Room): string {
     if (round.images?.length) out.push(`Images: ${round.images.map(image => image.name).join(", ")}`);
     for (const reply of round.replies) {
       out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
-        : `_No answer: ${reply.error || (reply.status === "timeout" ? "timed out" : "failed")}_`);
+        : `_No answer: ${reply.status === "timeout" ? plainTimeoutText(reply) : (reply.error || "failed")}_`);
     }
     if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
   });

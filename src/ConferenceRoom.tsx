@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -290,7 +290,9 @@ const ordinal = (n: number) => `${n}${["st", "nd", "rd"][n - 1] ?? "th"}`;
 
 const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
 const noAnswer = (reply: Reply) => {
-  const why = reply.status === "timeout" ? "it took too long" : plainReplyError(reply.error);
+  const why = reply.status === "timeout" ? plainTimeoutText(reply)
+    : reply.quotaExhausted ? "usage limit reached"
+    : plainReplyError(reply.error, reply.quotaExhausted);
   return `No answer${why ? `: ${why}` : ""}`;
 };
 const trayDrag = "application/x-vs-conference-seat";
@@ -364,7 +366,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
         <div id={id} className="conf-answer conf-mock-answer" hidden={!open}>
           {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
             <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
-          {open && (reply.status === "ok" ? <GuestMarkdown text={readableMarkdown(reply.text)} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+          {open && (reply.status === "ok" ? <GuestMarkdown text={readableMarkdown(reply.text)} /> : <p>{reply.status === "timeout" ? plainTimeoutText(reply) : reply.quotaExhausted ? "usage limit reached" : (reply.error || replyLabels[reply.status])}</p>)}
         </div>
       </article>
     );
@@ -379,7 +381,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
       <div id={id} className="conf-answer" hidden={!open}>
         {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
           <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
-        {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+        {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.status === "timeout" ? plainTimeoutText(reply) : reply.quotaExhausted ? "usage limit reached" : (reply.error || replyLabels[reply.status])}</p>)}
       </div>
     </article>
   );
@@ -1027,7 +1029,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const canGraduate = !locked && !!room.slate.trim() && (slateDraft === null || slateDraft === room.slate);
   const showRetryFinalizer = !locked && canRetryFinalizer(room);
   const finalizerReply = latest?.replies.find(r => r.seatIndex === finalizer);
-  const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && plainReplyError(finalizerReply.error) === "usage limit reached");
+  const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && finalizerReply.quotaExhausted === true);
+  const finalizerTimedOut = Boolean(room.slateFlagged && finalizerReply?.status === "timeout");
+  const finalizerTimeoutClause = finalizerTimedOut && finalizerReply ? plainTimeoutText(finalizerReply).replace(/^R/, "r") : "";
 
   async function retryFinalizer() {
     if (!showRetryFinalizer || lock.current) return;
@@ -1711,7 +1715,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   <span className="conf-mock-slate-sub">{room.slateFlagged
                     ? finalizerHitLimit
                       ? (room.slate.trim() ? "From an earlier round. The last model hit its usage limit." : "The last model hit its usage limit, so no outcome was written.")
-                      : (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.")
+                      : finalizerTimedOut
+                        ? (room.slate.trim() ? `From an earlier round. The last model ${finalizerTimeoutClause}.` : `The last model ${finalizerTimeoutClause}, so no outcome was written.`)
+                        : (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.")
                     : slateSummary.subtitle}</span>
                   <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
                 </button>
@@ -1744,7 +1750,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   <p className="conf-warning">
                     {finalizerHitLimit
                       ? `${finalizerName} hit its usage limit, so no new outcome was written.${room.slate.trim() ? " The earlier outcome is kept below." : ""}`
-                      : `The last round ended without a new outcome from ${finalizerName}.`}{" "}
+                      : finalizerTimedOut
+                        ? `${finalizerName} ${finalizerTimeoutClause}, so no new outcome was written.${room.slate.trim() ? " The earlier outcome is kept below." : ""}`
+                        : `The last round ended without a new outcome from ${finalizerName}.`}{" "}
                     {showRetryFinalizer && (
                       <button type="button" className="mock-t" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
                     )}
@@ -1909,7 +1917,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <div id={slateId} hidden={!slateOpen}>
               {room.slateFlagged && <p className="conf-warning">{finalizerHitLimit
                 ? `Finalizer hit its usage limit, so no new outcome was written.${room.slate.trim() ? " Previous outcome kept." : ""}`
-                : "Finalizer did not return a valid slate block; previous slate kept"}</p>}
+                : finalizerTimedOut
+                  ? `Finalizer ${finalizerTimeoutClause}, so no new outcome was written.${room.slate.trim() ? " Previous outcome kept." : ""}`
+                  : "Finalizer did not return a valid slate block; previous slate kept"}</p>}
               <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
                 <textarea aria-label="Room Slate" rows={4} aria-describedby={slateError ? `${slateId}-error` : undefined} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
                 {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}

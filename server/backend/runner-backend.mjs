@@ -1008,7 +1008,7 @@ export const CODEX_QUOTA_FAMILIES = quotaMatcherFamilies("chatgpt-plan-limit");
 export const GEMINI_QUOTA_FAMILIES = quotaMatcherFamilies("gemini-quota");
 
 /** True when `fault` applies to the given normalized provider `family`. */
-function faultMatchesFamily(fault, family) {
+export function faultMatchesFamily(fault, family) {
   if (!fault || !family) return false;
   if (fault.kind === "quota" && Array.isArray(fault.families)) return fault.families.includes(family);
   return true;

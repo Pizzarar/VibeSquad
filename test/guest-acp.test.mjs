@@ -446,3 +446,76 @@ test("win32: the provider view's guestCapable follows the same platform rule", a
   assert.equal(flat(providerModesView(settings, { platform: "linux" })).guestCapable, true);
   assert.equal(flat(providerModesView(settings, { platform: "win32" })).guestCapable, false);
 });
+
+test("L4: grok ACP seat withholds raw stderr and ACP error text while still classifying quota", async () => {
+  const { PassThrough } = await import("node:stream");
+  const SECRET = "SK_GROK_STDERR_LEAK_7788";
+  const mkExitSpawn = (stderr, code = 1) => () => {
+    const c = new EventEmitter();
+    c.pid = undefined; c.exitCode = null; c.signalCode = null;
+    c.stdin = new PassThrough(); c.stdout = new PassThrough(); c.stderr = new PassThrough();
+    c.kill = () => { if (c.exitCode === null) { c.exitCode = code; c.emit("exit", code, null); c.emit("close", code, null); } return true; };
+    queueMicrotask(() => {
+      if (stderr) c.stderr.write(stderr);
+      c.stderr.end();
+      c.exitCode = code;
+      c.emit("exit", code, null);
+      c.emit("close", code, null);
+    });
+    return c;
+  };
+  const mkRpcErrSpawn = (message, rpcCode = -32000) => () => {
+    const c = new EventEmitter();
+    c.pid = undefined; c.exitCode = null; c.signalCode = null;
+    c.stdin = new PassThrough(); c.stdout = new PassThrough(); c.stderr = new PassThrough();
+    c.kill = () => { if (c.exitCode === null) { c.exitCode = 1; c.emit("exit", 1, null); c.emit("close", 1, null); } return true; };
+    let buf = "";
+    c.stdin.on("data", (d) => {
+      buf += d.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      c.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: rpcCode, message } }) + "\n");
+    });
+    return c;
+  };
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    // 1) Non-quota stderr exit with secret: withheld from error and logs.
+    const rawFail = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: mkExitSpawn(`fatal secret ${SECRET}`), capOpts: base, timeoutMs: 3000 });
+    assert.equal(rawFail.ok, false);
+    assert.equal(rawFail.errorCode, undefined);
+    assert.equal(rawFail.error, "grok exited (1) before answering");
+    assert.doesNotMatch(JSON.stringify(rawFail), new RegExp(SECRET));
+
+    // 2) Quota stderr exit with >5 KB preamble + secret: classified as exhausted, raw text withheld.
+    const preamble = "warning: grok startup noise\n".repeat(220);
+    const quotaFail = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: mkExitSpawn(`${preamble}You've hit the weekly limit ${SECRET}`), capOpts: base, timeoutMs: 3000 });
+    assert.equal(quotaFail.ok, false);
+    assert.equal(quotaFail.errorCode, council.GUEST_QUOTA_EXHAUSTED_CODE);
+    assert.equal(quotaFail.error, council.GUEST_QUOTA_EXHAUSTED_ERROR);
+    assert.doesNotMatch(JSON.stringify(quotaFail), new RegExp(SECRET));
+
+    // 3) Non-quota JSON-RPC error with secret: withheld.
+    const rpcFail = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: mkRpcErrSpawn(`boom ${SECRET}`, -32000), capOpts: base, timeoutMs: 3000 });
+    assert.equal(rpcFail.ok, false);
+    assert.equal(rpcFail.errorCode, undefined);
+    assert.equal(rpcFail.error, "ACP error (-32000)");
+    assert.doesNotMatch(JSON.stringify(rpcFail), new RegExp(SECRET));
+
+    // 4) Quota JSON-RPC error with secret: classified as exhausted, raw text withheld.
+    const rpcQuota = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: mkRpcErrSpawn(`You've hit the weekly limit ${SECRET}`, -32001), capOpts: base, timeoutMs: 3000 });
+    assert.equal(rpcQuota.ok, false);
+    assert.equal(rpcQuota.errorCode, council.GUEST_QUOTA_EXHAUSTED_CODE);
+    assert.equal(rpcQuota.error, council.GUEST_QUOTA_EXHAUSTED_ERROR);
+    assert.doesNotMatch(JSON.stringify(rpcQuota), new RegExp(SECRET));
+
+    assert.doesNotMatch(warns.join("\n"), new RegExp(SECRET));
+    assert.ok(warns.some((w) => /stderr bytes withheld/.test(w)), warns.join("\n"));
+  } finally {
+    console.warn = origWarn;
+  }
+});

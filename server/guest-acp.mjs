@@ -20,7 +20,17 @@ import { underTestRunner } from "./test-guard.mjs";
 const REQUEST_TIMEOUT_MS = 60_000;
 const MODE_CONFIRM_MS = 1000;
 const CLOSE_WAIT_MS = 5000;
+const GUEST_ACP_STDERR_CLASSIFY_BYTES = 4096;
 export const GUEST_ACP_MAX_RAW_BYTES = 16 * 1024 * 1024;
+
+function quotaErrorFrom(quota) {
+  const err = new Error(quota.error);
+  err.errorCode = quota.code;
+  if (quota.ttlMs) err.quotaTtlMs = quota.ttlMs;
+  if (quota.faultKind) err.quotaKind = quota.faultKind;
+  if (Array.isArray(quota.families)) err.quotaFamilies = quota.families;
+  return err;
+}
 
 // Kill the whole process tree (even after the leader exited: descendants outlive it in its group) and wait for it to close.
 // Returns true only when the child is confirmed closed; false = the bounded wait expired (caller must not delete the dir).
@@ -71,7 +81,7 @@ function acpGuestEnv(extra = {}) {
 }
 
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES, loginCheck = requireGrokLogin } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES, loginCheck = requireGrokLogin, classifyError } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
@@ -91,9 +101,10 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let sessionId, armed = false, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
+      let sessionId, armed = false, nextId = 1, text = "", stderrBytes = 0, stderrChunks = [], stderrTailLen = 0, done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
+      const dropStderr = () => { stderrChunks = []; stderrTailLen = 0; };
       const pending = new Map();
-      const fail = (e) => { if (!done) { done = true; reject(e); } };
+      const fail = (e) => { if (!done) { done = true; dropStderr(); reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); void teardown(); };
       signal?.addEventListener("abort", abort, { once: true });
       const write = (obj) => { try { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n"); } catch (e) { fail(e); } };
@@ -136,7 +147,12 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           // Mode evidence scope: only the session/new result (our session id) and set_mode / set_model replies; never initialize or other replies.
           const scoped = (p.method === "session/new" && m.result?.sessionId === sessionId) || ((p.method === "session/set_mode" || p.method === "session/set_model") && (m.result?.sessionId == null || m.result.sessionId === sessionId));
           if (rm && scoped && (p.seq === modeSeq || rm !== (spec.mode ?? "ask"))) { latestMode = rm; modeSeq++; }
-          if (m.error) p.rej(new Error(String(m.error.message ?? "ACP error"))); else p.res(m.result ?? {});
+          if (m.error) {
+            const rawMsg = typeof m.error.message === "string" ? m.error.message : "";
+            const quota = classifyError?.(rawMsg) ?? null;
+            if (quota) p.rej(quotaErrorFrom(quota));
+            else p.rej(new Error(`ACP error${Number.isInteger(m.error.code) ? ` (${m.error.code})` : ""}`));
+          } else p.res(m.result ?? {});
         }
       };
       // Bounded line reader: the byte limit is checked before a chunk is buffered or parsed.
@@ -153,12 +169,47 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           if (line) { try { onLine(line); } catch (e) { fail(e); void teardown(); return; } }
         }
       });
-      child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+      child.stderr?.on("data", (d) => {
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        stderrBytes += buf.length;
+        if (buf.length === 0) return;
+        if (buf.length >= GUEST_ACP_STDERR_CLASSIFY_BYTES) {
+          stderrChunks = [Buffer.from(buf.subarray(buf.length - GUEST_ACP_STDERR_CLASSIFY_BYTES))];
+          stderrTailLen = GUEST_ACP_STDERR_CLASSIFY_BYTES;
+          return;
+        }
+        stderrChunks.push(buf);
+        stderrTailLen += buf.length;
+        while (stderrTailLen > GUEST_ACP_STDERR_CLASSIFY_BYTES && stderrChunks.length) {
+          const overflow = stderrTailLen - GUEST_ACP_STDERR_CLASSIFY_BYTES;
+          const head = stderrChunks[0];
+          if (head.length <= overflow) {
+            stderrChunks.shift();
+            stderrTailLen -= head.length;
+          } else {
+            stderrChunks[0] = head.subarray(overflow);
+            stderrTailLen -= overflow;
+          }
+        }
+      });
       child.once("error", fail);
       child.once("exit", (code) => {
-        for (const p of pending.values()) p.rej(new Error(stderrTail.trim() || `exit ${code}`));
+        const chunks = stderrChunks;
+        const truncated = stderrBytes > GUEST_ACP_STDERR_CLASSIFY_BYTES;
+        dropStderr();
+        let stderrText = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+        if (truncated) {
+          const nl = stderrText.indexOf("\n");
+          stderrText = nl >= 0 ? stderrText.slice(nl + 1) : "";
+        }
+        const quota = classifyError?.(stderrText) ?? null;
+        if (code !== 0 || pending.size || !done) {
+          console.warn(`[vibesquad] guest ${spec.cli ?? entry.cli} exited with code ${code} (${stderrBytes} stderr bytes withheld)`);
+        }
+        const err = quota ? quotaErrorFrom(quota) : new Error(`grok exited (${code}) before answering`);
+        for (const p of pending.values()) p.rej(quota ? quotaErrorFrom(quota) : new Error(`exit ${code}`));
         pending.clear();
-        fail(new Error(stderrTail.trim() || `grok exited (${code}) before answering`));
+        fail(err);
       });
       child.stdin.on?.("error", fail);
       (async () => {
