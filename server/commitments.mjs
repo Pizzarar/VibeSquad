@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { readReplyReceipt } from "./owner-replies.mjs";
 import { readPreview, shasMatch } from "./preview-read.mjs";
@@ -413,7 +413,7 @@ export function writeLedgerAtomic(file, text, { rename = renameSync } = {}) {
   }
 }
 
-const commitmentListeners = new Set();
+const commitmentListeners = new Map(); // resolved rootDir -> Set<cb>
 const commitmentDirWatchers = new Map();
 const COMMITMENT_FILE_RE = /^([a-z0-9_-]+)\.([a-z0-9_-]+)\.json$/;
 const COMMITMENT_WATCH_DEBOUNCE_MS = 25;
@@ -445,7 +445,7 @@ function checkWatchedLedgerFile(entry, rootDir, teamId, laneId) {
   const sig = ledgerFileSig(file, updatedAt);
   if (sig && entry.lastSig.get(key) === sig) return;
   if (sig) entry.lastSig.set(key, sig);
-  notifyCommitmentChange({ teamId, laneId, updatedAt });
+  notifyCommitmentChange({ teamId, laneId, updatedAt }, { rootDir });
 }
 
 function scheduleWatchedLedgerCheck(entry, rootDir, filename) {
@@ -477,38 +477,122 @@ function scheduleWatchedLedgerCheck(entry, rootDir, filename) {
   }
 }
 
-function attachCommitmentWatcher(entry, rootDir, { scanOnAttach = false } = {}) {
+function nearestExistingAncestor(target) {
+  let cur = resolve(target);
+  let childName = "";
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return { dir: cur, childName: "" };
+    childName = basename(cur);
+    cur = parent;
+  }
+  return { dir: cur, childName };
+}
+
+function closeEntryWatchers(entry) {
   try { entry.watcher?.close(); } catch { /* already closed */ }
+  try { entry.parentWatcher?.close(); } catch { /* already closed */ }
   entry.watcher = null;
+  entry.parentWatcher = null;
+  entry.dirIno = null;
+}
+
+function dirInodeOf(dir) {
+  try {
+    return statSync(dir).ino;
+  } catch {
+    return null;
+  }
+}
+
+function attachCommitmentWatcher(entry, rootDir, { scanOnAttach = false } = {}) {
+  if (!commitmentDirWatchers.has(rootDir)) return;
+  closeEntryWatchers(entry);
   const dir = join(rootDir, "commitments");
-  if (existsSync(dir)) {
-    entry.watchingParent = false;
+  const isReplacedDir = (ino) => ino !== null && entry.dirIno !== null && ino !== entry.dirIno;
+
+  if (existsSync(rootDir)) {
     try {
-      const w = watch(dir, { persistent: false }, (_ev, filename) => {
-        scheduleWatchedLedgerCheck(entry, rootDir, filename);
+      const pw = watch(rootDir, { persistent: false }, (_ev, filename) => {
+        if (!commitmentDirWatchers.has(rootDir)) return;
+        if (!existsSync(rootDir)) {
+          entry.lastSig.clear();
+          attachCommitmentWatcher(entry, rootDir);
+          return;
+        }
+        if (filename && String(filename) !== "commitments") return;
+        const ino = dirInodeOf(dir);
+        if (ino === null) {
+          if (entry.watcher) {
+            try { entry.watcher.close(); } catch { /* already closed */ }
+            entry.watcher = null;
+            entry.dirIno = null;
+          }
+          entry.lastSig.clear();
+          return;
+        }
+        if (!entry.watcher || isReplacedDir(ino)) {
+          attachCommitmentWatcher(entry, rootDir, { scanOnAttach: true });
+        }
       });
-      w.on("error", () => {
+      pw.on("error", () => {
         if (!commitmentDirWatchers.has(rootDir)) return;
         attachCommitmentWatcher(entry, rootDir);
       });
-      entry.watcher = w;
-      if (scanOnAttach) scheduleWatchedLedgerCheck(entry, rootDir, "");
+      entry.parentWatcher = pw;
     } catch {
-      // Directory vanished or fs.watch unavailable; ignore without polling loops.
+      // Root unavailable; ignore without polling loops.
+    }
+  } else {
+    const { dir: ancestor, childName } = nearestExistingAncestor(rootDir);
+    if (!ancestor) return;
+    try {
+      const pw = watch(ancestor, { persistent: false }, (_ev, filename) => {
+        if (!commitmentDirWatchers.has(rootDir)) return;
+        if (filename && childName && String(filename) !== childName) return;
+        if ((childName && existsSync(join(ancestor, childName))) || existsSync(rootDir) || existsSync(dir)) {
+          attachCommitmentWatcher(entry, rootDir, { scanOnAttach: true });
+        }
+      });
+      pw.on("error", () => {
+        if (!commitmentDirWatchers.has(rootDir)) return;
+        attachCommitmentWatcher(entry, rootDir);
+      });
+      entry.parentWatcher = pw;
+    } catch {
+      // Ancestor unavailable; ignore without polling loops.
     }
     return;
   }
-  if (!existsSync(rootDir)) return;
-  entry.watchingParent = true;
+
+  if (!existsSync(dir)) return;
+  entry.dirIno = dirInodeOf(dir);
   try {
-    const w = watch(rootDir, { persistent: false }, (_ev, filename) => {
-      if (filename && String(filename) !== "commitments") return;
-      if (existsSync(dir)) attachCommitmentWatcher(entry, rootDir, { scanOnAttach: true });
+    const w = watch(dir, { persistent: false }, (ev, filename) => {
+      if (!commitmentDirWatchers.has(rootDir)) return;
+      if (ev === "rename") {
+        const ino = dirInodeOf(dir);
+        if (ino === null) {
+          entry.lastSig.clear();
+          attachCommitmentWatcher(entry, rootDir);
+          return;
+        }
+        if (isReplacedDir(ino)) {
+          entry.lastSig.clear();
+          attachCommitmentWatcher(entry, rootDir, { scanOnAttach: true });
+          return;
+        }
+      }
+      scheduleWatchedLedgerCheck(entry, rootDir, filename);
     });
-    w.on("error", () => {});
+    w.on("error", () => {
+      if (!commitmentDirWatchers.has(rootDir)) return;
+      attachCommitmentWatcher(entry, rootDir);
+    });
     entry.watcher = w;
+    if (scanOnAttach) scheduleWatchedLedgerCheck(entry, rootDir, "");
   } catch {
-    // Root unavailable; ignore without polling loops.
+    // Directory vanished or fs.watch unavailable; parent watcher will reattach if it reappears.
   }
 }
 
@@ -517,10 +601,10 @@ function acquireCommitmentWatcher(rawRootDir) {
   let entry = commitmentDirWatchers.get(rootDir);
   if (entry) {
     entry.refs += 1;
-    if (!entry.watcher) attachCommitmentWatcher(entry, rootDir);
+    if (!entry.watcher && !entry.parentWatcher) attachCommitmentWatcher(entry, rootDir);
     return entry;
   }
-  entry = { refs: 1, watcher: null, watchingParent: false, timers: new Map(), lastSig: new Map() };
+  entry = { refs: 1, watcher: null, parentWatcher: null, dirIno: null, timers: new Map(), lastSig: new Map() };
   commitmentDirWatchers.set(rootDir, entry);
   attachCommitmentWatcher(entry, rootDir);
   return entry;
@@ -534,36 +618,49 @@ function releaseCommitmentWatcher(rawRootDir) {
   if (entry.refs > 0) return;
   for (const timer of entry.timers.values()) clearTimeout(timer);
   entry.timers.clear();
-  try { entry.watcher?.close(); } catch { /* already closed */ }
+  closeEntryWatchers(entry);
   commitmentDirWatchers.delete(rootDir);
 }
 
 /**
  * Subscribe to committed ledger mutations for any scope (`{ teamId, laneId, updatedAt }`).
  * Also watches `<rootDir>/commitments` (no polling) so separate-process writes such as
- * restart reconciliation push updates to connected clients. Returns an unsubscribe function.
+ * restart reconciliation push updates to connected clients. Listeners are scoped to their
+ * resolved root directory. Returns an unsubscribe function.
  */
 export function onCommitmentChange(cb, opts = {}) {
   if (typeof cb !== "function") return () => {};
-  commitmentListeners.add(cb);
-  const rawRoot = opts?.watch === false ? null : (opts?.rootDir ?? opts?.baseHome ?? defaultCommitmentRootDir());
-  const rootDir = rawRoot ? resolve(rawRoot) : null;
-  if (rootDir) acquireCommitmentWatcher(rootDir);
+  const listenerRoot = resolve(opts?.rootDir ?? opts?.baseHome ?? defaultCommitmentRootDir());
+  let set = commitmentListeners.get(listenerRoot);
+  if (!set) {
+    set = new Set();
+    commitmentListeners.set(listenerRoot, set);
+  }
+  set.add(cb);
+  const watchRoot = opts?.watch === false ? null : listenerRoot;
+  if (watchRoot) acquireCommitmentWatcher(watchRoot);
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    commitmentListeners.delete(cb);
-    if (rootDir) releaseCommitmentWatcher(rootDir);
+    const cur = commitmentListeners.get(listenerRoot);
+    if (cur) {
+      cur.delete(cb);
+      if (cur.size === 0) commitmentListeners.delete(listenerRoot);
+    }
+    if (watchRoot) releaseCommitmentWatcher(watchRoot);
   };
 }
 
 function notifyCommitmentChange(ev, meta = null) {
-  if (meta?.rootDir && meta?.sig) {
-    const entry = commitmentDirWatchers.get(resolve(meta.rootDir));
+  const rootDir = resolve(meta?.rootDir ?? defaultCommitmentRootDir());
+  if (meta?.sig) {
+    const entry = commitmentDirWatchers.get(rootDir);
     if (entry) entry.lastSig.set(`${ev.teamId}.${ev.laneId}`, meta.sig);
   }
-  for (const cb of [...commitmentListeners]) {
+  const listeners = commitmentListeners.get(rootDir);
+  if (!listeners) return;
+  for (const cb of [...listeners]) {
     try {
       cb(ev);
     } catch {

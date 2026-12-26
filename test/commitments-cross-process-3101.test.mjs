@@ -161,3 +161,103 @@ test("idea-3101: concurrent writes from parent and child process lose neither up
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("w24-rest-lows M1: watcher reattaches after commitments/ is deleted and recreated", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "vs-3101-recreate-"));
+  const scope = { teamId: "vibesquad", laneId: "desk" };
+  const opts = { rootDir };
+  let off = () => {};
+  try {
+    await addCommitment(scope, { kind: "work", title: "before-delete", sourceMsgId: "m1-a", sourceIndex: 0 }, opts);
+    const events = [];
+    const waiters = [];
+    const nextEvent = (label) => new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error(`timed out waiting for ${label}`)), 4000);
+      waiters.push((ev) => { clearTimeout(timer); res(ev); });
+    });
+    off = onCommitmentChange((ev) => {
+      events.push(ev);
+      const w = waiters.shift();
+      if (w) w(ev);
+    }, { rootDir });
+
+    const writeExternal = (msgId) => runChild(`
+      import { addCommitment } from ${JSON.stringify(COMMITMENTS_URL)};
+      await addCommitment(
+        { teamId: "vibesquad", laneId: "desk" },
+        { kind: "work", title: ${JSON.stringify(msgId)}, sourceMsgId: ${JSON.stringify(msgId)}, sourceIndex: 0 },
+        { rootDir: ${JSON.stringify(rootDir)} },
+      );
+    `);
+
+    const p1 = nextEvent("external write before delete");
+    await writeExternal("m1-b");
+    await p1;
+
+    // Delete commitments/ and wait a moment so the dir watcher sees deletion before recreation.
+    rmSync(join(rootDir, "commitments"), { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 60));
+    const p2 = nextEvent("external write after recreate");
+    await writeExternal("m1-c");
+    await p2;
+
+    // Immediate delete + recreate in the same turn.
+    const p3 = nextEvent("external write after immediate recreate");
+    rmSync(join(rootDir, "commitments"), { recursive: true, force: true });
+    await writeExternal("m1-d");
+    await p3;
+
+    assert.ok(events.length >= 3, `expected >= 3 events, got ${events.length}`);
+  } finally {
+    off();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("w24-rest-lows L4: commitment listeners are keyed by folder and missing rootDir still attaches on create", async () => {
+  const base = mkdtempSync(join(tmpdir(), "vs-3101-scope-"));
+  const rootA = join(base, "a");
+  const rootB = join(base, "b");
+  const missingRoot = join(base, "missing", "nested");
+  let offA = () => {};
+  let offB = () => {};
+  let offM = () => {};
+  try {
+    const eventsA = [];
+    const eventsB = [];
+    const eventsM = [];
+    let notifyM;
+    const gotM = new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error("timed out waiting for missing-root event")), 4000);
+      notifyM = (ev) => { clearTimeout(timer); res(ev); };
+    });
+    offA = onCommitmentChange((ev) => eventsA.push(ev), { rootDir: rootA });
+    offB = onCommitmentChange((ev) => eventsB.push(ev), { rootDir: rootB });
+    offM = onCommitmentChange((ev) => { eventsM.push(ev); notifyM(ev); }, { rootDir: missingRoot });
+
+    await addCommitment({ teamId: "sq", laneId: "l1" }, { kind: "work", title: "in-a", sourceMsgId: "l4-a", sourceIndex: 0 }, { rootDir: rootA });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(eventsA.length, 1);
+    assert.equal(eventsB.length, 0, "subscriber on rootB must not receive rootA events");
+    assert.equal(eventsM.length, 0, "subscriber on missingRoot must not receive rootA events");
+
+    const childCode = `
+      import { addCommitment } from ${JSON.stringify(COMMITMENTS_URL)};
+      await addCommitment(
+        { teamId: "sq", laneId: "l2" },
+        { kind: "work", title: "in-missing", sourceMsgId: "l4-m", sourceIndex: 0 },
+        { rootDir: ${JSON.stringify(missingRoot)} },
+      );
+    `;
+    await runChild(childCode);
+    const ev = await gotM;
+    assert.equal(ev.laneId, "l2");
+    assert.equal(eventsA.length, 1, "rootA must not receive missingRoot events");
+    assert.equal(eventsB.length, 0, "rootB must not receive missingRoot events");
+  } finally {
+    offA();
+    offB();
+    offM();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
