@@ -3,8 +3,8 @@
 // only, imports, exports web release into the preview output folder, and precompresses large web assets (.wasm, .pck, .js).
 //
 // Security: Godot import runs branch scripts (@tool / EditorImportPlugin), so every Godot import and export runs
-// inside bubblewrap (own PID/net/ipc/uts/cgroup/user namespaces, --unshare-all without --share-net, --die-with-parent,
-// --new-session, --cap-drop ALL, --clearenv). Only /usr, minimal system read-only paths (ld cache, fonts), the resolved
+// inside bubblewrap (own PID/net/ipc/uts/cgroup/user namespaces, --unshare-all --unshare-user --disable-userns without
+// --share-net, --die-with-parent, --new-session, --cap-drop ALL, --clearenv). Only /usr, minimal system read-only paths (ld cache, fonts), the resolved
 // engine binary and web export templates are bound read-only; only the preview's own scratch checkout and private HOME
 // are writable, with fresh /tmp, /proc, /dev. Any worktree .git file or .git dir is masked so the host repo is never
 // exposed. Every bound path is resolved and checked against symlinks before binding. If bubblewrap is missing or fails
@@ -656,6 +656,8 @@ function prepareGodotHome(cwdReal, externalHome = null) {
 function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs }) {
   const args = [
     "--unshare-all",
+    "--unshare-user",
+    "--disable-userns",
     "--die-with-parent",
     "--new-session",
     "--cap-drop", "ALL",

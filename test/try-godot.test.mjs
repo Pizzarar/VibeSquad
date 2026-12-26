@@ -665,3 +665,26 @@ test("L2: gzip byte budget counts chunks while streaming so two compressors cann
   assert.ok(totalGz <= 40, `total gzip bytes ${totalGz} must stay <= 40`);
   assert.equal(Object.keys(manifest).length, 1, "only one of the two concurrent files can fit inside 40B gzip cap");
 });
+
+test("L3: bubblewrap disables nested user namespaces inside the sandbox", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+  const report = join(proj, ".userns.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { spawnSync } = require("node:child_process");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const r = spawnSync("/usr/bin/unshare", ["-U", "/usr/bin/true"], { encoding: "utf8" });
+      fs.writeFileSync("/work/.userns.json", JSON.stringify({ status: r.status, stderr: r.stderr || "" }));
+      const outHtml = args[args.length - 1];
+      fs.mkdirSync(path.dirname(outHtml), { recursive: true });
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, { engineDirs: [binDir], templatesRoot: tplRoot });
+  const res = JSON.parse(readFileSync(report, "utf8"));
+  assert.notEqual(res.status, 0, "nested unshare -U must fail when --disable-userns is enabled");
+});
