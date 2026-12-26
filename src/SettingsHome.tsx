@@ -83,7 +83,9 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   });
   const fileRef = useRef<HTMLInputElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
+  const navItemsRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef<HTMLButtonElement>(null);
+  const [navAtEnd, setNavAtEnd] = useState(true);
   const teamEditorRef = useRef<TeamEditorHandle | null>(null);
   const jumpingRef = useRef(false);
   const jumpSeqRef = useRef(0);
@@ -102,6 +104,25 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   useEffect(() => {
     if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
   }, [section]);
+
+  const syncNavAtEnd = () => {
+    const el = navItemsRef.current;
+    if (!el) return;
+    setNavAtEnd(el.scrollWidth - el.clientWidth - el.scrollLeft <= 1);
+  };
+
+  useEffect(() => {
+    const el = navItemsRef.current;
+    if (!el) return;
+    if (!searching) {
+      const active = el.querySelector<HTMLElement>(".settings-nav-item.on");
+      active?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+    }
+    syncNavAtEnd();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncNavAtEnd) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [section, searching]);
 
   const requestClose = (): boolean => {
     if (savingClose) return false;
@@ -243,7 +264,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     >
       <nav className="settings-nav" aria-label="Settings sections">
         <input data-testid="settings-search" autoFocus={!props.initialSection && props.autoFocusSearch !== false} placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
-        <div className="settings-nav-items">
+        <div className={`settings-nav-items${navAtEnd ? " is-end" : ""}`} ref={navItemsRef} onScroll={syncNavAtEnd}>
           {NAV.map((n) => (
             <button
               key={n.id}

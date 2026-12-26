@@ -4687,7 +4687,8 @@ button.file-chip { cursor: pointer; font: inherit; }
   .settings-nav { width: auto; flex-shrink: 0; flex-direction: column; flex-wrap: nowrap; gap: 6px; padding: 8px; overflow: visible; border-right: none; border-bottom: 1px solid var(--line); }
   .settings-nav input { flex-basis: auto; width: 100%; margin-bottom: 0; }
   .settings-nav-items { flex-direction: row; flex-wrap: nowrap; gap: 4px; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
-  .settings-nav-item { flex: none; white-space: nowrap; padding: 6px 10px; }
+  .settings-nav-items:not(.is-end) { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); }
+  .settings-nav-item { flex: none; white-space: nowrap; padding: 6px 10px; min-height: 44px; display: inline-flex; align-items: center; }
   .settings-row { flex-wrap: wrap; }
   .settings-row-control input:not([type="checkbox"]), .settings-row-control select { width: 100%; }
 }
