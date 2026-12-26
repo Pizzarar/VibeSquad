@@ -1518,7 +1518,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained" && req.mode !== "server-only") lines.push("  runner held list: unknown (runner unreachable or older)");
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
-  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
+  else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs before drain/classification");
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}${req.result.mode ? ` (mode ${req.result.mode})` : ""}`);
@@ -1560,7 +1560,10 @@ export function resultCoversRequest(r, req) {
 /** Solid465 U1 L3: detect transient `sync.lock` contention so a chained successor defers/retries instead of aborting. */
 export const MAX_SYNC_LOCK_DEFERS = 8;
 export function isSyncLockContention(reason) {
-  return /another sync holds the runtime lock|sync\.lock/i.test(String(reason ?? ""));
+  const s = String(reason ?? "");
+  if (/another sync holds the runtime lock/i.test(s)) return true;
+  if (/sync\.lock/i.test(s) && /(?:timed?\s*out|waiting for lock|held by|busy|ELOCKTIMEOUT)/i.test(s)) return true;
+  return false;
 }
 
 /**

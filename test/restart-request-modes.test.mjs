@@ -567,7 +567,11 @@ test("U3 (Solid465 U1 L3): chained successor defers cleanly on transient sync.lo
   });
 
   assert.equal(isSyncLockContention("refused: another sync holds the runtime lock (timeout)"), true);
+  assert.equal(isSyncLockContention("Timed out after 15000ms waiting for lock /home/u/.vibesquad/runtime/sync.lock (held by pid 1234)"), true);
+  assert.equal(isSyncLockContention("sync.lock busy"), true);
   assert.equal(isSyncLockContention("refused: dirty working tree"), false);
+  assert.equal(isSyncLockContention("EACCES: permission denied, open '/home/u/.vibesquad/runtime/sync.lock'"), false);
+  assert.equal(isSyncLockContention("no runtime dir for sync.lock"), false);
 
   const first = createRestartRequest(w.home, { tip: TARGET_SHA, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: w.now, env: w.env, stamp: w.stamp });
   await w.loop.tick();
@@ -689,4 +693,16 @@ test("U3: server-only fast path still respects active conference/suite hold befo
   assert.equal(t2.state, "firing");
   assert.equal(fireCalls.length, 1);
   assert.deepEqual(fireCalls[0], ["--server-only", "--requester", "rn-ove", "--request-id", req.id, "--expected-commit", TARGET_SHA]);
+});
+
+test("U3 (Solid467 L1): formatRequestStatus says sync-runtime runs before drain/classification", () => {
+  const status = formatRequestStatus({
+    id: "req-l1",
+    state: "requested",
+    tip: TARGET_SHA,
+    requestedBy: "rn-ove",
+    needs: "build, server-restart",
+  });
+  assert.match(status, /needs build: sync-runtime \(build if stale\) runs before drain\/classification/);
+  assert.doesNotMatch(status, /right before the fire/);
 });
