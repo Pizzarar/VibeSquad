@@ -48,8 +48,9 @@ export const MAX_APPROVE_WAIT_SEC = 30 * 60; // the server's approval TTL: waiti
 export const DEFAULT_GUI_LOCK_WAIT_SEC = 300;
 export const GUI_WAIT_GRACE_SEC = 20;
 export const GUI_STAGE_MARKER = ".vs-gui-stage";
-export const MAX_STAGED_GUI_DIRS = 5;
 export const GUI_STAGE_STALE_MIN = 60;
+export const GUI_STAGE_DONE_GRACE_MIN = 5;
+export const LAUNCH_SIGNAL_WAIT_MS = 15_000;
 /**
  * Computes a past `/sd` date (`2000-01-01`, so the ONCE trigger only ever starts via explicit `/run`, never at 00:00)
  * in the Windows host's short-date order and separator, normalized to the 2+2+4 Gregorian digits `schtasks /sd` requires
@@ -100,36 +101,59 @@ const INVOKE_NATIVE = [
 /** Remote PowerShell scripts, one per step. `rel` = vs-scratch\<agent>\gui-<id>, `task` = VS-remote-gui-<id>. */
 export const guiScripts = {
   query: () => ["# vsgui:query", "Write-Output ('VSGUI_USER ' + $env:USERNAME)", "$q = & query.exe user 2>&1 | Out-String", "Write-Output $q"].join("\n"),
-  setup: (rel, { maxStaged = MAX_STAGED_GUI_DIRS, staleMin = GUI_STAGE_STALE_MIN } = {}) =>
-    [
+  setup: (rel, { staleMin = GUI_STAGE_STALE_MIN, doneGraceMin = GUI_STAGE_DONE_GRACE_MIN } = {}) => {
+    const sMin = Math.max(1, Math.floor(Number(staleMin) || GUI_STAGE_STALE_MIN));
+    const dMin = Math.max(1, Math.floor(Number(doneGraceMin) || GUI_STAGE_DONE_GRACE_MIN));
+    return [
       "# vsgui:setup",
-      "$ProgressPreference = 'SilentlyContinue'",
+      "$ProgressPreference='SilentlyContinue'",
       runDirExpr(rel),
-      "$p = Split-Path -Parent $d; $leaf = Split-Path -Leaf $d",
-      "if (Test-Path -LiteralPath $p) {",
-      `  $cut = (Get-Date).ToUniversalTime().AddMinutes(-${Math.max(1, Math.floor(Number(staleMin) || GUI_STAGE_STALE_MIN))}); $kept = 0`,
-      "  foreach ($x in (Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue)) {",
-      "    if ($x.Name -ieq $leaf -or $x.Name -notmatch '^gui-[0-9a-f]{16}$') { continue }",
-      "    if (($x.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }",
-      `    if (-not (Test-Path -LiteralPath (Join-Path $x.FullName '${GUI_STAGE_MARKER}'))) { continue }`,
-      "    $live = $false; $pf = Join-Path $x.FullName 'pids.txt'",
-      "    if ((Test-Path -LiteralPath $pf) -and -not (Test-Path -LiteralPath (Join-Path $x.FullName 'done.json'))) {",
-      "      foreach ($l in (Get-Content -LiteralPath $pf -ErrorAction SilentlyContinue)) { $a = $l -split ','; if ($a.Count -ne 2) { continue }",
-      "        $q = Get-Process -Id ([int]$a[0]) -ErrorAction SilentlyContinue",
-      "        if ($q) { try { if ($q.StartTime.ToUniversalTime().Ticks -eq [long]$a[1]) { $live = $true; break } } catch {} } }",
-      "    }",
-      "    $recent = $x.LastWriteTimeUtc -ge $cut",
-      "    if (-not $recent) { foreach ($f in (Get-ChildItem -LiteralPath $x.FullName -Force -ErrorAction SilentlyContinue)) { if ($f.LastWriteTimeUtc -ge $cut) { $recent = $true; break } } }",
-      "    if ($live -or $recent) { $kept++; continue }",
-      "    Remove-Item -LiteralPath $x.FullName -Recurse -Force -ErrorAction SilentlyContinue",
-      "    if (Test-Path -LiteralPath $x.FullName) { $kept++ }",
-      "  }",
-      `  if ($kept -ge ${Math.max(1, Math.floor(Number(maxStaged) || MAX_STAGED_GUI_DIRS))}) { Write-Output "VSGUI_STAGE_CAP $kept"; exit 32 }`,
-      "}",
-      "New-Item -ItemType Directory -Force -Path $d | Out-Null",
+      "$df=[IO.Path]::GetFullPath($d);$rt=Split-Path -Parent (Split-Path -Parent $df);$rp=[IO.FileAttributes]::ReparsePoint",
+      "try{",
+      "if([IO.Directory]::Exists($rt) -and -not ([IO.File]::GetAttributes($rt) -band $rp)){",
+      `$now=(Get-Date).ToUniversalTime();$sc=$now.AddMinutes(-${sMin});$dc=$now.AddMinutes(-${dMin})`,
+      "foreach($ag in @(Get-ChildItem -LiteralPath $rt -Directory -Force -EA SilentlyContinue)){",
+      "try{",
+      "if(($ag.Attributes -band $rp) -or (Test-Path -LiteralPath (Join-Path $ag.FullName '.vs-keep'))){continue}",
+      "foreach($x in @(Get-ChildItem -LiteralPath $ag.FullName -Directory -Force -EA SilentlyContinue)){",
+      "try{",
+      "$xf=$x.FullName;if($xf -ieq $df -or $x.Name -notmatch '^gui-[0-9a-f]{16}$' -or ($x.Attributes -band $rp)){continue}",
+      `if(-not [IO.File]::Exists((Join-Path $xf '${GUI_STAGE_MARKER}')) -or (Test-Path -LiteralPath (Join-Path $xf '.vs-keep'))){continue}`,
+      "$live=$false;$pf=Join-Path $xf 'pids.txt'",
+      "if([IO.File]::Exists($pf)){",
+      "foreach($l in (Get-Content -LiteralPath $pf -EA Stop)){",
+      "$a=$l -split ',';if($a.Count -ne 2){continue}",
+      "$id=0;$tk=0L;if(-not ([int]::TryParse($a[0].Trim(),[ref]$id) -and [long]::TryParse($a[1].Trim(),[ref]$tk))){continue}",
+      "$q=Get-Process -Id $id -EA SilentlyContinue",
+      "if($q){try{if($q.StartTime.ToUniversalTime().Ticks -eq $tk){$live=$true;break}}catch{$live=$true;break}}",
+      "}}",
+      "if($live){continue}",
+      "$cut=if([IO.File]::Exists((Join-Path $xf 'done.json'))){$dc}else{$sc}",
+      "$rec=$x.LastWriteTimeUtc -ge $cut",
+      "$fs=[Collections.Generic.List[string]]::new();$ls=[Collections.Generic.List[string]]::new();$ds=[Collections.Generic.List[string]]::new();$qu=[Collections.Generic.Queue[string]]::new()",
+      "$qu.Enqueue($xf)",
+      "while($qu.Count -gt 0 -and -not $rec){",
+      "$c=$qu.Dequeue();$ds.Add($c)",
+      "foreach($f in [IO.Directory]::GetFiles($c)){",
+      "if(-not ([IO.File]::GetAttributes($f) -band $rp) -and [IO.File]::GetLastWriteTimeUtc($f) -ge $cut){$rec=$true;break}",
+      "$fs.Add($f)}",
+      "if($rec){break}",
+      "foreach($s in [IO.Directory]::GetDirectories($c)){",
+      "if([IO.File]::GetAttributes($s) -band $rp){$ls.Add($s)}",
+      "else{if([IO.Directory]::GetLastWriteTimeUtc($s) -ge $cut){$rec=$true;break};$qu.Enqueue($s)}",
+      "}}",
+      "if($rec){continue}",
+      "foreach($f in $fs){Remove-Item -LiteralPath $f -Force -EA Stop}",
+      "foreach($l in $ls){[IO.Directory]::Delete($l,$false)}",
+      "for($i=$ds.Count-1;$i -ge 0;$i--){[IO.Directory]::Delete($ds[$i],$false)}",
+      "}catch{}}",
+      "}catch{}}",
+      "}}catch{}",
+      "New-Item -ItemType Directory -Force -Path $d|Out-Null",
       `Set-Content -LiteralPath (Join-Path $d '${GUI_STAGE_MARKER}') -Value 'vsgui' -Encoding Ascii`,
       "Write-Output 'VSGUI_DIR_OK'",
-    ].join("\n"),
+    ].join("\n");
+  },
   unstage: (rel) =>
     [
       "# vsgui:unstage",
@@ -290,6 +314,7 @@ export async function runRemoteGui(
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     guiApi,
     approvePollMs = 5000,
+    launchWaitMs = LAUNCH_SIGNAL_WAIT_MS,
     wrapperPath = GUI_WRAPPER_PATH,
     registerSignals = defaultRegisterSignals,
     exitFn = (code) => process.exit(code),
@@ -377,13 +402,44 @@ export async function runRemoteGui(
       if (stageOpPromise === p) stageOpPromise = null;
     });
   };
+  let launchOpPromise = null;
+  let launchWaitTimedOut = false;
+  const trackLaunchOp = (p) => {
+    const tracked = p.then((res) => {
+      const lout = String(res?.stdout ?? "");
+      if (dryRun ? lineVal(lout, "VSGUI_CREATE") === "0" : lineVal(lout, "VSGUI_RUN") === "0") {
+        state.launched = true;
+      }
+      return res;
+    });
+    launchOpPromise = tracked;
+    return tracked.finally(() => {
+      if (launchOpPromise === tracked) launchOpPromise = null;
+    });
+  };
+  const waitForLaunchOp = async () => {
+    const p = launchOpPromise;
+    if (!p) return;
+    let timer;
+    const outcome = await Promise.race([
+      p.then(() => "settled", () => "settled"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), launchWaitMs);
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (outcome === "timeout") launchWaitTimedOut = true;
+  };
   let unstagePromise = null;
   const removeStagedDir = () => {
-    if (!state.staged || state.launched) return Promise.resolve(true);
+    if (!state.staged || state.launched || launchWaitTimedOut) return Promise.resolve(true);
     unstagePromise ??= (async () => {
       if (stageOpPromise) {
         try { await stageOpPromise; } catch {}
       }
+      await waitForLaunchOp();
+      if (state.launched || launchWaitTimedOut) return true;
       try {
         const r = await sshPs(guiScripts.unstage(stageRel), 30_000);
         if (/^VSGUI_STAGE_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
@@ -402,6 +458,7 @@ export async function runRemoteGui(
   const cleanupTask = () => {
     if (!state.taskMaybeCreated) return Promise.resolve(true);
     cleanupPromise ??= (async () => {
+      await waitForLaunchOp();
       for (let i = 0; i < 3; i++) {
         const r = await sshPs(guiScripts.cleanup(stageRel, task()), 60_000);
         if (/^VSGUI_TASK_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
@@ -468,12 +525,6 @@ export async function runRemoteGui(
     state.staged = true;
     const setup = await trackStageOp(sshPs(guiScripts.setup(stageRel), 30_000));
     const setupOut = String(setup.stdout ?? "");
-    const capCount = lineVal(setupOut, "VSGUI_STAGE_CAP");
-    if (capCount !== null) {
-      state.staged = false;
-      say(`too many staged GUI folders (${capCount}/${MAX_STAGED_GUI_DIRS}) on ${hostCfg.name} under %USERPROFILE%\\vs-scratch\\${scratchAgent}; remove stale gui-* folders or wait for active runs to finish`);
-      return 1;
-    }
     if (!/^VSGUI_DIR_OK\s*$/m.test(setupOut)) {
       say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
       return 1;
@@ -587,7 +638,8 @@ export async function runRemoteGui(
       }
       if (state.aborted) return 130;
       state.taskMaybeCreated = true;
-      const launch = await sshPs(guiScripts.launch(stageRel, task(), { dryRun, wrapperSha256: wrapperHash, specSha256: specHash }), 60_000);
+      const launch = await trackLaunchOp(sshPs(guiScripts.launch(stageRel, task(), { dryRun, wrapperSha256: wrapperHash, specSha256: specHash }), 60_000));
+      if (state.aborted) return 130;
       const lout = String(launch.stdout ?? "");
       if (/^VSGUI_HASH_MISMATCH\b/m.test(lout)) {
         say(`staged file hash mismatch on ${hostCfg.name} before launch (refusing to run): ${capTail(maskOutputSecrets(lout), 500).text.trim()}`);

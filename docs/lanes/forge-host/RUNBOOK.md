@@ -145,7 +145,7 @@ vs remote mediapp --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>
 - **GUI exit codes:**
   - `77`: not approved (declined, lean, dismissed, `--approve-wait` timeout, card post error, or refused consume)
   - `78`: the owner is not logged in (no Active session in `query user`)
-  - `79`: scheduled task deletion not confirmed after retries (manual delete command printed)
+  - `79`: cleanup not confirmed — scheduled task deletion not confirmed after retries, or staged folder could not be removed (manual cleanup command or path printed)
   - `75`: host lock busy after `--wait` (approval is cancelled)
   - `124`: program hit `--timeout` and was killed
 - **Owner done-check** (from forge, after server restart, with the owner logged in):
