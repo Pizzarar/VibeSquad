@@ -1395,7 +1395,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const pool = spawnFamily(target.provider, target.model);
     return {
       choice: {
-        pool, model, profile: target, quota: poolQuota(pool, usageProviders, { ...checkOpts, fallback: true }),
+        pool, model, profile: target, quota: poolQuota(pool, usageProviders, { ...checkOpts, fallback: !review }),
         late: coordinator && modelRow?.lateFor?.includes(profile.role),
       },
     };

@@ -500,7 +500,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   if (!provider || disabledOverride) {
     const candidates = order.map((pool, index) => {
       const q = quota?.[pool];
-      const fallbackWeekly = index > 0 && !capped.has(pool) && Boolean(q?.fallbackWeeklyOverQuota);
+      const fallbackWeekly = index > 0 && !REVIEW_ROLES.has(found?.key) && !capped.has(pool) && Boolean(q?.fallbackWeeklyOverQuota);
       return {
         pool,
         ...(legacy ? { model: hopOf(pool)?.model } : choice(pool)),
