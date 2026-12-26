@@ -43,7 +43,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { gitExecOffLoop } from "./git-spawn.mjs";
-import { PreviewError, readProcStat } from "./preview-safe.mjs";
+import { PreviewError } from "./preview-safe.mjs";
 
 const BWRAP_PATH = "/usr/bin/bwrap";
 const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
@@ -882,9 +882,16 @@ function runGodotInBwrap({
     } catch {
       return resolveRun({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: false, bwrapFailed: true, stdout: "", stderr: "" });
     }
-    const childStartTime = process.platform === "linux" && child.pid
-      ? (readProcStat(child.pid)?.starttime ?? null)
-      : null;
+    let childStartTime = null;
+    let initialProcFailed = false;
+    if (process.platform === "linux" && child.pid) {
+      const initStat = readProcStatDetailed(child.pid);
+      if (initStat.ok) {
+        childStartTime = initStat.stat.starttime;
+      } else if (!initStat.gone) {
+        initialProcFailed = true;
+      }
+    }
     if (maskGitFile && child.stdio?.[3]) {
       child.stdio[3].on("error", () => {});
       try { child.stdio[3].end(); } catch {}
@@ -928,11 +935,21 @@ function runGodotInBwrap({
       if (done || diskExceeded) return;
       const cwdScan = scanDirectoryBytes(cwdReal, { skipGitDir: true });
       const homeScan = scanDirectoryBytes(homeReal);
-      const deletedBytes = scanSandboxDeletedBytes(child.pid, childStartTime, allowedDevs);
+      let deletedScan = { bytes: 0, unreadable: 0 };
+      if (process.platform === "linux") {
+        if (!childStartTime) {
+          if (isProcessAlive(child.pid)) {
+            deletedScan = { bytes: 0, unreadable: 1 };
+          }
+        } else {
+          deletedScan = scanSandboxDeletedBytes(child.pid, childStartTime, allowedDevs);
+        }
+      }
       if (
         cwdScan.unreadable > 0 ||
         homeScan.unreadable > 0 ||
-        cwdScan.bytes + homeScan.bytes + deletedBytes > maxScratchBytes
+        deletedScan.unreadable > 0 ||
+        cwdScan.bytes + homeScan.bytes + deletedScan.bytes > maxScratchBytes
       ) {
         diskExceeded = true;
         killSandbox();
@@ -967,7 +984,81 @@ function runGodotInBwrap({
     child.once("exit", (code, exitSignal) => {
       void finish(code, exitSignal);
     });
+    if (initialProcFailed) {
+      diskExceeded = true;
+      killSandbox();
+    }
   });
+}
+
+const MAPS_LINE_RE = /^([0-9a-f]+)-([0-9a-f]+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+):([0-9a-f]+)\s+(\d+)\s+(.*)$/i;
+
+function isGoneProcError(err) {
+  return err?.code === "ENOENT" || err?.code === "ESRCH";
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/** Count both logical file size and allocated disk blocks so fallocate -n cannot bypass the disk cap. */
+export function fileDiskBytes(st) {
+  const size = Number.isFinite(st?.size) && st.size > 0 ? st.size : 0;
+  const allocated = Number.isFinite(st?.blocks) && st.blocks > 0 ? st.blocks * 512 : 0;
+  return Math.max(size, allocated);
+}
+
+/** Encode Linux major:minor device numbers into st.dev format (matches glibc gnu_dev_makedev). */
+export function linuxMakeDev(major, minor) {
+  const maj = BigInt(major);
+  const min = BigInt(minor);
+  return Number(
+    ((maj & 0xfffn) << 8n) |
+    ((maj & ~0xfffn) << 32n) |
+    (min & 0xffn) |
+    ((min & ~0xffn) << 12n),
+  );
+}
+
+/**
+ * Read `/proc/<pid>/stat`, distinguishing a vanished process (`gone: true` on ENOENT/ESRCH)
+ * from an unreadable or malformed stat file (`gone: false`) on a live process.
+ */
+function readProcStatDetailed(pid, { procRoot = "/proc", readFile = readFileSync, platform = process.platform } = {}) {
+  if (platform !== "linux" || !Number.isInteger(pid) || pid <= 1) {
+    return { ok: false, gone: true, code: "ESRCH" };
+  }
+  let raw;
+  try {
+    raw = readFile(`${procRoot}/${pid}/stat`, "utf8");
+  } catch (err) {
+    return { ok: false, gone: isGoneProcError(err), code: err?.code ?? "EIO" };
+  }
+  const close = raw.lastIndexOf(")");
+  if (close === -1) return { ok: false, gone: false, code: "EINVAL" };
+  const fields = raw.slice(close + 2).trim().split(/\s+/);
+  // Fields after "<pid> (<comm>) ": 0=state, 1=ppid, 2=pgrp, ..., 19=starttime
+  if (fields.length < 20) return { ok: false, gone: false, code: "EINVAL" };
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  const starttime = fields[19];
+  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !/^\d+$/.test(starttime)) {
+    return { ok: false, gone: false, code: "EINVAL" };
+  }
+  return { ok: true, stat: { state, ppid, pgrp, starttime } };
+}
+
+function isPidLiveNonZombie(pid, opts) {
+  const stRes = readProcStatDetailed(pid, opts);
+  if (stRes.ok) return stRes.stat.state !== "Z";
+  return !stRes.gone;
 }
 
 function statDevSet(dirs) {
@@ -982,20 +1073,54 @@ function statDevSet(dirs) {
  * Collect the live descendant PIDs rooted at `rootPid` (inclusive), verifying `rootStartTime` so a reused root PID
  * can never pull in unrelated processes and skipping any candidate older than `rootStartTime`.
  * Uses the PPID tree rather than pgrp alone because bwrap runs with --new-session and branch scripts may call setsid().
+ * Returns `{ pids, unreadable }`, where `unreadable > 0` signals a failed `/proc` read on the live sandbox root or directory.
  */
-function collectSandboxPids(rootPid, rootStartTime) {
-  if (process.platform !== "linux" || !Number.isInteger(rootPid) || rootPid <= 1 || !rootStartTime) return [];
-  const rootStat = readProcStat(rootPid);
-  if (!rootStat || rootStat.starttime !== rootStartTime) return [];
+function collectSandboxPids(rootPid, rootStartTime, opts = {}) {
+  const {
+    procRoot = "/proc",
+    readdir = readdirSync,
+    lstat = lstatSync,
+    platform = process.platform,
+    myUid = typeof process.geteuid === "function" ? process.geteuid() : null,
+  } = opts;
+  if (platform !== "linux" || !Number.isInteger(rootPid) || rootPid <= 1) {
+    return { pids: [], unreadable: 0 };
+  }
+  if (!rootStartTime) {
+    return { pids: [], unreadable: isProcessAlive(rootPid) ? 1 : 0 };
+  }
+  const rootStatRes = readProcStatDetailed(rootPid, opts);
+  if (!rootStatRes.ok) {
+    return { pids: [], unreadable: rootStatRes.gone ? 0 : 1 };
+  }
+  if (rootStatRes.stat.starttime !== rootStartTime) return { pids: [], unreadable: 0 };
   let entries;
-  try { entries = readdirSync("/proc"); } catch { return []; }
+  try {
+    entries = readdir(procRoot);
+  } catch (err) {
+    return { pids: [], unreadable: isGoneProcError(err) ? 0 : 1 };
+  }
+  let unreadable = 0;
   const rootStartBig = BigInt(rootStartTime);
   const childrenByParent = new Map();
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
-    const st = readProcStat(pid);
-    if (!st || st.state === "Z") continue;
+    const stRes = readProcStatDetailed(pid, opts);
+    if (!stRes.ok) {
+      if (!stRes.gone) {
+        if (stRes.code === "EACCES" || stRes.code === "EPERM") {
+          let ownerUid = null;
+          try { ownerUid = lstat(`${procRoot}/${pid}`).uid; } catch { /* vanished */ }
+          if (myUid !== null && ownerUid === myUid) unreadable += 1;
+        } else {
+          unreadable += 1;
+        }
+      }
+      continue;
+    }
+    const st = stRes.stat;
+    if (st.state === "Z") continue;
     if (BigInt(st.starttime) < rootStartBig) continue;
     let list = childrenByParent.get(st.ppid);
     if (!list) {
@@ -1004,14 +1129,14 @@ function collectSandboxPids(rootPid, rootStartTime) {
     }
     list.push(pid);
   }
-  const result = [];
+  const pids = [];
   const visited = new Set();
   const queue = [rootPid];
   while (queue.length > 0) {
     const pid = queue.shift();
     if (visited.has(pid)) continue;
     visited.add(pid);
-    result.push(pid);
+    pids.push(pid);
     const kids = childrenByParent.get(pid);
     if (kids) {
       for (const kid of kids) {
@@ -1019,44 +1144,130 @@ function collectSandboxPids(rootPid, rootStartTime) {
       }
     }
   }
-  return result;
+  return { pids, unreadable };
 }
 
 /**
  * Measure total bytes held in unlinked-but-open regular files (nlink === 0, readlink ending with " (deleted)")
+ * AND unlinked file-backed memory mappings from `/proc/<pid>/maps` (even after closing the fd)
  * by the sandbox's own verified descendant processes on the writable host filesystems backing cwdReal/homeReal.
- * Deduplicates by (dev, ino) so dup'd or inherited fds to the same unlinked inode are counted only once.
+ * Counts `Math.max(st.size, st.blocks * 512)` for stat'd files and deduplicates by `(dev, ino)` across fds and mappings.
+ * Returns `{ bytes, unreadable }`, treating unreadable `/proc/<pid>/stat`, `/proc/<pid>/fd`, `/proc/<pid>/maps`,
+ * or `/proc/<pid>/map_files/<range>` (for deleted mappings on `allowedDevs` not already open via an fd)
+ * on a live non-zombie process as a check failure (`unreadable > 0`).
  */
-function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs) {
-  if (allowedDevs.size === 0) return 0;
-  const pids = collectSandboxPids(rootPid, rootStartTime);
-  if (pids.length === 0) return 0;
-  const seenInodes = new Set();
-  let bytes = 0;
+export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opts = {}) {
+  const {
+    procRoot = "/proc",
+    readdir = readdirSync,
+    readlink = readlinkSync,
+    readFile = readFileSync,
+    stat = statSync,
+  } = opts;
+  if (allowedDevs.size === 0) return { bytes: 0, unreadable: 0 };
+  const { pids, unreadable: pidUnreadable } = collectSandboxPids(rootPid, rootStartTime, opts);
+  let unreadable = pidUnreadable;
+  if (pids.length === 0) return { bytes: 0, unreadable };
+
+  const fdInodes = new Map();
+  const mapInodes = new Map();
+
+  // Pass 1: collect all unlinked open fds across every sandbox PID first so Pass 2 does not
+  // falsely fail closed when a deleted mapping in one PID still has an open fd in another PID.
   for (const pid of pids) {
-    const fdDir = `/proc/${pid}/fd`;
-    let fds;
-    try { fds = readdirSync(fdDir); } catch { continue; }
-    for (const fd of fds) {
-      if (!/^\d+$/.test(fd)) continue;
-      const fdPath = `${fdDir}/${fd}`;
-      let target;
-      try { target = readlinkSync(fdPath); } catch { continue; }
-      if (!target.endsWith(" (deleted)")) continue;
-      let st;
-      try { st = statSync(fdPath); } catch { continue; }
-      if (!st.isFile() || st.nlink !== 0) continue;
-      if (!allowedDevs.has(st.dev)) continue;
-      const key = `${st.dev}:${st.ino}`;
-      if (seenInodes.has(key)) continue;
-      seenInodes.add(key);
-      bytes += st.size;
+    const fdDir = `${procRoot}/${pid}/fd`;
+    let fds = null;
+    try {
+      fds = readdir(fdDir);
+    } catch (err) {
+      if (!isGoneProcError(err) && isPidLiveNonZombie(pid, opts)) unreadable += 1;
+    }
+    if (fds) {
+      for (const fd of fds) {
+        if (!/^\d+$/.test(fd)) continue;
+        const fdPath = `${fdDir}/${fd}`;
+        let target;
+        try {
+          target = readlink(fdPath);
+        } catch (err) {
+          if (!isGoneProcError(err) && isPidLiveNonZombie(pid, opts)) unreadable += 1;
+          continue;
+        }
+        if (!target.endsWith(" (deleted)")) continue;
+        let st;
+        try {
+          st = stat(fdPath);
+        } catch (err) {
+          if (!isGoneProcError(err) && isPidLiveNonZombie(pid, opts)) unreadable += 1;
+          continue;
+        }
+        if (!st.isFile() || st.nlink !== 0) continue;
+        if (!allowedDevs.has(st.dev)) continue;
+        const key = `${st.dev}:${st.ino}`;
+        if (!fdInodes.has(key)) {
+          fdInodes.set(key, fileDiskBytes(st));
+        }
+      }
     }
   }
-  return bytes;
+
+  // Pass 2: inspect /proc/<pid>/maps for deleted file-backed mappings on allowedDevs that
+  // are not already accounted for by fdInodes.
+  for (const pid of pids) {
+    const mapsPath = `${procRoot}/${pid}/maps`;
+    let mapsText = null;
+    try {
+      mapsText = readFile(mapsPath, "utf8");
+    } catch (err) {
+      if (!isGoneProcError(err) && isPidLiveNonZombie(pid, opts)) unreadable += 1;
+    }
+    if (mapsText) {
+      for (const line of mapsText.split("\n")) {
+        if (!line.endsWith(" (deleted)")) continue;
+        const match = MAPS_LINE_RE.exec(line);
+        if (!match) continue;
+        const [, startHex, endHex, , majHex, minHex, inodeStr, pathname] = match;
+        if (!pathname.endsWith(" (deleted)")) continue;
+        if (inodeStr === "0") continue;
+        const dev = linuxMakeDev(parseInt(majHex, 16), parseInt(minHex, 16));
+        if (dev === 0 || !allowedDevs.has(dev)) continue;
+        let key = `${dev}:${inodeStr}`;
+        if (fdInodes.has(key)) continue;
+
+        let entryBytes = null;
+        const mapFilePath = `${procRoot}/${pid}/map_files/${startHex}-${endHex}`;
+        try {
+          const st = stat(mapFilePath);
+          if (!st.isFile() || st.nlink !== 0 || !allowedDevs.has(st.dev)) continue;
+          key = `${st.dev}:${st.ino}`;
+          if (fdInodes.has(key)) continue;
+          entryBytes = fileDiskBytes(st);
+        } catch (err) {
+          if (isGoneProcError(err)) continue;
+          // On unprivileged Linux hosts, stat() on /proc/<pid>/map_files/<range> returns EPERM/EACCES
+          // due to the kernel capability check (proc_map_files_get_link requires CAP_CHECKPOINT_RESTORE
+          // or CAP_SYS_ADMIN), not only inside bwrap's user namespace. Do not trust offset + (end - start)
+          // from /proc/<pid>/maps (a single mapped page can hide a much larger unlinked file); fail closed.
+          if (isPidLiveNonZombie(pid, opts)) {
+            unreadable += 1;
+          }
+          continue;
+        }
+        const prev = mapInodes.get(key) ?? 0;
+        if (entryBytes > prev) mapInodes.set(key, entryBytes);
+      }
+    }
+  }
+
+  let bytes = 0;
+  for (const b of fdInodes.values()) bytes += b;
+  for (const [key, b] of mapInodes) {
+    if (!fdInodes.has(key)) bytes += b;
+  }
+  return { bytes, unreadable };
 }
 
-function scanDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
+function scanDirectoryBytes(rootDir, { skipGitDir = false, countAllocated = true } = {}) {
   let bytes = 0;
   let unreadable = 0;
   const stack = [rootDir];
@@ -1082,7 +1293,7 @@ function scanDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
         if (skipGitDir && dir === rootDir && entry.name === ".git") continue;
         stack.push(full);
       } else if (st.isFile()) {
-        bytes += st.size;
+        bytes += countAllocated ? fileDiskBytes(st) : st.size;
       }
     }
   }
@@ -1161,7 +1372,7 @@ export async function precompressWebAssets(outDir, cwd, {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
 
-  const totalRawOutput = sumDirectoryBytes(outDirReal);
+  const totalRawOutput = sumDirectoryBytes(outDirReal, { countAllocated: false });
   if (totalRawOutput > maxOutputBytes) {
     throw new PreviewError(
       "GODOT_OUTPUT_TOO_LARGE",
