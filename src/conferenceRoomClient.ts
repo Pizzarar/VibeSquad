@@ -182,6 +182,23 @@ async function uploadImage(id: string, file: File) {
   return data as { room: Room; image: RoomImage };
 }
 
+export type CreatedInboxCard = {
+  id: string;
+  title: string;
+  text: string;
+  teamId: string;
+  laneId: string;
+  status: string;
+  requestId?: string;
+};
+export type ToInboxResult = {
+  roomId: string;
+  requestId: string;
+  replayed: boolean;
+  fallback: boolean;
+  cards: CreatedInboxCard[];
+};
+
 export const conference = {
   addImage: uploadImage,
   removeImage: (id: string, imageId: string) => request<{ room: Room }>(`${roomPath(id)}/attachments/${encodeURIComponent(imageId)}`, "DELETE"),
@@ -198,6 +215,8 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  toInbox: (id: string, requestId?: string) =>
+    request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", requestId ? { requestId } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };

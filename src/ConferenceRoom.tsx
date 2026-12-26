@@ -2,7 +2,7 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
 import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -808,6 +808,10 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [seatsCheck, setSeatsCheck] = useState(0);
   const [pinnedQuote, setPinnedQuote] = useState("");
   const [parking, setParking] = useState(false);
+  const [inboxPreview, setInboxPreview] = useState(false);
+  const [creatingCards, setCreatingCards] = useState(false);
+  const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean } | null>(null);
+  const [cardsError, setCardsError] = useState("");
 
   // idea-2923 round 4 M1: re-fetch while a seat's availability check is pending, so it turns into a verdict on its own.
   useEffect(() => watchSeats(signal => conference.seats(signal), {
@@ -974,7 +978,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       roomGen.current += 1;
       setRoom(room);
       if (patch.title !== undefined || patch.archived) onEdit(room);
-      if (patch.slate !== undefined) setSlateDraft(null);
+      if (patch.slate !== undefined) { setSlateDraft(null); setInboxPreview(false); setCreatedCards(null); setCardsError(""); }
       if (patch.title !== undefined || patch.slate !== undefined) setGraduated(false);
       if (patch.title !== undefined) setRename(null);
     } catch (error) {
@@ -1021,6 +1025,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const draftKey = conferenceDraftKey(id);
     lock.current = true;
     setGraduated(false);
+    setInboxPreview(false);
+    setCreatedCards(null);
+    setCardsError("");
     setPitching(true);
     setError("");
     setPitchError("");
@@ -1171,6 +1178,85 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
 
   const pending = room.pendingImages ?? [];
   const thinking = running && latest && !(skinOn && room.relayActive === false) ? lineup[latest.replies.length] : undefined;
+
+  const slateCardPreview = canGraduate ? previewSlateCards(room.slate) : { items: [], fallback: false };
+
+  async function confirmToInbox() {
+    if (!room || !canGraduate || creatingCards || lock.current) return;
+    lock.current = true;
+    setCreatingCards(true);
+    setCardsError("");
+    setActionNotice(null);
+    try {
+      const result = await conference.toInbox(id);
+      setInboxPreview(false);
+      setCreatedCards({ cards: result.cards, replayed: result.replayed, fallback: result.fallback });
+      const count = result.cards.length;
+      setActionNotice({
+        text: result.replayed
+          ? `Already in Inbox (${count} ${count === 1 ? "card" : "cards"}).`
+          : `Created ${count} Inbox ${count === 1 ? "card" : "cards"}.`,
+      });
+    } catch (err) {
+      setCardsError(errorText(err));
+    } finally {
+      setCreatingCards(false);
+      lock.current = false;
+    }
+  }
+
+  const inboxCardsPanel = (
+    <>
+      {inboxPreview && canGraduate && (
+        <div className="conf-cards-panel" data-testid="conf-to-inbox-preview" role="region" aria-label="Preview Inbox cards">
+          <div className="conf-cards-panel-head">
+            <strong>
+              Will create {slateCardPreview.items.length} Inbox {slateCardPreview.items.length === 1 ? "card" : "cards"}
+            </strong>
+            {slateCardPreview.fallback && (
+              <span className="conf-cards-note">No separate items found — making 1 card from the whole outcome.</span>
+            )}
+          </div>
+          <ol className="conf-cards-list">
+            {slateCardPreview.items.map((item, idx) => (
+              <li key={idx}>
+                {item.section && <span className="conf-cards-sec">{item.section}: </span>}
+                <span>{normSingleLine(plainLine(item.text), 140) || normSingleLine(item.text, 140)}</span>
+              </li>
+            ))}
+          </ol>
+          {cardsError && <p className="conf-warning" role="alert">{cardsError}</p>}
+          <div className="conf-cards-actions">
+            <button type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-to-inbox-confirm" disabled={creatingCards} onClick={() => void confirmToInbox()}>
+              {creatingCards ? "Creating…" : `Create ${slateCardPreview.items.length} ${slateCardPreview.items.length === 1 ? "card" : "cards"}`}
+            </button>
+            <button type="button" className={skinOn ? "mock-t" : undefined} disabled={creatingCards} onClick={() => { setInboxPreview(false); setCardsError(""); }}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {createdCards && !inboxPreview && (
+        <div className="conf-cards-panel is-done" data-testid="conf-to-inbox-result" role="status">
+          <div className="conf-cards-panel-head">
+            <strong>
+              {createdCards.replayed
+                ? `Already in Inbox (${createdCards.cards.length} ${createdCards.cards.length === 1 ? "card" : "cards"})`
+                : `Created ${createdCards.cards.length} Inbox ${createdCards.cards.length === 1 ? "card" : "cards"}`}
+            </strong>
+            <button type="button" className={skinOn ? "mock-t" : undefined} onClick={() => setCreatedCards(null)}>Dismiss</button>
+          </div>
+          <ul className="conf-cards-list">
+            {createdCards.cards.map(card => (
+              <li key={card.id}>
+                <code>{card.id}</code> <span>{card.title}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
 
   async function takeToDecide() {
     if (!room || !canGraduate || takingToDecide) return;
@@ -1465,6 +1551,12 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   <span className="conf-mock-slate-sub">{room.slateFlagged ? (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.") : slateSummary.subtitle}</span>
                   <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
                 </button>
+                <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-to-inbox-btn"
+                  disabled={!canGraduate || creatingCards}
+                  title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Turn this outcome into Inbox cards"}
+                  onClick={() => { setInboxPreview(open => !open); setCardsError(""); }}>
+                  To Inbox cards
+                </button>
                 <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-take-to-decide"
                   disabled={!canGraduate || takingToDecide}
                   title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Put this outcome on the Decide page and open it"}
@@ -1472,6 +1564,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   Take to Decide
                 </button>
               </div>
+              {inboxCardsPanel}
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
                 {room.slateFlagged && <p className="conf-warning">The last round ended without a new outcome from {finalizerName}. Ask again, or let another model write it.</p>}
                 {slateDraft === null && <div className="conf-mock-slate-read">
@@ -1576,9 +1669,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button type="button" onClick={() => setRename(null)}>Cancel</button>
           </form>}
         <button disabled={locked} onClick={event => { askedFrom.current = event.currentTarget; setAsking("archive"); }}>Archive room</button>
+        <button type="button" data-testid="conf-to-inbox-btn" disabled={!canGraduate || creatingCards} onClick={() => { setInboxPreview(open => !open); setCardsError(""); }}>To Inbox cards</button>
         <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
         {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
       </div>
+      {inboxCardsPanel}
       {archiveAsk}
       {error && <p className="conf-warning" role="alert">{error}</p>}
       <div className="conf-layout">

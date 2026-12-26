@@ -1,5 +1,7 @@
 // @ts-expect-error The shared JS module has no declarations.
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { parseSlateItems } from "../server/conference-slate-items.mjs";
 import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
@@ -173,6 +175,13 @@ export function roomTranscript(room: Room): string {
   });
   if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";
+}
+
+export type SlateCardPreview = { items: { text: string; section: string }[]; fallback: boolean };
+
+/** Preview the Inbox cards that turning this Slate into cards will create (matches server parser). */
+export function previewSlateCards(slate: string): SlateCardPreview {
+  return parseSlateItems(slate) as SlateCardPreview;
 }
 
 export const transcriptFileName = (title: string) =>

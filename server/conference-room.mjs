@@ -1,14 +1,18 @@
 // Owner-only relay. Guest output is data. Only the finalizer's trailing slate
 // fence has structure, and only its contents carry over to the next round.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
+import { addInboxCardsAsync } from "./inbox.mjs";
 import * as council from "./council-ask.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
+import { formatSlateCardText, parseSlateItems } from "./conference-slate-items.mjs";
+
+export { parseSlateItems };
 
 export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
@@ -393,6 +397,12 @@ export function formatGraduateMessage(room) {
   ].join("\n");
 }
 
+export function slateToInboxRequestId(roomId, slate) {
+  const hash = createHash("sha256").update(String(slate ?? "").trim()).digest("hex").slice(0, 16);
+  const safeId = String(roomId ?? "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 48) || "room";
+  return `conf:${safeId}:${hash}`;
+}
+
 export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
@@ -707,6 +717,47 @@ export function createConferenceRoom(opts = {}) {
     return { agentId: riffBot.id, roomId: room.id, message };
   }
 
+  async function toInbox(id, { rootDir, requestId: callerRequestId } = {}) {
+    const room = graduationRoom(id);
+    const parsed = parseSlateItems(room.slate);
+    if (!parsed.items.length) throw new RoomError(400, "room slate is empty");
+    let requestId;
+    if (callerRequestId !== undefined) {
+      if (typeof callerRequestId !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(callerRequestId.trim())) {
+        throw new RoomError(400, "invalid requestId");
+      }
+      requestId = callerRequestId.trim();
+    } else {
+      requestId = slateToInboxRequestId(room.id, room.slate);
+    }
+    const ideas = parsed.items.map(item => formatSlateCardText(item, room.title, room.id));
+    const addCards = opts.addInboxCards ?? addInboxCardsAsync;
+    const result = await addCards({
+      ideas,
+      teamId: room.squad,
+      defaultLaneId: room.squad,
+      source: "conference",
+      splitDump: false,
+      requestId,
+      ...(opts.baseHome ? { baseHome: opts.baseHome } : {}),
+    }, rootDir ?? opts.rootDir);
+    return {
+      roomId: room.id,
+      requestId: result.requestId,
+      replayed: Boolean(result.replayed),
+      fallback: parsed.fallback,
+      cards: (result.added ?? []).map(card => ({
+        id: card.id,
+        title: card.title,
+        text: card.text,
+        teamId: card.teamId,
+        laneId: card.laneId,
+        status: card.status,
+        requestId: card.requestId,
+      })),
+    };
+  }
+
   function list({ squad, includeArchived } = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
       .map(({ rounds, docs = [], ...room }) => ({
@@ -714,7 +765,7 @@ export function createConferenceRoom(opts = {}) {
         roundCount: rounds.length, status: rounds.at(-1)?.status,
       }));
   }
-  return { addImage, changeDoc, create, graduate, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, round, startRound, stop };
+  return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, round, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -726,9 +777,10 @@ export async function handleConference(req, res, ctx) {
   const detail = /^rooms\/([\w-]+)$/.exec(path);
   const docs = /^rooms\/([\w-]+)\/docs(?:\/([\w-]+))?$/.exec(path);
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
+  const toInbox = /^rooms\/([\w-]+)\/to-inbox$/.exec(path);
   const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop|interrupt)$/.exec(path);
-  if (path !== "rooms" && !detail && !docs && !action && !graduate && !images) return fail(404, "unknown conference route");
+  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
     if (images) return await handleImages(req, res, ctx, service, images[1], images[2], searchParams);
@@ -750,6 +802,15 @@ export async function handleConference(req, res, ctx) {
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");
     if (graduate) return ok(await service.graduate(graduate[1], ctx));
+    if (toInbox) {
+      let body;
+      if (ctx.readBody) {
+        try { body = await ctx.readBody(req); }
+        catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
+      }
+      const requestId = body && typeof body === "object" && !Array.isArray(body) ? body.requestId : undefined;
+      return ok(await service.toInbox(toInbox[1], { rootDir: ctx.rootDir, requestId }));
+    }
     let body;
     try { body = await ctx.readBody(req); }
     catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }

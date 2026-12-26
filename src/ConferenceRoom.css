@@ -1386,3 +1386,57 @@ html[data-skin="final-mock"] .conf-mock-relay .conf-jump {
 }
 
 html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-reply"] { cursor: pointer; }
+
+.conf-cards-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #3a3f4b);
+  border-radius: 6px;
+  background: var(--surface, rgba(255, 255, 255, 0.03));
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.conf-cards-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.conf-cards-note {
+  color: var(--muted, #9aa4b2);
+  font-size: 12px;
+}
+.conf-cards-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+}
+.conf-cards-list li {
+  line-height: 1.35;
+  word-break: break-word;
+}
+.conf-cards-sec {
+  color: var(--muted, #9aa4b2);
+  font-weight: 600;
+}
+.conf-cards-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+html[data-skin="final-mock"] .conf-cards-panel {
+  margin: 0 10px 8px;
+  background: var(--mock-well, rgba(0, 0, 0, 0.14));
+  border-color: var(--mock-edge, rgba(255, 255, 255, 0.12));
+  color: var(--mock-body);
+}
+html[data-skin="final-mock"] .conf-cards-list code {
+  font-size: 12px;
+  opacity: 0.85;
+}
