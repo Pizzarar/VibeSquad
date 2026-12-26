@@ -64,6 +64,7 @@ function makeFixture(now) {
 
 async function openMockDecide(t, { width = 1440, height = 900, failAnswer = false } = {}, body) {
   const fx = makeFixture(Date.now());
+  const state = { failAnswer };
   const postedAnswers = [];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
@@ -80,7 +81,7 @@ async function openMockDecide(t, { width = 1440, height = 900, failAnswer = fals
         ["**/__vibesquad/decisions/answer", async (route) => {
           const payload = route.request().postDataJSON();
           postedAnswers.push(payload);
-          if (failAnswer) {
+          if (state.failAnswer) {
             await route.fulfill({
               json: {
                 ok: true,
@@ -140,7 +141,7 @@ async function openMockDecide(t, { width = 1440, height = 900, failAnswer = fals
       await page.getByTestId("shell-v2-decide-open").click();
     }
     await page.getByTestId("decide-mock-win").waitFor();
-    await body({ page, postedAnswers, openAgain: async () => {
+    await body({ page, postedAnswers, state, openAgain: async () => {
       await page.reload();
       if (width <= 480) {
         await page.locator("#shell-v2-phone-tab-needs").click();
@@ -171,3 +172,90 @@ test("Decide mock: queue row tag says 'Not sent yet' before and after reload fol
     assert.doesNotMatch(tagAfter, /^Draft$/i);
   });
 });
+
+for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`Decide mock: restored alternative pick shows selected and main button sends it (${vp.width}x${vp.height})`, { skip, timeout: 120_000 }, async (t) => {
+    await openMockDecide(t, { ...vp, failAnswer: true }, async ({ page, postedAnswers, state, openAgain }) => {
+      // On phone width the queue opens first; ensure the card is visible.
+      const ensureCardOpen = async () => {
+        const input = page.getByTestId("boring-decision-input-ny-draft-1");
+        if (!(await input.isVisible().catch(() => false))) {
+          await page.getByTestId("decide-mock-q-ny-draft-1").click();
+          await input.waitFor();
+        }
+      };
+      await ensureCardOpen();
+
+      // Add a note, pick the alternative (alt:1), send and fail so the saved draft {choice:"alt:1", text:...} persists.
+      await page.getByTestId("boring-decision-input-ny-draft-1").fill("Keep rollback ready");
+      await page.getByTestId("boring-decision-alt-ny-draft-1-1").click();
+      await page.getByTestId("boring-decision-send-now-btn").click();
+      await page.getByTestId("boring-decision-card-ny-draft-1").getByRole("alert").waitFor();
+      assert.equal(postedAnswers.length, 1);
+      assert.deepEqual(postedAnswers[0].answers, [
+        { id: "ny-draft-1", choice: "alt:1", text: "Keep rollback ready" },
+      ]);
+
+      // Backend recovers; reload page and assert nothing is sent without a press.
+      state.failAnswer = false;
+      await openAgain();
+      assert.equal(postedAnswers.length, 1, "nothing sent on reload without a press");
+      await ensureCardOpen();
+
+      // Queue row still says "Not sent yet".
+      if (vp.width > 480) {
+        const tag = (await page.getByTestId("decide-mock-q-ny-draft-1").locator(".bdd-mock-q-staged").innerText()).trim();
+        assert.equal(tag, "Not sent yet");
+      }
+
+      // Restored note is present.
+      assert.equal(await page.getByTestId("boring-decision-input-ny-draft-1").inputValue(), "Keep rollback ready");
+
+      // Restored alternative button shows as selected using existing .is-staged styling and aria-pressed.
+      const altBtn = page.getByTestId("boring-decision-alt-ny-draft-1-1");
+      assert.equal(await altBtn.getAttribute("aria-pressed"), "true", "restored alt option must have aria-pressed=true");
+      assert.ok((await altBtn.getAttribute("class") ?? "").includes("is-staged"), "restored alt option must have is-staged class");
+
+      // Lean option is still pressable and NOT selected.
+      const leanBtn = page.getByTestId("boring-decision-alt-ny-draft-1-0");
+      assert.equal(await leanBtn.getAttribute("aria-pressed"), "false", "lean option must not appear selected");
+      assert.ok(!(await leanBtn.getAttribute("class") ?? "").includes("is-staged"), "lean option must not have is-staged class");
+
+      // Main button names the restored pick and your note, never "Go with this and your note".
+      const mainBtn = page.getByTestId("decide-mock-lean-box-ny-draft-1").locator(".mock-b1");
+      const mainText = (await mainBtn.innerText()).trim();
+      assert.match(mainText, /Keep 80ms strict window/, `main button should name restored pick, got ${JSON.stringify(mainText)}`);
+      assert.match(mainText, /your note/i, `main button should mention note, got ${JSON.stringify(mainText)}`);
+      assert.doesNotMatch(mainText, /^Go with this/i);
+
+      // No horizontal overflow at this viewport or inside the main button.
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      assert.ok(overflow <= 2, `unexpected horizontal overflow ${overflow}px at ${vp.width}x${vp.height}`);
+      const btnFit = await mainBtn.evaluate((el) => ({
+        sw: el.scrollWidth,
+        cw: el.clientWidth,
+        sh: el.scrollHeight,
+        ch: el.clientHeight,
+      }));
+      assert.ok(btnFit.sw <= btnFit.cw + 1, `main button text overflows horizontally: ${JSON.stringify(btnFit)}`);
+      assert.ok(btnFit.sh <= btnFit.ch + 1, `main button text overflows vertically: ${JSON.stringify(btnFit)}`);
+
+      // Optional visual capture when VS_TEST_SHOT_DIR is set.
+      if (process.env.VS_TEST_SHOT_DIR) {
+        const { mkdirSync } = await import("node:fs");
+        mkdirSync(process.env.VS_TEST_SHOT_DIR, { recursive: true });
+        await page.getByTestId("decide-mock-lean-box-ny-draft-1").scrollIntoViewIfNeeded();
+        await page.screenshot({ path: `${process.env.VS_TEST_SHOT_DIR}/restored-${vp.width}x${vp.height}.png` });
+      }
+
+      // Press the main button and assert the posted choice is the alternative (alt:1), NOT lean.
+      await mainBtn.click();
+      await page.getByTestId("boring-decision-send-now-btn").click();
+      await page.getByTestId("decide-mock-receipt").waitFor();
+      assert.equal(postedAnswers.length, 2);
+      assert.deepEqual(postedAnswers[1].answers, [
+        { id: "ny-draft-1", choice: "alt:1", text: "Keep rollback ready" },
+      ]);
+    });
+  });
+}
