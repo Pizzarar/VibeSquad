@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { DiagnosticsModal } from "./DiagnosticsModal";
 import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
 import { getTeams, isHubLane, useTeams } from "./teams";
-import { useStaleBuild } from "./userName";
+import { isStaleBuildUnknown, staleBuildReasonLabel, useStaleBuild } from "./userName";
 import { vsGitCommits, vsGitStatus, type VsCommitMeta } from "./vsGit";
 import { subscribeBugsHits } from "./shellV2BugsHits";
 import { openOneChat } from "./openOneChat";
@@ -156,7 +156,9 @@ function TryFallback({ projectId, changes, digestUnavailable, onOpenDiagnostics 
             <code title={checkout.head.sha}>{checkout.head.shortSha}</code> {checkout.head.subject}
           </> : "Unavailable"}</dd></div>
         </dl>}
-      {runtime && <p>VibeSquad runtime build <code>{runtime.built}</code> is {runtime.behind} {runtime.behind === 1 ? "commit" : "commits"} behind <code>{runtime.head}</code>.</p>}
+      {runtime && (isStaleBuildUnknown(runtime)
+        ? <p>VibeSquad runtime build freshness unknown ({staleBuildReasonLabel(runtime.reason)}).</p>
+        : <p>VibeSquad runtime build <code>{runtime.built}</code> is {runtime.behind} {runtime.behind === 1 ? "commit" : "commits"} behind <code>{runtime.head}</code>.</p>)}
       <div className="shell-v2-try-fallback-actions">
         <details>
           <summary>Register a preview</summary>
