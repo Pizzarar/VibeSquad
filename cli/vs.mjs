@@ -5179,6 +5179,8 @@ function commandWorktree(flags) {
               liveCwds,
               liveAgentIds: liveIds,
               creatorCwds,
+              // idea-2758: skip the read-only TTL inventory while --apply holds the sanctuary sweep lock.
+              reportTtl: !apply,
               refreshLiveCwds: refreshScratchCwds,
               refreshLiveAgentIds: refreshScratchIds,
               heartbeat,
@@ -5196,8 +5198,8 @@ function commandWorktree(flags) {
       sizes: Boolean(flags.sizes),
       repoFilter: flags.here ? (r) => path.resolve(r.repoRoot).toLowerCase() === here : null,
     });
-    if (apply && !liveCwds) process.stderr.write("Warning: agent roster unreadable; nothing removed (live-cwd guard fails closed).\n");
-    if (res.busy) process.stderr.write("Warning: another worktree sweep holds the sanctuary lock; nothing removed.\n");
+    if (apply && !liveCwds && !res.busy) process.stderr.write("Warning: agent roster unreadable; nothing removed (live-cwd guard fails closed).\n");
+    if (res.busy) process.stderr.write(`Warning: another worktree sweep holds the sanctuary lock; busy, nothing removed (exit ${remoteExec.EXIT_BUSY}).\n`);
     if (flags.keeps) {
       // idea-3484: the land-or-drop list (kept unmerged / dirty trees by lane). Read-only; removes nothing.
       const rep = landOrDropReport(res, roster);
@@ -5230,9 +5232,9 @@ function commandWorktree(flags) {
           s.remotePending = 0;
         }
       }
-      const out = flags.summary ? { root: res.root, apply, summary: res.summary, dangling: res.dangling.length } : res;
+      const out = flags.summary ? { root: res.root, apply, ...(res.busy ? { busy: true } : {}), summary: res.summary, dangling: res.dangling.length } : res;
       process.stdout.write(JSON.stringify(out, null, 2) + "\n");
-      return 0;
+      return res.busy ? remoteExec.EXIT_BUSY : 0;
     })();
   }
 
