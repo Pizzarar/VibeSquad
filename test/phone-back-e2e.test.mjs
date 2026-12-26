@@ -325,6 +325,8 @@ test("phone Back closes stacked Pairing, Bug Sheet + Draw dialog, and menu navig
   for (const kind of ["usage", "conference", "storybook", "ask"]) {
     const { context, page, appUrl, errors } = await openPhone();
     try {
+      const surfaceBefore = await page.getByTestId("phone-cockpit").getAttribute("data-surface");
+      const activeTabBefore = await page.locator('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]').getAttribute("id");
       await page.getByTestId("phone-more").tap();
       const drawer = page.getByTestId("phone-drawer");
       await drawer.waitFor();
@@ -355,7 +357,8 @@ test("phone Back closes stacked Pairing, Bug Sheet + Draw dialog, and menu navig
         await page.getByTestId("council-ask-modal").waitFor();
         await page.goBack();
         await page.getByTestId("council-ask-modal").waitFor({ state: "detached" });
-        assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "riffbot", "stays on RiffBot after Back closes modal");
+        assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "stays on prior surface after Back closes modal");
+        assert.equal(await page.locator('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]').getAttribute("id"), activeTabBefore, "stays on prior tab after Back closes modal");
       }
       assert.equal(await page.getByTestId("phone-drawer").count(), 0, `${kind}: ⋯ menu does not reopen on Back`);
       assert.equal(page.url(), appUrl, `${kind}: Back returns to base app URL`);
