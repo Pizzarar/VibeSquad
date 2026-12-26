@@ -20,6 +20,7 @@ import {
   loadCollapsedGroups,
   pickDefaultSortFilter,
   saveCollapsedGroups,
+  splitFilenameForDisplay,
   toggleFolderSelection,
   type DedupedAsset,
   type FolderGroup,
@@ -141,6 +142,8 @@ function VirtualFolderGrid({
           const isActive = activeKey === entry.key;
           const status = classifySortStatus(entry.asset, verdicts);
           const writable = !entry.asset.manifest?.pruned && entry.asset.manifest?.source !== "repo-scratch";
+          const copiesTitle = entry.copies.map((c) => c.path).join("\n");
+          const nameParts = splitFilenameForDisplay(entry.asset.name);
           return (
             <div
               key={entry.key}
@@ -167,7 +170,7 @@ function VirtualFolderGrid({
                 className="dr-browse-tile"
                 aria-label={entry.asset.name}
                 aria-pressed={isSelected}
-                title={entry.copies.map((c) => c.path).join("\n")}
+                title={copiesTitle}
                 onClick={(e) => onTileClick(entry, e)}
                 onDoubleClick={() => onTileDoubleClick(entry)}
               >
@@ -175,7 +178,10 @@ function VirtualFolderGrid({
                   <BoardThumbnail key={entry.key} cwd={cwd} asset={entry.asset} />
                 </span>
                 <span className="dr-browse-caption">
-                  <strong>{entry.asset.name}</strong>
+                  <strong className="dr-browse-name" title={copiesTitle}>
+                    <span className="dr-browse-name-head">{nameParts.head}</span>
+                    {nameParts.tail && <span className="dr-browse-name-tail">{nameParts.tail}</span>}
+                  </strong>
                   <span className="dr-browse-meta">
                     <span className="dr-browse-status" data-status={status}>
                       {status === "kept" ? "Kept" : status === "removed" ? "Hidden" : status === "redo" ? "Redo" : "To review"}

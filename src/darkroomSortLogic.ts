@@ -570,3 +570,27 @@ export function collectRemovedPaths(entries: readonly DedupedAsset[]): string[] 
   }
   return [...paths].sort((a, b) => a.localeCompare(b));
 }
+
+/**
+ * Splits a long filename into a truncatable head and a protected tail so flex
+ * middle-truncation keeps the distinguishing suffix and extension visible.
+ */
+export function splitFilenameForDisplay(name: string, tailChars = 12): { head: string; tail: string } {
+  if (!name || name.length <= tailChars + 4) return { head: name, tail: "" };
+  const ideal = name.length - tailChars;
+  const minIdx = Math.max(4, name.length - (tailChars + 3));
+  const maxIdx = Math.min(name.length - 6, name.length - Math.max(6, tailChars - 4));
+  let splitAt = ideal;
+  let bestDist = Infinity;
+  for (let i = minIdx; i <= maxIdx; i++) {
+    const ch = name[i];
+    if (ch === "_" || ch === "-" || ch === "." || ch === " ") {
+      const dist = Math.abs(i - ideal);
+      if (dist < bestDist) {
+        bestDist = dist;
+        splitAt = i;
+      }
+    }
+  }
+  return { head: name.slice(0, splitAt), tail: name.slice(splitAt) };
+}

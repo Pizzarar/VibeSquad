@@ -63,6 +63,27 @@ function buildFixture(total) {
       verdict: "NEEDS_REVIEW",
     });
   }
+  // Long generated names that share a long prefix (M1: suffix must remain distinguishable)
+  items.push({
+    source: "generated",
+    path: "art/cast/AI_gemini_2026-10-31_sprite_armored_scav_f0.png",
+    name: "AI_gemini_2026-10-31_sprite_armored_scav_f0.png",
+    ext: "png",
+    size: 6144,
+    modifiedAt: "2026-12-20T12:00:00Z",
+    unit: "cast",
+    verdict: "NEEDS_REVIEW",
+  });
+  items.push({
+    source: "generated",
+    path: "art/cast/AI_gemini_2026-10-31_sprite_armored_scav_f1.png",
+    name: "AI_gemini_2026-10-31_sprite_armored_scav_f1.png",
+    ext: "png",
+    size: 6145,
+    modifiedAt: "2026-12-20T12:00:00Z",
+    unit: "cast",
+    verdict: "NEEDS_REVIEW",
+  });
   // Exact duplicate pair across working copy
   items.push({
     source: "generated",
@@ -217,6 +238,31 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     // Duplicate badge shows 2 copies for shared_hero.png
     await page.getByText("2 copies").waitFor();
 
+    // M1: Long filenames in art/cast keep distinguishing suffix visible + hover title + consistent card height
+    for (const suffix of ["_scav_f0.png", "_scav_f1.png"]) {
+      const nameEl = page.locator('.dr-browse-group[data-folder-id="art/cast"] .dr-browse-name', { hasText: suffix }).first();
+      await nameEl.waitFor();
+      const info = await nameEl.evaluate((el) => {
+        const tail = el.querySelector(".dr-browse-name-tail");
+        const card = el.closest(".dr-browse-card");
+        const nameRect = el.getBoundingClientRect();
+        const tailRect = tail?.getBoundingClientRect();
+        return {
+          title: el.getAttribute("title") ?? "",
+          tailText: tail?.textContent ?? "",
+          tailVisible: Boolean(tailRect && tailRect.width > 0 && tailRect.right <= nameRect.right + 1 && tail.scrollWidth <= tail.clientWidth + 1),
+          cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
+        };
+      });
+      assert.match(info.title, new RegExp(`AI_gemini_2026-10-31_sprite_armored${suffix.replace(".", "\\.")}`));
+      assert.equal(info.tailText, suffix);
+      assert.equal(info.tailVisible, true, `Desktop card tail ${suffix} must be fully visible`);
+      assert.equal(info.cardHeight, 192, "Desktop card height stays 192px for virtualization");
+    }
+    if (process.env.VS_TEST_DARKROOM_SORT_SHOTS) {
+      await page.screenshot({ path: join(shotsDir, "hub733-desktop-browse.png") });
+    }
+
     // Search filters by name/folder; typing 'k' or 'x' in search box must NOT trigger sort shortcuts
     const search = page.getByRole("searchbox", { name: "Search name or folder" });
     await search.fill("kx");
@@ -235,6 +281,56 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.getByTestId("dr-bulk-bar").waitFor();
     assert.match(await page.getByTestId("dr-bulk-bar").textContent(), /20 selected/);
     assert.match(await page.getByTestId("dr-bulk-hide-hint").textContent(), /Hides only\. Files stay\./);
+    const bulkHintStyle = await page.getByTestId("dr-bulk-hide-hint").evaluate((el) => {
+      const parseRgb = (s) => {
+        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0, 0, 0, 0];
+      };
+      const lum = ([r, g, b]) => {
+        const ch = [r, g, b].map((v) => {
+          const x = v / 255;
+          return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      };
+      let bg = [0, 0, 0, 0];
+      for (let node = el; node; node = node.parentElement) {
+        const c = parseRgb(getComputedStyle(node).backgroundColor);
+        if (c[3] >= 0.9) { bg = c; break; }
+      }
+      const cs = getComputedStyle(el);
+      const fg = parseRgb(cs.color);
+      const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+      return { fontSize: parseFloat(cs.fontSize), contrast: (hi + 0.05) / (lo + 0.05) };
+    });
+    assert.ok(bulkHintStyle.fontSize >= 13, `Bulk hide hint fontSize < 13: ${bulkHintStyle.fontSize}`);
+    assert.ok(bulkHintStyle.contrast >= 4.5, `Bulk hide hint dark contrast < 4.5: ${bulkHintStyle.contrast.toFixed(2)}`);
+    // Check light theme contrast on bulk hide hint too
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+    const bulkHintLightContrast = await page.getByTestId("dr-bulk-hide-hint").evaluate((el) => {
+      const parseRgb = (s) => {
+        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0, 0, 0, 0];
+      };
+      const lum = ([r, g, b]) => {
+        const ch = [r, g, b].map((v) => {
+          const x = v / 255;
+          return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      };
+      let bg = [0, 0, 0, 0];
+      for (let node = el; node; node = node.parentElement) {
+        const c = parseRgb(getComputedStyle(node).backgroundColor);
+        if (c[3] >= 0.9) { bg = c; break; }
+      }
+      const fg = parseRgb(getComputedStyle(el).color);
+      const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+      return (hi + 0.05) / (lo + 0.05);
+    });
+    assert.ok(bulkHintLightContrast >= 4.5, `Bulk hide hint light contrast < 4.5: ${bulkHintLightContrast.toFixed(2)}`);
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+
     await page.getByTestId("dr-bulk-bar").getByRole("button", { name: "Hide", exact: true }).click();
     await page.getByRole("button", { name: /Hidden 20/ }).waitFor();
 
@@ -282,12 +378,60 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.getByTestId("dr-go-through-btn").click();
     await page.getByTestId("dr-sort-mode").waitFor();
     const initialCounter = await page.getByTestId("dr-sort-counter").textContent();
-    assert.match(initialCounter, /^1 of 83$/);
+    assert.match(initialCounter, /^1 of 85$/);
 
     // "To review" appears once in the sort header when filter === item status
     assert.equal(await page.locator(".dr-sort-filter-pill").count(), 0, "Duplicate To review pill omitted");
-    // Remove reassurance hint is shown near Remove
+    // Remove reassurance hint is shown near Remove, readable size & contrast in dark and light themes (L2)
     assert.match(await page.locator(".dr-sort-remove-hint").textContent(), /hides only/i);
+    const measureHint = () => page.locator(".dr-sort-remove-hint").evaluate((el) => {
+      const parseRgb = (s) => {
+        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0, 0, 0, 0];
+      };
+      const lum = ([r, g, b]) => {
+        const ch = [r, g, b].map((v) => {
+          const x = v / 255;
+          return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      };
+      let bg = [0, 0, 0, 0];
+      for (let node = el; node; node = node.parentElement) {
+        const c = parseRgb(getComputedStyle(node).backgroundColor);
+        if (c[3] >= 0.9) { bg = c; break; }
+      }
+      const cs = getComputedStyle(el);
+      const fg = parseRgb(cs.color);
+      const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+      return { fontSize: parseFloat(cs.fontSize), contrast: (hi + 0.05) / (lo + 0.05) };
+    });
+    const sortHintDark = await measureHint();
+    assert.ok(sortHintDark.fontSize >= 13, `Sort remove hint fontSize < 13: ${sortHintDark.fontSize}`);
+    assert.ok(sortHintDark.contrast >= 4.5, `Sort remove hint dark contrast < 4.5: ${sortHintDark.contrast.toFixed(2)}`);
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+    const sortHintLight = await measureHint();
+    assert.ok(sortHintLight.contrast >= 4.5, `Sort remove hint light contrast < 4.5: ${sortHintLight.contrast.toFixed(2)}`);
+    if (process.env.VS_TEST_DARKROOM_SORT_SHOTS) {
+      await page.screenshot({ path: join(shotsDir, "hub733-light-sort.png") });
+    }
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+
+    // L1: Annotate button has proper button styling (border/background/padding) on desktop
+    const desktopAnnotate = await page.getByRole("button", { name: "Annotate", exact: true }).evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        borderTopWidth: parseFloat(cs.borderTopWidth),
+        backgroundColor: cs.backgroundColor,
+        paddingLeft: parseFloat(cs.paddingLeft),
+      };
+    });
+    assert.ok(desktopAnnotate.borderTopWidth >= 1, `Desktop Annotate missing border: ${JSON.stringify(desktopAnnotate)}`);
+    assert.notEqual(desktopAnnotate.backgroundColor, "rgba(0, 0, 0, 0)", "Desktop Annotate missing background");
+    assert.ok(desktopAnnotate.paddingLeft >= 6, `Desktop Annotate padding too small: ${desktopAnnotate.paddingLeft}`);
+    if (process.env.VS_TEST_DARKROOM_SORT_SHOTS) {
+      await page.screenshot({ path: join(shotsDir, "hub733-desktop-sort.png") });
+    }
 
     // Small 64x64 sprite scales to whole-number integer factor > 1x in Fit mode, and 1x/Fit toggle works
     const img = page.locator(".dr-sort-media").first();
@@ -303,17 +447,17 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.getByRole("group", { name: "Picture size" }).getByRole("button", { name: "Fit", exact: true }).click();
     assert.ok(Number(await img.getAttribute("data-scale")) > 1);
 
-    // ArrowRight moves to 2 of 83; K keeps and stays at 2 of 82; X removes and stays at 2 of 81; U undoes back to 82
+    // ArrowRight moves to 2 of 85; K keeps and stays at 2 of 84; X removes and stays at 2 of 83; U undoes back to 84
     await page.keyboard.press("ArrowRight");
-    assert.match(await page.getByTestId("dr-sort-counter").textContent(), /^2 of 83$/);
+    assert.match(await page.getByTestId("dr-sort-counter").textContent(), /^2 of 85$/);
     await page.keyboard.press("k");
-    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 82");
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 84");
     await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
     await page.keyboard.press("x");
-    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 81");
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 83");
     await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
     await page.keyboard.press("u");
-    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 82"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 84"));
     await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
 
     // Fast keys queue: 3 rapid presses during slow 120ms saves all apply in order with zero lost keys
@@ -322,7 +466,7 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.keyboard.press("k");
     await page.keyboard.press("k");
     await page.keyboard.press("x");
-    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 79"), undefined, { timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 81"), undefined, { timeout: 10_000 });
     statusDelayMs = 0;
     assert.equal(statusPosts.length - beforeFast, 3, "All 3 fast keys should have been saved");
     const last3Verdicts = statusPosts.slice(-3).map((p) => p.verdict);
@@ -336,13 +480,13 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.keyboard.press("Escape");
     assert.equal(await page.getByTestId("dr-sort-inline-redo").count(), 0);
     await page.getByTestId("dr-sort-mode").waitFor();
-    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 79$/);
+    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 81$/);
     // R -> Enter marks Redo with note and advances while staying in sort mode
     await page.keyboard.press("r");
     await page.getByTestId("dr-sort-inline-redo").waitFor();
     await page.getByLabel("Redo note").fill("sharper rim");
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 78"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 80"));
     await page.getByTestId("dr-sort-mode").waitFor();
     const redoAlert = await page.getByTestId("dr-sort-alert").textContent();
     assert.doesNotMatch(redoAlert ?? "", /overlord/i);
@@ -351,7 +495,7 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     failSortStatus = true;
     await page.keyboard.press("k");
     await page.locator('[data-testid="dr-sort-alert"][role="alert"]').waitFor();
-    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 78$/);
+    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 80$/);
     failSortStatus = false;
 
     // Annotate button still opens the full stage editor; Esc returns to sort mode
@@ -385,10 +529,48 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     assert.ok(checkBox && checkBox.height >= 44 && checkBox.width >= 44, `Phone select box < 44px: ${JSON.stringify(checkBox)}`);
     assert.ok(keepBox && keepBox.height >= 44, `Phone Keep button < 44px: ${JSON.stringify(keepBox)}`);
     assert.ok(removeBox && removeBox.height >= 44, `Phone Hide button < 44px: ${JSON.stringify(removeBox)}`);
+    // M1 on phone: long filenames keep distinguishing suffix visible and card height stays 232px
+    for (const suffix of ["_scav_f0.png", "_scav_f1.png"]) {
+      const nameEl = page.locator('.dr-browse-group[data-folder-id="art/cast"] .dr-browse-name', { hasText: suffix }).first();
+      await nameEl.waitFor();
+      const info = await nameEl.evaluate((el) => {
+        const tail = el.querySelector(".dr-browse-name-tail");
+        const card = el.closest(".dr-browse-card");
+        const nameRect = el.getBoundingClientRect();
+        const tailRect = tail?.getBoundingClientRect();
+        return {
+          title: el.getAttribute("title") ?? "",
+          tailVisible: Boolean(tailRect && tailRect.width > 0 && tailRect.right <= nameRect.right + 1 && tail.scrollWidth <= tail.clientWidth + 1),
+          cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
+        };
+      });
+      assert.match(info.title, new RegExp(`AI_gemini_2026-10-31_sprite_armored${suffix.replace(".", "\\.")}`));
+      assert.equal(info.tailVisible, true, `Phone card tail ${suffix} must be fully visible`);
+      assert.equal(info.cardHeight, 232, "Phone card height stays 232px for virtualization");
+    }
+    if (process.env.VS_TEST_DARKROOM_SORT_SHOTS) {
+      await page.screenshot({ path: join(shotsDir, "hub733-phone-browse.png") });
+    }
     await page.getByTestId("dr-go-through-btn").click();
     await page.getByTestId("dr-sort-mode").waitFor();
     const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     assert.equal(phoneOverflow, false, "No horizontal overflow on phone sort mode 390x844");
+    // L1 on phone: Annotate has button border, background, and >= 44px touch target
+    const phoneAnnotate = await page.getByRole("button", { name: "Annotate", exact: true }).evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        borderTopWidth: parseFloat(cs.borderTopWidth),
+        backgroundColor: cs.backgroundColor,
+        height: rect.height,
+      };
+    });
+    assert.ok(phoneAnnotate.borderTopWidth >= 1, `Phone Annotate missing border: ${JSON.stringify(phoneAnnotate)}`);
+    assert.notEqual(phoneAnnotate.backgroundColor, "rgba(0, 0, 0, 0)", "Phone Annotate missing background");
+    assert.ok(phoneAnnotate.height >= 44, `Phone Annotate height < 44px: ${phoneAnnotate.height}`);
+    if (process.env.VS_TEST_DARKROOM_SORT_SHOTS) {
+      await page.screenshot({ path: join(shotsDir, "hub733-phone-sort.png") });
+    }
     assert.equal(await page.getByRole("button", { name: /Keep/ }).isVisible(), true);
     assert.equal(await page.getByRole("button", { name: /Hide/ }).isVisible(), true);
     assert.equal(await page.getByRole("button", { name: /Redo/ }).isVisible(), true);
@@ -463,7 +645,7 @@ test("Darkroom 5,000-item fixture virtualizes DOM and stays responsive", { skip 
       await page.getByTestId("dr-browse").waitFor();
 
       // Confirm all 5,000+ items are loaded without truncation warning
-      await page.getByRole("button", { name: /To review 5003/ }).waitFor();
+      await page.getByRole("button", { name: /To review 5005/ }).waitFor();
       assert.equal(await page.getByTestId("dr-skipped-warning").count(), 0);
 
       // Virtualization: rendered DOM cards are far fewer than the 1,250 items in the open folder

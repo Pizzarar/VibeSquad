@@ -487,7 +487,7 @@ export function DarkroomSortMode({
             Crisp
           </button>
           {current && (
-            <button type="button" className="mock-t" onClick={() => onAnnotate(current)}>
+            <button type="button" className="mock-t dr-sort-annotate-btn" onClick={() => onAnnotate(current)}>
               Annotate
             </button>
           )}
