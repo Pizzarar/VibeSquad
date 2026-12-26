@@ -6,7 +6,7 @@ import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -632,4 +632,40 @@ test("2067-13: scheduler-owned worker (vs.scheduler-attempt) skips auto-continue
   await guard.evaluateWorker({ ...w, status: "running" }, { usedTokens: 155_000 });
   const softPing = sent.find((s) => s.id === lead.id);
   assert.match(softPing.text, /spawn a fresh worker from its final note/);
+});
+
+function readTeamLog() {
+  try {
+    return readFileSync(path.join(VS_HOME, "teams", "vibesquad", "log.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+test("2067-14: revived worker with respawnedAs but no guard mark still gets its [done] digest and close", async () => {
+  writeTeams();
+  const w = makeWorker("rn-revived", { labels: { job: "unit-2067-demo", [RESPAWNED_AS_LABEL]: "rn-old-succ" } });
+  const lead = makeLead();
+  setGuardMarks({});
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-revived": mkTimeline(ORIG_PROMPT, "PASS: revived worker finished cleanly.") },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t-rev-1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0);
+    const doneEntries = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-revived");
+    assert.equal(doneEntries.length, 1, "revived worker must still receive its [done] digest");
+    assert.match(doneEntries[0].text, /revived worker finished cleanly/);
+    // Once scanLogs sees the [done] entry, a turn_ended closes (auto-archives) the revived worker.
+    host.scanLogs();
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t-rev-2", outcome: { kind: "completed" } });
+    assert.ok(backend.archived.includes("rn-revived"), "revived worker must still be closed by closeFinishedWorker");
+  } finally {
+    host.dispose();
+  }
 });

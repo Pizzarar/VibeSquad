@@ -5933,7 +5933,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null): Promise<{ handled: boolean }> {
       const deadId = String(agent?.id ?? "").trim();
       if (!deadId) return { handled: false };
-      if (contextResumeInFlight.has(deadId) || contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: true };
+      if (contextResumeInFlight.has(deadId)) return { handled: true };
       const title = String(me?.title ?? agent?.title ?? "").trim() || deadId;
       if (isDigestAgent(labels, title) || isSeatTranscript(agent) || isSeatTranscript(me) || isSeatTranscript({ labels })) return { handled: false };
       if (labels.conferenceRoom || labels["vs.conference"] || labels.seat || String(labels.role ?? (me as any)?.role ?? agent?.role ?? "").trim().toLowerCase() === "guest") return { handled: false };
@@ -5942,6 +5942,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (me?.status === "cancelled" || me?.status === "closed" || agent?.status === "cancelled" || agent?.status === "closed") return { handled: false };
       if (isWorkerBusy(agent) || isWorkerBusy(me)) return { handled: false };
       if (!hasWorkerContextMark(deadId, baseDir())) return { handled: false };
+      if (contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: true };
 
       contextResumeInFlight.add(deadId);
       try {
