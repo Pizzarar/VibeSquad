@@ -115,7 +115,7 @@ test("summaryLine + CLI: line format, --json shape, usage exit 2, report-only ex
   const js = await run({ _: ["check", "efi"], json: true }, async () => snap);
   const parsed = JSON.parse(js.o);
   assert.equal(js.code, 0);
-  assert.deepEqual(Object.keys(parsed), ["schemaVersion", "project", "ref", "sha", "generatedAt", "entities", "findings", "warnings", "glossary", "arc", "progress"]);
+  assert.deepEqual(Object.keys(parsed), ["schemaVersion", "project", "ref", "sha", "generatedAt", "entities", "findings", "warnings", "commitDate", "fetchedAt", "glossary", "arc", "progress", "defaultRef", "availableRefs"]);
   assert.equal(parsed.findings.length, 3);
   assert.equal((await run({ _: [] })).code, 2);
   assert.equal((await run({ _: ["check"] })).code, 2);
@@ -295,5 +295,102 @@ test("security: resolveProject and isSafeGitDir refuse symlinked .git, crafted g
     other.cleanup();
     real.cleanup();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("freshness + ref query param: commitDate, fetchedAt, availableRefs, review-branch read without touching main, and 400 on bad refs", async () => {
+  clearStorybookCache();
+  const f = makeFakeRepo();
+  const localRoot = path.join(tmp, "ref-root");
+  const stampHome = path.join(tmp, "ref-home");
+  fs.mkdirSync(localRoot, { recursive: true });
+  const localMw = createVibesquadMiddleware(localRoot, {
+    storybook: {
+      teams: [{ id: "efi", paths: ["f"] }],
+      resolvePath: (p) => (p === "f" ? f.clone : null),
+      runChecks: mkChecks([]),
+      fetchOpts: { home: stampHome },
+    },
+  });
+  const localSrv = http.createServer((req, res) => localMw(req, res, () => { res.statusCode = 404; res.end("no"); }));
+  const localPort = await new Promise((r) => localSrv.listen(0, "127.0.0.1", () => r(localSrv.address().port)));
+  const reqJson = (method, url, headers = {}) => new Promise((resolve, reject) => {
+    const rq = http.request({ host: "127.0.0.1", port: localPort, method, path: url, headers }, (res) => {
+      let b = ""; res.on("data", (c) => { b += c; }); res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(b) }));
+    });
+    rq.on("error", reject); rq.end();
+  });
+
+  try {
+    // 1. Default snapshot includes commitDate, fetchedAt: null (never fetched), defaultRef, availableRefs
+    const s0 = await reqJson("GET", "/api/storybook/efi");
+    assert.equal(s0.status, 200);
+    assert.equal(s0.body.ref, "origin/main");
+    assert.equal(s0.body.defaultRef, "origin/main");
+    assert.deepEqual(s0.body.availableRefs, ["origin/main"]);
+    assert.ok(s0.body.commitDate && Number.isFinite(Date.parse(s0.body.commitDate)));
+    assert.equal(s0.body.fetchedAt, null);
+
+    // 2. Refresh records fetchedAt
+    const rf = await reqJson("POST", "/api/storybook/efi/refresh", localTokenHeaders());
+    assert.equal(rf.status, 200);
+    assert.equal(rf.body.fetched, true);
+    assert.ok(rf.body.fetchedAt && Number.isFinite(Date.parse(rf.body.fetchedAt)));
+
+    // 3. Create a review branch in a linked worktree with a changed item name; main checkout stays untouched
+    const revBranch = "storybook/review-2026-12-26";
+    const wtDir = path.join(f.root, "wt-review");
+    git(f.clone, "worktree", "add", "-q", "-b", revBranch, wtDir, "origin/main");
+    const itemsPath = path.join(wtDir, "data/items.json");
+    const updatedItems = fs.readFileSync(itemsPath, "utf8").replace("Scrap Metal", "Salvaged Metal");
+    fs.writeFileSync(itemsPath, updatedItems);
+    git(wtDir, "add", "data/items.json");
+    git(wtDir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "apply review edit");
+    const revSha = git(wtDir, "rev-parse", "HEAD");
+    const mainHeadBefore = git(f.clone, "rev-parse", "HEAD");
+    const mainItemsBefore = fs.readFileSync(path.join(f.clone, "data/items.json"), "utf8");
+
+    // 4. Default snapshot now lists both refs in availableRefs, still reads origin/main data
+    const sDef = await reqJson("GET", "/api/storybook/efi");
+    assert.equal(sDef.status, 200);
+    assert.equal(sDef.body.ref, "origin/main");
+    assert.deepEqual(sDef.body.availableRefs, ["origin/main", revBranch]);
+    assert.match(JSON.stringify(sDef.body.entities), /Scrap Metal/);
+    assert.doesNotMatch(JSON.stringify(sDef.body.entities), /Salvaged Metal/);
+
+    // 5. Explicit ?ref=storybook/review-... reads the applied change without touching main checkout
+    const sRev = await reqJson("GET", `/api/storybook/efi?ref=${encodeURIComponent(revBranch)}`);
+    assert.equal(sRev.status, 200);
+    assert.equal(sRev.body.ref, revBranch);
+    assert.equal(sRev.body.sha, revSha);
+    assert.ok(sRev.body.commitDate && Number.isFinite(Date.parse(sRev.body.commitDate)));
+    assert.match(JSON.stringify(sRev.body.entities), /Salvaged Metal/);
+    assert.equal(git(f.clone, "rev-parse", "HEAD"), mainHeadBefore);
+    assert.equal(fs.readFileSync(path.join(f.clone, "data/items.json"), "utf8"), mainItemsBefore);
+
+    // 6. Disallowed / invalid refs -> 400
+    for (const q of [
+      "?ref=main",
+      "?ref=origin%2Fnope",
+      "?ref=--upload-pack%3Dx",
+      "?ref=..%2Fmain",
+      "?ref=storybook%2Freview-missing",
+      "?ref=origin%2Fmain&ref=storybook%2Freview-2026-12-26",
+    ]) {
+      const bad = await reqJson("GET", `/api/storybook/efi${q}`);
+      assert.equal(bad.status, 400, `expected 400 for ${q}, got ${bad.status}: ${JSON.stringify(bad.body)}`);
+    }
+
+    // 7. Cache distinguishes origin/main and review branch even when pointing at the same SHA
+    const sameBranch = "storybook/review-2026-12-25";
+    git(f.clone, "branch", sameBranch, "origin/main");
+    const aSame = await reqJson("GET", "/api/storybook/efi?ref=origin%2Fmain");
+    const bSame = await reqJson("GET", `/api/storybook/efi?ref=${encodeURIComponent(sameBranch)}`);
+    assert.equal(aSame.body.sha, bSame.body.sha);
+    assert.equal(aSame.body.ref, "origin/main");
+    assert.equal(bSame.body.ref, sameBranch);
+  } finally {
+    await new Promise((r) => { localSrv.closeAllConnections?.(); localSrv.close(() => r()); });
+    f.cleanup();
   }
 });

@@ -334,12 +334,23 @@ export function reconcileSlots(state, cfg, ts, opts, boundary = null, scope = nu
   }), ...denied];
 }
 
-function snapshot(state) {
-  const slots = (state.slots ?? []).map(id => findWork(state, id));
-  return { config: limits(state), slots, denied: state.denied ?? [], displacements: state.displacements ?? [],
-    spend: state.spend ?? emptySpend(), projects: state.projects };
+function snapshot(state, project = null) {
+  const inProject = id => {
+    const w = state.work?.[id];
+    return Boolean(w && same(w.project, project));
+  };
+  const allSlots = (state.slots ?? []).map(id => findWork(state, id));
+  const slots = project ? allSlots.filter(w => same(w.project, project)) : allSlots;
+  const denied = project ? (state.denied ?? []).filter(d => inProject(d.workId)) : (state.denied ?? []);
+  const displacements = project ? (state.displacements ?? []).filter(d => inProject(d.workId)) : (state.displacements ?? []);
+  const projects = project
+    ? Object.fromEntries(Object.entries(state.projects ?? {}).filter(([k]) => same(k, project)))
+    : state.projects;
+  const projectRow = project ? Object.values(projects)[0] : null;
+  const spend = project ? (projectRow?.spend ?? emptySpend()) : (state.spend ?? emptySpend());
+  return { config: limits(state), slots, denied, displacements, spend, projects };
 }
-export const studioSlots = (opts = {}) => snapshot(readSchedulerState(opts));
+export const studioSlots = (opts = {}) => snapshot(readSchedulerState(opts), opts.project ?? null);
 
 // Keep injected dependencies out of the operation fingerprint and HTTP payload.
 function split(input, options) {

@@ -1,4 +1,4 @@
-import { etClock, etDate } from "./etTime.ts";
+import { etClock, etDate, etDateTime } from "./etTime.ts";
 import { liveLineBucket, type SbProgress } from "./storybookProgressLogic.ts";
 // Storybook view logic (SB5): pure, no React / DOM, so it is unit-testable (test/storybook-view-logic.test.mjs).
 // Data contract: the SB1 snapshot (server/storybook/schema.mjs). Read-only: nothing here writes anything.
@@ -28,6 +28,10 @@ export type SbSnapshot = {
   ref: string;
   sha: string;
   generatedAt: string;
+  commitDate?: string | null;
+  fetchedAt?: string | null;
+  defaultRef?: string;
+  availableRefs?: string[];
   entities: SbEntity[];
   findings: SbFinding[];
   warnings: string[];
@@ -518,6 +522,110 @@ const fmtClock = (v: unknown): string => {
 };
 
 export const shortSha = (sha: unknown): string => (typeof sha === "string" ? sha.slice(0, 8) : "");
+
+export const STALE_COMMIT_MS = 24 * 60 * 60 * 1000;
+
+/** Plain relative age string ("just now", "12m ago", "19h ago", "3d ago"). Empty string for missing/invalid timestamps. */
+export function formatRelativeAge(iso: string | null | undefined, now: number = Date.now()): string {
+  const ms = typeof iso === "string" && iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ms)) return "";
+  const diff = Math.max(0, now - ms);
+  if (diff < 60_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d ago`;
+  if (diff < 365 * 86_400_000) return `${Math.floor(diff / (30 * 86_400_000))}mo ago`;
+  return `${Math.floor(diff / (365 * 86_400_000))}y ago`;
+}
+
+export type FreshnessInfo = {
+  ageLabel: string;
+  commitMs: number | null;
+  fetchedLabel: string;
+  fetchedMs: number | null;
+  stale: boolean;
+  unfetched: boolean;
+  isReviewBranch: boolean;
+  badgeText: string;
+  ariaLabel: string;
+  warning: string | null;
+  tooltip: string;
+};
+
+/**
+ * Describe commit age and fetch freshness for a Storybook snapshot.
+ * Never substitutes `generatedAt` as commit age.
+ */
+export function describeFreshness(
+  snap: Pick<SbSnapshot, "ref" | "sha" | "generatedAt" | "commitDate" | "fetchedAt">,
+  now: number = Date.now(),
+): FreshnessInfo {
+  const rawCommit = typeof snap.commitDate === "string" && snap.commitDate ? Date.parse(snap.commitDate) : NaN;
+  const commitMs = Number.isFinite(rawCommit) ? rawCommit : null;
+  const rawFetch = typeof snap.fetchedAt === "string" && snap.fetchedAt ? Date.parse(snap.fetchedAt) : NaN;
+  const fetchedMs = Number.isFinite(rawFetch) ? rawFetch : null;
+  const isReviewBranch = String(snap.ref ?? "").startsWith("storybook/review-");
+  const ageLabel = commitMs !== null ? formatRelativeAge(snap.commitDate, now) : "age unknown";
+  const fetchedLabel = fetchedMs !== null ? formatRelativeAge(snap.fetchedAt, now) : "not updated yet";
+  const stale = commitMs !== null && now - commitMs > STALE_COMMIT_MS;
+  const unfetched = !isReviewBranch && fetchedMs === null;
+
+  let warning: string | null = null;
+  if (stale && unfetched) warning = `Stale (${ageLabel}) · not updated yet`;
+  else if (stale) warning = `Stale (${ageLabel})`;
+  else if (unfetched) warning = "Not updated yet";
+
+  const shortAge = ageLabel.endsWith(" ago") ? `${ageLabel.slice(0, -4)} old` : ageLabel;
+  const badgeText = warning
+    ? (unfetched ? `${shortAge} · not updated yet` : `Stale · ${ageLabel}`)
+    : ageLabel;
+
+  const ariaParts = [`Commit ${ageLabel}`];
+  if (stale) ariaParts.push("stale (older than 24 hours)");
+  if (unfetched) ariaParts.push("not updated yet");
+  else if (fetchedMs !== null) ariaParts.push(`last updated ${fetchedLabel}`);
+  if (isReviewBranch) ariaParts.push("read-only review copy");
+
+  const tooltip = [
+    `${snap.ref} @ ${snap.sha}`,
+    `Commit: ${commitMs !== null ? `${etDateTime(commitMs)} (${ageLabel})` : "unknown"}`,
+    isReviewBranch
+      ? "Source: read-only local review branch"
+      : `Last updated: ${fetchedMs !== null ? `${etDateTime(fetchedMs)} (${fetchedLabel})` : "not updated yet"}`,
+    `Snapshot read: ${etDateTime(snap.generatedAt) || snap.generatedAt}`,
+  ].join("\n");
+
+  return {
+    ageLabel,
+    commitMs,
+    fetchedLabel,
+    fetchedMs,
+    stale,
+    unfetched,
+    isReviewBranch,
+    badgeText,
+    ariaLabel: ariaParts.join(", "),
+    warning,
+    tooltip,
+  };
+}
+
+/** Compact plain-word label for the ref selector option. */
+export function refDisplayLabel(ref: string, defaultRef?: string | null): string {
+  if (ref === defaultRef || ref.startsWith("origin/")) {
+    const branch = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+    return `Game (${branch})`;
+  }
+  if (ref.startsWith("storybook/review-")) return `Review (${ref.slice("storybook/review-".length)})`;
+  return ref;
+}
+
+/** Snapshot GET URL for a project and optional non-default read-only ref. */
+export function snapshotUrl(projectId: string, ref?: string | null, defaultRef?: string | null): string {
+  const base = `/api/storybook/${encodeURIComponent(projectId)}`;
+  if (!ref || (defaultRef && ref === defaultRef)) return base;
+  return `${base}?ref=${encodeURIComponent(ref)}`;
+}
 
 /** Message for fetched=false: server message if it sent one, else the hourly limit (+ the next fetch time from `nextFetchAt`). */
 export function rateLimitNotice(body: any): string {

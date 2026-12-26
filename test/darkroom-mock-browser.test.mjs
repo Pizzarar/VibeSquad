@@ -477,7 +477,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
   });
 });
 
-for (const localAccess of ["owner", "read-only"]) {
+for (const localAccess of ["owner", "read-only", "owner-playtest"]) {
   test(`Darkroom send controls on a device with ${localAccess} access`, { skip }, async (t) => {
     const mine = localAccess === "owner";
     const now = new Date().toISOString();
@@ -503,7 +503,7 @@ for (const localAccess of ["owner", "read-only"]) {
           const json = (body) => route.fulfill({ json: body });
           if (path.endsWith("/input")) { posts += 1; return json({ ok: true }); }
           if (path === "/api/teams") return json(TEAMS_REGISTRY);
-          if (path === "/__vibesquad/health" || path === "/api/health") return json({ ok: true, localAccess });
+          if (path === "/__vibesquad/health" || path === "/api/health") return json({ ok: true, localAccess, role: localAccess === "read-only" ? null : localAccess });
           if (path === "/__vibesquad/runner/status") return json({ enabled: true });
           if (path === "/__vibesquad/runner/events") {
             return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });

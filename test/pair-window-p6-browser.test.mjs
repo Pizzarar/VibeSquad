@@ -1052,7 +1052,10 @@ test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge
         }
 
         if (c.retryLabel) {
-          assert.equal((await page.getByTestId("pair-lan-unavailable-retry").innerText()).trim(), c.retryLabel, `${tag} retry label`);
+          const retryBtn = page.getByTestId("pair-lan-unavailable-retry");
+          assert.equal((await retryBtn.innerText()).trim(), c.retryLabel, `${tag} retry label`);
+          const retryBox = await retryBtn.boundingBox();
+          assert.ok(retryBox && retryBox.height >= 44 && retryBox.width >= 44, `${tag} retry tap target >= 44px: ${JSON.stringify(retryBox)}`);
         } else {
           assert.equal(await page.getByTestId("pair-lan-unavailable-retry").count(), 0, `${tag} no retry button when network works`);
         }

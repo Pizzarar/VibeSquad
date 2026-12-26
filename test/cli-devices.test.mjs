@@ -249,7 +249,7 @@ describe("vs pair (headless)", () => {
   test("requestPairStart and formatPairOutput handle relay-only pair/start responses (idea-3785)", async () => {
     const token = auth.getLocalToken();
     const tokenFile = join(home, "local-token");
-    const makeFetch = (payload) => async (url) => {
+    const makeFetch = (payload) => async (url, init) => {
       const u = new URL(url);
       if (u.pathname === "/__vibesquad/local-proof") {
         const nonce = u.searchParams.get("c");
@@ -257,6 +257,7 @@ describe("vs pair (headless)", () => {
         return new Response(JSON.stringify({ proof }), { status: 200, headers: { "content-type": "application/json" } });
       }
       if (u.pathname === "/__vibesquad/pair/start") {
+        assert.equal(init?.headers?.["x-vs-pair-source"], "cli");
         return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
       }
       return new Response("not found", { status: 404 });
@@ -299,6 +300,40 @@ describe("vs pair (headless)", () => {
       cli.requestPairStart({ port: 49123, file: tokenFile, fetchImpl: makeFetch({ code: "654321", pairUrl: null, relay: null }) }),
       /unexpected pair\/start response/,
     );
+  });
+
+  test("idea-3785: vs pair (cli slot) does not invalidate the desktop dialog's open pair code", async () => {
+    process.env.VIBESQUAD_MESHNET_IP = "100.64.0.7";
+    const { LOCAL_TOKEN_HEADER } = await import("../server/local-token.mjs");
+    const token = auth.getLocalToken();
+    const callStart = async (extraHeaders = {}) => {
+      let status = 0;
+      let body = "";
+      const req = { method: "POST", socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: 4180 }, headers: { host: "127.0.0.1:4180", [LOCAL_TOKEN_HEADER]: token, ...extraHeaders } };
+      const res = {
+        setHeader() {},
+        end(s) { body = String(s || ""); },
+        get statusCode() { return status; },
+        set statusCode(v) { status = v; },
+      };
+      await auth.handlePairStart(req, res, async () => ({}));
+      return { status, body: JSON.parse(body) };
+    };
+    try {
+      const uiMint = await callStart();
+      assert.equal(uiMint.status, 200);
+      const cliMint = await callStart({ "x-vs-pair-source": "cli" });
+      assert.equal(cliMint.status, 200);
+      assert.notEqual(uiMint.body.code, cliMint.body.code);
+
+      // Both codes must remain redeemable!
+      const rUi = await auth.redeemPairCode({ rawCode: uiMint.body.code, name: "Desktop Phone", ip: "100.64.0.91" });
+      assert.equal(rUi.state, "paired");
+      const rCli = await auth.redeemPairCode({ rawCode: cliMint.body.code, name: "CLI Phone", ip: "100.64.0.92" });
+      assert.equal(rCli.state, "paired");
+    } finally {
+      delete process.env.VIBESQUAD_MESHNET_IP;
+    }
   });
 });
 

@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, lanCertHeading, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import {
+  PAIR_START_TIMEOUT_MS,
+  fetchPairStartWithTimeout,
+  formatLanCertNotice,
+  lanCertHeading,
+  lanCertNoticeParts,
+  lanCertRetryLabel,
+  pairStartInit,
+  type DeviceRole,
+  type LanCertAction,
+} from "./phonePairLogic";
 export { formatLanCertNotice };
+// Referenced by test/pair-modal-apk.test.mjs (which appends `export { formatDeviceRoleBadge, pairStartInit }`).
+void pairStartInit;
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
 // Kept inline because test/pair-modal-apk.test.mjs transpiles this file alone and only stubs ./TeamActions and ./ui.
@@ -13,11 +25,6 @@ const defaultTesterTeams = (teams: Array<{ id: string }>): string[] =>
   teams.some((t) => t.id === "efi") ? ["efi"] : teams.length ? [teams[0].id] : [];
 const formatDeviceRoleBadge = (d: { role?: string; allowedTeams?: string[] | null }): string | null =>
   d.role === "owner-playtest" ? "PLAYTEST" : d.role === "bug-tester" ? (d.allowedTeams?.length ? `TESTER · ${d.allowedTeams.join(", ")}` : "TESTER") : null;
-const pairStartInit = (role: DeviceRole, allowedTeams: string[]): RequestInit => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : role === "owner-playtest" ? { role, allowedTeams: null } : { role: "owner" }),
-});
 
 function friendlyPairError(raw: string, action: "mint" | "approve" | "revoke", deviceName?: string): string {
   const msg = raw.trim();
@@ -126,8 +133,10 @@ type DevicesResponse = {
 };
 
 /**
- * idea-384: installer/APK links are https only (a plain-http first install can be swapped by a LAN MITM). An http:// link
- * from an older server is upgraded to https on the same host:port; the LAN listener serves both schemes on one port.
+ * idea-384 / idea-3773: Windows desktop installer (.exe) links stay HTTPS-only (a plain-HTTP first install can be
+ * swapped by a LAN MITM). An http:// installer link from an older server is upgraded to https on the same host:port;
+ * the LAN listener serves both schemes on one port. Android APK links use plain HTTP per idea-3773 (verified by their
+ * out-of-band SHA-256 fingerprint).
  */
 export const httpsArtifactUrl = (u?: string | null) => (u ? u.trim().replace(/^http:\/\//i, "https://") : "");
 
@@ -280,12 +289,12 @@ export function resolvePairModalUrls({
   );
   const setupUrl = hasUsableUrlHost(rawSetupUrl) ? rawSetupUrl : ip ? `https://${ip}:${port}/VibeSquad-setup.exe` : "";
 
-  const rawApkUrl = httpsArtifactUrl(
-    isLan
-      ? pair?.lanAndroidApkUrl || meta?.lanAndroidApkUrl || (lanIp ? `https://${lanIp}:${port}/VibeSquad.apk` : "")
-      : pair?.androidApkHttpUrl || meta?.androidApkHttpUrl || (ip ? `https://${ip}:${port}/VibeSquad.apk` : ""),
-  );
-  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : ip ? `https://${ip}:${port}/VibeSquad.apk` : "";
+  // idea-3773 (U6): Android APK links stay plain http:// so phone browsers that reject our self-signed CA can still
+  // download it; the APK SHA-256 is displayed out of band right below the download button.
+  const rawApkUrl = isLan
+    ? pair?.lanAndroidApkUrl || meta?.lanAndroidApkUrl || (lanIp ? `http://${lanIp}:${port}/VibeSquad.apk` : "")
+    : pair?.androidApkHttpUrl || meta?.androidApkHttpUrl || (ip ? `http://${ip}:${port}/VibeSquad.apk` : "");
+  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : ip ? `http://${ip}:${port}/VibeSquad.apk` : "";
   const androidApkAvailable = Boolean((pair?.androidApkAvailable || meta?.androidApkAvailable) && apkUrl);
 
   const rawFallbackPairUrl =
@@ -395,6 +404,8 @@ export const PINNED_RELEASE_REPO = "Pizzarar/VibeSquad";
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_SVG_TAGS = new Set(["svg", "path", "rect", "g", "title", "desc"]);
 
+// Refuses any `%2e` or `%25` on purpose (fail closed): GitHub release URLs never use encoded dots or percent
+// signs, so dot-encoded or double-encoded tags like `v1%2e0` are refused too.
 function hasUnsafeEncodedSegment(value: string): boolean {
   let cur = value;
   for (let i = 0; i < 6; i++) {
@@ -582,6 +593,10 @@ export function PairDeviceModal({
   const focusQrRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartMsg, setRestartMsg] = useState("");
+  const [restartErr, setRestartErr] = useState("");
   const [revokeErr, setRevokeErr] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -649,16 +664,68 @@ export function PairDeviceModal({
   // Monotonic mint id: a role switch / Squad toggle / newer mint invalidates any pair/start still in flight, so a stale
   // owner (or wrong-Squad) code can never land under the other role.
   const mintSeqRef = useRef(0);
+  const pairStartAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => pairStartAbortRef.current?.abort(), []);
   const startPairing = useCallback(async (mintRole: DeviceRole = "owner", mintTeams: string[] = []) => {
     const seq = ++mintSeqRef.current;
+    pairStartAbortRef.current?.abort();
+    const controller = new AbortController();
+    pairStartAbortRef.current = controller;
+    // idea-3778: reset settled/cert refs at each startPairing so a failed re-mint cannot keep an old covered result.
+    pairSettledRef.current = false;
+    pairLanCertRef.current = null;
+    pendingDevicesLanCertRef.current = null;
     mintInFlightRef.current = true;
     setBusy(true);
     setErr("");
     try {
-      const r = await fetch("/__vibesquad/pair/start", pairStartInit(mintRole, mintTeams));
-      const data = (await r.json().catch(() => null)) as PairStartResponse | null;
-      if (seq !== mintSeqRef.current) return;
-      if (!r.ok || !data) {
+      const res = await fetchPairStartWithTimeout<PairStartResponse>(fetch, mintRole, mintTeams, {
+        timeoutMs: PAIR_START_TIMEOUT_MS,
+        parentSignal: controller.signal,
+        init: pairStartInit(mintRole, mintTeams),
+      });
+      if (res.aborted || seq !== mintSeqRef.current) return;
+      if (res.timedOut) {
+        setPair(null);
+        pairSettledRef.current = true;
+        pendingDevicesLanCertRef.current = null;
+        pairLanCertRef.current = {
+          lanIp: null,
+          lanCertCovered: false,
+          lanCertReason: "Could not verify pairing setup in time.",
+          lanCertOldIp: null,
+          lanCertAction: "unverified",
+          lanCertNextStep: null,
+          lanCertDirectRefused: null,
+          lanCertCaMismatch: null,
+        };
+        setMeta((prev) => ({
+          caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
+          meshnetHost: prev?.meshnetHost ?? "",
+          meshnetIp: prev?.meshnetIp ?? null,
+          lanIp: prev?.lanIp ?? null,
+          lanCertCovered: false,
+          lanCertReason: "Could not verify pairing setup in time.",
+          lanCertOldIp: prev?.lanCertOldIp ?? null,
+          lanCertAction: "unverified",
+          lanCertNextStep: null,
+          lanCertDirectRefused: null,
+          lanCertCaMismatch: null,
+          port: prev?.port ?? 4180,
+          caHttpUrl: prev?.caHttpUrl ?? null,
+          lanCaUrl: null,
+          lanDesktopInstallerUrl: null,
+          lanAndroidApkUrl: null,
+          androidApkHttpUrl: prev?.androidApkHttpUrl ?? null,
+          androidApkAvailable: prev?.androidApkAvailable ?? false,
+          desktopInstallerSha256: prev?.desktopInstallerSha256 ?? null,
+          androidApkSha256: prev?.androidApkSha256 ?? null,
+        }));
+        setErr(friendlyPairError("Timed out checking available connections.", "mint"));
+        return;
+      }
+      const data = res.data;
+      if (!res.ok || !data) {
         if (data?.lanCertCovered === false) {
           setPair(null);
           pairSettledRef.current = true;
@@ -700,7 +767,7 @@ export function PairDeviceModal({
         setErr(
           data?.lanCertCovered === false && data?.error
             ? data.error
-            : friendlyPairError(data?.error || `HTTP ${r.status}`, "mint"),
+            : friendlyPairError(data?.error || `HTTP ${res.status}`, "mint"),
         );
         return;
       }
@@ -948,9 +1015,15 @@ export function PairDeviceModal({
 
   const fp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
   const installerSha = pair?.desktopInstallerSha256?.short ? pair.desktopInstallerSha256 : meta?.desktopInstallerSha256;
-  const apkSha = pair?.androidApkSha256?.short ? pair.androidApkSha256 : meta?.androidApkSha256;
+  const apkSha =
+    pair?.androidApkSha256?.full && HEX_SHA256_RE.test(pair.androidApkSha256.full)
+      ? pair.androidApkSha256
+      : meta?.androidApkSha256?.full && HEX_SHA256_RE.test(meta.androidApkSha256.full)
+        ? meta.androidApkSha256
+        : null;
+  const hasLocalApk = Boolean(androidApkAvailable && apkUrl && apkSha);
   const ghRelease = validGithubRelease(release);
-  const hasAnyApkDownload = Boolean(ghRelease || (androidApkAvailable && apkUrl));
+  const hasAnyApkDownload = Boolean(ghRelease || hasLocalApk);
   const hasMeshnet = Boolean(host || ip);
   const hasAnyNetwork = Boolean(lanIp || hasMeshnet);
   const remainingSec = pair ? Math.max(0, Math.floor((pair.expiresAt - now) / 1000)) : 0;
@@ -964,6 +1037,7 @@ export function PairDeviceModal({
     lanCertAction === "meshnet-ip-changed" ||
     lanCertAction === "meshnet-new" ||
     lanCertAction === "meshnet-uncovered" ||
+    lanCertAction === "lan-uncovered" ||
     lanCertAction === "lan-off" ||
     lanCertAction === "restart-listener" ||
     (lanCertAction === "unverified" && lanCertDirectRefused);
@@ -990,6 +1064,14 @@ export function PairDeviceModal({
   };
   const lanCertParts = lanCertNoticeParts(lanCertInput);
   const lanCertMessage = formatLanCertNotice(lanCertInput);
+  const lanBannerHeading = lanCertHeading({
+    lanCertAction: showCertNotice ? lanCertAction : null,
+    lanCertBlocked,
+    hasLan: Boolean(lanIp),
+    hasMeshnet,
+    hasRelay: hasRelayOffer,
+    directRefused: lanCertDirectRefused,
+  });
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
   const networkSummaryLabel = !pairChecked
     ? "Checking…"
@@ -1045,6 +1127,38 @@ export function PairDeviceModal({
       )}
     </div>
   );
+
+  const requestHostRestart = useCallback(async () => {
+    setRestarting(true);
+    setRestartErr("");
+    try {
+      const r = await fetch("/__vibesquad/restart-host", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "urgent", reason: "pairing restart from Pair a device" }),
+      });
+      const data = (await r.json().catch(() => null)) as { ok?: boolean; status?: string; error?: string } | null;
+      if (!r.ok) {
+        setRestartErr(data?.error || `Restart request failed (HTTP ${r.status}).`);
+        return;
+      }
+      setConfirmRestart(false);
+      setRestartMsg(data?.status ? `Restart requested (${data.status}).` : "Restart requested — VibeSquad will restart shortly.");
+    } catch (e) {
+      setRestartErr(String((e as Error)?.message ?? e));
+    } finally {
+      setRestarting(false);
+    }
+  }, []);
+
+  const canOfferHostRestart =
+    isOwnerRole &&
+    showCertNotice &&
+    (lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "meshnet-new");
+
+  useEffect(() => {
+    if (!canOfferHostRestart) setConfirmRestart(false);
+  }, [canOfferHostRestart]);
 
   const relayCardNode = pair?.relay?.link && remainingSec > 0 ? (
     <div className="preview pair-relay-card" data-testid="relay-pair-card">
@@ -1113,7 +1227,12 @@ export function PairDeviceModal({
       }
     >
       <div className="pair-modal">
-        {/* When only the relay works, surface its card first so it sits above the fold at 390px */}
+        {/* When only the relay works, surface a one-line heading + the relay card first so both sit above the fold at 390px */}
+        {pairChecked && !isPlaytestRole && relayOnly && showLanBanner && (
+          <div className="pair-relay-only-heading small" data-testid="pair-relay-only-heading">
+            <b>{lanBannerHeading}</b>
+          </div>
+        )}
         {pairChecked && !isPlaytestRole && relayOnly && relayCardNode}
 
         {/* Compact single-line summary bar showing current network & role, with Change toggle */}
@@ -1154,14 +1273,7 @@ export function PairDeviceModal({
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
                 <div className="field-label" data-testid="pair-lan-unavailable-heading">
-                  {lanCertHeading({
-                    lanCertAction: showCertNotice ? lanCertAction : null,
-                    lanCertBlocked,
-                    hasLan: Boolean(lanIp),
-                    hasMeshnet,
-                    hasRelay: hasRelayOffer,
-                    directRefused: lanCertDirectRefused,
-                  })}
+                  {lanBannerHeading}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice ? (
@@ -1254,10 +1366,59 @@ export function PairDeviceModal({
                   )}
                 </div>
               </div>
+              {canOfferHostRestart && (
+                <div className="pair-restart-action" data-testid="pair-restart-action">
+                  {confirmRestart ? (
+                    <div className="pair-restart-confirm" data-testid="pair-restart-confirm">
+                      <span className="small">
+                        Restart VibeSquad on this PC now?
+                        {(lanCertCaMismatch || lanCertAction === "restart" || lanCertAction === "meshnet-new")
+                          ? " Paired phones will need to pair again after the restart."
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn warn small"
+                        data-testid="pair-restart-confirm-btn"
+                        disabled={restarting}
+                        onClick={() => void requestHostRestart()}
+                      >
+                        {restarting ? "Restarting…" : "Confirm restart"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="pair-restart-cancel-btn"
+                        disabled={restarting}
+                        onClick={() => setConfirmRestart(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn ok small"
+                        data-testid="pair-restart-btn"
+                        disabled={restarting || Boolean(restartMsg)}
+                        onClick={() => {
+                          setRestartErr("");
+                          setConfirmRestart(true);
+                        }}
+                      >
+                        Restart VibeSquad
+                      </button>
+                      {restartMsg && <span className="muted small" data-testid="pair-restart-status">{restartMsg}</span>}
+                    </div>
+                  )}
+                  {restartErr && <span className="stat-alert small" role="alert" data-testid="pair-restart-error">{restartErr}</span>}
+                </div>
+              )}
               {!hasAnyNetwork && (
                 <button
                   type="button"
-                  className="btn ok small"
+                  className="btn ok small pair-lan-unavailable-retry"
                   data-testid="pair-lan-unavailable-retry"
                   disabled={busy}
                   onClick={() => {
@@ -1511,7 +1672,7 @@ export function PairDeviceModal({
                 )}
 
                 {(() => {
-                  const localApkNode = androidApkAvailable && apkUrl ? (
+                  const localApkNode = hasLocalApk ? (
                     <div className="pair-phone-step-box" data-testid="android-apk-card">
                       <div className="pair-phone-apk-row">
                         <div className="pair-phone-apk-copy">
@@ -1529,7 +1690,7 @@ export function PairDeviceModal({
                             </button>
                           </div>
                           <div className="muted small pair-phone-browser-note">
-                            Your phone&apos;s browser may warn once because this computer uses its own certificate.
+                            Downloads over your local network without needing a browser certificate — verify the APK file fingerprint below.
                           </div>
                           <AllowFromSourceList />
                           <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />
@@ -1553,6 +1714,7 @@ export function PairDeviceModal({
                   );
 
                   if (ghRelease) {
+                    if (!hasLocalApk) return null;
                     return (
                       <details className="pair-local-apk-details" data-testid="android-local-fallback">
                         <summary className="pair-local-apk-summary" data-testid="android-local-fallback-toggle">
@@ -1562,7 +1724,7 @@ export function PairDeviceModal({
                       </details>
                     );
                   }
-                  if (androidApkAvailable && apkUrl) {
+                  if (hasLocalApk) {
                     return (
                       <>
                         <div className="muted small pair-github-fallback-note" data-testid="android-github-unavailable">
@@ -1673,7 +1835,14 @@ export function PairDeviceModal({
           </div>
           )}
 
-          {!relayOnly && relayCardNode}
+          {!relayOnly && relayCardNode && (
+            <details className="preview pair-browser-details pair-relay-details" data-testid="relay-pair-details">
+              <summary className="pair-browser-summary" data-testid="relay-pair-toggle">
+                Not on home Wi-Fi? Use relay
+              </summary>
+              <div className="pair-relay-details-body">{relayCardNode}</div>
+            </details>
+          )}
 
           {isOwnerRole && !nothingUsable && !relayOnly && (
             <details className="preview pair-browser-details" data-testid="pair-browser-details" ref={browserDetailsRef}>

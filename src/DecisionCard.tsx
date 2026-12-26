@@ -15,10 +15,10 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 
 type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline" | "queue"; answered?: boolean; /** false when another card in the timeline already shows this proposal (no two live cards). */ applyCard?: boolean };
 
-export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string; sticky?: boolean; decisionStates?: ReadonlyMap<string, boolean> }>({ hasHeader: false });
+export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string; sticky?: boolean; decisionStates?: ReadonlyMap<string, boolean>; stickyOfferKeys?: ReadonlySet<string> }>({ hasHeader: false });
 
 export function DecisionCard({ agentId, offer, variant = "pin", answered = false, applyCard = true }: Props) {
-  const { hasHeader, pinnedAnswerId, sticky, decisionStates } = useContext(ChatDecisionContext);
+  const { hasHeader, pinnedAnswerId, sticky, decisionStates, stickyOfferKeys } = useContext(ChatDecisionContext);
   const agent = getPaseoState().agents.get(agentId);
   const pin = findPinForAgent(agentId);
   const agentLabels = (agent?.labels ?? {}) as Record<string, string>;
@@ -61,7 +61,9 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const canAnswer = role === "owner" && !readOnly;
   const applySlot = canAnswer && applyId && applyTeam && !notNow &&
     <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
-  if (variant === "inline" && sticky && decisionStates?.has(chatAskDismissKey(offer.id, offer.sourceRef))) {
+  const offerKey = chatAskDismissKey(offer.id, offer.sourceRef);
+  const inStickyStack = stickyOfferKeys ? stickyOfferKeys.has(offerKey) : decisionStates?.has(offerKey);
+  if (variant === "inline" && sticky && decisionStates?.has(offerKey)) {
     if (answered || hidden) {
       return <div className="dc-question-source" data-testid="decision-card-history">
         <p className="dc-summary">{offer.summary}</p>
@@ -69,7 +71,9 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         <span className="muted">Answered</span>
       </div>;
     }
-    return applyId ? <div ref={setReopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
+    if (inStickyStack) {
+      return applyId ? <div ref={setReopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
+    }
   }
   if (variant === "inline" && (answered || hidden)) {
     return <div className="dc-question-source" data-testid="decision-card-history">

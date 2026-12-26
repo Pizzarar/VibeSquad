@@ -2646,8 +2646,19 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     };
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
-      const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
-      if (route === "/slots") return ok(allocator.studioSlots(storage));
+      const requestedProject = String(params.get("project") ?? "").trim();
+      const isAgent = caller.kind === "agent";
+      const callerTeam = isAgent ? String(caller.team ?? "").trim() : "";
+      const isOverlord = isAgent && caller.overlord === true && (!caller.role || caller.role === "lead");
+      if (isAgent && !callerTeam) {
+        return sendJson(res, 403, { error: `scheduler: ${caller.id} has no Squad; refusing` });
+      }
+      if (isAgent && !isOverlord && requestedProject && !sameId(requestedProject, callerTeam)) {
+        return sendJson(res, 403, { error: `scheduler: ${caller.id} is in Squad "${callerTeam}", not "${requestedProject}"; an agent reads only its own Squad` });
+      }
+      const scopedProject = isAgent && !isOverlord ? callerTeam : (requestedProject || null);
+      const filter = { ...storage, project: scopedProject, lane: params.get("lane") };
+      if (route === "/slots") return ok(allocator.studioSlots(filter));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
       const waveStatusMatch = route.match(/^\/waves\/([^/]+)$/);
@@ -2657,7 +2668,13 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         return sendFor(req, res, 200, st, rootDir);
       }
       const match = route.match(/^\/work\/([^/]+)$/);
-      if (match) return ok({ work: scheduler.getWork(match[1], storage) });
+      if (match) {
+        const work = scheduler.getWork(match[1], storage);
+        if (isAgent && !isOverlord && !sameId(work.project, callerTeam)) {
+          return sendJson(res, 403, { error: `scheduler: ${caller.id} is in Squad "${callerTeam}", not "${work.project}"; an agent reads only its own Squad` });
+        }
+        return ok({ work });
+      }
     } else if (req.method === "POST") {
       const rawBody = await readBody(req);
       const body = sanitizeBody(rawBody);

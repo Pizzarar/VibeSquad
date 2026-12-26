@@ -8,7 +8,7 @@
 //   3. its header advertises `node --test --import ./test/setup/hermetic.mjs ...`, i.e. it already claims to be direct-run safe.
 // A plain assignment (`process.env.VIBESQUAD_HOME = tmp`) or `delete process.env.X` REPLACES/clears the inherited value,
 // so those are not flagged. The opt-in knobs scripts/test-child-env.mjs keeps on purpose (VS_TEST_*, VS_BENCH, VS_SMOKE,
-// VS_ALLOW_REAL_HOME) are not flagged either.
+// VS_ALLOW_REAL_HOME, VS_ALLOW_LIVE_SERVER) are not flagged either.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -28,7 +28,7 @@ const ALLOWLIST = new Map([
 
 // scripts/test-child-env.mjs LIVE_ENV / KEEP_ENV (case-insensitive there too): opt-in knobs a developer passes on purpose.
 const LIVE_ENV = /^(VS_|VIBESQUAD_|PASEO_)/i;
-const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$)/i;
+const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$|VS_ALLOW_LIVE_SERVER$)/i;
 
 /** Blank out // and block comments, keeping newlines so reported line numbers stay right. */
 function stripComments(src) {

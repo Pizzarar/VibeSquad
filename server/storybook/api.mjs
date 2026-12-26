@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { ownOrigin } from "../auth.mjs";
 import { ADAPTERS as engineAdapters, assertAdapter } from "./adapter.mjs";
-import { defaultBranch, fetchRepo, isSafeGitDir, makeReader, resolveRef } from "./git-read.mjs";
+import { defaultBranch, fetchRepo, isSafeGitDir, listSelectableRefs, makeReader, readCommitDate, readFetchStamp, resolveRef, resolveSelectableRef } from "./git-read.mjs";
 import { makeSnapshot } from "./schema.mjs";
 import { SIGNALS } from "../registry/audit.mjs";
 import { buildArc } from "./unlocks.mjs";
@@ -28,20 +28,22 @@ export class StorybookError extends Error {
   constructor(status, message) { super(message); this.name = "StorybookError"; this.status = status; }
 }
 
-const CACHE_PER_PROJECT = 4;
-const cache = new Map();    // `${project}\0${sha}` -> snapshot
-const order = new Map();    // project -> [sha...] oldest first
-const inflight = new Map(); // project -> {promise: Promise<{snapshot, fetch}>, refresh}
+const CACHE_PER_PROJECT = 6;
+const cache = new Map();    // `${project}\0${ref}\0${sha}` -> snapshot
+const order = new Map();    // project -> [cacheKey...] oldest first
+const inflight = new Map(); // `${project}\0${requestedRef}` -> {promise: Promise<{snapshot, fetch}>, refresh}
 
 export function clearStorybookCache() { clearStudioCache(); cache.clear(); order.clear(); inflight.clear(); }
 
-function remember(project, sha, snap) {
-  cache.set(`${project}\0${sha}`, snap);
-  const list = (order.get(project) ?? []).filter((s) => s !== sha);
-  list.push(sha);
-  while (list.length > CACHE_PER_PROJECT) cache.delete(`${project}\0${list.shift()}`);
+function remember(project, cacheKey, snap) {
+  cache.set(cacheKey, snap);
+  const list = (order.get(project) ?? []).filter((s) => s !== cacheKey);
+  list.push(cacheKey);
+  while (list.length > CACHE_PER_PROJECT) cache.delete(list.shift());
   order.set(project, list);
 }
+
+const sameStrArray = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 
 async function resolveAllowedGitRoots(rootDir, allowedGitRoots) {
   if (Array.isArray(allowedGitRoots)) return allowedGitRoots;
@@ -107,29 +109,50 @@ async function loadRunChecks(injected) {
   }
 }
 
-async function buildOnce(project, { refresh, deps }) {
+async function buildOnce(project, { refresh, ref: requestedRef, deps }) {
   const proj = await (deps.resolveProject ?? resolveProject)(project, deps);
   if (!proj) throw new StorybookError(404, `unknown storybook project: ${project}`);
   const { adapter, repoPath } = proj;
   assertAdapter(adapter);
+  const allowedRoots = await resolveAllowedGitRoots(deps.rootDir, deps.allowedGitRoots);
   let fetch = null;
   if (refresh) {
     const r = await (deps.fetchRepo ?? fetchRepo)(repoPath, deps.fetchOpts ?? {});
-    fetch = { fetched: Boolean(r.fetched), nextFetchAt: r.nextAllowedAt ? new Date(r.nextAllowedAt).toISOString() : null, skipped: r.skipped ?? null };
+    fetch = {
+      fetched: Boolean(r.fetched),
+      nextFetchAt: r.nextAllowedAt ? new Date(r.nextAllowedAt).toISOString() : null,
+      skipped: r.skipped ?? null,
+      fetchedAt: r.fetchedAt ?? (r.fetched ? new Date().toISOString() : null),
+    };
   }
-  let sha, ref;
-  try {
-    ref = `origin/${await defaultBranch(repoPath)}`;
-    sha = await resolveRef(repoPath, ref);
-  } catch (e) {
-    console.warn(`[storybook] ${project}: cannot resolve origin default branch: ${String(e?.message ?? e).slice(0, 300)}`); // detail stays server-side (host path hygiene)
-    throw new StorybookError(404, `storybook unavailable for ${project}: ref not resolvable`);
+  const resolved = await resolveSelectableRef(repoPath, requestedRef, { allowedRoots });
+  if (!resolved.ok) {
+    console.warn(`[storybook] ${project}: cannot resolve ref ${JSON.stringify(String(requestedRef ?? "").slice(0, 100))}: ${String(resolved.reason).slice(0, 300)}`); // detail stays server-side (host path hygiene)
+    if (resolved.status === 404) throw new StorybookError(404, `storybook unavailable for ${project}: ref not resolvable`);
+    throw new StorybookError(resolved.status, resolved.reason);
   }
-  const hit = cache.get(`${project}\0${sha}`);
-  if (hit) return { snapshot: hit, fetch };
+  const { ref, sha } = resolved;
+  const selectable = await listSelectableRefs(repoPath, { allowedRoots });
+  const fetchedAt = (deps.readFetchStamp ?? readFetchStamp)(repoPath, deps.fetchOpts?.home ? { home: deps.fetchOpts.home } : undefined)
+    ?? fetch?.fetchedAt
+    ?? null;
+  const cacheKey = `${project}\0${ref}\0${sha}`;
+  const hit = cache.get(cacheKey);
+  if (hit) {
+    if (hit.fetchedAt === fetchedAt && hit.defaultRef === selectable.defaultRef && sameStrArray(hit.availableRefs, selectable.refs)) {
+      return { snapshot: hit, fetch };
+    }
+    const updated = { ...hit, fetchedAt, defaultRef: selectable.defaultRef, availableRefs: selectable.refs };
+    if (hit.dropped) Object.defineProperty(updated, "dropped", { value: hit.dropped, enumerable: false, configurable: true });
+    remember(project, cacheKey, updated);
+    return { snapshot: updated, fetch };
+  }
   const reader = makeReader(repoPath, sha);
-  const { entities, warnings, dropped } = await adapter.load(reader, sha);
-  const snap = makeSnapshot({ project: adapter.id, ref, sha, entities, warnings: [...warnings] });
+  const [commitDate, { entities, warnings, dropped }] = await Promise.all([
+    readCommitDate(repoPath, sha),
+    adapter.load(reader, sha),
+  ]);
+  const snap = makeSnapshot({ project: adapter.id, ref, sha, entities, warnings: [...warnings], commitDate, fetchedAt });
   if (Array.isArray(dropped) && dropped.length) Object.defineProperty(snap, "dropped", { value: dropped, enumerable: false, configurable: true }); // V8: server-only adapter-excluded rows for changes.mjs (keep out of JSON schema)
   try { snap.glossary = await buildGlossary(snap.entities, reader); } catch (e) { snap.warnings.push(`glossary failed: ${String(e?.message ?? e).slice(0, 200)}`); }
   const { runChecks, runAudit, warning } = await loadRunChecks(deps.runChecks);
@@ -154,7 +177,9 @@ async function buildOnce(project, { refresh, deps }) {
   }
   try { snap.arc = buildArc(snap.entities); } catch (e) { snap.warnings.push(`arc failed: ${String(e?.message ?? e).slice(0, 200)}`); }
   try { snap.progress = buildProgress(snap); } catch (e) { snap.warnings.push(`progress failed: ${String(e?.message ?? e).slice(0, 200)}`); }
-  remember(project, sha, snap);
+  snap.defaultRef = selectable.defaultRef;
+  snap.availableRefs = selectable.refs;
+  remember(project, cacheKey, snap);
   return { snapshot: snap, fetch };
 }
 
@@ -173,19 +198,20 @@ export async function probeProject(projectKey, deps = {}) {
   return true;
 }
 
-/** Like buildSnapshot but also returns the fetch outcome: {snapshot, fetch:{fetched,nextFetchAt,skipped}|null}. */
-export async function buildSnapshotDetailed(projectKey, { refresh = false, ...deps } = {}) {
+/** Like buildSnapshot but also returns the fetch outcome: {snapshot, fetch:{fetched,nextFetchAt,skipped,fetchedAt}|null}. */
+export async function buildSnapshotDetailed(projectKey, { refresh = false, ref, ...deps } = {}) {
   const project = String(projectKey ?? "").trim().toLowerCase();
+  const flightKey = `${project}\0${typeof ref === "string" ? ref : ""}`;
   for (;;) {
-    const running = inflight.get(project);
+    const running = inflight.get(flightKey);
     if (!running) break;
     // A plain read joins any running build. A refresh joins only another refresh (its fetch already ran); otherwise it waits
     // for the plain build to settle and re-checks, so it always ends up running (or joining) a fetchRepo.
     if (!refresh || running.refresh) return running.promise;
     await running.promise.catch(() => {});
   }
-  const promise = buildOnce(project, { refresh, deps }).finally(() => { if (inflight.get(project)?.promise === promise) inflight.delete(project); });
-  inflight.set(project, { promise, refresh });
+  const promise = buildOnce(project, { refresh, ref, deps }).finally(() => { if (inflight.get(flightKey)?.promise === promise) inflight.delete(flightKey); });
+  inflight.set(flightKey, { promise, refresh });
   return promise;
 }
 
@@ -367,7 +393,10 @@ export function handleStorybookRoute(req, res, deps = {}) {
     return true;
   }
   if (req.method !== (isRefresh ? "POST" : "GET")) { res.setHeader("allow", isRefresh ? "POST" : "GET, HEAD"); send(405, { error: "method not allowed" }); return true; }
-  buildSnapshotDetailed(m[1], { refresh: isRefresh, ...deps }).then(
+  const refParams = new URL(req.url, "http://local").searchParams.getAll("ref");
+  if (refParams.length > 1) { send(400, { error: "only one ref query parameter is allowed" }); return true; }
+  const requestedRef = refParams.length === 1 && refParams[0] !== "" ? refParams[0] : undefined;
+  buildSnapshotDetailed(m[1], { refresh: isRefresh, ref: requestedRef, ...deps }).then(
     ({ snapshot, fetch }) => send(200, isRefresh ? { ...snapshot, fetched: fetch?.fetched ?? false, nextFetchAt: fetch?.nextFetchAt ?? null } : snapshot),
     (e) => {
       if (e instanceof StorybookError) return send(e.status, { error: e.message });

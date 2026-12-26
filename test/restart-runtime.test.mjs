@@ -3064,3 +3064,107 @@ test("idea-3651: replacement server exiting pre-listen (SERVER_LOCK_HELD / SERVE
     } finally { await w.cleanup(); }
   }
 });
+
+test("u11-followups M1: systemd pre-listen failure (failed/auto-restart unit or SERVER_LOCK_* in log) fails fast into detached fallback without waiting out boot timeout", async () => {
+  // 1) Unit starts (status 0), MainPID exits pre-listen and unit transitions to failed/failed (Result=exit-code, ExecMainStatus=1).
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const sd = fakeSystemd(w, { active: false, enabled: true, inCgroup: true });
+      const origCtl = sd.ctl;
+      let started = false;
+      sd.ctl = (args) => {
+        const [verb] = args;
+        if (verb === "start") {
+          started = true;
+          sd.st.active = false;
+          sd.st.mainPid = 7778; // not in w.alive -> already exited pre-listen
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (verb === "show" && started && sd.st.mainPid === 7778) {
+          const base = origCtl(args);
+          const out = base.stdout
+            .replace(/ActiveState=.*/, "ActiveState=failed")
+            .replace(/SubState=.*/, "SubState=failed") + "Result=exit-code\nExecMainStatus=1\n";
+          return { status: 0, stdout: out, stderr: "" };
+        }
+        return origCtl(args);
+      };
+      const t0 = clock.now();
+      const r = await sysRun(w, sd, { serverBootMs: 60_000 }, [], { now: clock.now, sleep: clock.sleep });
+      const elapsed = clock.now() - t0;
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.ok(elapsed < 10_000, `expected systemd fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
+      assert.equal(r.relaunch.mode, "detached-fallback");
+      assert.match(r.relaunch.fallback.what, /died during start/);
+      assert.match(r.relaunch.fallback.what, /exit code 1/);
+      assert.doesNotMatch(r.relaunch.fallback.what, /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 2) Unit starts (status 0), crashes before show (MainPID=0) and enters activating/auto-restart -> fails fast into detached fallback.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const sd = fakeSystemd(w, { active: false, enabled: true, inCgroup: true });
+      const origCtl = sd.ctl;
+      let started = false;
+      sd.ctl = (args) => {
+        const [verb] = args;
+        if (verb === "start") {
+          started = true;
+          sd.st.active = false;
+          sd.st.mainPid = 0;
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (verb === "show" && started) {
+          const base = origCtl(args);
+          const out = base.stdout
+            .replace(/ActiveState=.*/, "ActiveState=activating")
+            .replace(/SubState=.*/, "SubState=auto-restart");
+          return { status: 0, stdout: out, stderr: "" };
+        }
+        return origCtl(args);
+      };
+      const t0 = clock.now();
+      const r = await sysRun(w, sd, { serverBootMs: 60_000 }, [], { now: clock.now, sleep: clock.sleep });
+      const elapsed = clock.now() - t0;
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.ok(elapsed < 10_000, `expected auto-restart fail-fast well under 60s, elapsed=${elapsed}ms`);
+      assert.equal(r.relaunch.mode, "detached-fallback");
+      assert.match(r.relaunch.fallback.what, /died during start/);
+      assert.match(r.relaunch.fallback.what, /auto-restart/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 3) Unit starts (status 0), MainPID dies pre-listen after writing SERVER_LOCK_HELD to server.log -> fails fast with log reason.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const sd = fakeSystemd(w, { active: false, enabled: true, inCgroup: true });
+      const origCtl = sd.ctl;
+      sd.ctl = (args) => {
+        if (args[0] === "start") {
+          sd.st.active = true;
+          sd.st.mainPid = 7779; // not in w.alive -> dead
+          const logFile = path.join(w.outDir, `serve-${w.opts().port}.log`);
+          mkdirSync(path.dirname(logFile), { recursive: true });
+          writeFileSync(logFile, "SERVER_LOCK_HELD: server lock held by live process pid=4242\n");
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return origCtl(args);
+      };
+      const t0 = clock.now();
+      const r = await sysRun(w, sd, { serverBootMs: 60_000 }, [], { now: clock.now, sleep: clock.sleep });
+      const elapsed = clock.now() - t0;
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.ok(elapsed < 10_000, `expected log-based systemd fail-fast well under 60s, elapsed=${elapsed}ms`);
+      assert.equal(r.relaunch.mode, "detached-fallback");
+      assert.match(r.relaunch.fallback.what, /died during start/);
+      assert.match(r.relaunch.fallback.what, /SERVER_LOCK_HELD/);
+    } finally { await w.cleanup(); }
+  }
+});

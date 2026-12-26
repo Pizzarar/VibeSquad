@@ -2751,6 +2751,10 @@ html[data-vibe="boring"] .boring-decision-undo-msg {
   font-weight: 600;
   color: var(--text-1);
 }
+html[data-vibe="boring"] .boring-decision-undo-head {
+  flex: none;
+  white-space: pre;
+}
 html[data-vibe="boring"] .boring-decision-undo-fix {
   flex: none;
   white-space: pre;
@@ -2762,6 +2766,9 @@ html[data-vibe="boring"] .boring-decision-undo-ans {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-decision-undo-msg[data-undo-multi="1"] .boring-decision-undo-ans {
+  max-width: none;
 }
 html[data-vibe="boring"] .boring-decision-undo-ask {
   flex: 0 1 auto;
@@ -3693,4 +3700,22 @@ html[data-vibe="boring"] .phone-action-slide-handle {
   font-size: 20px;
   cursor: grab;
   touch-action: none;
+}
+
+/* idea-3748: flatten nested proposal Apply card borders inside a chat bubble to one visible border. */
+html[data-vibe="boring"] .tl-assistant .decision-card .proposal-apply-card {
+  border: 0;
+  border-radius: 0;
+  padding: 6px 0 0;
+  background: transparent;
+}
+html[data-vibe="boring"] .tl-assistant .proposal-apply-card .phone-action-diff {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+}
+html[data-vibe="boring"] .tl-assistant .proposal-apply-card .phone-action-slide {
+  border: 0;
+  background: var(--surface-3, var(--surface-2, var(--bg)));
 }

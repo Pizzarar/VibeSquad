@@ -97,7 +97,7 @@ export function dropLanIpListening(ip: string, owner?: unknown, gen?: number): b
 export function isIpListening(ip: string | null | undefined): boolean;
 export function isTlsRefused(): boolean;
 export function isLanDisabled(): boolean;
-export function checkServedCa(): { status: "unloaded" | "match" | "mismatch" | "unknown"; reason: string | null; fp: { full: string | null; short: string | null } | null };
+export function checkServedCa(): { status: "unloaded" | "match" | "mismatch" | "unknown"; diskUnreadable?: boolean; reason: string | null; fp: { full: string | null; short: string | null } | null };
 export function isServedCaCurrent(): boolean;
 export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(

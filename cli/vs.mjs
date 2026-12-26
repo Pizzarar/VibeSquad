@@ -1558,7 +1558,19 @@ async function commandInbox(flags) {
         res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
       } catch (e) {
         if (e?.unreachable) {
-          res = await moveInboxCard({ ...body, baseHome }, undefined, { caller: { kind: "owner" } });
+          let agents = null;
+          try {
+            agents = await listRunnerAgentsLive({ env: process.env });
+          } catch {
+            agents = null;
+          }
+          if (!Array.isArray(agents)) {
+            process.stderr.write("note: server and runner unreachable; live-agent label check skipped\n");
+          }
+          res = await moveInboxCard({ ...body, baseHome }, undefined, {
+            caller: { kind: "owner" },
+            ...(Array.isArray(agents) ? { agents } : {}),
+          });
         } else {
           throw e;
         }
@@ -3258,8 +3270,11 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   const hostId = p.hostId || p.relay?.hostId;
   if (hostId) lines.push(`Host id:        ${hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
-  if (p.androidApkAvailable && p.androidApkHttpUrl) lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
-  if (p.androidApkAvailable && p.androidApkHttpUrl && p.androidApkSha256?.full) lines.push(`APK SHA-256:    ${p.androidApkSha256.full}`);
+  const apkShaFull = typeof p.androidApkSha256?.full === "string" && /^[0-9a-f]{64}$/i.test(p.androidApkSha256.full) ? p.androidApkSha256.full : "";
+  if (p.androidApkAvailable && p.androidApkHttpUrl && apkShaFull) {
+    lines.push(`Android APK:    ${p.androidApkHttpUrl}`);
+    lines.push(`APK SHA-256:    ${apkShaFull}`);
+  }
   lines.push("");
   if (hasDirect) {
     lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
@@ -3270,17 +3285,19 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   return lines.join("\n") + "\n" + (qr ? "\n" + qr : "");
 }
 
-/** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet address. */
+/** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet/relay address. */
 export async function requestPairStart({ port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
   // X1 E4a L3: whatever listens on the port must prove it holds this install's token before the token leaves this process.
   const scoped = role === "bug-tester" || role === "owner";
+  const headers = { "x-vs-pair-source": "cli", ...(scoped ? { "content-type": "application/json" } : {}) };
   const res = await fetchWithLocalToken("/__vibesquad/pair/start", {
     method: "POST",
     port,
     file,
     fetchImpl,
     timeoutMs: 15_000,
-    ...(scoped ? { headers: { "content-type": "application/json" }, body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : { role }) } : {}),
+    headers,
+    ...(scoped ? { body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : { role }) } : {}),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`pairing refused (${res.status}): ${body?.error ?? "is the server running this version?"}`);
@@ -3309,7 +3326,10 @@ async function commandPair(flags) {
   const p = await requestPairStart({ port, ...scope });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
   const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
-  const plain = relay ? { ...rest, relay: (({ qrSvg: _rSvg, ...r }) => r)(relay) } : rest;
+  const plain = {
+    ...rest,
+    ...(relay ? { relay: (({ qrSvg: _rSvg, ...r }) => r)(relay) } : relay === null ? { relay: null } : {}),
+  };
   if (flags.json) {
     process.stdout.write(JSON.stringify(plain, null, 2) + "\n");
     return 0;
@@ -5415,7 +5435,11 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     }
     return fields;
   }
-  if (action === "slots" && !target) result = await getFromVsServer(ctx, base + "/slots");
+  if (action === "slots" && !target) {
+    const query = new URLSearchParams();
+    if (flags.project) query.set("project", flags.project);
+    result = await getFromVsServer(ctx, base + "/slots" + (query.size ? "?" + query : ""));
+  }
   else if (action === "allocate" && !target) result = await postToVsServer(ctx, base + "/allocate", { idempotencyKey });
   else if (action === "caps" && !target) {
     const patch = numbers(["deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd", "deadlinePreemptWindowMs"]);

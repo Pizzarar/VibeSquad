@@ -1002,6 +1002,16 @@ export function schedulerStatus(opts = {}) {
         ? safely(() => applyCodeTruthToHistory(rawHistory, codeTruth, { appliesFallback: truthScope.applies }), rawHistory)
         : safely(() => applyCodeTruthToHistory(rawHistory, null, { appliesFallback: true }), rawHistory))
     : rawHistory;
+  const scopedPending = opts.project
+    ? Object.fromEntries(Object.entries(pending ?? {}).filter(([k]) => same(k, opts.project)))
+    : pending;
+  const scopedWaveMigration = opts.project && waveMigration
+    ? {
+        ...waveMigration,
+        conflicts: Object.fromEntries(Object.entries(waveMigration.conflicts ?? {}).filter(([k]) => same(k, opts.project))),
+        pending: Object.fromEntries(Object.entries(waveMigration.pending ?? {}).filter(([k]) => same(k, opts.project))),
+      }
+    : waveMigration;
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
@@ -1011,10 +1021,10 @@ export function schedulerStatus(opts = {}) {
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
-    events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
+    events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope, wave migration/conflicts/pending cancels): one card each on status/Desk.
     ownerChecks: [...ownerChecks.filter(c => !opts.project || same(c.project, opts.project)), ...extraChecks],
-    waveMigration,
+    waveMigration: scopedWaveMigration,
     wavePendingCancels,
   };
 }
