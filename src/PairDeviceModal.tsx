@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, lanCertHeading, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import {
+  PAIR_START_TIMEOUT_MS,
+  fetchPairStartWithTimeout,
+  formatLanCertNotice,
+  lanCertHeading,
+  lanCertNoticeParts,
+  lanCertRetryLabel,
+  type DeviceRole,
+  type LanCertAction,
+} from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -13,11 +22,6 @@ const defaultTesterTeams = (teams: Array<{ id: string }>): string[] =>
   teams.some((t) => t.id === "efi") ? ["efi"] : teams.length ? [teams[0].id] : [];
 const formatDeviceRoleBadge = (d: { role?: string; allowedTeams?: string[] | null }): string | null =>
   d.role === "owner-playtest" ? "PLAYTEST" : d.role === "bug-tester" ? (d.allowedTeams?.length ? `TESTER · ${d.allowedTeams.join(", ")}` : "TESTER") : null;
-const pairStartInit = (role: DeviceRole, allowedTeams: string[]): RequestInit => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : role === "owner-playtest" ? { role, allowedTeams: null } : { role: "owner" }),
-});
 
 function friendlyPairError(raw: string, action: "mint" | "approve" | "revoke", deviceName?: string): string {
   const msg = raw.trim();
@@ -649,16 +653,67 @@ export function PairDeviceModal({
   // Monotonic mint id: a role switch / Squad toggle / newer mint invalidates any pair/start still in flight, so a stale
   // owner (or wrong-Squad) code can never land under the other role.
   const mintSeqRef = useRef(0);
+  const pairStartAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => pairStartAbortRef.current?.abort(), []);
   const startPairing = useCallback(async (mintRole: DeviceRole = "owner", mintTeams: string[] = []) => {
     const seq = ++mintSeqRef.current;
+    pairStartAbortRef.current?.abort();
+    const controller = new AbortController();
+    pairStartAbortRef.current = controller;
+    // idea-3778: reset settled/cert refs at each startPairing so a failed re-mint cannot keep an old covered result.
+    pairSettledRef.current = false;
+    pairLanCertRef.current = null;
+    pendingDevicesLanCertRef.current = null;
     mintInFlightRef.current = true;
     setBusy(true);
     setErr("");
     try {
-      const r = await fetch("/__vibesquad/pair/start", pairStartInit(mintRole, mintTeams));
-      const data = (await r.json().catch(() => null)) as PairStartResponse | null;
-      if (seq !== mintSeqRef.current) return;
-      if (!r.ok || !data) {
+      const res = await fetchPairStartWithTimeout<PairStartResponse>(fetch, mintRole, mintTeams, {
+        timeoutMs: PAIR_START_TIMEOUT_MS,
+        parentSignal: controller.signal,
+      });
+      if (res.aborted || seq !== mintSeqRef.current) return;
+      if (res.timedOut) {
+        setPair(null);
+        pairSettledRef.current = true;
+        pendingDevicesLanCertRef.current = null;
+        pairLanCertRef.current = {
+          lanIp: null,
+          lanCertCovered: false,
+          lanCertReason: "Could not verify pairing setup in time.",
+          lanCertOldIp: null,
+          lanCertAction: "unverified",
+          lanCertNextStep: null,
+          lanCertDirectRefused: null,
+          lanCertCaMismatch: null,
+        };
+        setMeta((prev) => ({
+          caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
+          meshnetHost: prev?.meshnetHost ?? "",
+          meshnetIp: prev?.meshnetIp ?? null,
+          lanIp: prev?.lanIp ?? null,
+          lanCertCovered: false,
+          lanCertReason: "Could not verify pairing setup in time.",
+          lanCertOldIp: prev?.lanCertOldIp ?? null,
+          lanCertAction: "unverified",
+          lanCertNextStep: null,
+          lanCertDirectRefused: null,
+          lanCertCaMismatch: null,
+          port: prev?.port ?? 4180,
+          caHttpUrl: prev?.caHttpUrl ?? null,
+          lanCaUrl: null,
+          lanDesktopInstallerUrl: null,
+          lanAndroidApkUrl: null,
+          androidApkHttpUrl: prev?.androidApkHttpUrl ?? null,
+          androidApkAvailable: prev?.androidApkAvailable ?? false,
+          desktopInstallerSha256: prev?.desktopInstallerSha256 ?? null,
+          androidApkSha256: prev?.androidApkSha256 ?? null,
+        }));
+        setErr(friendlyPairError("Timed out checking available connections.", "mint"));
+        return;
+      }
+      const data = res.data;
+      if (!res.ok || !data) {
         if (data?.lanCertCovered === false) {
           setPair(null);
           pairSettledRef.current = true;
@@ -700,7 +755,7 @@ export function PairDeviceModal({
         setErr(
           data?.lanCertCovered === false && data?.error
             ? data.error
-            : friendlyPairError(data?.error || `HTTP ${r.status}`, "mint"),
+            : friendlyPairError(data?.error || `HTTP ${res.status}`, "mint"),
         );
         return;
       }

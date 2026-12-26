@@ -1365,3 +1365,59 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     assert.equal(warnings.length, 1, `expected 1 warning across 3 calls, got ${warnings.length}: ${JSON.stringify(warnings)}`);
   });
 });
+
+describe("idea-3777 + idea-3778: pair/start timeout and ref reset on re-mint", () => {
+  test("idea-3777: fetchPairStartWithTimeout aborts a hanging pair/start after timeoutMs and reports timedOut=true", async () => {
+    const logicMod = await import(phonePairLogicUrl);
+    assert.equal(logicMod.PAIR_START_TIMEOUT_MS, 15_000);
+    let sawAbort = false;
+    const hangingFetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          sawAbort = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    const res = await logicMod.fetchPairStartWithTimeout(hangingFetch, "owner", [], { timeoutMs: 25 });
+    assert.equal(sawAbort, true, "hanging fetch signal must be aborted");
+    assert.equal(res.timedOut, true);
+    assert.equal(res.aborted, false);
+    assert.equal(res.ok, false);
+  });
+
+  test("idea-3777: parentSignal cancellation returns aborted=true without timedOut=true", async () => {
+    const logicMod = await import(phonePairLogicUrl);
+    const parent = new AbortController();
+    const hangingFetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    const pending = logicMod.fetchPairStartWithTimeout(hangingFetch, "owner", [], { timeoutMs: 5_000, parentSignal: parent.signal });
+    parent.abort();
+    const res = await pending;
+    assert.equal(res.aborted, true);
+    assert.equal(res.timedOut, false);
+  });
+
+  test("idea-3778: PairDeviceModal resets pairSettledRef and pairLanCertRef at each startPairing and handles request orderings", async () => {
+    const startIdx = modalSrc.indexOf("const startPairing = useCallback");
+    const fetchIdx = modalSrc.indexOf("fetchPairStartWithTimeout", startIdx);
+    assert.ok(startIdx > 0 && fetchIdx > startIdx);
+    const prelude = modalSrc.slice(startIdx, fetchIdx);
+    assert.match(prelude, /pairSettledRef\.current = false;/, "must reset pairSettledRef before fetching");
+    assert.match(prelude, /pairLanCertRef\.current = null;/, "must reset pairLanCertRef before fetching");
+    assert.match(prelude, /pendingDevicesLanCertRef\.current = null;/, "must reset pendingDevicesLanCertRef before fetching");
+
+    // Verify request ordering: after a prior settled covered result, resetting refs lets a subsequent
+    // /devices uncovered response take effect if the re-mint fails without a lanCertCovered payload.
+    const prevCovered = { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null, lanCertAction: null, lanCertNextStep: null, lanCertDirectRefused: null, lanCertCaMismatch: null };
+    const devUncovered = { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD, lanCertAction: "restart", lanCertNextStep: "Restart VibeSquad", lanCertDirectRefused: null, lanCertCaMismatch: null };
+    // While re-mint is in flight (refs reset), /devices uncovered is deferred (returns null, not stale covered=true or early false flash).
+    const duringReMint = mergeDevicesLanCert({ pairSettled: false, mintInFlight: true, pairLanCert: null, prevMeta: prevCovered, devices: devUncovered });
+    assert.equal(duringReMint.lanCertCovered, null, "deferred while mint is still in flight");
+    // Once re-mint fails (mintInFlight=false, pairSettled still false, pairLanCert still null), /devices uncovered wins!
+    const afterFailedReMint = mergeDevicesLanCert({ pairSettled: false, mintInFlight: false, pairLanCert: null, prevMeta: prevCovered, devices: devUncovered });
+    assert.equal(afterFailedReMint.lanCertCovered, false);
+    assert.equal(afterFailedReMint.lanCertAction, "restart");
+  });
+});

@@ -96,9 +96,54 @@ export function buildPairStartBody(role: DeviceRole, allowedTeams: string[] = []
   return { role: "bug-tester", allowedTeams: teams };
 }
 
+export const PAIR_START_TIMEOUT_MS = 15_000;
+
 /** Fetch init for pair/start: always JSON, so owner and tester mints share one path. */
-export function pairStartInit(role: DeviceRole, allowedTeams: string[] = []): RequestInit {
-  return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(buildPairStartBody(role, allowedTeams)) };
+export function pairStartInit(role: DeviceRole, allowedTeams: string[] = [], signal?: AbortSignal): RequestInit {
+  return {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(buildPairStartBody(role, allowedTeams)),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+/**
+ * Runs POST /__vibesquad/pair/start with a timeout (idea-3777). Distinguishes a timeout (timedOut=true) from a
+ * caller-initiated cancellation via parentSignal (aborted=true) so the UI can leave "Checking available connections…"
+ * and show the unverified notice instead of hanging forever.
+ */
+export async function fetchPairStartWithTimeout<T>(
+  fetchFn: typeof fetch,
+  role: DeviceRole,
+  allowedTeams: string[] = [],
+  { timeoutMs = PAIR_START_TIMEOUT_MS, parentSignal }: { timeoutMs?: number; parentSignal?: AbortSignal } = {},
+): Promise<{ ok: boolean; status: number; data: T | null; timedOut: boolean; aborted: boolean }> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      return { ok: false, status: 0, data: null, timedOut: false, aborted: true };
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const r = await fetchFn("/__vibesquad/pair/start", pairStartInit(role, allowedTeams, controller.signal));
+    const data = (await r.json().catch(() => null)) as T | null;
+    return { ok: r.ok, status: r.status, data, timedOut: false, aborted: Boolean(parentSignal?.aborted) };
+  } catch (err) {
+    if (timedOut) return { ok: false, status: 0, data: null, timedOut: true, aborted: false };
+    if (parentSignal?.aborted) return { ok: false, status: 0, data: null, timedOut: false, aborted: true };
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+  }
 }
 
 export const TESTER_ROLE_LABEL = "Alpha Tester (Log Bug + Bug Desk chat only)";
