@@ -1398,7 +1398,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       laneId,
       agent: agentId,
       type: "metric",
-      text: `brainstorm-restart (${reason}) cause=${cause} reason=${safeReasonToken}: ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
+      text: `brainstorm-restart cause=${cause} reason=${safeReasonToken} (${reason}): ${tokens} tok -> spawning fresh ${buddyTitle(laneId, resolved.laneName, "", rootDir)}`,
       refs: [summary.path, latestPlan],
     });
     maybeWarnBuddyRestartSpike({ teamId, laneId, agentId: created.id, baseHome: body.baseHome });

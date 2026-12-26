@@ -500,3 +500,53 @@ test("M2: maybeWarnBuddyRestartSpike scans asynchronously without blocking the c
   assert.match(found[0].text, /ratio=3/);
   assert.match(found[0].text, /token_limit=21/);
 });
+
+test("L1: free-text reason containing cause= or role=lead cannot spoof buddyRestarts counting or cause breakdown", async () => {
+  // Old log-line format: free-text reason before cause=
+  const oldSpoofCause = "brainstorm-restart (buddy-restart-verb: cause=restart_drain) cause=cli_restart reason=buddy-restart-verb:_cause=restart_drain: 0 tok -> spawning fresh Feat Buddy";
+  const oldSpoofRole = "brainstorm-restart (buddy-restart-verb: role=lead) cause=cli_restart reason=buddy-restart-verb:_role=lead: 0 tok -> spawning fresh Feat Buddy";
+  const oldSpoofBoth = "brainstorm-restart (manual: role=lead cause=restart_drain) cause=manual reason=manual:role=lead_cause=restart_drain: 0 tok -> spawning fresh Feat (x)";
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofCause }), "buddyRestarts");
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofRole }), "buddyRestarts");
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: oldSpoofBoth }), "buddyRestarts");
+
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const spikeOld = checkBuddyRestartSpike([
+    { t: nowMs - 1000, type: "metric", text: oldSpoofCause },
+    { t: nowMs - 2000, type: "metric", text: oldSpoofRole },
+    { t: nowMs - 3000, type: "metric", text: oldSpoofBoth },
+  ], { nowMs });
+  assert.equal(spikeOld.last, 3);
+  assert.equal(spikeOld.causes.cli_restart, 2);
+  assert.equal(spikeOld.causes.manual, 1);
+  assert.equal(spikeOld.causes.restart_drain, undefined);
+
+  // New log-line format emitted by performBrainstormRestart puts cause= before free-text reason.
+  resetBrainstormRestartState();
+  const vsHome = process.env.VIBESQUAD_HOME;
+  const { dir, profilesPath } = makeBuddyRoot(vsHome);
+  const agents = new Map([
+    ["bs-spoof", { id: "bs-spoof", title: "Feat Buddy", provider: "claude", model: "sonnet", cwd: dir, status: "idle", labels: { team: "vibesquad", lane: "feat", role: "brainstorm" } }],
+  ]);
+  const client = makeFakeClient(agents);
+  const r = await performBrainstormRestart({
+    agentId: "bs-spoof",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "buddy-restart-verb: cause=restart_drain role=lead",
+    usedTokens: 1000,
+    oldAgent: agents.get("bs-spoof"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r.ok, true);
+  const logs = readLogEntries(vsHome);
+  const m = logs.findLast((e) => String(e.text ?? "").startsWith("brainstorm-restart"));
+  assert.ok(m, "expected brainstorm-restart metric");
+  assert.equal(lifecycleMetricOf({ t: nowMs, ...m }), "buddyRestarts");
+  const spikeNew = checkBuddyRestartSpike([{ t: nowMs, ...m }], { nowMs, minCount: 1 });
+  assert.equal(spikeNew.causes.cli_restart, 1);
+  assert.equal(spikeNew.causes.restart_drain, undefined);
+});

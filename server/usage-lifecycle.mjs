@@ -16,6 +16,25 @@ export const LIFECYCLE_MIN_COUNT = 3; // a flag needs at least this many events 
 const DAY_MS = 86_400_000;
 const dayKey = (ms) => new Date(ms).toISOString().slice(0, 10);
 
+/** Extract structured cause/role fields from a brainstorm-restart metric line, ignoring free-text reason content. */
+function parseBuddyRestartMeta(text) {
+  const body = text.slice("brainstorm-restart".length);
+  const arrowIdx = body.indexOf(" -> spawning fresh ");
+  const header = arrowIdx >= 0 ? body.slice(0, arrowIdx) : body;
+  let structured;
+  if (/^\s+cause=/i.test(header)) {
+    structured = header.split(/\s*\(/, 1)[0];
+  } else if (/^\s*\(/.test(header)) {
+    structured = header.replace(/^\s*\(.*\)/, "");
+  } else {
+    structured = header;
+  }
+  structured = structured.replace(/\breason=\S+/gi, "");
+  const role = /\brole=([a-z0-9_-]+)/i.exec(structured)?.[1]?.toLowerCase() ?? null;
+  const cause = /\bcause=([a-z0-9_-]+)/i.exec(structured)?.[1]?.toLowerCase() ?? null;
+  return { cause, role };
+}
+
 /** Which per-day metric (if any) one log record counts toward. */
 export function lifecycleMetricOf(e) {
   if (!e) return null;
@@ -24,11 +43,11 @@ export function lifecycleMetricOf(e) {
   if (e.type === "metric") {
     if (text.startsWith("brainstorm-restart ") || text.startsWith("brainstorm-restart(")) {
       // idea-3018: never count drained leads, restart-request drains, or non-buddy entries as buddy restarts.
-      if (/\brole=(?:lead|worker|digest)\b/i.test(text)) return null;
-      const cause = /\bcause=([a-z0-9_-]+)/i.exec(text)?.[1]?.toLowerCase();
+      const { cause, role } = parseBuddyRestartMeta(text);
+      if (role === "lead" || role === "worker" || role === "digest") return null;
       if (cause === "restart_drain") return null;
       // Legacy lines without a cause= code: match only exact restart-request/drain reason tokens, not free-text mentions.
-      if (!cause && /\((?:restart-request|drain)(?:[-_][^\s):]*)?\)/i.test(text)) return null;
+      if (!cause && /^\s*\((?:restart-request|drain)(?:[-_][^\s):]*)?\)/i.test(text.slice("brainstorm-restart".length))) return null;
       return "buddyRestarts";
     }
     if (text.startsWith("compact-step ")) {
@@ -86,7 +105,7 @@ export function checkBuddyRestartSpike(records, { nowMs, minCount = LIFECYCLE_MI
     if (!e || !Number.isFinite(e.t) || lifecycleMetricOf(e) !== "buddyRestarts") continue;
     if (e.t >= lastStart && e.t < today + DAY_MS) {
       last += 1;
-      const cause = /\bcause=([a-z0-9_-]+)/i.exec(String(e.text ?? ""))?.[1]?.toLowerCase() ?? "unspecified";
+      const cause = parseBuddyRestartMeta(String(e.text ?? "")).cause ?? "unspecified";
       causes[cause] = (causes[cause] ?? 0) + 1;
     } else if (e.t >= priorStart && e.t < lastStart) {
       prior += 1;
