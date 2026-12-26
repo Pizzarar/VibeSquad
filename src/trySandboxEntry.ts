@@ -436,24 +436,35 @@ function installTryPlaceCompat(getVirtualPath: () => string) {
     }
     return files;
   };
+  const parentWin = window.parent;
+  let unloadSent = false;
   const sendSave = () => {
     if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
-    if (saveReadOnly || !hydratedDone) return;
+    if (saveReadOnly || !hydratedDone || unloadSent) return;
     const kv: Record<string, string> = Object.create(null);
     for (const [k, v] of savedKv.entries()) {
       if (validKey(k) && typeof v === "string") kv[k] = v;
     }
     const files = collectFiles();
     try {
-      window.parent.postMessage({ vsTrySave: 1, op: "put", ...(saveToken ? { saveToken } : {}), kv, files }, "*");
+      parentWin.postMessage({ vsTrySave: 1, op: "put", ...(saveToken ? { saveToken } : {}), kv, files }, "*");
+    } catch { /* parent unavailable */ }
+  };
+  const notifyUnload = () => {
+    if (unloadSent) return;
+    sendSave();
+    unloadSent = true;
+    if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+    try {
+      parentWin.postMessage({ vsTrySave: 1, op: "unload", ...(saveToken ? { saveToken } : {}) }, "*");
     } catch { /* parent unavailable */ }
   };
   const scheduleSave = () => {
-    if (saveReadOnly || !hydratedDone) return;
+    if (saveReadOnly || !hydratedDone || unloadSent) return;
     if (flushTimer !== null) return;
     flushTimer = setTimeout(sendSave, 500);
   };
-  addEventListener("pagehide", sendSave);
+  addEventListener("pagehide", notifyUnload, { capture: true });
   addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") sendSave(); });
 
   for (const name of ["localStorage", "sessionStorage"] as const) {

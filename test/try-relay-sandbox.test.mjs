@@ -1427,3 +1427,170 @@ test("createTryRelayBridge reports stream/fetch/timeout errors via onError, igno
     port.close();
   }
 });
+
+test("L4: tryRelayBridge enforces per-mount byte cap, per-path large-asset repeat cap, and request-rate cap", async () => {
+  assert.equal(DEFAULT_BRIDGE_LIMITS.maxSessionBytes, 512 * 1024 * 1024);
+  assert.equal(DEFAULT_BRIDGE_LIMITS.maxRequestsPerMinute, 600);
+  assert.equal(DEFAULT_BRIDGE_LIMITS.maxLargeAssetRepeats, 4);
+  assert.equal(DEFAULT_BRIDGE_LIMITS.largeAssetThresholdBytes, 1024 * 1024);
+
+  // 1. Per-mount maxSessionBytes stops all active downloads and rejects subsequent requests with 429.
+  {
+    const target = makeFakeTargetWindow();
+    const errors = [];
+    let fetchCalls = 0;
+    const chunk = new Uint8Array(1024);
+    const bridge = createTryRelayBridge({
+      targetWindow: target,
+      onError: (e) => errors.push(e),
+      limits: {
+        maxSessionBytes: 2500,
+        maxLargeAssetRepeats: 100,
+        maxRequestsPerMinute: 100,
+      },
+      fetcher: async () => {
+        fetchCalls += 1;
+        return {
+          status: 200,
+          headers: { "content-length": String(chunk.byteLength) },
+          body: streamFromBytes(chunk),
+        };
+      },
+    });
+    const port = target.sent[0].port;
+    const events = [];
+    port.onmessage = (ev) => {
+      const m = ev.data;
+      events.push(m);
+      if (m.op === "res" && m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 4096 });
+      else if (m.op === "chunk") port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+    };
+    port.start();
+
+    port.postMessage({ op: "req", id: 1, method: "GET", path: "a.bin" });
+    port.postMessage({ op: "req", id: 2, method: "GET", path: "b.bin" });
+    port.postMessage({ op: "req", id: 3, method: "GET", path: "c.bin" });
+    const deadline = Date.now() + 2000;
+    while (!events.some((e) => e.op === "err" && e.status === 429) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(events.some((e) => e.op === "err" && e.status === 429), "expected 429 when session byte budget exceeded");
+    assert.ok(errors.some((e) => e.kind === "limit" && e.status === 429), "expected onError kind=limit");
+
+    const callsBeforeBlocked = fetchCalls;
+    port.postMessage({ op: "req", id: 4, method: "GET", path: "d.bin" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, callsBeforeBlocked, "subsequent request after budget trip must not invoke fetcher");
+    assert.ok(events.some((e) => e.op === "err" && e.id === 4 && e.status === 429));
+    bridge.destroy();
+    port.close();
+  }
+
+  // 2. Per-path maxLargeAssetRepeats blocks repeated downloads of a large file while leaving other paths working.
+  {
+    const target = makeFakeTargetWindow();
+    const errors = [];
+    const big = new Uint8Array(1024);
+    const small = new Uint8Array(256);
+    const calls = new Map();
+    const bridge = createTryRelayBridge({
+      targetWindow: target,
+      onError: (e) => errors.push(e),
+      limits: {
+        maxSessionBytes: 100_000,
+        largeAssetThresholdBytes: 1024,
+        maxLargeAssetRepeats: 2,
+        maxRequestsPerMinute: 100,
+      },
+      fetcher: async (path) => {
+        calls.set(path, (calls.get(path) ?? 0) + 1);
+        const body = path === "big.pck" ? big : small;
+        return {
+          status: 200,
+          headers: { "content-length": String(body.byteLength) },
+          body: streamFromBytes(body),
+        };
+      },
+    });
+    const port = target.sent[0].port;
+    const outcomes = new Map();
+    port.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.op === "res" && m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 4096 });
+      else if (m.op === "chunk") port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+      else if (m.op === "end") outcomes.set(m.id, "end");
+      else if (m.op === "err") outcomes.set(m.id, m.status);
+    };
+    port.start();
+
+    const waitOutcome = async (id) => {
+      const deadline = Date.now() + 2000;
+      while (!outcomes.has(id) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+      return outcomes.get(id);
+    };
+
+    // First two downloads of big.pck succeed (2 * 1024 == 2 * maxLargeAssetRepeats).
+    port.postMessage({ op: "req", id: 1, method: "GET", path: "big.pck" });
+    assert.equal(await waitOutcome(1), "end");
+    port.postMessage({ op: "req", id: 2, method: "GET", path: "big.pck" });
+    assert.equal(await waitOutcome(2), "end");
+
+    // Third download exceeds 2x and fails with 429; fourth is rejected before invoking fetcher.
+    port.postMessage({ op: "req", id: 3, method: "GET", path: "big.pck" });
+    assert.equal(await waitOutcome(3), 429);
+    const bigCallsAfterTrip = calls.get("big.pck");
+    port.postMessage({ op: "req", id: 4, method: "GET", path: "big.pck" });
+    assert.equal(await waitOutcome(4), 429);
+    assert.equal(calls.get("big.pck"), bigCallsAfterTrip, "blocked path must not call fetcher again");
+
+    // Small file repeated 3x still succeeds because it is below largeAssetThresholdBytes.
+    for (let i = 10; i <= 12; i += 1) {
+      port.postMessage({ op: "req", id: i, method: "GET", path: "small.json" });
+      assert.equal(await waitOutcome(i), "end");
+    }
+    assert.ok(errors.some((e) => e.kind === "limit" && e.path === "big.pck"));
+    bridge.destroy();
+    port.close();
+  }
+
+  // 3. Per-mount maxRequestsPerMinute rejects flood requests with 429 without invoking fetcher.
+  {
+    const target = makeFakeTargetWindow();
+    let fetchCalls = 0;
+    const bridge = createTryRelayBridge({
+      targetWindow: target,
+      limits: {
+        maxRequestsPerMinute: 3,
+        maxSessionBytes: 100_000,
+      },
+      fetcher: async () => {
+        fetchCalls += 1;
+        return { status: 200, headers: { "content-length": "2" }, body: streamFromBytes(new Uint8Array([1, 2])) };
+      },
+    });
+    const port = target.sent[0].port;
+    const outcomes = new Map();
+    port.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.op === "res" && m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 64 });
+      else if (m.op === "chunk") port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+      else if (m.op === "end") outcomes.set(m.id, "end");
+      else if (m.op === "err") outcomes.set(m.id, m.status);
+    };
+    port.start();
+
+    for (let id = 1; id <= 5; id += 1) {
+      port.postMessage({ op: "req", id, method: "GET", path: `f-${id}.txt` });
+    }
+    const deadline = Date.now() + 2000;
+    while (outcomes.size < 5 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(outcomes.get(1), "end");
+    assert.equal(outcomes.get(2), "end");
+    assert.equal(outcomes.get(3), "end");
+    assert.equal(outcomes.get(4), 429);
+    assert.equal(outcomes.get(5), 429);
+    assert.equal(fetchCalls, 3);
+    bridge.destroy();
+    port.close();
+  }
+});

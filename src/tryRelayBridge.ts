@@ -48,6 +48,10 @@ export interface TryRelayBridgeLimits {
   maxHeaderValueLength?: number;
   idleStreamTimeoutMs?: number;
   requestTimeoutMs?: number;
+  maxSessionBytes?: number;
+  maxRequestsPerMinute?: number;
+  maxLargeAssetRepeats?: number;
+  largeAssetThresholdBytes?: number;
 }
 
 export interface TryRelayBridgeProgress {
@@ -62,7 +66,7 @@ export interface TryRelayBridgeError {
   id: number;
   path: string;
   status: number;
-  kind: "fetch" | "stream" | "timeout";
+  kind: "fetch" | "stream" | "timeout" | "limit";
   message: string;
 }
 
@@ -107,6 +111,10 @@ export const DEFAULT_BRIDGE_LIMITS = {
   maxHeaderValueLength: 512,
   idleStreamTimeoutMs: 30_000,
   requestTimeoutMs: 30_000,
+  maxSessionBytes: 512 * 1024 * 1024, // 512 MiB per mount — generous for large Godot builds, stops runaway loops
+  maxRequestsPerMinute: 600, // 600 asset requests per rolling 60 s window per mount
+  maxLargeAssetRepeats: 4, // max cumulative download multiple for a single file >= largeAssetThresholdBytes
+  largeAssetThresholdBytes: 1024 * 1024, // 1 MiB threshold for per-path repeat caps
 } as const;
 
 const MAX_REQUEST_ID = 0x7fffffff;
@@ -240,6 +248,8 @@ interface ActiveStream {
   reading: boolean;
   done: boolean;
   reqLoaded: number;
+  chunkBytes: number;
+  budgetedBytes: number;
   reqTotal: number | null;
   progressReported: number;
   lastActivityAt: number;
@@ -277,6 +287,10 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     maxHeaderValueLength: rawLimits?.maxHeaderValueLength ?? DEFAULT_BRIDGE_LIMITS.maxHeaderValueLength,
     idleStreamTimeoutMs: rawLimits?.idleStreamTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.idleStreamTimeoutMs,
     requestTimeoutMs: rawLimits?.requestTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.requestTimeoutMs,
+    maxSessionBytes: rawLimits?.maxSessionBytes ?? DEFAULT_BRIDGE_LIMITS.maxSessionBytes,
+    maxRequestsPerMinute: rawLimits?.maxRequestsPerMinute ?? DEFAULT_BRIDGE_LIMITS.maxRequestsPerMinute,
+    maxLargeAssetRepeats: rawLimits?.maxLargeAssetRepeats ?? DEFAULT_BRIDGE_LIMITS.maxLargeAssetRepeats,
+    largeAssetThresholdBytes: rawLimits?.largeAssetThresholdBytes ?? DEFAULT_BRIDGE_LIMITS.largeAssetThresholdBytes,
   };
 
   const channel = new MessageChannelImpl();
@@ -284,14 +298,118 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   const streams = new Map<number, ActiveStream>();
   const pendingReqs: PendingReq[] = [];
   const pendingReqIds = new Set<number>();
+  const pathStats = new Map<string, { maxKnownSize: number; bytes: number }>();
+  const blockedPaths = new Set<string>();
+  const requestTimestamps: number[] = [];
 
   let destroyed = false;
+  let sessionLimitExceeded = false;
   let activeInFlight = 0;
   let queuedBytes = 0;
   let totalLoadedBytes = 0;
+  let sessionBudgetBytes = 0;
   let totalKnownBytes = 0;
   let hasUnknownTotal = false;
   let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const pathKeyFor = (path: string): string => (path === "" ? "index.html" : path);
+
+  const getPathStat = (pathKey: string) => {
+    let stat = pathStats.get(pathKey);
+    if (!stat) {
+      stat = { maxKnownSize: 0, bytes: 0 };
+      pathStats.set(pathKey, stat);
+    }
+    return stat;
+  };
+
+  const tripSessionLimit = (triggerStream?: ActiveStream) => {
+    if (destroyed || sessionLimitExceeded) return;
+    sessionLimitExceeded = true;
+    const abortedIds: number[] = [];
+    for (const s of [...streams.values()]) {
+      if (s.aborted) continue;
+      s.aborted = true;
+      s.abortController.abort();
+      abortedIds.push(s.id);
+      releaseStream(s);
+    }
+    for (const pending of pendingReqs.splice(0)) {
+      pendingReqIds.delete(pending.id);
+      abortedIds.push(pending.id);
+    }
+    if (triggerStream) {
+      emitError(triggerStream, 429, "limit", "Download limit reached");
+    }
+    for (const sid of abortedIds) {
+      sendError(sid, 429, "Download limit reached");
+    }
+  };
+
+  const tripPathLimit = (stream: ActiveStream) => {
+    if (destroyed || stream.aborted) return;
+    const pathKey = pathKeyFor(stream.path);
+    blockedPaths.add(pathKey);
+    stream.aborted = true;
+    stream.abortController.abort();
+    const sid = stream.id;
+    emitError(stream, 429, "limit", "Download limit reached");
+    releaseStream(stream);
+    sendError(sid, 429, "Download limit reached");
+    for (let i = pendingReqs.length - 1; i >= 0; i -= 1) {
+      const pending = pendingReqs[i];
+      if (pathKeyFor(pending.path) === pathKey) {
+        pendingReqs.splice(i, 1);
+        pendingReqIds.delete(pending.id);
+        sendError(pending.id, 429, "Download limit reached");
+      }
+    }
+    drainPendingReqs();
+    pumpAll();
+    scheduleSweep();
+  };
+
+  const checkPathRepeatLimit = (stream: ActiveStream): boolean => {
+    if (!Number.isFinite(limits.maxLargeAssetRepeats) || limits.maxLargeAssetRepeats <= 0) return true;
+    const pathKey = pathKeyFor(stream.path);
+    const stat = pathStats.get(pathKey);
+    if (!stat) return true;
+    if (stat.maxKnownSize < limits.largeAssetThresholdBytes) return true;
+    if (stat.bytes > stat.maxKnownSize * limits.maxLargeAssetRepeats) {
+      tripPathLimit(stream);
+      return false;
+    }
+    return true;
+  };
+
+  const accountStreamBytes = (stream: ActiveStream): boolean => {
+    if (destroyed || stream.aborted || sessionLimitExceeded) return false;
+    const target = Math.max(stream.reqLoaded, stream.chunkBytes);
+    const delta = target - stream.budgetedBytes;
+    if (delta > 0) {
+      stream.budgetedBytes = target;
+      sessionBudgetBytes += delta;
+      getPathStat(pathKeyFor(stream.path)).bytes += delta;
+    }
+    if (Number.isFinite(limits.maxSessionBytes) && sessionBudgetBytes > limits.maxSessionBytes) {
+      tripSessionLimit(stream);
+      return false;
+    }
+    return checkPathRepeatLimit(stream);
+  };
+
+  const allowRequestRate = (now: number): boolean => {
+    if (!Number.isFinite(limits.maxRequestsPerMinute) || limits.maxRequestsPerMinute <= 0) return true;
+    const cutoff = now - 60_000;
+    while (requestTimestamps.length > 0 && requestTimestamps[0] <= cutoff) {
+      requestTimestamps.shift();
+    }
+    if (requestTimestamps.length >= limits.maxRequestsPerMinute) {
+      return false;
+    }
+    requestTimestamps.push(now);
+    return true;
+  };
 
   const postSafe = (msg: unknown, transfer?: Transferable[]) => {
     if (destroyed) return;
@@ -479,6 +597,8 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
             pumpStream(stream);
             return;
           }
+          stream.chunkBytes += value.byteLength;
+          if (!accountStreamBytes(stream)) return;
           const avail = limits.maxQueuedBytes - queuedBytes;
           if (stream.creditBytes <= 0 || avail <= 0) {
             stream.pending = value;
@@ -514,6 +634,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   };
 
   const startReq = (req: PendingReq) => {
+    if (destroyed || sessionLimitExceeded) return;
     const { id, method, path, range: parsedRange } = req;
     const abortController = new AbortController();
     const now = Date.now();
@@ -530,6 +651,8 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       reading: false,
       done: false,
       reqLoaded: 0,
+      chunkBytes: 0,
+      budgetedBytes: 0,
       reqTotal: null,
       progressReported: 0,
       lastActivityAt: now,
@@ -543,7 +666,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       ...(method === "HEAD" ? { method: "HEAD" } : {}),
       signal: abortController.signal,
       onProgress: (loaded, total) => {
-        if (destroyed || stream.aborted) return;
+        if (destroyed || stream.aborted || sessionLimitExceeded) return;
         stream.lastActivityAt = Date.now();
         const delta = Math.max(0, loaded - stream.reqLoaded);
         stream.reqLoaded = Math.max(stream.reqLoaded, loaded);
@@ -553,6 +676,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           totalKnownBytes += total;
         }
         stream.progressReported = loaded;
+        if (!accountStreamBytes(stream)) return;
         emitProgress();
       },
     };
@@ -590,6 +714,31 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
         }
 
         const headers = sanitizeResponseHeaders(res.headers, limits.maxHeaderValueLength);
+        if (method === "GET" && (res.status === 200 || res.status === 206)) {
+          let knownAssetSize = 0;
+          if (res.status === 206) {
+            const cr = headers["content-range"];
+            const crMatch = cr ? /^bytes\s+\d+-\d+\/(\d+)$/i.exec(cr.trim()) : null;
+            if (crMatch) {
+              const parsed = Number(crMatch[1]);
+              if (Number.isSafeInteger(parsed) && parsed > 0) knownAssetSize = parsed;
+            }
+          } else {
+            const cl = headers["content-length"];
+            if (cl && /^\d+$/.test(cl)) {
+              const parsed = Number(cl);
+              if (Number.isSafeInteger(parsed) && parsed > 0) knownAssetSize = parsed;
+            }
+          }
+          if (knownAssetSize > 0) {
+            const stat = getPathStat(pathKeyFor(path));
+            if (knownAssetSize > stat.maxKnownSize) stat.maxKnownSize = knownAssetSize;
+            if (!checkPathRepeatLimit(stream)) {
+              void res.body?.cancel().catch(() => {});
+              return;
+            }
+          }
+        }
         if (stream.reqTotal === null && method === "GET" && (res.status === 200 || res.status === 206)) {
           const cl = headers["content-length"];
           if (cl && /^\d+$/.test(cl)) {
@@ -639,7 +788,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   };
 
   const drainPendingReqs = () => {
-    if (destroyed) return;
+    if (destroyed || sessionLimitExceeded) return;
     while (
       pendingReqs.length > 0 &&
       activeInFlight < limits.maxInFlight &&
@@ -647,6 +796,10 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     ) {
       const next = pendingReqs.shift()!;
       pendingReqIds.delete(next.id);
+      if (blockedPaths.has(pathKeyFor(next.path))) {
+        sendError(next.id, 429, "Download limit reached");
+        continue;
+      }
       startReq(next);
     }
   };
@@ -669,6 +822,14 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     const parsedRange = parseValidRange(msg.range);
     if (parsedRange === "invalid") {
       sendError(id, 400, "Invalid range");
+      return;
+    }
+    if (sessionLimitExceeded || blockedPaths.has(pathKeyFor(path))) {
+      sendError(id, 429, "Download limit reached");
+      return;
+    }
+    if (!allowRequestRate(Date.now())) {
+      sendError(id, 429, "Too many requests");
       return;
     }
 

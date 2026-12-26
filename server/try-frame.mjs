@@ -460,9 +460,12 @@ export function createTryFrameStore(deps = {}) {
     const contentType = MIME[ext] ?? "application/octet-stream";
     const wantGzip = acceptsGzip(req);
     const rangeHeader = req.headers?.range;
+    // Relay requests run inside /try-sandbox, which owns virtual routing and vsTrySave itself;
+    // never inject prefixShim (which embeds the frame token) or withTryPlace (which duplicates vsTrySave).
+    const isRelayed = Boolean(req?.relayDevice?.id);
 
     // HTML rewriting (prefix shim + try-place)
-    if (ext === ".html" && !rangeHeader && st.size <= MAX_REWRITE_HTML_BYTES) {
+    if (ext === ".html" && !rangeHeader && !isRelayed && st.size <= MAX_REWRITE_HTML_BYTES) {
       let html;
       try { html = readFileSync(file, "utf8"); } catch { return sendError(req, res, 500, "Read failed"); }
       const inFrame = req.headers?.["sec-fetch-dest"] !== "document";
@@ -481,7 +484,7 @@ export function createTryFrameStore(deps = {}) {
     }
 
     // CSS rewriting for root-relative url(/...) and @import "/..."
-    if (ext === ".css" && !rangeHeader && st.size <= MAX_REWRITE_CSS_BYTES) {
+    if (ext === ".css" && !rangeHeader && !isRelayed && st.size <= MAX_REWRITE_CSS_BYTES) {
       let css;
       try { css = readFileSync(file, "utf8"); } catch { return sendError(req, res, 500, "Read failed"); }
       const rewritten = rewriteCssForTryFrame(css, basePath);

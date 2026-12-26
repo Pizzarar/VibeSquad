@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { connectRelay as connectRelayStrict } from "../src/remoteRelayTransport.ts";
-import { installRelayFetchShim, isRelaySessionActive, isRelayStreamRequest, RELAY_STREAM_MAX_BUFFERED_BYTES } from "../src/relayFetchShim.ts";
+import { installRelayFetchShim, isRelaySessionActive, isRelayStreamRequest, isTryFrameUrl, RELAY_STREAM_MAX_BUFFERED_BYTES } from "../src/relayFetchShim.ts";
 import { LOG_STREAM_MAX_FAILURES, resumableLogStream, resumableTerminalStream, STREAM_ACCEPT } from "../src/terminalStream.ts";
 import { createInProcessDispatcher, createInProcessStreamBridge, createRelayHost, loadOrCreateHostKeypair } from "../server/relay-tunnel.mjs";
 import { makeRelay } from "./helpers/fake-relay.mjs";
@@ -499,6 +499,88 @@ describe("relay stream limits: oversize, per-session cap, client buffer cap", ()
     assert.ok(text.length > CAP);
     assert.equal(h.term.subs.size, 1, "still open");
     await r2.cancel();
+    shim.uninstall();
+    h.host.stop();
+  });
+
+  test("L3: ended relay session never falls back to native fetch or EventSource for try-frame token URLs", async () => {
+    assert.equal(isTryFrameUrl("/__vibesquad/try-frame/tok123/index.html", PAGE), true);
+    assert.equal(isTryFrameUrl("/try-frame/tok123/app.js", PAGE), true);
+    assert.equal(isTryFrameUrl("/%5f%5fvibesquad/try-frame/tok123/a.wasm", PAGE), true);
+    assert.equal(isTryFrameUrl("/__vibesquad//try-frame/tok123/a.wasm", PAGE), true);
+    assert.equal(isTryFrameUrl("https://relay.example/try-frame/tok123/", PAGE), true);
+    assert.equal(isTryFrameUrl("/assets/try-frame-helper.js", PAGE), false);
+    assert.equal(isTryFrameUrl("https://other.example/__vibesquad/try-frame/tok123/", PAGE), false);
+
+    const relay = makeRelay();
+    const h = startHost(relay);
+    const { win, shim, network } = await shimmed(relay);
+    const leaked = [];
+    const esLeaked = [];
+    const origFetch = win.fetch;
+    class TrackingES {
+      constructor(url) {
+        esLeaked.push(String(url));
+      }
+      close() {}
+    }
+    const localWin = {
+      fetch: async (input) => {
+        leaked.push(String(input instanceof Request ? input.url : input));
+        return new Response("leaked", { status: 200 });
+      },
+      EventSource: TrackingES,
+      location: { href: PAGE },
+    };
+    const r2 = await paired(relay);
+    const shim2 = installRelayFetchShim({
+      client: r2,
+      reconnect: async () => { throw new Error("no reconnect"); },
+      win: localWin,
+    });
+    const capturedFetch = localWin.fetch;
+    const capturedES = localWin.EventSource;
+
+    // Active session still blocks bare /try-frame/... (not in RELAYED_PREFIXES) from leaking to relay origin.
+    await assert.rejects(
+      capturedFetch("/try-frame/secret-tok-123/index.html"),
+      (e) => e instanceof TypeError && /try-frame URL blocked/i.test(e.message),
+    );
+    assert.throws(
+      () => new capturedES("/try-frame/secret-tok-123/events"),
+      (e) => e instanceof TypeError && /try-frame URL blocked/i.test(e.message),
+    );
+    assert.deepEqual(leaked, []);
+    assert.deepEqual(esLeaked, []);
+
+    // End the relay session; retained fetch/EventSource references must fail closed for all try-frame URLs.
+    shim2.uninstall();
+    for (const url of [
+      "/__vibesquad/try-frame/secret-tok-123/index.html",
+      "/try-frame/secret-tok-123/game.pck",
+      "/%5f%5fvibesquad/try-frame/secret-tok-123/game.wasm",
+      new Request(`${PAGE}__vibesquad/try-frame/secret-tok-123/data.bin`),
+    ]) {
+      await assert.rejects(
+        capturedFetch(url),
+        (e) => e instanceof TypeError && /session ended/i.test(e.message),
+        `must fail closed for ${url instanceof Request ? url.url : url}`,
+      );
+    }
+    assert.throws(
+      () => new capturedES("/__vibesquad/try-frame/secret-tok-123/events"),
+      (e) => e instanceof TypeError && /session ended/i.test(e.message),
+    );
+    assert.deepEqual(leaked, [], "native fetch must never receive try-frame URLs");
+    assert.deepEqual(esLeaked, [], "native EventSource must never receive try-frame URLs");
+
+    // Non-try-frame static assets continue to fall back cleanly after uninstall.
+    const staticRes = await capturedFetch("/assets/index.js");
+    assert.equal(staticRes.status, 200);
+    assert.deepEqual(leaked, ["/assets/index.js"]);
+
+    void origFetch;
+    void network;
     shim.uninstall();
     h.host.stop();
   });

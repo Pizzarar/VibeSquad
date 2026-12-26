@@ -165,6 +165,9 @@ export function createTrySaveHandler({
   getCompareWindow = () => null,
   isSaveAllowed = () => true,
   requireSaveToken = false,
+  claimLoadSlot = () => true,
+  getSaveEpoch,
+  onWindowUnload,
   now = () => Date.now(),
 }: {
   projectId: string;
@@ -173,6 +176,9 @@ export function createTrySaveHandler({
   getCompareWindow?: () => { postMessage: (msg: unknown, targetOrigin: string) => void } | null | undefined;
   isSaveAllowed?: (source: unknown) => boolean;
   requireSaveToken?: boolean | ((source: unknown) => boolean);
+  claimLoadSlot?: (source: unknown) => boolean;
+  getSaveEpoch?: (source: unknown) => number | null;
+  onWindowUnload?: (source: unknown) => void;
   now?: () => number;
 }) {
   const projectKey = projectId.toLowerCase();
@@ -194,11 +200,34 @@ export function createTrySaveHandler({
       if (!isMain && !isCompare) return "ignored";
       if (!isSaveAllowed(event.source)) return "dropped";
 
+      const msgToken = typeof data.saveToken === "string" ? data.saveToken : null;
+      const mustRequireToken = typeof requireSaveToken === "function" ? requireSaveToken(event.source) : requireSaveToken;
+
+      // Immediately revoke the mount's save gate when the frame reports unload/pagehide.
+      if (data.op === "unload") {
+        if (isMain) {
+          if (mustRequireToken && activeSaveToken && msgToken !== activeSaveToken) return "dropped";
+          hydrated = false;
+          activeSaveToken = null;
+        }
+        onWindowUnload?.(event.source);
+        return "dropped";
+      }
+
       // Parent ALWAYS picks project key; never trust any projectId/project field from the frame.
       if (data.op === "load") {
+        if (!claimLoadSlot(event.source)) {
+          if (isMain) {
+            hydrated = false;
+            activeSaveToken = null;
+          }
+          return "dropped";
+        }
+        const loadEpoch = getSaveEpoch ? getSaveEpoch(event.source) : null;
         const snapshot = await store.get(projectKey).catch(() => null);
         // Re-check after async store read in case the frame reloaded or switched builds mid-flight.
         if (!isSaveAllowed(event.source)) return "dropped";
+        if (getSaveEpoch && getSaveEpoch(event.source) !== loadEpoch) return "dropped";
         const currentTarget = isMain ? getMainWindow() : getCompareWindow();
         if (currentTarget !== event.source) return "dropped";
         if (isMain) {
@@ -217,8 +246,6 @@ export function createTrySaveHandler({
         // Reject trailing puts from an unloading build before the new build has requested load.
         if (!hydrated) return "dropped";
         // Reject stale save tokens from a prior mount (even on a reused WindowProxy).
-        const msgToken = typeof data.saveToken === "string" ? data.saveToken : null;
-        const mustRequireToken = typeof requireSaveToken === "function" ? requireSaveToken(event.source) : requireSaveToken;
         if (mustRequireToken) {
           if (!activeSaveToken || msgToken !== activeSaveToken) return "dropped";
         } else if (msgToken !== null && msgToken !== activeSaveToken) {
