@@ -392,6 +392,7 @@ export function parseArgs(argv) {
     "note",
     "since",
     "source", "requestId", "expectedCommit", "cardType", "payload",
+    "until",
     "revision",
     "stall",
     "owner",
@@ -428,6 +429,7 @@ export function parseArgs(argv) {
     "part",
     "done",
     "clearBrief",
+    "ownerPrinciple",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -743,15 +745,15 @@ Usage:
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
-  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
+  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>] [--owner-principle]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
   vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
-  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
-    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
+  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...> [--until <YYYY-MM-DD|ISO>] [--owner-principle]
+    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again. Owner-principle cards require --until.
     Triage is available to the card's Squad leads/Buddies and the owner.
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
@@ -1411,6 +1413,7 @@ async function commandInbox(flags) {
       requestId: flags.requestId ? String(flags.requestId) : undefined,
       cardType: flags.cardType ? String(flags.cardType) : undefined,
       payload: flags.payload ? JSON.parse(String(flags.payload)) : undefined,
+      ownerPrinciple: flags.ownerPrinciple ? true : undefined,
       baseHome,
     });
     process.stdout.write(`${res.replayed ? "replayed" : "added"} ${res.added.length} untriaged ideas → Inbox (request ${res.requestId})\n`);
@@ -1514,7 +1517,10 @@ async function commandInbox(flags) {
         throw new Error(`inbox triage status must be one of: ${INBOX_STATUSES.join(", ")}`);
       }
       const ownerGo = status === "accepted" ? flags.ownerGo?.trim() : undefined;
-      const res = await viaServer({ action: "update", cardId, patch: { status }, ownerGo });
+      const patch = { status };
+      if (flags.until !== undefined) patch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) patch.ownerPrinciple = true;
+      const res = await viaServer({ action: "update", cardId, patch, ownerGo });
       process.stdout.write(`${res.card.id} → ${res.card.status}
 `);
       return 0;
@@ -1522,10 +1528,13 @@ async function commandInbox(flags) {
     if (flags.archive || flags.park) {
       const verb = flags.archive ? "archive" : "park";
       const cardIds = [String(flags.archive || flags.park), ...flags._].map((s) => String(s).trim()).filter(Boolean);
+      const parkPatch = { status: "parked" };
+      if (flags.until !== undefined) parkPatch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) parkPatch.ownerPrinciple = true;
       for (const cardId of cardIds) {
         const res = verb === "archive"
           ? await viaServer({ action: "archive", cardId })
-          : await viaServer({ action: "update", cardId, patch: { status: "parked" } });
+          : await viaServer({ action: "update", cardId, patch: parkPatch });
         process.stdout.write(`${verb === "archive" ? "archived" : "parked"} ${res.card.id}
 `);
       }
