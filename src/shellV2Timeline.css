@@ -545,8 +545,9 @@ html[data-theme="light"] .shell-v2-timeline {
 .fx-qlist-fail .fx-qi { color: var(--text-1); white-space: normal; }
 .fx .fx-qfail-more { flex: none; min-height: 22px; margin: 0; padding: 0 8px; border: 1px dashed var(--tl-coral); border-radius: 4px; background: transparent; color: var(--tl-coral); font-size: 11.5px; font-weight: 700; cursor: pointer; }
 .fx .fx-qfail-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.fx .fx-goal-more { min-height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; cursor: pointer; }
-.fx .fx-goal-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.fx .fx-goal-more, .fx .fx-hold-more-btn { min-height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.fx .fx-goal-more:focus-visible, .fx .fx-hold-more-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.fx-hold-expand { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .fx-qlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 1px 10px; margin: 0; padding: 2px 10px 8px 39px; list-style: none; }
 .fx .fx-qi { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 0; border: 0; background: none; color: var(--text-3); font-size: 12.5px; line-height: 1.4; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fx .fx-qi:hover, .fx-qi[aria-pressed="true"] { color: var(--text-1); }
@@ -655,6 +656,7 @@ html[data-vibe="boring"] .fx-eg-new { border-radius: 999px; }
   .fx .fx-qi,
   .fx .fx-quiet > button,
   .fx .fx-goal-more,
+  .fx .fx-hold-more-btn,
   .fx .fx-qfail-more {
     min-height: 44px;
   }

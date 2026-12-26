@@ -537,7 +537,19 @@ export function exploringLanes(status: SchedulerStatus | null, projectId: string
   return [...cards.values()].sort((a, b) => rank(a) - rank(b));
 }
 
-type SlotState = "landed" | "active" | "queued" | "later" | "blocked" | "held" | "parked" | "ready" | "unknown";
+/** True when a scheduler work row was closed/retired without landing (e.g. closeWork / removeWave). */
+export function isClosedWork(w: Pick<SchedulerWork, "retired"> | null | undefined): boolean {
+  const outcome = (w?.retired?.outcome ?? "").trim().toLowerCase();
+  return outcome === "retired" || outcome === "superseded" || outcome === "cancelled" || outcome === "abandoned";
+}
+
+/** True when a scheduler work row represents landed/merged/published work, never a closed/retired row. */
+export function isLandedWork(w: Pick<SchedulerWork, "state" | "retired" | "publish"> | null | undefined): boolean {
+  if (!w || isClosedWork(w)) return false;
+  return w.state === "done" || w.retired?.outcome === "merged" || w.publish?.state === "published";
+}
+
+type SlotState = "landed" | "closed" | "active" | "queued" | "later" | "blocked" | "held" | "parked" | "ready" | "unknown";
 type ScheduledSlot = {
   key: string; state: SlotState; label: string; title: string; work: SchedulerWork;
   segments: { label: string; tone: "done" | "review" | "run" | "wait" | "blocked" }[];
@@ -562,7 +574,9 @@ function scheduledSlot(work: SchedulerWork, wave: number | null): ScheduledSlot 
     queued: ["queued", "Queued"], blocked: ["blocked", "Blocked"], held: ["held", "Held"],
     parked: ["parked", "Parked"], "evidence-ready": ["ready", "Evidence ready"],
   };
-  const liveState = Object.hasOwn(states, work.state) ? states[work.state] : ["unknown", work.state] as const;
+  const liveState = isClosedWork(work)
+    ? ["closed", "Closed"] as const
+    : Object.hasOwn(states, work.state) ? states[work.state] : ["unknown", work.state] as const;
   const [state, label] = later ? ["later", `Wave ${target}`] as const : liveState;
   const now = state === "active" && current?.agentId && !current.outcome
     ? [{ agent: current.agentId, text: review ? "In review" : work.nextAction?.trim() || "Building" }] : [];

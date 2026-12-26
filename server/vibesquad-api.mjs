@@ -2693,6 +2693,7 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       const filter = { ...storage, project: scopedProject, lane: params.get("lane") };
       if (route === "/slots") return ok(allocator.studioSlots(filter));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
+      if (route === "/lane-blocked") return ok(scheduler.listLaneBlocked(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
       const waveStatusMatch = route.match(/^\/waves\/([^/]+)$/);
       if (waveStatusMatch) {

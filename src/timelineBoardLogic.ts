@@ -294,6 +294,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     // scheduledSlot folds a parked item in a future wave into "later"; parked still belongs under Blocked, in any wave.
     const slotState = slot.state === "later" && w.state === "parked" ? "parked" : slot.state;
     const base = { lane: w.lane, title: slot.title, workId: w.workId, state: w.state };
+    if (slot.state === "closed") continue;
     if (slot.state === "landed") {
       const finishedAt = clean(w.publish?.finishedAt) || clean(w.updatedAt) || null;
       lane(w.lane || NO_LANE_ID, w.lane ? undefined : "No lane", false).recentlyFinished
