@@ -288,6 +288,15 @@ export class ReviewMarkQueue {
     return item;
   }
 
+  private restoreLatestSeq(rowId: string): void {
+    let prevSeq: number | undefined;
+    for (let i = this.undoList.length - 1; i >= 0; i--) {
+      if (this.undoList[i].rowId === rowId) { prevSeq = this.undoList[i].seq; break; }
+    }
+    if (prevSeq !== undefined) this.latestSeqMap.set(rowId, prevSeq);
+    else this.latestSeqMap.delete(rowId);
+  }
+
   /** Pop the top undo record and enqueue its restore mark (or report why it was skipped). */
   popUndo(currentMarkOf: (rowId: string) => MarkState | null): UndoCheckResult {
     const record = this.undoList[this.undoList.length - 1] ?? null;
@@ -307,12 +316,7 @@ export class ReviewMarkQueue {
       this.queue.splice(unstartedIdx, 1);
       this.failedMap.delete(record.rowId);
       // Restore latestSeq to the previous remaining undo record for this row so chained undos work.
-      let prevSeq: number | undefined;
-      for (let i = this.undoList.length - 1; i >= 0; i--) {
-        if (this.undoList[i].rowId === record.rowId) { prevSeq = this.undoList[i].seq; break; }
-      }
-      if (prevSeq !== undefined) this.latestSeqMap.set(record.rowId, prevSeq);
-      else this.latestSeqMap.delete(record.rowId);
+      this.restoreLatestSeq(record.rowId);
       this.emit();
       return check;
     }
@@ -382,25 +386,42 @@ export class ReviewMarkQueue {
 
         this.inFlight = null;
 
-        // Only apply this failure if a newer action for the same row hasn't already superseded it.
+        // Drop the undo record for any failed save so Undo never tries to revert an unsaved mark.
         const stillLatest = this.latestSeqMap.get(item.rowId) === item.seq;
         const hasNewerQueued = this.queue.some((q) => q.rowId === item.rowId);
-        if (!res.ok && stillLatest && !hasNewerQueued) {
-          this.failedMap.set(item.rowId, {
-            seq: item.seq,
-            rowId: item.rowId,
-            snippet: item.snippet,
-            kind: item.kind,
-            mark: item.mark,
-            error: res.error || "Could not save.",
-            formUsed: item.formUsed,
-            draftText: item.draftText,
-            prevMark: item.prevMark,
-            nextMark: item.nextMark,
-          });
-          // Drop the undo record for this failed save so Undo never tries to revert an unsaved mark.
+        if (!res.ok) {
           const ui = this.undoList.findIndex((u) => u.seq === item.seq && u.rowId === item.rowId);
-          if (ui >= 0) this.undoList.splice(ui, 1);
+          if (ui >= 0) {
+            const dropped = this.undoList[ui];
+            this.undoList.splice(ui, 1);
+            // If a newer action on the same row chained on this failed mark's optimistic state,
+            // point it back at the pre-failure mark so undoing it restores the real saved state.
+            const nextUndo = this.undoList.slice(ui).find((u) => u.rowId === item.rowId && u.contract === dropped.contract);
+            if (nextUndo && marksMatch(nextUndo.prevMark, dropped.appliedMark)) {
+              nextUndo.prevMark = dropped.prevMark;
+            }
+            const nextQueued = this.queue.find((q) => q.rowId === item.rowId && !q.isUndo && q.mark.contract === dropped.contract);
+            if (nextQueued && marksMatch(nextQueued.prevMark, dropped.appliedMark)) {
+              nextQueued.prevMark = dropped.prevMark;
+            }
+          }
+          // Only record failure banner if a newer action for the same row hasn't already superseded it.
+          if (stillLatest && !hasNewerQueued) {
+            this.failedMap.set(item.rowId, {
+              seq: item.seq,
+              rowId: item.rowId,
+              snippet: item.snippet,
+              kind: item.kind,
+              mark: item.mark,
+              error: res.error || "Could not save.",
+              formUsed: item.formUsed,
+              draftText: item.draftText,
+              prevMark: item.prevMark,
+              nextMark: item.nextMark,
+            });
+            // Restore latestSeq to the previous remaining undo record so chained undos stay valid.
+            this.restoreLatestSeq(item.rowId);
+          }
         }
         this.onDone?.(item, res);
         this.emit();

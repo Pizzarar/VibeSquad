@@ -798,6 +798,110 @@ describe("sb-review-flow: planning docs, locations, counts, and mark queue", () 
     assert.match(blocked.message, /two/);
     assert.match(blocked.message, /changed since/);
   });
+
+  test("ReviewMarkQueue.popUndo behaves cleanly after coalesce and failed saves", async () => {
+    const sent = [];
+    const resolvers = [];
+    const failRows = new Map();
+    const queue = new Q.ReviewMarkQueue((item) => new Promise((resolve) => {
+      sent.push({ rowId: item.rowId, kind: item.kind, action: item.mark.action, note: item.mark.note, text: item.mark.text });
+      resolvers.push(() => {
+        const err = failRows.get(`${item.rowId}:${item.kind}`);
+        if (err) { failRows.delete(`${item.rowId}:${item.kind}`); resolve({ ok: false, error: err }); }
+        else resolve({ ok: true });
+      });
+    }));
+    const flush = () => new Promise((r) => setTimeout(r, 10));
+    const none = { kind: "none", note: "", rewrite: "", contractNote: "" };
+    const okSt = { ...none, kind: "ok" };
+    const redoSt = (note) => ({ ...none, kind: "redo", note });
+    const editSt = (text) => ({ ...none, kind: "edit", rewrite: text });
+    const target = (id) => ({ file: "a.json", data_path: `["${id}"]`, where_seen: "", line: "1", seen: id });
+
+    // 1) Coalesce unstarted marks after an earlier saved mark, then popUndo before sending:
+    //    cancels the coalesced mark without sending and restores latestSeq so the earlier save can still be undone.
+    queue.enqueue({ rowId: "r1", snippet: "one", kind: "ok", mark: { target: target("r1"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: okSt });
+    resolvers.shift()();
+    await flush();
+    assert.equal(queue.getSnapshot().undoStack.length, 1);
+
+    // Block queue with r2 in flight, then queue + coalesce two marks for r1.
+    queue.enqueue({ rowId: "r2", snippet: "two", kind: "ok", mark: { target: target("r2"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: okSt });
+    queue.enqueue({ rowId: "r1", snippet: "one", kind: "redo", mark: { target: target("r1"), action: "redo", note: "first" }, recordUndo: true, prevMark: okSt, nextMark: redoSt("first") });
+    queue.enqueue({ rowId: "r1", snippet: "one", kind: "edit", mark: { target: target("r1"), action: "edit", text: "second" }, recordUndo: true, prevMark: redoSt("first"), nextMark: editSt("second") });
+    assert.equal(queue.getSnapshot().pendingCount, 2, "r2 in flight + coalesced r1 edit queued");
+    assert.equal(queue.getSnapshot().undoStack.length, 3, "undo stack keeps r1(ok), r2(ok), r1(edit)");
+
+    const cancelCoalesced = queue.popUndo(() => okSt);
+    assert.equal(cancelCoalesced.ok, true);
+    assert.equal(cancelCoalesced.record.didAction, "edit");
+    assert.deepEqual(cancelCoalesced.restore, { target: target("r1"), action: "ok" }, "preserves original pre-coalesce prevMark");
+    assert.equal(queue.getSnapshot().pendingCount, 1, "unstarted coalesced mark canceled without round-trip");
+    assert.equal(sent.length, 2, "only r1(ok) and r2(ok) were ever sent");
+
+    // Finish r2, undo r2, then undo the original r1(ok) — latestSeq must still match!
+    resolvers.shift()();
+    await flush();
+    const undoR2 = queue.popUndo(() => okSt);
+    assert.equal(undoR2.ok, true);
+    assert.equal(undoR2.record.rowId, "r2");
+    resolvers.shift()();
+    await flush();
+
+    // 2) Follow-up save on r1 fails: undoStack drops the failed entry AND restores latestSeq to r1(ok).
+    failRows.set("r1:redo", "disk full");
+    queue.enqueue({ rowId: "r1", snippet: "one", kind: "redo", mark: { target: target("r1"), action: "redo", note: "oops" }, recordUndo: true, prevMark: okSt, nextMark: redoSt("oops") });
+    resolvers.shift()();
+    await flush();
+    assert.equal(queue.getSnapshot().failed.length, 1);
+    assert.equal(queue.getSnapshot().failed[0].rowId, "r1");
+    assert.equal(queue.getSnapshot().undoStack.length, 1, "failed redo dropped from undo stack");
+
+    const undoOriginalR1 = queue.popUndo(() => okSt);
+    assert.equal(undoOriginalR1.ok, true, "prior saved mark on same row remains undoable after a failed follow-up save");
+    assert.equal(undoOriginalR1.record.didAction, "ok");
+    assert.deepEqual(undoOriginalR1.restore, { target: target("r1"), action: "clear" });
+    assert.equal(queue.getSnapshot().failed.length, 0, "undo supersedes failed state for that row");
+    resolvers.shift()();
+    await flush();
+
+    // 3) Coalesced mark actually saves -> popUndo restores original pre-queue mark (none -> clear), not the superseded mark.
+    queue.enqueue({ rowId: "r3", snippet: "three", kind: "ok", mark: { target: target("r3"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: okSt });
+    queue.enqueue({ rowId: "r4", snippet: "four", kind: "ok", mark: { target: target("r4"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: okSt });
+    queue.enqueue({ rowId: "r4", snippet: "four", kind: "redo", mark: { target: target("r4"), action: "redo", note: "better" }, recordUndo: true, prevMark: okSt, nextMark: redoSt("better") });
+    resolvers.shift()();
+    await flush();
+    resolvers.shift()();
+    await flush();
+    const undoCoalescedSaved = queue.popUndo(() => redoSt("better"));
+    assert.equal(undoCoalescedSaved.ok, true);
+    assert.equal(undoCoalescedSaved.record.didAction, "redo");
+    assert.deepEqual(undoCoalescedSaved.restore, { target: target("r4"), action: "clear" }, "undoes back to none, skipping superseded ok");
+    resolvers.shift()();
+    await flush();
+
+    // 4) In-flight mark fails while a newer mark for the same row is queued and succeeds:
+    //    failed undo entry is dropped and newer mark's prevMark points back to real saved state (none), not failed ok.
+    failRows.set("r5:ok", "timeout");
+    queue.enqueue({ rowId: "r5", snippet: "five", kind: "ok", mark: { target: target("r5"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: okSt });
+    queue.enqueue({ rowId: "r5", snippet: "five", kind: "redo", mark: { target: target("r5"), action: "redo", note: "fix" }, recordUndo: true, prevMark: okSt, nextMark: redoSt("fix") });
+    resolvers.shift()(); // r5:ok fails
+    await flush();
+    resolvers.shift()(); // r5:redo succeeds
+    await flush();
+    assert.equal(queue.getSnapshot().failed.length, 0, "superseded failure does not stay failed");
+
+    const undoR5Redo = queue.popUndo(() => redoSt("fix"));
+    assert.equal(undoR5Redo.ok, true);
+    assert.equal(undoR5Redo.record.didAction, "redo");
+    assert.deepEqual(undoR5Redo.restore, { target: target("r5"), action: "clear" }, "restores real pre-failure mark (none), not failed ok");
+    resolvers.shift()();
+    await flush();
+
+    // After undoing r5:redo, only r3:ok remains (no orphaned r5:ok left on the stack).
+    const topAfter = queue.getSnapshot().undoStack[queue.getSnapshot().undoStack.length - 1];
+    assert.equal(topAfter.rowId, "r3");
+  });
 });
 
 test("real EFI (if /tmp snapshot present): counts", { skip: !existsSync("/tmp/sbv3_snap.json") }, () => {
