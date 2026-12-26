@@ -66,6 +66,11 @@ test("queue: closed agents are not flushed; send failure re-queues", async () =>
   q.enqueueQueued("a2", item("x", "hi"));
   notify();
   assert.equal(q.getQueued("a2").length, 1);
+  status = "initializing";
+  notify();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(q.getQueued("a2").length, 1, "restarting/initializing agent keeps the text queued");
+  assert.equal(sent.length, 0, "restarting/initializing agent is not flushed");
   status = "idle";
   notify();
   await new Promise((r) => setTimeout(r, 0));
