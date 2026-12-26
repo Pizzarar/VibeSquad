@@ -11,6 +11,7 @@ import {
   defaultSelectedPartId,
   DONUT_LIST_THRESHOLD,
   donutUsesListLabels,
+  filterPromises,
   formatEasternClockWithSeconds,
   formatEasternTime,
   formatPartsCount,
@@ -631,4 +632,80 @@ test("promiseSummaryLine reports accurate short status for every state", () => {
   assert.equal(promiseSummaryLine(mk([p("a", "Timeline", false), p("b", "Home", true)])), "Still open: Timeline");
   assert.equal(promiseSummaryLine(mk([p("a", "Alpha", false), p("b", "Beta", false)])), "2 open: Alpha, Beta");
   assert.equal(promiseSummaryLine(mk([p("a", "Alpha", false), p("b", "Beta", false), p("c", "Gamma", false)])), "3 open: Alpha, Beta…");
+});
+
+test("filterPromises filters case-insensitively on title and detail without mutating input", () => {
+  const list = [
+    { id: "p1", title: "UI Complete", detail: "Screens match approved designs.", order: 1, groups: [], parts: [], updatedAt: "" },
+    { id: "p2", title: "One Chat Solid", detail: "Messages arrive reliably.", order: 2, groups: [], parts: [], updatedAt: "" },
+    { id: "p3", title: "Release Ready", detail: "Signed packages build cleanly.", order: 3, groups: [], parts: [], updatedAt: "" },
+  ];
+  assert.deepEqual(filterPromises(list, "").map((p) => p.id), ["p1", "p2", "p3"]);
+  assert.deepEqual(filterPromises(list, "   ").map((p) => p.id), ["p1", "p2", "p3"]);
+  assert.deepEqual(filterPromises(list, "chat").map((p) => p.id), ["p2"]);
+  assert.deepEqual(filterPromises(list, "SIGNED").map((p) => p.id), ["p3"]);
+  assert.deepEqual(filterPromises(list, "approved").map((p) => p.id), ["p1"]);
+  assert.deepEqual(filterPromises(list, "no-such-promise"), []);
+  assert.deepEqual(list.map((p) => p.id), ["p1", "p2", "p3"]);
+});
+
+test("sortPromises working mode handles missing worker data and workingUnavailable deterministically", () => {
+  const mkPart = (id, working) => ({ id, title: id, groupId: "g", image: null, pieces: [], ready: false, working });
+  const list = [
+    {
+      id: "missing-working",
+      title: "Missing working field",
+      detail: "",
+      order: 1,
+      groups: [],
+      parts: [mkPart("m1", undefined), mkPart("m2", null)],
+      updatedAt: "",
+    },
+    {
+      id: "empty-working",
+      title: "Empty working",
+      detail: "",
+      order: 2,
+      groups: [],
+      parts: [mkPart("e1", [])],
+      updatedAt: "",
+    },
+    {
+      id: "missing-parts",
+      title: "Missing parts array",
+      detail: "",
+      order: 0,
+      groups: [],
+      parts: undefined,
+      updatedAt: "",
+    },
+    {
+      id: "active-worker",
+      title: "Active worker",
+      detail: "",
+      order: 3,
+      groups: [],
+      parts: [mkPart("a1", [{ agentId: "w1", title: "W1" }]), mkPart("a2", undefined)],
+      updatedAt: "",
+    },
+  ];
+
+  assert.equal(countWorkingParts(list[0].parts), 0);
+  assert.equal(countWorkingAgents(list[0].parts), 0);
+  assert.equal(countWorkingParts(list[2].parts), 0);
+  assert.equal(countWorkingAgents(list[2].parts), 0);
+  assert.equal(countWorkingParts(list[3].parts), 1);
+  assert.equal(countWorkingAgents(list[3].parts), 1);
+
+  // Active worker sorts first; missing/empty worker data falls back by order (0, 1, 2)
+  assert.deepEqual(
+    sortPromises(list, "working").map((p) => p.id),
+    ["active-worker", "missing-parts", "missing-working", "empty-working"],
+  );
+
+  // When workingUnavailable is true, ignore stale worker arrays and fall back strictly to order
+  assert.deepEqual(
+    sortPromises(list, "working", { workingUnavailable: true }).map((p) => p.id),
+    ["missing-parts", "missing-working", "empty-working", "active-worker"],
+  );
 });

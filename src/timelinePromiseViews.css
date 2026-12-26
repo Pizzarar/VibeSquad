@@ -865,6 +865,40 @@ html[data-skin="final-mock"] .pv-promise-card .pv-kpi-big {
   box-shadow: 0 10px 28px rgba(7, 4, 15, 0.55);
 }
 
+/* Cap tall preview pictures in the Map drawer so portrait images don't blow out drawer height. */
+.pv-map-drawer .pv-detail-media {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+}
+
+.pv-map-drawer .pv-thumb-lg {
+  --pv-drawer-img-cap: min(320px, 42vh);
+  width: min(100%, calc(var(--pv-drawer-img-cap) * var(--pv-img-ar, 16 / 9)));
+  max-width: 100%;
+  max-height: var(--pv-drawer-img-cap);
+  aspect-ratio: var(--pv-img-ar, 16 / 9);
+  border: 1.5px dashed var(--pv-open);
+  box-sizing: border-box;
+}
+
+.pv-map-drawer .pv-detail-media[data-ready="true"] .pv-thumb-lg {
+  border-style: solid;
+  border-color: var(--pv-ready);
+}
+
+.pv-map-drawer .pv-thumb-lg[data-missing="true"] {
+  width: 100%;
+}
+
+.pv-map-drawer .pv-thumb-open,
+.pv-map-drawer .pv-thumb-lg img:not(.pv-worker-sprite) {
+  max-height: 100%;
+}
+
 /* Dim and dismiss on tap when the floating drawer is wide enough to cover card titles. */
 @container pv-win (max-width: 960px) {
   .pv-map-backdrop {
@@ -1015,6 +1049,105 @@ html[data-skin="final-mock"] .pv-promise-card .pv-kpi-big {
 .pv-donut-sort-select:focus-visible {
   outline: 2px solid var(--cyan, var(--focus, #4fd6cf));
   outline-offset: 2px;
+}
+
+.pv-donut-search-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--pv-line);
+  background: var(--pv-panel);
+}
+
+.pv-donut-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.pv-donut-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 26px 0 8px;
+  border: 1px solid var(--pv-line);
+  background: var(--pv-well);
+  color: var(--pv-text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  box-sizing: border-box;
+}
+
+.pv-donut-search-input::placeholder {
+  color: var(--pv-muted);
+}
+
+.pv-donut-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.pv-donut-search-input:focus-visible {
+  outline: 2px solid var(--cyan, var(--focus, #4fd6cf));
+  outline-offset: 1px;
+}
+
+.pv-donut-search-clear {
+  position: absolute;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pv-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pv-donut-search-clear:hover {
+  color: var(--pv-text);
+}
+
+.pv-donut-sort-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--pv-warn);
+  font-weight: 600;
+}
+
+.pv-donut-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--pv-muted);
+}
+
+.pv-donut-search-empty-btn {
+  padding: 3px 10px;
+  border: 1px solid var(--pv-line);
+  background: var(--pv-panel-hi);
+  color: var(--pv-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pv-donut-search-empty-btn:hover {
+  border-color: var(--pv-text);
 }
 
 .pv-donut-promises-scroll {
@@ -2902,6 +3035,64 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 }
 
+/* Compact one-line Donut promise rows on short desktop windows (700–799px height). */
+@media (min-width: 641px) and (max-height: 799px) {
+  .pv-donut-promises-head {
+    padding: 4px 8px;
+  }
+
+  .pv-donut-search-bar {
+    padding: 3px 6px;
+    gap: 2px;
+  }
+
+  .pv-donut-search-input {
+    height: 24px;
+    font-size: 11.5px;
+  }
+
+  .pv-donut-promises-scroll {
+    padding: 2px 4px;
+    gap: 1px;
+  }
+
+  .pv-promise-nav-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+  }
+
+  .pv-promise-nav-top {
+    display: contents;
+  }
+
+  .pv-promise-nav-title {
+    order: 1;
+    flex: 1 1 0;
+    font-size: 12px;
+    line-height: 1.2;
+  }
+
+  .pv-promise-nav-bar {
+    order: 2;
+    flex: 0 0 48px;
+    width: 48px;
+    height: 5px;
+  }
+
+  .pv-promise-nav-count {
+    order: 3;
+    flex: none;
+    font-size: 11px;
+    line-height: 1.2;
+  }
+
+  .pv-promise-nav-sub {
+    display: none;
+  }
+}
+
 @media (min-width: 641px) and (max-height: 699px) {
   .pv-donut-promises {
     display: none;
@@ -3504,9 +3695,17 @@ html[data-skin="final-mock"] .pv-win[data-phone="true"] .pv-donut-box.pv-phone-d
 }
 
 /* Always keep the preview picture visible inside phone mode (overrides short-viewport hide rule). */
-.pv-win[data-phone="true"] .pv-phone-preview-media,
-.pv-win[data-phone="true"] .pv-map-drawer .pv-detail-media {
+.pv-win[data-phone="true"] .pv-phone-preview-media {
   display: block;
+  width: 100%;
+  min-height: 0;
+  flex: none;
+}
+
+.pv-win[data-phone="true"] .pv-map-drawer .pv-detail-media {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: 100%;
   min-height: 0;
   flex: none;
@@ -3516,6 +3715,16 @@ html[data-skin="final-mock"] .pv-win[data-phone="true"] .pv-donut-box.pv-phone-d
   width: 100%;
   height: auto;
   aspect-ratio: var(--pv-img-ar, 16 / 9);
+}
+
+.pv-win[data-phone="true"] .pv-map-drawer .pv-thumb-lg {
+  --pv-drawer-img-cap: min(300px, 40vh);
+  width: min(100%, calc(var(--pv-drawer-img-cap) * var(--pv-img-ar, 16 / 9)));
+  max-height: var(--pv-drawer-img-cap);
+}
+
+.pv-win[data-phone="true"] .pv-map-drawer .pv-thumb-lg[data-missing="true"] {
+  width: 100%;
 }
 
 /* Compact 2-column parts grid */

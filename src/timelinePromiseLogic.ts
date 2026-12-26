@@ -630,20 +630,39 @@ export function otherPromisesOf(promises: readonly TimelinePromise[], activeId: 
   return promises.filter((p) => p.id !== activeId);
 }
 
+function partWorkingCount(part: Partial<PromisePart> | null | undefined): number {
+  return Array.isArray(part?.working) ? part.working.length : 0;
+}
+
 export function countWorkingParts(parts: readonly PromisePart[]): number {
+  if (!Array.isArray(parts)) return 0;
   let n = 0;
   for (const p of parts) {
-    if (p.working.length > 0) n += 1;
+    if (partWorkingCount(p) > 0) n += 1;
   }
   return n;
 }
 
 export function countWorkingAgents(parts: readonly PromisePart[]): number {
+  if (!Array.isArray(parts)) return 0;
   let n = 0;
   for (const p of parts) {
-    n += p.working.length;
+    n += partWorkingCount(p);
   }
   return n;
+}
+
+export function filterPromises(
+  promises: readonly TimelinePromise[],
+  query: string,
+): TimelinePromise[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...promises];
+  return promises.filter((p) => {
+    const title = typeof p.title === "string" ? p.title.toLowerCase() : "";
+    const detail = typeof p.detail === "string" ? p.detail.toLowerCase() : "";
+    return title.includes(q) || detail.includes(q);
+  });
 }
 
 export function promiseCompletionRatio(parts: readonly PromisePart[]): number {
@@ -668,14 +687,16 @@ export function promiseLastChangedMs(promise: Pick<TimelinePromise, "updatedAt" 
 export function sortPromises(
   promises: readonly TimelinePromise[],
   sort: TimelinePromiseSortMode,
+  opts?: { workingUnavailable?: boolean },
 ): TimelinePromise[] {
+  const useWorking = sort === "working" && !opts?.workingUnavailable;
   const indexed = promises.map((p, i) => ({
     p,
     i,
     ratio: sort === "closest" ? promiseCompletionRatio(p.parts) : 0,
     recentMs: sort === "recent" ? promiseLastChangedMs(p) : null,
-    workingParts: sort === "working" ? countWorkingParts(p.parts) : 0,
-    workingAgents: sort === "working" ? countWorkingAgents(p.parts) : 0,
+    workingParts: useWorking ? countWorkingParts(p.parts) : 0,
+    workingAgents: useWorking ? countWorkingAgents(p.parts) : 0,
   }));
 
   indexed.sort((a, b) => {
@@ -687,7 +708,7 @@ export function sortPromises(
       if (a.recentMs !== null && b.recentMs !== null && b.recentMs !== a.recentMs) {
         return b.recentMs - a.recentMs;
       }
-    } else if (sort === "working") {
+    } else if (useWorking) {
       if (b.workingParts !== a.workingParts) return b.workingParts - a.workingParts;
       if (b.workingAgents !== a.workingAgents) return b.workingAgents - a.workingAgents;
     }
