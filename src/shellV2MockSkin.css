@@ -649,6 +649,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-ramp-title {
   min-width: 0;
   color: var(--mock-ink);
 }
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .shell-v2-station-ramp-title:focus-visible {
+  outline: 2px solid var(--mock-ink);
+  outline-offset: 2px;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar {
   flex: none;
   display: flex;

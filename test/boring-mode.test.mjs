@@ -182,6 +182,7 @@ stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; 
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
 stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {}; export const useBackedOutTab = () => null;`);
 stub("prefillOverlordChat.mjs", `export const focusOneChat = () => {};`);
+stub("overviewHistory.mjs", `export const beginOverviewBack = () => false; export const cancelOverviewReopen = () => {}; export const clearOverviewHistoryFlag = () => {}; export const deferOverviewReopen = () => {}; export const overviewBackInFlight = () => false;`);
 stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("skin.mjs", `export const writeSkin = () => {};`);

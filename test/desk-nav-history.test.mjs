@@ -110,6 +110,7 @@ stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; 
 stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
 stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {}; export const useBackedOutTab = () => null;`);
 stub("prefillOverlordChat.mjs", `export const focusOneChat = () => {};`);
+stub("overviewHistory.mjs", `export const beginOverviewBack = () => false; export const cancelOverviewReopen = () => {}; export const clearOverviewHistoryFlag = () => {}; export const deferOverviewReopen = () => {}; export const overviewBackInFlight = () => false;`);
 stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
@@ -384,7 +385,7 @@ test("U2: load arms the pop; the URL sync waits for BoringApp to land the latest
   assert.match(app, /const popActive = useRef\(true\);/, "the load is a landing: canonicalization replaces");
   assert.match(app, /if \(popActive\.current && !popDisarm\.current\) armPop\(\);/, "the load's landing is ended by the first input, like a pop");
   assert.match(app, /if \(vibe === "boring" && landed !== undefined && landed < popGen\.current\) return;/, "no write before BoringApp landed the latest pop");
-  assert.match(app, /boringScreen, boringLanded\]\);/, "the landing re-runs the sync");
+  assert.match(app, /boringScreen, boringLanded, overviewBackTick\]\);/, "the landing re-runs the sync");
   // B6: a Studio finding link (?squad=…&ws=storybook&node=…) is a Storybook entry too, so the guard parses it like StorybookView.
   assert.match(app, /if \(popActive\.current && \(storybookProjectFromSearch\(location\.search\) \|\| readDarkroomProject\(location\.search\) \|\| readBlueprintProject\(location\.search\)\)\) return;\s+closeBlueprint\("replace"\);\s+closeDarkroom\("replace"\);\s+closeStorybook\("replace"\);/, "sbNav protects popped Storybook, Darkroom, and Blueprint entries before closing stations");
   assert.match(app, /import \{ storybookProjectFromSearch \} from "\.\/storybook\/studioGraphModel";/, "the guard shares StorybookView's ?sb= / Studio-link parser");
@@ -461,7 +462,7 @@ test("U1 wiring: BoringApp publishes the slot/tab keys (team-tagged); App's sync
   assert.match(src, /const urlSlot = mode === "chat" && !agent && selectedLaneId \? LANE_SLOT\[selectedLaneId\] \?\? null : null;/);
   const app = readFileSync(resolve(import.meta.dirname, "..", "src", "App.tsx"), "utf8");
   assert.match(app, /urlSyncScreen\(\{ boring: vibe === "boring", live: getBoringScreenKeys\(\), rendered: boringScreen, team: activeTeamId \|\| null, kept: parseUrlState\(location\.search\) \}\)/);
-  assert.match(app, /\}, \[activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded\]\);/);
+  assert.match(app, /\}, \[activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded, overviewBackTick\]\);/);
 });
 
 // ── P3 (docs/PLAN_DESK_DD_POLISH.md P3; idea-1000): a feature lane's empty card has its own URL (?lane=<id>, + &role=lead) ──────────

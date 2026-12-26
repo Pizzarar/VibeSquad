@@ -20,6 +20,7 @@ import { clearRightPane, closeTab, collapseSplit, featureTabId, getPanes, openAg
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
+import { beginOverviewBack, cancelOverviewReopen, clearOverviewHistoryFlag, deferOverviewReopen, overviewBackInFlight } from "./overviewHistory";
 import { boringDeepLinkPending, boringUrlAgent } from "./pinFocusLogic";
 import { boringLaneLabel, laneCode, laneDisplayName, laneTopicLabel } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsChipState, type Pin } from "./pins";
@@ -613,16 +614,23 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [projectOverview, setProjectOverview] = useState(false);
   const [overviewRequest, setOverviewRequest] = useState(0);
   const overviewHeadingRef = useRef<HTMLHeadingElement>(null);
-  const clearOverviewHistoryFlag = () => {
-    if (typeof history === "undefined" || typeof location === "undefined" || !history.state?.vsOverview) return;
-    const nextState = { ...history.state };
-    delete nextState.vsOverview;
-    history.replaceState(Object.keys(nextState).length ? nextState : null, "", location.href);
+  // Keep reload consistent with initial projectOverview=false by clearing any persisted vsOverview flag on load (idea-3560).
+  useEffect(() => { clearOverviewHistoryFlag(); }, []);
+  const exitOverviewInPlace = () => {
+    setProjectOverview(false);
+    if (overviewBackInFlight()) cancelOverviewReopen();
+    else clearOverviewHistoryFlag();
+  };
+  const exitOverviewForStation = () => {
+    setOverviewTab("overview");
+    exitOverviewInPlace();
   };
   const requestProjectOverview = () => {
-    // Push an overview history entry so browser Back closes Project overview instead of leaving VibeSquad (idea-3560).
-    if (typeof history !== "undefined" && typeof location !== "undefined" && !history.state?.vsOverview) {
-      history.pushState({ ...(history.state ?? {}), vsOverview: true }, "", location.href);
+    // Push an overview-only entry so browser Back closes Project overview without copying other pages' state flags (idea-3560).
+    if (overviewBackInFlight()) {
+      deferOverviewReopen();
+    } else if (typeof history !== "undefined" && typeof location !== "undefined" && !history.state?.vsOverview) {
+      history.pushState({ vsOverview: true }, "", location.href);
     }
     setProjectOverview(true);
     setOverviewRequest(n => n + 1);
@@ -630,7 +638,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const closeProjectOverview = () => {
     setOverviewTab("overview");
     setProjectOverview(false);
-    clearOverviewHistoryFlag();
+    if (overviewBackInFlight()) cancelOverviewReopen();
+    else beginOverviewBack();
   };
 
   usePlainAttribute();
@@ -1345,7 +1354,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   /** Open the project overview, switching projects when needed. */
   const openProject = (id: string) => {
     if (id !== activeTeamId) { onSelectSquad(id); setShellCardId(undefined); }
-    setProjectOverview(false);
+    exitOverviewInPlace();
     // Multiple projects can stay expanded: keep the one we leave open.
     setMode("project");
   };
@@ -1548,7 +1557,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const stoppedAgents = decideAttentionRows.filter(({ item }) => item.kind === "error");
   const openOneDecide = (projectId: string | null = null, focusHeading = true) => {
     setDecisionProject(projectId);
-    setProjectOverview(false);
+    exitOverviewInPlace();
     setMode("decisions");
     if (shellV2 && owner) schedulerFeed.refresh();
     if (focusHeading) requestDecideHeadingFocus();
@@ -1969,7 +1978,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
           onOverview: requestProjectOverview,
-          onExitOverview: closeProjectOverview,
+          onExitOverview: exitOverviewForStation,
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
                 const details = event.currentTarget.closest("details");

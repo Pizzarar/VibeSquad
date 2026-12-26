@@ -50,6 +50,39 @@ test("idea-3545 (2): buildFeatureTimeline preserves untruncated fullName while c
   assert.ok(built.name.endsWith("…"));
 });
 
+test("w26-overview-nav item 4: buildFeatureTimeline preserves fullName for promiseTitle and proposalTitle candidates", () => {
+  const longPromise = "Deliver reliable project overview navigation history handling across reloads and rapid station switches";
+  const longProposal = "Consolidate pending proposal titles inside the feature timeline detail view without silent truncation";
+  assert.ok(longPromise.length > 80 && longProposal.length > 80);
+  const tl = buildFeatureTimeline({
+    status: {
+      projects: {},
+      work: [
+        { workId: "w-prom", project: "vibesquad", lane: "desk", state: "blocked", authRevision: 1, blockedReason: "paused", promiseRef: "p-long" },
+        { workId: "w-prop", project: "vibesquad", lane: "desk", state: "blocked", blockedReason: "paused", promiseRef: "proposal:prop-long" },
+      ],
+      laneNext: {},
+      promises: [
+        { proposalId: "p-long", revision: 2, title: longPromise, project: "vibesquad", state: "active", workIds: [] },
+      ],
+    },
+    projectId: "vibesquad",
+    pending: [
+      { teamId: "vibesquad", proposal: { id: "prop-long", title: longProposal, lanes: [] } },
+    ],
+    views: [{ team: { id: "vibesquad", lanes: [{ id: "desk", name: "Desk" }] }, lanes: [] }],
+    now: 2_000_000_000_000,
+  });
+  const promRow = tl.shown.find(r => r.workIds?.includes("w-prom")) ?? tl.quiet.find(r => r.workIds?.includes("w-prom"));
+  const propRow = tl.shown.find(r => r.workIds?.includes("w-prop")) ?? tl.quiet.find(r => r.workIds?.includes("w-prop"));
+  assert.ok(promRow, `expected row for w-prom, got shown=${JSON.stringify(tl.shown)} quiet=${JSON.stringify(tl.quiet)}`);
+  assert.equal(promRow.fullName, longPromise, "promiseTitle candidate must preserve untruncated fullName");
+  assert.ok(promRow.name.length <= 80 && promRow.name.endsWith("…"));
+  assert.ok(propRow, `expected row for w-prop, got shown=${JSON.stringify(tl.shown)} quiet=${JSON.stringify(tl.quiet)}`);
+  assert.equal(propRow.fullName, longProposal, "proposalTitle candidate must preserve untruncated fullName");
+  assert.ok(propRow.name.length <= 80 && propRow.name.endsWith("…"));
+});
+
 const row = (key, over = {}) => ({
   key,
   name: key,
@@ -205,6 +238,193 @@ test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser B
   }
 });
 
+test("w26-overview-nav items 1, 3: close by button pops entry so Back leaves timeline, cycles add no dead entries, pushed state is overview-only, and async races stay safe", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  const openOverview = async (page, skin) => {
+    if (skin === "off") {
+      await page.locator(".shell-v2-cockpit-menu > summary").click();
+      await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    } else {
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      await page.getByTestId("shell-v2-mock-overview").click();
+    }
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+  };
+  const closeByButton = async (page, skin) => {
+    if (skin === "off") {
+      await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+    } else {
+      await page.getByTestId("boring-overview-back-cockpit").click();
+    }
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+  };
+  for (const skin of ["off", "final-mock"]) {
+    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Ausage" }, async page => {
+      await page.locator("#station-tab-timeline").waitFor();
+      // Navigate to timeline so there is a real previous station entry behind it.
+      if (skin === "final-mock") {
+        await page.locator("#station-tab-timeline").click();
+        await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
+      } else {
+        await page.evaluate(() => {
+          history.pushState(null, "", "/?team=vibesquad&focus=1&agent=station%3Atimeline");
+          dispatchEvent(new PopStateEvent("popstate"));
+        });
+        await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
+      }
+
+      // Item 3: seed foreign history.state keys before opening overview; overview must push ONLY { vsOverview: true }.
+      await page.evaluate(() => {
+        history.replaceState({ usage: 1, usageDepth: 2, phoneTryViewer: "x", phoneWorkerPushed: true, conferenceFromHub: true }, "", location.href);
+      });
+      const baseLen = await page.evaluate(() => history.length);
+      await openOverview(page, skin);
+      const pushedState = await page.evaluate(() => history.state);
+      assert.deepEqual(pushedState, { vsOverview: true }, `${skin}: overview history.state must not copy previous entry's flags`);
+      assert.equal(await page.evaluate(() => history.length), baseLen + 1, `${skin}: opening overview pushes one entry`);
+
+      // Item 1: multiple open/close cycles must not accumulate dead entries.
+      await closeByButton(page, skin);
+      await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
+      assert.equal(await page.evaluate(() => history.length), baseLen + 1, `${skin}: close pops instead of leaving an extra entry on stack`);
+      for (let i = 0; i < 3; i++) {
+        await openOverview(page, skin);
+        await closeByButton(page, skin);
+        await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
+      }
+      assert.equal(await page.evaluate(() => history.length), baseLen + 1, `${skin}: repeated open/close cycles must not grow history.length`);
+
+      // Item 1: close by button, then browser Back goes directly to station:usage (no dead entry).
+      await openOverview(page, skin);
+      await closeByButton(page, skin);
+      await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
+      await page.goBack();
+      await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"), null, { timeout: 4000 });
+      assert.ok(page.url().includes("agent=station%3Ausage"), `${skin}: Back after button close lands on previous entry, got ${page.url()}`);
+
+      // Move back to timeline for async race tests.
+      await page.goForward();
+      await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"), null, { timeout: 4000 });
+
+      // Async race A: quick reopen immediately after Back to Cockpit click (before popstate fires).
+      await openOverview(page, skin);
+      await page.evaluate(() => {
+        const closeBtn = document.querySelector('[data-testid="boring-overview-back-cockpit"]')
+          ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "Back to Cockpit");
+        closeBtn.click();
+        const openBtn = document.querySelector('[data-testid="shell-v2-mock-overview"]')
+          ?? [...document.querySelectorAll(".shell-v2-cockpit-menu button")].find(b => b.textContent?.trim() === "Project overview");
+        openBtn.click();
+      });
+      await page.waitForTimeout(250);
+      assert.equal(await page.getByTestId("boring-overview-title").isVisible(), true, `${skin}: quick reopen stays open after pending pop`);
+      assert.deepEqual(await page.evaluate(() => history.state), { vsOverview: true }, `${skin}: quick reopen keeps { vsOverview: true } on top`);
+
+      // Async race B: open station immediately after Back to Cockpit click (before popstate fires).
+      await page.evaluate(() => {
+        const closeBtn = document.querySelector('[data-testid="boring-overview-back-cockpit"]')
+          ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "Back to Cockpit");
+        closeBtn.click();
+        document.querySelector("#station-tab-usage").click();
+      });
+      await page.waitForTimeout(250);
+      assert.equal(await page.getByTestId("boring-overview-title").count(), 0, `${skin}: station opened during close stays out of overview`);
+      assert.equal(await page.getByTestId("shell-v2-station-panel").getAttribute("aria-labelledby"), "station-tab-usage", `${skin}: Usage station remains active after pending pop`);
+      if (skin === "final-mock") {
+        assert.ok(page.url().includes("agent=station%3Ausage"), `${skin}: URL updates to station:usage after pending pop, got ${page.url()}`);
+      }
+    });
+  }
+});
+
+test("w26-overview-nav item 2: reload with overview open clears vsOverview so station -> Back never reopens it", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.getByTestId("shell-v2-mock-overview").click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), true);
+
+    await page.reload();
+    await page.locator("#station-tab-timeline").waitFor();
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "overview starts closed after reload");
+    assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), false, "stale vsOverview flag cleared on load");
+
+    await page.locator("#station-tab-usage").click();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"));
+    await page.goBack();
+    await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
+    await page.waitForTimeout(150);
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Back after reload -> station must not reopen overview");
+
+    // Reopening after reload pushes its own overview entry again.
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    await page.getByTestId("shell-v2-mock-overview").click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), true, "opening overview after reload sets vsOverview");
+  });
+});
+
+test("w26-overview-nav item 5: overview heading shows contrasting focus-visible outline for keyboard users only", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  for (const skin of ["off", "final-mock"]) {
+    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+      await page.locator("#station-tab-timeline").waitFor();
+      if (skin === "off") {
+        await page.locator(".shell-v2-cockpit-menu > summary").focus();
+        await page.keyboard.press("Enter");
+        await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).focus();
+        await page.keyboard.press("Enter");
+      } else {
+        await page.getByTestId("shell-v2-mock-more-trigger").focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId("shell-v2-mock-overview").focus();
+        await page.keyboard.press("Enter");
+      }
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 3000 });
+      const kb = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="boring-overview-title"]');
+        const cs = getComputedStyle(el);
+        const pcs = getComputedStyle(el.parentElement);
+        return {
+          focusVisible: el.matches(":focus-visible"),
+          outlineStyle: cs.outlineStyle,
+          outlineWidth: parseFloat(cs.outlineWidth),
+          outlineColor: cs.outlineColor,
+          parentBg: pcs.backgroundColor,
+        };
+      });
+      assert.equal(kb.focusVisible, true, `${skin}: heading matches :focus-visible when opened by keyboard`);
+      assert.notEqual(kb.outlineStyle, "none", `${skin}: heading must render a focus-visible outline`);
+      assert.ok(kb.outlineWidth >= 2, `${skin}: heading outline width must be >= 2px, got ${kb.outlineWidth}`);
+      assert.notEqual(kb.outlineColor, kb.parentBg, `${skin}: heading outlineColor ${kb.outlineColor} must contrast with parent bg ${kb.parentBg}`);
+
+      // Close and reopen via mouse click: :focus-visible should be false (keyboard only).
+      if (skin === "off") {
+        await page.getByRole("button", { name: "Back to Cockpit", exact: true }).click();
+        await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'));
+        await page.locator(".shell-v2-cockpit-menu > summary").click();
+        await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+      } else {
+        await page.getByTestId("boring-overview-back-cockpit").click();
+        await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'));
+        await page.getByTestId("shell-v2-mock-more-trigger").click();
+        await page.getByTestId("shell-v2-mock-overview").click();
+      }
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 3000 });
+      const mouseVisible = await page.evaluate(() => document.querySelector('[data-testid="boring-overview-title"]').matches(":focus-visible"));
+      assert.equal(mouseVisible, false, `${skin}: heading must not show :focus-visible outline when opened with mouse`);
+    });
+  }
+});
+
 test("idea-3579: answer notice moves to visible AnswerNoticeDock while station panel covers mounted Decide", { skip, timeout: 90_000 }, async t => {
   const agents = [
     { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
@@ -294,6 +514,7 @@ test("idea-3545 (3), idea-3546, idea-3560 (4): browser Coming total on clip, uni
     await fx.waitFor();
     // idea-3546: open both error groups and assert unique ids matching aria-controls.
     const heads = fx.locator(".fx-eg-head");
+    await heads.nth(1).waitFor({ timeout: 5000 });
     const headCount = await heads.count();
     assert.equal(headCount, 2, `two distinct error groups (got ${headCount}; text=${await fx.innerText()})`);
     await heads.nth(0).click();

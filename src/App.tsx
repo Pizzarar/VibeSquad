@@ -65,6 +65,7 @@ import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContex
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BORING_OPEN_AGENT_EVENT, BoringApp, boringAgentLanding } from "./BoringAde";
+import { consumeOverviewBackPop, overviewBackInFlight, useOverviewBackTick } from "./overviewHistory";
 import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { BlueprintHost } from "./BlueprintView";
@@ -1851,6 +1852,7 @@ export function App() {
   useEffect(() => {
     if (popActive.current && !popDisarm.current) armPop(); // U2: the load's landing (see popActive), unless input already ended it
     const onPop = () => {
+      if (consumeOverviewBackPop()) return; // Project overview button/breadcrumb close pop already updated state; don't clobber a quick reopen or station click.
       armPop(); // a second pop retargets: drop the previous input listeners, arm fresh ones
       deskLandingPending.current = false; // D4 r3: a pop is a new landing; the load's Desk hold must not swallow its canonicalization
       popGen.current += 1;
@@ -2045,6 +2047,7 @@ export function App() {
   const boringShown = useBoringShownAgent();
   const boringScreen = useBoringScreenKeys(); // U1: ?slot= / ?tab= (render-time; the sync reads the live value)
   const boringLanded = useBoringLandedGen(); // U2: re-runs the URL sync once BoringApp has landed (and rendered) the latest pop
+  const overviewBackTick = useOverviewBackTick(); // Re-runs URL sync after an async overview history.back() completes.
   const urlAgentId = vibe === "boring" ? (boringShown === undefined ? activeAgentId : boringShown) : urlAgentFor({ activeAgentId, onGrid: hidePanes, startFresh: pinFocused && !drawerOpen });
   // Storybook (SB5): any team/agent navigation (palette, Ctrl+J, sidebar) leaves the Storybook takeover so the screen matches the selection.
   // Declared BEFORE the URL sync so the close (which strips ?sb= in place) happens first and the sync can replace that same entry.
@@ -2070,7 +2073,7 @@ export function App() {
     // on). Nothing App derives can name a new screen then: BoringApp unmounting clears its published agent / screen keys, which is not a
     // navigation. Any real navigation closes Storybook first (sbNav above, or the palette/sidebar handler), so the live target is null here.
     // Esc / Close (history.back()) likewise: until its pop lands the URL is still the Storybook entry (storybookBackInFlight).
-    if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight()) return;
+    if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight() || overviewBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     // U2 (idea-983): a pop BoringApp has not landed yet. Its render still shows the screen before the pop, so writing now would put that
     // screen's URL into the popped entry; and if a second Back lands before the heal, the heal goes into the wrong entry. Write once it
@@ -2094,10 +2097,10 @@ export function App() {
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, view: workspaceView, decisionProject, squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
-  }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
+  }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded, overviewBackTick]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
-    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight()) return;
+    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight() || overviewBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
@@ -2113,7 +2116,7 @@ export function App() {
     }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
-  }, [vibe, boringDecisionView]);
+  }, [vibe, boringDecisionView, overviewBackTick]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
   // Esc on the squad page goes up to Squads Home (chat's own Esc handler runs first and marks the event handled).
   useEffect(() => {

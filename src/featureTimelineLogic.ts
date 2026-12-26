@@ -484,19 +484,22 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (hasMultipleRevs(ref)) return undefined;
     return promiseById.get(ref);
   };
-  const proposalTitleById = (proposalId: string): string => {
+  const rawProposalTitleById = (proposalId: string): string => {
     const row = pending.find(r => sameStr(r.teamId, projectId) && sameStr(r.proposal.id, proposalId));
-    return featureName(row?.proposal.title);
+    return clean(row?.proposal.title);
   };
-  const promiseTitle = (w: SchedulerWork): string => {
+  const rawPromiseTitle = (w: SchedulerWork): string => {
     const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
     const p = ref ? promiseById.get(low(ref)) : undefined;
-    return featureName(p?.title);
+    return clean(p?.title);
   };
-  const proposalTitle = (w: SchedulerWork): string => {
+  const rawProposalTitle = (w: SchedulerWork): string => {
     const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
-    return ref ? proposalTitleById(ref) : "";
+    return ref ? rawProposalTitleById(ref) : "";
   };
+  const proposalTitleById = (proposalId: string): string => featureName(rawProposalTitleById(proposalId));
+  const promiseTitle = (w: SchedulerWork): string => featureName(rawPromiseTitle(w));
+  const proposalTitle = (w: SchedulerWork): string => featureName(rawProposalTitle(w));
   // Recorded units: id -> goal, from laneNext / laneBlocked (this project's keys only).
   const units = new Map<string, { lane: string; goal: string }>();
   const prefix = `${low(projectId)}/`;
@@ -629,8 +632,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       }
       const own = shortTitle(w.nextAction ?? "") ? featureName(clean(w.nextAction).replace(/[.!?]+$/, "")) : "";
       if (own) a.cands.push({ rank: "work", text: own });
-      const pt = promiseTitle(w); if (pt && !a.cands.some(c => c.rank === "promise" && c.text === pt)) a.cands.push({ rank: "promise", text: pt });
-      const pp = proposalTitle(w); if (pp) a.cands.push({ rank: "proposal", text: pp });
+      pushCand(a, "promise", rawPromiseTitle(w), true);
+      pushCand(a, "proposal", rawProposalTitle(w));
       const u = units.get(low(w.workId));
       if (featureName(u?.goal)) pushCand(a, "unit", u?.goal);
       else if (readableId(w.workId)) pushCand(a, "unit", w.workId);
