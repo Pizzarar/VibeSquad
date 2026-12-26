@@ -806,3 +806,159 @@ test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N 
     assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
   });
 });
+
+test("Darkroom redo arrival keeps open edit intact, marks New pill, and resets phone triage scroll on edit open", { skip }, async (t) => {
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "rn-lead", title: "Overlord", provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: "/fixture/Studio", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+  ];
+  let items = [
+    {
+      source: "generated",
+      path: "darkroom/edits/demo_crate.png",
+      name: "demo_crate.png",
+      ext: "png",
+      size: spritePng.length,
+      modifiedAt: "2026-12-26T01:00:00Z",
+      lane: "darkroom",
+      unit: "edits",
+      file: "demo_crate.png",
+      kind: "prop",
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const errors = [];
+    const { page } = await openPage({
+      label: "darkroom-redo-open-edit",
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/__vibesquad/files") {
+          return route.fulfill({ json: { cwd: "/fixture/Studio", files: [], truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({
+            json: {
+              items,
+              total: items.length,
+              offset: 0,
+              limit: 1000,
+              hasMore: false,
+              nextOffset: null,
+              counts: { generated: items.length, scratch: 0, repoScratch: 0 },
+              verdicts: {},
+              truncated: false,
+              skippedFolders: [],
+            },
+          });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          const path = url.searchParams.get("path") ?? "";
+          if (path.includes("_v2")) return route.fulfill({ contentType: "image/png", body: sheetPng });
+          return route.fulfill({ contentType: "image/png", body: spritePng });
+        }
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        return route.continue();
+      }),
+      defaultTimeout: 15_000,
+    });
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    await page.goto(`${baseUrl}/?team=${project.id}&dr=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.locator(".dr-mock-tile", { hasText: "Demo Crate" }).waitFor();
+    await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
+    await page.getByTestId("darkroom-stage").waitFor();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="dr-fix-picture-btn"]');
+      return btn && !btn.hasAttribute("disabled");
+    });
+
+    // Request a redo, then open Fix picture and enter crop edits before it arrives.
+    await page.getByRole("button", { name: "↻ New Take", exact: true }).click();
+    await page.locator(".dr-take-strip .dr-waiting-badge").waitFor();
+
+    await page.getByTestId("dr-fix-picture-btn").click();
+    const toolbar = page.getByTestId("dr-edit-toolbar");
+    await toolbar.waitFor();
+    await toolbar.getByLabel("Crop X").fill("8");
+    await toolbar.getByLabel("Crop Y").fill("10");
+    await toolbar.getByLabel("Crop width").fill("40");
+    await toolbar.getByLabel("Crop height").fill("36");
+
+    // Simulate exact redo arrival while editing.
+    items = [
+      ...items,
+      {
+        source: "generated",
+        path: "darkroom/edits/demo_crate_v2.png",
+        name: "demo_crate_v2.png",
+        ext: "png",
+        size: sheetPng.length,
+        modifiedAt: new Date().toISOString(),
+        lane: "darkroom",
+        unit: "edits",
+        file: "demo_crate_v2.png",
+        kind: "prop",
+        round: 2,
+        parentTake: "generated:darkroom/edits/demo_crate.png",
+        verdict: "NEEDS_REVIEW",
+      },
+    ];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+
+    // Waiting badge clears and New pill appears, while the edit toolbar and values stay untouched.
+    await page.locator(".dr-take-strip button[data-new-take='true'] .dr-new-take-pill", { hasText: "New" }).waitFor();
+    assert.equal(await page.locator(".dr-take-strip .dr-waiting-badge").count(), 0, "Waiting badge clears on arrival");
+    assert.equal(await toolbar.isVisible(), true, "Open edit toolbar must stay open when redo arrives");
+    assert.equal(await toolbar.getByLabel("Crop X").inputValue(), "8");
+    assert.equal(await toolbar.getByLabel("Crop Y").inputValue(), "10");
+    assert.equal(await toolbar.getByLabel("Crop width").inputValue(), "40");
+    assert.equal(await toolbar.getByLabel("Crop height").inputValue(), "36");
+    assert.equal(
+      await page.locator(".dr-take-strip button[data-new-take='true']").getAttribute("aria-pressed"),
+      "false",
+      "Arrived take must not auto-select over an open edit",
+    );
+
+    // On phone, opening edit mode scrolls .dr-stage-triage back to start so "Keep this take" isn't clipped.
+    await page.getByTestId("dr-fix-picture-btn").click();
+    await toolbar.waitFor({ state: "hidden" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const scrolledBefore = await page.evaluate(() => {
+      const row = document.querySelector(".dr-stage-triage");
+      if (!row) return 0;
+      row.scrollLeft = 200;
+      return row.scrollLeft;
+    });
+    assert.ok(scrolledBefore > 0, `Expected .dr-stage-triage to be scrollable on phone, got scrollLeft=${scrolledBefore}`);
+    await page.getByTestId("dr-fix-picture-btn").click();
+    await toolbar.waitFor();
+    const scrollAfter = await page.evaluate(() => document.querySelector(".dr-stage-triage")?.scrollLeft ?? -1);
+    assert.equal(scrollAfter, 0, "Opening edit mode on phone must reset .dr-stage-triage scrollLeft to 0");
+
+    // Clicking the new take opens it and clears the New pill.
+    await page.locator(".dr-take-strip button[data-new-take='true']").click();
+    await toolbar.waitFor({ state: "hidden" });
+    assert.equal(await page.locator(".dr-new-take-pill").count(), 0, "Opening the new take clears the New pill");
+
+    assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
+  });
+});

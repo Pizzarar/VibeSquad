@@ -1908,6 +1908,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const undoStackRef = useRef<UndoEntry[]>([]);
   useEffect(() => { undoStackRef.current = undoStack; }, [undoStack]);
   const browseScrollRef = useRef<HTMLDivElement>(null);
+  const stageTriageRef = useRef<HTMLDivElement>(null);
   const browseScrollPos = useRef(0);
   const initialModePicked = useRef(false);
   const initialFilterPicked = useRef(false);
@@ -2039,9 +2040,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           if (!current || !current.keys.includes(openMatch.redo.parentTake)) return current;
           return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
         });
-        clearTakeControls();
-        setSelection({ key: newKey, viewport: undefined });
-        setFeedback({ message: "New take arrived." });
+        if (editOpen) {
+          setFeedback({ message: "New take arrived. Open it when ready." });
+        } else {
+          clearTakeControls();
+          setSelection({ key: newKey, viewport: undefined });
+          setFeedback({ message: "New take arrived." });
+        }
       } else {
         setHighlightedTakeKey(arrivedKey);
         setFeedback({ message: `New take arrived for ${latest.redo.subjectTitle}.` });
@@ -2057,7 +2062,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       });
       setFeedback({ message: "New take arrived." });
     }
-  }, [activeRedos, assets, redoSubjects, subject]);
+  }, [activeRedos, assets, redoSubjects, subject, editOpen]);
+  useEffect(() => {
+    if (editOpen && stageTriageRef.current) stageTriageRef.current.scrollLeft = 0;
+  }, [editOpen]);
   const refreshRedoRef = useRef(refreshArt);
   useEffect(() => { refreshRedoRef.current = refreshArt; });
   const pollingRedos = activeRedos.length > 0 && Boolean(index && generatedIndex) && !error;
@@ -2651,7 +2659,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             </div>
             {needsButton}
           </div>
-          <div className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
+          <div ref={stageTriageRef} className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
             {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
               <button type="button" disabled={!canSend || !!pending || DEMO}
                 onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
