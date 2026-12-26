@@ -807,6 +807,8 @@ function usageTablePools(provider, usageProvider) {
   return pools;
 }
 
+const parkedRulesField = (handle) => (typeof handle?.rulesPending === 'boolean' ? { resendRules: handle.rulesPending } : {});
+
 export class Runner {
   #inputReceipts = new Map();
 
@@ -1640,7 +1642,7 @@ export class Runner {
   }
 
   // The only place an agent process is started (create and resume-from-park).
-  _start(id, { provider, model, cwd, meta, systemPrompt, resume }) {
+  _start(id, { provider, model, cwd, meta, systemPrompt, resume, resendRules }) {
     // idea-3109 r16 H2: every launch (fresh, queued, parked resume, lost / restart rehydrate) funnels here: the Lead model
     // rule (server/lead-model-guard.mjs, the same one the spawn hook runs last) re-checks the folded model. A Hydrogen Lead
     // with no recorded owner pin (LEAD_PIN_LABEL; e.g. a pre-upgrade Lead) launches the default chain's Gemini rung, and
@@ -1782,9 +1784,10 @@ export class Runner {
       }
     }
     const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
+    const shouldResendRules = resume ? (typeof resendRules === 'boolean' ? resendRules : afterCompact) : undefined;
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
@@ -1804,6 +1807,7 @@ export class Runner {
           if (rateLimitParked) {
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
+              ...parkedRulesField(entry.handle),
               ...(!entry.sessionId ? { retryText: entry.setupText } : {}) });
             this.store.append(id, 'status', { status: 'parked' });
           } else {
@@ -2188,7 +2192,7 @@ export class Runner {
       const reparkSpec = this.live.get(id) ? null : job.spec?.resume ? job.spec : (this._parkedSpec(id) ?? this._lostSpec(id));
       if (this.live.get(id)) this.store.append(id, 'status', { status: 'idle' });
       else if (reparkSpec?.resume) {
-        this.store.append(id, 'parked', { sessionId: reparkSpec.resume, systemPrompt: reparkSpec.systemPrompt ?? null });
+        this.store.append(id, 'parked', { sessionId: reparkSpec.resume, systemPrompt: reparkSpec.systemPrompt ?? null, ...(typeof reparkSpec.resendRules === 'boolean' ? { resendRules: reparkSpec.resendRules } : {}) });
         this.store.append(id, 'status', { status: 'parked' });
       } else if (!this._fold(id)?.exit) this.store.append(id, 'exit', { code: null, error: err.message });
     } catch { /* log gone */ }
@@ -2380,7 +2384,7 @@ export class Runner {
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     this._clearArchive(entry);
-    this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null });
+    this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null, ...parkedRulesField(entry.handle) });
     // idea-868: a park that only frees the live slot of an agent whose next prompt waits in the queue (_makeRoom) is tagged
     // `queued: true` (the server must not read it as a turn end; the fold keeps the pending inputs) and the log goes back to
     // `queued`, so status() still says queued and a runner restart re-enqueues that prompt (recoverQueued).
@@ -2501,7 +2505,7 @@ export class Runner {
     entry.killSent = true;
     if (entry.sessionId && this.adapters[entry.provider]?.canPark) {
       entry.parked = true;
-      this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null });
+      this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: entry.systemPrompt ?? null, ...parkedRulesField(entry.handle) });
       this.store.append(id, 'status', { status: 'parked' });
       this.live.delete(id);
       entry.handle.kill();
@@ -2530,21 +2534,21 @@ export class Runner {
     }
   }
 
-  // The systemPrompt of the parked event the fold picked: that one line, read by seq via the store's sparse index. Trusted only
+  // The parked event the fold picked: that one line, read by seq via the store's sparse index. Trusted only
   // when every seq in the log rose strictly (f.seqMono: the event with that seq is unique) and the line read is that same event;
   // anything else (a hand-edited log: duplicate, missing or gapped seqs) falls back to the full scan the fold replaced.
-  _parkedPrompt(id, f) {
+  _parkedEvent(id, f) {
     const park = f.park;
     if (f.seqMono && Number.isSafeInteger(park.seq) && park.seq >= 0) {
       const e = this.store.read(id, park.seq, 1)[0];
-      if (e?.type === 'parked' && e.seq === park.seq && e.ts === park.ts && e.sessionId === park.sessionId) return e.systemPrompt;
+      if (e?.type === 'parked' && e.seq === park.seq && e.ts === park.ts && e.sessionId === park.sessionId) return e;
     }
     let parked = null;
     for (const e of this.store.read(id)) {
       if (e.type === 'parked') parked = e;
       else if (e.type === 'status' && e.status !== 'parked' && e.status !== 'queued') parked = null;
     }
-    return parked?.systemPrompt;
+    return parked;
   }
 
   // Resume spec for a parked agent, read from its log so it survives a runner restart. Null if not parked.
@@ -2565,7 +2569,9 @@ export class Runner {
     const c = f.created;
     const meta = Runner._metaCopy(f);
     const { refused, stopped } = f;
-    return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: parked.prompt ? this._parkedPrompt(id, f) ?? undefined : undefined, resume: parked.sessionId, ...(refused ? { drainNotice: drainNoticeText(refused.drain ?? {}, Array.isArray(refused.work) ? refused.work : []) } : {}), ...(stopped?.work?.length ? { bgStopNotice: bgStopNoticeText(stopped.work) } : {}) };
+    const parkedEv = parked.prompt ? this._parkedEvent(id, f) : null;
+    const resendRules = typeof parkedEv?.resendRules === 'boolean' ? parkedEv.resendRules : undefined;
+    return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: parkedEv?.systemPrompt ?? undefined, resume: parked.sessionId, ...(resendRules !== undefined ? { resendRules } : {}), ...(refused ? { drainNotice: drainNoticeText(refused.drain ?? {}, Array.isArray(refused.work) ? refused.work : []) } : {}), ...(stopped?.work?.length ? { bgStopNotice: bgStopNoticeText(stopped.work) } : {}) };
   }
 
   // idea-2821: closed and cannot come back in place (server toAgent: exited/lost -> "closed", and resumable false), read now.
@@ -4267,7 +4273,7 @@ export class Runner {
         if (e) e.parked = true; // onExit/emit log nothing, even for a child still starting
         if (e?.handle) {
           if (e.status === 'idle' && e.sessionId && this.adapters[e.provider]?.canPark) {
-            this.store.append(id, 'parked', { sessionId: e.sessionId, systemPrompt: e.systemPrompt ?? null });
+            this.store.append(id, 'parked', { sessionId: e.sessionId, systemPrompt: e.systemPrompt ?? null, ...parkedRulesField(e.handle) });
             this.store.append(id, 'status', { status: 'parked' });
           }
           try { e.handle.kill(); } catch { /* best effort */ }
