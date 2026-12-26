@@ -30,7 +30,10 @@ test('pure: every source present -> every sourced stage set; tests_done/tryable 
     implementer: { createdAt: T0, lastTs: T0 + 5 * MIN, ended: true },
     verdicts: [{ verdict: 'FAIL', hash: 'bbbbbbb', tsMs: T0 + 10 * MIN, reviewer: 'r1' }, { verdict: 'PASS', hash: 'bbbbbbb', tsMs: T0 + 20 * MIN, reviewer: 'r1' }],
     tip: 'b'.repeat(40), tipPass: true, reviewerFamilies: new Map([['r1', 'claude']]), reviewerIds: new Set(['r1']),
-    logIndex, restarts: restartDoneList({ history: [{ state: 'done', doneAt: iso(T0 + 90 * MIN), tips: ['aaaaaaaa'] }] }),
+    logIndex, restarts: restartDoneList({ history: [
+      { state: 'done', doneAt: iso(T0 + 30 * MIN), tips: ['eeeeeeee'] }, // proves history covers the merge
+      { state: 'done', doneAt: iso(T0 + 90 * MIN), tips: ['aaaaaaaa'] },
+    ] }),
   });
   assert.deepEqual(f.stageTimes, { plan_done: iso(T0 - 30 * MIN), impl_done: iso(T0 + 5 * MIN), review_done: iso(T0 + 20 * MIN), tests_done: null, tryable: null, live: iso(T0 + 90 * MIN) });
   assert.deepEqual(f.reviewerFamilyOutcome.map((r) => [r.round, r.family, r.verdict]), [[1, 'claude', 'FAIL'], [2, 'claude', 'PASS']]);
@@ -110,7 +113,10 @@ const setup = ({ implTail = [], extraLog = [] } = {}) => {
     { ts: iso(T0 - 20 * MIN), agent: 'buddy', lane: 'usage', type: 'handoff', text: 'plan handed to lead', refs: [] },
     { ts: iso(T0 + 15 * MIN), agent: 'dg', lane: 'usage', type: 'done', text: 'NO-VERDICT: reviewer forgot the line', refs: ['p-rev'] },
   ...extraLog].map((e) => JSON.stringify(e) + '\n').join(''));
-  fs.writeFileSync(path.join(h, 'restart-request.json'), JSON.stringify({ version: 1, history: [{ state: 'done', doneAt: iso(T0 + 100 * MIN), tips: [SHA('a').slice(0, 8)] }] }));
+  fs.writeFileSync(path.join(h, 'restart-request.json'), JSON.stringify({ version: 1, history: [
+    { state: 'done', doneAt: iso(T0 + 30 * MIN), tips: [SHA('e').slice(0, 8)] }, // earlier completed restart in repo DAG
+    { state: 'done', doneAt: iso(T0 + 100 * MIN), tips: [SHA('a').slice(0, 8)] },
+  ] }));
   clearUsageCache();
   const u = getUsage({ home: h, git: gitFor(merges), laneCodes: { usa: 'usage' }, usageReview: { suppressSchedule: true }, now: () => T0 + 5 * 86400_000 });
   return { h, u };
@@ -139,6 +145,7 @@ test('e2e: sourced unit gets stage fields, source-less unit gets all null; ledge
   assert.equal(led.find((r) => r.unit === 'unit-q').verdictFormatFails, null);
   const md = usageToMarkdown(u);
   assert.match(md, /## Unit stage times \(idea-2835\)/);
+  assert.match(md, /live = first completed restart containing the merge \(- when restart history does not reach back far enough\)/);
   assert.match(md, /unit-p \| /);
   assert.deepEqual(stageCoverage(u.merged.units).stages.live, 1);
 });
@@ -194,8 +201,9 @@ test('e2e: the JSON export carries stageTimes / reviewerFamilyOutcome / verdictF
   assert.equal(exp.merged.units.find((x) => x.unit === 'unit-q').verdictFormatFails, null);
 });
 
-// ---- idea-2901 (M): stageTimes.live matches batch-pushed sibling units via in-memory ancestry & branchShas (no per-row git spawns)
+// ---- idea-2901 (M): stageTimes.live matches batch-pushed sibling units via in-memory ancestry (no per-row git spawns)
 test('idea-2901: buildRestartAncestorMap matches sibling units in a batch push and picks earliest post-merge restart', () => {
+  const sha0 = '0'.repeat(40);
   const shaA = '1'.repeat(40);
   const shaB = '2'.repeat(40);
   const shaC = '3'.repeat(40);
@@ -203,19 +211,101 @@ test('idea-2901: buildRestartAncestorMap matches sibling units in a batch push a
   const parents = new Map([
     [shaC, [shaB]],
     [shaB, [shaA, sideB]],
-    [shaA, []],
+    [shaA, [sha0]],
+    [sha0, []],
     [sideB, []],
   ]);
   const restarts = restartDoneList({
     history: [
       { state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [shaC.slice(0, 8)] },
       { state: 'done', doneAt: iso(T0 + 90 * MIN), tips: [shaA.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 50 * MIN), tips: [sha0.slice(0, 8)] },
     ],
   });
   const anc = buildRestartAncestorMap(restarts, parents);
   assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts, restartAncestors: anc }).stageTimes.live, iso(T0 + 90 * MIN), 'earlier restart wins for unit A');
   assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, restarts, restartAncestors: anc }).stageTimes.live, iso(T0 + 120 * MIN), 'batch tip C makes sibling B live');
-  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, branchShas: [shaB, sideB], restarts: restartDoneList({ history: [{ state: 'done', doneAt: iso(T0 + 80 * MIN), tips: [sideB.slice(0, 8)] }] }) }).stageTimes.live, iso(T0 + 80 * MIN), 'direct branchShas tip match');
+  const sideOnly = restartDoneList({
+    history: [
+      { state: 'done', doneAt: iso(T0 + 50 * MIN), tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 80 * MIN), tips: [sideB.slice(0, 8)] },
+    ],
+  });
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, branchShas: [shaB, sideB], restarts: sideOnly, restartAncestors: buildRestartAncestorMap(sideOnly, parents) }).stageTimes.live, null, 'side commit tip alone does not contain merge shaB');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 70 * MIN, branchShas: [shaB, sideB], restarts: sideOnly }).stageTimes.live, null, 'pure fallback also rejects side commit tip alone');
+});
+
+test('H1/L5: live requires a completed restart for the same repo at or before mergedAtMs (exact, ancestry, aged-out, cross-repo, failed/deferred)', () => {
+  const sha0 = '0'.repeat(40);
+  const shaA = '1'.repeat(40);
+  const shaB = '2'.repeat(40);
+  const otherSha = '9'.repeat(40);
+  const parents = new Map([
+    [shaB, [shaA]],
+    [shaA, [sha0]],
+    [sha0, []],
+  ]);
+
+  // 1. No restarts
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: [], restartAncestors: buildRestartAncestorMap([], parents) }).stageTimes.live, null);
+
+  // 2. Exactly one restart (exact match and ancestry match)
+  const one = restartDoneList({ history: [{ state: 'done', doneAt: iso(T0 + 90 * MIN), tips: [shaA.slice(0, 8)] }] });
+  const oneAnc = buildRestartAncestorMap(one, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: one, restartAncestors: oneAnc }).stageTimes.live, null, 'merged before sole restart (exact)');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: one }).stageTimes.live, null, 'merged before sole restart (pure exact)');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 90 * MIN, restarts: one, restartAncestors: oneAnc }).stageTimes.live, iso(T0 + 90 * MIN), 'equal timestamp with sole restart');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 100 * MIN, restarts: one, restartAncestors: oneAnc }).stageTimes.live, null, 'merged after sole restart');
+
+  // 3. Multiple restarts: before oldest, between two, after newest, equal timestamps
+  const multi = restartDoneList({
+    history: [
+      { state: 'done', doneAt: iso(T0 + 60 * MIN), tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [shaB.slice(0, 8)] },
+    ],
+  });
+  const multiAnc = buildRestartAncestorMap(multi, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 30 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, null, 'merged before oldest restart (ancestry)');
+  assert.equal(buildUnitStageFields({ sha: sha0, mergedAtMs: T0 + 30 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, null, 'merged before oldest restart (exact)');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, iso(T0 + 120 * MIN), 'equal to oldest restart, covered by later');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 90 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, iso(T0 + 120 * MIN), 'between two restarts');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 120 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, iso(T0 + 120 * MIN), 'equal to newest restart');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 150 * MIN, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, null, 'merged after newest restart');
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: null, restarts: multi, restartAncestors: multiAnc }).stageTimes.live, null, 'unknown mergedAtMs cannot prove coverage');
+
+  // 4. Restart for a different repo must not count as proof (untagged SHA not in repo DAG)
+  const crossDag = restartDoneList({
+    history: [
+      { state: 'done', doneAt: iso(T0 + 30 * MIN), tips: [otherSha.slice(0, 8)] }, // different repo commit
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [shaB.slice(0, 8)] },
+    ],
+  });
+  const crossDagAnc = buildRestartAncestorMap(crossDag, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: crossDag, restartAncestors: crossDagAnc }).stageTimes.live, null, 'untagged restart from other repo DAG cannot prove coverage');
+
+  // 5. Restart tagged with a different repo must not count as proof (even if tip exists in DAG)
+  const crossTag = restartDoneList({
+    history: [
+      { state: 'done', doneAt: iso(T0 + 30 * MIN), repo: 'other-repo', tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), repo: 'main-repo', tips: [shaB.slice(0, 8)] },
+    ],
+  });
+  const crossTagAnc = buildRestartAncestorMap(crossTag, parents, { repo: 'main-repo' });
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, repo: 'main-repo', restarts: crossTag, restartAncestors: crossTagAnc }).stageTimes.live, null, 'tagged other-repo restart cannot prove coverage (anc)');
+  assert.equal(buildUnitStageFields({ sha: shaB, mergedAtMs: T0 + 60 * MIN, repo: 'main-repo', restarts: crossTag }).stageTimes.live, null, 'tagged other-repo restart cannot prove coverage (pure)');
+
+  // 6. Failed / aborted / deferred restarts must not count as proof or live
+  const bad = restartDoneList({
+    history: [
+      { state: 'aborted', doneAt: iso(T0 + 30 * MIN), result: { ok: false }, tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 35 * MIN), result: { ok: false }, tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 40 * MIN), deferred: { reason: 'busy' }, tips: [sha0.slice(0, 8)] },
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), result: { ok: true }, tips: [shaB.slice(0, 8)] },
+    ],
+  });
+  const badAnc = buildRestartAncestorMap(bad, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: bad, restartAncestors: badAnc }).stageTimes.live, null, 'failed/aborted/deferred restarts do not prove history');
+  assert.equal(bad.length, 1, 'only successful non-deferred done restart kept');
 });
 
 test('idea-2901 e2e: batch push restart naming only the latest merge sets live on sibling units without extra git calls', () => {
@@ -224,7 +314,10 @@ test('idea-2901 e2e: batch push restart naming only the latest merge sets live o
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(h, 'restart-request.json'), JSON.stringify({
     version: 1,
-    history: [{ state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [SHA('a').slice(0, 8)] }], // names unit-p only; unit-q is its ancestor
+    history: [
+      { state: 'done', doneAt: iso(T0 + 40 * MIN), tips: [SHA('e').slice(0, 8)] }, // proves history covers unit-q (50m) and unit-p (60m)
+      { state: 'done', doneAt: iso(T0 + 120 * MIN), tips: [SHA('a').slice(0, 8)] }, // names unit-p only; unit-q is its ancestor
+    ],
   }));
   const batchMerges = [
     { m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN },

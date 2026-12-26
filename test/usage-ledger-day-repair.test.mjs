@@ -248,17 +248,18 @@ test("usa-119: assessLedgerCoverage distinguishes confirmed zero, complete, LOC-
   assert.equal(staleCount.hasUnitGap, true);
   assert.deepEqual(staleCount.gapDays[0].reasons, ["stale-day-count"]);
 
-  const explicitGap = assessLedgerCoverage([
-    mkDay("2026-12-11", { unitsMerged: 0, locChanged: 0, extra: { coverageGap: true } }),
+  const ignoredDeadFlags = assessLedgerCoverage([
+    mkDay("2026-12-11", { unitsMerged: 0, locChanged: 0, extra: { unitsIncomplete: true, coverageGap: true } }),
   ]);
-  assert.equal(explicitGap.hasUnitGap, true);
-  assert.deepEqual(explicitGap.gapDays[0].reasons, ["day-units-incomplete"]);
+  assert.equal(ignoredDeadFlags.status, "complete");
+  assert.equal(ignoredDeadFlags.hasUnitGap, false);
+  assert.deepEqual(ignoredDeadFlags.gapDays, []);
 });
 
 test("usa-119: export JSON & markdown carry gap markers and guard savings + cohort comparisons on unit coverage gaps", async () => {
   const home = tmp("export-gap");
   clearUsageCache();
-  // 20 units across Dec 13-15, with Dec 15 explicitly marked coverageGap (no repair possible) and Dec 13 locIncomplete.
+  // 20 units across Dec 13-15, with Dec 15 having a stale archived day count (0 vs 10 units) and Dec 13 locIncomplete.
   const units = [
     ...mkDayUnits("2026-12-13", 10, 2000, 2),
     ...mkDayUnits("2026-12-15", 10, 2000, 0),
@@ -266,7 +267,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
   writeLedger(home, [
     ...units,
     mkDay("2026-12-13", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { locIncomplete: true, locIncompleteUnits: 2 } }),
-    mkDay("2026-12-15", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { coverageGap: true } }),
+    mkDay("2026-12-15", { unitsMerged: 0, locChanged: 0, costUsd: 50 }),
   ]);
 
   const noGit = () => "";
@@ -293,7 +294,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
   const md = usageToMarkdown(report);
   assert.match(md, /## Coverage gaps/);
   assert.match(md, /2026-12-13: loc-incomplete/);
-  assert.match(md, /2026-12-15: day-units-incomplete/);
+  assert.match(md, /2026-12-15: stale-day-count/);
 
   // Cohort comparison is held when a unit gap overlaps the cohort date span.
   // Use a git stub that returns 1 merge commit so foldedUnits folds all 20 ledger units into merged.
@@ -307,7 +308,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
     return `${sha}\u001f${p1} ${p2}\u001f${ct}\u001fMerge branch 'unit-extra' (@usage)\n`;
   };
   clearUsageCache();
-  const u = getUsage({ home, now, git: oneGit });
+  const u = getUsage({ home, now, git: oneGit, forExport: true });
   assert.equal(u.cohorts.recent.units, 10);
   assert.equal(u.cohorts.prior.units, 10);
   assert.equal(u.cohorts.comparisonHeld, true);
@@ -440,16 +441,45 @@ test("idea-2645: syncUsageLedger recovers incomplete unit LOC on later complete 
   assert.equal(syncUsageLedger(homeZero, zSnap, now), 0);
 });
 
+test("L1: syncUsageLedger keeps complete LOC counts when a costed or named snapshot row has incomplete LOC", () => {
+  const home = tmp("loc-keep-complete");
+  const shaCost = "a".repeat(40);
+  const shaNamed = "b".repeat(40);
+  writeLedger(home, [
+    mkUnit("2026-12-13", 1, { sha: shaCost, locAdded: 40, locDeleted: 10, costUsd: 0 }),
+    { ...mkUnit("2026-12-13", 2, { sha: shaNamed, locAdded: 12, locDeleted: 8, costUsd: 0 }), unit: null },
+  ]);
+  const now = () => Date.parse("2026-12-14T12:00:00Z");
+  const snap = [
+    mkUnit("2026-12-13", 1, { sha: shaCost, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 3.5 }),
+    mkUnit("2026-12-13", 2, { sha: shaNamed, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 0 }),
+  ];
+  assert.equal(syncUsageLedger(home, snap, now), 2);
+  const eff = readUsageLedger(home).filter((r) => r.kind === "unit");
+  const uCost = eff.find((u) => u.sha === shaCost);
+  assert.equal(uCost.costUsd, 3.5, "takes new cost");
+  assert.equal(uCost.locAdded, 40, "keeps old complete locAdded");
+  assert.equal(uCost.locDeleted, 10, "keeps old complete locDeleted");
+  assert.equal(uCost.filesChanged, 2, "keeps old filesChanged");
+  assert.equal(uCost.locIncomplete, undefined, "does not become locIncomplete");
+  const uNamed = eff.find((u) => u.sha === shaNamed);
+  assert.equal(uNamed.unit, "unit-2026-12-13-2", "takes new unit name");
+  assert.equal(uNamed.locAdded, 12, "keeps old complete locAdded on unit backfill");
+  assert.equal(uNamed.locDeleted, 8, "keeps old complete locDeleted on unit backfill");
+  assert.equal(uNamed.locIncomplete, undefined);
+});
+
 test("idea-3531 L4: buildCohorts holds comparison when a gap overlaps the cohort span outside [since, until]", () => {
   const home = tmp("cohort-out-of-window");
   const units = [
     ...mkDayUnits("2026-12-13", 10, 2000, 0),
     ...mkDayUnits("2026-12-16", 10, 2000, 0),
   ];
+  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's stale-day-count gap).
   writeLedger(home, [
     ...units,
-    mkDay("2026-12-13", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { coverageGap: true } }),
-    mkDay("2026-12-16", { unitsMerged: 10, locChanged: 2000, costUsd: 50 }),
+    mkDay("2026-12-13", { unitsMerged: 0, locChanged: 0, costUsd: 50 }),
+    mkDay("2026-12-16", { unitsMerged: 11, locChanged: 2060, costUsd: 50 }),
   ]);
   const sha = "a".repeat(40);
   const p1 = "b".repeat(40);
@@ -461,8 +491,8 @@ test("idea-3531 L4: buildCohorts holds comparison when a gap overlaps the cohort
     return `${sha}\u001f${p1} ${p2}\u001f${ct}\u001fMerge branch 'unit-extra' (@usage)\n`;
   };
   clearUsageCache();
-  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's coverageGap).
-  const u = getUsage({ home, since: "2026-12-16", until: "2026-12-16", now: () => Date.parse("2026-12-17T12:00:00Z"), git: oneGit });
+  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's stale-day-count gap).
+  const u = getUsage({ home, since: "2026-12-16", until: "2026-12-16", now: () => Date.parse("2026-12-17T12:00:00Z"), git: oneGit, forExport: true });
   assert.equal(u.ledgerCoverage.hasUnitGap, false, "scoped ledgerCoverage stays clean for Dec 16");
   assert.equal(u.cohorts.comparisonHeld, true, "cohort comparison must hold on out-of-window Dec 13 gap");
   assert.deepEqual(u.cohorts.gapDays, ["2026-12-13"]);

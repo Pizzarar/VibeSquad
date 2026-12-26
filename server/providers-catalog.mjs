@@ -1696,7 +1696,16 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   out.gitSource = gitSource; // idea-2787: integration ref + sha used for merge walk, LOC walk and cache key
   out.logTokens = new Set(); for (const r of repos) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
   out.commitParents = new Map();
-  for (const r of repos) for (const [sha, parents] of repoHeadCheck.get(normRepoKey(r.root))?.units?.commitParents ?? []) out.commitParents.set(sha, parents);
+  out.commitParentsByRepo = new Map();
+  for (const r of repos) {
+    const repoParents = repoHeadCheck.get(normRepoKey(r.root))?.units?.commitParents;
+    if (!repoParents) continue;
+    const byName = getOrSet(out.commitParentsByRepo, r.name, () => new Map());
+    for (const [sha, parents] of repoParents) {
+      out.commitParents.set(sha, parents);
+      byName.set(sha, parents);
+    }
+  }
   return out;
 }
 
@@ -3662,7 +3671,7 @@ function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMerge
   // is still useful for display, but cannot support a dated cost per 100 LOC.
   // usa-119: a known unit coverage gap in the window suppresses both unit and LOC ratios.
   const unitCoverageGap = Boolean(coverage?.hasUnitGap);
-  const unitGapDays = unitCoverageGap ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete")).map((g) => g.day) : [];
+  const unitGapDays = unitCoverageGap ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count")).map((g) => g.day) : [];
   const incompleteLoc = dated && (!merged.every(hasCompleteLoc) || Boolean(coverage?.hasLocGap));
   let ratioNote;
   if (unknownMergeDate) ratioNote = "Both ratios are unavailable because some merge dates are unknown. LOC counts only known merges in the window.";
@@ -3765,7 +3774,7 @@ function buildCohorts(merged, coverage = null) {
   const recent = cohortOf(recentUnits);
   const prior = cohortOf(priorUnits);
   const unitGapDays = coverage?.hasUnitGap
-    ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete")).map((g) => g.day)
+    ? (coverage.gapDays ?? []).filter((g) => g.reasons.includes("stale-day-count")).map((g) => g.day)
     : [];
   const spanDays = (us) => {
     const ds = us.map((u) => (u.mergedAtMs != null ? dayOf(u.mergedAtMs) : typeof u.mergedAt === "string" && /^\d{4}-\d{2}-\d{2}/.test(u.mergedAt) ? u.mergedAt.slice(0, 10) : null)).filter(Boolean).sort();
@@ -3941,15 +3950,24 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
       }
     }
   }
+  const keepCompleteLoc = (next, prev) => {
+    if (!prev || !hasCompleteLoc(prev) || hasCompleteLoc(next)) return next;
+    const out = { ...next, locAdded: prev.locAdded, locDeleted: prev.locDeleted };
+    if (Number.isSafeInteger(prev.filesChanged) && prev.filesChanged >= 0) out.filesChanged = prev.filesChanged;
+    delete out.locIncomplete;
+    return out;
+  };
   const dayRecs = [];
   for (const rec of snapshot) {
     if (rec.kind === "day") { dayRecs.push(rec); continue; }
     const key = `${rec.kind}\u0000${rec.sha ?? rec.unit ?? rec.day ?? ""}`;
     if (keys.has(key)) {
       if (rec.kind === "unit" && costless.has(rec.sha) && !ledgerCostMissing(rec)) {
+        const old = effectiveUnits.get(rec.sha) ?? unitBySha.get(rec.sha);
+        const updated = keepCompleteLoc(rec, old);
         costless.delete(rec.sha);
-        lines.push(JSON.stringify(rec) + "\n");
-        effectiveUnits.set(rec.sha, rec);
+        lines.push(JSON.stringify(updated) + "\n");
+        effectiveUnits.set(rec.sha, updated);
       } else if (rec.kind === "unit") {
         const old = effectiveUnits.get(rec.sha) ?? unitBySha.get(rec.sha);
         if (old && !old.excluded) {
@@ -3958,7 +3976,7 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
           if (needUnit || needLoc) {
             let updated;
             if (needUnit && ledgerCostMissing(old)) {
-              updated = rec;
+              updated = keepCompleteLoc(rec, old);
             } else {
               updated = { ...old };
               if (needUnit) updated.unit = rec.unit;
@@ -4039,8 +4057,8 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
 }
 
 /** usa-119 (idea-2621): assess ledger day/unit coverage over an optional inclusive UTC [since, until] window.
- * Distinguishes confirmed zero (0 archived, 0 effective, no gap flag) from incomplete coverage (stale archived day count,
- * explicit day-level coverageGap/unitsIncomplete, or incomplete LOC on one or more units). */
+ * Distinguishes confirmed zero (0 archived, 0 effective, no gap flag) from incomplete coverage (stale archived day count
+ * or incomplete LOC on one or more units). */
 export function assessLedgerCoverage(ledger = [], { since = null, until = null, merged = null } = {}) {
   const inRange = (day) => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) && (!since || day >= since) && (!until || day <= until);
   const unitBySha = new Map();
@@ -4077,7 +4095,6 @@ export function assessLedgerCoverage(ledger = [], { since = null, until = null, 
     const uStat = unitByDay.get(day) ?? { units: 0, locIncompleteUnits: 0 };
     const reasons = [];
     if (dayRow && Number.isFinite(dayRow.unitsMerged) && uStat.units > dayRow.unitsMerged) reasons.push("stale-day-count");
-    if (dayRow && (dayRow.unitsIncomplete || dayRow.coverageGap)) reasons.push("day-units-incomplete");
     const locInc = Math.max(Number.isFinite(dayRow?.locIncompleteUnits) ? dayRow.locIncompleteUnits : 0, uStat.locIncompleteUnits);
     if (dayRow?.locIncomplete || locInc > 0) reasons.push("loc-incomplete");
     if (!reasons.length) continue;
@@ -4090,7 +4107,7 @@ export function assessLedgerCoverage(ledger = [], { since = null, until = null, 
       locIncompleteUnits: locInc,
     });
   }
-  const hasUnitGap = gapDays.some((g) => g.reasons.includes("stale-day-count") || g.reasons.includes("day-units-incomplete"));
+  const hasUnitGap = gapDays.some((g) => g.reasons.includes("stale-day-count"));
   const hasLocGap = gapDays.some((g) => g.reasons.includes("loc-incomplete"));
   const hasGap = gapDays.length > 0;
   const note = hasGap
@@ -6095,7 +6112,12 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const merged = [];
   yield;
   const stageSources = readStageSources(home); // usa-129
-  const restartAncestors = buildRestartAncestorMap(stageSources.restarts, (mergedSrc ?? mergedRawAll).commitParents ?? null); // idea-2901
+  const commitParentsByRepo = (mergedSrc ?? mergedRawAll).commitParentsByRepo ?? null;
+  const restartAncestorsByRepo = commitParentsByRepo
+    ? new Map([...commitParentsByRepo].map(([repoName, parents]) => [repoName, buildRestartAncestorMap(stageSources.restarts, parents, { repo: repoName })]))
+    : null;
+  const restartAncestors = restartAncestorsByRepo ? null : buildRestartAncestorMap(stageSources.restarts, (mergedSrc ?? mergedRawAll).commitParents ?? null); // idea-2901
+  const emptyRestartAncestors = restartAncestorsByRepo ? buildRestartAncestorMap([], new Map()) : null;
   yield;
   const stageAgentById = new Map(agents.map((a) => [a.agentId, a]));
   const fixUnits = new Set();
@@ -6165,7 +6187,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       const fams = new Set([...unitRevRuns.values()].filter((r) => v.reviewer && r.profile === v.reviewer).map(famOf)); // attested lines name a profile: only a single-family match counts
       if (fams.size === 1 && !fams.has(null)) reviewerFamilies.set(v.reviewer, [...fams][0]);
     }
-    const stageFields = buildUnitStageFields({ sha: u.sha, branchShas: u.branchShas, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts, restartAncestors });
+    const unitRestartAncestors = restartAncestorsByRepo ? (restartAncestorsByRepo.get(u.repo) ?? emptyRestartAncestors) : restartAncestors;
+    const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, repo: u.repo ?? null, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts, restartAncestors: unitRestartAncestors });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
     const unitSq = backfilledSquadOf(u, { lane: unitLane });
@@ -6907,7 +6930,7 @@ export function usageToMarkdown(u) {
     lines.push("");
     lines.push("## Unit stage times (idea-2835)");
     lines.push(`- coverage over ${cov.units} units: ${Object.entries(cov.stages).map(([k, n]) => `${k} ${n}`).join(" | ")} | reviewer outcome ${cov.withReviewerOutcome} | verdict-format fails known ${cov.withVerdictFormatFails} (total ${cov.verdictFormatFailsTotal})`);
-    lines.push("- tests_done and tryable have no recorded source today (always -); plan_done = lane handoff before the implementer started; live = first done restart naming the merge sha");
+    lines.push("- tests_done and tryable have no recorded source today (always -); plan_done = lane handoff before the implementer started; live = first completed restart containing the merge (- when restart history does not reach back far enough)");
     lines.push("| unit | plan_done | impl_done | review_done | tests_done | tryable | live | reviewer rounds | fmt fails |");
     lines.push("|---|---|---|---|---|---|---|---|---|");
     for (const x of stageUnits.slice().sort((a, b) => (b.mergedAtMs ?? 0) - (a.mergedAtMs ?? 0)).slice(0, 10)) {
