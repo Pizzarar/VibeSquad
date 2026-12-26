@@ -632,6 +632,28 @@ export const endsTurn = (e) => {
 // and status: "parked" (older runners omit queued: true when a queued prompt is still owed, matching reduceTurn).
 const isCleanTurnBoundary = (e) => endsTurn(e) && !(e.type === "status" && (e.status === "lost" || e.status === "parked"));
 
+// Solid327 L1: turn_done does not clear isQueued in toTimeline, so a turn_done while status: "queued" is still open
+// before it in the window is not a clean reset. Also reports whether isQueued was unambiguously cleared before
+// the boundary so _timelinePage can regrow if a pre-window status: "queued" could affect a later untagged park.
+function findCleanTurnBoundary(events) {
+  let isQueued = false;
+  let knownNotQueued = false;
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (e.type === "status") {
+      if (e.status === "queued") { isQueued = true; knownNotQueued = false; }
+      else if (e.status !== "parked") { isQueued = false; knownNotQueued = true; }
+    } else if (e.type === "exit") {
+      isQueued = false;
+      knownNotQueued = true;
+    }
+    if (isCleanTurnBoundary(e)) {
+      if (e.type !== "turn_done" || !isQueued) return { boundary: e, index: i, knownNotQueued };
+    }
+  }
+  return null;
+}
+
 const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
 
 /**
@@ -704,7 +726,7 @@ export function toTimeline(events, opts = {}) {
   let nextTurnIdx = 0;
   let invalidatedBefore = 0;
   const wakeTrustedFromSeq = opts?.windowStart > 0
-    ? (events.find(isCleanTurnBoundary)?.seq ?? Infinity)
+    ? (findCleanTurnBoundary(events)?.boundary.seq ?? Infinity)
     : -Infinity;
   const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
@@ -789,6 +811,9 @@ export function toTimeline(events, opts = {}) {
     }
     if (isParkedOwed) {
       invalidatedBefore = nextTurnIdx;
+      // Solid327 L2: an owed park ends the process, so any open tool calls from the dead process must not pair with a later same-id call.
+      curTurnStartIdx = entries.length;
+      if (toolQueues.size > 0) toolQueues.clear();
     }
     if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
@@ -847,16 +872,20 @@ export function toTimeline(events, opts = {}) {
           const idx = q && q.length > 0 ? q[0] : toolIdx.get(e.id);
           const t = entries[idx];
           if (t) {
-            const failed = e.isError || e.status === "failed";
-            const completed = !failed && (e.status === "completed" || e.phase === "result");
-            t.item.status = failed ? "failed" : completed ? "completed" : t.item.status;
-            if (failed) t.item.error = "tool failed";
             t.seqEnd = e.seq;
-            if (q && q.length > 0 && (failed || completed || e.status === "cancelled" || e.status === "canceled" || e.status === "error")) {
-              q.shift();
-              if (q.length === 0) {
-                toolQueues.delete(e.id);
-                toolIdx.set(e.id, idx);
+            // Solid327 L3: ignore repeated terminal updates once a row has already finished so they cannot overwrite its status/error or re-advance the queue.
+            const alreadyDone = t.item.status === "completed" || t.item.status === "failed";
+            if (!alreadyDone) {
+              const failed = e.isError || e.status === "failed";
+              const completed = !failed && (e.status === "completed" || e.phase === "result");
+              t.item.status = failed ? "failed" : completed ? "completed" : t.item.status;
+              if (failed) t.item.error = "tool failed";
+              if (q && q.length > 0 && (failed || completed || e.status === "cancelled" || e.status === "canceled" || e.status === "error")) {
+                q.shift();
+                if (q.length === 0) {
+                  toolQueues.delete(e.id);
+                  toolIdx.set(e.id, idx);
+                }
               }
             }
           }
@@ -2264,8 +2293,19 @@ export class RunnerBackend {
       // A queued owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo
       // consumes all queued (the full rebuild's rule). Also regrow if an ownTurn input sits before the boundary and a later
       // inputs-consumed covers it, because the window could not tell whether a turn was already open at that input (idea-2842).
-      const boundary = r.events.find(isCleanTurnBoundary);
-      if (!boundary) continue;
+      const found = findCleanTurnBoundary(r.events);
+      if (!found) continue;
+      const { boundary, index: boundaryIdx, knownNotQueued } = found;
+      if (boundary.type === "turn_done" && !knownNotQueued) {
+        // A status: "queued" before this window could survive turn_done and turn a later untagged park into an owed park.
+        let unresetUntaggedPark = false;
+        for (let i = boundaryIdx + 1; i < r.events.length; i++) {
+          const e = r.events[i];
+          if (e.type === "exit" || (e.type === "status" && e.status !== "queued" && e.status !== "parked")) break;
+          if (e.type === "status" && e.status === "parked" && e.queued !== true) { unresetUntaggedPark = true; break; }
+        }
+        if (unresetUntaggedPark) continue;
+      }
       let earlyOwnSeq = Infinity;
       let hasUnsafeEarlyOwn = false;
       for (const e of r.events) {
