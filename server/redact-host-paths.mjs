@@ -1,14 +1,16 @@
 // Host-path redaction for text/objects handed to a non-owner caller or forwarded between agents (idea-249, idea-352).
-// A leaf module (node builtins only): vibesquad-api.mjs re-exports it, and server/hooks/agent-duties.ts imports it statically.
+// vibesquad-api.mjs re-exports it and server/hooks/agent-duties.ts imports it statically; imports only node builtins plus
+// the dependency-free ../runner/redact-secrets.mjs (copied alongside server/ by syncRuntimeDir).
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
+import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 /** Fields that hold a host path (or text built around one): dropped for a non-owner when the value names one. */
 const HOST_PATH_KEYS = new Set(["path", "runnablePath", "launchScript", "cwd", "packetPath", "fullPath", "snapshot", "prompt", "initialPrompt"]);
 /** Fields that hold error text: cut before the host path for a non-owner, so the reason's head survives. */
 const ERROR_TEXT_KEYS = new Set(["error", "errors", "reason", "note"]);
-const DRIVE_OR_UNC = /(^|[^A-Za-z0-9])([A-Za-z]:[\\/]|\\\\[^\\\s])/;
+const DRIVE_OR_UNC = /(^|[^A-Za-z0-9])([A-Za-z]:[\\/]|\\\\(?!\*\*\*|\[(?:REDACTED|redacted)\])[^\\\s])/;
 const slashLower = (p) => String(p ?? "").replaceAll("\\", "/").toLowerCase();
 const hostRoots = (rootDir) =>
   [...new Set([homedir(), tmpdir(), rootDir, REPO_ROOT, process.env.VIBESQUAD_HOME].filter(Boolean).map((r) => slashLower(r).replace(/\/+$/, "")))].filter((r) => r.length > 3);
@@ -77,7 +79,7 @@ function rootPattern(r) {
 const GENERIC_PATH = [
   String.raw`(?<![A-Za-z0-9])file:${SEP}`,
   String.raw`(?<![A-Za-z0-9])[A-Za-z](?::|%3A)${SEP}`,
-  String.raw`\\\\[^\\\s]`,
+  String.raw`\\\\(?!\*\*\*|\[(?:REDACTED|redacted)\])[^\\\s]`,
   String.raw`%5C%5C(?!%5C)`,
   String.raw`(?<![\w.~-])/(?:mnt/)?[a-z]/(?=[^/\s])`,
   String.raw`(?<![\w.~-])/(?:home|Users|root)/(?=[^/\s])`,
@@ -164,18 +166,16 @@ export function redactHostPathTokens(text, { rootDir = REPO_ROOT, repoRoots = []
   return out;
 }
 
+const ERROR_SECRET_MAX_CHARS = 65536;
+
 /**
- * idea-2628: redact credentials/tokens from error messages before surfacing them to CLI/MCP/HTTP callers.
+ * Redact credentials/tokens from error messages before surfacing them to CLI/MCP/HTTP callers.
+ * Bounds huge inputs on a whitespace boundary and delegates to runner/redact-secrets.mjs.
  */
 export function redactErrorSecrets(text) {
-  let s = String(text ?? "");
+  const s = String(text ?? "");
   if (!s) return "";
-  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED]");
-  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
-  s = s.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
-  s = s.replace(
-    /((?:^|[\s"'({,;])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*(?:=>|[=:])\s*)("[^"]*"|'[^']*'|[^\s"',;{}]+)/gi,
-    "$1[REDACTED]",
-  );
-  return s;
+  const bounded = boundHeadText(s, ERROR_SECRET_MAX_CHARS, { margin: 2048, mask: "[REDACTED]" });
+  if (bounded.early !== null) return bounded.early;
+  return redactSecrets(bounded.text, { mask: "[REDACTED]" });
 }

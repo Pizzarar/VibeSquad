@@ -3435,12 +3435,11 @@ export class Runner {
 
   kill(id, cause = 'kill') {
     const entry = this.live.get(id);
-    if (entry) {
-      entry.stopCause = cause;
-      entry.stopKilling = true;
-      entry.killSent = true;
-    }
-    entry?.handle?.kill();
+    if (!entry?.handle) return;
+    entry.stopCause = cause;
+    entry.stopKilling = true;
+    entry.killSent = true;
+    entry.handle.kill();
   }
 
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
