@@ -349,3 +349,26 @@ test("idea-3150: stopPreview and checkRepro do not run repo-wide git worktree pr
   git(f.repo, "worktree", "repair", movedWt);
   assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
 });
+
+test("stopPreview clears launch fields without reviving a pruned version or re-queuing into incomingVersionIds", async (t) => {
+  const f = fixture(t);
+  const { pruneVersion } = await import("../server/playable-versions.mjs");
+  const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+  const p = await startPreview(o);
+  f.cleanup(() => stopPreview(o));
+  const other = await registerVersion({ project: "demo", kind: "worktree", branch: "master", commit: git(f.repo, "rev-parse", "master"), title: "other" }, f.opts);
+  await pinJudgingSession("demo", other.versionId, f.opts);
+  await pruneVersion("demo", p.versionId, f.opts);
+  assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned");
+  assert.equal(getJudgingSession("demo", f.opts).incomingVersionIds.includes(p.versionId), false);
+
+  await stopPreview(o);
+
+  const afterStop = getVersion("demo", p.versionId, f.opts);
+  assert.equal(afterStop.status, "pruned", "stopPreview must not flip a pruned version back to ready");
+  assert.equal(afterStop.runnablePath, null);
+  assert.equal(afterStop.launchScript, null);
+  assert.equal(afterStop.meta?.port, null);
+  assert.equal(afterStop.meta?.url, null);
+  assert.equal(getJudgingSession("demo", f.opts).incomingVersionIds.includes(p.versionId), false, "stopPreview must not re-queue version into incomingVersionIds");
+});
