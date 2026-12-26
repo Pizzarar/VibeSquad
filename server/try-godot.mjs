@@ -63,6 +63,12 @@ const DISK_CHECK_FAILED_MESSAGE = "The build was stopped because its disk-space 
 const OUTPUT_TOO_LARGE_PREFIX = "The built game is larger than the ";
 const MAX_DRIVER_HEADER_BYTES = 64;
 const TAR_BLOCK_BYTES = 512;
+const MAX_TAR_TRAILING_ZERO_BYTES = 64 * 1024;
+const TAR_ENTRY_METADATA_BYTES = 4096;
+const DEFAULT_MAX_OUTPUT_ENTRIES = 20_000;
+const BWRAP_PROBE_TIMEOUT_MS = 5000;
+const BWRAP_PROBE_MAX_STDERR = 4096;
+const BWRAP_UNSUPPORTED_OPT_RE = /(?:Unknown|unrecognized|invalid) option\s+.*(?:--size|--tmpfs|--remount-ro)|--size\b.*(?:unknown|unrecognized|not supported)/i;
 const TMPFS_MAGIC = 0x01021994;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const CAPTURE_EDGE_BYTES = 64 * 1024;
@@ -72,6 +78,7 @@ const CAPTURE_EDGE_BYTES = 64 * 1024;
 const DEFAULT_MEMORY_MAX = "4G"; // ~2.7x measured 1.5 GB peak
 const DEFAULT_TASKS_MAX = 128; // ~4.4x measured 29 peak tasks
 const DEFAULT_TMPFS_BYTES = 512 * 1024 * 1024; // 512 MB cap on sandbox /tmp tmpfs
+const DEFAULT_DEV_SHM_BYTES = 16 * 1024 * 1024; // 16 MB cap on sandbox /dev/shm tmpfs
 const DEFAULT_MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024; // ~6x measured 345 MB scratch + HOME peak
 const DEFAULT_DISK_CHECK_INTERVAL_MS = 3000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024; // 1 GB total raw output cap
@@ -678,7 +685,16 @@ function prepareGodotHome(cwdReal, externalHome = null) {
   }
 }
 
-function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes = DEFAULT_TMPFS_BYTES }) {
+function buildBwrapArgs({
+  cwdReal,
+  homeReal,
+  engineReal,
+  releaseTplReal,
+  debugTplReal,
+  commandArgs,
+  tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  devShmBytes = Math.min(DEFAULT_DEV_SHM_BYTES, tmpfsBytes),
+}) {
   const args = [
     "--unshare-all",
     "--unshare-user",
@@ -689,6 +705,9 @@ function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTp
     "--clearenv",
     "--proc", "/proc",
     "--dev", "/dev",
+    "--size", String(devShmBytes),
+    "--tmpfs", "/dev/shm",
+    "--remount-ro", "/dev",
     "--size", String(tmpfsBytes),
     "--tmpfs", "/tmp",
   ];
@@ -743,7 +762,7 @@ function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTp
       throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
     }
     if (gitStat.isDirectory()) {
-      args.push("--size", "65536", "--tmpfs", `${SANDBOX_WORK}/.git`);
+      args.push("--size", "65536", "--tmpfs", `${SANDBOX_WORK}/.git`, "--remount-ro", `${SANDBOX_WORK}/.git`);
     } else if (gitStat.isFile()) {
       args.push("--ro-bind-data", "3", `${SANDBOX_WORK}/.git`);
       maskGitFile = true;
@@ -751,6 +770,7 @@ function buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTp
   }
 
   args.push(
+    "--remount-ro", "/",
     "--chdir", SANDBOX_WORK,
     "--setenv", "PATH", "/usr/bin:/bin",
     "--setenv", "HOME", SANDBOX_HOME,
@@ -785,49 +805,112 @@ function assertBwrapAvailable(bwrapPath) {
 
 const systemdProbeCache = new Map();
 const bwrapTmpfsProbeCache = new Map();
+const bwrapTmpfsProbeInflight = new Map();
 let warnedNoSystemd = false;
 let warnedNoTmpfsScratch = false;
 
-/** Probe whether bubblewrap supports unprivileged --size --tmpfs, --ro-bind-data, and basic /usr/bin tools. */
-export function canUseBwrapTmpfsSize(bwrapPath = BWRAP_PATH) {
+/**
+ * Probe asynchronously whether bubblewrap supports unprivileged --size --tmpfs, --remount-ro, and basic /usr/bin tools.
+ * Caches `true` permanently; caches `false` permanently only on a definitive unsupported-option error so transient
+ * timeouts or spawn errors retry on the next build instead of silently downgrading to the /proc fallback forever.
+ */
+export async function canUseBwrapTmpfsSize(bwrapPath = BWRAP_PATH, opts = {}) {
   if (process.platform !== "linux" || !bwrapPath) return false;
   if (bwrapTmpfsProbeCache.has(bwrapPath)) return bwrapTmpfsProbeCache.get(bwrapPath);
-  let ok = false;
-  try {
-    const st = statSync(bwrapPath);
-    if (st.isFile()) {
-      accessSync(bwrapPath, FS.X_OK);
-      const usrReal = realpathSync("/usr");
-      const probeArgs = [
-        "--unshare-all", "--unshare-user", "--disable-userns",
-        "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
-        "--proc", "/proc", "--dev", "/dev",
-        "--ro-bind", usrReal, "/usr",
-      ];
-      for (const [link, target] of [
-        ["/bin", "usr/bin"],
-        ["/sbin", "usr/sbin"],
-        ["/lib", "usr/lib"],
-        ["/lib64", "usr/lib64"],
-      ]) {
-        if (existsSync(join(usrReal, target.slice(4)))) probeArgs.push("--symlink", target, link);
+  if (bwrapTmpfsProbeInflight.has(bwrapPath)) return bwrapTmpfsProbeInflight.get(bwrapPath);
+
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : BWRAP_PROBE_TIMEOUT_MS;
+  const probePromise = (async () => {
+    let ok = false;
+    let definitiveUnsupported = false;
+    try {
+      const st = statSync(bwrapPath);
+      if (st.isFile()) {
+        accessSync(bwrapPath, FS.X_OK);
+        const usrReal = realpathSync("/usr");
+        const probeArgs = [
+          "--unshare-all", "--unshare-user", "--disable-userns",
+          "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+          "--proc", "/proc",
+          "--dev", "/dev",
+          "--size", "65536", "--tmpfs", "/dev/shm",
+          "--remount-ro", "/dev",
+          "--ro-bind", usrReal, "/usr",
+        ];
+        for (const [link, target] of [
+          ["/bin", "usr/bin"],
+          ["/sbin", "usr/sbin"],
+          ["/lib", "usr/lib"],
+          ["/lib64", "usr/lib64"],
+        ]) {
+          if (existsSync(join(usrReal, target.slice(4)))) probeArgs.push("--symlink", target, link);
+        }
+        probeArgs.push(
+          "--size", "65536", "--tmpfs", SANDBOX_SCRATCH,
+          "--remount-ro", "/",
+          "--", "/usr/bin/sh", "-c", "test -x /usr/bin/cp && test -x /usr/bin/tar && test -x /usr/bin/mkdir && test -x /usr/bin/chmod",
+        );
+        const res = await new Promise((resolveProbe) => {
+          let settled = false;
+          let timedOut = false;
+          let spawnError = false;
+          let stderr = "";
+          let child;
+          try {
+            child = spawn(bwrapPath, probeArgs, {
+              env: {},
+              stdio: ["ignore", "ignore", "pipe"],
+              shell: false,
+            });
+          } catch {
+            return resolveProbe({ code: null, timedOut: false, spawnError: true, stderr: "" });
+          }
+          const timer = setTimeout(() => {
+            timedOut = true;
+            try { child.kill("SIGKILL"); } catch {}
+          }, timeoutMs);
+          timer.unref?.();
+          child.stderr?.on("data", (chunk) => {
+            if (stderr.length < BWRAP_PROBE_MAX_STDERR) {
+              stderr += chunk.toString("utf8").slice(0, BWRAP_PROBE_MAX_STDERR - stderr.length);
+            }
+          });
+          const done = (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveProbe({ code, timedOut, spawnError, stderr });
+          };
+          child.once("error", () => {
+            spawnError = true;
+            done(null);
+          });
+          child.once("close", (code) => done(code));
+        });
+        ok = res.code === 0 && !res.timedOut && !res.spawnError;
+        definitiveUnsupported = !ok && !res.timedOut && !res.spawnError && res.code !== 0 && BWRAP_UNSUPPORTED_OPT_RE.test(res.stderr);
       }
-      probeArgs.push(
-        "--size", "65536", "--tmpfs", SANDBOX_SCRATCH,
-        "--", "/usr/bin/sh", "-c", "test -x /usr/bin/cp && test -x /usr/bin/tar && test -x /usr/bin/mkdir && test -x /usr/bin/chmod",
-      );
-      const r = spawnSync(bwrapPath, probeArgs, { env: {}, stdio: "ignore", timeout: 5000 });
-      ok = r.status === 0;
+    } catch {
+      ok = false;
     }
-  } catch {
-    ok = false;
+    if (ok) {
+      bwrapTmpfsProbeCache.set(bwrapPath, true);
+    } else if (definitiveUnsupported) {
+      bwrapTmpfsProbeCache.set(bwrapPath, false);
+    }
+    if (!ok && !warnedNoTmpfsScratch) {
+      warnedNoTmpfsScratch = true;
+      console.warn("[vibesquad] bwrap --size --tmpfs is not available; falling back to /proc disk-cap walk.");
+    }
+    return ok;
+  })();
+
+  bwrapTmpfsProbeInflight.set(bwrapPath, probePromise);
+  try {
+    return await probePromise;
+  } finally {
+    bwrapTmpfsProbeInflight.delete(bwrapPath);
   }
-  bwrapTmpfsProbeCache.set(bwrapPath, ok);
-  if (!ok && !warnedNoTmpfsScratch) {
-    warnedNoTmpfsScratch = true;
-    console.warn("[vibesquad] bwrap --size --tmpfs is not available; falling back to /proc disk-cap walk.");
-  }
-  return ok;
 }
 
 function buildTmpfsDriverScript() {
@@ -859,12 +942,14 @@ function buildTmpfsDriverScript() {
     "fi",
     `chmod u+rwx "${SANDBOX_SCRATCH}/work" 2>/dev/null || true`,
     `cd "${SANDBOX_WORK}" || { printf "ERR:stage\\n" >&5; exit 95; }`,
+    'printf "STAGE:import\\n" >&5',
     '"$ENGINE" --headless --path . --import 5>&- 6>&- 7>&-',
     "imp_rc=$?",
     'if [ "$imp_rc" -ne 0 ]; then',
     '  printf "ERR:import\\n" >&5',
     '  exit "$imp_rc"',
     "fi",
+    'printf "STAGE:export\\n" >&5',
     '"$ENGINE" --headless --path . --export-release "$PRESET" "$EXPORT_HTML" >&6 2>&7 5>&- 6>&- 7>&-',
     "exp_rc=$?",
     'if [ "$exp_rc" -ne 0 ]; then',
@@ -891,6 +976,7 @@ function buildBwrapTmpfsArgs({
   presetName,
   exportHtmlRel,
   tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  devShmBytes = Math.min(DEFAULT_DEV_SHM_BYTES, tmpfsBytes),
   maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
 }) {
   const args = [
@@ -903,6 +989,9 @@ function buildBwrapTmpfsArgs({
     "--clearenv",
     "--proc", "/proc",
     "--dev", "/dev",
+    "--size", String(devShmBytes),
+    "--tmpfs", "/dev/shm",
+    "--remount-ro", "/dev",
     "--size", String(tmpfsBytes),
     "--tmpfs", "/tmp",
     "--size", String(maxScratchBytes),
@@ -957,7 +1046,7 @@ function buildBwrapTmpfsArgs({
       throw new PreviewError("UNSAFE_SCRATCH", ".git must not be a symlink.");
     }
     if (gitStat.isDirectory()) {
-      args.push("--size", "65536", "--tmpfs", `${SANDBOX_SRC}/.git`);
+      args.push("--size", "65536", "--tmpfs", `${SANDBOX_SRC}/.git`, "--remount-ro", `${SANDBOX_SRC}/.git`);
     } else if (gitStat.isFile()) {
       args.push("--ro-bind-data", "4", `${SANDBOX_SRC}/.git`);
       maskGitFile = true;
@@ -965,6 +1054,7 @@ function buildBwrapTmpfsArgs({
   }
 
   args.push(
+    "--remount-ro", "/",
     "--chdir", SANDBOX_SCRATCH,
     "--",
     "/usr/bin/sh",
@@ -1019,7 +1109,7 @@ function sanitizeTarEntryPath(rawPath) {
   return clean.length ? clean.join("/") : ".";
 }
 
-function ensureSafeSubdir(rootReal, relPath) {
+function ensureSafeSubdir(rootReal, relPath, onCreateDir = null) {
   if (!relPath || relPath === ".") return rootReal;
   let cur = rootReal;
   for (const part of relPath.split("/")) {
@@ -1031,6 +1121,9 @@ function ensureSafeSubdir(rootReal, relPath) {
         throw new Error("TAR_UNSAFE_PATH");
       }
     } else {
+      if (onCreateDir && !onCreateDir()) {
+        throw new Error("GODOT_OUTPUT_TOO_LARGE");
+      }
       mkdirSync(next, { mode: 0o755 });
     }
     cur = next;
@@ -1044,20 +1137,35 @@ function ensureSafeSubdir(rootReal, relPath) {
 
 /**
  * Pure-JS streaming bounded ustar extractor for sandbox output (fd 5).
- * Reads a newline-terminated status header first; only extracts entries into `stageDir` when status is `"OK"`.
- * Strictly enforces `maxOutputBytes` on total regular-file bytes (plus a bounded archive-overhead cap),
- * skips symlinks/hardlinks/devices/FIFOs without creating them, refuses path traversal or duplicate files,
- * and writes files with O_CREAT|O_EXCL|O_NOFOLLOW.
+ * Optionally reads `STAGE:import` / `STAGE:export` progress lines before a newline-terminated terminal status header;
+ * only extracts entries into `stageDir` when status is `"OK"`.
+ * Strictly enforces `maxOutputBytes` (charging `entryMetadataBytes` per created directory/file entry plus regular-file
+ * bytes) and `maxOutputEntries` (default 20,000), bounds trailing zero padding after EOF to 64 KiB (rejecting non-zero
+ * trailing data without buffering), skips symlinks/hardlinks/devices/FIFOs without creating them, refuses path
+ * traversal or duplicate files, and writes files with O_CREAT|O_EXCL|O_NOFOLLOW.
  */
-export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
+export function createBoundedTarExtractor(stageDir, maxOutputBytes, opts = {}) {
   const stageReal = realpathSync(stageDir);
+  const maxOutputEntries = Number.isInteger(opts.maxOutputEntries) && opts.maxOutputEntries > 0
+    ? opts.maxOutputEntries
+    : DEFAULT_MAX_OUTPUT_ENTRIES;
+  const entryMetadataBytes = Number.isFinite(opts.entryMetadataBytes) && opts.entryMetadataBytes >= 0
+    ? opts.entryMetadataBytes
+    : TAR_ENTRY_METADATA_BYTES;
+  const maxHeaders = maxOutputEntries * 2 + 64;
   const maxStreamBytes = maxOutputBytes + Math.max(256 * 1024, Math.min(64 * 1024 * 1024, Math.ceil(maxOutputBytes * 0.25) + 256 * 1024));
   let headerDone = false;
   let status = null;
+  let stage = "stage";
+  const seenStages = new Set();
   let headerBuf = Buffer.alloc(0);
   let buf = Buffer.alloc(0);
   let streamBytes = 0;
   let fileBytes = 0;
+  let chargedBytes = 0;
+  let entryCount = 0;
+  let headerCount = 0;
+  let trailingZeroBytes = 0;
   let curFd = null;
   let curRemaining = 0;
   let curPad = 0;
@@ -1076,8 +1184,38 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
 
   const fail = (err, tooLarge = false) => {
     closeCurrentFile();
+    buf = Buffer.alloc(0);
     if (tooLarge) outputTooLarge = true;
     if (!tarError) tarError = err;
+  };
+
+  const chargeEntry = (dataBytes = 0) => {
+    entryCount += 1;
+    if (entryCount > maxOutputEntries) {
+      fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+      return false;
+    }
+    chargedBytes += entryMetadataBytes + dataBytes;
+    if (chargedBytes > maxOutputBytes) {
+      fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+      return false;
+    }
+    return true;
+  };
+
+  const consumeTrailing = (bytes) => {
+    if (bytes.length === 0) return;
+    const remainingAllowed = Math.max(0, MAX_TAR_TRAILING_ZERO_BYTES - trailingZeroBytes);
+    const scanLen = Math.min(bytes.length, remainingAllowed);
+    for (let i = 0; i < scanLen; i++) {
+      if (bytes[i] !== 0) {
+        return fail(new Error("TAR_TRAILING_DATA"));
+      }
+    }
+    trailingZeroBytes += bytes.length;
+    if (trailingZeroBytes > MAX_TAR_TRAILING_ZERO_BYTES) {
+      return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
+    }
   };
 
   const processTar = () => {
@@ -1086,7 +1224,7 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
         if (buf.length === 0) return;
         const take = Math.min(curRemaining, buf.length);
         const chunk = buf.subarray(0, take);
-        buf = buf.subarray(take);
+        buf = take === buf.length ? Buffer.alloc(0) : buf.subarray(take);
         if (curFd !== null) {
           try {
             let off = 0;
@@ -1104,25 +1242,32 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
       if (curPad > 0) {
         if (buf.length === 0) return;
         const take = Math.min(curPad, buf.length);
-        buf = buf.subarray(take);
+        buf = take === buf.length ? Buffer.alloc(0) : buf.subarray(take);
         curPad -= take;
         continue;
       }
       if (skipRemaining > 0) {
         if (buf.length === 0) return;
         const take = Math.min(skipRemaining, buf.length);
-        buf = buf.subarray(take);
+        buf = take === buf.length ? Buffer.alloc(0) : buf.subarray(take);
         skipRemaining -= take;
         continue;
       }
       if (buf.length < TAR_BLOCK_BYTES) return;
       const block = buf.subarray(0, TAR_BLOCK_BYTES);
-      buf = buf.subarray(TAR_BLOCK_BYTES);
+      buf = buf.length === TAR_BLOCK_BYTES ? Buffer.alloc(0) : buf.subarray(TAR_BLOCK_BYTES);
 
-      // Zero block signals end of tar archive.
+      // Zero block signals end of tar archive; validate/bound any remaining tail without buffering.
       if (block.every((b) => b === 0)) {
         eof = true;
+        const tail = buf;
+        buf = Buffer.alloc(0);
+        consumeTrailing(tail);
         return;
+      }
+      headerCount += 1;
+      if (headerCount > maxHeaders) {
+        return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
       }
       if (!isValidTarChecksum(block)) {
         return fail(new Error("TAR_BAD_CHECKSUM"));
@@ -1140,7 +1285,11 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
       if (typeFlag === "5") {
         const rel = sanitizeTarEntryPath(combined);
         if (rel === null) return fail(new Error("TAR_UNSAFE_PATH"));
-        try { ensureSafeSubdir(stageReal, rel); } catch (err) { return fail(err); }
+        try {
+          ensureSafeSubdir(stageReal, rel, () => chargeEntry(0));
+        } catch (err) {
+          return fail(err, err?.message === "GODOT_OUTPUT_TOO_LARGE");
+        }
         skipRemaining = size + pad;
         continue;
       }
@@ -1149,18 +1298,16 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
         if (rel === null || rel === ".") return fail(new Error("TAR_UNSAFE_PATH"));
         if (seenFiles.has(rel)) return fail(new Error("TAR_DUPLICATE_FILE"));
         seenFiles.add(rel);
-        fileBytes += size;
-        if (fileBytes > maxOutputBytes) {
-          return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
-        }
         try {
           const parentRel = posix.dirname(rel);
-          const parentDir = ensureSafeSubdir(stageReal, parentRel === "." ? "." : parentRel);
+          const parentDir = ensureSafeSubdir(stageReal, parentRel === "." ? "." : parentRel, () => chargeEntry(0));
+          if (!chargeEntry(size)) return;
+          fileBytes += size;
           const dest = join(parentDir, posix.basename(rel));
           const flags = FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0);
           curFd = openSync(dest, flags, 0o644);
         } catch (err) {
-          return fail(err);
+          return fail(err, err?.message === "GODOT_OUTPUT_TOO_LARGE");
         }
         curRemaining = size;
         curPad = pad;
@@ -1175,42 +1322,56 @@ export function createBoundedTarExtractor(stageDir, maxOutputBytes) {
 
   return {
     get status() { return status; },
+    get stage() { return stage; },
     get tarError() { return tarError; },
     get outputTooLarge() { return outputTooLarge; },
     get fileBytes() { return fileBytes; },
-    get shouldAbort() { return outputTooLarge || (headerDone && status === "OK" && tarError !== null); },
+    get chargedBytes() { return chargedBytes; },
+    get entryCount() { return entryCount; },
+    get shouldAbort() { return outputTooLarge || tarError !== null; },
     push(chunk) {
       if (tarError) return;
       const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (data.length === 0) return;
+      let rest = data;
       if (!headerDone) {
-        const nl = data.indexOf(0x0a);
-        if (nl === -1) {
-          headerBuf = Buffer.concat([headerBuf, data]);
-          if (headerBuf.length > MAX_DRIVER_HEADER_BYTES) {
-            fail(new Error("BAD_DRIVER_HEADER"));
+        while (!headerDone && rest.length > 0) {
+          const nl = rest.indexOf(0x0a);
+          if (nl === -1) {
+            if (headerBuf.length + rest.length > MAX_DRIVER_HEADER_BYTES) {
+              return fail(new Error("BAD_DRIVER_HEADER"));
+            }
+            headerBuf = headerBuf.length === 0 ? rest : Buffer.concat([headerBuf, rest]);
+            return;
           }
-          return;
+          const before = rest.subarray(0, nl);
+          if (headerBuf.length + before.length > MAX_DRIVER_HEADER_BYTES) {
+            return fail(new Error("BAD_DRIVER_HEADER"));
+          }
+          const line = (headerBuf.length === 0 ? before : Buffer.concat([headerBuf, before])).toString("utf8").trim();
+          headerBuf = Buffer.alloc(0);
+          rest = rest.subarray(nl + 1);
+          if (line === "STAGE:import" || line === "STAGE:export") {
+            if (seenStages.has(line)) {
+              return fail(new Error("BAD_DRIVER_HEADER"));
+            }
+            seenStages.add(line);
+            stage = line.slice(6);
+            continue;
+          }
+          status = line;
+          headerDone = true;
         }
-        const before = data.subarray(0, nl);
-        if (headerBuf.length + before.length > MAX_DRIVER_HEADER_BYTES) {
-          return fail(new Error("BAD_DRIVER_HEADER"));
-        }
-        status = Buffer.concat([headerBuf, before]).toString("utf8").trim();
-        headerDone = true;
-        headerBuf = Buffer.alloc(0);
-        const rest = data.subarray(nl + 1);
-        if (status !== "OK" || rest.length === 0) return;
-        streamBytes += rest.length;
-        if (streamBytes > maxStreamBytes) return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
-        buf = Buffer.concat([buf, rest]);
-        processTar();
-        return;
+        if (!headerDone || status !== "OK" || rest.length === 0) return;
       }
       if (status !== "OK") return;
-      streamBytes += data.length;
+      if (eof) {
+        consumeTrailing(rest);
+        return;
+      }
+      streamBytes += rest.length;
       if (streamBytes > maxStreamBytes) return fail(new Error("GODOT_OUTPUT_TOO_LARGE"), true);
-      buf = buf.length === 0 ? data : Buffer.concat([buf, data]);
+      buf = buf.length === 0 ? rest : Buffer.concat([buf, rest]);
       processTar();
     },
     finish() {
@@ -1276,8 +1437,11 @@ function looksLikeNoSpaceError(text) {
 }
 
 /**
- * Run both Godot import and export inside a single bubblewrap invocation whose /work, /vs-home, and /tmp
- * are all kernel-size-bounded tmpfs mounts (zero writable host filesystem mounts inside the sandbox).
+ * Run both Godot import and export inside a single bubblewrap invocation with zero writable host filesystem mounts
+ * and no unbounded writable tmpfs mounts: `/` and `/dev` are remounted read-only (`--remount-ro`), `/dev/shm` is a
+ * size-bounded tmpfs (`--size <devShmBytes>`), `/tmp` is a size-bounded tmpfs (`--size <tmpfsBytes>`), `/vs-scratch`
+ * (backing `/work` and `/vs-home`) is a size-bounded tmpfs (`--size <maxScratchBytes>`), and any `.git` directory mask
+ * is size-bounded and remounted read-only.
  * Unlinked fds, SCM_RIGHTS, io_uring fixed files, fallocate -n, deleted mmaps, and PR_SET_DUMPABLE=0
  * are all enforced directly by the kernel tmpfs size limit.
  */
@@ -1299,8 +1463,10 @@ function runGodotInBwrapTmpfs({
   memoryMax = DEFAULT_MEMORY_MAX,
   tasksMax = DEFAULT_TASKS_MAX,
   tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  devShmBytes = Math.min(DEFAULT_DEV_SHM_BYTES, tmpfsBytes),
   maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+  maxOutputEntries = DEFAULT_MAX_OUTPUT_ENTRIES,
   diskCheckIntervalMs = DEFAULT_DISK_CHECK_INTERVAL_MS,
 }) {
   assertBwrapAvailable(bwrapPath);
@@ -1313,6 +1479,7 @@ function runGodotInBwrapTmpfs({
     presetName,
     exportHtmlRel,
     tmpfsBytes,
+    devShmBytes,
     maxScratchBytes,
   });
 
@@ -1321,7 +1488,7 @@ function runGodotInBwrapTmpfs({
     return Promise.resolve({
       code: null, signal: null, timedOut: false, cancelled: false,
       diskExceeded: true, diskCheckFailed: false, bwrapFailed: false,
-      outputTooLarge: false, driverStatus: "ERR:disk", tarError: null,
+      outputTooLarge: false, driverStatus: "ERR:disk", driverStage: "stage", tarError: null,
       importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
     });
   }
@@ -1348,7 +1515,7 @@ function runGodotInBwrapTmpfs({
       return resolveRun({
         code: null, signal: null, timedOut: false, cancelled: true,
         diskExceeded: false, diskCheckFailed: false, bwrapFailed: false,
-        outputTooLarge: false, driverStatus: null, tarError: null,
+        outputTooLarge: false, driverStatus: null, driverStage: "stage", tarError: null,
         importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
       });
     }
@@ -1365,7 +1532,7 @@ function runGodotInBwrapTmpfs({
       return resolveRun({
         code: null, signal: null, timedOut: false, cancelled: false,
         diskExceeded: false, diskCheckFailed: false, bwrapFailed: true,
-        outputTooLarge: false, driverStatus: null, tarError: null,
+        outputTooLarge: false, driverStatus: null, driverStage: "stage", tarError: null,
         importStdout: "", importStderr: "", exportStdout: "", exportStderr: "",
       });
     }
@@ -1379,7 +1546,7 @@ function runGodotInBwrapTmpfs({
     const impErrCap = createHeadTailCapture(captureEdgeBytes);
     const expOutCap = createHeadTailCapture(captureEdgeBytes);
     const expErrCap = createHeadTailCapture(captureEdgeBytes);
-    const extractor = createBoundedTarExtractor(stageDir, maxOutputBytes);
+    const extractor = createBoundedTarExtractor(stageDir, maxOutputBytes, { maxOutputEntries });
 
     child.stdout?.on("data", (chunk) => impOutCap.push(chunk));
     child.stderr?.on("data", (chunk) => impErrCap.push(chunk));
@@ -1472,6 +1639,7 @@ function runGodotInBwrapTmpfs({
         bwrapFailed,
         outputTooLarge: extractor.outputTooLarge,
         driverStatus,
+        driverStage: extractor.stage,
         tarError: extractor.tarError,
         importStdout,
         importStderr,
@@ -1545,11 +1713,12 @@ function runGodotInBwrap({
   memoryMax = DEFAULT_MEMORY_MAX,
   tasksMax = DEFAULT_TASKS_MAX,
   tmpfsBytes = DEFAULT_TMPFS_BYTES,
+  devShmBytes = Math.min(DEFAULT_DEV_SHM_BYTES, tmpfsBytes),
   maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
   diskCheckIntervalMs = DEFAULT_DISK_CHECK_INTERVAL_MS,
 }) {
   assertBwrapAvailable(bwrapPath);
-  const { args: bwrapArgs, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes });
+  const { args: bwrapArgs, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes, devShmBytes });
 
   const cwdScanInit = scanDirectoryBytes(cwdReal, { skipGitDir: true });
   const homeScanInit = scanDirectoryBytes(homeReal);
@@ -2347,6 +2516,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   }
 
   const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes >= 0 ? opts.maxOutputBytes : DEFAULT_MAX_OUTPUT_BYTES;
+  const maxOutputEntries = Number.isInteger(opts.maxOutputEntries) && opts.maxOutputEntries > 0 ? opts.maxOutputEntries : DEFAULT_MAX_OUTPUT_ENTRIES;
   const maxGzipFileBytes = Number.isFinite(opts.maxGzipFileBytes) && opts.maxGzipFileBytes >= 0 ? opts.maxGzipFileBytes : DEFAULT_MAX_GZIP_FILE_BYTES;
   const maxGzipTotalBytes = Number.isFinite(opts.maxGzipTotalBytes) && opts.maxGzipTotalBytes >= 0 ? opts.maxGzipTotalBytes : DEFAULT_MAX_GZIP_TOTAL_BYTES;
   const gzipConcurrency = Number.isInteger(opts.gzipConcurrency) && opts.gzipConcurrency > 0 ? opts.gzipConcurrency : DEFAULT_GZIP_CONCURRENCY;
@@ -2355,7 +2525,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   const bwrapPath = opts.bwrapPath ?? BWRAP_PATH;
   const useTmpfsScratch = opts.useTmpfsScratch !== undefined
     ? Boolean(opts.useTmpfsScratch)
-    : canUseBwrapTmpfsSize(bwrapPath);
+    : await canUseBwrapTmpfsSize(bwrapPath);
   const { homeReal, ownsHome } = useTmpfsScratch
     ? { homeReal: null, ownsHome: false }
     : prepareGodotHome(cwdReal, opts.buildHome ?? ctx?.buildHome ?? null);
@@ -2384,10 +2554,14 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     const captureEdgeBytes = Number.isInteger(opts.captureEdgeBytes) && opts.captureEdgeBytes > 0
       ? opts.captureEdgeBytes
       : CAPTURE_EDGE_BYTES;
+    const resolvedTmpfsBytes = Number.isFinite(opts.tmpfsBytes) && opts.tmpfsBytes > 0 ? Math.trunc(opts.tmpfsBytes) : DEFAULT_TMPFS_BYTES;
     const resourceOpts = {
       memoryMax: opts.memoryMax ?? DEFAULT_MEMORY_MAX,
       tasksMax: Number.isInteger(opts.tasksMax) && opts.tasksMax > 0 ? opts.tasksMax : DEFAULT_TASKS_MAX,
-      tmpfsBytes: Number.isFinite(opts.tmpfsBytes) && opts.tmpfsBytes > 0 ? Math.trunc(opts.tmpfsBytes) : DEFAULT_TMPFS_BYTES,
+      tmpfsBytes: resolvedTmpfsBytes,
+      devShmBytes: Number.isFinite(opts.devShmBytes) && opts.devShmBytes > 0
+        ? Math.trunc(opts.devShmBytes)
+        : Math.min(DEFAULT_DEV_SHM_BYTES, resolvedTmpfsBytes),
       maxScratchBytes: Number.isFinite(opts.maxScratchBytes) && opts.maxScratchBytes > 0 ? Math.trunc(opts.maxScratchBytes) : DEFAULT_MAX_SCRATCH_BYTES,
       diskCheckIntervalMs: Number.isFinite(opts.diskCheckIntervalMs) && opts.diskCheckIntervalMs > 0 ? opts.diskCheckIntervalMs : DEFAULT_DISK_CHECK_INTERVAL_MS,
     };
@@ -2412,6 +2586,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
         signal,
         captureEdgeBytes,
         maxOutputBytes,
+        maxOutputEntries,
         ...resourceOpts,
       });
       if (runRes.cancelled) {
@@ -2451,7 +2626,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
         if (runRes.driverStatus === "ERR:stage") {
           throw new PreviewError("GODOT_IMPORT_FAILED", "The game could not be opened for a browser build.");
         }
-        if (runRes.driverStatus === "ERR:export" || runRes.tarError) {
+        if (runRes.driverStatus === "ERR:export" || runRes.tarError || (!runRes.driverStatus && runRes.driverStage === "export")) {
           const loc = extractBranchScriptErrorLocation(cwd, runRes.exportStderr, runRes.exportStdout);
           const err = new PreviewError(
             "GODOT_EXPORT_FAILED",

@@ -405,7 +405,7 @@ test("M1/L3: multi-file precompress enforces per-file cap, total cap, and total 
     templatesRoot: tplRoot,
     maxGzipFileBytes: 1500,
     maxGzipTotalBytes: 2200,
-    maxOutputBytes: 10_000,
+    maxOutputBytes: 32_000, // 5 files * 4 KiB metadata charge + ~5.5 KiB raw content
   });
   const distDir = join(proj, built.distDir);
   assert.equal(existsSync(join(distDir, "a.js.gz")), true, "a.js fits within caps");
@@ -1346,7 +1346,7 @@ test("Hub764/L2: fallback /proc walk reports distinct GODOT_DISK_CHECK_FAILED on
 });
 
 test("Hub832 M1: kernel-bounded tmpfs enforces cap against unlinked closed-fd mmap, fallocate -n, SCM_RIGHTS, and allows PR_SET_DUMPABLE=0", async (t) => {
-  assert.equal(canUseBwrapTmpfsSize(), true, "expected bwrap --size --tmpfs support on Linux host");
+  assert.equal(await canUseBwrapTmpfsSize(), true, "expected bwrap --size --tmpfs support on Linux host");
   if (!existsSync("/usr/bin/python3")) return;
   const { proj, binDir, tplRoot } = makeWorkspace(t);
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
@@ -1582,7 +1582,7 @@ test("Hub832 M1: bounded tar extractor rejects traversal, skips symlinks, and en
   // 2) Symlink skipped without creating on host
   const stageSym = join(proj, "s-sym");
   mkdirSync(stageSym);
-  const exSym = createBoundedTarExtractor(stageSym, 4096);
+  const exSym = createBoundedTarExtractor(stageSym, 8192);
   exSym.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("link.gz", 0, "2"), makeTarHeader("index.html", 5, "0"), Buffer.concat([Buffer.from("hello"), Buffer.alloc(507)]), eof]));
   exSym.finish();
   assert.equal(exSym.tarError, null);
@@ -1596,4 +1596,217 @@ test("Hub832 M1: bounded tar extractor rejects traversal, skips symlinks, and en
   exBig.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("big.bin", 16, "0"), Buffer.alloc(512, 0x42), eof]));
   exBig.finish();
   assert.equal(exBig.outputTooLarge, true);
+});
+
+test("Hub848 H1: tar extractor rejects/bounds trailing data after EOF without O(N^2) buffering", (t) => {
+  const { proj } = makeWorkspace(t);
+  const eof = Buffer.alloc(1024, 0);
+
+  // 1) Non-zero trailing junk after EOF fails immediately with TAR_TRAILING_DATA
+  const stageJunk = join(proj, "s-junk");
+  mkdirSync(stageJunk);
+  const exJunk = createBoundedTarExtractor(stageJunk, 1024 * 1024);
+  const t0 = performance.now();
+  const junkChunk = Buffer.alloc(64 * 1024, 0x41);
+  exJunk.push(Buffer.concat([Buffer.from("OK\n"), eof]));
+  for (let i = 0; i < 64; i++) {
+    exJunk.push(junkChunk);
+    if (exJunk.shouldAbort) break;
+  }
+  const elapsedJunk = performance.now() - t0;
+  exJunk.finish();
+  assert.equal(exJunk.tarError?.message, "TAR_TRAILING_DATA");
+  assert.equal(exJunk.shouldAbort, true);
+  assert.ok(elapsedJunk < 50, `expected <50ms, got ${elapsedJunk.toFixed(2)}ms`);
+
+  // 2) Excessive trailing zero padding (>64 KiB) fails quickly with GODOT_OUTPUT_TOO_LARGE
+  const stageZeros = join(proj, "s-zeros");
+  mkdirSync(stageZeros);
+  const exZeros = createBoundedTarExtractor(stageZeros, 1024 * 1024);
+  const t1 = performance.now();
+  const zeroChunk = Buffer.alloc(16 * 1024, 0);
+  exZeros.push(Buffer.concat([Buffer.from("OK\n"), eof]));
+  let pushes = 0;
+  for (let i = 0; i < 1000; i++) {
+    exZeros.push(zeroChunk);
+    pushes += 1;
+    if (exZeros.shouldAbort) break;
+  }
+  const elapsedZeros = performance.now() - t1;
+  exZeros.finish();
+  assert.equal(exZeros.outputTooLarge, true);
+  assert.equal(exZeros.tarError?.message, "GODOT_OUTPUT_TOO_LARGE");
+  assert.ok(pushes <= 6, `expected abort within 6 chunks, took ${pushes}`);
+  assert.ok(elapsedZeros < 50, `expected <50ms, got ${elapsedZeros.toFixed(2)}ms`);
+});
+
+test("Hub848 M1: tar extractor charges metadata per dir/file and enforces maxOutputEntries", (t) => {
+  const { proj } = makeWorkspace(t);
+  const makeTarHeader = (name, size, typeFlag = "0") => {
+    const hdr = Buffer.alloc(512, 0);
+    hdr.write(name, 0, Math.min(100, name.length), "utf8");
+    hdr.write("0000755\0", 100, 8, "ascii");
+    hdr.write("0001750\0", 108, 8, "ascii");
+    hdr.write("0001750\0", 116, 8, "ascii");
+    hdr.write(size.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+    hdr.write("00000000000\0", 136, 12, "ascii");
+    hdr.fill(0x20, 148, 156);
+    hdr[156] = typeFlag.charCodeAt(0);
+    hdr.write("ustar\0", 257, 6, "ascii");
+    hdr.write("00", 263, 2, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+    return hdr;
+  };
+  const eof = Buffer.alloc(1024, 0);
+
+  // 1) Many directory entries trip maxOutputBytes via 4 KiB per-entry metadata cost before creating extra dirs
+  const stageDirs = join(proj, "s-dirs");
+  mkdirSync(stageDirs);
+  const exDirs = createBoundedTarExtractor(stageDirs, 16 * 1024); // allows 4 dirs (4 * 4096 = 16384)
+  const parts = [Buffer.from("OK\n")];
+  for (let i = 0; i < 20; i++) parts.push(makeTarHeader(`d${i}/`, 0, "5"));
+  parts.push(eof);
+  exDirs.push(Buffer.concat(parts));
+  exDirs.finish();
+  assert.equal(exDirs.outputTooLarge, true);
+  assert.equal(exDirs.tarError?.message, "GODOT_OUTPUT_TOO_LARGE");
+  assert.equal(readdirSync(stageDirs).length, 4, "5th directory must not be created once metadata cap trips");
+
+  // 2) Implicit nested parent directories created by a single file path are also charged
+  const stageNested = join(proj, "s-nested");
+  mkdirSync(stageNested);
+  const exNested = createBoundedTarExtractor(stageNested, 12 * 1024); // room for 3 entries max
+  exNested.push(Buffer.concat([Buffer.from("OK\n"), makeTarHeader("a/b/c/d/file.txt", 0, "0"), eof]));
+  exNested.finish();
+  assert.equal(exNested.outputTooLarge, true);
+
+  // 3) maxOutputEntries caps entry count even when maxOutputBytes is huge
+  const stageCount = join(proj, "s-count");
+  mkdirSync(stageCount);
+  const exCount = createBoundedTarExtractor(stageCount, 1024 * 1024 * 1024, { maxOutputEntries: 5 });
+  const cParts = [Buffer.from("OK\n")];
+  for (let i = 0; i < 10; i++) cParts.push(makeTarHeader(`e${i}/`, 0, "5"));
+  cParts.push(eof);
+  exCount.push(Buffer.concat(cParts));
+  exCount.finish();
+  assert.equal(exCount.outputTooLarge, true);
+  assert.equal(readdirSync(stageCount).length, 5, "only 5 directories may be created under maxOutputEntries=5");
+});
+
+test("Hub848 M2: sandbox root, /opt/godot, and /dev are read-only and /dev/shm is size-bounded while /work and /tmp stay writable", async (t) => {
+  const { proj, binDir, tplRoot } = makeWorkspace(t);
+  writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
+  writeTemplates(tplRoot, "4.8.dev7");
+  const report = join(proj, ".vs-godot-dist", ".ro-report.json");
+  writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    if (args.includes("--export-release")) {
+      const tryWrite = (p, data) => {
+        try { fs.writeFileSync(p, data); return "ok"; }
+        catch (err) { return err.code || err.message; }
+      };
+      const shmStat = fs.statfsSync("/dev/shm");
+      const res = {
+        root: tryWrite("/x", "no"),
+        optGodot: tryWrite("/opt/godot/x", "no"),
+        dev: tryWrite("/dev/x", "no"),
+        devNull: tryWrite("/dev/null", "ok"),
+        devShmBig: tryWrite("/dev/shm/big", Buffer.alloc(256 * 1024, 0x58)),
+        devShmTotalBytes: shmStat.blocks * shmStat.bsize,
+        work: tryWrite("/work/.ok", "ok"),
+        tmp: tryWrite("/tmp/.ok", "ok"),
+      };
+      const outHtml = args[args.length - 1];
+      const outDir = path.dirname(outHtml);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, ".ro-report.json"), JSON.stringify(res));
+      fs.writeFileSync(outHtml, "<!doctype html><head></head>");
+    }
+  `);
+  await buildGodotWeb(proj, {}, {
+    engineDirs: [binDir],
+    templatesRoot: tplRoot,
+    devShmBytes: 64 * 1024,
+    tmpfsBytes: 1024 * 1024,
+  });
+  const r = JSON.parse(readFileSync(report, "utf8"));
+  assert.equal(r.root, "EROFS", "/ must be read-only");
+  assert.equal(r.optGodot, "EROFS", "/opt/godot must be read-only");
+  assert.equal(r.dev, "EROFS", "/dev must be read-only");
+  assert.equal(r.devNull, "ok", "/dev/null must remain writable");
+  assert.equal(r.devShmBig, "ENOSPC", "/dev/shm must enforce --size cap");
+  assert.ok(r.devShmTotalBytes <= 64 * 1024, `expected /dev/shm <= 64 KiB, got ${r.devShmTotalBytes}`);
+  assert.equal(r.work, "ok", "/work must stay writable");
+  assert.equal(r.tmp, "ok", "/tmp must stay writable");
+});
+
+test("Hub848 M3: tar extractor tracks STAGE:import and STAGE:export progress lines", (t) => {
+  const { proj } = makeWorkspace(t);
+  const stageDir = join(proj, "s-stage");
+  mkdirSync(stageDir);
+
+  // EOF after STAGE:export preserves stage="export" with status=null
+  const exOom = createBoundedTarExtractor(stageDir, 1024 * 1024);
+  exOom.push(Buffer.from("STAGE:import\nSTAGE:exp"));
+  assert.equal(exOom.stage, "import");
+  exOom.push(Buffer.from("ort\n"));
+  exOom.finish();
+  assert.equal(exOom.stage, "export");
+  assert.equal(exOom.status, null);
+  assert.equal(exOom.tarError, null);
+
+  // Duplicate STAGE:export is rejected as BAD_DRIVER_HEADER
+  const exDup = createBoundedTarExtractor(stageDir, 1024 * 1024);
+  exDup.push(Buffer.from("STAGE:export\nSTAGE:export\nOK\n"));
+  assert.equal(exDup.tarError?.message, "BAD_DRIVER_HEADER");
+  assert.equal(exDup.shouldAbort, true);
+
+  // Progress lines followed by OK and EOF in one chunk succeed
+  const exOk = createBoundedTarExtractor(stageDir, 1024 * 1024);
+  exOk.push(Buffer.concat([Buffer.from("STAGE:import\nSTAGE:export\nOK\n"), Buffer.alloc(1024, 0)]));
+  exOk.finish();
+  assert.equal(exOk.stage, "export");
+  assert.equal(exOk.status, "OK");
+  assert.equal(exOk.tarError, null);
+});
+
+test("Hub848 M4: canUseBwrapTmpfsSize retries transient failures and caches definitive unsupported flag", async (t) => {
+  const { outside } = makeWorkspace(t);
+  const flagFile = join(outside, "flaky.flag");
+  const flakyBwrap = join(outside, "flaky-bwrap");
+  writeFileSync(flakyBwrap, [
+    "#!/bin/sh",
+    `if [ ! -f "${flagFile}" ]; then`,
+    `  echo "ok" > "${flagFile}"`,
+    "  exit 1",
+    "fi",
+    "exit 0",
+    "",
+  ].join("\n"));
+  chmodSync(flakyBwrap, 0o755);
+
+  const first = await canUseBwrapTmpfsSize(flakyBwrap);
+  assert.equal(first, false, "transient failure returns false");
+  const second = await canUseBwrapTmpfsSize(flakyBwrap);
+  assert.equal(second, true, "transient failure must NOT be cached permanently");
+
+  const counterFile = join(outside, "unsupported.count");
+  const unsupportedBwrap = join(outside, "unsupported-bwrap");
+  writeFileSync(unsupportedBwrap, [
+    "#!/bin/sh",
+    `echo x >> "${counterFile}"`,
+    'echo "bwrap: Unknown option --size" >&2',
+    "exit 1",
+    "",
+  ].join("\n"));
+  chmodSync(unsupportedBwrap, 0o755);
+
+  assert.equal(await canUseBwrapTmpfsSize(unsupportedBwrap), false);
+  assert.equal(await canUseBwrapTmpfsSize(unsupportedBwrap), false);
+  const calls = readFileSync(counterFile, "utf8").trim().split("\n").length;
+  assert.equal(calls, 1, "definitive unsupported option error should be cached");
 });
