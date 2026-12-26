@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { formatObjectRef, parseObjectRef } from "../src/objectRef.ts";
-import { routePaletteAsk } from "../src/paletteRouting.ts";
+import { resolvePaletteDestination, routePaletteAsk } from "../src/paletteRouting.ts";
 
 test("object refs round-trip current and future kinds, splitting on the first colon", () => {
   const refs = {
@@ -42,6 +42,13 @@ test("a bound card produces one send to its lane Buddy with the card id quoted",
 test("a bound decision produces a Decision Desk reply payload", () => {
   assert.deepEqual(routePaletteAsk({ objectRef: "decision:ny-1", recipientName: "Catalog Lead" }, "Use the first draft.", recipients),
     { kind: "decision", recipientName: "Catalog Lead", answer: { id: "ny-1", choice: "reply", text: "Use the first draft." } });
+});
+
+test("idea-3765: a bound button-only decision (e.g. remote-gui launch card) refuses free-text palette replies", () => {
+  const boundLaunch = { objectRef: "decision:ny-gui-1", decisionId: "ny-gui-1", recipientName: "Builder", buttonOnly: true };
+  assert.equal(resolvePaletteDestination(boundLaunch, recipients), null);
+  assert.equal(routePaletteAsk(boundLaunch, "yes launch it", recipients), null);
+  assert.equal(routePaletteAsk(boundLaunch, "looks good", recipients), null);
 });
 
 test("lanes, plans, agents and projects resolve to their selected recipients", () => {

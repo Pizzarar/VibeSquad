@@ -131,6 +131,8 @@ export type DecisionItem = {
   /** B8: optional typed-card info (bug / pref / owner-confirm); absent = untyped, renders as before. */
   cardType?: string;
   payload?: Record<string, unknown>;
+  /** Hard security invariant (server/decisions.mjs isButtonOnlyDecision): must be answered via explicit card buttons, never chat/palette/batch-lean. */
+  buttonOnly?: boolean;
   /** C1: plain-text excerpt of the asker's defining message (max 1500 chars, \n kept). Render as plain text ONLY. */
   context?: string;
   ts: number;
@@ -271,6 +273,22 @@ export function leanStage(item: Pick<DecisionItem, "lean" | "alts">): StagedChoi
 /** True when the lean is a bare letter that no option resolves (shown as the letter, pointing to Show source). */
 export function isUnresolvedBareLean(item: Pick<DecisionItem, "lean" | "alts">): boolean {
   return /^\s*(?:option\s+)?\(?[A-Za-z]\)?[.:]?\s*$/i.test(item.lean ?? "") && resolveLeanAlt(item) < 0;
+}
+
+/**
+ * True when a yes/no decision card may have its lean auto-staged or batch-staged
+ * ("Use all leans", "Go with all N picks", or autoLeaned).
+ * Button-only security cards (e.g. remote-gui launch approvals) are NEVER eligible:
+ * batch Send must neither auto-approve nor auto-decline them.
+ */
+export function isBatchLeanEligible(
+  item: Pick<DecisionItem, "kind" | "lean" | "alts" | "action" | "buttonOnly">,
+): boolean {
+  if (item.buttonOnly) return false;
+  if (item.action) return false;
+  if (classifyDecisionRow(item) !== "yesno") return false;
+  if (!item.lean?.trim()) return false;
+  return !isUnresolvedBareLean(item);
 }
 
 /** C2b idea-1151: distinct options on a card (a lean that resolves to an option is the same choice, not another). */
@@ -3090,7 +3108,7 @@ export function BoringDecisionDesk({
   const mockTheme = useMockTheme();
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
   const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
-  const [mockStoppedOpen, setMockStoppedOpen] = useState(true);
+  const [mockStoppedOpen, setMockStoppedOpen] = useState(false);
   const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }>({ rows: [], hiddenByTeam: {}, hidden: 0, doneCount: 0 });
   const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }) => {
     setMockProposalInfo(info);
@@ -3682,7 +3700,8 @@ export function BoringDecisionDesk({
       }
       const stoppedFold = el.closest('[data-testid="decide-stopped-agents"]');
       if (stoppedFold && !stoppedFold.hasAttribute("open")) {
-        setStoppedOpen(true);
+        if (useMockLayout) setMockStoppedOpen(true);
+        else setStoppedOpen(true);
         return;
       }
       if (handledTargetSeq.current !== decideTarget.seq) {
@@ -3879,19 +3898,16 @@ export function BoringDecisionDesk({
   const stagedHere = useMemo(() => Object.fromEntries(Object.entries(staged).filter(([id]) => !locked.has(id) && !answerElsewhere(owners, surfaceToken, id))), [staged, locked, owners, surfaceToken]);
   const hiddenStaged = useMemo(() => summarizeHiddenStaged(store.items, visibleIds, stagedHere, pills.all), [store.items, visibleIds, stagedHere, pills.all]);
   const hiddenStagedLabel = useMemo(() => formatHiddenStagedLabel(hiddenStaged), [hiddenStaged]);
-  // L3 idea-1161: only sendable leans are batch-staged; bare letters no option defines are skipped (card button still works by hand).
+  // L3 idea-1161 + idea-3758: only sendable leans on non-buttonOnly cards are batch-staged; bare letters and button-only approvals are skipped.
   const unstagedLeanIds = useMemo(
-    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
+    () => ownedFeed.filter((i) => isBatchLeanEligible(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
-  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions or actions).
+  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, button-only approvals, or actions).
   const goWithAllLeanIds = useMemo(
     () => ownedFeed.filter((i) =>
-      classifyDecisionRow(i) === "yesno"
-      && Boolean(i.lean?.trim())
-      && !isUnresolvedBareLean(i)
+      isBatchLeanEligible(i)
       && !i.older
-      && !i.action
       && !staged[i.id]
       && !locked.has(i.id),
     ).map((i) => i.id),
@@ -3907,7 +3923,7 @@ export function BoringDecisionDesk({
   const autoLeaned = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (DECISION_LEANS_OPT_IN) return;
-    const fresh = feedItems.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !autoLeaned.current.has(i.id));
+    const fresh = feedItems.filter((i) => isBatchLeanEligible(i) && !autoLeaned.current.has(i.id));
     if (fresh.length === 0) return;
     for (const i of fresh) autoLeaned.current.add(i.id);
     setStaged((cur) => {
@@ -4577,7 +4593,7 @@ export function BoringDecisionDesk({
 
               {canAnswer && hasOptions && (
                 <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
-                  {item.lean?.trim() && leanAlt < 0 && (
+                  {!item.buttonOnly && item.lean?.trim() && leanAlt < 0 && (
                     <button
                       type="button"
                       className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
@@ -4594,7 +4610,7 @@ export function BoringDecisionDesk({
                   {(item.alts ?? []).map((alt, idx) => {
                     if (!alt.trim()) return null;
                     const key = `alt:${idx}` as const;
-                    const isLean = idx === leanAlt;
+                    const isLean = !item.buttonOnly && idx === leanAlt;
                     const on = sel?.choice === key || (isLean && sel?.choice === "lean"); // a stale {lean} on a resolved lean is this option
                     return (
                       <button
@@ -4611,6 +4627,18 @@ export function BoringDecisionDesk({
                       </button>
                     );
                   })}
+                  {item.buttonOnly && item.lean?.trim() && leanAlt < 0 && (
+                    <button
+                      type="button"
+                      className={`boring-decision-choice${leanStaged ? " selected staged" : ""}`}
+                      data-testid={`boring-decision-lean-${item.id}`}
+                      aria-pressed={leanStaged}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "lean" })}
+                    >
+                      <span>{item.lean}</span>
+                    </button>
+                  )}
                   {rowType === "yesno" && (
                     <button
                       type="button"
@@ -4626,7 +4654,8 @@ export function BoringDecisionDesk({
                 </div>
               )}
 
-              {canAnswer && <div className="boring-decision-answer-row">
+              {canAnswer && (!item.buttonOnly || rowType !== "yesno") && <div className="boring-decision-answer-row">
+                {!item.buttonOnly && (
                 <input
                   type="text"
                   className="boring-decision-input"
@@ -4637,6 +4666,7 @@ export function BoringDecisionDesk({
                   value={replyValue}
                   onChange={(e) => setReplyText(item.id, e.target.value)}
                 />
+                )}
                 {rowType !== "yesno" && (
                   <button
                     type="button"
@@ -5041,7 +5071,7 @@ export function BoringDecisionDesk({
               </>
             ) : (
               <>
-                {canAnswer && hasLean && !bareUnresolved && (
+                {canAnswer && hasLean && !bareUnresolved && !item.buttonOnly && (
                   <div className={`bdd-mock-lean-box${leanStaged || otherPickStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
@@ -5079,10 +5109,12 @@ export function BoringDecisionDesk({
                     </button>
                   </div>
                 )}
-                {canAnswer && !hasLean && hasOptions && <p className="bdd-mock-hint">The agent did not recommend an option. Tap one to answer.</p>}
-                {canAnswer && (nonLeanAlts.length > 0 || (otherPickStaged && hasLean && !bareUnresolved)) && (
+                {canAnswer && (!hasLean || item.buttonOnly) && hasOptions && (
+                  <p className="bdd-mock-hint">{item.buttonOnly ? "Pick an option directly on this card." : "The agent did not recommend an option. Tap one to answer."}</p>
+                )}
+                {canAnswer && (nonLeanAlts.length > 0 || (otherPickStaged && hasLean && !bareUnresolved && !item.buttonOnly) || (item.buttonOnly && hasLean && !bareUnresolved)) && (
                   <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${item.ask}`}>
-                    {otherPickStaged && hasLean && !bareUnresolved && (
+                    {otherPickStaged && hasLean && !bareUnresolved && !item.buttonOnly && (
                       <button
                         type="button"
                         className="bdd-mock-alt-btn"
@@ -5114,9 +5146,22 @@ export function BoringDecisionDesk({
                         </button>
                       );
                     })}
+                    {item.buttonOnly && hasLean && !bareUnresolved && (
+                      <button
+                        type="button"
+                        className={`bdd-mock-alt-btn${leanStaged ? " is-staged" : ""}`}
+                        data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                        aria-pressed={leanStaged}
+                        disabled={busy(item.id)}
+                        onClick={() => answerNow(item, leanChoice)}
+                      >
+                        <span className="bdd-mock-alt-name">{leanStaged ? "✓ " : ""}<AskText text={leanText.label} /></span>
+                        {leanText.detail && <span className="bdd-mock-q-sub"><AskText text={leanText.detail} /></span>}
+                      </button>
+                    )}
                   </div>
                 )}
-                {canAnswer && (
+                {canAnswer && !item.buttonOnly && (
                   <div className="bdd-mock-reply-row">
                     <input
                       type="text"
