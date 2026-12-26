@@ -64,10 +64,11 @@ test("middleware gates /__vibesquad/darkroom/usage with the same owner auth as n
   const body = await owned.json();
   assert.equal(body.ok, true);
   assert.equal(body.state, "used");
+  assert.equal(body.inGame, "yes");
   assert.equal(body.unused, false);
   assert.equal(body.truncated, false);
   assert.equal(body.incomplete, false);
-  assert.deepEqual(body.usedBy.map((u) => [u.file, u.line, u.matchKind]), [["src/App.tsx", 1, "import"]]);
+  assert.deepEqual(body.usedBy.map((u) => [u.file, u.line, u.matchKind, u.kind]), [["src/App.tsx", 1, "import", "game"]]);
 
   const post = await req(url, { method: "POST", headers: ownerHeaders() });
   assert.equal(post.status, 405);
@@ -507,12 +508,161 @@ test("sha256sum binary-mode '*' prefix is treated as a delimiter without matchin
     const res = await scanDarkroomUsage(cwd, "tools/visual_goldens/60_title_1920x1080.png", { rg: engineMode.rg });
     assert.equal(res.ok, true);
     assert.equal(res.state, "used");
+    assert.equal(res.inGame, "no");
     assert.equal(res.unused, false);
     assert.deepEqual(
-      res.usedBy.map((u) => [u.file, u.line, u.matchKind]),
-      [["tools/visual_goldens/SHA256SUMS", 1, "path"]],
+      res.usedBy.map((u) => [u.file, u.line, u.matchKind, u.kind]),
+      [["tools/visual_goldens/SHA256SUMS", 1, "path", "listed"]],
     );
   }
+});
+
+test("inGame classification across both search engines: catalogue, scene, read/unread data, test/tool scripts, folder loads, unknown ext, incomplete", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Catalogue-only picture -> inGame: no, state: used, unused: false, kind: listed
+    const cwdCat = mkdtempSync(join(temp, `ig-cat-${engineMode.label}-`));
+    put(join(cwdCat, "art", "concept", "sheet.png"));
+    put(join(cwdCat, "art", "concept", "sheet.png.uid"), 'uid://abc123 "art/concept/sheet.png"\n');
+    put(join(cwdCat, "docs", "CATALOG.md"), "Preview: art/concept/sheet.png\n");
+    put(join(cwdCat, "README.md"), "- art/concept/sheet.png\n");
+    put(join(cwdCat, "tools", "prep.py"), 'SRC = "art/concept/sheet.png"\n');
+    put(join(cwdCat, "tools", "check.gd"), 'const P = "art/concept/sheet.png"\n');
+    put(join(cwdCat, "tests", "test_ui.gd"), 'const P = "art/concept/sheet.png"\n');
+    put(join(cwdCat, "scripts", "player_test.gd"), 'const P = "art/concept/sheet.png"\n');
+    put(join(cwdCat, "src", "widget.test.ts"), 'import s from "../art/concept/sheet.png";\n');
+    put(join(cwdCat, "SHA256SUMS"), "0".repeat(64) + " *art/concept/sheet.png\n");
+    const rCat = await scanDarkroomUsage(cwdCat, "art/concept/sheet.png", { rg: engineMode.rg });
+    assert.equal(rCat.ok, true);
+    assert.equal(rCat.state, "used", engineMode.label);
+    assert.equal(rCat.unused, false, engineMode.label);
+    assert.equal(rCat.inGame, "no", engineMode.label);
+    assert.ok(rCat.usedBy.length >= 8, engineMode.label);
+    assert.ok(rCat.usedBy.every((u) => u.kind === "listed"), `${engineMode.label}: ${JSON.stringify(rCat.usedBy)}`);
+
+    // 2. Scene use -> inGame: yes, kind: game (alongside listed docs)
+    const cwdScene = mkdtempSync(join(temp, `ig-scene-${engineMode.label}-`));
+    put(join(cwdScene, "project.godot"), "[application]\n");
+    put(join(cwdScene, "art", "hero.png"));
+    put(join(cwdScene, "docs", "ART.md"), "Hero: res://art/hero.png\n");
+    put(join(cwdScene, "scenes", "main.tscn"), '[ext_resource type="Texture2D" path="res://art/hero.png" id="1"]\n');
+    const rScene = await scanDarkroomUsage(cwdScene, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rScene.ok, true);
+    assert.equal(rScene.state, "used", engineMode.label);
+    assert.equal(rScene.inGame, "yes", engineMode.label);
+    assert.deepEqual(
+      rScene.usedBy.map((u) => [u.file, u.kind]),
+      [
+        ["docs/ART.md", "listed"],
+        ["scenes/main.tscn", "game"],
+      ],
+    );
+
+    // 3. Data file read by game script -> inGame: yes, data entry kind: game
+    const cwdDataRead = mkdtempSync(join(temp, `ig-dataread-${engineMode.label}-`));
+    put(join(cwdDataRead, "project.godot"), "[application]\n");
+    put(join(cwdDataRead, "art", "item.png"));
+    put(join(cwdDataRead, "data", "items.json"), '{"icon":"res://art/item.png"}\n');
+    put(join(cwdDataRead, "scripts", "loader.gd"), 'const PATH = "res://data/items.json"\n');
+    const rDataRead = await scanDarkroomUsage(cwdDataRead, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rDataRead.ok, true);
+    assert.equal(rDataRead.state, "used", engineMode.label);
+    assert.equal(rDataRead.inGame, "yes", engineMode.label);
+    assert.deepEqual(rDataRead.usedBy.map((u) => [u.file, u.kind]), [["data/items.json", "game"]]);
+
+    // 4. Data file nobody reads (or only test/tool reads, or similar filename) -> inGame: no, kind: listed
+    const cwdDataUnread = mkdtempSync(join(temp, `ig-dataunread-${engineMode.label}-`));
+    put(join(cwdDataUnread, "project.godot"), "[application]\n");
+    put(join(cwdDataUnread, "art", "item.png"));
+    put(join(cwdDataUnread, "data", "items.json"), '{"icon":"res://art/item.png"}\n');
+    put(join(cwdDataUnread, "config", "export.cfg"), 'icon="res://art/item.png"\n');
+    put(join(cwdDataUnread, "meta", "table.csv"), "icon,res://art/item.png\n");
+    put(join(cwdDataUnread, "meta", "list.yaml"), "icon: res://art/item.png\n");
+    put(join(cwdDataUnread, "tools", "check.gd"), 'var p = "res://data/items.json"\n');
+    put(join(cwdDataUnread, "scripts", "other.gd"), 'var p = "res://data/extra_items.json"\n');
+    const rDataUnread = await scanDarkroomUsage(cwdDataUnread, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rDataUnread.ok, true);
+    assert.equal(rDataUnread.state, "used", engineMode.label);
+    assert.equal(rDataUnread.unused, false, engineMode.label);
+    assert.equal(rDataUnread.inGame, "no", engineMode.label);
+    assert.ok(rDataUnread.usedBy.every((u) => u.kind === "listed"), `${engineMode.label}: ${JSON.stringify(rDataUnread.usedBy)}`);
+
+    // 5. Script that builds the path or loads the folder -> not "no" (unsure)
+    const cwdFolder = mkdtempSync(join(temp, `ig-folder-${engineMode.label}-`));
+    put(join(cwdFolder, "project.godot"), "[application]\n");
+    put(join(cwdFolder, "art", "fx", "spark.png"));
+    put(join(cwdFolder, "scripts", "fx.gd"), 'var dir = "res://art/fx/" + id + ".png"\n');
+    const rFolder = await scanDarkroomUsage(cwdFolder, "art/fx/spark.png", { rg: engineMode.rg });
+    assert.equal(rFolder.ok, true);
+    assert.equal(rFolder.state, "maybe", engineMode.label);
+    assert.equal(rFolder.unused, false, engineMode.label);
+    assert.equal(rFolder.inGame, "unsure", engineMode.label);
+
+    // 5b. Folder mentioned only in docs/tools -> inGame: no, state: maybe, unused: false
+    const cwdFolderDoc = mkdtempSync(join(temp, `ig-folderdoc-${engineMode.label}-`));
+    put(join(cwdFolderDoc, "art", "drafts", "sketch.png"));
+    put(join(cwdFolderDoc, "docs", "NOTES.md"), "Drafts live in art/drafts/\n");
+    put(join(cwdFolderDoc, "tools", "pack.py"), 'DIR = "art/drafts/"\n');
+    const rFolderDoc = await scanDarkroomUsage(cwdFolderDoc, "art/drafts/sketch.png", { rg: engineMode.rg });
+    assert.equal(rFolderDoc.ok, true);
+    assert.equal(rFolderDoc.state, "maybe", engineMode.label);
+    assert.equal(rFolderDoc.unused, false, engineMode.label);
+    assert.equal(rFolderDoc.inGame, "no", engineMode.label);
+
+    // 6. Unknown extension -> cautious kind: game, inGame: yes
+    const cwdUnknown = mkdtempSync(join(temp, `ig-unk-${engineMode.label}-`));
+    put(join(cwdUnknown, "art", "prop.png"));
+    put(join(cwdUnknown, "assets", "prop.customfmt"), 'tex = "art/prop.png"\n');
+    const rUnknown = await scanDarkroomUsage(cwdUnknown, "art/prop.png", { rg: engineMode.rg });
+    assert.equal(rUnknown.ok, true);
+    assert.equal(rUnknown.inGame, "yes", engineMode.label);
+    assert.deepEqual(rUnknown.usedBy.map((u) => [u.file, u.kind]), [["assets/prop.customfmt", "game"]]);
+
+    // 7. Incomplete scan -> NEVER "no"
+    const cwdInc = mkdtempSync(join(temp, `ig-inc-${engineMode.label}-`));
+    put(join(cwdInc, "art", "icon.png"));
+    put(join(cwdInc, "other", "icon.png"));
+    put(join(cwdInc, "src", "other", "a.ts"), 'import x from "../../other/icon.png";\nimport y from "../../other/icon.png";\n');
+    const rInc = await scanDarkroomUsage(cwdInc, "art/icon.png", { rg: engineMode.rg, max: 1 });
+    assert.equal(rInc.ok, true);
+    assert.equal(rInc.state, "incomplete", engineMode.label);
+    assert.equal(rInc.unused, false, engineMode.label);
+    assert.notEqual(rInc.inGame, "no", engineMode.label);
+    assert.equal(rInc.inGame, "unsure", engineMode.label);
+  }
+});
+
+test("data-file lookup cut short treats entry as kind:game and inGame:unsure (never no)", async () => {
+  const cwd = mkdtempSync(join(temp, "ig-data-cutshort-"));
+  put(join(cwd, "art", "icon.png"));
+  put(join(cwd, "data", "items.json"), '{"icon":"art/icon.png"}\n');
+
+  // Fake rg that succeeds for the asset scan (matching data/items.json) and exits 2 for the data-file lookup.
+  const fakeRg = makeFakeRg(
+    "fake-rg-data-fail",
+    [
+      'const idx = process.argv.indexOf("-e");',
+      'const lit = idx >= 0 ? process.argv[idx + 1] : "";',
+      'if (lit === "items.json") process.exit(2);',
+      'if (lit === "icon.png") {',
+      '  console.log(JSON.stringify({ type: "match", data: { path: { text: "data/items.json" }, line_number: 1, lines: { text: "{\\"icon\\":\\"art/icon.png\\"}\\n" }, submatches: [{ start: 9 }] } }));',
+      '  process.exit(0);',
+      '}',
+      'process.exit(1);',
+    ].join("\n"),
+  );
+
+  const res = await scanDarkroomUsage(cwd, "art/icon.png", { rg: fakeRg });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, "used");
+  assert.equal(res.unused, false);
+  assert.equal(res.incomplete, true);
+  assert.equal(res.inGame, "unsure");
+  assert.deepEqual(res.usedBy.map((u) => [u.file, u.kind]), [["data/items.json", "game"]]);
+  assert.ok(res.incompleteReasons.includes("search-error"));
 });
 
 test("refuses path traversal, outside-project paths, .git, symlink escapes, and invalid params", async (t) => {

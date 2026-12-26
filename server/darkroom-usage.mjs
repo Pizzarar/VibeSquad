@@ -28,6 +28,49 @@ const CSS_EXTS = new Set([".css", ".scss", ".sass", ".less"]);
 const HTML_EXTS = new Set([".html", ".htm", ".xml", ".svg"]);
 const GODOT_EXTS = new Set([".tscn", ".tres", ".gd", ".cs", ".godot", ".cfg", ".gdshader", ".shader"]);
 
+// Game runtime file classification (general, project-agnostic).
+const GAME_SCRIPT_EXTS = new Set([
+  ".gd", ".cs",
+  ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
+]);
+const GAME_EXTS = new Set([
+  ".tscn", ".scn", ".tres", ".res", ".gd", ".cs", ".gdshader", ".shader", ".gdextension",
+  ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
+  ".css", ".scss", ".sass", ".less",
+  ".html", ".htm", ".svg",
+]);
+const DATA_EXTS = new Set([
+  ".json", ".jsonl", ".jsonc", ".json5",
+  ".csv", ".tsv",
+  ".cfg", ".ini", ".conf", ".toml",
+  ".yaml", ".yml",
+  ".xml", ".properties", ".plist",
+]);
+const TOOL_SCRIPT_EXTS = new Set([".py", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd"]);
+const LISTED_EXTS = new Set([
+  ".md", ".markdown", ".mdx", ".rst", ".adoc",
+  ".txt", ".log",
+  ".sum", ".sums", ".sha256", ".sha512", ".sha1", ".md5",
+  ".import", ".uid",
+  ".lock", ".patch", ".diff",
+  ".gdignore", ".gitignore", ".gitattributes", ".editorconfig",
+  ".code-workspace", ".blend", ".gpl",
+]);
+const TEST_OR_TOOL_ROOT_DIRS = new Set([
+  "test", "tests", "__tests__", "spec", "specs", "e2e",
+  "tools", "tool", "benchmarks", "benches",
+]);
+const TEST_OR_TOOL_ANY_DIRS = new Set([
+  "tests", "__tests__", "e2e", "fixtures", "benchmarks", "benches",
+]);
+const TEST_SCRIPT_NAME_RE = /(?:^test_[^/]+\.[^.]+$|\.(?:test|spec|e2e)\.[^.]+$|_(?:test|tests|spec|specs)\.[^.]+$)/i;
+const CHECKSUM_NAME_RE = /^(?:sha(?:1|256|512)?sums?|md5sums?|checksums?)(?:\..+)?$/i;
+const LISTED_BASENAMES = new Set([
+  "readme", "license", "licence", "notice", "notices",
+  "changelog", "contributing", "authors", "credits",
+  "third_party_notices", "makefile", "dockerfile", "codeowners",
+]);
+
 const normPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
 const insideDir = (child, root) => {
   const c = normPath(child);
@@ -261,6 +304,7 @@ async function runLiteralSearch(cwd, literal, {
   maxStdoutBuf = MAX_STDOUT_BUF,
   maxStdoutBytes = MAX_STDOUT_BYTES,
   filter,
+  stopAfterMatch = false,
 }) {
   const engine = rg ? "rg" : "git";
   if (!literal || signal?.aborted) {
@@ -366,6 +410,11 @@ async function runLiteralSearch(cwd, literal, {
           return;
         }
         matches.push(m);
+        if (stopAfterMatch && matches.length >= max) {
+          buf = "";
+          stop();
+          return;
+        }
       }
       if (buf.length > maxStdoutBuf || buf.length > maxLineChars) {
         addIncomplete(buf.length > maxLineChars ? "line-too-long" : "overflow");
@@ -405,6 +454,61 @@ async function runLiteralSearch(cwd, literal, {
 
 const isBoundaryAfter = (ch) =>
   ch === undefined || /[\s"'`)\]}?,;>]/u.test(ch);
+
+const isBoundaryBeforeFileName = (ch) =>
+  ch === undefined || /[\s"'`()[\]{},;=<>:/\\+$%]/u.test(ch);
+
+function hasBoundedFileName(text, fileName) {
+  let pos = 0;
+  while (pos <= text.length - fileName.length) {
+    const idx = text.indexOf(fileName, pos);
+    if (idx < 0) return false;
+    if (isBoundaryBeforeFileName(text[idx - 1]) && isBoundaryAfter(text[idx + fileName.length])) {
+      return true;
+    }
+    pos = idx + fileName.length;
+  }
+  return false;
+}
+
+function isTestOrToolPath(relPath, ext) {
+  const segs = slash(relPath).toLowerCase().split("/").filter(Boolean);
+  if (!segs.length) return false;
+  const dirs = segs.slice(0, -1);
+  if (dirs.length > 0 && TEST_OR_TOOL_ROOT_DIRS.has(dirs[0])) return true;
+  if (dirs.some((d) => TEST_OR_TOOL_ANY_DIRS.has(d))) return true;
+  const base = segs[segs.length - 1];
+  if (GAME_SCRIPT_EXTS.has(ext) && TEST_SCRIPT_NAME_RE.test(base)) return true;
+  return false;
+}
+
+/**
+ * Classify a repo-relative file as:
+ * - "game": runtime scene, script, resource, shader, project settings, or unknown type (cautious default)
+ * - "data": data/config file (.json, .csv, .cfg, .yaml, etc.) — "game" only if game code mentions it
+ * - "listed": docs, checksum lists, catalogues, sidecars, tool scripts, or clearly test/tool code
+ */
+export function classifyFileRole(relPath) {
+  if (typeof relPath !== "string" || !relPath) return "game";
+  const normalized = slash(relPath);
+  const base = posix.basename(normalized).toLowerCase();
+  const ext = posix.extname(base);
+
+  if (base === "project.godot") {
+    return isTestOrToolPath(normalized, ext) ? "listed" : "game";
+  }
+  if (LISTED_EXTS.has(ext) || TOOL_SCRIPT_EXTS.has(ext) || CHECKSUM_NAME_RE.test(base) || LISTED_BASENAMES.has(base)) {
+    return "listed";
+  }
+  if (DATA_EXTS.has(ext)) {
+    return isTestOrToolPath(normalized, ext) ? "listed" : "data";
+  }
+  if (GAME_EXTS.has(ext)) {
+    return isTestOrToolPath(normalized, ext) ? "listed" : "game";
+  }
+  // Unsure means game (cautious default).
+  return "game";
+}
 
 function isSkippedMatchFile(file, relPath) {
   if (!file || file === relPath || file === `${relPath}.import`) return true;
@@ -690,6 +794,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
   const byKey = new Map();
   const possibleByKey = new Map();
   const fileSafetyCache = new Map();
+  const dataLookupCache = new Map();
   const incompleteReasonsSet = new Set();
   let truncated = false;
   let incomplete = false;
@@ -829,6 +934,97 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     markIncomplete("cap");
   }
 
+  // One-step lookup: a data file counts as "game" only when game code mentions it by path or name.
+  // Cached per scan; if the lookup is cut short, treat the entry as "game" (cautious side).
+  const isDataFileReferencedByGame = async (dataFile) => {
+    if (dataLookupCache.has(dataFile)) return dataLookupCache.get(dataFile);
+    if (signal?.aborted) {
+      markIncomplete("aborted");
+      const res = { kind: "game", confirmed: false, incomplete: true };
+      dataLookupCache.set(dataFile, res);
+      return res;
+    }
+    const left = remaining();
+    if (left <= 0) {
+      markIncomplete("timeout");
+      const res = { kind: "game", confirmed: false, incomplete: true };
+      dataLookupCache.set(dataFile, res);
+      return res;
+    }
+    const dataBase = posix.basename(dataFile);
+    const r = await runLiteralSearch(realCwd, dataBase, {
+      signal,
+      timeoutMs: left,
+      max: 1,
+      rg,
+      inGit,
+      maxLineChars,
+      maxStdoutBuf,
+      maxStdoutBytes,
+      stopAfterMatch: true,
+      filter: (m) =>
+        m.file !== dataFile &&
+        !isSkippedMatchFile(m.file, dataFile) &&
+        classifyFileRole(m.file) === "game" &&
+        hasBoundedFileName(m.text, dataBase),
+    });
+    if (r.matches.length > 0) {
+      const res = { kind: "game", confirmed: true, incomplete: false };
+      dataLookupCache.set(dataFile, res);
+      return res;
+    }
+    if (r.incomplete || r.truncated) {
+      absorbSearchMeta(r);
+      const res = { kind: "game", confirmed: false, incomplete: true };
+      dataLookupCache.set(dataFile, res);
+      return res;
+    }
+    const res = { kind: "listed", confirmed: true, incomplete: false };
+    dataLookupCache.set(dataFile, res);
+    return res;
+  };
+
+  let hasConfirmedGameUse = false;
+  let hasUnconfirmedGameUse = false;
+  for (const entry of usedBy) {
+    const role = classifyFileRole(entry.file);
+    if (role === "game") {
+      entry.kind = "game";
+      hasConfirmedGameUse = true;
+    } else if (role === "listed") {
+      entry.kind = "listed";
+    } else {
+      const lookup = await isDataFileReferencedByGame(entry.file);
+      entry.kind = lookup.kind;
+      if (lookup.kind === "game") {
+        if (lookup.confirmed) hasConfirmedGameUse = true;
+        else hasUnconfirmedGameUse = true;
+      }
+    }
+  }
+
+  let hasGameMaybe = false;
+  if (!hasConfirmedGameUse && !hasUnconfirmedGameUse && !incomplete) {
+    const possibleDataFiles = [];
+    for (const entry of possibleUses) {
+      const role = classifyFileRole(entry.file);
+      if (role === "game") {
+        hasGameMaybe = true;
+        break;
+      }
+      if (role === "data") possibleDataFiles.push(entry.file);
+    }
+    if (!hasGameMaybe) {
+      for (const dataFile of possibleDataFiles) {
+        const lookup = await isDataFileReferencedByGame(dataFile);
+        if (lookup.kind === "game") {
+          hasGameMaybe = true;
+          break;
+        }
+      }
+    }
+  }
+
   // L3: Re-check target picture just before returning unused: true.
   if (onBeforeFinalCheck) {
     await onBeforeFinalCheck({ absPath, relPath, realCwd });
@@ -846,12 +1042,18 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         ? "maybe"
         : "none-found";
   const unused = !incomplete && usedBy.length === 0 && possibleUses.length === 0;
+  const inGame = hasConfirmedGameUse
+    ? "yes"
+    : (incomplete || hasUnconfirmedGameUse || hasGameMaybe)
+      ? "unsure"
+      : "no";
 
   return {
     ok: true,
     path: relPath,
     uid: uid ?? null,
     state,
+    inGame,
     usedBy,
     possibleUses,
     unused,
