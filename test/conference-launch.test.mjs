@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatUnavailableSeat, parseConferenceLaunch, resolveConferenceSeats } from "../src/conferenceLaunch.ts";
+import {
+  canSendConferenceReply,
+  checkConferenceRoomSquad,
+  conferenceCardStatusLine,
+  conferenceOutcomePreview,
+  formatUnavailableSeat,
+  isSafeRoomId,
+  parseConferenceLaunch,
+  resolveConferenceSeats,
+  shouldPollConferenceCard,
+} from "../src/conferenceLaunch.ts";
 
 test("launch fence preserves seat order, repeated docs and literal pitch lines", () => {
   const raw = [
@@ -161,4 +171,119 @@ test("idea-3075: unavailable seat formatting includes live reason (e.g. capped) 
   assert.equal(formatUnavailableSeat("Grok", seats), "Grok (capped)");
   assert.equal(formatUnavailableSeat("grok-sub/grok-4.7", seats), "grok-sub/grok-4.7 (capped)");
   assert.equal(formatUnavailableSeat("Carbon", seats), "Carbon");
+});
+
+test("second-pass: optional room: field parses cleanly without changing fences that omit it", () => {
+  const withRoom = [
+    "```vs:conference",
+    "title: Second pass",
+    "room: room-abc_123",
+    "pitch: |",
+    "  Follow up on the tradeoff.",
+    "  room: still literal inside pitch",
+    "```",
+  ].join("\n");
+  assert.deepEqual(parseConferenceLaunch(withRoom), {
+    title: "Second pass",
+    seats: [],
+    docs: [],
+    room: "room-abc_123",
+    pitch: "Follow up on the tradeoff.\nroom: still literal inside pitch",
+  });
+
+  // Room-only fence is valid (points at an existing room).
+  assert.deepEqual(parseConferenceLaunch("room: room-only"), {
+    title: "Conference",
+    seats: [],
+    docs: [],
+    room: "room-only",
+  });
+
+  // Without room:, the parsed object has no room property.
+  const withoutRoom = parseConferenceLaunch("title: Fresh\nseats: Fable");
+  assert.equal(Object.hasOwn(withoutRoom, "room"), false);
+
+  // Invalid room ids are preserved so the card rejects them plainly instead of launching a new room.
+  const badRoom = parseConferenceLaunch("room: ../other\npitch: hi");
+  assert.equal(badRoom.room, "../other");
+  assert.equal(isSafeRoomId(badRoom.room), false);
+  assert.equal(isSafeRoomId("room-abc_123"), true);
+  assert.equal(isSafeRoomId(""), false);
+
+  // Unindented prose keeps "room:" literal in the pitch body.
+  const prose = parseConferenceLaunch("title: T\npitch: |\nFirst line\nroom: not-a-room");
+  assert.equal(Object.hasOwn(prose, "room"), false);
+  assert.equal(prose.pitch, "First line\nroom: not-a-room");
+});
+
+test("second-pass: squad guard rejects rooms outside this squad", () => {
+  assert.equal(checkConferenceRoomSquad({ squad: "alpha" }, "alpha", true), null);
+  assert.match(checkConferenceRoomSquad({ squad: "beta" }, "alpha", true), /not in this squad/i);
+  assert.match(checkConferenceRoomSquad({}, "alpha", true), /not in this squad/i);
+  assert.match(checkConferenceRoomSquad(null, "alpha", true), /not found/i);
+  assert.equal(checkConferenceRoomSquad({}, "alpha", false), null);
+  assert.match(checkConferenceRoomSquad({ squad: "beta" }, "alpha", false), /not in this squad/i);
+});
+
+test("second-pass: status line, outcome preview, send gating, and poll gating", () => {
+  assert.equal(conferenceCardStatusLine({ rounds: [] }), "Ready · no rounds yet");
+  assert.equal(
+    conferenceCardStatusLine({ lineup: [{}, {}, {}], rounds: [{ status: "running", replies: [{ status: "ok" }] }] }),
+    "Round 1 · Running (1/3 answered)",
+  );
+  assert.equal(
+    conferenceCardStatusLine({ lineup: [{}, {}], relayActive: false, rounds: [{ status: "running", replies: [] }] }),
+    "Round 1 · Interrupted by restart",
+  );
+  assert.equal(
+    conferenceCardStatusLine({ rounds: [{ status: "done", replies: [{ status: "ok" }, { status: "error" }] }] }),
+    "Round 1 · Complete, 1 gave no answer",
+  );
+  assert.equal(
+    conferenceCardStatusLine({ rounds: [{ status: "stopped", replies: [{ status: "ok" }] }] }),
+    "Round 1 · Stopped (1 answered)",
+  );
+  assert.equal(
+    conferenceCardStatusLine({ rounds: [{ status: "interrupted", replies: [] }] }),
+    "Round 1 · Interrupted by restart",
+  );
+
+  // Outcome preview.
+  assert.equal(conferenceOutcomePreview({ slate: "Old", rounds: [{ status: "running", replies: [] }] }), "");
+  assert.equal(
+    conferenceOutcomePreview({ slate: "## Summary\n- **Pick A** over `B`", rounds: [{ status: "done", replies: [] }] }),
+    "Summary Pick A over B",
+  );
+  assert.equal(
+    conferenceOutcomePreview({ slate: "word ".repeat(80), rounds: [{ status: "done", replies: [] }] }, 30).endsWith("…"),
+    true,
+  );
+  assert.equal(
+    conferenceOutcomePreview({ slate: "", rounds: [{ status: "stopped", replies: [{ status: "ok", text: "partial" }] }] }),
+    "Stopped early · 1 answered.",
+  );
+  assert.equal(
+    conferenceOutcomePreview({ slate: "", slateFlagged: true, rounds: [{ status: "done", replies: [{ status: "error" }] }] }),
+    "No outcome written yet.",
+  );
+  assert.equal(
+    conferenceOutcomePreview({ slate: "", rounds: [{ status: "done", replies: [{ status: "ok", text: "Fallback answer." }] }] }),
+    "Fallback answer.",
+  );
+
+  // Send button gating.
+  assert.equal(canSendConferenceReply("running", "draft next pass", false), false);
+  assert.equal(canSendConferenceReply("done", "   ", false), false);
+  assert.equal(canSendConferenceReply("done", "next", true), false);
+  assert.equal(canSendConferenceReply("done", "next", false), true);
+  assert.equal(canSendConferenceReply("stopped", "retry", false), true);
+  assert.equal(canSendConferenceReply(undefined, "first", false), true);
+
+  // Poll gating.
+  assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: true, rejected: false }), true);
+  assert.equal(shouldPollConferenceCard({ status: "running", visible: false, tabVisible: true, rejected: false }), false);
+  assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: false, rejected: false }), false);
+  assert.equal(shouldPollConferenceCard({ status: "running", visible: true, tabVisible: true, rejected: true }), false);
+  assert.equal(shouldPollConferenceCard({ status: "done", visible: true, tabVisible: true, rejected: false }), false);
+  assert.equal(shouldPollConferenceCard({ status: undefined, visible: true, tabVisible: true, rejected: false }), false);
 });

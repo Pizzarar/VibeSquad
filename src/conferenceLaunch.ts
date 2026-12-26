@@ -2,6 +2,7 @@ export type ConferenceLaunchSpec = {
   title: string;
   seats: string[];
   docs: string[];
+  room?: string;
   pitch?: string;
 };
 
@@ -12,7 +13,7 @@ function pitchText(lines: string[]): string {
   return lines.map(line => line.slice(indent)).join("\n").trim();
 }
 
-const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch)\s*:(.*)$/i;
+const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch|room)\s*:(.*)$/i;
 
 /** Parse one timeline code token (body, or a complete vs:conference fence). */
 export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | null {
@@ -24,6 +25,7 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   let title = "";
   const seats: string[] = [];
   const docs: string[] = [];
+  let room = "";
   let pitch = "";
   let pitchFirst = "";
   let pitchLines: string[] = [];
@@ -56,6 +58,7 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
       const value = field[3].trim();
       inDocs = key === "docs" || key === "doc" || key === "context";
       if (key === "title") title = value.slice(0, 128).trimEnd();
+      else if (key === "room") room = value.slice(0, 128).trim();
       else if (key === "seats" || key === "lineup") {
         for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
       } else if (inDocs) {
@@ -76,8 +79,8 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
     }
   }
   flushPitch();
-  if (!title && !seats.length && !docs.length && !pitch) return null;
-  return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
+  if (!title && !seats.length && !docs.length && !pitch && !room) return null;
+  return { title: title || "Conference", seats, docs, ...(room ? { room } : {}), ...(pitch ? { pitch } : {}) };
 }
 
 /** The seat a requested name means: its label, its model id, or the last part of a model id like "grok-sub/grok-4.7". */
@@ -114,4 +117,127 @@ export function formatUnavailableSeat<T extends { label: string; model: string; 
   const seat = findNamedSeat(name, seats);
   const reason = seat?.reason?.trim();
   return reason ? `${name} (${reason})` : name;
+}
+
+const SAFE_ROOM_ID = /^[\w-]+$/;
+
+/** Room IDs accepted by /__vibesquad/conference/rooms/:id. */
+export function isSafeRoomId(id: string): boolean {
+  return SAFE_ROOM_ID.test(id);
+}
+
+/** Reject a room that belongs to another squad. Agent-supplied `room:` ids must carry a matching squad. */
+export function checkConferenceRoomSquad(
+  room: { squad?: string } | null | undefined,
+  squad: string,
+  fromFence: boolean,
+): string | null {
+  if (!room) return "Conference room not found.";
+  if (room.squad !== undefined ? room.squad !== squad : fromFence) {
+    return "This conference is not in this squad.";
+  }
+  return null;
+}
+
+type CardRoundLike = {
+  status: string;
+  replies?: readonly { status: string; text?: string }[];
+};
+type CardRoomLike = {
+  lineup?: readonly unknown[];
+  slate?: string;
+  slateFlagged?: boolean;
+  relayActive?: boolean;
+  rounds?: readonly CardRoundLike[];
+};
+
+const CARD_STATUS_LABELS: Record<string, string> = {
+  running: "Running",
+  done: "Complete",
+  stopped: "Stopped",
+  interrupted: "Interrupted by restart",
+};
+
+function cleanPlainText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter(line => !/^\s*(?:```|~~~)/.test(line))
+    .map(line => line.trim()
+      .replace(/^(?:#{1,6}\s+|>\s*|[-*]\s+)+/, "")
+      .replace(/\s+#+$/, "")
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function clipTextAtWord(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const clipped = text.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
+  const boundary = clipped.search(/\s(?=\S*$)/u);
+  return `${(boundary > 0 ? clipped.slice(0, boundary) : clipped).trimEnd()}…`;
+}
+
+/** Short plain-text status line for a conference card's latest round. */
+export function conferenceCardStatusLine(room: CardRoomLike): string {
+  const rounds = room.rounds ?? [];
+  if (!rounds.length) return "Ready · no rounds yet";
+  const latest = rounds[rounds.length - 1];
+  const n = rounds.length;
+  const replies = latest.replies ?? [];
+  const okCount = replies.filter(r => r.status === "ok").length;
+  const unanswered = replies.filter(r => r.status !== "ok").length;
+  if (latest.status === "running") {
+    if (room.relayActive === false) return `Round ${n} · Interrupted by restart`;
+    const total = room.lineup?.length ?? 0;
+    return total > 0
+      ? `Round ${n} · Running (${replies.length}/${total} answered)`
+      : `Round ${n} · Running`;
+  }
+  const label = CARD_STATUS_LABELS[latest.status] ?? latest.status;
+  if (latest.status === "done" && unanswered > 0) {
+    return `Round ${n} · ${label}, ${unanswered} gave no answer`;
+  }
+  if (latest.status === "stopped" && okCount > 0) {
+    return `Round ${n} · ${label} (${okCount} answered)`;
+  }
+  return `Round ${n} · ${label}`;
+}
+
+/** Short outcome preview shown on a chat conference card when the latest round is finished. */
+export function conferenceOutcomePreview(room: CardRoomLike, maxChars = 220): string {
+  const rounds = room.rounds ?? [];
+  if (!rounds.length) return "";
+  const latest = rounds[rounds.length - 1];
+  if (latest.status === "running") return "";
+  const slate = typeof room.slate === "string" ? cleanPlainText(room.slate) : "";
+  if (slate) return clipTextAtWord(slate, maxChars);
+  const okReplies = (latest.replies ?? []).filter(r => r.status === "ok" && typeof r.text === "string" && r.text.trim());
+  if (latest.status === "stopped" && okReplies.length) {
+    return `Stopped early · ${okReplies.length} answered.`;
+  }
+  if (room.slateFlagged) return "No outcome written yet.";
+  if (okReplies.length) {
+    const last = cleanPlainText(okReplies[okReplies.length - 1].text ?? "");
+    if (last) return clipTextAtWord(last, maxChars);
+  }
+  return "";
+}
+
+/** Whether the chat card's Send button should be enabled. */
+export function canSendConferenceReply(latestStatus: string | undefined, text: string, sending: boolean): boolean {
+  return !sending && latestStatus !== "running" && text.trim().length > 0;
+}
+
+/** Poll only while the card is visible, the tab is visible, the room is accepted, and a round is running. */
+export function shouldPollConferenceCard({ status, visible, tabVisible, rejected }: {
+  status: string | undefined;
+  visible: boolean;
+  tabVisible: boolean;
+  rejected: boolean;
+}): boolean {
+  return Boolean(visible && tabVisible && !rejected && status === "running");
 }

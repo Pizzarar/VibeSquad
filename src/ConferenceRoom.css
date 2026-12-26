@@ -305,6 +305,26 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   max-height: 10em;
   overflow: auto;
 }
+.conference-launch .launch-status { opacity: 0.85; font-size: 13px; }
+.conference-launch .launch-outcome {
+  border-left: 2px solid var(--cyan);
+  padding-left: 10px;
+  max-height: 6em;
+  overflow: auto;
+}
+.conference-launch .launch-reply { display: grid; gap: 6px; }
+.conference-launch .launch-reply-input {
+  width: 100%;
+  min-height: 54px;
+  resize: vertical;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid var(--line, currentColor);
+  background: var(--bg, transparent);
+  color: inherit;
+  font: inherit;
+  padding: 6px 8px;
+}
 .conference-launch .launch-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .conference-launch button.btn { min-height: 44px; max-width: 100%; white-space: normal; }
 

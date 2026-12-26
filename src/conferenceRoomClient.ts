@@ -54,6 +54,7 @@ type RoomFields = {
   docs?: RoomDoc[];
   draftPitch?: string;
   id: string;
+  squad?: string;
   title: string;
   lineup: Seat[];
   finalizer: number;
