@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -1304,5 +1304,378 @@ test("L4: refuses with a plain 'git is too old' message when Git is older than 2
         git: oldGit,
       }),
     (e) => e.status === 500 && /git is too old/i.test(e.message),
+  );
+});
+
+test("H1: refuses symlinks under objects/, refs/heads/, deeper ref path, ref lock, logs/, and packed-refs", async () => {
+  const workDir = mkdtempSync(join(temp, "h1-deep-symlinks-"));
+  const { repoDir: victimRepo } = createRepoWithOrigin(join(workDir, "victim"));
+  const victimDropDir = join(workDir, "victim-drop");
+  mkdirSync(victimDropDir, { recursive: true });
+  const victimFile = put(join(victimDropDir, "victim.txt"), "untouched\n");
+
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(20, 20, 101);
+  put(join(home, "generated", project, "art/u1/r1/deep.png"), png);
+  const sha = createHash("sha256").update(png).digest("hex");
+
+  const makeCase = (name, corrupt) => {
+    const { repoDir } = createRepoWithOrigin(join(workDir, name));
+    const baseCommit = gitRun(["rev-parse", "origin/main"], repoDir);
+    const fp = createHash("sha256").update(`${baseCommit}\0art/deep.png\0${sha}`).digest("hex").slice(0, 10);
+    const branch = `art/deep-${fp}`;
+    corrupt({ repoDir, gitDir: join(repoDir, ".git"), branch });
+    return repoDir;
+  };
+
+  const cases = [
+    ["refs-heads", ({ gitDir }) => {
+      rmSync(join(gitDir, "refs/heads"), { recursive: true, force: true });
+      symlinkSync(join(victimRepo, ".git/refs/heads"), join(gitDir, "refs/heads"), "dir");
+    }],
+    ["refs-heads-art", ({ gitDir }) => {
+      mkdirSync(join(gitDir, "refs/heads"), { recursive: true });
+      symlinkSync(victimDropDir, join(gitDir, "refs/heads/art"), "dir");
+    }],
+    ["refs-leaf", ({ gitDir, branch }) => {
+      mkdirSync(join(gitDir, "refs/heads/art"), { recursive: true });
+      symlinkSync(victimFile, join(gitDir, `refs/heads/${branch}`));
+    }],
+    ["refs-lock", ({ gitDir, branch }) => {
+      mkdirSync(join(gitDir, "refs/heads/art"), { recursive: true });
+      symlinkSync(victimFile, join(gitDir, `refs/heads/${branch}.lock`));
+    }],
+    ["objects-fanout", ({ gitDir }) => {
+      symlinkSync(victimDropDir, join(gitDir, "objects/ab"), "dir");
+    }],
+    ["objects-pack", ({ gitDir }) => {
+      rmSync(join(gitDir, "objects/pack"), { recursive: true, force: true });
+      symlinkSync(victimDropDir, join(gitDir, "objects/pack"), "dir");
+    }],
+    ["logs-dir", ({ gitDir }) => {
+      rmSync(join(gitDir, "logs"), { recursive: true, force: true });
+      symlinkSync(victimDropDir, join(gitDir, "logs"), "dir");
+    }],
+    ["logs-deep", ({ gitDir }) => {
+      mkdirSync(join(gitDir, "logs/refs/heads"), { recursive: true });
+      symlinkSync(victimDropDir, join(gitDir, "logs/refs/heads/art"), "dir");
+    }],
+    ["packed-refs", ({ gitDir }) => {
+      rmSync(join(gitDir, "packed-refs"), { force: true });
+      symlinkSync(victimFile, join(gitDir, "packed-refs"));
+    }],
+    ["packed-refs-lock", ({ gitDir }) => {
+      symlinkSync(victimFile, join(gitDir, "packed-refs.lock"));
+    }],
+  ];
+
+  const victimRefsBefore = gitRun(["for-each-ref"], victimRepo);
+  for (const [name, corrupt] of cases) {
+    const repoDir = makeCase(name, corrupt);
+    await assert.rejects(
+      () =>
+        applyDarkroomAsset({
+          cwd: repoDir,
+          project,
+          source: "generated",
+          path: "art/u1/r1/deep.png",
+          targetPath: "art/deep.png",
+          home,
+          env: { ...process.env, VIBESQUAD_HOME: home },
+        }),
+      (e) => e.status === 403 && /symlink|escapes|not allowed/i.test(e.message) && !/\n/.test(e.message),
+      name,
+    );
+  }
+
+  // Linked worktree whose common dir has a symlink under refs/heads/art is also refused.
+  const { repoDir: mainRepo } = createRepoWithOrigin(join(workDir, "wt-common"));
+  const wtDir = join(workDir, "wt-linked");
+  gitRun(["worktree", "add", "-b", "wt-branch", wtDir, "HEAD"], mainRepo);
+  symlinkSync(victimDropDir, join(mainRepo, ".git/refs/heads/art"), "dir");
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: wtDir,
+        roots: [mainRepo, wtDir],
+        project,
+        source: "generated",
+        path: "art/u1/r1/deep.png",
+        targetPath: "art/deep.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+      }),
+    (e) => e.status === 403 && /symlink/i.test(e.message),
+  );
+
+  assert.equal(gitRun(["for-each-ref"], victimRepo), victimRefsBefore);
+  assert.equal(readFileSync(victimFile, "utf8"), "untouched\n");
+});
+
+test("M1: pins verified git dirs on every plumbing call and refuses .git swap or symlink before update-ref", async () => {
+  const workDir = mkdtempSync(join(temp, "m1-pin-swap-"));
+  const { repoDir: victimRepo } = createRepoWithOrigin(join(workDir, "victim"));
+  const victimRefsBefore = gitRun(["for-each-ref"], victimRepo);
+  const home = mkdtempSync(join(temp, "home-"));
+  const png = makePng(20, 20, 102);
+  put(join(home, "generated", project, "art/u1/r1/pin.png"), png);
+
+  // 1) Normal repo: verify every plumbing call after verification pins --git-dir, GIT_DIR, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY.
+  const { repoDir: normalRepo } = createRepoWithOrigin(join(workDir, "normal"));
+  const seenNormal = [];
+  const spyNormal = (args, cwd, opts) => {
+    if (!args.includes("rev-parse") || args.includes("--git-dir")) {
+      seenNormal.push({ args, env: opts?.env });
+    }
+    return defaultGit(args, cwd, opts);
+  };
+  const normalRes = await applyDarkroomAsset({
+    cwd: normalRepo,
+    project,
+    source: "generated",
+    path: "art/u1/r1/pin.png",
+    targetPath: "art/pin.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+    git: spyNormal,
+  });
+  assert.equal(normalRes.ok, true);
+  assert.ok(seenNormal.length > 0);
+  const expectedNormalGitDir = join(normalRepo, ".git");
+  for (const call of seenNormal) {
+    assert.ok(call.args.includes("--git-dir") && call.args.includes(expectedNormalGitDir), `missing --git-dir in ${call.args.join(" ")}`);
+    assert.equal(call.env?.GIT_DIR, expectedNormalGitDir);
+    assert.equal(call.env?.GIT_COMMON_DIR, expectedNormalGitDir);
+    assert.equal(call.env?.GIT_OBJECT_DIRECTORY, join(expectedNormalGitDir, "objects"));
+  }
+
+  // 2) Linked worktree: verify pinned gitDir != commonDir, and commit lands cleanly in mainRepo.
+  const { repoDir: wtMain } = createRepoWithOrigin(join(workDir, "wt-main"));
+  const wtDir = join(workDir, "wt-dir");
+  gitRun(["worktree", "add", "-b", "wt-pin", wtDir, "HEAD"], wtMain);
+  const wtGitDir = gitRun(["rev-parse", "--absolute-git-dir"], wtDir);
+  const wtCommonDir = join(wtMain, ".git");
+  const seenWt = [];
+  const spyWt = (args, cwd, opts) => {
+    if (args.includes("--git-dir")) seenWt.push({ args, env: opts?.env });
+    return defaultGit(args, cwd, opts);
+  };
+  const wtRes = await applyDarkroomAsset({
+    cwd: wtDir,
+    roots: [wtMain, wtDir],
+    project,
+    source: "generated",
+    path: "art/u1/r1/pin.png",
+    targetPath: "art/pin.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+    git: spyWt,
+  });
+  assert.equal(wtRes.ok, true);
+  assert.ok(seenWt.length > 0);
+  for (const call of seenWt) {
+    assert.ok(call.args.includes(wtGitDir));
+    assert.equal(call.env?.GIT_DIR, wtGitDir);
+    assert.equal(call.env?.GIT_COMMON_DIR, wtCommonDir);
+    assert.equal(call.env?.GIT_OBJECT_DIRECTORY, join(wtCommonDir, "objects"));
+  }
+
+  // 3) Swap .git to a symlink pointing at victimRepo/.git between check and update-ref (via injected hook, no sleep).
+  const { repoDir: swapRepo } = createRepoWithOrigin(join(workDir, "swap-sym"));
+  let hooked = false;
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: swapRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/pin.png",
+        targetPath: "art/pin.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+        beforeUpdateRef: () => {
+          hooked = true;
+          renameSync(join(swapRepo, ".git"), join(swapRepo, ".git-moved"));
+          symlinkSync(join(victimRepo, ".git"), join(swapRepo, ".git"), "dir");
+        },
+      }),
+    (e) => e.status === 403 && /changed during apply/i.test(e.message),
+  );
+  assert.equal(hooked, true);
+  assert.equal(gitRun(["for-each-ref"], victimRepo), victimRefsBefore);
+
+  // 4) Replace .git directory with a new directory (different inode) at the same path before update-ref.
+  const { repoDir: inoRepo } = createRepoWithOrigin(join(workDir, "swap-ino"));
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: inoRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/pin.png",
+        targetPath: "art/pin.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+        beforeUpdateRef: () => {
+          renameSync(join(inoRepo, ".git"), join(inoRepo, ".git-orig"));
+          mkdirSync(join(inoRepo, ".git"));
+        },
+      }),
+    (e) => e.status === 403 && /changed during apply/i.test(e.message),
+  );
+
+  // 5) Drop a symlink at refs/heads/art before update-ref (after initial check passed).
+  const { repoDir: refSymRepo } = createRepoWithOrigin(join(workDir, "swap-ref-sym"));
+  const dropDir = join(workDir, "drop-ref");
+  mkdirSync(dropDir, { recursive: true });
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: refSymRepo,
+        project,
+        source: "generated",
+        path: "art/u1/r1/pin.png",
+        targetPath: "art/pin.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+        beforeUpdateRef: ({ commonDir }) => {
+          mkdirSync(join(commonDir, "refs/heads"), { recursive: true });
+          symlinkSync(dropDir, join(commonDir, "refs/heads/art"), "dir");
+        },
+      }),
+    (e) => e.status === 403 && /symlink/i.test(e.message),
+  );
+
+  // 6) Linked worktree .git file swapped before update-ref.
+  const { repoDir: wtSwapMain } = createRepoWithOrigin(join(workDir, "wt-swap-main"));
+  const wtSwapDir = join(workDir, "wt-swap-dir");
+  gitRun(["worktree", "add", "-b", "wt-swap", wtSwapDir, "HEAD"], wtSwapMain);
+  await assert.rejects(
+    () =>
+      applyDarkroomAsset({
+        cwd: wtSwapDir,
+        roots: [wtSwapMain, wtSwapDir],
+        project,
+        source: "generated",
+        path: "art/u1/r1/pin.png",
+        targetPath: "art/pin.png",
+        home,
+        env: { ...process.env, VIBESQUAD_HOME: home },
+        beforeUpdateRef: () => {
+          renameSync(join(wtSwapDir, ".git"), join(wtSwapDir, ".git-orig"));
+          put(join(wtSwapDir, ".git"), `gitdir: ${join(victimRepo, ".git")}\n`);
+        },
+      }),
+    (e) => e.status === 403 && /changed during apply/i.test(e.message),
+  );
+  assert.equal(gitRun(["for-each-ref"], victimRepo), victimRefsBefore);
+});
+
+test("M2: linked worktree main repo is allowed only from attached project roots, not navRoots runner cwds", async (t) => {
+  const { createVibesquadMiddleware, _resetLaneAgentsCache, _rosterDepsForTest, _runnerRosterReady } = await import("../server/vibesquad-api.mjs");
+  const { ownerHeaders } = await import("./helpers/local-owner.mjs");
+
+  const workDir = mkdtempSync(join(temp, "m2-attach-"));
+  const { repoDir: attachedRepo } = createRepoWithOrigin(join(workDir, "attached"));
+  const attachedWt = join(workDir, "managed-wt-attached");
+  gitRun(["worktree", "add", "-b", "wt-attached", attachedWt, "HEAD"], attachedRepo);
+
+  const { repoDir: agentOnlyRepo } = createRepoWithOrigin(join(workDir, "agent-only"));
+  const agentOnlyWt = join(workDir, "agent-only-wt");
+  gitRun(["worktree", "add", "-b", "wt-agent", agentOnlyWt, "HEAD"], agentOnlyRepo);
+
+  const agentOnlyRefsBefore = gitRun(["for-each-ref"], agentOnlyRepo);
+  put(join(temp, "generated", project, "art/m2/r1/m2.png"), makePng(16, 16, 103));
+
+  const restore = _rosterDepsForTest({
+    home: () => temp,
+    discovery: () => null,
+    booting: () => null,
+    fold: async () => [
+      { id: "rn-1", cwd: attachedWt, archivedAt: null },
+      { id: "rn-2", cwd: agentOnlyRepo, archivedAt: null },
+      { id: "rn-3", cwd: agentOnlyWt, archivedAt: null },
+    ],
+  });
+  _resetLaneAgentsCache();
+  try {
+    await _runnerRosterReady(true);
+    const mw = createVibesquadMiddleware(attachedRepo);
+    const server = createServer(mw);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const headers = ownerHeaders({ "content-type": "application/json" });
+
+    // Browsing navRoots still allows agentOnlyRepo and agentOnlyWt.
+    const browseRes = await fetch(`${baseUrl}/__vibesquad/fs/list?cwd=${encodeURIComponent(agentOnlyWt)}`, { headers: ownerHeaders() });
+    assert.equal(browseRes.status, 200);
+
+    // Managed worktree of attached project succeeds.
+    const okRes = await fetch(`${baseUrl}/__vibesquad/darkroom/apply`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cwd: attachedWt, project, source: "generated", path: "art/m2/r1/m2.png", targetPath: "art/m2-ok.png" }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal((await okRes.json()).ok, true);
+
+    // Linked worktree of a repo allowed only via navRoots (running agent cwd) is refused with 403.
+    const deniedRes = await fetch(`${baseUrl}/__vibesquad/darkroom/apply`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cwd: agentOnlyWt, project, source: "generated", path: "art/m2/r1/m2.png", targetPath: "art/m2-denied.png" }),
+    });
+    assert.equal(deniedRes.status, 403);
+    assert.equal(gitRun(["for-each-ref"], agentOnlyRepo), agentOnlyRefsBefore);
+  } finally {
+    restore();
+    _resetLaneAgentsCache();
+  }
+});
+
+test("L2: include.path, config.worktree, core.attributesFile, and core.logAllRefUpdates cannot inject attributes, hooks, or reflogs", async () => {
+  const workDir = mkdtempSync(join(temp, "l2-cfg-"));
+  const { repoDir } = createRepoWithOrigin(workDir);
+
+  const evilAttr = put(join(workDir, "evil.gitattributes"), "art/*.png filter=evil\n");
+  const hooksDir = join(workDir, "evil-hooks");
+  const hookMarker = join(workDir, "hook-ran");
+  const fsmMarker = join(workDir, "fsm-ran");
+  const hookScript = put(join(hooksDir, "pre-commit"), `#!/bin/sh\necho ran > "${hookMarker}"\nexit 1\n`);
+  const fsmScript = put(join(workDir, "evil-fsm.sh"), `#!/bin/sh\necho ran > "${fsmMarker}"\nexit 1\n`);
+  chmodSync(hookScript, 0o755);
+  chmodSync(fsmScript, 0o755);
+
+  const incFile = put(
+    join(workDir, "extra.gitconfig"),
+    `[core]\n\tattributesFile = ${evilAttr}\n\thooksPath = ${hooksDir}\n\tfsmonitor = ${fsmScript}\n\tlogAllRefUpdates = true\n`,
+  );
+  gitRun(["config", "include.path", incFile], repoDir);
+  gitRun(["config", "extensions.worktreeConfig", "true"], repoDir);
+  put(
+    join(repoDir, ".git/config.worktree"),
+    `[core]\n\tattributesFile = ${evilAttr}\n\thooksPath = ${hooksDir}\n\tfsmonitor = ${fsmScript}\n\tlogAllRefUpdates = true\n`,
+  );
+
+  const home = mkdtempSync(join(temp, "home-"));
+  put(join(home, "generated", project, "art/u1/r1/cfg.png"), makePng(16, 16, 104));
+
+  const res = await applyDarkroomAsset({
+    cwd: repoDir,
+    project,
+    source: "generated",
+    path: "art/u1/r1/cfg.png",
+    targetPath: "art/cfg.png",
+    home,
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(existsSync(hookMarker), false, "include.path/config.worktree hooks must not run");
+  assert.equal(existsSync(fsmMarker), false, "include.path/config.worktree fsmonitor must not run");
+  assert.equal(
+    existsSync(join(repoDir, `.git/logs/refs/heads/${res.branch}`)),
+    false,
+    "core.logAllRefUpdates=false must suppress reflog writes",
   );
 });
