@@ -66,17 +66,47 @@ export async function fetchAllBoardAssets(cwd: string, signal: AbortSignal, incl
   };
 }
 
-/** Updates status/verdict on one or many assets (chunked for large selections). Reports per-item failures while applying the rest. Never deletes files. */
+/** Explains in plain words why an asset cannot have its status changed. */
+export function unsortableReason(asset: BoardAsset): string | null {
+  if (asset.manifest?.pruned) return "deleted earlier (info only)";
+  if (asset.manifest?.source === "repo-scratch") return "lives in repo scratch folder (read-only)";
+  return null;
+}
+
+/** Updates status/verdict on one or many assets (chunked for large selections). Never drops items silently or discards earlier chunk progress on failure. Never deletes files. */
 export async function mutateBoardStatusBatch(
   cwd: string,
   updates: ReadonlyArray<{ asset: BoardAsset; verdict: VerdictValue }>,
 ): Promise<BatchResult> {
   const project = new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project");
-  const writable = updates.filter(({ asset }) => asset.manifest?.source !== "repo-scratch" && !asset.manifest?.pruned);
-  if (!writable.length) return { updatedCount: 0, failed: [] };
+  const writable: Array<{ asset: BoardAsset; verdict: VerdictValue }> = [];
+  const failed: BatchFailure[] = [];
+
+  for (const update of updates) {
+    const reason = unsortableReason(update.asset);
+    if (reason) {
+      failed.push({
+        source: update.asset.manifest?.source ?? "project",
+        path: update.asset.path,
+        error: reason,
+      });
+    } else {
+      writable.push(update);
+    }
+  }
+  if (!writable.length) return { updatedCount: 0, failed };
 
   let updatedCount = 0;
-  const failed: BatchFailure[] = [];
+
+  const failRemaining = (fromIndex: number, error: string) => {
+    for (let j = fromIndex; j < writable.length; j++) {
+      failed.push({
+        source: writable[j].asset.manifest?.source ?? "project",
+        path: writable[j].asset.path,
+        error,
+      });
+    }
+  };
 
   for (let i = 0; i < writable.length; i += MUTATION_CHUNK) {
     const chunk = writable.slice(i, i + MUTATION_CHUNK);
@@ -98,22 +128,37 @@ export async function mutateBoardStatusBatch(
           })),
         };
 
-    const response = await fetch("/__vibesquad/darkroom/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const result = await response.json();
-    if (result?.error === "owner-only") {
-      throw new Error("Only your own device can change art.");
+    let response: Response;
+    let result: Record<string, unknown>;
+    try {
+      response = await fetch("/__vibesquad/darkroom/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      result = await response.json();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : "could not reach server";
+      failRemaining(i, msg);
+      break;
     }
-    if (!response.ok || !result.ok) {
+
+    if (result?.error === "owner-only") {
+      failRemaining(i, "only your own device can change art");
+      break;
+    }
+    if (!response.ok || !result?.ok) {
+      const errMsg = typeof result?.error === "string" && result.error ? result.error : "could not update";
       if (Array.isArray(result?.failed) && result.failed.length) {
+        const seen = new Set<string>();
         for (const entry of result.failed) {
+          const src = typeof entry?.source === "string" ? entry.source : "";
+          const p = typeof entry?.path === "string" ? entry.path : "";
+          seen.add(`${src}:${p}`);
           failed.push({
-            source: typeof entry?.source === "string" ? entry.source : "",
-            path: typeof entry?.path === "string" ? entry.path : "",
-            error: typeof entry?.error === "string" ? entry.error : "could not update",
+            source: src,
+            path: p,
+            error: typeof entry?.error === "string" && entry.error ? entry.error : errMsg,
           });
         }
         continue;
@@ -122,21 +167,22 @@ export async function mutateBoardStatusBatch(
         failed.push({
           source: chunk[0].asset.manifest?.source ?? "project",
           path: chunk[0].asset.path,
-          error: typeof result?.error === "string" ? result.error : "could not update",
+          error: errMsg,
         });
         continue;
       }
-      throw new Error(result?.error || "Could not update these pictures.");
+      failRemaining(i, errMsg);
+      break;
     }
-    updatedCount += typeof result.updatedCount === "number" ? result.updatedCount : chunk.length;
-    if (Array.isArray(result.failed)) {
-      for (const entry of result.failed) {
-        failed.push({
-          source: typeof entry?.source === "string" ? entry.source : "",
-          path: typeof entry?.path === "string" ? entry.path : "",
-          error: typeof entry?.error === "string" ? entry.error : "could not update",
-        });
-      }
+    const chunkFailed = Array.isArray(result.failed) ? result.failed : [];
+    const chunkUpdated = typeof result.updatedCount === "number" ? result.updatedCount : chunk.length - chunkFailed.length;
+    updatedCount += Math.max(0, chunkUpdated);
+    for (const entry of chunkFailed) {
+      failed.push({
+        source: typeof entry?.source === "string" ? entry.source : "",
+        path: typeof entry?.path === "string" ? entry.path : "",
+        error: typeof entry?.error === "string" ? entry.error : "could not update",
+      });
     }
   }
 

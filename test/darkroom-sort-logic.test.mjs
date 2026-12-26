@@ -26,7 +26,7 @@ import {
   toggleFolderSelection,
 } from "../src/darkroomSortLogic.ts";
 import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
-import { formatBatchFailures } from "../src/darkroomClient.ts";
+import { formatBatchFailures, mutateBoardStatusBatch, unsortableReason } from "../src/darkroomClient.ts";
 import { indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
 
 const proj = (path, extra = {}) => ({ ...indexMedia([path])[0], ...extra });
@@ -236,4 +236,77 @@ test("delete request brief targets Overlord, asks for branch, unused check, and 
   const redo = assembleBulkRedoBrief(["art/a.png", "art/b.png"], "Make lines darker");
   assert.match(redo, /redo 2 pictures/);
   assert.match(redo, /Make lines darker/);
+});
+
+test("mutateBoardStatusBatch preserves earlier chunk progress on later failure and never drops read-only/pruned copies", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  // 1. repo-scratch and pruned items are returned in failed with plain reasons
+  const repoScratch = { ...indexGeneratedMedia([{ source: "repo-scratch", path: "shots/a.png", name: "a.png", ext: "png", size: 10, modifiedAt: "" }])[0] };
+  const pruned = gen("lane/unit/gone.png", { pruned: true });
+  const writable = gen("lane/unit/ok.png");
+  assert.match(unsortableReason(repoScratch) ?? "", /read-only/i);
+  assert.match(unsortableReason(pruned) ?? "", /deleted earlier/i);
+  assert.equal(unsortableReason(writable), null);
+
+  // buildUndoEntry also excludes non-writable copies so undo never pretends they changed
+  const undoMixed = buildUndoEntry("Removed", dedupeAssets([repoScratch, pruned, writable]), {}, "REMOVED");
+  assert.deepEqual(undoMixed.items.map((i) => i.asset.path), ["lane/unit/ok.png"]);
+
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    const body = JSON.parse(String(init.body));
+    return {
+      ok: true,
+      async json() {
+        return { ok: true, updatedCount: body.items ? body.items.length : 1 };
+      },
+    };
+  };
+  const mixedRes = await mutateBoardStatusBatch("/fixture/repo", [
+    { asset: repoScratch, verdict: "REMOVED" },
+    { asset: pruned, verdict: "REMOVED" },
+    { asset: writable, verdict: "REMOVED" },
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(mixedRes.updatedCount, 1);
+  assert.equal(mixedRes.failed.length, 2);
+  assert.match(mixedRes.failed[0].error, /read-only/i);
+  assert.match(mixedRes.failed[1].error, /deleted earlier/i);
+
+  // 2. Across two 1,000-item chunks, failure on chunk 2 preserves chunk 1's updatedCount and marks chunk 2 failed
+  const big = Array.from({ length: 1200 }, (_, i) => proj(`art/pic_${String(i).padStart(4, "0")}.png`));
+  let chunkNo = 0;
+  globalThis.fetch = async (_url, init) => {
+    chunkNo++;
+    const body = JSON.parse(String(init.body));
+    if (chunkNo === 1) {
+      return { ok: true, async json() { return { ok: true, updatedCount: body.items.length }; } };
+    }
+    return { ok: false, async json() { return { ok: false, error: "server exploded" }; } };
+  };
+  const partialRes = await mutateBoardStatusBatch("/fixture/repo", big.map((asset) => ({ asset, verdict: "REMOVED" })));
+  assert.equal(chunkNo, 2);
+  assert.equal(partialRes.updatedCount, 1000);
+  assert.equal(partialRes.failed.length, 200);
+  assert.equal(partialRes.failed[0].path, "art/pic_1000.png");
+  assert.equal(partialRes.failed[0].error, "server exploded");
+  assert.match(formatBatchFailures(partialRes.failed, partialRes.updatedCount), /Updated 1000\. Could not update 200/);
+
+  // 3. Thrown fetch on chunk 2 also preserves chunk 1's updatedCount
+  chunkNo = 0;
+  globalThis.fetch = async (_url, init) => {
+    chunkNo++;
+    if (chunkNo === 1) {
+      const body = JSON.parse(String(init.body));
+      return { ok: true, async json() { return { ok: true, updatedCount: body.items.length }; } };
+    }
+    throw new Error("connection reset");
+  };
+  const throwRes = await mutateBoardStatusBatch("/fixture/repo", big.map((asset) => ({ asset, verdict: "PASS" })));
+  assert.equal(throwRes.updatedCount, 1000);
+  assert.equal(throwRes.failed.length, 200);
+  assert.equal(throwRes.failed[0].error, "connection reset");
 });

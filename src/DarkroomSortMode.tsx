@@ -99,6 +99,8 @@ export function DarkroomSortMode({
   filterLabel,
   busy,
   canSend,
+  error,
+  notice,
   lastUndo,
   onKeep,
   onRemove,
@@ -115,6 +117,8 @@ export function DarkroomSortMode({
   filterLabel: string;
   busy: boolean;
   canSend: boolean;
+  error?: string;
+  notice?: string;
   lastUndo?: UndoEntry;
   onKeep: (entry: DedupedAsset) => void;
   onRemove: (entry: DedupedAsset) => void;
@@ -250,6 +254,11 @@ export function DarkroomSortMode({
           )}
         </div>
       </header>
+      {(error || notice) && (
+        <div className="dr-sort-alert" role={error ? "alert" : "status"} data-testid="dr-sort-alert">
+          {error || notice}
+        </div>
+      )}
 
       <div className={`dr-sort-stage ${checker ? "dr-checker" : ""}`}>
         {!current ? (

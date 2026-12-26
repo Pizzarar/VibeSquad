@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, read as readFd, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
+import { promisify } from "node:util";
 import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+
+const readAsync = promisify(readFd);
 
 export { isMediaNoise };
 
@@ -274,20 +277,22 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 const MEDIA_HASH_MAX_BYTES = 32 * 1024 * 1024;
 const MEDIA_HASH_BUDGET = 256 * 1024 * 1024;
 
-function hashRegularFile(path, expectedSize) {
+async function hashRegularFileAsync(path, expectedSize) {
+  if (expectedSize <= 0 || expectedSize > MEDIA_HASH_MAX_BYTES) return;
   let fd;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = fstatSync(fd);
     if (!opened.isFile() || opened.size !== expectedSize) return;
+    const limit = Math.min(opened.size, MEDIA_HASH_MAX_BYTES);
     const hash = createHash("sha256");
-    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, opened.size)));
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, limit)));
     let pos = 0;
-    while (pos < opened.size) {
-      const read = readSync(fd, buf, 0, Math.min(buf.length, opened.size - pos), pos);
-      if (!read) break;
-      hash.update(read === buf.length ? buf : buf.subarray(0, read));
-      pos += read;
+    while (pos < limit) {
+      const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, limit - pos), pos);
+      if (!bytesRead) break;
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      pos += bytesRead;
     }
     return hash.digest("hex");
   } catch {
@@ -327,7 +332,7 @@ async function readMediaTimes(cwd, files, fingerprints = false) {
     if (group.length < 2) continue;
     for (const { path, real } of group) {
       if (remaining < size) return { modifiedAt, sizes, hashes };
-      const digest = hashRegularFile(real, size);
+      const digest = await hashRegularFileAsync(real, size);
       if (digest) {
         hashes[path] = digest;
         remaining -= size;

@@ -373,6 +373,16 @@ export function toggleFolderSelection(state: SelectionState, folderKeys: readonl
   return { selectedKeys: next, anchorKey: folderKeys[folderKeys.length - 1] ?? state.anchorKey };
 }
 
+export function isCopySortable(asset: BoardAsset): boolean {
+  return !asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch";
+}
+
+export function unsortableCopyReason(asset: BoardAsset): string | null {
+  if (asset.manifest?.pruned) return "deleted earlier (info only)";
+  if (asset.manifest?.source === "repo-scratch") return "lives in repo scratch folder (read-only)";
+  return null;
+}
+
 export function buildUndoEntry(
   label: string,
   entries: readonly DedupedAsset[],
@@ -383,6 +393,7 @@ export function buildUndoEntry(
   const items: UndoItem[] = [];
   for (const entry of entries) {
     for (const copy of entry.copies) {
+      if (!isCopySortable(copy)) continue;
       const key = assetKey(copy);
       if (seen.has(key)) continue;
       seen.add(key);

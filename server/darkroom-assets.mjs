@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
+  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, read as fsRead, readFileSync, realpathSync,
   renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
+
+const readAsync = promisify(fsRead);
 
 const DEFAULT_PAGE_SIZE = 2000;
 const MAX_PAGE_SIZE = 2000;
@@ -106,13 +109,14 @@ function readVerdicts(root) {
   return state;
 }
 
-function metadata(path, manifest) {
+function metadata(path, manifest, verdicts) {
   const [lane, unit, ...rest] = path.split("/");
-  if (!rest.length) return { lane: unit ? lane : undefined };
+  const fallbackVerdict = string(verdicts?.["generated:" + path]);
+  if (!rest.length) return { lane: unit ? lane : undefined, ...(fallbackVerdict ? { verdict: fallbackVerdict } : {}) };
   const file = rest.join("/");
   const entry = manifest?.entries.get(file);
   const base = { lane: manifest?.lane ?? lane, unit: manifest?.unit ?? unit, file };
-  if (!entry) return base;
+  if (!entry) return fallbackVerdict ? { ...base, verdict: fallbackVerdict } : base;
   return {
     ...base,
     pinned: typeof entry.pinned === "boolean" ? entry.pinned : undefined,
@@ -122,25 +126,26 @@ function metadata(path, manifest) {
     kind: string(entry.kind) ?? manifest.kind, mediaKind: string(entry.mediaKind),
     tags: Array.isArray(entry.tags) ? entry.tags.filter((tag) => typeof tag === "string") : undefined,
     prompt: string(entry.prompt), agent: string(entry.agent), provider: string(entry.provider),
-    model: string(entry.model), verdict: string(entry.verdict), palette: string(entry.palette),
+    model: string(entry.model), verdict: string(entry.verdict) ?? fallbackVerdict, palette: string(entry.palette),
     promotedTo: string(entry.promotedTo) ?? string(entry.canonPath), ts: string(entry.ts),
   };
 }
 
-function hashOpenedFile(fd, size) {
+async function hashOpenedFileAsync(fd, maxBytes) {
+  if (maxBytes <= 0) return;
   const hash = createHash("sha256");
-  const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, size)));
+  const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes)));
   let pos = 0;
-  while (pos < size) {
-    const read = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
-    if (!read) break;
-    hash.update(read === buf.length ? buf : buf.subarray(0, read));
-    pos += read;
+  while (pos < maxBytes) {
+    const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, maxBytes - pos), pos);
+    if (!bytesRead) break;
+    hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    pos += bytesRead;
   }
   return hash.digest("hex");
 }
 
-function attachContentHashes(items, rootBySource) {
+async function attachContentHashes(items, rootBySource) {
   const bySize = new Map();
   for (const item of items) {
     if (item.pruned || item.size <= 0 || item.size > MAX_HASH_BYTES) continue;
@@ -159,8 +164,12 @@ function attachContentHashes(items, rootBySource) {
       try {
         opened = openFile(root, item.path);
         if (!opened || opened.stat.size !== item.size) continue;
-        item.contentHash = hashOpenedFile(opened.fd, opened.stat.size);
-        remaining -= opened.stat.size;
+        const limit = Math.min(opened.stat.size, MAX_HASH_BYTES, remaining);
+        const digest = await hashOpenedFileAsync(opened.fd, limit);
+        if (digest) {
+          item.contentHash = digest;
+          remaining -= limit;
+        }
       } catch {
         // Ignore transient reads during hashing.
       } finally {
@@ -250,7 +259,7 @@ async function buildIndex(sources, includeNoise) {
         } else if (entry.isFile() && isMediaPath(name)) {
           const stat = confinedStat(root, path);
           if (!stat?.isFile()) continue;
-          const fields = source === "generated" ? metadata(path, manifest) : { unit: dir.split("/")[0] || undefined };
+          const fields = source === "generated" ? metadata(path, manifest, verdicts) : { unit: dir.split("/")[0] || undefined };
           if (fields.pruned) continue; // already indexed from the manifest
           if (source === "scratch") fields.verdict = string(verdicts["scratch:" + path]);
           items.push({
@@ -283,7 +292,7 @@ async function buildIndex(sources, includeNoise) {
       // All three roots are optional.
     }
   }
-  attachContentHashes(items, rootBySource);
+  await attachContentHashes(items, rootBySource);
   items.push(...pruned);
   counts.generated += pruned.length;
   items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
@@ -476,7 +485,9 @@ function classifyItemError(error) {
   if (code === "ENOENT") return "file not found";
   if (code === "EACCES" || code === "EPERM") return "not readable";
   if (error?.message === "Metadata too large") return "metadata too large";
-  if (error?.message === "Invalid manifest" || error?.message === "Invalid verdicts") return "metadata unreadable";
+  if (error instanceof SyntaxError || error?.message === "Invalid manifest" || error?.message === "Invalid verdicts" || error?.message === "Invalid metadata path") {
+    return "metadata unreadable";
+  }
   return "invalid or missing asset";
 }
 
@@ -540,21 +551,61 @@ function updateAssetBatch(home, cwd, { project, items, verdict: defaultVerdict }
       }
       const stat = mediaStat(root, path);
       if (source === "generated") {
-        const [lane, unit, ...file] = path.split("/");
-        if (!file.length) { failItem(item, "invalid path"); continue; }
+        const [lane, unit, ...fileParts] = path.split("/");
+        const relFile = fileParts.length ? posix.normalize(fileParts.join("/").replaceAll("\\", "/")) : "";
+        const canUseManifest = Boolean(fileParts.length && relFile !== "gallery.png" && safeMedia(relFile));
+        if (!canUseManifest) {
+          if (!stat) { failItem(item, "file not found"); continue; }
+          if (!stateRoot) {
+            stateRoot = mutationRoot(home, "generated", project, true);
+            state = readVerdicts(stateRoot);
+          }
+          const key = "generated:" + path;
+          if (verdict === null) {
+            if (key in state) {
+              delete state[key];
+              stateChanged = true;
+              stateItems.push(item);
+            } else {
+              succeededCount++;
+            }
+          } else if (state[key] !== verdict) {
+            state[key] = verdict;
+            stateChanged = true;
+            stateItems.push(item);
+          } else {
+            succeededCount++;
+          }
+          continue;
+        }
         const dir = lane + "/" + unit;
         if (!units.has(dir)) {
           try {
-            units.set(dir, { root, manifest: manifestFor(root, dir, budget), changed: false, items: [], unchangedCount: 0 });
+            const loaded = manifestFor(root, dir, budget);
+            if (loaded) {
+              units.set(dir, { root, manifest: loaded, changed: false, items: [], unchangedCount: 0 });
+            } else {
+              const data = { lane, unit, entries: [] };
+              units.set(dir, { root, manifest: { data, entries: new Map(), unit, lane }, changed: false, items: [], unchangedCount: 0 });
+            }
           } catch (err) {
             units.set(dir, { root, error: classifyItemError(err), items: [], unchangedCount: 0 });
           }
         }
         const record = units.get(dir);
         if (record.error) { failItem(item, record.error); continue; }
-        const entry = record.manifest?.entries.get(file.join("/"));
-        if (!entry || (!stat && entry.pruned !== true)) {
-          failItem(item, !stat ? "file not found" : "missing manifest entry");
+        let entry = record.manifest?.entries.get(relFile);
+        if (!entry) {
+          if (!stat) { failItem(item, "file not found"); continue; }
+          if (verdict === null) {
+            record.unchangedCount++;
+            continue;
+          }
+          entry = { file: relFile };
+          record.manifest.data.entries.push(entry);
+          record.manifest.entries.set(relFile, entry);
+        } else if (!stat && entry.pruned !== true) {
+          failItem(item, "file not found");
           continue;
         }
         if (verdict === null) {
@@ -646,12 +697,32 @@ function updateAsset(home, cwd, action, body) {
   const root = source === "project" ? cwd : mutationRoot(home, source, project);
   const stat = mediaStat(root, path);
   if (source === "generated") {
-    const [lane, unit, ...file] = path.split("/");
-    requireValid(file.length);
+    const [lane, unit, ...fileParts] = path.split("/");
+    const relFile = fileParts.length ? posix.normalize(fileParts.join("/").replaceAll("\\", "/")) : "";
+    const canUseManifest = Boolean(fileParts.length && relFile !== "gallery.png" && safeMedia(relFile));
+    if (!canUseManifest) {
+      requireValid(action === "status" && stat);
+      const stateRoot = mutationRoot(home, "generated", project, true);
+      const state = readVerdicts(stateRoot);
+      const key = "generated:" + path;
+      if (verdict === null) delete state[key];
+      else state[key] = verdict;
+      commitJson(stageJson(stateRoot, STATE, state));
+      return { ok: true };
+    }
     const dir = lane + "/" + unit;
-    const manifest = manifestFor(root, dir);
-    const entry = manifest?.entries.get(file.join("/"));
-    requireValid(entry && (stat || entry.pruned === true));
+    const loaded = manifestFor(root, dir);
+    const manifest = loaded ?? { data: { lane, unit, entries: [] }, entries: new Map(), unit, lane };
+    let entry = manifest.entries.get(relFile);
+    if (!entry) {
+      requireValid(stat);
+      if (action === "status" && verdict === null) return { ok: true };
+      entry = { file: relFile };
+      manifest.data.entries.push(entry);
+      manifest.entries.set(relFile, entry);
+    } else {
+      requireValid(stat || entry.pruned === true);
+    }
     if (action === "pin") entry.pinned = pinned;
     else if (verdict === null) delete entry.verdict;
     else entry.verdict = verdict;

@@ -22,7 +22,7 @@ import {
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
-import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
+import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -1841,9 +1841,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [sortCursor, setSortCursor] = useState(0);
   const [sortKeyAnchor, setSortKeyAnchor] = useState<string>();
   const [sortBusy, setSortBusy] = useState(false);
+  const sortBusyRef = useRef(false);
   const [sortNotice, setSortNotice] = useState("");
   const [sortError, setSortError] = useState("");
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const undoStackRef = useRef<UndoEntry[]>([]);
+  useEffect(() => { undoStackRef.current = undoStack; }, [undoStack]);
   const browseScrollRef = useRef<HTMLDivElement>(null);
   const browseScrollPos = useRef(0);
   const initialModePicked = useRef(false);
@@ -2010,14 +2013,44 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       setSortCursor(idx);
     }
   }, [sortEntries, sortOpen]);
-  const applyVerdictBatch = async (entries: readonly DedupedAsset[], verdict: VerdictValue, label: string, stayCursor = false) => {
-    if (!canSend || !cwd || sortBusy || !entries.length || DEMO) return;
+  const applyVerdictBatch = async (
+    entries: readonly DedupedAsset[],
+    verdict: VerdictValue,
+    label: string,
+    stayCursor = false,
+  ): Promise<{ ok: boolean; succeededCount: number; failedCount: number }> => {
+    if (!canSend || !cwd || sortBusyRef.current || !entries.length || DEMO) {
+      return { ok: false, succeededCount: 0, failedCount: 0 };
+    }
+    const skippedFailures: BatchFailure[] = [];
+    const seenSkipped = new Set<string>();
+    for (const entry of entries) {
+      for (const copy of entry.copies) {
+        const reason = unsortableReason(copy);
+        if (!reason) continue;
+        const key = assetKey(copy);
+        if (seenSkipped.has(key)) continue;
+        seenSkipped.add(key);
+        skippedFailures.push({
+          source: copy.manifest?.source ?? "project",
+          path: copy.path,
+          error: reason,
+        });
+      }
+    }
     const undo = buildUndoEntry(label, entries, verdicts, verdict);
-    if (!undo.items.length) return;
+    if (!undo.items.length) {
+      if (skippedFailures.length) {
+        setSortNotice("");
+        setSortError(formatBatchFailures(skippedFailures, 0));
+      }
+      return { ok: false, succeededCount: 0, failedCount: skippedFailures.length };
+    }
+    sortBusyRef.current = true;
     setSortBusy(true);
     setSortError("");
     setSortNotice("");
-    // Optimistically update local view so Remove/Keep hides or updates straight away.
+    // Optimistically update only writable copies so read-only/pruned items never appear changed.
     setChanges((current) => {
       const next = new Map(current);
       for (const item of undo.items) {
@@ -2028,12 +2061,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     });
     try {
       const result = await mutateBoardStatusBatch(cwd, undo.items.map((item) => ({ asset: item.asset, verdict })));
+      const allFailed = [...skippedFailures, ...result.failed];
       const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
       const succeededItems = failedKeys.size
         ? undo.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
         : undo.items;
       if (failedKeys.size) {
-        // Revert only the failed items; the rest stay applied.
+        // Revert only the failed writable items; already-saved items stay applied.
         setChanges((current) => {
           const next = new Map(current);
           for (const item of undo.items) {
@@ -2042,11 +2076,17 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           }
           return next;
         });
-        setSortError(formatBatchFailures(result.failed, succeededItems.length));
+      }
+      if (allFailed.length) {
+        setSortError(formatBatchFailures(allFailed, succeededItems.length));
       }
       if (succeededItems.length) {
-        setUndoStack((stack) => pushUndo(stack, { ...undo, items: succeededItems }));
-        if (!failedKeys.size) setSortNotice(`${label}: ${entries.length}.`);
+        setUndoStack((stack) => {
+          const next = pushUndo(stack, { ...undo, items: succeededItems });
+          undoStackRef.current = next;
+          return next;
+        });
+        if (!allFailed.length) setSortNotice(`${label}: ${entries.length}.`);
         if (sortOpen && stayCursor) {
           if (browseFilter === "all") {
             setSortCursor((c) => clampSortCursor(c + 1, sortEntries.length));
@@ -2055,8 +2095,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           }
         }
       }
+      return {
+        ok: allFailed.length === 0 && succeededItems.length > 0,
+        succeededCount: succeededItems.length,
+        failedCount: allFailed.length,
+      };
     } catch (err) {
-      // Revert optimistic changes if the server refused the write.
+      // Revert optimistic changes if an unexpected error occurred.
       setChanges((current) => {
         const next = new Map(current);
         for (const item of undo.items) {
@@ -2066,14 +2111,19 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         return next;
       });
       setSortError(err instanceof Error ? err.message : "Could not save that change.");
+      return { ok: false, succeededCount: 0, failedCount: undo.items.length + skippedFailures.length };
     } finally {
+      sortBusyRef.current = false;
       setSortBusy(false);
     }
   };
-  const undoLastSortAction = async () => {
-    if (!canSend || !cwd || sortBusy || DEMO) return;
-    const { entry, rest } = popUndo(undoStack);
-    if (!entry) return;
+  const undoLastSortAction = async (): Promise<{ ok: boolean; succeededCount: number; failedCount: number }> => {
+    if (!canSend || !cwd || sortBusyRef.current || DEMO) {
+      return { ok: false, succeededCount: 0, failedCount: 0 };
+    }
+    const { entry, rest } = popUndo(undoStackRef.current);
+    if (!entry) return { ok: false, succeededCount: 0, failedCount: 0 };
+    sortBusyRef.current = true;
     setSortBusy(true);
     setSortError("");
     setSortNotice("");
@@ -2088,29 +2138,41 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     try {
       const result = await mutateBoardStatusBatch(cwd, entry.items.map((item) => ({ asset: item.asset, verdict: item.before as VerdictValue })));
       const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
+      const failedItems = failedKeys.size
+        ? entry.items.filter((item) => failedKeys.has(assetKey(item.asset)))
+        : [];
       const succeededItems = failedKeys.size
         ? entry.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
         : entry.items;
-      if (failedKeys.size) {
+      if (failedItems.length) {
         setChanges((current) => {
           const next = new Map(current);
-          for (const item of entry.items) {
+          for (const item of failedItems) {
             const key = assetKey(item.asset);
-            if (failedKeys.has(key)) next.set(key, { ...next.get(key), verdict: item.after });
+            next.set(key, { ...next.get(key), verdict: item.after });
           }
           return next;
         });
+        // Keep failed items on the undo stack so the owner can retry undoing them.
+        const nextStack = [...rest, { ...entry, items: failedItems }];
+        undoStackRef.current = nextStack;
+        setUndoStack(nextStack);
         setSortError(formatBatchFailures(result.failed, succeededItems.length));
-      }
-      if (succeededItems.length) {
+      } else {
+        undoStackRef.current = rest;
         setUndoStack(rest);
-        if (!failedKeys.size) setSortNotice(`Undid ${entry.label.toLowerCase()}.`);
-        if (sortOpen && succeededItems[0]) {
-          const key = assetKey(succeededItems[0].asset);
-          setSortKeyAnchor(key);
-          pendingUndoKey.current = key;
-        }
+        setSortNotice(`Undid ${entry.label.toLowerCase()}.`);
       }
+      if (sortOpen && succeededItems[0]) {
+        const key = assetKey(succeededItems[0].asset);
+        setSortKeyAnchor(key);
+        pendingUndoKey.current = key;
+      }
+      return {
+        ok: failedItems.length === 0 && succeededItems.length > 0,
+        succeededCount: succeededItems.length,
+        failedCount: failedItems.length,
+      };
     } catch (err) {
       setChanges((current) => {
         const next = new Map(current);
@@ -2121,7 +2183,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         return next;
       });
       setSortError(err instanceof Error ? err.message : "Could not undo that change.");
+      return { ok: false, succeededCount: 0, failedCount: entry.items.length };
     } finally {
+      sortBusyRef.current = false;
       setSortBusy(false);
     }
   };
@@ -2324,6 +2388,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           filterLabel={SORT_FILTER_OPTIONS.find((opt) => opt.id === browseFilter)?.label ?? "To review"}
           busy={sortBusy}
           canSend={canSend}
+          error={sortError}
+          notice={sortNotice}
           lastUndo={lastUndo}
           onKeep={(entry) => void applyVerdictBatch([entry], "PASS", "Kept", true)}
           onRemove={(entry) => void applyVerdictBatch([entry], "REMOVED", "Removed", true)}

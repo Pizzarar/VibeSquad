@@ -516,3 +516,66 @@ test("directory scan continues past the old 20,000 visit limit", async (t) => {
   assert.equal(result.skippedFolders.length, 0);
   assert.ok(result.items.some((item) => item.name === "zzz_last.png"));
 });
+
+test("manifest-less generated files can be sorted safely via manifest writer or sidecar state, while bad manifests fail closed", async (t) => {
+  const { generated, post, index } = await mutationFixture(t);
+  put(join(generated, "art/nomanifest/first.png"));
+  put(join(generated, "art/withmanifest/listed.png"));
+  put(join(generated, "art/withmanifest/unlisted.png"));
+  put(join(generated, "art/withmanifest/gallery.png"));
+  put(join(generated, "art/withmanifest/manifest.json"), JSON.stringify({
+    lane: "art", unit: "withmanifest", entries: [{ file: "listed.png", verdict: "PASS" }],
+  }));
+  put(join(generated, "loose.png"));
+  put(join(generated, "art/corrupt/manifest.json"), "{not-json");
+  put(join(generated, "art/corrupt/pic.png"));
+
+  // Single status on folder with no manifest creates manifest.json safely
+  const r1 = await post("status", { source: "generated", path: "art/nomanifest/first.png", verdict: "PASS" });
+  assert.equal(r1.status, 200);
+  assert.deepEqual(json(join(generated, "art/nomanifest/manifest.json")), {
+    lane: "art", unit: "nomanifest", entries: [{ file: "first.png", verdict: "PASS" }],
+  });
+
+  // Batch status appends unlisted entry, preserves existing entry, stores gallery.png & loose.png in sidecar
+  const r2 = await post("status", {
+    items: [
+      { source: "generated", path: "art/withmanifest/unlisted.png", verdict: "REMOVED" },
+      { source: "generated", path: "art/withmanifest/gallery.png", verdict: "PASS" },
+      { source: "generated", path: "loose.png", verdict: "REDO" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal((await r2.json()).updatedCount, 3);
+  const wm = json(join(generated, "art/withmanifest/manifest.json"));
+  assert.equal(wm.entries.find((e) => e.file === "listed.png").verdict, "PASS");
+  assert.equal(wm.entries.find((e) => e.file === "unlisted.png").verdict, "REMOVED");
+
+  resetDarkroomCache();
+  const after = await index();
+  assert.equal(after.items.find((i) => i.path === "art/nomanifest/first.png").verdict, "PASS");
+  assert.equal(after.items.find((i) => i.path === "art/withmanifest/unlisted.png").verdict, "REMOVED");
+  assert.equal(after.items.find((i) => i.path === "art/withmanifest/gallery.png").verdict, "PASS");
+  assert.equal(after.items.find((i) => i.path === "loose.png").verdict, "REDO");
+
+  // Corrupt manifest still fails closed and reports metadata unreadable
+  const bad = await post("status", {
+    items: [{ source: "generated", path: "art/corrupt/pic.png", verdict: "PASS" }],
+  });
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json();
+  assert.equal(badBody.ok, false);
+  assert.equal(badBody.failed[0].error, "metadata unreadable");
+});
+
+test("async content hashing stays accurate and bounded across duplicate files", async (t) => {
+  const { generated, index } = await fixture(t);
+  const payload = Buffer.alloc(192 * 1024, 0x42);
+  put(join(generated, "d1/a.png"), payload);
+  put(join(generated, "d2/b.png"), payload);
+  const { items } = await index();
+  const a = items.find((i) => i.path === "d1/a.png");
+  const b = items.find((i) => i.path === "d2/b.png");
+  assert.match(a.contentHash, /^[0-9a-f]{64}$/);
+  assert.equal(a.contentHash, b.contentHash);
+});

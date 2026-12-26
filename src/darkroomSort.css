@@ -628,6 +628,23 @@ html:root .dr-root .dr-browse-quick button {
   gap: 4px;
 }
 
+.dr-sort-alert {
+  flex: none;
+  padding: 6px 14px;
+  font-size: 13px;
+  background: var(--dr-control);
+  border-bottom: 1px solid var(--dr-line);
+  color: var(--dr-ink);
+}
+
+.dr-sort-alert[role="alert"] {
+  color: var(--dr-reject, #ff9b9b);
+}
+
+html[data-theme="light"] .dr-root .dr-sort-alert[role="alert"] {
+  color: var(--dr-reject, #a52034);
+}
+
 .dr-sort-stage {
   position: relative;
   flex: 1;
