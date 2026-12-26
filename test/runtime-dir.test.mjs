@@ -91,14 +91,14 @@ test("forge 11-23: test env drops inherited live/identity vars, keeps test knobs
   const env = childEnv({
     VIBESQUAD_MESHNET_HOST: "live.example", VIBESQUAD_MESHNET_IP: "100.1.2.3", VIBESQUAD_LAN: "1", VIBESQUAD_PORT: "4180",
     VIBESQUAD_START_RUNNER: "1", VIBESQUAD_TEAMS_FILE: "/live/teams.json", VS_LANE: "bug-chaser", VS_AGENT_TOKEN: "t", PASEO_AGENT_ID: "rn-x",
-    VS_TEST_FILE_TIMEOUT_MS: "5000", VS_BENCH: "1", VS_ALLOW_REAL_HOME: "1", PATH: "/usr/bin",
+    VS_TEST_FILE_TIMEOUT_MS: "5000", VS_BENCH: "1", VS_ALLOW_REAL_HOME: "1", VS_ALLOW_LIVE_SERVER: "1", PATH: "/usr/bin",
     VS_SMOKE: "1", VS_TEST_STRICT_TIMING: "1", VS_TEST_LOAD_FACTOR: "2", VS_TEST_DUMP: "1", VS_SMOKEY: "x",
   });
   // Review M2: VS_SMOKE (live provider smokes) and the VS_TEST_* knobs survive; a look-alike does not.
   assert.deepEqual([env.VS_SMOKE, env.VS_TEST_STRICT_TIMING, env.VS_TEST_LOAD_FACTOR, env.VS_TEST_DUMP, env.VS_SMOKEY], ["1", "1", "2", "1", undefined]);
   for (const k of ["VIBESQUAD_MESHNET_HOST", "VIBESQUAD_MESHNET_IP", "VIBESQUAD_LAN", "VIBESQUAD_PORT", "VIBESQUAD_START_RUNNER", "VIBESQUAD_TEAMS_FILE", "VS_LANE", "VS_AGENT_TOKEN", "PASEO_AGENT_ID"])
     assert.equal(env[k], undefined, k);
-  assert.deepEqual([env.VS_TEST_FILE_TIMEOUT_MS, env.VS_BENCH, env.VS_ALLOW_REAL_HOME, env.PATH], ["5000", "1", "1", "/usr/bin"]);
+  assert.deepEqual([env.VS_TEST_FILE_TIMEOUT_MS, env.VS_BENCH, env.VS_ALLOW_REAL_HOME, env.VS_ALLOW_LIVE_SERVER, env.PATH], ["5000", "1", "1", "1", "/usr/bin"]);
   // TMPDIR: moved only when it sits inside the real ~/.vibesquad (a runner shell's ~/.vibesquad/tmp).
   const home = "/home/someone";
   assert.deepEqual(testTmpdirEnv({}, { platform: "linux", home, current: "/home/someone/.vibesquad/tmp" }), { TMPDIR: "/tmp" });
