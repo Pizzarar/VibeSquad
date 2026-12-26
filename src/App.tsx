@@ -2504,7 +2504,7 @@ export function App() {
           data-testid="dropped-queued-banner"
           role="alert"
         >
-          <div className="dropped-queued-inner">
+          <div>
             <strong>{`${droppedQueued.length} unsent queued ${droppedQueued.length === 1 ? "message" : "messages"} (${droppedQueued.length === 1 ? "chat closed" : "chats closed"})`}</strong>
             <div className="dropped-queued-list">
               {droppedQueued.map((item) => (
