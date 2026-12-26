@@ -1,0 +1,400 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { after, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "rolldown/utils";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { buildFeatureTimeline, featureFullName, featureName } from "../src/featureTimelineLogic.ts";
+
+const root = resolve(import.meta.dirname, "..");
+const dir = mkdtempSync(join(tmpdir(), "vs-w26-overview-nav-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const fxSrc = readFileSync(join(root, "src", "FeatureTimelineView.tsx"), "utf8");
+const fxCode = transformSync("FeatureTimelineView.tsx", fxSrc, { lang: "tsx", jsx: { runtime: "classic" } }).code
+  .replace(/^import \{([^}]*)\} from "react";$/m, (_, names) => `const {${names.replace(/\btype \w+,?/g, "")}} = React;`)
+  .replace(/^import \{([^}]*)\} from "\.\/[^"]+";$/gm, (_, names) => `const {${names.replace(/\btype \w+,?/g, "")}} = new Proxy({}, { get: (_, k) => k === "useInboxCards" ? () => [] : k === "liveErrors" ? r => r.errors ?? [] : k === "explainCode" ? c => c : () => null });`)
+  .replace(/^import type .*$/gm, "");
+writeFileSync(join(dir, "FeatureTimelineView.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + fxCode);
+const { FeatureTimelineView, errorGroupDomId } = await import(pathToFileURL(join(dir, "FeatureTimelineView.mjs")).href);
+
+test("idea-3545 (2): buildFeatureTimeline preserves untruncated fullName while clipping row name at 80 chars", () => {
+  const longGoal = "Implement a comprehensive end-to-end timeline status reporting widget with full fidelity across narrow viewports and detail views";
+  assert.ok(featureName(longGoal).length <= 80);
+  assert.equal(featureFullName(longGoal), longGoal);
+  const tl = buildFeatureTimeline({
+    status: {
+      projects: {},
+      work: [{ workId: "w-long", project: "vibesquad", lane: "desk", state: "building" }],
+      laneNext: { "vibesquad/desk": [{ id: "w-long", goal: longGoal, status: "running" }] },
+    },
+    projectId: "vibesquad",
+    pending: [],
+    views: [{
+      team: { id: "vibesquad", lanes: [{ id: "desk", name: "Desk" }] },
+      lanes: [{
+        lane: { id: "desk", name: "Desk" },
+        members: [{ agent: { id: "a1", status: "running", labels: { unit: "w-long" }, createdAt: "2026-12-21T10:00:00Z", updatedAt: "2026-12-22T10:00:00Z", cwd: "/x" }, kind: "worker", agentType: "implement", attention: null }],
+      }],
+    }],
+    now: 2_000_000_000_000,
+  });
+  const built = tl.shown.find(r => r.fullName === longGoal);
+  assert.ok(built, `expected a shown row with untruncated fullName, got: ${JSON.stringify(tl.shown.map(r => ({ name: r.name, fullName: r.fullName })))}`);
+  assert.ok(built.name.length <= 80);
+  assert.ok(built.name.endsWith("…"));
+});
+
+const row = (key, over = {}) => ({
+  key,
+  name: key,
+  nameSource: "job",
+  state: "running",
+  next: null,
+  reason: null,
+  reasonCode: null,
+  ask: null,
+  tool: null,
+  agentIds: ["a1"],
+  laneIds: ["desk"],
+  dismissAgent: null,
+  errors: [],
+  onlyErrors: false,
+  stopped: false,
+  ...over,
+});
+
+test("idea-3546: errorGroupDomId differentiates errors sharing the first 40 characters", () => {
+  const prefix = "Provider connection timed out after 30000ms while waiting for ";
+  const a = errorGroupDomId(prefix + "stream A");
+  const b = errorGroupDomId(prefix + "stream B");
+  assert.notEqual(a, b, "distinct errors sharing first 40 chars must have distinct DOM ids");
+  assert.equal(a, errorGroupDomId(prefix + "stream A"), "id must be deterministic");
+  assert.match(a, /^fx-eg-[A-Za-z0-9-]+-[a-z0-9]+$/);
+});
+
+test("idea-3545 (1)(2): detail omits raw @lane handle, avoids single-lane repeat, and shows fullName", () => {
+  const longName = "Implement a comprehensive end-to-end timeline status reporting widget with full fidelity across narrow viewports and detail views";
+  const shortName = longName.slice(0, 79) + "…";
+  const tl = {
+    known: true,
+    shown: [row("f1", { name: shortName, fullName: longName, laneIds: ["desk"] })],
+    quiet: [],
+    coming: [],
+    approved: [],
+    counts: { now: 1, needsYou: 0, coming: 0, done: null },
+    doneWindow: "",
+  };
+  const htmlSingle = renderToStaticMarkup(React.createElement(FeatureTimelineView, {
+    timeline: tl,
+    live: true,
+    gateNote: "",
+    selectedKey: "f1",
+    onSelect() {},
+    onAsk() {},
+    laneName: id => (id === "desk" ? "Desk Redesign" : id === "art" ? "Art Direction" : id),
+  }));
+  assert.ok(htmlSingle.includes(`title="${longName}">${longName}</strong>`), "detail heading shows full untruncated name");
+  assert.doesNotMatch(htmlSingle, /@desk/, "detail must not leak raw @lane handle");
+  assert.doesNotMatch(htmlSingle, /data-testid="fx-detail-lanes"/, "single-lane detail must not repeat the lane name in footer");
+
+  const htmlMulti = renderToStaticMarkup(React.createElement(FeatureTimelineView, {
+    timeline: { ...tl, shown: [row("f1", { name: shortName, fullName: longName, laneIds: ["desk", "art"] })] },
+    live: true,
+    gateNote: "",
+    selectedKey: "f1",
+    onSelect() {},
+    onAsk() {},
+    laneName: id => (id === "desk" ? "Desk Redesign" : id === "art" ? "Art Direction" : id),
+  }));
+  assert.match(htmlMulti, /data-testid="fx-detail-lanes">Lanes: Desk Redesign, Art Direction<\/small>/);
+  assert.doesNotMatch(htmlMulti, /@desk|@art/);
+});
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const ERR_PREFIX = "Provider connection timed out after 30000ms while calling ";
+const TEAMS = [{
+  id: "vibesquad",
+  name: "VibeSquad",
+  lanes: [
+    { id: "hub", name: "Hub", hub: true },
+    { id: "desk", name: "Desk Redesign" },
+    { id: "art", name: "Art Direction" },
+  ],
+}];
+
+async function withApp(t, { skin = "off", agents, scheduler, decisions = [], url = "/?team=vibesquad&focus=1", viewport = { width: 1440, height: 900 } }, body) {
+  const skinInit = skin === "off" ? `localStorage.setItem("vs.skin","off");` : `localStorage.setItem("vs.skin","final-mock");`;
+  const schedJson = JSON.stringify(scheduler ?? { projects: { vibesquad: { waveNumber: 1 } }, work: [], laneNext: {}, promises: [] });
+  let decisionItems = [...decisions];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      defaultTimeout: 8000,
+      contextOptions: { viewport, colorScheme: "dark" },
+      initScript: `${skinInit}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");
+        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},50);} close(){} addEventListener(){} };`,
+      routeHandlers: [
+        ["**/__vibesquad/**", r => r.request().method() === "GET" ? r.fallback() : r.fulfill({ status: 403, json: { ok: false } })],
+        ["**/api/teams", r => r.fulfill({ json: { teams: TEAMS, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+        ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
+        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+        ["**/__vibesquad/scheduler/status", r => r.fulfill({ json: JSON.parse(schedJson) })],
+        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: true }] } })],
+        [/\/__vibesquad\/return(?:\?|$)/, r => r.fulfill({ json: { projects: [] } })],
+        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisionItems } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+        [/\/__vibesquad\/proposals(?:\/|\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [], stages: {} } })],
+      ],
+      url: baseUrl + url,
+    });
+    await body(page, { setDecisions(next) { decisionItems = next; } });
+  });
+}
+
+test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser Back, reopens on Forward, and exits on station click", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  for (const skin of ["off", "final-mock"]) {
+    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+      await page.locator("#station-tab-timeline").waitFor();
+      if (skin === "off") {
+        await page.locator(".shell-v2-cockpit-menu > summary").click();
+        await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+      } else {
+        await page.getByTestId("shell-v2-mock-more-trigger").click();
+        await page.getByTestId("shell-v2-mock-overview").click();
+      }
+      const title = page.getByTestId("boring-overview-title");
+      await title.waitFor();
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 3000 });
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-overview-title", `${skin}: focus lands on overview heading`);
+
+      // Browser Back closes overview without leaving VibeSquad.
+      await page.goBack();
+      await page.waitForFunction(() => {
+        const t = document.querySelector('[data-testid="boring-overview-title"]');
+        return !t || getComputedStyle(t).display === "none" || !t.checkVisibility?.();
+      }, null, { timeout: 4000 });
+      assert.ok(page.url().includes("team=vibesquad"), `${skin}: Back stays in VibeSquad (${page.url()})`);
+      assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true, `${skin}: station panel visible again after Back`);
+
+      // Forward reopens overview.
+      await page.goForward();
+      await title.waitFor({ state: "visible", timeout: 4000 });
+      assert.equal(await title.isVisible(), true, `${skin}: Forward reopens overview`);
+
+      // Clicking a station tab directly exits overview cleanly.
+      await page.locator("#station-tab-usage").click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+      assert.equal(await page.getByTestId("boring-overview-title").count(), 0, `${skin}: opening station from overview clears overview state`);
+      assert.equal(await page.locator("#station-tab-usage").getAttribute("aria-pressed"), "true", `${skin}: station tab marked active after exiting overview`);
+    });
+  }
+});
+
+test("idea-3579: answer notice moves to visible AnswerNoticeDock while station panel covers mounted Decide", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  const initial = [
+    {
+      id: "d-gone",
+      ask: "Ship the probe build?",
+      kind: "answer",
+      decides: "Release gate",
+      squad: "vibesquad",
+      lane: "hub",
+      ts: Date.now() - 1000,
+      source: "log",
+      structured: true,
+      lean: "Yes",
+      alts: [],
+    },
+  ];
+  for (const skin of ["off", "final-mock"]) {
+    await withApp(t, { skin, agents, decisions: initial, url: "/?team=vibesquad&view=decisions" }, async (page, { setDecisions }) => {
+      await page.getByTestId("boring-decisions-view").waitFor();
+      const input = page.locator('[data-testid="boring-decision-input-d-gone"]:visible').first();
+      await input.waitFor({ timeout: 5000 });
+      await input.fill("Ship it after the check");
+      setDecisions([]);
+      // Trigger an immediate decisions refetch by leaving Decide briefly and returning via history popstate (works in both skins).
+      await page.evaluate(() => {
+        document.activeElement?.blur?.();
+        history.pushState(null, "", "/?team=vibesquad&focus=1");
+        dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-decisions-view"]'), null, { timeout: 5000 });
+      await page.evaluate(() => {
+        history.pushState(null, "", "/?team=vibesquad&view=decisions");
+        dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await page.getByTestId("boring-decisions-view").waitFor({ state: "visible", timeout: 5000 });
+      await page.getByTestId("answer-notice-gone:d-gone").waitFor({ state: "visible", timeout: 8000 });
+      assert.equal(await page.getByTestId("answer-notice-dock").count(), 0, `${skin}: Decide owns notice host when visible`);
+
+      // Open Timeline station panel directly over mounted Decide.
+      await page.locator("#station-tab-timeline").click();
+      await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 5000 });
+      const dock = page.getByTestId("answer-notice-dock");
+      await dock.waitFor({ state: "visible", timeout: 5000 });
+      const dockNotice = dock.getByTestId("answer-notice-gone:d-gone");
+      const box = await dockNotice.boundingBox();
+      assert.ok(box && box.height > 0, `${skin}: answer notice must be visible in dock while station covers Decide`);
+
+      // Close the station panel (Escape) -> in skin=off, Decide is revealed and owns notice host again.
+      await page.keyboard.press("Escape");
+      if (skin === "off") {
+        await page.waitForFunction(() => !document.querySelector('[data-testid="answer-notice-dock"]'), null, { timeout: 5000 });
+        assert.equal(await page.getByTestId("answer-notice-gone:d-gone").isVisible(), true, `${skin}: notice visible back in Decide`);
+      }
+    });
+  }
+});
+
+test("idea-3545 (3), idea-3546, idea-3560 (4): browser Coming total on clip, unique error group ids, Coming Open for Buddy lane", { skip, timeout: 90_000 }, async t => {
+  const recent = new Date().toISOString();
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-art-bs", title: "Art Buddy", status: "idle", labels: { team: "vibesquad", lane: "art", role: "brainstorm" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-e1", title: "Worker E1", status: "error", updatedAt: recent, lastError: ERR_PREFIX + "endpoint alpha", labels: { team: "vibesquad", lane: "desk", role: "worker", feature: "feat-alpha-one" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-e2", title: "Worker E2", status: "error", updatedAt: recent, lastError: ERR_PREFIX + "endpoint alpha", labels: { team: "vibesquad", lane: "desk", role: "worker", feature: "feat-alpha-two" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-e3", title: "Worker E3", status: "error", updatedAt: recent, lastError: ERR_PREFIX + "endpoint beta", labels: { team: "vibesquad", lane: "desk", role: "worker", feature: "feat-beta-one" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-e4", title: "Worker E4", status: "error", updatedAt: recent, lastError: ERR_PREFIX + "endpoint beta", labels: { team: "vibesquad", lane: "desk", role: "worker", feature: "feat-beta-two" } },
+  ];
+  const scheduler = {
+    projects: { vibesquad: { waveNumber: 1 } },
+    work: [],
+    laneNext: {
+      "vibesquad/art": [{ id: "c1", goal: "First very long upcoming feature title that forces clipping on narrow viewports", status: "open" }],
+      "vibesquad/desk": [
+        { id: "c2", goal: "Second very long upcoming feature title that also contributes to clipping", status: "open" },
+        { id: "c3", goal: "Third very long upcoming feature title in the queue", status: "open" },
+        { id: "c4", goal: "Fourth upcoming feature title", status: "open" },
+        { id: "c5", goal: "Fifth upcoming feature title", status: "open" },
+      ],
+    },
+    promises: [],
+  };
+  await withApp(t, { skin: "off", agents, scheduler, viewport: { width: 700, height: 900 }, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.waitFor();
+    // idea-3546: open both error groups and assert unique ids matching aria-controls.
+    const heads = fx.locator(".fx-eg-head");
+    const headCount = await heads.count();
+    assert.equal(headCount, 2, `two distinct error groups (got ${headCount}; text=${await fx.innerText()})`);
+    await heads.nth(0).click();
+    await heads.nth(1).click();
+    const ids = await fx.evaluate(() => {
+      const h = [...document.querySelectorAll(".fx-eg-head")].map(el => el.getAttribute("aria-controls"));
+      const l = [...document.querySelectorAll(".fx-eg-list")].map(el => el.id);
+      return { h, l };
+    });
+    assert.equal(new Set(ids.h).size, 2, `aria-controls must be unique: ${JSON.stringify(ids.h)}`);
+    assert.deepEqual(ids.h, ids.l, "each aria-controls matches its opened list id");
+
+    // idea-3545 (3): clipped Coming line shows total count instead of misleading "+2 more".
+    const more = fx.getByTestId("fx-coming-more");
+    await more.waitFor();
+    assert.equal((await more.innerText()).trim(), "· 5 total", "clipped Coming line shows total matching Coming tile");
+
+    // idea-3560 (4): Coming row for lane with live Buddy (no live lead) still shows Open button.
+    await fx.getByTestId("fx-coming-line").click();
+    const artRow = fx.getByTestId("fx-coming-row").first();
+    await artRow.waitFor();
+    assert.equal(await artRow.getByTestId("fx-coming-open").count(), 1, "Coming Open shown for lane with live Buddy and no live lead");
+  });
+});
+
+test("idea-3602: FeatureGantt KPI label reads 'features waiting on you'", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  await withApp(t, { skin: "final-mock", agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+    const kpi = page.getByTestId("fg-kpi-waiting");
+    await kpi.waitFor();
+    assert.match(await kpi.innerText(), /features waiting on you/i);
+  });
+});
+
+test("idea-3545 (4): FeatureTimelineView interactive links and buttons are >= 44px tall at 390px and 320px", { skip, timeout: 60_000 }, async t => {
+  const timelineCss = readFileSync(join(root, "src", "shellV2Timeline.css"), "utf8");
+  const boardCss = readFileSync(join(root, "src", "timelineBoardView.css"), "utf8");
+  const errA = ERR_PREFIX + "endpoint alpha";
+  const errB = ERR_PREFIX + "endpoint beta";
+  const tl = {
+    known: true,
+    shown: [
+      row("f1", { state: "needs-owner", ask: { id: "d1", text: "Ship it?" }, laneIds: ["desk"] }),
+      row("f2", { state: "errored", reason: errA, errors: [{ id: "e1", reason: errA }], onlyErrors: true, laneIds: ["desk"] }),
+      row("f3", { state: "errored", reason: errA, errors: [{ id: "e2", reason: errA }], onlyErrors: true, laneIds: ["desk"] }),
+      row("f4", { state: "errored", reason: errB, errors: [{ id: "e3", reason: errB }], onlyErrors: true, laneIds: ["desk"] }),
+    ],
+    quiet: [row("q1", { state: "idle", agentIds: [] })],
+    coming: [{ key: "c1", name: "Upcoming item", source: "unit", laneId: "desk", state: "todo", awaitingOwnerOk: false }],
+    approved: [],
+    counts: { now: 3, needsYou: 1, coming: 1, done: 0 },
+    doneWindow: "",
+  };
+  const markup = renderToStaticMarkup(React.createElement(FeatureTimelineView, {
+    timeline: tl,
+    projectId: "vibesquad",
+    live: true,
+    gateNote: "",
+    selectedKey: "f1",
+    onSelect() {},
+    onAsk() {},
+    onOpenAgent() {},
+    onOpenDecide() {},
+    laneName: id => id,
+  }));
+  const html = `<!doctype html><html data-vibe="boring" data-theme="dark"><head><meta charset="utf-8"><style>${boardCss}\n${timelineCss}</style></head><body style="margin:0"><div class="shell-v2-timeline">${markup}</div></body></html>`;
+  for (const width of [390, 320]) {
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage }) => {
+      const { page } = await openPage({
+        defaultTimeout: 5000,
+        contextOptions: { viewport: { width, height: 844 }, colorScheme: "dark" },
+        url: "about:blank",
+      });
+      await page.setContent(html);
+      const tooSmall = await page.evaluate(() => {
+        const selectors = [
+          ".fx .fx-linkbtn",
+          ".fx .fx-btn",
+          ".fx .fx-coming-line",
+          ".fx .fx-quiet > button",
+          ".fx .fx-eg-head",
+          ".fx .fx-name",
+          ".fx .fx-tile",
+          ".fx .tb-detail-actions button",
+          ".fx .tb-detail-x",
+        ];
+        const bad = [];
+        let checked = 0;
+        for (const sel of selectors) {
+          for (const el of document.querySelectorAll(sel)) {
+            checked++;
+            const h = el.getBoundingClientRect().height;
+            if (h < 43.9) bad.push({ sel, text: el.textContent?.trim(), h });
+          }
+        }
+        return { checked, bad };
+      });
+      assert.ok(tooSmall.checked >= 10, `${width}px: expected >=10 interactive controls checked, got ${tooSmall.checked}`);
+      assert.deepEqual(tooSmall.bad, [], `${width}px: expected all FeatureTimelineView controls >= 44px tall, got ${JSON.stringify(tooSmall.bad)}`);
+    });
+  }
+});

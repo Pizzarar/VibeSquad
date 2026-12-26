@@ -975,6 +975,21 @@ const subscribeDecisionView = (f: () => void) => {
 export const getBoringDecisionView = () => decisionViewOpen;
 export const useBoringDecisionView = () => useSyncExternalStore(subscribeDecisionView, getBoringDecisionView, () => false);
 
+/** True while a non-cockpit station panel covers the mounted Decide page (CSS hides Decide, so the fallback dock shows answer notices, idea-3579). */
+let stationCoversDecide = false;
+const stationCoverSubs = new Set<() => void>();
+export function setStationCoversDecide(covered: boolean) {
+  if (covered === stationCoversDecide) return;
+  stationCoversDecide = covered;
+  for (const f of stationCoverSubs) f();
+}
+const subscribeStationCover = (f: () => void) => {
+  stationCoverSubs.add(f);
+  return () => void stationCoverSubs.delete(f);
+};
+export const getStationCoversDecide = () => stationCoversDecide;
+export const useStationCoversDecide = () => useSyncExternalStore(subscribeStationCover, getStationCoversDecide, () => false);
+
 const EMPTY_OVERRIDES: DecisionFilterOverrides = {};
 let filterOverrides: DecisionFilterOverrides | null = null;
 const filterSubs = new Set<() => void>();
@@ -3873,7 +3888,9 @@ export function BoringDecisionDesk({
   const deferredFeed = useMemo(() => groupFeedBySquad(deferred), [deferred]);
   const stagedDeferred = deferred.some((item) => Boolean(staged[item.id]));
   // One answerable copy (R9): this surface publishes what it can answer; an ask a higher surface owns becomes a jump row here.
-  const surfaceToken = useRegisterAnswerSurface(cardsOnly ? "column" : "queue", !moreOnly && !parked,
+  // When a station panel covers the mounted Decide page, yield ownership so the visible AnswerNoticeDock lists notices (idea-3579).
+  const coveredByStation = useStationCoversDecide();
+  const surfaceToken = useRegisterAnswerSurface(cardsOnly ? "column" : "queue", !moreOnly && !parked && !coveredByStation,
     useMemo(() => [...feedItems, ...offscreenItems].map((i) => i.id), [feedItems, offscreenItems]));
   const elsewhere = (id: string) => answerElsewhere(owners, surfaceToken, id);
   const ownedItems = useMemo(() => visibleItems.filter((i) => !answerElsewhere(owners, surfaceToken, i.id)), [visibleItems, owners, surfaceToken]);

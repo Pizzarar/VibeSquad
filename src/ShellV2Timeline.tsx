@@ -1132,9 +1132,17 @@ export function ShellV2Timeline({ project }: { project: string }) {
     .filter((slot): slot is ProposedSlot => slot.state === "proposed").map(slot => [slot.key, slot])), [scheduler.status, project, pending.rows]);
   const comingActions = (row: ComingRow) => {
     const slot = canEdit && row.source === "proposal" ? proposedByKey.get(row.key) : undefined;
-    const lead = row.laneId ? view?.lanes.find(({ lane }) => same(lane.id, row.laneId))?.lead?.agent : undefined;
-    const leadId = lead && !lead.archived && !lead.archivedAt && lead.status !== "closed" ? lead.id : null;
-    return { approve: slot ? () => setApproval(slot) : undefined, open: leadId ? () => openAgent(leadId) : undefined };
+    const laneView = row.laneId ? view?.lanes.find(({ lane }) => same(lane.id, row.laneId)) : undefined;
+    const liveAgentId = (a: { id: string; archived?: boolean; archivedAt?: string | null; status?: string } | undefined) =>
+      a && !a.archived && !a.archivedAt && a.status !== "closed" ? a.id : null;
+    // Open the lane's live lead, else its Buddy, else any live lane member (idea-3560).
+    const openId = laneView
+      ? liveAgentId(laneView.lead?.agent)
+        ?? laneView.members.map(m => m.kind === "brainstorm" ? liveAgentId(m.agent) : null).find(Boolean)
+        ?? laneView.members.map(m => m.kind !== "old-lead" ? liveAgentId(m.agent) : null).find(Boolean)
+        ?? null
+      : null;
+    return { approve: slot ? () => setApproval(slot) : undefined, open: openId ? () => openAgent(openId) : undefined };
   };
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
   const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };

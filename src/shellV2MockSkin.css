@@ -641,6 +641,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-wi
   color: var(--mock-ink);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-ramp-title {
+  margin: 0;
+  font-size: inherit;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
 import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
-import { useBoringDecisionView } from "./BoringDecisionDesk";
+import { setStationCoversDecide, useBoringDecisionView } from "./BoringDecisionDesk";
 import { SHOW_DECIDE_EVENT } from "./decideLink";
 import { useSkin } from "./useSkin";
 import { pageQuestionOpen } from "./ResetConfirm";
@@ -160,7 +160,7 @@ export function applyStationStripPop({
   }
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen, onExitOverview }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -178,6 +178,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   onNeedsProject?: () => void;
   /** New look: called when a station is opened so Home/Decide/Return exit and the URL tracks the station. */
   onStationOpen?: (stationId: string) => void;
+  /** Called when opening a station directly from Project overview so overview state and breadcrumb exit cleanly (idea-3560). */
+  onExitOverview?: () => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
   mockBar?: MockBarChrome;
 }) {
@@ -290,7 +292,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [isMock, project, onNeedsProject, onStationOpen, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
+    if (hiddenByOverview) onExitOverview?.();
+  }, [isMock, project, onNeedsProject, onStationOpen, onExitOverview, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
@@ -342,6 +345,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
   const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
   const panelHidden = open && (hiddenByOverview || (!cockpit && hiddenByDecide));
+  // idea-3579: when a station covers the mounted Decide page, tell Decide to release the notice host so AnswerNoticeDock displays notices.
+  const coversDecide = !cockpit && decisionView && open && !panelHidden;
+  useLayoutEffect(() => {
+    setStationCoversDecide(coversDecide);
+  }, [coversDecide]);
+  useLayoutEffect(() => () => setStationCoversDecide(false), []);
 
   // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.
   const moreStationLabel = isMock && !panelHidden ? moreTabs.find(item => item.id === activeTabIdForUi)?.label : undefined;
