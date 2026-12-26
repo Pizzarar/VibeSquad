@@ -11,6 +11,7 @@ import { findPinForAgent } from "./PinIdeas";
 import { isHubPin } from "./pins";
 import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
 import { canDismissPinnedAnswer, chatAskDismissKey, scopedChatAskId } from "./decisionLogic";
+import { decisionApplyProposal } from "./proposalChatLogic";
 import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
@@ -1166,8 +1167,8 @@ ${draft}`);
 
       {!boringChat && permCards}
 
-      {stickyDecisions && !decisionsInRail && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered)} focus={decisionFocus} />}
-      {pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
+      {stickyDecisions && !decisionsInRail && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered && !(phoneChat && decisionApplyProposal(offer)))} focus={decisionFocus} />}
+      {pinnedDecision && !(phoneChat && decisionApplyProposal(pinnedDecision)) && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">
         {boringChat ? (

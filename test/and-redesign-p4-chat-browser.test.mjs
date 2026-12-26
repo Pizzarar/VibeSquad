@@ -16,7 +16,10 @@ const skip = browserSkipReason({ pw, exe });
 
 const ANDROID_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36";
 const OVERLORD = "rn-overlord";
+const RIFFBOT = "rn-riffbot";
+const BUGS = "rn-bugs";
 const BUDDY = "rn-buddy";
+const WORKER = "rn-worker";
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -29,6 +32,7 @@ const teams = [{
   paths: ["VibeSquad"],
   lanes: [
     { id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] },
+    { id: "bugs", name: "Bugs", paths: [] },
     { id: "feature", name: "Feature", paths: [] },
   ],
 }];
@@ -98,6 +102,7 @@ function makeOptions({
   shell = "v2",
   theme = "dark",
   speech = FAKE_SPEECH,
+  timelines = null,
   onRequest = () => null,
 } = {}) {
   return {
@@ -122,6 +127,10 @@ function makeOptions({
         const custom = onRequest(req, url);
         if (custom) return r.fulfill(custom);
         const { pathname } = url;
+        if (timelines) {
+          const match = /\/agents\/([^/]+)\/timeline$/.exec(pathname);
+          if (match) return r.fulfill({ json: { entries: timelines[match[1]] ?? [], hasOlder: false } });
+        }
         if (pathname.endsWith(`/agents/${OVERLORD}/timeline`) || pathname.endsWith(`/agents/${BUDDY}/timeline`)) {
           return r.fulfill({ json: { entries, hasOlder: false } });
         }
@@ -501,5 +510,348 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       assert.equal(await page.getByTestId("phone-provider-bar").isVisible(), true);
       await page.close();
     });
+  });
+});
+
+async function slideTrackToEnd(page, track) {
+  await track.scrollIntoViewIfNeeded();
+  const handle = await track.locator(".phone-action-slide-handle").boundingBox();
+  const { width } = await track.boundingBox();
+  assert.ok(handle && handle.width >= 44 && handle.height >= 44, `slide handle < 44px: ${JSON.stringify(handle)}`);
+  const x = Math.round(handle.x + handle.width / 2);
+  const y = Math.round(handle.y + handle.height / 2);
+  const endX = x + Math.round(width - handle.width - 2);
+  const ts = Date.now() / 1000;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 0 }], timestamp: ts });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y, id: 0 }], timestamp: ts + 0.05 });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: ts + 0.1 });
+  } finally {
+    await cdp.detach();
+  }
+}
+
+async function countVisibleBordersToAssistant(locator) {
+  return locator.evaluate(el => {
+    const hasVisibleBorder = node => {
+      const cs = getComputedStyle(node);
+      return ["Top", "Right", "Bottom", "Left"].some(side => {
+        const w = parseFloat(cs[`border${side}Width`]);
+        const style = cs[`border${side}Style`];
+        const color = cs[`border${side}Color`];
+        return w > 0 && style !== "none" && color !== "rgba(0, 0, 0, 0)" && color !== "transparent";
+      });
+    };
+    const bordered = [];
+    let cur = el;
+    while (cur && !cur.classList.contains("tl-assistant")) {
+      if (hasVisibleBorder(cur)) bordered.push(cur.className || cur.tagName);
+      cur = cur.parentElement;
+    }
+    return bordered;
+  });
+}
+
+test("idea-3748: phone worker chat shows proposal question once, flattens Apply card to one border at 360x640, keeps answer pin", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const makeProposalItem = (id, title, laneId) => ({
+      laneId,
+      authorizationState: "none",
+      proposal: {
+        id,
+        title,
+        status: "open",
+        revision: 2,
+        targetSha: "a".repeat(40),
+        promise: { kind: "deliver", direction: `Apply ${title}`, spendingLimit: { maxUsd: 5 } },
+      },
+    });
+    const propDecisionId = "prop-3748a001";
+    const propPromiseId = "prop-3748b002";
+    const items = {
+      [propDecisionId]: makeProposalItem(propDecisionId, "Worker decision build", "feature"),
+      [propPromiseId]: makeProposalItem(propPromiseId, "Worker promise build", "feature"),
+    };
+    const summary = "Apply the staged worker build now?";
+    const workerEntries = toTimeline([
+      {
+        type: "output",
+        seq: 0,
+        ts: START,
+        text: [
+          "Ready for your call:",
+          "```vs:decision",
+          `summary: ${summary}`,
+          "decides: Runs the staged build.",
+          `do: Apply ${propDecisionId}`,
+          "alt: Hold off for now",
+          "```",
+          "",
+          "```vs:promise",
+          `proposal: ${propPromiseId}`,
+          "lane: feature",
+          "```",
+        ].join("\n"),
+      },
+      { type: "turn_done", seq: 1, ts: START + 1000 },
+    ]);
+    const worker = {
+      id: WORKER,
+      title: "Build Worker",
+      lane: "feature",
+      role: "worker",
+      status: "idle",
+      cwd: "/workspace/VibeSquad",
+      provider: "gemini",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "feature", role: "worker" },
+    };
+    const answerWorkerEntries = toTimeline([
+      {
+        type: "output",
+        seq: 0,
+        ts: START,
+        text: "```vs:decision\nkind: answer\nsummary: Which color should the badge use?\ndecides: Sets the badge tint.\n```",
+      },
+      { type: "turn_done", seq: 1, ts: START + 1000 },
+    ]);
+
+    const onRequest = (req, url) => {
+      if (url.pathname.endsWith("/proposals/find")) {
+        const id = url.searchParams.get("proposalId");
+        if (url.searchParams.get("pending")) return { json: { ok: true, items: Object.values(items) } };
+        if (id && items[id]) return { json: { ok: true, ...items[id] } };
+        return { status: 404, json: { ok: false, error: "not found" } };
+      }
+      return null;
+    };
+
+    // 1. Open proposal in worker chat (new look): single question, single border for vs:decision Apply card, no overflow.
+    {
+      const { page } = await openPage(makeOptions({
+        agents: [makeAgent("idle"), worker],
+        timelines: { [WORKER]: workerEntries },
+        viewport: { width: 360, height: 640 },
+        onRequest,
+      }));
+      await page.goto(`${baseUrl}/?team=vibesquad&agent=${WORKER}`);
+      const frame = page.getByTestId("phone-mock-chat");
+      await frame.waitFor();
+      const inline = frame.getByTestId("decision-card-inline");
+      await inline.waitFor();
+      const decisionCard = inline.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${propDecisionId}"]`);
+      await decisionCard.getByTestId("phone-action-slide").waitFor();
+
+      assert.equal(await frame.getByTestId("decision-card-pin").count(), 0, "open proposal must not duplicate its question in a top pin");
+      assert.equal(await inline.count(), 1, "expected one inline decision card");
+      const summaryHits = await frame.evaluate((el, q) => {
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let count = 0;
+        let n;
+        while ((n = walker.nextNode())) {
+          if (n.textContent && n.textContent.includes(q)) count++;
+        }
+        return count;
+      }, summary);
+      assert.equal(summaryHits, 1, `expected proposal question once inside phone chat, got ${summaryHits}`);
+
+      const decisionBorders = await countVisibleBordersToAssistant(decisionCard.getByTestId("phone-action-slide"));
+      assert.equal(decisionBorders.length, 1, `vs:decision Apply card should have 1 visible border, got: ${JSON.stringify(decisionBorders)}`);
+
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflow <= 1, `360x640 proposal chat horizontal overflow ${overflow}px`);
+      await page.close();
+    }
+
+    // 1b. Standalone vs:promise fence (skin off, shell v2) also flattens to 1 visible border and hides duplicate pin.
+    {
+      const { page } = await openPage(makeOptions({
+        agents: [makeAgent("idle"), worker],
+        timelines: { [WORKER]: workerEntries },
+        viewport: { width: 360, height: 640 },
+        skin: "off",
+        shell: "v2",
+        onRequest,
+      }));
+      await page.goto(`${baseUrl}/?team=vibesquad&agent=${WORKER}`);
+      const cockpit = page.getByTestId("phone-cockpit");
+      await cockpit.waitFor();
+      const promiseCard = cockpit.locator(`[data-testid="tl-promise-block"] [data-testid="proposal-apply-card"][data-proposal-id="${propPromiseId}"]`);
+      const decisionCard = cockpit.locator(`[data-testid="decision-card-inline"] [data-testid="proposal-apply-card"][data-proposal-id="${propDecisionId}"]`);
+      await promiseCard.getByTestId("phone-action-slide").waitFor();
+      await decisionCard.getByTestId("phone-action-slide").waitFor();
+      assert.equal(await cockpit.getByTestId("decision-card-pin").count(), 0, "open proposal must not duplicate its question in a top pin (skin off)");
+      const decisionBorders = await countVisibleBordersToAssistant(decisionCard.getByTestId("phone-action-slide"));
+      assert.equal(decisionBorders.length, 1, `skin off vs:decision Apply card should have 1 visible border, got: ${JSON.stringify(decisionBorders)}`);
+      const promiseBorders = await countVisibleBordersToAssistant(promiseCard.getByTestId("phone-action-slide"));
+      assert.equal(promiseBorders.length, 1, `skin off vs:promise Apply card should have 1 visible border, got: ${JSON.stringify(promiseBorders)}`);
+      await page.close();
+    }
+
+    // 2. Answer-kind question still pins at the top of the worker chat.
+    {
+      const { page } = await openPage(makeOptions({
+        agents: [makeAgent("idle"), worker],
+        timelines: { [WORKER]: answerWorkerEntries },
+        viewport: { width: 360, height: 640 },
+        onRequest,
+      }));
+      await page.goto(`${baseUrl}/?team=vibesquad&agent=${WORKER}`);
+      const frame = page.getByTestId("phone-mock-chat");
+      await frame.waitFor();
+      await frame.getByTestId("decision-card-pin").waitFor();
+      assert.equal(await frame.getByTestId("decision-card-pin").count(), 1, "answer-kind decision still pins");
+      await page.close();
+    }
+  });
+});
+
+test("idea-3750b: Apply works on phone (360x640) in Overlord, Buddy, Bugs, and RiffBot chats", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const cases = [
+      {
+        name: "Overlord",
+        agentId: OVERLORD,
+        laneId: "vibesquad",
+        proposalId: "prop-3750a001",
+        title: "Overlord preview",
+        summary: "Approve Overlord preview?",
+        url: `${baseUrl}/?team=vibesquad`,
+        openChat: async page => {
+          await page.locator("#shell-v2-phone-tab-chat").tap();
+        },
+      },
+      {
+        name: "Buddy",
+        agentId: BUDDY,
+        laneId: "feature",
+        proposalId: "prop-3750b002",
+        title: "Buddy feature",
+        summary: "Approve Buddy feature?",
+        url: `${baseUrl}/?team=vibesquad&agent=${BUDDY}`,
+        openChat: async () => {},
+      },
+      {
+        name: "Bugs",
+        agentId: BUGS,
+        laneId: "bugs",
+        proposalId: "prop-3750c003",
+        title: "Bugs hotfix",
+        summary: "Approve Bugs hotfix?",
+        url: `${baseUrl}/?team=vibesquad&agent=${BUGS}`,
+        openChat: async () => {},
+      },
+      {
+        name: "RiffBot",
+        agentId: RIFFBOT,
+        laneId: "vibesquad",
+        proposalId: "prop-3750d004",
+        title: "RiffBot spike",
+        summary: "Approve RiffBot spike?",
+        url: `${baseUrl}/?team=vibesquad`,
+        openChat: async page => {
+          await page.getByTestId("phone-more").tap();
+          await page.getByTestId("phone-open-riffbot-btn").tap();
+        },
+      },
+    ];
+
+    const roster = [
+      makeAgent("idle"),
+      { id: RIFFBOT, title: "RiffBot", lane: "vibesquad", role: "brainstorm", status: "idle", cwd: "/workspace/VibeSquad", provider: "gemini", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } },
+      { id: BUGS, title: "Bugs", lane: "bugs", role: "brainstorm", status: "idle", cwd: "/workspace/VibeSquad", provider: "gemini", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "bugs", role: "brainstorm" } },
+      { id: BUDDY, title: "Feature Buddy", lane: "feature", role: "brainstorm", status: "idle", cwd: "/workspace/VibeSquad", provider: "gemini", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "feature", role: "brainstorm" } },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, async () => {
+        const sha = "b".repeat(40);
+        const item = {
+          laneId: c.laneId,
+          authorizationState: "none",
+          proposal: {
+            id: c.proposalId,
+            title: c.title,
+            status: "open",
+            revision: 3,
+            targetSha: sha,
+            promise: { kind: "deliver", direction: `Ship ${c.title}`, spendingLimit: { maxUsd: 8 } },
+          },
+        };
+        const writes = [];
+        const timelines = {
+          [c.agentId]: toTimeline([
+            {
+              type: "output",
+              seq: 0,
+              ts: START,
+              text: [
+                "```vs:decision",
+                `summary: ${c.summary}`,
+                `decides: Ships ${c.title}.`,
+                `do: Apply ${c.proposalId}`,
+                "alt: Hold off",
+                "```",
+              ].join("\n"),
+            },
+            { type: "turn_done", seq: 1, ts: START + 1000 },
+          ]),
+        };
+
+        const { page } = await openPage(makeOptions({
+          agents: roster,
+          timelines,
+          viewport: { width: 360, height: 640 },
+          onRequest: (req, url) => {
+            if (url.pathname.endsWith("/proposals/find")) {
+              if (url.searchParams.get("pending")) return { json: { ok: true, items: item.authorizationState === "none" ? [item] : [] } };
+              if (url.searchParams.get("proposalId") === c.proposalId) return { json: { ok: true, ...item } };
+              return { status: 404, json: { ok: false, error: "not found" } };
+            }
+            if (req.method() === "POST" && url.pathname.endsWith("/proposals/authorize")) {
+              const body = req.postDataJSON();
+              writes.push(body);
+              item.authorizationState = "authorized";
+              item.proposal.buildAuthorization = { revision: body.revision, targetSha: body.targetSha };
+              return { json: { ok: true } };
+            }
+            return null;
+          },
+        }));
+
+        await page.goto(c.url);
+        await c.openChat(page);
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+        const card = frame.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${c.proposalId}"]`);
+        const track = card.getByTestId("phone-action-slide");
+        await track.waitFor();
+        assert.equal(await frame.getByTestId("decision-card-pin").count(), 0, `${c.name}: no duplicate top pin for proposal`);
+
+        const borders = await countVisibleBordersToAssistant(track);
+        assert.equal(borders.length, 1, `${c.name}: expected 1 visible border around Apply card, got ${JSON.stringify(borders)}`);
+
+        await page.clock.install();
+        await slideTrackToEnd(page, track);
+        const undo = page.getByTestId("proposal-apply-undo");
+        await undo.waitFor();
+        assert.deepEqual(writes, [], `${c.name}: must not authorize before undo countdown expires`);
+
+        const authDone = page.waitForResponse(r => r.url().includes("/__vibesquad/proposals/authorize") && r.request().method() === "POST");
+        await page.clock.fastForward(8_100);
+        await authDone;
+
+        assert.deepEqual(writes, [{
+          lane: c.laneId,
+          team: "vibesquad",
+          proposalId: c.proposalId,
+          revision: 3,
+          targetSha: sha,
+        }], `${c.name}: authorize payload mismatch`);
+        await card.getByText("Authorized r3 ✓", { exact: true }).first().waitFor();
+        await page.close();
+      });
+    }
   });
 });
