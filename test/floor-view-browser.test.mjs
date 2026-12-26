@@ -1191,3 +1191,124 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
     }
   });
 });
+
+test("Timeline toolbar pv-switch renders with opaque well/border, distinct active button, and >=4.5:1 contrast (dark and light)", { skip }, async (t) => {
+  if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+
+    for (const theme of ["dark", "light"]) {
+      const fx = makeFixtures("normal");
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        initScript: makeInitScript(
+          fx.agents,
+          `localStorage.setItem("vs.skin", "off"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");`,
+          theme,
+        ),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+
+      await page.locator(".tb-viewtoggle .pv-switch").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(400);
+
+      const report = await page.evaluate(() => {
+        const parseRgba = (s) => {
+          if (!s) return null;
+          const m = s.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+          if (!m) return null;
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+        };
+        const over = (fg, bg) => {
+          const a = fg.a + bg.a * (1 - fg.a);
+          if (a === 0) return { r: 0, g: 0, b: 0, a: 0 };
+          return {
+            r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a,
+            g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a,
+            b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a,
+            a,
+          };
+        };
+        const effectiveBg = (el) => {
+          const layers = [];
+          let cur = el;
+          while (cur) {
+            const c = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (c && c.a > 0) layers.push(c);
+            cur = cur.parentElement;
+          }
+          let base = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = layers.length - 1; i >= 0; i--) base = over(layers[i], base);
+          return base;
+        };
+        const lum = ({ r, g, b }) => {
+          const ch = (v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+        };
+        const contrast = (fg, bg) => {
+          const l1 = lum(fg);
+          const l2 = lum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const sw = document.querySelector(".tb-viewtoggle .pv-switch");
+        const active = sw.querySelector('.pv-switch-btn[aria-pressed="true"]');
+        const inactive = Array.from(sw.querySelectorAll('.pv-switch-btn[aria-pressed="false"]'));
+        const swCs = getComputedStyle(sw);
+        const aCs = getComputedStyle(active);
+        const wellRgba = parseRgba(swCs.backgroundColor);
+        const borderRgba = parseRgba(swCs.borderTopColor);
+        const aBg = effectiveBg(active);
+        const aFg = over(parseRgba(aCs.color), aBg);
+
+        const inactiveDetails = inactive.map((btn) => {
+          const cs = getComputedStyle(btn);
+          const bg = effectiveBg(btn);
+          const fg = over(parseRgba(cs.color), bg);
+          return {
+            text: (btn.textContent ?? "").trim(),
+            bg: cs.backgroundColor,
+            color: cs.color,
+            shadow: cs.boxShadow,
+            contrast: Number(contrast(fg, bg).toFixed(2)),
+          };
+        });
+
+        return {
+          inPvWin: Boolean(sw.closest(".pv-win")),
+          wellBg: swCs.backgroundColor,
+          wellAlpha: wellRgba?.a ?? 0,
+          borderColor: swCs.borderTopColor,
+          borderWidth: swCs.borderTopWidth,
+          borderAlpha: borderRgba?.a ?? 0,
+          gap: swCs.gap,
+          activeText: (active.textContent ?? "").trim(),
+          activeBg: aCs.backgroundColor,
+          activeColor: aCs.color,
+          activeShadow: aCs.boxShadow,
+          activeBorderTop: aCs.borderTopWidth,
+          activeContrast: Number(contrast(aFg, aBg).toFixed(2)),
+          inactive: inactiveDetails,
+        };
+      });
+
+      assert.equal(report.inPvWin, false, `${theme} Timeline toolbar switch is outside .pv-win`);
+      assert.ok(report.wellAlpha > 0, `${theme} switch well must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(parseFloat(report.borderWidth) >= 1 && report.borderAlpha > 0, `${theme} switch border must not be transparent: ${JSON.stringify(report)}`);
+      assert.ok(report.activeShadow !== "none" || report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button must be visually distinct: ${JSON.stringify(report)}`);
+      assert.ok(report.inactive.every((b) => b.bg !== report.activeBg), `${theme} active button bg must differ from inactive: ${JSON.stringify(report)}`);
+      assert.ok(report.activeContrast >= 4.5, `${theme} active button contrast must be >= 4.5:1 (got ${report.activeContrast}): ${JSON.stringify(report)}`);
+      for (const b of report.inactive) {
+        assert.ok(b.contrast >= 4.5, `${theme} inactive button "${b.text}" contrast must be >= 4.5:1 (got ${b.contrast}): ${JSON.stringify(report)}`);
+      }
+
+      await maybeShot(page, `timeline_toolbar_${theme}.png`);
+      await context.close();
+    }
+  });
+});
