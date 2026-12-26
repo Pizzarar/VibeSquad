@@ -1219,12 +1219,41 @@ export class Runner {
       const canonEffort = canonicalClaudeEffort(cleanMeta.thinkingOptionId);
       if (canonEffort) cleanMeta.thinkingOptionId = canonEffort;
     }
+    // idea-3233: server-side in-flight-Send guard for One Chat swap (vs.swap-if-idle=1 + vs.handoff-from).
+    // Checked synchronously before creating the successor so a Send arriving during packet/budget load aborts the swap.
+    const swapIfIdle = cleanMeta.labels?.['vs.swap-if-idle'] === '1';
+    let swapPredId = null;
+    if (swapIfIdle) {
+      delete cleanMeta.labels['vs.swap-if-idle'];
+      swapPredId = String(cleanMeta.labels?.['vs.handoff-from'] ?? '').trim();
+      const pred = swapPredId && this.store.exists(swapPredId) ? this.status(swapPredId) : null;
+      const predLive = swapPredId ? this.live.get(swapPredId) : null;
+      const denySwap = (msg, code = 'PREDECESSOR_BUSY') => { const e = new Error(msg); e.status = 409; e.code = code; throw e; };
+      if (!pred) denySwap("Can't switch: predecessor lead not found.", 'PREDECESSOR_NOT_FOUND');
+      if (isRetiredMeta(pred.meta)) denySwap("Can't switch: this lead was already retired.", 'PREDECESSOR_RETIRED');
+      if (pred.status === 'running' || pred.status === 'starting' || pred.status === 'queued'
+        || (predLive?.inflight ?? 0) > 0 || this.queue.some((j) => j.id === swapPredId)) {
+        denySwap("Can't switch while a turn or send is in flight on the current lead.");
+      }
+      if (pred.status === 'error') denySwap("Can't switch while this lead is in an error state. Get it back to idle first.");
+      if (pred.status === 'exited' || pred.archivedAt) denySwap("Can't switch: this lead's session is closed.");
+      if ((pred.pendingPermissions?.length ?? 0) > 0 || (predLive?.pendingPermissions?.size ?? 0) > 0) {
+        denySwap('Answer the open permission request before switching.');
+      }
+    }
+    // idea-3233: a worker joining after its parent lead retired (or mid-swap) is automatically re-pointed to the live successor.
+    if (identityOf(cleanMeta).role === 'worker' && cleanMeta.labels?.['vs.parent']) {
+      const parentId = String(cleanMeta.labels['vs.parent']).trim();
+      const parentRes = parentId ? this._resolveRetiredLeadTarget(parentId) : null;
+      if (parentRes?.targetId) cleanMeta.labels['vs.parent'] = parentRes.targetId;
+    }
     this._registerWorktreeRun(() => {
       validateCreate({ model, cwd, meta: cleanMeta });
       cwd = path.resolve(cwd);
       this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
       this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
+    if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, id);
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
@@ -2774,22 +2803,117 @@ export class Runner {
   // event; the HTTP layer sets it from the caller, never from the body). The log keeps the image count, never the base64 payload.
   // Returns { queued, ahead? }: over the family's turn cap the prompt is logged now and delivered FIFO when a slot frees.
   // opts.steerOnly: see _sendSteerOnly (never starts, resumes or queues a turn; returns { queued: false, delivered, reason? }).
+  // idea-2491: when `id` is a retired lead (former-lead / old-lead / retired / old), walk its handoff-successor chain
+  // (cycle-guarded, same Squad + lane) and fall back to any live lead in the same (team, lane).
+  _resolveRetiredLeadTarget(id) {
+    if (!this.store.exists(id)) return { retired: false };
+    let st = null;
+    try { st = this.status(id); } catch { return { retired: false }; }
+    if (!st) return { retired: false };
+    const orig = identityOf(st.meta);
+    const sameLane = (meta) => {
+      const t = identityOf(meta);
+      return (t.team ?? null) === (orig.team ?? null) && (t.lane ?? null) === (orig.lane ?? null);
+    };
+    const isLiveLead = (candSt) => (
+      Boolean(candSt)
+      && candSt.status !== 'exited'
+      && !candSt.exit
+      && !candSt.archivedAt
+      && !isRetiredMeta(candSt.meta)
+      && identityOf(candSt.meta).role === 'lead'
+      && sameLane(candSt.meta)
+    );
+    const retired = isRetiredLeadMeta(st.meta);
+    if (retired) {
+      this._swapInFlight?.delete(id);
+    } else {
+      // idea-3233: between vs.swap-if-idle successor spawn and predecessor retirement, redirect sends/workers to the successor.
+      const swapSucc = this._swapInFlight?.get(id);
+      if (!swapSucc) return { retired: false };
+      let succSt = null;
+      try { succSt = this.store.exists(swapSucc) ? this.status(swapSucc) : null; } catch { succSt = null; }
+      if (isLiveLead(succSt)) return { retired: true, targetId: swapSucc, autoArchived: false };
+      this._swapInFlight.delete(id);
+      return { retired: false };
+    }
+    const visited = new Set([id]);
+    let curMeta = st.meta;
+    while (curMeta?.labels?.['handoff-successor']) {
+      const nextId = String(curMeta.labels['handoff-successor']).trim();
+      if (!nextId || visited.has(nextId)) break;
+      visited.add(nextId);
+      if (!this.store.exists(nextId)) break;
+      let nextSt = null;
+      try { nextSt = this.status(nextId); } catch { break; }
+      if (!nextSt || !sameLane(nextSt.meta)) break;
+      if (isLiveLead(nextSt)) return { retired: true, targetId: nextId, autoArchived: false };
+      if (isRetiredLeadMeta(nextSt.meta)) { curMeta = nextSt.meta; continue; }
+      break;
+    }
+    if (orig.lane) {
+      let best = null;
+      for (const other of this.store.ids()) {
+        if (visited.has(other)) continue;
+        let candSt = null;
+        try { candSt = this.status(other); } catch { continue; }
+        if (!isLiveLead(candSt)) continue;
+        const ordRaw = candSt.meta?.labels?.ord ?? candSt.meta?.ord;
+        const ord = Number.isFinite(Number(ordRaw)) && String(ordRaw ?? '').trim() !== '' ? Number(ordRaw) : -1;
+        const ts = this._fold(other)?.created?.ts ?? 0;
+        if (!best || ord > best.ord || (ord === best.ord && (ts > best.ts || (ts === best.ts && other > best.id)))) {
+          best = { id: other, ord, ts };
+        }
+      }
+      if (best) return { retired: true, targetId: best.id, autoArchived: false };
+    }
+    const autoArchived = Boolean(st.archivedAt && st.meta?.labels?.['vs.auto-archived'] === '1');
+    return { retired: true, targetId: null, autoArchived };
+  }
+
   send(id, text, opts = {}) {
+    let targetId = id;
+    let redirectedTo = null;
+    if (opts.steerOnly !== true && opts.origin !== 'bg-wake') {
+      const resolved = this._resolveRetiredLeadTarget(id);
+      if (resolved.retired) {
+        if (resolved.targetId) {
+          // A live successor asking its own retired predecessor a handoff question stays on the predecessor.
+          if (opts.senderId !== resolved.targetId) {
+            targetId = resolved.targetId;
+            redirectedTo = resolved.targetId;
+          }
+        } else if (!resolved.autoArchived) {
+          const err = new Error(`agent ${id} is retired and has no live successor`);
+          err.status = 409;
+          err.code = 'RETIRED_NO_SUCCESSOR';
+          throw err;
+        }
+      }
+    }
     const { clientMsgId } = opts;
-    if (!isClientMsgId(clientMsgId)) return this._sendInput(id, text, opts);
+    const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
+    if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
 
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
-    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
     const receipts = this.#inputReceipts;
-    const previous = receipts.get(key);
-    if (previous && previous.expiresAt > performance.now()) return { ...previous.ack };
+    const now = performance.now();
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const targetKey = redirectedTo ? JSON.stringify([targetId, opts.senderId ?? null, clientMsgId]) : key;
+    const previous = receipts.get(key) ?? (targetKey !== key ? receipts.get(targetKey) : undefined);
+    if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
 
     // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
-    const ack = this._sendInput(id, text, opts);
-    receipts.delete(key); // A reused, expired key goes to the back of the eviction order.
-    receipts.set(key, { ack: { ...ack }, expiresAt: performance.now() + INPUT_RECEIPT_TTL_MS });
-    if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value);
-    return ack;
+    const ack = this._sendInput(targetId, text, opts);
+    const expiresAt = performance.now() + INPUT_RECEIPT_TTL_MS;
+    const storeReceipt = (k, v) => {
+      receipts.delete(k); // A reused, expired key goes to the back of the eviction order.
+      receipts.set(k, { ack: { ...v }, expiresAt });
+      if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value);
+    };
+    storeReceipt(targetKey, ack);
+    if (targetKey !== key) storeReceipt(key, { ...ack, redirectedTo });
+    return withRedirect(ack);
   }
 
   _sendInput(id, text, opts) {
