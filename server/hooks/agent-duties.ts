@@ -5950,13 +5950,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
 
-    const samePathFs = (a: string, b: string): boolean => {
+    const isPathWithinFs = (child: string, root: string): boolean => {
       const norm = (p: string) => {
         try { return fs.realpathSync(p); } catch { return path.resolve(p); }
       };
-      const na = norm(a), nb = norm(b);
-      return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+      const nc = norm(child), nr = norm(root);
+      const cmpChild = process.platform === "win32" ? nc.toLowerCase() : nc;
+      const cmpRoot = process.platform === "win32" ? nr.toLowerCase() : nr;
+      const rel = path.relative(cmpRoot, cmpChild);
+      return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
     };
+
+    const findBusyWorktreeAgent = (all: any[], deadId: string, worktreePath: string): any | undefined =>
+      all.find((a) =>
+        a?.id && a.id !== deadId && !a.archivedAt && !a.archived && a.labels?.[AUTO_ARCHIVED_LABEL] !== "1" &&
+        a.status !== "closed" && a.status !== "cancelled" && !isRetiredAgent(a) && !isDigestAgent(a.labels ?? {}, a.title) &&
+        a.cwd && isPathWithinFs(String(a.cwd), worktreePath),
+      );
 
     const walkRespawnDepth = (id: string, labels: Labels, all: any[]): number => {
       const byId = new Map(all.map((a) => [String(a?.id ?? ""), a]));
@@ -6057,6 +6067,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         [RESUME_MODE_LABEL]: "context",
         [RESUME_DEPTH_LABEL]: String(depth + 1),
       };
+      // Re-check for a newly appeared live agent (or already-spawned successor) right before create.
+      try {
+        const { entries: curEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
+        const curAll = (curEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
+        const priorNow = curAll.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        if (priorNow?.id) {
+          contextResumeDone.add(deadId);
+          await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id }).catch(() => {});
+          setPendingContextResume(deadId, null);
+          logContextResumeMetric(where, `result=skipped reason=already-resumed(${priorNow.id}) agent=${deadId}`);
+          return { handled: true };
+        }
+        const busyNow = findBusyWorktreeAgent(curAll, deadId, worktreePath);
+        if (busyNow) {
+          return await fallbackAfterArchive(paseo, entry, `worktree-busy(${busyNow.id})`);
+        }
+      } catch (err) {
+        return await fallbackAfterArchive(paseo, entry, `pre-create-list-failed(${String((err as any)?.message ?? err).slice(0, 60)})`);
+      }
       let newId = "";
       try {
         const handle = await paseo.agents.create({
@@ -6180,11 +6209,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             await fallbackAfterArchive(paseo, entry, `resume-cap(${depth}/${CONTEXT_RESUME_MAX_DEPTH})`);
             continue;
           }
-          const busyOther = all.find((a) =>
-            a?.id && a.id !== deadId && !a.archivedAt && !a.archived && a.labels?.[AUTO_ARCHIVED_LABEL] !== "1" &&
-            a.status !== "closed" && a.status !== "cancelled" && !isRetiredAgent(a) && !isDigestAgent(a.labels ?? {}, a.title) &&
-            a.cwd && samePathFs(String(a.cwd), entry.worktreePath),
-          );
+          const busyOther = findBusyWorktreeAgent(all, deadId, entry.worktreePath);
           if (busyOther) {
             await fallbackAfterArchive(paseo, entry, `worktree-busy(${busyOther.id})`);
             continue;
@@ -6289,11 +6314,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (!originalPrompt) return await fallbackToLead("no-prompt");
         const wt = await resolveWorkerWorktree(cwd, originalPrompt, entries, { vsHome: baseDir() });
         if (wt.kind !== "worktree") return await fallbackToLead(wt.kind);
-        const busyOther = all.find((a) =>
-          a?.id && a.id !== deadId && !a.archivedAt && !a.archived && a.labels?.[AUTO_ARCHIVED_LABEL] !== "1" &&
-          a.status !== "closed" && a.status !== "cancelled" && !isRetiredAgent(a) && !isDigestAgent(a.labels ?? {}, a.title) &&
-          a.cwd && samePathFs(String(a.cwd), wt.path),
-        );
+        const busyOther = findBusyWorktreeAgent(all, deadId, wt.path);
         if (busyOther) return await fallbackToLead(`worktree-busy(${busyOther.id})`);
 
         const fresh = await snap(paseo, deadId);

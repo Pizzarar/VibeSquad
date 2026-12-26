@@ -103,6 +103,8 @@ function makeFakeBackend({
   timelines = {},
   failCreate = false,
   failArchive = false,
+  onArchive = null,
+  onList = null,
 } = {}) {
   const map = new Map();
   const created = [];
@@ -136,6 +138,7 @@ function makeFakeBackend({
       return { ...a, labels: { ...(a.labels ?? {}) } };
     },
     async listAgents(opts) {
+      if (typeof onList === "function") await onList(backend, opts);
       const inc = opts?.filter?.includeArchived === true;
       return [...map.values()]
         .filter((a) => inc || !a.archivedAt)
@@ -175,6 +178,7 @@ function makeFakeBackend({
       if (a) a.archivedAt = new Date().toISOString();
       archived.push(id);
       eventsOrder.push(`archive:${id}`);
+      if (typeof onArchive === "function") await onArchive(backend, id);
     },
     async cancelAgent() {},
     async deleteHeartbeat() {},
@@ -951,5 +955,110 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
     assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-f"], undefined, "stale entry cleared");
   } finally {
     hostF.dispose();
+  }
+});
+
+test("2067-19: busy-worktree check counts subfolder cwds and rechecks right before create in normal and recovery paths", async () => {
+  writeTeams();
+  const subDir = path.join(LINKED_WT, "packages", "sub");
+  mkdirSync(subDir, { recursive: true });
+  const lead = makeLead();
+
+  // Case 1: another live agent whose cwd is a subfolder of the worktree blocks auto-resume.
+  const wSub = makeWorker("rn-sub-dead");
+  const otherSub = makeWorker("rn-sub-live", { status: "running", cwd: subDir });
+  setGuardMarks({ "rn-sub-dead": { soft: new Date().toISOString() } });
+  const backend1 = makeFakeBackend({
+    agents: [lead, wSub, otherSub],
+    timelines: { "rn-sub-dead": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host1 = await createRunnerHookHost(backend1, { startWatcher: false });
+  try {
+    await host1.emit("agent.turn_ended", { agent: wSub, turnId: "t-sub-1", outcome: { kind: "completed" } });
+    assert.equal(backend1.created.length, 0, "subfolder live agent must block context resume");
+    assert.equal(backend1.archived.length, 0, "must not archive when subfolder agent is already busy");
+    const ping = backend1.sent.find((m) => m.id === lead.id);
+    assert.ok(ping && /worktree-busy\(rn-sub-live\)/.test(ping.text), `expected worktree-busy ping, got ${ping?.text}`);
+  } finally {
+    host1.dispose();
+  }
+
+  // Case 2: normal path race — a live agent appears in a subfolder AFTER archive, right before create -> fallbackAfterArchive.
+  const wRace = makeWorker("rn-race-wt", { labels: { job: "unit-2067-demo" } });
+  setGuardMarks({ "rn-race-wt": { soft: new Date().toISOString() } });
+  const backend2 = makeFakeBackend({
+    agents: [lead, wRace],
+    timelines: { "rn-race-wt": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    onArchive: (b) => {
+      b.agents.set("rn-intruder-norm", makeWorker("rn-intruder-norm", { status: "running", cwd: subDir }));
+    },
+  });
+  const host2 = await createRunnerHookHost(backend2, { startWatcher: false });
+  try {
+    await host2.emit("agent.turn_ended", { agent: wRace, turnId: "t-race-wt", outcome: { kind: "completed" } });
+    assert.equal(backend2.created.length, 0, "pre-create recheck must block spawn when another live agent appeared");
+    const ping = backend2.sent.find((m) => m.id === lead.id);
+    assert.ok(ping && /worktree-busy\(rn-intruder-norm\)/.test(ping.text), "fallback ping must report intruder");
+    assert.match(ping.text, /Done: updated app\.js and committed wip\./, "post-archive fallback must carry final note");
+    const done = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-race-wt");
+    assert.equal(done.length, 1, "post-archive fallback must write [done] digest");
+  } finally {
+    host2.dispose();
+  }
+
+  // Case 3: recovery path race — a live agent appears in a subfolder between initial recovery list and pre-create recheck -> fallbackAfterArchive.
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const wRec = makeWorker("rn-race-rec", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-race-rec": {
+      deadId: "rn-race-rec",
+      turnId: "t-race-rec",
+      where: { team: "vibesquad", lane: "bug-chaser" },
+      title: "Worker-rn-race-rec",
+      cwd: LINKED_WT,
+      worktreePath: LINKED_WT,
+      profileName: "Implement",
+      fromProvider: "claude",
+      fromModel: "claude-opus-5-5",
+      labels: {
+        team: "vibesquad",
+        lane: "bug-chaser",
+        role: "worker",
+        profile: "Implement",
+        stakes: "normal",
+        unit: "unit-2067-demo",
+        job: "unit-2067-demo",
+        "vs.parent": "rn-lead",
+      },
+      depth: 0,
+      nextStep: "write unit tests",
+      rawLast: HANDOFF_NOTE,
+      originalPrompt: ORIG_PROMPT,
+      createdAt: Date.now(),
+    },
+  }));
+  let listCalls = 0;
+  const backend3 = makeFakeBackend({
+    agents: [lead, wRec],
+    onList: (b) => {
+      listCalls++;
+      // First list is the initial recovery check (empty); second list is the pre-create recheck (intruder present).
+      if (listCalls === 2) {
+        b.agents.set("rn-intruder-rec", makeWorker("rn-intruder-rec", { status: "running", cwd: subDir }));
+      }
+    },
+  });
+  const host3 = await createRunnerHookHost(backend3, { startWatcher: false });
+  try {
+    await host3.dispose.recoverPendingContextResumes();
+    assert.equal(backend3.created.length, 0, "recovery pre-create recheck must block spawn when another live agent appeared");
+    const ping = backend3.sent.find((m) => m.id === lead.id);
+    assert.ok(ping && /worktree-busy\(rn-intruder-rec\)/.test(ping.text), "recovery fallback ping must report intruder");
+    assert.match(ping.text, /Done: updated app\.js and committed wip\./, "recovery fallback must carry final note");
+    const done = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-race-rec");
+    assert.equal(done.length, 1, "recovery fallback must write [done] digest");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-race-rec"], undefined, "pending mark cleared");
+  } finally {
+    host3.dispose();
   }
 });
