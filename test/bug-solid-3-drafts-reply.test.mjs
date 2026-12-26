@@ -181,10 +181,43 @@ test("idea-2605: ContextAnswerForm preserves typed text on failure after form un
   rejectSend(new Error("network down"));
   await new Promise((r) => setTimeout(r, 20));
 
-  const savedInToast = toasts.some((m) => m.includes("Keep this important reply"));
-  const savedInPrefill = prefilled.some(([, txt]) => txt.includes("Keep this important reply"));
-  const savedInDraft = getDraft("ctx-answer:42").includes("Keep this important reply");
-  assert.ok(savedInDraft || savedInPrefill || savedInToast, `typed text must not be lost after unmount failure (toast=${JSON.stringify(toasts)}, prefill=${JSON.stringify(prefilled)}, draft=${JSON.stringify(getDraft("ctx-answer:42"))})`);
+  assert.equal(getDraft("ctx-answer:42"), "Keep this important reply", `expected failed text saved in ctx-answer draft, got ${JSON.stringify(getDraft("ctx-answer:42"))}`);
+  assert.ok(toasts.some((m) => m.includes("network down") && /draft/i.test(m)), `expected toast to mention failure and saved draft, got ${JSON.stringify(toasts)}`);
+
+  // Reopening the form shows the saved draft.
+  const h2 = makeHookHarness();
+  globalThis.__h = h2;
+  const reopened = (() => { h2.begin(); const t = AnswerForm({ answer }); h2.flushEffects(); return t; })();
+  const reopenedBox = walk(reopened, (n) => n.type === "textarea")[0];
+  assert.ok(reopenedBox, "expected reopened textarea");
+  assert.equal(reopenedBox.props.value, "Keep this important reply");
+
+  // Failed send after unmount must not overwrite newer text typed in a reopened form.
+  let rejectOld;
+  const answerRace = {
+    requestId: 43,
+    agentId: "rn-ctx",
+    question: "Race check?",
+    send: () => new Promise((_res, rej) => { rejectOld = rej; }),
+  };
+  const h3 = makeHookHarness();
+  globalThis.__h = h3;
+  const render3 = () => { h3.begin(); const t = AnswerForm({ answer: answerRace }); h3.flushEffects(); return t; };
+  let t3 = render3();
+  walk(t3, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "First attempt" } });
+  t3 = render3();
+  walk(t3, (n) => n.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  h3.unmount();
+
+  const h4 = makeHookHarness();
+  globalThis.__h = h4;
+  const render4 = () => { h4.begin(); const t = AnswerForm({ answer: answerRace }); h4.flushEffects(); return t; };
+  let t4 = render4();
+  walk(t4, (n) => n.type === "textarea")[0].props.onChange({ target: { value: "Newer typed text" } });
+  rejectOld(new Error("timeout"));
+  await new Promise((r) => setTimeout(r, 20));
+  const afterRace = getDraft("ctx-answer:43");
+  assert.ok(afterRace.includes("First attempt") && afterRace.includes("Newer typed text"), `expected both texts kept without overwrite, got ${JSON.stringify(afterRace)}`);
 });
 
 test("idea-2605: PinGrid QuickReply sends once on same-tick double submit and keeps text on failure after unmount", async () => {
@@ -270,4 +303,45 @@ test("idea-2605: PinGrid QuickReply sends once on same-tick double submit and ke
 
   const savedDraft = getDraft("pin-reply:rn-buddy-1");
   assert.equal(savedDraft, "Do not send twice", `expected failed text saved in draft, got ${JSON.stringify(savedDraft)}`);
+  assert.ok(toasts.some((m) => m.includes("runner unreachable") && /draft/i.test(m)), `expected toast on unmount failure, got ${JSON.stringify(toasts)}`);
+
+  // Failed send must not overwrite newer text typed since submit.
+  let resolveSecond;
+  globalThis.__sendHandler = (id, msg) => new Promise((res, rej) => {
+    sent.push([id, msg]);
+    if (msg === "Old reply") rejectNext = rej;
+    else resolveSecond = res;
+  });
+  const h2 = makeHookHarness();
+  globalThis.__h = h2;
+  const render2 = () => { h2.begin(); const t = QuickReply({ pin: { lane: { id: "bug", name: "Bugs" }, brainstorm: { agent: { id: "rn-buddy-2" } } } }); h2.flushEffects(); return t; };
+  let t2 = render2();
+  walk(t2, (n) => n.type === "input")[0].props.onChange({ target: { value: "Old reply" } });
+  t2 = render2();
+  walk(t2, (n) => n.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  h2.unmount();
+
+  const h3 = makeHookHarness();
+  globalThis.__h = h3;
+  const render3 = () => { h3.begin(); const t = QuickReply({ pin: { lane: { id: "bug", name: "Bugs" }, brainstorm: { agent: { id: "rn-buddy-2" } } } }); h3.flushEffects(); return t; };
+  let t3 = render3();
+  walk(t3, (n) => n.type === "input")[0].props.onChange({ target: { value: "Newer reply" } });
+  rejectNext(new Error("still down"));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getDraft("pin-reply:rn-buddy-2"), "Newer reply", "failed send must not overwrite newer typed text");
+
+  // Successful send clears draft only when unchanged since submit.
+  t3 = render3();
+  walk(t3, (n) => n.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  t3 = render3();
+  walk(t3, (n) => n.type === "input")[0].props.onChange({ target: { value: "Edited while sending" } });
+  resolveSecond();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getDraft("pin-reply:rn-buddy-2"), "Edited while sending", "success must not clear newer edits");
+
+  t3 = render3();
+  walk(t3, (n) => n.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  resolveSecond();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getDraft("pin-reply:rn-buddy-2"), "", "success clears unchanged draft");
 });

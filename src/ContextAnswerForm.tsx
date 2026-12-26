@@ -8,7 +8,8 @@ import { showPinToast } from "./PinIdeas";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { usePref } from "./prefs";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
-import { createSendLock, tryAcquire } from "./sendGuard";
+import { clearDraft, getDraft, setDraft } from "./drafts";
+import { createSendLock, restoredDraft, tryAcquire } from "./sendGuard";
 
 // One Chat fold F4 (idea-3240): the free text is typed in One Chat, behind this chip. The form keeps the question, the undo
 // countdown and its buttons. `vs.onechat.fold.f4` = "0", or no One Chat on screen, keeps the box here.
@@ -23,13 +24,14 @@ export function ContextAnswerForm({ agentId }: { agentId: string }) {
 }
 
 function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useContextAnswer>> }) {
-  const [text, setText] = useState("");
+  const draftKey = `ctx-answer:${answer.requestId}`;
+  const [text, setText] = useState(() => getDraft(draftKey));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
   const [sendKey] = usePref("chat.sendKey");
-  // Typed in this box: it stays here, even if One Chat shows up later.
-  const [own, setOwn] = useState(false);
+  // Typed in this box (or restored from a failed send): it stays here, even if One Chat shows up later.
+  const [own, setOwn] = useState(() => !!getDraft(draftKey));
   const folded = useFoldReady("f4") && !own;
   // `via` = the One Chat (agent id) the reply came from; undefined = typed here.
   const pending = useRef<{ reply: string; via?: string; timer: ReturnType<typeof setTimeout>; countdown: ReturnType<typeof setInterval> } | null>(null);
@@ -45,9 +47,10 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     const chat = foldTarget("f4");
     if (!chat) { setOwn(true); return; }
     setText("");
+    clearDraft(draftKey);
     setOneChatChip(chip.current);
     prefillOverlordChat(chat, reply);
-  }, []);
+  }, [draftKey]);
 
   const clearPending = useCallback(() => {
     if (!pending.current) return;
@@ -67,6 +70,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     try {
       await answer.send(reply);
       if (via !== undefined) addOneChatReceipt(via, `${CHIP_LABEL} · sent: ${preview(reply)}`);
+      if (getDraft(draftKey).trim() === reply.trim()) clearDraft(draftKey);
       closeContextAnswer(answer);
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : String(failure);
@@ -74,12 +78,16 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
       if (mounted.current) {
         setError(message);
         if (via !== undefined) giveBack(reply);
-      } else showPinToast(`Could not send answer: ${message}`);
+      } else {
+        const cur = getDraft(draftKey);
+        setDraft(draftKey, cur.trim() === reply.trim() ? cur : restoredDraft(reply, cur));
+        showPinToast(`Could not send answer: ${message} (draft saved)`);
+      }
     } finally {
       lock.current.held = false;
       if (mounted.current) setBusy(false);
     }
-  }, [answer, clearPending, giveBack]);
+  }, [answer, clearPending, draftKey, giveBack]);
 
   useEffect(() => {
     mounted.current = true;
@@ -137,6 +145,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     setBusy(true);
     try {
       await answer.send(reply);
+      if (getDraft(draftKey).trim() === reply.trim()) clearDraft(draftKey);
       closeContextAnswer(answer);
       return `${CHIP_LABEL} · sent: ${preview(reply)}`;
     } catch (failure) {
@@ -150,7 +159,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
 
   const cancel = () => {
     if (lock.current.held) return;
-    if (!pending.current) closeContextAnswer(answer);
+    if (!pending.current) { clearDraft(draftKey); closeContextAnswer(answer); }
     else {
       const { reply, via } = pending.current;
       clearPending();
@@ -179,7 +188,7 @@ function AnswerForm({ answer }: { answer: NonNullable<ReturnType<typeof useConte
     }}>
     {folded && !remainingSec && !busy ? <p className="vs-context-answer-ask">{answer.question}</p> : <label>
       {answer.question}
-      <textarea ref={textarea} autoFocus={!folded} rows={2} value={text} onChange={event => { setOwn(true); setText(event.target.value); }} readOnly={remainingSec > 0 || busy}
+      <textarea ref={textarea} autoFocus={!folded} rows={2} value={text} onChange={event => { setOwn(true); setText(event.target.value); setDraft(draftKey, event.target.value); }} readOnly={remainingSec > 0 || busy}
         placeholder={sendKey === "ctrl-enter" ? "Ctrl+Enter to send" : "Enter to send"} />
     </label>}
     {remainingSec > 0 ? <>

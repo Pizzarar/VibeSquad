@@ -31,6 +31,8 @@ import { PixelIcon } from "./PixelIcon";
 import { pickLead } from "./pinFocusLogic";
 import { useDpr, useImageOk, useTheme } from "./useBotFace";
 import { useUiScale } from "./uiScale";
+import { getDraft, useDraft } from "./drafts";
+import { createSendLock, tryAcquire } from "./sendGuard";
 
 // ── FULL toggle (persisted) ──────────────────────────────────────────────────
 const FULL_VIEW_KEY = "vibesquad.squadFullView";
@@ -544,22 +546,35 @@ function PinReply({ pin }: { pin: Pin }) {
 }
 
 function QuickReply({ pin, focus }: { pin: Pin; focus?: boolean }) {
-  const [text, setText] = useState("");
+  const agentId = pin.brainstorm!.agent.id;
+  const draftKey = `pin-reply:${agentId}`;
+  const [text, setText, clearText] = useDraft(draftKey);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const agentId = pin.brainstorm!.agent.id;
+  const lock = useRef(createSendLock());
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const send = async () => {
     const msg = text.trim();
-    if (!msg || busy) return;
+    if (!msg || !tryAcquire(lock.current)) return;
     setBusy(true);
     setErr(null);
     try {
       await sendMessage(agentId, msg);
-      setText("");
+      if (getDraft(draftKey) === text) clearText();
     } catch (e) {
-      setErr(String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      if (mounted.current) {
+        setErr(message);
+      } else {
+        showPinToast(`Could not send reply to ${pin.lane.name}: ${message} (draft saved)`);
+      }
     } finally {
-      setBusy(false);
+      lock.current.held = false;
+      if (mounted.current) setBusy(false);
     }
   };
   return (
