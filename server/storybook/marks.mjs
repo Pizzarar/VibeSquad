@@ -258,11 +258,59 @@ export const git = async (cwd, args, o) => {
   return r.out.trim();
 };
 
+const PYTHON_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "PATHEXT",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "COMSPEC",
+  "WINDIR",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMDATA",
+]);
+
+const SAFE_PYTHON_ENV = Object.freeze({
+  PYTHONNOUSERSITE: "1",
+  PYTHONDONTWRITEBYTECODE: "1",
+  PYTHONIOENCODING: "utf-8",
+  PYTHONUTF8: "1",
+});
+
+export function buildSafePythonEnv(sourceEnv = process.env) {
+  const out = {};
+  if (sourceEnv && typeof sourceEnv === "object") {
+    for (const [key, value] of Object.entries(sourceEnv)) {
+      if (value === undefined) continue;
+      if (PYTHON_ENV_ALLOWLIST.has(key.toUpperCase())) out[key] = value;
+    }
+  }
+  return { ...out, ...SAFE_PYTHON_ENV };
+}
+
 function runPython(cwd, args, { pythons = ["python3", "python"], timeoutMs = 120_000 } = {}) {
+  const env = buildSafePythonEnv(process.env);
   return new Promise((resolve) => {
     const tryAt = (k) => {
       if (k >= pythons.length) return resolve({ ok: false, missing: true, out: "", code: null });
-      execFile(pythons[k], args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+      execFile(pythons[k], args, { cwd, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
         if (err && err.code === "ENOENT") return tryAt(k + 1);
         resolve({ ok: !err, code: err ? (typeof err.code === "number" ? err.code : null) : 0, out: String(stdout ?? "") + String(stderr ?? "") });
       });
@@ -418,6 +466,14 @@ export function assertNoGitRedirections(gitDirReal, commonDirReal, branchName = 
     }
     assertNotSymlinkFile(path.join(logsPath, "HEAD"), "Repository logs/HEAD file is a symlink or invalid");
     assertNotSymlinkFile(path.join(logsPath, "HEAD.lock"), "Repository logs/HEAD lock file is a symlink or invalid");
+    const reftablePath = path.join(dir, "reftable");
+    const reftableSt = fs.lstatSync(reftablePath, { throwIfNoEntry: false });
+    if (reftableSt) {
+      if (reftableSt.isSymbolicLink() || !reftableSt.isDirectory() || !sameReal(fs.realpathSync.native(reftablePath), reftablePath)) {
+        throw new MarkError("Repository reftable directory is not allowed", 403);
+      }
+      assertNoSymlinkDirEntries(reftablePath, "reftable directory");
+    }
   }
   const worktreesDir = path.join(commonDirReal, "worktrees");
   const wtDirSt = fs.lstatSync(worktreesDir, { throwIfNoEntry: false });
@@ -435,6 +491,25 @@ export function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir
   const info = inspectGitDir(repo, { allowedRoots: allowedGitRoots, expectedCommonDir });
   if (!info.ok) throw new MarkError(info.reason, info.status);
   return info;
+}
+
+/** Reject non-'files' git ref storage formats (e.g. reftable), matching darkroom-apply.mjs. */
+export async function assertSupportedRefFormat(repo) {
+  const r = await runGit(repo, ["rev-parse", "--show-ref-format"]);
+  let refFormat = "files";
+  if (r.ok) {
+    const raw = r.out.trim().toLowerCase();
+    // Git < 2.45 echoes unknown flags literally with exit 0 and only supports "files".
+    if (raw && raw !== "--show-ref-format") refFormat = raw;
+  } else {
+    const msg = String(r.err || r.out || "");
+    if (!/unknown option|ambiguous argument.*--show-ref-format|usage:/i.test(msg)) {
+      throw new MarkError(`git rev-parse failed: ${tail(msg)}`, 500);
+    }
+  }
+  if (refFormat !== "files") {
+    throw new MarkError(`Unsupported git ref storage format '${refFormat}'; only 'files' is supported`, 400);
+  }
 }
 
 async function addWorktree(repo, args, branch) {
@@ -471,6 +546,7 @@ export async function worktreeFor(repo, b) {
  */
 export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
   const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
+  if (create) await assertSupportedRefFormat(repo);
   const branch = reviewBranch(now);
   const wt = await worktreeFor(repo, branch);
   if (wt && fs.existsSync(wt)) {
@@ -530,6 +606,7 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   if (chk.missing) return { ran: false, reason: "python or tools/review_pack.py not found; review pack not regenerated" };
   if (chk.ok) return { ran: false, reason: "review pack already current" };
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const w = await reviewPack(wt, "--write");
   if (!w.ok) {
@@ -555,6 +632,7 @@ export async function pendingRows(wt) {
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
 export async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const pending = await pendingRows(wt);
   if (!pending) return { committed: null, pending: 0 };
@@ -618,10 +696,11 @@ export const APPLY_TOOL_MAX_OUTPUT = 64 * 1024;
  * Drains stdout/stderr past the cap so the child never blocks on a full pipe.
  */
 export function runReviewTool(cwd, args, { pythons = ["python3", "python"], timeoutMs = APPLY_TOOL_TIMEOUT_MS, maxOutputBytes = APPLY_TOOL_MAX_OUTPUT } = {}) {
+  const env = buildSafePythonEnv(process.env);
   return new Promise((resolve) => {
     const tryAt = (k) => {
       if (k >= pythons.length) return resolve({ ok: false, missing: true, timedOut: false, truncated: false, code: null, out: "" });
-      const child = spawn(pythons[k], args, { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(pythons[k], args, { cwd, env, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       const chunks = [];
       let bytes = 0;
       let truncated = false;
@@ -899,6 +978,25 @@ export async function statusEntries(wt) {
   return entries;
 }
 
+function resolveWorktreeEntryNoFollow(wt, rel) {
+  const relStr = String(rel ?? "");
+  if (!relStr || path.isAbsolute(relStr) || relStr.includes("\0")) return null;
+  let realRoot;
+  try { realRoot = fs.realpathSync.native(wt); } catch { return null; }
+  const full = path.resolve(realRoot, relStr);
+  if (full === realRoot || !full.startsWith(realRoot + path.sep)) return null;
+  const relParts = path.relative(realRoot, full).split(path.sep);
+  if (!relParts.length || relParts.some((p) => !p || p === "." || p === "..")) return null;
+  for (let i = 0; i < relParts.length - 1; i++) {
+    const parent = path.join(realRoot, ...relParts.slice(0, i + 1));
+    const pst = fs.lstatSync(parent, { throwIfNoEntry: false });
+    if (!pst) return { realRoot, full, parentMissing: true };
+    if (pst.isSymbolicLink() || !pst.isDirectory()) return null;
+    if (!sameReal(fs.realpathSync.native(parent), parent)) return null;
+  }
+  return { realRoot, full, parentMissing: false };
+}
+
 export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
   const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
   if (curHead && headBefore && curHead !== headBefore) {
@@ -911,8 +1009,12 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
   for (const { xy, file } of dirty) {
     if (xy === "??") {
       if (!preUntracked.has(file)) {
-        const full = resolveInsideWorktree(wt, file);
-        if (full) fs.rmSync(full, { recursive: true, force: true });
+        const target = resolveWorktreeEntryNoFollow(wt, file);
+        if (target && !target.parentMissing) {
+          const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
+          if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
+          else if (lst) fs.rmSync(target.full, { recursive: true, force: true });
+        }
       }
     } else {
       trackedToRestore.push(file);
@@ -922,12 +1024,13 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
     await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore], { literalPathspecs: true });
   }
   for (const [rel, buf] of savedBuffers.entries()) {
-    const root = path.resolve(wt);
-    const full = path.resolve(root, rel);
-    if (full.startsWith(root + path.sep)) {
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, buf);
-    }
+    const target = resolveWorktreeEntryNoFollow(wt, rel);
+    if (!target) continue;
+    fs.mkdirSync(path.dirname(target.full), { recursive: true });
+    const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
+    if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
+    else if (lst && !lst.isFile()) continue;
+    fs.writeFileSync(target.full, buf);
   }
 }
 
@@ -936,6 +1039,7 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
     throw new MarkError("Preview the changes first before applying.", 400);
   }
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const preview = await previewIn(wt, branch, toolOpts);
   if (!preview.hasTool) {
@@ -989,12 +1093,13 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
       throw new MarkError("The review tool did not change any game files. Nothing was committed; your saved marks are kept.", 409);
     }
 
-    await git(wt, ["add", "--", ...toCommit]);
+    const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
+    await assertSupportedRefFormat(wt);
+    assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
+    await git(wt, ["add", "--", ...toCommit], { literalPathspecs: true });
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
       throw new MarkError("Nothing to change. Your saved marks are kept.", 409);
     }
-    const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
-    assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
     const n = preview.changes.length;
     const nf = changedDataFiles.length;
     const subject = `storybook apply ${branch.replace(/^storybook\/review-/, "")}: ${n} edit${n === 1 ? "" : "s"} in ${nf} file${nf === 1 ? "" : "s"}`;

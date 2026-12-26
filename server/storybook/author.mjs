@@ -12,6 +12,7 @@ import {
   SHEET,
   assertNoGitRedirections,
   assertSafeRepo,
+  assertSupportedRefFormat,
   commitIn,
   ensureSession,
   git,
@@ -1486,6 +1487,7 @@ async function assertNoStagedFiles(wt) {
  */
 async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null, scanOpts = {}) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   await assertOnReviewBranch(wt, branch);
 
@@ -1664,6 +1666,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
  */
 async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
+  await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   await assertOnReviewBranch(wt, branch);
 
