@@ -936,3 +936,102 @@ test("browser: focus intent ends when Connect settles in reconnecting and never 
     await srv.close();
   }
 });
+
+test("browser: idea-3692 Cancel while starting aborts boot cleanly at 1085x640, 390px, and 900x420 and restores focus", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 8000 } });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 640 });
+        const startBtn = pane.getByTestId("phone-practice-start-btn");
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+        await startBtn.focus();
+        await page.keyboard.press("Enter");
+
+        const cancelBtn = pane.getByTestId("phone-practice-cancel-btn");
+        await cancelBtn.waitFor({ state: "visible", timeout: 5_000 });
+        await waitFrames(page, 2);
+
+        // Focus moves onto Cancel while starting so keyboard users can immediately abort.
+        const focusWhileStarting = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || document.activeElement?.tagName);
+        assert.equal(focusWhileStarting, "phone-practice-cancel-btn", "focus should move to Cancel while starting");
+        assert.equal(await pane.getByTestId("phone-practice-cancel-btn").count(), 1, "only one Cancel button at 1085x640");
+        assert.match(await pane.getByTestId("phone-overlay-msg").innerText(), /Press Cancel to stop starting/i);
+
+        // Check Cancel placement at 390px (overlay) and 900x420 (header, uncovered, no duplicate).
+        for (const [label, vp, paneW] of [
+          ["cancel 390", { width: 601, height: 844 }, "390px"],
+          ["cancel 900x420", { width: 900, height: 420 }, null],
+        ]) {
+          await page.setViewportSize(vp);
+          await page.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, vp);
+          await page.evaluate((w) => {
+            const el = document.querySelector('[data-testid="phone-pane"]');
+            if (!el) return;
+            el.style.width = w || "";
+            el.style.maxWidth = w || "";
+          }, paneW);
+          await waitFrames(page, 3);
+          const m = await page.evaluate(() => {
+            const body = document.querySelector(".pp-body")?.getBoundingClientRect();
+            const el = document.querySelector('[data-testid="phone-practice-cancel-btn"]');
+            const r = el?.getBoundingClientRect();
+            const inBar = Boolean(el?.closest(".pp-bar"));
+            const count = document.querySelectorAll('[data-testid="phone-practice-cancel-btn"]').length;
+            let hitMatches = false;
+            if (r && el) {
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              hitMatches = Boolean(hit && (hit === el || el.contains(hit)));
+            }
+            return { body, r, inBar, count, hitMatches, vw: window.innerWidth, vh: window.innerHeight };
+          });
+          assert.equal(m.count, 1, `${label}: expected exactly one Cancel button`);
+          if (paneW === "390px") {
+            assert.equal(m.inBar, false, `${label}: at 390px Cancel belongs in overlay`);
+            assert.ok(m.r && m.r.height >= 44, `${label}: Cancel height < 44px`);
+            assert.ok(m.body && m.r && m.r.bottom <= m.body.bottom + 1, `${label}: Cancel clipped in .pp-body`);
+          } else {
+            assert.equal(m.inBar, true, `${label}: at 900x420 Cancel belongs in header bar`);
+            assert.ok(m.r && m.r.right <= m.vw && m.r.bottom <= m.vh, `${label}: Cancel outside viewport`);
+            assert.equal(m.hitMatches, true, `${label}: Cancel covered at 900x420`);
+          }
+        }
+
+        // Return to desktop size and trigger Cancel via keyboard.
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (el) { el.style.width = ""; el.style.maxWidth = ""; }
+        });
+        await waitFrames(page, 2);
+        await pane.getByTestId("phone-practice-cancel-btn").focus();
+        await page.keyboard.press("Enter");
+
+        await startBtn.waitFor({ state: "visible", timeout: 8_000 });
+        await waitFrames(page, 2);
+        const focusAfterCancel = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || document.activeElement?.tagName);
+        assert.equal(focusAfterCancel, "phone-practice-start-btn", "focus should return to Start practice phone after Cancel");
+        assert.equal(host.ownedEmulators.size, 0, "cancelled start must leave no owned emulator");
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});

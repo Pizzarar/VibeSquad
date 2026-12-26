@@ -43,6 +43,7 @@ import {
   SDK_MISSING_MESSAGE,
   shouldAutoReconnect,
   shouldPollPractice,
+  shouldShowPracticeCancel,
   shouldShowPracticeStart,
   shouldShowPracticeStop,
   splitTextChunks,
@@ -215,7 +216,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
   const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
   const [practice, setPractice] = useState<PracticePhoneStatus | null>(null);
-  const [practiceBusyAction, setPracticeBusyAction] = useState<"start" | "stop" | null>(null);
+  const [practiceBusyAction, setPracticeBusyAction] = useState<"start" | "stop" | "cancel" | null>(null);
   const [practiceActionError, setPracticeActionError] = useState<string | null>(null);
   const [practiceClockMs, setPracticeClockMs] = useState<number>(() => Date.now());
   const practiceBaselineRef = useRef<{ at: number; elapsedMs: number } | null>(null);
@@ -227,6 +228,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const overlayTitleRef = useRef<HTMLParagraphElement | null>(null);
   const practiceStartBtnRef = useRef<HTMLButtonElement | null>(null);
+  const practiceCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const practiceStopBtnRef = useRef<HTMLButtonElement | null>(null);
   const connectBtnRef = useRef<HTMLButtonElement | null>(null);
   const disconnectBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -234,7 +236,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const practiceFocusIntentRef = useRef<{
-    kind: "start" | "stop" | "connect" | "disconnect";
+    kind: "start" | "stop" | "cancel" | "connect" | "disconnect";
     active: boolean;
     pressedEl: HTMLElement | null;
   } | null>(null);
@@ -758,7 +760,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   }, []);
 
   const beginFocusIntent = useCallback((
-    kind: "start" | "stop" | "connect" | "disconnect",
+    kind: "start" | "stop" | "cancel" | "connect" | "disconnect",
     pressedEl: HTMLElement | null,
   ) => {
     clearFocusIntent();
@@ -772,7 +774,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     const intent = { kind, active: true, pressedEl };
     practiceFocusIntentRef.current = intent;
     const onFocusIn = (ev: FocusEvent) => {
-      if (ev.target !== intent.pressedEl && ev.target !== overlayTitleRef.current) {
+      if (
+        ev.target !== intent.pressedEl &&
+        ev.target !== overlayTitleRef.current &&
+        !(intent.kind === "start" && ev.target === practiceCancelBtnRef.current)
+      ) {
         intent.active = false;
       }
     };
@@ -811,6 +817,33 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     } catch {
       if (!unmountedRef.current) {
         setPracticeActionError("Couldn't reach the server to start the practice phone. Try again.");
+      }
+    } finally {
+      if (!unmountedRef.current) setPracticeBusyAction(null);
+    }
+  }, [applyPracticeStatus, beginFocusIntent, practiceBusyAction]);
+
+  const handleCancelPractice = useCallback(async () => {
+    if (practiceBusyAction) return;
+    beginFocusIntent("cancel", practiceCancelBtnRef.current);
+    setPracticeBusyAction("cancel");
+    if (practiceStoppingBaselineRef.current === null) {
+      practiceStoppingBaselineRef.current = Date.now();
+      setPracticeClockMs(Date.now());
+    }
+    setPracticeActionError(null);
+    try {
+      const resp = await deviceFetch("/practice/cancel", { method: "POST" });
+      if (unmountedRef.current) return;
+      const parsed = parsePracticeStatusResponse(resp.body);
+      if (parsed) applyPracticeStatus(parsed);
+      if (!resp.ok) {
+        const msg = sanitizePlainText(resp.body?.error, 240) || "Couldn't cancel starting the practice phone. Try again.";
+        setPracticeActionError(msg);
+      }
+    } catch {
+      if (!unmountedRef.current) {
+        setPracticeActionError("Couldn't reach the server to cancel starting the practice phone. Try again.");
       }
     } finally {
       if (!unmountedRef.current) setPracticeBusyAction(null);
@@ -1152,6 +1185,9 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const canRenderPracticeStart = showPracticeStart && !practiceStarting && !practiceStopping;
   const showPracticeStartInHeader = isShortWindow && canRenderPracticeStart;
   const showPracticeStartInOverlay = !isShortWindow && canRenderPracticeStart;
+  const showPracticeCancel = shouldShowPracticeCancel(practice, onlineDevices.length, phase) && !practiceStopping;
+  const showPracticeCancelInHeader = isShortWindow && showPracticeCancel;
+  const showPracticeCancelInOverlay = !isShortWindow && showPracticeCancel;
   const overlayNeedsStop =
     !isStreaming &&
     practice !== null &&
@@ -1179,9 +1215,9 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   let overlayElapsedText: string | null = null;
   let overlayIsAlert = false;
 
-  if (practiceStarting && phase === "no_device") {
+  if (practiceStarting && (phase === "no_device" || (phase === "ended" && !isValidDeviceId(selectedId)))) {
     overlayTitle = "Starting practice phone";
-    overlayLiveMessage = "This can take a few minutes. Stop isn't available while it's starting.";
+    overlayLiveMessage = "This can take a few minutes. Press Cancel to stop starting.";
     overlayElapsedText = `(${formatPracticeElapsed(practiceElapsedMs)})`;
   } else if (practiceStopping && (phase === "no_device" || phase === "ended" || showPracticeStopInOverlay)) {
     overlayTitle = "Stopping practice phone";
@@ -1392,7 +1428,8 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       cur === document.documentElement ||
       !cur.isConnected ||
       cur === intent.pressedEl ||
-      cur === overlayTitleRef.current;
+      cur === overlayTitleRef.current ||
+      (intent.kind === "start" && cur === practiceCancelBtnRef.current);
     if (!focusUnclaimed) {
       clearFocusIntent();
       return;
@@ -1415,6 +1452,12 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         practiceStarting ||
         (practice?.state === "running" && (phase === "loading" || phase === "connecting"));
       if (inFlight) {
+        if (practiceStarting && !isStreaming && (showPracticeCancelInHeader || showPracticeCancelInOverlay)) {
+          if (cur !== practiceCancelBtnRef.current) {
+            focusEl(practiceCancelBtnRef.current);
+          }
+          return;
+        }
         if (
           (practiceStarting || practice?.state === "running") &&
           !isStreaming &&
@@ -1430,6 +1473,30 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         focusEl(practiceStopBtnRef.current);
       } else if (showPracticeStartInHeader || showPracticeStartInOverlay) {
         focusEl(practiceStartBtnRef.current);
+      }
+      clearFocusIntent();
+      return;
+    }
+
+    if (intent.kind === "cancel") {
+      if (showPracticeStart && !practiceStarting && !practiceStopping) {
+        focusEl(practiceStartBtnRef.current);
+        clearFocusIntent();
+        return;
+      }
+      const inFlight =
+        practiceBusyAction === "cancel" ||
+        practiceStarting ||
+        practiceStopping ||
+        (practice?.state === "idle" && phase === "loading");
+      if (inFlight) {
+        if (!isStreaming && overlayTitleRef.current && cur !== overlayTitleRef.current) {
+          overlayTitleRef.current.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (overlayNeedsStop && (showPracticeStopInOverlay || showPracticeStopInHeader)) {
+        focusEl(practiceStopBtnRef.current);
       }
       clearFocusIntent();
       return;
@@ -1487,6 +1554,8 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     practiceBusyAction,
     practiceStarting,
     practiceStopping,
+    showPracticeCancelInHeader,
+    showPracticeCancelInOverlay,
     showPracticeStart,
     showPracticeStartInHeader,
     showPracticeStartInOverlay,
@@ -1634,6 +1703,18 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               onClick={() => void handleStartPractice()}
             >
               {practiceBusyAction === "start" ? "Starting…" : "Start practice phone"}
+            </button>
+          )}
+          {showPracticeCancelInHeader && (
+            <button
+              ref={practiceCancelBtnRef}
+              type="button"
+              className="pp-btn pp-practice-btn pp-practice-header-start"
+              data-testid="phone-practice-cancel-btn"
+              disabled={practiceBusyAction === "cancel"}
+              onClick={() => void handleCancelPractice()}
+            >
+              {practiceBusyAction === "cancel" ? "Cancelling…" : "Cancel"}
             </button>
           )}
           {showPracticeStopInHeader && (
@@ -1784,6 +1865,18 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                       onClick={() => void handleStartPractice()}
                     >
                       {practiceBusyAction === "start" ? "Starting…" : "Start practice phone"}
+                    </button>
+                  )}
+                  {showPracticeCancelInOverlay && (
+                    <button
+                      ref={practiceCancelBtnRef}
+                      type="button"
+                      className="pp-btn pp-practice-btn"
+                      data-testid="phone-practice-cancel-btn"
+                      disabled={practiceBusyAction === "cancel"}
+                      onClick={() => void handleCancelPractice()}
+                    >
+                      {practiceBusyAction === "cancel" ? "Cancelling…" : "Cancel"}
                     </button>
                   )}
                   {showPracticeStopInOverlay && (

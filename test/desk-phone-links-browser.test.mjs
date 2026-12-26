@@ -542,3 +542,49 @@ test("phone: closing a worker chat takes its history entry with it, so the next 
     assert.equal(new URL(cold.url()).search, "?team=vibesquad");
   });
 });
+
+test("idea-3661: Phone Decide shows load-error heading instead of 0 asks and 320px pill never truncates", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const skin of ["off", "final-mock"]) {
+      const { page } = await openPage({
+        routeHandlers: [
+          ["**/api/teams", (r) => r.fulfill({ status: 500, json: { error: "boom" } })],
+          ["**/api/decisions*", (r) => r.fulfill({ json: { decisions: [], items: [] } })],
+          ["**/api/proposals*", (r) => r.fulfill({ json: { proposals: [] } })],
+          ["**/api/scheduler/status*", (r) => r.fulfill({ json: { running: false, paused: false, lanes: {} } })],
+          ["**/api/config*", (r) => r.fulfill({ json: { hostLabel: "Home PC", role: "owner", localReadOnly: false } })],
+          ["**/api/agents*", (r) => r.fulfill({ json: { agents: [] } })],
+        ],
+        url: `${baseUrl}/?team=vibesquad&view=decisions`,
+        contextOptions: { viewport: { width: 320, height: 844 } },
+        initScript: `localStorage.setItem("vs.skin", ${JSON.stringify(skin)});localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));`,
+      });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+      await page.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(300);
+      const res = await page.evaluate(() => {
+        const heading = document.querySelector('[data-testid="one-decide-count"]');
+        const pill = document.querySelector('[data-testid="phone-squad-pill"]');
+        const pillRect = pill?.getBoundingClientRect();
+        return {
+          headingText: heading?.textContent?.trim() ?? "",
+          headingIsZero: Boolean(heading?.classList.contains("is-zero")),
+          pillText: pill?.textContent?.trim() ?? "",
+          pillScrollW: pill?.scrollWidth ?? 0,
+          pillClientW: pill?.clientWidth ?? 0,
+          pillHeight: pillRect?.height ?? 0,
+          docScrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        };
+      });
+      assert.equal(res.headingIsZero, false, `skin=${skin}: heading must not use is-zero style`);
+      assert.doesNotMatch(res.headingText, /\b0\b/, `skin=${skin}: heading must not report 0 when projects failed to load (got ${JSON.stringify(res.headingText)})`);
+      assert.match(res.headingText, /couldn't load/i, `skin=${skin}: heading should say couldn't load (got ${JSON.stringify(res.headingText)})`);
+      assert.equal(res.pillText, "Can't reach projects", `skin=${skin}: pill text`);
+      assert.ok(res.pillScrollW <= res.pillClientW + 1, `skin=${skin}: 320px pill truncated (${res.pillScrollW} > ${res.pillClientW})`);
+      assert.ok(res.pillHeight >= 44, `skin=${skin}: 320px pill height ${res.pillHeight}px < 44px`);
+      assert.ok(res.docScrollW <= res.innerW + 1, `skin=${skin}: 320px horizontal overflow (${res.docScrollW} > ${res.innerW})`);
+      await page.close();
+    }
+  });
+});

@@ -19,6 +19,7 @@ import {
   parsePracticeStatusResponse,
   shouldAutoReconnect,
   shouldPollPractice,
+  shouldShowPracticeCancel,
   shouldShowPracticeStart,
   shouldShowPracticeStop,
 } from "../src/phonePaneLogic.ts";
@@ -196,6 +197,7 @@ test("practice routes enforce deviceGate and relay denylist on GET/start/stop", 
   const endpoints = [
     ["GET", `${DEVICE_PREFIX}practice`],
     ["POST", `${DEVICE_PREFIX}practice/start`],
+    ["POST", `${DEVICE_PREFIX}practice/cancel`],
     ["POST", `${DEVICE_PREFIX}practice/stop`],
   ];
 
@@ -222,6 +224,7 @@ test("practice routes enforce deviceGate and relay denylist on GET/start/stop", 
   // Wrong methods get 405.
   assert.equal((await http(port, "POST", `${DEVICE_PREFIX}practice`, LOCAL)).status, 405);
   assert.equal((await http(port, "GET", `${DEVICE_PREFIX}practice/start`, LOCAL)).status, 405);
+  assert.equal((await http(port, "GET", `${DEVICE_PREFIX}practice/cancel`, LOCAL)).status, 405);
   assert.equal((await http(port, "GET", `${DEVICE_PREFIX}practice/stop`, LOCAL)).status, 405);
 });
 
@@ -573,6 +576,12 @@ test("phonePaneLogic practice helpers", () => {
   assert.equal(shouldShowPracticeStart({ ...parsed, state: "idle", canStart: true }, 0, "no_device"), true);
   assert.equal(shouldShowPracticeStart({ ...parsed, state: "idle", canStart: true }, 0, "tools_missing"), false);
   assert.equal(shouldShowPracticeStart({ ...parsed, state: "idle", canStart: true }, 1, "no_device"), false);
+  assert.equal(shouldShowPracticeCancel(parsed, 0, "no_device"), true);
+  assert.equal(shouldShowPracticeCancel(parsed, 0, "ended"), true);
+  assert.equal(shouldShowPracticeCancel(parsed, 1, "no_device"), false);
+  assert.equal(shouldShowPracticeCancel({ ...parsed, state: "idle", canStart: true, canCancel: false }, 0, "no_device"), false);
+  assert.equal(shouldShowPracticeCancel({ ...parsed, canCancel: false }, 0, "no_device"), false);
+  assert.equal(parsed.canCancel, true);
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "running", deviceId: "dev_abc12345", canStop: true }, "dev_abc12345"), true);
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "running", deviceId: "dev_abc12345", canStop: true }, "dev_other001"), false);
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "stop_failed", deviceId: "dev_abc12345", canStop: true }, ""), true);
@@ -1219,4 +1228,85 @@ test("device-fake copies unregistered on bootError without adding to liveDevices
   assert.equal(err?.unregistered, true);
   assert.equal(host.ownedEmulators.has("dev_fakeunreg01"), true);
   assert.equal((await host.listDevices()).some((d) => d.id === "dev_fakeunreg01"), false);
+});
+
+test("practice/cancel aborts an in-flight start cleanly and enforces state/body rules (idea-3692)", async () => {
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 5000 } });
+  const { port } = await start({ host });
+
+  // Idle -> 409 NOT_STARTING; bad body -> 400; oversized -> 413.
+  const idleCancel = await http(port, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, {});
+  assert.deepEqual([idleCancel.status, idleCancel.body.code], [409, "NOT_STARTING"]);
+  const badArgs = await http(port, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, { avd: "evil" });
+  assert.deepEqual([badArgs.status, badArgs.body.code], [400, "BAD_ARGS"]);
+  const big = "{" + `"x":"${"a".repeat(5000)}"` + "}";
+  assert.equal((await http(port, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, big)).status, 413);
+
+  // Start -> canCancel is true; Cancel returns 202 stopping; duplicate Cancel joins; Stop during cancel returns 409 BOOT_IN_PROGRESS.
+  const s = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(s.status, 202);
+  assert.equal(s.body.state, "starting");
+  assert.equal(s.body.canCancel, true);
+
+  const c1 = await http(port, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, {});
+  assert.equal(c1.status, 202);
+  assert.equal(c1.body.state, "stopping");
+  assert.equal(c1.body.canCancel, false);
+  assert.equal(c1.body.joined, false);
+
+  await until(async () => (await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state === "idle");
+  const after = (await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body;
+  assert.equal(after.state, "idle");
+  assert.equal(after.canStart, true);
+  assert.equal(after.canCancel, false);
+  assert.equal(after.lastEvent, "stopped");
+  assert.equal(host.ownedEmulators.size, 0);
+
+  // Race: cancel called while a non-aborting boot resolves with an emulator -> stops that emulator and settles idle.
+  let releaseBoot;
+  const racingHost = createFakeDeviceHost({ devices: [] });
+  racingHost.bootEmulator = async () => {
+    await new Promise((r) => { releaseBoot = r; });
+    racingHost.ownedEmulators.add("dev_fakerace01");
+    racingHost.setDevices([{ id: "dev_fakerace01", serial: "dev_fakerace01", state: "device", kind: "emulator" }]);
+    return { id: "dev_fakerace01" };
+  };
+  const { port: p2 } = await start({ host: racingHost });
+  assert.equal((await http(p2, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+  const rc1 = await http(p2, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, {});
+  assert.equal(rc1.status, 202);
+  assert.equal(rc1.body.state, "stopping");
+  const rc2 = await http(p2, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, {});
+  assert.equal(rc2.status, 202);
+  assert.equal(rc2.body.joined, true);
+  const stopDuringCancel = await http(p2, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.deepEqual([stopDuringCancel.status, stopDuringCancel.body.code], [409, "BOOT_IN_PROGRESS"]);
+  releaseBoot();
+  await until(async () => (await http(p2, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state === "idle");
+  assert.equal(racingHost.ownedEmulators.size, 0);
+  assert.equal(racingHost.calls.stopEmulator, 1);
+
+  // Race: cancel hits unconfirmed stop failure -> settles stop_failed with canStop, does NOT pollute closeAll after user recovers.
+  let releaseUnconf;
+  const unconfHost = createFakeDeviceHost({ devices: [] });
+  unconfHost.practice.stopFail = 1;
+  unconfHost.bootEmulator = async () => {
+    await new Promise((r) => { releaseUnconf = r; });
+    unconfHost.ownedEmulators.add("dev_fakeunconf01");
+    unconfHost.setDevices([{ id: "dev_fakeunconf01", serial: "dev_fakeunconf01", state: "device", kind: "emulator" }]);
+    return { id: "dev_fakeunconf01" };
+  };
+  const { port: p3, routes: r3 } = await start({ host: unconfHost });
+  assert.equal((await http(p3, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+  assert.equal((await http(p3, "POST", `${DEVICE_PREFIX}practice/cancel`, LOCAL, {})).status, 202);
+  releaseUnconf();
+  await until(async () => (await http(p3, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state === "stop_failed");
+  const sf = (await http(p3, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body;
+  assert.equal(sf.canStop, true);
+  assert.equal(sf.unconfirmed, true);
+  const retryStop = await http(p3, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(retryStop.status, 200);
+  assert.equal(retryStop.body.state, "idle");
+  const closed = await r3.closeAll();
+  assert.equal(closed.every((x) => x.ok), true);
 });
