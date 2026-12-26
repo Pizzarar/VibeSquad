@@ -96,6 +96,7 @@ import {
   liveRoles,
   parseRouteOverride,
   reviewTierARefusal,
+  reviewPinCovers,
   routingModeRefusal,
   roleNameHit,
   roleSpawnProfile,
@@ -1424,6 +1425,10 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
   const prefix = explicitFail ? "FAIL: " : "PASS: ";
   return capDigestLine(`${prefix}${cleanedFirst}`);
 }
+
+/** idea-2999: the Review spawn names the full tip SHA, so a reviewer never guesses or pads a short one. */
+export const TIP_TARGET_NOTE = (tip: string): string =>
+  `Report the individual tip in your verdict: use the full tip SHA ${tip} as the target (or <base>..${tip}).`;
 
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
 export function spawnRoleLabel(role: string): string {
@@ -3524,6 +3529,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           assignedLane: string;
         } | null = null;
         let reviewOverrideScope: { team: string; lane: string } | null = null;
+        /** idea-3382: the caller's Review pins that reviewOverrideGrant authorized below (only set from that grant). */
+        let authorizedReviewPins: string[] = [];
         if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
@@ -3577,6 +3584,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (grant.cause) throw reviewOverrideRefusal(grant.cause, grant.detail);
           }
           if (isAgentCaller) reviewOverrideScope = { team: assignedTeam, lane: assignedLane };
+          // idea-3382: reached only when the grant passed (a refused one threw above). A decision-window grant covers its own
+          // model only; the final launch model is still checked against it (pendingWindowModelCheck).
+          if (!grant.cause) {
+            const pins = [routeOverride?.model, configuredCallerModel, rawCallerModel, pinnedModel]
+              .map((m) => String(m ?? "").trim()).filter(Boolean);
+            authorizedReviewPins = [...new Set(grant.grantModel ? pins.filter((m) => reviewPinCovers([grant.grantModel!], m)) : pins)];
+          }
         }
         const blockedPin = [routeOverride?.model, configuredCallerModel, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
@@ -3697,7 +3711,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (reviewSpawn) {
           const callerModel = splitProviderModel(provider, configuredCallerModel).model;
           const blocked = [routeOverride?.model, configuredCallerModel, callerModel, rawCallerModel]
-            .find((model) => reviewModelRequiresTierA(model, stakesRaw));
+            .find((model) => reviewModelRequiresTierA(model, stakesRaw) && !reviewPinCovers(authorizedReviewPins, model));
           if (blocked) refuseTierAReviewModel(blocked);
           const stamped = [
             ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
@@ -3729,7 +3743,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             labels: writerLabels, cwd, agents: loadAgents, promise,
             // idea-2840: runs match by their worktree's git branch too (worktree w2-2-a committed to onechat-w2-2-a).
             runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
-            namesBranch: (run: any, names: string[]) => runLogNamesBranch(run?.id, names),
+            namesBranch: (run: any, names: string[], opts?: { times?: number[] }) => runLogNamesBranch(run?.id, names, opts),
             rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
@@ -3838,6 +3852,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...crossScope,
             stakes,
             reviewerModel: model,
+            pinAuthorized: reviewPinCovers(authorizedReviewPins, model),
           });
         };
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
@@ -3903,6 +3918,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
+              authorizedReviewPins,
               callerModel: rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
                 ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
                 : undefined,
@@ -4013,8 +4029,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // overwrite the caller's provider/model. An explicit profile owns the provider choice;
         // a fuzzy match only infers a default and must not clobber the caller's selection.
         const wasExplicit = Boolean(profileMatch?.explicit);
+        // idea-3382: an old review name (e.g. `UX Reviewer - Opus`) keeps its own model on a route override (r10b M1, the H1
+        // override test), except the case 3382 lifts: an Opus/Fable pin below tierA that the hook's own reviewOverrideGrant
+        // authorized. It launches as pinned (provider + model) and, like a provider pin, never fails over or lowers to the
+        // mid rung, so the attested model is the pin. Unauthorized pins were refused above; tierA and other models: unchanged.
+        const legacyReviewOverride = !roleRoute && wasExplicit && reviewSpawn && matchedProfile && isReviewRole(matchedProfile.name) &&
+          routeOverride?.model && reviewModelRequiresTierA(routeOverride.model, stakesRaw) &&
+          reviewPinCovers(authorizedReviewPins, routeOverride.model)
+          ? splitProviderModel(routeOverride.provider || matchedProfile.provider, routeOverride.model) : null;
+        if (legacyReviewOverride?.provider && legacyReviewOverride.model && matchedProfile) {
+          matchedProfile = {
+            ...matchedProfile,
+            provider: legacyReviewOverride.provider,
+            model: migrateProviderModelId(legacyReviewOverride.provider, legacyReviewOverride.model),
+          };
+          // Judged by explicit eligibility (manual-only admitted, off refused) in failover and at the final mode check.
+          explicitModelPin = matchedProfile.model;
+        }
         const legacyReviewPinned = !roleRoute && wasExplicit && isReviewRole(matchedProfile?.name) &&
-          Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
+          (Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]) || Boolean(legacyReviewOverride));
         const legacyContextPinned = !roleRoute && isContextResume &&
           Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
 
@@ -4158,7 +4191,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name)
+        // idea-3382: an authorized pin on that model is the caller's choice, not a default to lower.
+        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name) &&
+          !reviewPinCovers(authorizedReviewPins, matchedProfile.model)
           ? legacyReviewMidRung(matchedProfile.provider, matchedProfile.model, stakesRaw)
           : null;
         if (legacyReviewMid && matchedProfile && profileMatch) {
@@ -4583,7 +4618,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
+            // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
@@ -5181,7 +5217,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (isRegionGated(finalModel)) {
           throw spillRefusal(requestedProfileName || "spawn", { [finalModel]: "region-blocked" }, "region-blocked");
         }
-        if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
+        if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes) &&
+            !reviewPinCovers(authorizedReviewPins, finalModel)) refuseTierAReviewModel(finalModel);
         if (launchModel === null ||
             (admission.replaceModel && availableSpawnModel(launch.provider, finalModel, next.thinkingOptionId) === null)) {
           // idea-3109 r8 M1: a model that is turned off refuses as off (MODEL_DISABLED), ahead of catalog availability.
@@ -5484,8 +5521,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
-          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": "usage" };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": risk.narrowed ? "delta" : "usage" };
           if (config.labels) next.labels = nextReqLabels;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\n${TIP_TARGET_NOTE(risk.tip)}`;
           changed = true;
         }
         if (paired && risk?.tip && reviewWriter) {
@@ -5493,13 +5531,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
-          next.systemPrompt = `${next.systemPrompt ?? ""}\nPair cross-review (mode=pair; writers=${reviewWriter.families.join("+")}): review the FULL ${risk.range.join(" ")} range, including every commit. Report the individual tip in your verdict.`;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\nPair cross-review (mode=pair; writers=${reviewWriter.families.join("+")}): review the FULL ${risk.range.join(" ")} range, including every commit. ${TIP_TARGET_NOTE(risk.tip)}`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           changed = true;
         }
         if (!paired && risk?.elevated && risk.tip && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
-          for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // idea-3162/3148: a narrowed delta keeps its range label, so verifyReview never takes it as a full-promise attestation.
+          if (!risk.narrowed) for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // rn-3e2c7f16c1ab H1: range labels are not meta-protected. The hook-only delta stamp keeps any tip PASS of this run
+          // from gating a merge (verdict.mjs matchesStamp), even if the range label is later patched away.
+          if (risk.narrowed) nextReqLabels["vs.review-evidence"] = "delta";
+          else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
           if (waived) {
@@ -5515,9 +5558,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const duty = waived ? "Owner waived reviewer independence for this Tier A"
             : sameFamily ? "Binding same-family (no independent family is up; a cross-family spot-check follows the merge) Tier A requires"
             : "Tier A requires independent";
-          next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          next.systemPrompt = risk.narrowed
+            ? `${next.systemPrompt ?? ""}\n${duty} review of the delta ${risk.range.join(" ")}. Review every commit in it, merges included. This is not a full-promise verdict. ${TIP_TARGET_NOTE(risk.tip)}`
+            : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. ${TIP_TARGET_NOTE(risk.tip)}`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
+        }
+        // rn-6bb883c49166 H1: every narrowed review carries the hook-only delta stamp, whatever its stakes route, so a delta
+        // PASS never stands in for full-tip evidence (verdict.mjs matchesStamp).
+        if (risk?.narrowed && (nextReqLabels ?? reqLabels)["vs.review-evidence"] !== "delta") {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "delta" };
+          if (config.labels) next.labels = nextReqLabels;
+          changed = true;
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at

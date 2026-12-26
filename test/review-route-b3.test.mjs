@@ -17,6 +17,7 @@ import { DEFAULT_TIER_LADDER, stakesTier } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { recordVerdict } from "./helpers/recorded-verdict.mjs";
 
 // Review-chain families (the ones a Review can run on) and every route a family runs on (claude = claude + agy-claude).
 const CHAIN = ROLE_PROVIDER_CHAINS.review.filter(pool => DEFAULT_TIER_LADDER[pool]);
@@ -536,12 +537,22 @@ test("the spawn hook dispatches Grok Build when all other automatic Review peers
 test("Tier A Review excludes every recorded writer family across base..tip", async () => {
   const gpt = { provider: "codex", model: "gpt-6.2-sol" };
   const caps = ["agy-claude", OPENCODE_GO_POOL];
-  await withHook([gpt, GEM_NEON], async ({ create, base, commits, tip }) => {
+  await withHook([gpt, GEM_NEON], async ({ create, repo, base, commits, tip }) => {
     const labels = { profile: "Review", stakes: "tierA-invariant", reviewRange: `${commits[0]}..${tip}` };
+    // idea-3177: with no binding PASS on the delta base the whole base..tip stays in scope (both writers excluded).
+    const full = await create({}, labels, { authorized: false });
+    assert.ifError(full.refused);
+    assert.deepEqual([full.config.provider, full.config.model], ["claude", "claude-opus-5-5"]);
+    assert.equal(full.labels["vs.review-base"], base);
+    // idea-3162: once the delta base has a binding PASS for this branch from its fork, the delta narrows the stamp to its
+    // own base and keeps its range label.
+    recordVerdict(repo, { tip: commits[0], branch: UNIT, base });
     const out = await create({}, labels, { authorized: false });
     assert.ifError(out.refused);
     assert.deepEqual([out.config.provider, out.config.model], ["claude", "claude-opus-5-5"]);
-    assert.equal(out.labels["vs.review-base"], base);
+    assert.equal(out.labels["vs.review-base"], commits[0]);
+    assert.notEqual(commits[0], base);
+    assert.equal(out.labels.reviewRange, `${commits[0]}..${tip}`);
   }, caps);
   await withHook([gpt, GEM_NEON], async ({ create, base, tip }) => {
     const out = await create({}, { profile: "Review", stakes: "tierA-invariant" }, { authorized: false });
@@ -620,9 +631,15 @@ test("idea-3379 Hub54 live case: UX Review normal, Sonnet writer -> unpinned and
     assert.ifError(haiku.refused);
     assert.deepEqual([haiku.config.provider, haiku.config.model], ["claude", "claude-haiku-5-5"]);
     assert.match(String(haiku.labels[CLAUDE_CROSS_LABEL] ?? ""), /^reviewer=haiku mode=(cross|self) /);
-    // An Opus pin at normal stakes stays refused by the Tier A-only review-model rule (idea-3382, not this unit).
-    const opus = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }) });
-    assert.match(String(opus.refused?.message ?? ""), /requires stakes=tierA-security or tierA-invariant for Opus\/Fable review/);
+    // idea-3382: the authorized Opus pin at normal stakes runs as pinned: a Claude line the Sonnet writer did not use.
+    const opusPin = { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }) };
+    const opus = await create({}, opusPin);
+    assert.ifError(opus.refused);
+    assert.deepEqual([opus.config.provider, opus.config.model], ["claude", "claude-opus-5-5"]);
+    assert.match(String(opus.labels[CLAUDE_CROSS_LABEL] ?? ""), /^reviewer=opus mode=cross /);
+    // Without the hook's own grant the same pin is still refused.
+    const opusNoGrant = await create({}, opusPin, { authorized: false });
+    assert.equal(opusNoGrant.refused?.code, "REVIEW_OVERRIDE_UNAUTHORIZED", JSON.stringify(opusNoGrant.config ?? {}));
     // A Grok pin: no grok-sub UX Review rung, refused.
     const grok = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: GROK_SUB_POOL, model: "grok-4.7" }) });
     assert.ok(grok.refused, JSON.stringify(grok.config ?? {}));

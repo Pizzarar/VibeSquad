@@ -61,7 +61,14 @@ function harness() {
     if (/review/i.test(req.profile)) env.VS_WRITER_FAMILY = "glm";
     return inspectSpawn(routingFixture(before.get("agent.create")), { config, env });
   };
-  return { stop, spawn, spawnEnvOnly };
+  // idea-3382: the same request from a verified non-owner caller (runner-backend reviewCaller).
+  const spawnAs = async (caller, req, base = {}) => {
+    const labels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: req.profile, ...base, ...req.labels };
+    const config = { cwd: CWD, provider: req.provider, ...(req.model ? { model: req.model } : {}) };
+    if (/review/i.test(req.profile)) labels.writer = "glm";
+    return inspectSpawn(routingFixture(before.get("agent.create"), caller), { config, labels });
+  };
+  return { stop, spawn, spawnEnvOnly, spawnAs };
 }
 
 const ROLES = Object.fromEntries(Object.entries(ROLE_TABLE).map(([k, r]) => [k, { name: r.name, tier: r.tier, providers: r.providers ?? [] }]));
@@ -142,8 +149,12 @@ test("role+override: model and provider overrides land as picked (not reverted),
     assert.doesNotMatch(metric(o), /legacy-name/);
     const model = opus.model;
     for (const key of ["review", "ux-review"]) {
-      await assert.rejects(() => h.spawn(send(key, { override: { provider: opus.provider, model } })), { code: "OPUS_REVIEW_TIERA_ONLY" });
+      // idea-3382: the owner's own pin (this harness: the owner UI caller with a reason) is authorized at normal stakes.
+      await assertModelOverride(h.spawn, key, opus.provider, model);
       await assertModelOverride(h.spawn, key, opus.provider, model, "tierA-invariant");
+      // A worker caller with no owner/Overlord grant is still refused before any route is picked.
+      await assert.rejects(() => h.spawnAs({ kind: "agent", id: "rn-w", role: "worker", team: "vibesquad", lane: "vibesquad" },
+        send(key, { override: { provider: opus.provider, model } })), { code: "REVIEW_OVERRIDE_UNAUTHORIZED" });
     }
     // Every model offered at normal stakes, plus the provider-only top rung.
     for (const [key, role] of Object.entries(ROLES)) {
