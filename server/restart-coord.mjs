@@ -408,7 +408,14 @@ export function matchRestartResult(results, req, { now = Date.now(), slackMs = 6
   const fired = Date.parse(req.firedAt ?? "") || now;
   // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
   const floor = Math.max(fired - slackMs, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
-  return eligible.find((r) => !(typeof r.requestId === "string" && r.requestId) && (Date.parse(r.startedAt ?? "") || 0) >= floor) ?? null;
+  const wantServerOnly = req.mode === "server-only";
+  return eligible.find((r) => {
+    if (typeof r.requestId === "string" && r.requestId) return false;
+    if ((Date.parse(r.startedAt ?? "") || 0) < floor) return false;
+    // Calm Restarts U3: an unbound server-only record never completes a full (or pre-upgrade) request.
+    if (r.ok === true) return wantServerOnly ? coversServer(r) : coversFull(r);
+    return true;
+  }) ?? null;
 }
 
 /**

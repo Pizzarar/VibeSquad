@@ -3203,13 +3203,14 @@ function ownerHubLaneOf(rootDirOrTeams) {
 function restartHostBody(body) {
   const bad = (m) => Object.assign(new Error(m), { status: 400 });
   if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("body must be a JSON object");
-  for (const k of Object.keys(body)) if (k !== "mode" && k !== "reason") throw bad(`unknown field: ${k}`);
+  for (const k of Object.keys(body)) if (k !== "mode" && k !== "reason" && k !== "forceFull") throw bad(`unknown field: ${k}`);
   const mode = body.mode === undefined ? "urgent" : body.mode;
   if (mode !== "urgent" && mode !== "window") throw bad('mode must be "urgent" or "window"');
   if (body.reason !== undefined && typeof body.reason !== "string") throw bad("reason must be a string");
+  if (body.forceFull !== undefined && typeof body.forceFull !== "boolean") throw bad("forceFull must be a boolean");
   const reason = String(body.reason ?? "").trim();
   if (reason.length > RESTART_HOST_REASON_MAX) throw bad(`reason is at most ${RESTART_HOST_REASON_MAX} characters`);
-  return { mode, reason };
+  return { mode, reason, forceFull: Boolean(body.forceFull) };
 }
 /**
  * GET/POST/DELETE /__vibesquad/restart-host. Owner only for every method: the route is a gated read (isGatedRead) and every
@@ -3225,9 +3226,9 @@ async function handleRestartHost(req, res, { owner, rootDir, home = undefined, r
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
     if (req.method === "POST") {
-      const { mode, reason } = restartHostBody(await readBody(req));
+      const { mode, reason, forceFull } = restartHostBody(await readBody(req));
       const tip = await resolveTip();
-      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", urgent: mode === "urgent", reason: reason || RESTART_HOST_DEFAULT_REASON });
+      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", urgent: mode === "urgent", forceFull, reason: reason || RESTART_HOST_DEFAULT_REASON });
       console.warn(`[vibesquad] restart-host: owner ${mode === "window" ? "window" : "immediate"} request ${request.id} (tip ${request.tip}) is ${request.state}`);
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
