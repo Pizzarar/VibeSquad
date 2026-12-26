@@ -108,7 +108,7 @@ test("runner POST /shutdown keeps agents resumable: cut agent reads lost, idle r
 });
 
 /** Fake machine: a stub runner + stub server, a fake process table, and deps for restartRuntime. */
-async function world({ running = [0], held = null, supportsShutdown = true, serverBootsRunner = true, serveCmd = true, treeKill = false, strayAfterServerStop = false, swapRunnerOnFirstSleep = false, spoofAfterVerify = false, runnerRecycled = null, agentStatus = null, envExtra = {}, extraAgents = [], teams = null, supportsDrain = true, runnerInfo = null, oldRunnerHealthDown = false, heldWork = null } = {}) {
+async function world({ running = [0], held = null, liveAgents = null, supportsShutdown = true, serverBootsRunner = true, serveCmd = true, treeKill = false, strayAfterServerStop = false, swapRunnerOnFirstSleep = false, spoofAfterVerify = false, runnerRecycled = null, agentStatus = null, envExtra = {}, extraAgents = [], teams = null, supportsDrain = true, runnerInfo = null, oldRunnerHealthDown = false, heldWork = null } = {}) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "vs-restart-"));
   const home = path.join(tmp, "runner");
   const configDir = path.join(tmp, "config");
@@ -141,7 +141,8 @@ async function world({ running = [0], held = null, supportsShutdown = true, serv
         if (e?.bare) return json(200, { ok: true, running: runNow, pid, hash });
         const h = Array.isArray(e) ? e : e?.ids;
         const hw = Array.isArray(e) ? heldWork : e?.work;
-        return json(200, { ok: true, running: runNow, ...(h ? { held: h.length, heldAgents: h, ...(hw ? { heldWork: Object.fromEntries(h.filter((id) => hw[id]).map((id) => [id, hw[id]])) } : {}) } : {}), pid, hash });
+        const la = typeof liveAgents === "function" ? liveAgents() : liveAgents;
+        return json(200, { ok: true, running: runNow, ...(Array.isArray(la) ? { liveAgents: la } : {}), ...(h ? { held: h.length, heldAgents: h, ...(hw ? { heldWork: Object.fromEntries(h.filter((id) => hw[id]).map((id) => [id, hw[id]])) } : {}) } : {}), pid, hash });
       }
       const one = /^\/agents\/([^/]+)$/.exec(url);
       if (one && req.method === "GET" && agentStatus) { // agentStatus(id) -> the agent's status right now (per-id GET)
@@ -2940,6 +2941,52 @@ test("idea-2961: restart wait only waits for turns running when the wait started
   } finally { await w.cleanup(); }
 });
 
+test("idea-2961 L2: turn already in flight via /health liveAgents is waited on even if /agents status still lags at idle", async () => {
+  const clock = fakeClock();
+  // rn-lag has inflight>0 (reported as state:'running' in /health liveAgents) while /agents status still lags at 'idle'.
+  // rn-busy also starts running and finishes on poll 1; rn-lag finishes on poll 2 while rn-new starts mid-wait.
+  let healthLiveAgents = [
+    { id: "rn-busy", provider: "claude", state: "running", procCount: 1 },
+    { id: "rn-lag", provider: "claude", state: "running", procCount: 1 },
+  ];
+  const w = await world({
+    running: [2, 1, 1, 1],
+    liveAgents: () => healthLiveAgents,
+    extraAgents: [
+      { id: "rn-lag", status: "idle", title: "Lagging status", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } },
+    ],
+  });
+  let polls = 0;
+  try {
+    const r = await w.run({ waitTimeoutSec: 60 }, [], {
+      now: clock.now,
+      sleep: async (ms) => {
+        if (ms === 2000 && !w.shutdownAuth.length) {
+          polls++;
+          if (polls === 1) {
+            // rn-busy finishes, rn-lag is still in flight in /health liveAgents (still lagging 'idle' in /agents)
+            w.agents.current = w.agents.current.map((a) => (a.id === "rn-busy" ? { ...a, status: "idle" } : a));
+            healthLiveAgents = [
+              { id: "rn-busy", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-lag", provider: "claude", state: "running", procCount: 1 },
+            ];
+          } else if (polls === 2) {
+            // rn-lag finishes, while rn-new starts mid-wait
+            healthLiveAgents = [
+              { id: "rn-busy", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-lag", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-new", provider: "claude", state: "running", procCount: 1 },
+            ];
+          }
+        }
+        await clock.sleep(ms);
+      },
+    });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(polls, 2, "must wait for rn-lag (poll 2) despite status:'idle' lag, then stop without waiting for rn-new");
+  } finally { await w.cleanup(); }
+});
+
 test("idea-3651: replacement server exiting pre-listen (SERVER_LOCK_HELD / SERVER_LOCK_REAP_TIMEOUT) fails fast with exit code and stderr reason", async () => {
   // 1) Real detached child exits 1 pre-listen with SERVER_LOCK_HELD on stderr -> fails immediately, surfaces exit code + reason.
   {
@@ -2991,6 +3038,29 @@ test("idea-3651: replacement server exiting pre-listen (SERVER_LOCK_HELD / SERVE
       assert.ok(elapsed < 10_000, `expected fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
       assert.match(r.errors.join(" "), /SERVER_LOCK_REAP_TIMEOUT/, JSON.stringify(r.errors));
       assert.doesNotMatch(r.errors.join(" "), /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 3) L5: a handoff launcher that exits cleanly (code 0) before its child listens still waits and succeeds when healthy.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: async (ms) => {
+          await new Promise((res) => setTimeout(res, 15));
+          await clock.sleep(ms);
+        },
+        pidAlive: (pid) => (w.alive.has(pid) ? true : (() => { try { process.kill(pid, 0); return true; } catch { return false; } })()),
+        httpCall: gated(w, clock, 10_000, (u) => u.includes("api/health")),
+        spawnDetached: (cmd, args, o) => {
+          w.deps.spawnDetached(cmd, args, o);
+          return spawnDetached(process.execPath, ["-e", "process.exit(0);"], { cwd: o.cwd, env: o.env, logFile: o.logFile, onExit: o.onExit });
+        },
+      });
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.ok(!r.errors.some((e) => /died during start/.test(e)), JSON.stringify(r.errors));
     } finally { await w.cleanup(); }
   }
 });

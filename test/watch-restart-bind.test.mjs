@@ -590,4 +590,29 @@ test("idea-3752: finished restart watch labels runner hash explicitly (not bare 
   } finally {
     sb.cleanup();
   }
+
+  // L4: dead fallbacks (last.buildCommit / ctx.buildCommit) are removed and not used when owner has no verified commit.
+  const sb2 = sandbox();
+  try {
+    const t0 = at("20:00:00");
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb2.home, now: t0 + 5_000 });
+    writeRec(sb2, restartName(t0 + 15_000), {
+      startedAt: new Date(t0 + 15_000).toISOString(),
+      finishedAt: new Date(t0 + 60_000).toISOString(),
+      ok: true,
+      dryRun: false,
+      errors: [],
+      cutAgents: [],
+      resumedAgents: [],
+      newHash: "9bd229843d34abcdef0123456789",
+      buildCommit: "deadbeef1234",
+    });
+    const { engine, delivered } = engineFor(sb2, t0 + 70_000);
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.doesNotMatch(delivered[0].text, /deadbeef1/, "dead last.buildCommit fallback must not be used");
+    assert.match(delivered[0].text, /runner hash 9bd229843d34/);
+  } finally {
+    sb2.cleanup();
+  }
 });

@@ -16,7 +16,6 @@ import { recordReplySourceMsgId } from "./owner-replies.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
-import { formatRestartDrainSpawnRefusal, restartDrainSpawnBlocker } from "./restart-request.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -258,14 +257,6 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       for (const [k, v] of Object.entries({ config, labels, env })) if (v !== undefined && !isObj(v)) return sendJson(res, 400, { error: `spawn: ${k} must be an object` });
       const spawnReq = { config, initialPrompt, prompt, labels, env };
       for (const k of Object.keys(spawnReq)) if (spawnReq[k] === undefined) delete spawnReq[k];
-      if (caller?.kind === "agent") {
-        // idea-2961: refuse agent worker spawns during an active restart drain (owner, lead, and Buddy spawns are never held).
-        const role = String(labels?.role ?? env?.VS_ROLE ?? "").trim().toLowerCase();
-        if (role !== "lead" && role !== "brainstorm") {
-          const blocker = restartDrainSpawnBlocker(process.env.VIBESQUAD_HOME);
-          if (blocker) return sendJson(res, 409, { error: formatRestartDrainSpawnRefusal(blocker), code: "RESTART_DRAIN" });
-        }
-      }
       return sendJson(res, 201, { agent: await backend.createAgent({ ...spawnReq, ...as }) });
     }
     if (parts[0] === "agents" && ID_RE.test(parts[1] ?? "")) {

@@ -1122,7 +1122,15 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       let waitErr = null; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
       const fetchHealth = async () => mine((await runnerCall(det, d, 'GET', '/health', 5000)).body ?? {});
       const RUNNING_STATUSES = new Set(['running', 'initializing', 'starting', 'working', 'queued']);
-      const listRunningIds = async () => {
+      // Prefer /health liveAgents (which already counts inflight>0 even if status still lags at 'idle'),
+      // falling back to GET /agents?full=1 when /health omits liveAgents.
+      const runningIdsFromHealth = (h) => {
+        if (!Array.isArray(h?.liveAgents)) return null;
+        return new Set(h.liveAgents.filter((a) => a && a.id && a.state === 'running').map((a) => String(a.id)));
+      };
+      const listRunningIds = async (h = lastHealth) => {
+        const fromHealth = runningIdsFromHealth(h);
+        if (fromHealth) return fromHealth;
         try {
           const r = await runnerCall(det, d, 'GET', '/agents?full=1', 10000);
           if (r.status !== 200) return null;
@@ -1134,14 +1142,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       if (running === 0) {
         initialRunningIds = new Set();
       } else {
-        const snap = await listRunningIds();
+        const snap = await listRunningIds(health0);
         if (snap && snap.size > 0) initialRunningIds = snap;
       }
       const initialRunningLeft = () => (initialRunningIds ? initialRunningIds.size : running);
       const refreshInitialRunning = async () => {
         if (!initialRunningIds || initialRunningIds.size === 0) return;
         if (running === 0) { initialRunningIds.clear(); return; }
-        const nowRunning = await listRunningIds();
+        const nowRunning = await listRunningIds(lastHealth);
         if (!nowRunning) return;
         for (const id of [...initialRunningIds]) {
           if (!nowRunning.has(id)) initialRunningIds.delete(id);
@@ -1574,9 +1582,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     };
     let serverT0 = d.now();
     const serverBootMs = opts.serverBootMs ?? bootMs;
-    // The spawned pid may be a launcher that hands off to the real server and exits: its exit alone is not death. Adopt whoever listens
-    // on the port as the server pid (and rewrite server.pid). Before any listener was seen keep waiting (the handoff may still be booting)
-    // until the deadline; once one was adopted, its death with no live listener left is real death (fail fast).
+    // The spawned pid may be a launcher that hands off to the real server and exits 0: a clean exit alone is not death.
+    // Adopt whoever listens on the port as the server pid (and rewrite server.pid). Before any listener was seen, keep
+    // waiting on a clean exit (the handoff may still be booting) until the deadline; a non-zero exit / signal or
+    // SERVER_LOCK_HELD / SERVER_LOCK_REAP_TIMEOUT in the new log output fails fast (idea-3651). Once a listener was
+    // adopted, its death with no live listener left is real death (fail fast).
     let adoptedListener = false;
     const serverDead = () => {
       if (spawnedServerPid == null) return false;

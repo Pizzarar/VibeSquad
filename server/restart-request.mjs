@@ -236,55 +236,6 @@ export function suiteStartBlocker(home, now = Date.now()) {
 }
 
 /**
- * idea-2961: server-side worker-spawn gate during an active restart drain or running vs restart.
- * Self-releases on abort/completion/queued state, past deadline (also if the server died mid-drain),
- * unlaunched firing past FIRING_DRAIN_MAX_MS, or a dead restart-runtime.lock pid. Fails open on unreadable state.
- */
-export function restartDrainSpawnBlocker(home, now = Date.now(), { alive = pidAlive } = {}) {
-  const lock = readLock(path.join(vsHomeOf(home), "restart-runtime.lock"));
-  if (lock && Number.isFinite(lock.at) && now - lock.at < FIRING_TIMEOUT_MS && alive(lock.pid)) {
-    const p = readScriptProgress(home, { alive });
-    const matches = p && p.pid === lock.pid;
-    if (!matches || (p.phase !== "finished" && p.phase !== "aborted")) {
-      const waitDl = matches ? Date.parse(p.waitDeadline ?? "") : NaN;
-      const until = Number.isFinite(waitDl) && waitDl > now ? waitDl : lock.at + FIRING_TIMEOUT_MS;
-      return {
-        kind: "script",
-        pid: lock.pid,
-        phase: matches ? (p.phase ?? null) : null,
-        waitDeadline: Number.isFinite(waitDl) ? p.waitDeadline : null,
-        until,
-      };
-    }
-  }
-  let req;
-  try { req = readRestartRequest(home); } catch { return null; }
-  if (!requestHoldsDrain(req, now)) return null;
-  if (req.state === "firing") {
-    const fired = Date.parse(req.firedAt ?? "");
-    const until = Number.isFinite(fired) ? fired + FIRING_DRAIN_MAX_MS : now + FIRING_DRAIN_MAX_MS;
-    return { kind: "request", id: req.id, tip: req.tip, state: req.state, deadline: req.deadline ?? null, until };
-  }
-  const dl = Date.parse(req.deadline ?? "");
-  if (!Number.isFinite(dl) || now >= dl) return null;
-  return { kind: "request", id: req.id, tip: req.tip, state: req.state, deadline: req.deadline, until: dl };
-}
-
-/** User-facing refusal text for a worker spawn held by an active restart drain (names when to try again). */
-export function formatRestartDrainSpawnRefusal(blocker, now = Date.now()) {
-  if (!blocker) return "";
-  const mins = Number.isFinite(blocker.until) ? Math.max(1, Math.ceil((blocker.until - now) / 60_000)) : null;
-  const retryAt = blocker.waitDeadline || blocker.deadline || (Number.isFinite(blocker.until) ? iso(blocker.until) : null);
-  const when = retryAt
-    ? `try again after restart-done or ${retryAt}${mins ? ` (~${mins} min)` : ""}`
-    : "try again after restart-done (typically 1-2 min)";
-  if (blocker.kind === "script") {
-    return `Restart in progress (pid ${blocker.pid}${blocker.phase ? `, ${blocker.phase}` : ""}): new worker spawns are held until the restart finishes; ${when}.`;
-  }
-  return `Restart drain in progress (${blocker.id}, tip ${blocker.tip}, ${blocker.state}): new worker spawns are held until the restart finishes; ${when}.`;
-}
-
-/**
  * Record a request (the CLI's `vs restart request`; the caller gate is the CLI's). `requestedBy` is the Overlord's agent id
  * or "owner"; team/lane are where restart-feedback lines are logged.
  * Returns the affected request, including a chained successor when the current tip is frozen.
@@ -417,9 +368,8 @@ const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
 function sameTargetCommit(a, b) {
   const x = String(a ?? "").trim().toLowerCase();
   const y = String(b ?? "").trim().toLowerCase();
-  if (!x || !y) return false;
-  if (x === y) return true;
-  return HEX_SHA_RE.test(x) && HEX_SHA_RE.test(y) && (x.startsWith(y) || y.startsWith(x));
+  if (!HEX_SHA_RE.test(x) || !HEX_SHA_RE.test(y)) return false;
+  return x === y || x.startsWith(y) || y.startsWith(x);
 }
 
 function needsCoveredBy(have, want) {
@@ -1837,6 +1787,7 @@ export function createRestartRequestLoop({
           const gotShort = gotSha ? String(gotSha).slice(0, 7) : "?";
           const wantShort = /^[0-9a-f]{13,40}$/i.test(String(req.tip ?? "")) ? String(req.tip).slice(0, 7) : String(req.tip ?? "?");
           let closeActions = [];
+          let syncRequesters = [];
           await mutateAsync(home, (doc) => {
             if (doc.current?.id !== req.id) return;
             const at = iso(now());
@@ -1850,7 +1801,8 @@ export function createRestartRequestLoop({
               doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
               const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
               abort(doc.current, at, failReason);
-              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // the requester gets the needs-you below
+              syncRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
+              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // requesters get the needs-you below
             }
           });
           log(text);
@@ -1860,11 +1812,14 @@ export function createRestartRequestLoop({
             const ny = notUpdatedNeedsYouText(req, s.note);
             const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
             if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
-            if (req.requestedBy && req.requestedBy !== "owner") {
-              const sr = await runVs(["send", req.requestedBy, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-              if (!sr?.ok) log(`restart-request ${req.id}: send to ${req.requestedBy} failed: ${sr?.error}`);
-            }
             const closeSent = new Set();
+            for (const whoRaw of syncRequesters) {
+              const who = String(whoRaw ?? "");
+              if (!who || who === "owner" || closeSent.has(who)) continue;
+              closeSent.add(who);
+              const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+              if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
+            }
             for (const ca of closeActions) {
               if (ca.kind === "send") {
                 if (!ca.resolved) {

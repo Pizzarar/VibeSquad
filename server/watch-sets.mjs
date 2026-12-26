@@ -605,8 +605,6 @@ export function classifyItem(item, set, ctx) {
       // Label it explicitly as "runner hash" and show the verified live build commit when known.
       const commitRaw = (typeof owner?.sync?.commit === "string" && owner.sync.commit)
         || (owner?.state === "done" && /^[0-9a-f]{7,40}$/i.test(String(owner?.tip ?? "")) ? String(owner.tip) : "")
-        || (typeof last.buildCommit === "string" && last.buildCommit)
-        || (typeof ctx.buildCommit === "string" && ctx.buildCommit)
         || "";
       const commitPart = commitRaw ? `, commit ${commitRaw.slice(0, 9)}` : "";
       const hashPart = last.newHash ? `, runner hash ${String(last.newHash).slice(0, 12)}` : "";

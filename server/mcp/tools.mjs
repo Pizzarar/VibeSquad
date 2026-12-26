@@ -24,7 +24,6 @@ import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, de
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
-import { formatRestartDrainSpawnRefusal, restartDrainSpawnBlocker } from "../restart-request.mjs";
 import { OVERRIDE_REASON, OVERRIDE_AUTH_REF, PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
@@ -439,16 +438,6 @@ async function refuseOnLaneHold(ctx, { team, lane }) {
   throw new Error(text);
 }
 
-// idea-2961: while a restart drain or vs restart is active, refuse new agent worker spawns with a message saying when to
-// try again. Owner spawns (no agent id) and lead spawns are never held. Self-releases when the restart finishes/aborts/expires.
-async function refuseOnRestartDrain(ctx, { asLead }) {
-  if (!callerAgentId(ctx) || asLead) return;
-  const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
-  const blocker = restartDrainSpawnBlocker(homeOf(ctx.env), nowMs);
-  if (!blocker) return;
-  throw Object.assign(new Error(formatRestartDrainSpawnRefusal(blocker, nowMs)), { spawnRefused: true, code: "RESTART_DRAIN", status: 409 });
-}
-
 // idea-2153: overnight quiet hours (server/quiet-hours.mjs, settings.json runner.quietHours). In the window a spawn from a
 // non-exempt Squad is refused; in-flight runs, sends and resumes are untouched. Exempt callers: the owner's shell (no agent id),
 // a lead spawn (the lane has no live lead, checked above), and the Squad's hub Overlord (runner record overlord) or hub Buddy.
@@ -804,7 +793,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     labels[WRITER_SOURCE_LABEL] = "label";
   }
   await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
-  await refuseOnRestartDrain(ctx, { asLead }); // idea-2961: hold new agent worker spawns during an active restart drain
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   // idea-3135 M1/M2: undefined, null and "" mean no promiseRef (a plain dispatch); anything else is a
   // supplied ref that must be valid (false, 0, "   " and non-strings fail closed).
