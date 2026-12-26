@@ -1082,6 +1082,32 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       waitProgress();
       let waitErr = null; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
       const fetchHealth = async () => mine((await runnerCall(det, d, 'GET', '/health', 5000)).body ?? {});
+      const RUNNING_STATUSES = new Set(['running', 'initializing', 'starting', 'working', 'queued']);
+      const listRunningIds = async () => {
+        try {
+          const r = await runnerCall(det, d, 'GET', '/agents?full=1', 10000);
+          if (r.status !== 200) return null;
+          return new Set(agentList(r.body).filter((a) => RUNNING_STATUSES.has(String(a?.status ?? '').toLowerCase())).map((a) => String(a.id)));
+        } catch { return null; }
+      };
+      // idea-2961: wait only for turns that were already running when the wait started, not for turns started mid-wait.
+      let initialRunningIds = null;
+      if (running === 0) {
+        initialRunningIds = new Set();
+      } else {
+        const snap = await listRunningIds();
+        if (snap && snap.size > 0) initialRunningIds = snap;
+      }
+      const initialRunningLeft = () => (initialRunningIds ? initialRunningIds.size : running);
+      const refreshInitialRunning = async () => {
+        if (!initialRunningIds || initialRunningIds.size === 0) return;
+        if (running === 0) { initialRunningIds.clear(); return; }
+        const nowRunning = await listRunningIds();
+        if (!nowRunning) return;
+        for (const id of [...initialRunningIds]) {
+          if (!nowRunning.has(id)) initialRunningIds.delete(id);
+        }
+      };
       const applyHealth = (h) => {
         suite = readSuite();
         lastHealth = h;
@@ -1091,10 +1117,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         heldWork = h.heldWork ?? {};
         critical = Array.isArray(h.critical) ? h.critical : [];
       };
-      while ((running !== 0 || held > 0 || suite) && d.now() < deadline) {
+      while ((initialRunningLeft() > 0 || held > 0 || suite) && d.now() < deadline) {
         await d.sleep(2000);
         await applyControl();
-        try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
+        try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; initialRunningIds?.clear(); waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
+        await refreshInitialRunning();
         waitProgress();
       }
       if (critical.length > 0 && criticalGraceSec > 0) {

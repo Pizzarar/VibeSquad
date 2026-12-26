@@ -254,6 +254,7 @@ async function world({ running = [0], held = null, supportsShutdown = true, serv
     },
   };
   w.deps = deps;
+  w.agents = agents;
   const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_DESKTOP_CONFIG_DIR: configDir, ...envExtra };
   w.opts = (extra = {}) => ({ ...parseArgs(["--stop-timeout", "2", "--wait-timeout", "5"]), home, port: serverPort, configDir, outDir, runtimeDir: tmp, node: process.execPath, ...extra });
   w.run = (extra, logs = [], depsOver = {}) => restartRuntime(w.opts(extra), { ...deps, ...depsOver }, env, (l) => logs.push(l));
@@ -2908,4 +2909,33 @@ test("idea-2626: healthy idle runner waits on a foreground suite, resumes on rel
       }
     } finally { await w.cleanup(); }
   }
+});
+
+test("idea-2961: restart wait only waits for turns running when the wait started, not turns spawned mid-wait", async () => {
+  const clock = fakeClock();
+  const w = await world({
+    running: [1, 1, 1, 1, 1], // health.running stays 1 because rn-new starts mid-wait
+    extraAgents: [
+      { id: "rn-initial", status: "running", title: "Initial", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } },
+    ],
+  });
+  let polls = 0;
+  try {
+    const r = await w.run({ waitTimeoutSec: 60 }, [], {
+      now: clock.now,
+      sleep: async (ms) => {
+        if (ms === 2000 && !w.shutdownAuth.length) {
+          polls++;
+          if (polls === 1) {
+            // Both pre-existing running turns finish, while a newly spawned rn-new is now running
+            w.agents.current = w.agents.current.map((a) => (a.status === "running" ? { ...a, status: "idle" } : a));
+            w.agents.current.push({ id: "rn-new", status: "running", title: "New mid-wait", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } });
+          }
+        }
+        await clock.sleep(ms);
+      },
+    });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(polls, 1, "wait should end on the poll rn-initial finishes, not wait out 60s for rn-new");
+  } finally { await w.cleanup(); }
 });

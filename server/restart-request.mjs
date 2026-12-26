@@ -236,6 +236,55 @@ export function suiteStartBlocker(home, now = Date.now()) {
 }
 
 /**
+ * idea-2961: server-side worker-spawn gate during an active restart drain or running vs restart.
+ * Self-releases on abort/completion/queued state, past deadline (also if the server died mid-drain),
+ * unlaunched firing past FIRING_DRAIN_MAX_MS, or a dead restart-runtime.lock pid. Fails open on unreadable state.
+ */
+export function restartDrainSpawnBlocker(home, now = Date.now(), { alive = pidAlive } = {}) {
+  const lock = readLock(path.join(vsHomeOf(home), "restart-runtime.lock"));
+  if (lock && Number.isFinite(lock.at) && now - lock.at < FIRING_TIMEOUT_MS && alive(lock.pid)) {
+    const p = readScriptProgress(home, { alive });
+    const matches = p && p.pid === lock.pid;
+    if (!matches || (p.phase !== "finished" && p.phase !== "aborted")) {
+      const waitDl = matches ? Date.parse(p.waitDeadline ?? "") : NaN;
+      const until = Number.isFinite(waitDl) && waitDl > now ? waitDl : lock.at + FIRING_TIMEOUT_MS;
+      return {
+        kind: "script",
+        pid: lock.pid,
+        phase: matches ? (p.phase ?? null) : null,
+        waitDeadline: Number.isFinite(waitDl) ? p.waitDeadline : null,
+        until,
+      };
+    }
+  }
+  let req;
+  try { req = readRestartRequest(home); } catch { return null; }
+  if (!requestHoldsDrain(req, now)) return null;
+  if (req.state === "firing") {
+    const fired = Date.parse(req.firedAt ?? "");
+    const until = Number.isFinite(fired) ? fired + FIRING_DRAIN_MAX_MS : now + FIRING_DRAIN_MAX_MS;
+    return { kind: "request", id: req.id, tip: req.tip, state: req.state, deadline: req.deadline ?? null, until };
+  }
+  const dl = Date.parse(req.deadline ?? "");
+  if (!Number.isFinite(dl) || now >= dl) return null;
+  return { kind: "request", id: req.id, tip: req.tip, state: req.state, deadline: req.deadline, until: dl };
+}
+
+/** User-facing refusal text for a worker spawn held by an active restart drain (names when to try again). */
+export function formatRestartDrainSpawnRefusal(blocker, now = Date.now()) {
+  if (!blocker) return "";
+  const mins = Number.isFinite(blocker.until) ? Math.max(1, Math.ceil((blocker.until - now) / 60_000)) : null;
+  const retryAt = blocker.waitDeadline || blocker.deadline || (Number.isFinite(blocker.until) ? iso(blocker.until) : null);
+  const when = retryAt
+    ? `try again after restart-done or ${retryAt}${mins ? ` (~${mins} min)` : ""}`
+    : "try again after restart-done (typically 1-2 min)";
+  if (blocker.kind === "script") {
+    return `Restart in progress (pid ${blocker.pid}${blocker.phase ? `, ${blocker.phase}` : ""}): new worker spawns are held until the restart finishes; ${when}.`;
+  }
+  return `Restart drain in progress (${blocker.id}, tip ${blocker.tip}, ${blocker.state}): new worker spawns are held until the restart finishes; ${when}.`;
+}
+
+/**
  * Record a request (the CLI's `vs restart request`; the caller gate is the CLI's). `requestedBy` is the Overlord's agent id
  * or "owner"; team/lane are where restart-feedback lines are logged.
  * Returns the affected request, including a chained successor when the current tip is frozen.
