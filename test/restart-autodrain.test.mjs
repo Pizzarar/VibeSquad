@@ -13,8 +13,11 @@ import {
   autoDrainVerdicts,
   createRestartRequest,
   createRestartRequestLoop,
+  dropAsleepLeads,
   formatRequestStatus,
+  heldByLead,
   heldListFromHealth,
+  liveLeads,
   readRestartRequest,
   liveHolderIds,
   stepRequest,
@@ -654,4 +657,141 @@ test("idea-2945: liveHolderIds: byLead + unresolved, requester and duplicates dr
   assert.equal(liveHolderIds({}), null);
   assert.deepEqual(liveHolderIds({ byLead: {}, unresolved: [] }), []);
   assert.deepEqual(liveHolderIds({ byLead: { a: [{ agentId: "rn-1" }, { agentId: "rn-req" }], b: [{ agentId: "rn-1" }] }, unresolved: [{ agentId: "rn-2" }], gone: [{ agentId: "rn-3" }] }, "rn-req"), ["rn-1", "rn-2"]);
+});
+
+// ---- w38-autodrain-held-bug: active running turns & former-lead runs count as held work ----
+
+test("w38-autodrain-held-bug Case 1: non-requester lane with a running worker is held and NOT auto-drained when /health heldAgents is empty", async () => {
+  const home = tmp();
+  const BW_RUN = { ...ag("rn-bw", "bug-chaser", "worker", { "vs.parent": "rn-bug" }), status: "running" };
+  const w = world(home, { agents: [OVE, BUG, UI, BW_RUN], held: NO_HELD() });
+  request(home);
+  const loop = w.loop();
+
+  assert.equal((await loop.tick()).state, "draining", "running worker in non-requester lane blocks firing");
+  assert.equal(w.fires, 0);
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-bug"], "only the lane with the running worker is asked");
+  assert.match(w.sends()[0][2], /rn-bw \(active turn \(running\)\)/, "drain ask names the running worker");
+
+  const req = readRestartRequest(home);
+  assert.equal(req.asked["rn-bug"].auto, undefined, "bug-chaser lead must NOT be auto-drained");
+  assert.equal(req.drained["rn-bug"], undefined);
+  assert.equal(req.asked["rn-bug"].wasActive, true);
+  assert.ok(req.asked["rn-ui"].auto && req.asked["rn-ui"].quiet && req.drained["rn-ui"], "genuinely idle ui lane still auto-drains quietly");
+  assert.deepEqual(req.held.byLead["rn-bug"], [{ agentId: "rn-bw", work: [{ cmd: "active turn (running)" }] }]);
+
+  // Once the worker finishes its turn, bug-chaser drains and the restart fires.
+  w.agents = [OVE, BUG, UI, { ...BW_RUN, status: "idle" }];
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "firing", "fires once the running worker becomes idle");
+  assert.equal(w.fires, 1);
+  assert.deepEqual(readRestartRequest(home).held.byLead, {});
+});
+
+test("w38-autodrain-held-bug Case 1b: non-requester lead mid-turn is held and NOT auto-drained; requester's own running turn does not block", async () => {
+  const home = tmp();
+  const BUG_RUN = { ...BUG, status: "running" };
+  const w = world(home, { agents: [OVE, BUG_RUN, UI], held: NO_HELD() });
+  request(home);
+  const loop = w.loop();
+
+  assert.equal((await loop.tick()).state, "draining", "mid-turn non-requester lead blocks firing");
+  assert.equal(w.fires, 0);
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-bug"], "mid-turn lead is asked, idle ui is auto-drained");
+  const req = readRestartRequest(home);
+  assert.equal(req.asked["rn-bug"].auto, undefined);
+  assert.equal(req.drained["rn-bug"], undefined);
+  assert.deepEqual(req.held.byLead["rn-bug"], [{ agentId: "rn-bug", work: [{ cmd: "active turn (running)" }] }]);
+  assert.ok(req.asked["rn-ui"].auto && req.asked["rn-ui"].quiet);
+
+  // Raw inflight > 0 and queued turns also count in heldByLead / autoDrainVerdicts.
+  const rawInflight = { id: "rn-bug", status: "idle", inflight: 1, meta: { team: "vibesquad", lane: "bug-chaser", role: "lead" } };
+  const queuedUi = { ...UI, status: "idle", queued: { ahead: 0 } };
+  const v = autoDrainVerdicts(
+    [{ leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" }, { leadId: "rn-ui", team: "vibesquad", lane: "ui" }],
+    NO_HELD(),
+    [OVE, rawInflight, queuedUi],
+    TEAMS,
+  );
+  assert.deepEqual(v["rn-bug"], { ok: false, ids: ["rn-bug"], unprobedOnly: false });
+  assert.deepEqual(v["rn-ui"], { ok: false, ids: ["rn-ui"], unprobedOnly: false });
+
+  // Requester's own active turn does NOT block when all non-requester lanes are genuinely idle.
+  const home2 = tmp();
+  const OVE_RUN = { ...OVE, status: "running" };
+  const w2 = world(home2, { agents: [OVE_RUN, BUG, UI], held: NO_HELD() });
+  request(home2);
+  assert.equal((await w2.loop().tick()).state, "firing", "requester's own running turn does not block idle non-requester lanes");
+  assert.equal(w2.sends().length, 0);
+});
+
+test("w38-autodrain-held-bug Case 2: still-running role=former-lead counts as held work for its lane and blocks auto-drain", async () => {
+  const EFI_TEAMS = [
+    ...TEAMS,
+    { id: "efi", name: "EFI", hub: "efi", lanes: [{ id: "efi" }] },
+  ];
+  const EFI_LEAD = { id: "rn-efi-new", title: "★ Rif8 · t", status: "idle", cwd: "", labels: { team: "efi", lane: "efi", role: "lead" }, createdAt: "2026-11-19T01:00:00Z" };
+  const EFI_FORMER_RUN = { id: "rn-efi-old", title: "(old) Rif7 · t", status: "running", cwd: "", labels: { team: "efi", lane: "efi", role: "former-lead" }, createdAt: "2026-11-19T00:00:00Z" };
+
+  const home = tmp();
+  const w = { now: T0, agents: [OVE, UI, EFI_LEAD, EFI_FORMER_RUN], held: NO_HELD(), calls: [], fires: 0 };
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => EFI_TEAMS,
+    now: () => w.now,
+    listAgents: async () => w.agents,
+    heldList: async () => w.held,
+    runVs: async (args) => { w.calls.push(args); return { ok: true }; },
+    fire: async () => { w.fires++; return { ok: true }; },
+  });
+  const sends = () => w.calls.filter((c) => c[0] === "send");
+  request(home);
+
+  assert.equal((await loop.tick()).state, "draining", "running former-lead blocks auto-drain and firing");
+  assert.equal(w.fires, 0);
+  assert.deepEqual(sends().map((c) => c[1]), ["rn-efi-new"], "current live lead of efi/efi is asked");
+  assert.match(sends()[0][2], /rn-efi-old \(active turn \(former-lead, running\)\)/);
+
+  const req = readRestartRequest(home);
+  assert.equal(req.asked["rn-efi-new"].auto, undefined, "efi/efi must NOT be auto-drained while former-lead runs");
+  assert.equal(req.drained["rn-efi-new"], undefined);
+  assert.equal(req.asked["rn-efi-new"].wasActive, true, "liveLeads marks lane active for running former-lead");
+  assert.deepEqual(req.held.byLead["rn-efi-new"], [{ agentId: "rn-efi-old", work: [{ cmd: "active turn (former-lead, running)" }] }]);
+  assert.ok(req.asked["rn-ui"].auto && req.asked["rn-ui"].quiet, "genuinely idle ui lane still auto-drains");
+
+  // dropAsleepLeads also keeps an asleep Squad's lead when a former-lead is still running.
+  const leadsNow = liveLeads(w.agents, EFI_TEAMS);
+  assert.equal(leadsNow.find((l) => l.leadId === "rn-efi-new")?.active, true);
+  assert.equal(leadsNow.some((l) => l.leadId === "rn-efi-old"), false, "former-lead is not itself a live lead candidate");
+  assert.ok(dropAsleepLeads(leadsNow, w.agents, EFI_TEAMS, new Set(["efi"]), req.held).some((l) => l.leadId === "rn-efi-new"));
+
+  // Once the former-lead finishes its turn, efi/efi drains and the restart fires.
+  w.agents = [OVE, UI, EFI_LEAD, { ...EFI_FORMER_RUN, status: "idle" }];
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "firing", "idle former-lead no longer blocks");
+  assert.equal(w.fires, 1);
+
+  // An idle or archived former-lead in a genuinely idle lane auto-drains cleanly on tick 1.
+  const home2 = tmp();
+  const EFI_FORMER_IDLE = { ...EFI_FORMER_RUN, status: "idle" };
+  const EFI_FORMER_ARCH = { ...EFI_FORMER_RUN, id: "rn-efi-arch", archivedAt: "2026-11-19T02:00:00Z" };
+  const w2 = { now: T0, agents: [OVE, UI, EFI_LEAD, EFI_FORMER_IDLE, EFI_FORMER_ARCH], held: NO_HELD(), calls: [], fires: 0 };
+  const loop2 = createRestartRequestLoop({
+    home: home2,
+    teams: () => EFI_TEAMS,
+    now: () => w2.now,
+    listAgents: async () => w2.agents,
+    heldList: async () => w2.held,
+    runVs: async (args) => { w2.calls.push(args); return { ok: true }; },
+    fire: async () => { w2.fires++; return { ok: true }; },
+  });
+  request(home2);
+  assert.equal((await loop2.tick()).state, "firing", "idle and archived former-leads auto-drain cleanly");
+  assert.equal(w2.calls.filter((c) => c[0] === "send").length, 0);
+
+  // A running former-lead in a lane with NO live lead lands in held.unresolved and still blocks firing.
+  const groupedNoLead = heldByLead(NO_HELD(), [OVE, UI, EFI_FORMER_RUN], EFI_TEAMS);
+  assert.equal(groupedNoLead.unresolved.length, 1);
+  assert.equal(groupedNoLead.unresolved[0].agentId, "rn-efi-old");
+  assert.deepEqual(liveHolderIds(groupedNoLead, "rn-ove"), ["rn-efi-old"]);
 });

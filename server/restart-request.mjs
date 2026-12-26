@@ -49,11 +49,11 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
-import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
+import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, normalizeRoleLabel, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
 import { listWatches } from "./watch-sets.mjs";
 
@@ -535,11 +535,54 @@ export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
  * Every live lead, one per lane the `vs who lead` way (whoCandidate + resolveLeadWinner; a CONFLICT lane lists each
  * contender). Accepts the runner's raw /agents records or toAgent() rows. [{ leadId, team, lane, title }].
  */
-const isAgentInflight = (a, raw = a) =>
+const isAgentRunningTurn = (a, raw = a) =>
   RUNNING.has(String(a?.status ?? "").toLowerCase()) ||
   Boolean(a?.queued) ||
-  Boolean(a?.bgHeld) ||
   Number(raw?.inflight) > 0;
+
+const isAgentInflight = (a, raw = a) =>
+  isAgentRunningTurn(a, raw) || Boolean(a?.bgHeld);
+
+/**
+ * Merge actively running agents (in-flight turns, queued turns, bgHeld, or raw inflight > 0) into the runner's
+ * background-shell held list `{ ids, work }`. Includes still-running `role=former-lead` agents (relabeled, not
+ * archived/exited, so `ownerGone(a)` is null). Excludes archived/exited (`ownerGone`) and internal agents.
+ * Preserves existing shell entries from `held.work` (and unprobed `[]` entries for idle `bgHeld`-only holds);
+ * adds a synthetic active-turn entry for running turns so `heldShells` never mistakes an active turn for an unprobed hold.
+ */
+export function withRunningHolders(held, agents) {
+  if (!held || !Array.isArray(held.ids) || !Array.isArray(agents)) return held;
+  const ids = held.ids.map(String);
+  const seen = new Set(ids);
+  const hasWork = held.work && typeof held.work === "object" && !Array.isArray(held.work);
+  const work = hasWork ? { ...held.work } : null;
+  let changed = false;
+  for (const raw of agents) {
+    const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
+    if (!a?.id || a.internal || ownerGone(a)) continue;
+    const runningTurn = isAgentRunningTurn(a, raw);
+    if (!runningTurn && !a.bgHeld) continue;
+    const id = String(a.id);
+    const alreadyHeld = seen.has(id);
+    if (!alreadyHeld) {
+      seen.add(id);
+      ids.push(id);
+      changed = true;
+    }
+    if (work && (!Array.isArray(work[id]) || !work[id].length)) {
+      if (!runningTurn && alreadyHeld) continue; // keep unprobed [] for idle bgHeld-only holders (idea-604)
+      const role = normalizeRoleLabel(a);
+      const status = String(a.status ?? "").toLowerCase();
+      const label = RUNNING.has(status) ? status : a.queued ? "queued" : runningTurn ? "running" : "bgHeld";
+      const desc = runningTurn
+        ? (role === "former-lead" ? `active turn (former-lead, ${label})` : `active turn (${label})`)
+        : (role === "former-lead" ? "background work held (former-lead)" : "background work held");
+      work[id] = [{ pid: null, cmd: desc }];
+      changed = true;
+    }
+  }
+  return changed ? { ids, work } : held;
+}
 
 export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const rawList = Array.isArray(agents) ? agents : [];
@@ -547,11 +590,12 @@ export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const byLane = new Map();
   for (const raw of rawList) {
     const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
-    if (!a || !isLiveAgent(a)) continue;
+    if (!a || a.internal || ownerGone(a)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId || !who.laneId) continue;
     const key = `${who.teamId}/${who.laneId}`;
     if (isAgentInflight(a, raw)) busyLanes.add(key.toLowerCase());
+    if (!isLiveAgent(a)) continue;
     if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     if (!byLane.has(key)) byLane.set(key, { team: who.teamId, lane: who.laneId, cands: [] });
     byLane.get(key).cands.push(a);
@@ -600,17 +644,18 @@ export function heldListFromHealth(h) {
  */
 export function autoDrainVerdicts(leads, held, agents, teams = loadTeamsRegistry()) {
   if (!Array.isArray(leads) || !held || !Array.isArray(held.ids) || !Array.isArray(agents)) return null;
+  const effectiveHeld = withRunningHolders(held, agents);
   // Bug36 M1: a held id with no record in `agents` (spawned since the list, or the archived list failed) is a shell of
   // unknown lane: laneHolders would read it as nobody's and auto-drain its own lead. Fail closed: no verdicts at all.
   const index = buildHolderIndex(agents, teams);
   const known = new Set(index.list.map((a) => String(a?.id ?? "")));
-  if (held.ids.some((id) => !known.has(String(id)))) return null;
-  const hl = held.ids.length ? holderLeads(held.ids, index.list, teams, index) : { leads: [], unresolved: [], gone: [], owners: {} };
+  if (effectiveHeld.ids.some((id) => !known.has(String(id)))) return null;
+  const hl = effectiveHeld.ids.length ? holderLeads(effectiveHeld.ids, index.list, teams, index) : { leads: [], unresolved: [], gone: [], owners: {} };
   const out = {};
   for (const l of leads) {
-    const b = laneHolders(l.leadId, { held, agents: index.list, teams, callerTeam: l.team, callerLane: l.lane, _index: index, _holderLeads: hl });
+    const b = laneHolders(l.leadId, { held: effectiveHeld, agents: index.list, teams, callerTeam: l.team, callerLane: l.lane, _index: index, _holderLeads: hl });
     if (b.refusal) continue; // unknown for this lead: asked
-    out[l.leadId] = b.ids.length ? { ok: false, ids: b.ids, unprobedOnly: heldShells(held, b.ids).unprobedOnly } : { ok: true };
+    out[l.leadId] = b.ids.length ? { ok: false, ids: b.ids, unprobedOnly: heldShells(effectiveHeld, b.ids).unprobedOnly } : { ok: true };
   }
   return out;
 }
@@ -623,10 +668,11 @@ export const RUNNING = new Set(["running", "initializing", "starting", "working"
  */
 export function dropAsleepLeads(leads, agents, teams, asleep, held = null) {
   if (!Array.isArray(leads) || !asleep?.size) return leads;
-  const list = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const rawList = Array.isArray(agents) ? agents : [];
   const busy = new Set();
-  for (const a of list) {
-    if (!a || !isLiveAgent(a) || !RUNNING.has(String(a.status ?? "").toLowerCase())) continue;
+  for (const raw of rawList) {
+    const a = raw && typeof raw === "object" && raw.meta && !raw.labels ? toAgent(raw) : raw;
+    if (!a || a.internal || ownerGone(a) || !isAgentInflight(a, raw)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.teamId && who.laneId) busy.add(`${who.teamId}/${who.laneId}`.toLowerCase());
   }
@@ -639,9 +685,10 @@ export function dropAsleepLeads(leads, agents, teams, asleep, held = null) {
 /** The runner's held list ({ ids, work }) grouped by the holders' live leads (restart-coord holderLeads). */
 export function heldByLead(held, agents, teams = loadTeamsRegistry()) {
   if (!held || !Array.isArray(held.ids)) return null;
-  const { leads, unresolved, gone = [] } = holderLeads(held.ids, agents, teams);
-  const work = held.work && typeof held.work === "object" ? held.work : {};
-  const entry = (id) => ({ agentId: id, work: (work[id] ?? []).map((w) => ({ pid: w.pid, cmd: cleanTail(heldCmdRedacted(w.cmd || w.name), 80) })) }); // idea-475 R2: host paths redacted before the filter and cut
+  const effectiveHeld = withRunningHolders(held, agents);
+  const { leads, unresolved, gone = [] } = holderLeads(effectiveHeld.ids, agents, teams);
+  const work = effectiveHeld.work && typeof effectiveHeld.work === "object" ? effectiveHeld.work : {};
+  const entry = (id) => ({ agentId: id, work: (work[id] ?? []).map((w) => ({ ...(w.pid != null ? { pid: w.pid } : {}), cmd: cleanTail(heldCmdRedacted(w.cmd || w.name), 80) })) }); // idea-475 R2: host paths redacted before the filter and cut
   return {
     byLead: Object.fromEntries(leads.map((l) => [l.leadId, l.heldAgents.map(entry)])),
     unresolved: unresolved.map((u) => ({ ...entry(u.agentId), reason: u.reason })),
@@ -782,7 +829,7 @@ function abort(req, at, reason) {
   event(req, at, reason);
 }
 const leadName = (l) => `${l.lane} lead ${l.leadId}${l.title ? ` (${l.title})` : ""}`;
-const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => `pid ${w.pid}: ${w.cmd}`).join(", ")})` : h.agentId)).join(", ");
+const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentId} (${h.work.map((w) => (w.pid != null ? `pid ${w.pid}: ${w.cmd}` : w.cmd)).join(", ")})` : h.agentId)).join(", ");
 
 /** The drain ask (no double quotes or backticks: it may be pasted into a shell). idea-369: names the lane's held work. */
 export function requestAskText(req, lead, held, now = Date.now()) {
