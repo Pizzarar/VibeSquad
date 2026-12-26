@@ -759,7 +759,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
           if (spec) {
             const squad = findPinForAgent(agentId)?.squad.id ?? launch.squad;
             const id = cardId("conference", agentId, `${squad}:${messageLegacyId}:${i}`, JSON.stringify(spec));
-            return <ConferenceLaunchCard key={id} id={id} spec={spec} squad={squad}
+            return <ConferenceLaunchCard key={id} id={id} spec={spec} squad={squad} messageTs={citing.timestamp}
               openConference={roomId => launch.openConference(roomId, squad)} />;
           }
         }

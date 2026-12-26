@@ -1207,9 +1207,14 @@ html[data-skin="final-mock"] .conf-mock-token-note {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   color: var(--muted);
   font-size: 12px;
+}
+html[data-skin="final-mock"] .conf-mock-collapse-composer {
+  font-size: 12px;
+  cursor: pointer;
 }
 html[data-skin="final-mock"] .conf-mock-total-note {
   white-space: nowrap;

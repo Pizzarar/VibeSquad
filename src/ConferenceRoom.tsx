@@ -12,7 +12,7 @@ import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, hasConferenceChatPointer, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -834,6 +834,23 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [dockedChatTarget, setDockedChatTarget] = useState<string | undefined>(() =>
+    typeof document !== "undefined"
+      ? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId
+      : undefined,
+  );
+  useEffect(() => { setComposerOpen(false); }, [id]);
+  useEffect(() => {
+    if (!skinOn || typeof MutationObserver === "undefined" || typeof document === "undefined" || !document.body) return;
+    const sync = () => {
+      const next = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
+      setDockedChatTarget(prev => (prev === next ? prev : next));
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-target-id"] });
+    return () => observer.disconnect();
+  }, [skinOn]);
   const [draftText] = useDraft(conferenceDraftKey(id));
   const projectView = useStationProject(squad);
   const lock = useRef(false);
@@ -1499,9 +1516,6 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const finalizerSeat = latest?.replies.find(r => r.seatIndex === finalizer)?.seat;
     const finalizerName = finalizerSeat ? modelName(finalizerSeat) : "the last model";
     const overlordId = projectView ? skyZonesFor(projectView).overlord.member?.agent.id : undefined;
-    const dockedChatTarget = typeof document !== "undefined"
-      ? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId
-      : undefined;
     const chatTargetId = dockedChatTarget ?? overlordId;
     const hasProjectChat = Boolean(chatTargetId);
     const showComposer = shouldShowConferenceComposer({
@@ -1511,10 +1525,17 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       hasProjectChat,
       expanded: composerOpen,
     });
+    const canCollapseComposer = composerOpen && !shouldShowConferenceComposer({
+      roundCount: room.rounds.length,
+      hasUnsentText: draftText.trim().length > 0,
+      hasStagedImages: pending.length > 0,
+      hasProjectChat,
+      expanded: false,
+    });
     const applyChatPointerAndFocus = (target: string) => {
       const pointer = conferenceChatPointer(room);
       const key = `${target}:draft`;
-      if (!getDraft(key).includes(`room: ${room.id}`)) {
+      if (!hasConferenceChatPointer(getDraft(key), room.id)) {
         prefillOverlordChat(target, pointer);
       } else {
         focusOneChat(target, { minLen: getDraft(key).length, atEnd: true });
@@ -1891,6 +1912,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                       <span className="conf-mock-total-note">
                         {latestTotals.tokens.toLocaleString()} tokens used{roomCostText ? ` · ${roomCostText}` : ""}
                       </span>
+                    )}
+                    {canCollapseComposer && (
+                      <button type="button" className="mock-t conf-mock-collapse-composer" data-testid="conf-collapse-composer" onClick={() => setComposerOpen(false)}>
+                        Back to chat row
+                      </button>
                     )}
                   </p>
                 </>

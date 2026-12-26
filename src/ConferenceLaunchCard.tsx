@@ -12,6 +12,7 @@ import {
   isSafeRoomId,
   pickRecentConferenceRooms,
   resolveConferenceSeats,
+  resolveLatestConferenceRoom,
   shouldPollConferenceCard,
   type ConferenceLaunchSpec,
 } from "./conferenceLaunch";
@@ -25,7 +26,7 @@ import {
   type RoomSummary,
   type TraySeat,
 } from "./conferenceRoomClient";
-import { clearDraft, clearDraftTouched, draftEditGen, isDraftTouched, markDraftTouched, useDraft } from "./drafts";
+import { clearDraft, clearDraftTouched, draftEditGen, isDraftTouched, markDraftTouched, retainDraftTouched, useDraft } from "./drafts";
 import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
 export const ConferenceLaunchContext = createContext<{
@@ -38,6 +39,8 @@ export const ConferenceLaunchContext = createContext<{
 // remount starts a fresh one.
 const liveSeats = sharedSeatLoader(signal => conference.seats(signal));
 const CARD_POLL_MS = 1500;
+const CARD_MAX_POLL_FAILURES = 5;
+const CARD_SLOW_RETRY_MS = 10_000;
 
 // Multiple panes can show the same message. Lock synchronously, before awaiting the POST.
 const creating = new Set<string>();
@@ -49,10 +52,11 @@ function subscribe(listener: () => void) {
 const notify = () => listeners.forEach(listener => listener());
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
+export function ConferenceLaunchCard({ id, spec, squad, messageTs, openConference }: {
   id: string;
   spec: ConferenceLaunchSpec;
   squad: string;
+  messageTs?: string;
   openConference: (roomId: string) => void;
 }) {
   const state = useSyncExternalStore(subscribe, () => creating.has(id) ? "creating" : conferenceLaunchRooms.get(id));
@@ -89,9 +93,21 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
   const [roomRejected, setRoomRejected] = useState("");
   const [roomAttempt, setRoomAttempt] = useState(0);
   const [sending, setSending] = useState(false);
+  const [interrupting, setInterrupting] = useState(false);
   const [sendError, setSendError] = useState("");
   const [visible, setVisible] = useState(true);
   const [tabVisible, setTabVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
+
+  useEffect(() => {
+    const releaseRoom = conferenceCardRooms.retain(id);
+    const releaseSent = conferenceCardPitchSent.retain(id);
+    const releaseTouched = retainDraftTouched(draftKey);
+    return () => {
+      releaseRoom();
+      releaseSent();
+      releaseTouched();
+    };
+  }, [id, draftKey]);
 
   const activeRoom = room && validRoomId && room.id === validRoomId ? room : null;
   const activeRoomRef = useRef<Room | null>(activeRoom);
@@ -139,7 +155,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
 
   useEffect(() => {
     if (!isLatest || state === "dismissed" || !visible || !tabVisible) return;
-    const fetchKey = `${squad}:${latestAttempt}`;
+    const fetchKey = `${squad}:${messageTs ?? ""}:${latestAttempt}`;
     if (latestFetchedKeyRef.current === fetchKey) return;
     const abort = new AbortController();
     setLatestLoading(true);
@@ -150,8 +166,9 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         latestFetchedKeyRef.current = fetchKey;
         const candidates = pickRecentConferenceRooms(rooms, squad, 5);
         setRecentRooms(candidates);
-        if (!conferenceCardRooms.get(id) && candidates.length > 0) {
-          conferenceCardRooms.set(id, candidates[0].id);
+        const resolved = resolveLatestConferenceRoom(rooms, squad, messageTs);
+        if (!conferenceCardRooms.get(id) && resolved) {
+          conferenceCardRooms.set(id, resolved.id);
         }
       })
       .catch(err => {
@@ -162,7 +179,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         if (!abort.signal.aborted) setLatestLoading(false);
       });
     return () => abort.abort();
-  }, [isLatest, state, squad, visible, tabVisible, id, latestAttempt]);
+  }, [isLatest, state, squad, messageTs, visible, tabVisible, id, latestAttempt]);
 
   const latestStatus = activeRoom?.rounds.at(-1)?.status;
   const activePoll = shouldPollConferenceCard({
@@ -183,6 +200,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
     const targetId = validRoomId;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let pollFailures = 0;
     async function refresh() {
       try {
         const { room: fetched } = await conference.get(targetId, abort.signal);
@@ -194,6 +212,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
           setRoomError("");
           return;
         }
+        pollFailures = 0;
         setRoomRejected("");
         setRoomError("");
         setRoom(fetched);
@@ -204,6 +223,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
           tabVisible: true,
           rejected: false,
         })) {
+          clearTimeout(timer);
           timer = setTimeout(refresh, CARD_POLL_MS);
         }
       } catch (err) {
@@ -215,6 +235,21 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
           setRoomError("");
         } else {
           setRoomError(message);
+          const current = activeRoomRef.current;
+          const keepPolling = current?.id === targetId && shouldPollConferenceCard({
+            status: current.rounds.at(-1)?.status,
+            relayActive: current.relayActive,
+            visible: true,
+            tabVisible: true,
+            rejected: false,
+          });
+          if (keepPolling) {
+            clearTimeout(timer);
+            const delay = pollFailures < CARD_MAX_POLL_FAILURES
+              ? (pollFailures += 1, Math.min(CARD_POLL_MS * pollFailures, CARD_SLOW_RETRY_MS))
+              : CARD_SLOW_RETRY_MS;
+            timer = setTimeout(refresh, delay);
+          }
         }
       }
     }
@@ -276,8 +311,10 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
     const outcome = activeRoom ? conferenceOutcomePreview(activeRoom) : "";
     const dateLabel = activeRoom ? formatConferenceRoomDate(activeRoom.updatedAt || activeRoom.createdAt) : "";
     const stagedImagesNote = conferenceStagedImagesNote(activeRoom?.pendingImages?.length ?? 0);
-    const isRunning = latestStatus === "running" && activeRoom?.relayActive !== false;
-    const canSend = !rejected && canSendConferenceReply(isRunning ? "running" : latestStatus, replyText, sending);
+    const latestRound = activeRoom?.rounds.at(-1);
+    const isOrphaned = latestStatus === "running" && activeRoom?.relayActive === false;
+    const isRunning = latestStatus === "running" && !isOrphaned;
+    const canSend = !rejected && !interrupting && canSendConferenceReply(latestStatus, replyText, sending);
     const canReply = !rejected && (!fromFence || Boolean(activeRoom));
     const switcherRooms = isLatest ? (() => {
       const list = recentRooms.map(r => ({
@@ -294,6 +331,24 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
       }
       return list;
     })() : [];
+
+    async function markInterrupted() {
+      const targetId = validRoomId;
+      if (!targetId || !latestRound || interrupting || sending) return;
+      setInterrupting(true);
+      setSendError("");
+      try {
+        const res = await conference.markInterrupted(targetId, latestRound.roundId);
+        if (currentRoomIdRef.current === targetId) {
+          setRoom(res.room);
+          setRoomError("");
+        }
+      } catch (err) {
+        setSendError(errorText(err));
+      } finally {
+        setInterrupting(false);
+      }
+    }
 
     async function sendReply() {
       const targetId = validRoomId;
@@ -378,9 +433,9 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
                   aria-label="Reply to conference"
                   data-testid="conference-launch-reply"
                   rows={2}
-                  disabled={sending}
+                  disabled={sending || interrupting}
                   value={replyText}
-                  placeholder={isRunning ? "Draft your next pass…" : "Write a follow-up for the next pass…"}
+                  placeholder={isOrphaned ? "Mark the round interrupted first, then send…" : isRunning ? "Draft your next pass…" : "Write a follow-up for the next pass…"}
                   onChange={e => {
                     markDraftTouched(draftKey);
                     setDraftText(e.target.value);
@@ -389,6 +444,11 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
                 />
                 {stagedImagesNote && (
                   <div className="launch-status launch-images" data-testid="conference-launch-images">{stagedImagesNote}</div>
+                )}
+                {isOrphaned && (
+                  <div className="launch-status" role="status" data-testid="conference-launch-orphaned-note">
+                    VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted to send again — the answers so far are kept.
+                  </div>
                 )}
                 {isRunning && (
                   <div className="launch-status" role="status" data-testid="conference-launch-running-note">
@@ -404,6 +464,17 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
           {canReply && (
             <button type="button" className="btn ok small" disabled={!canSend} onClick={sendReply}>
               {sending ? "Sending…" : "Send"}
+            </button>
+          )}
+          {canReply && isOrphaned && latestRound && (
+            <button
+              type="button"
+              className="btn ghost small"
+              data-testid="conference-launch-mark-interrupted"
+              disabled={interrupting || sending}
+              onClick={markInterrupted}
+            >
+              {interrupting ? "Marking…" : "Mark interrupted"}
             </button>
           )}
           {!rejected && (

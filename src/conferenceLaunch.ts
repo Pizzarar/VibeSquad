@@ -137,10 +137,47 @@ type RecentRoomLike = {
   squad?: string;
   archived?: boolean;
   roundCount?: number;
-  rounds?: readonly unknown[];
+  rounds?: readonly { ts?: string }[];
+  roundTimes?: readonly string[];
   updatedAt?: string;
   createdAt?: string;
 };
+
+function parseTimeMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function roundStartTimes(room: RecentRoomLike): number[] {
+  const raw = room.roundTimes?.length
+    ? room.roundTimes
+    : room.rounds?.map(round => round?.ts) ?? [];
+  const times: number[] = [];
+  for (const iso of raw) {
+    const ms = parseTimeMs(iso);
+    if (ms > 0) times.push(ms);
+  }
+  return times;
+}
+
+function eligibleRecentRooms<T extends RecentRoomLike>(rooms: readonly T[], squad: string) {
+  return rooms
+    .map((room, index) => ({
+      room,
+      index,
+      updated: parseTimeMs(room.updatedAt || room.createdAt),
+      created: parseTimeMs(room.createdAt || room.updatedAt),
+      roundStarts: roundStartTimes(room),
+    }))
+    .filter(({ room }) => {
+      if (room.archived) return false;
+      if (room.squad !== squad) return false;
+      if (!isSafeRoomId(room.id)) return false;
+      const rounds = typeof room.roundCount === "number" ? room.roundCount : (room.rounds?.length ?? 0);
+      return rounds >= 1;
+    });
+}
 
 /** Pick this squad's most recently updated, non-archived rooms that have at least one round. */
 export function pickRecentConferenceRooms<T extends RecentRoomLike>(
@@ -148,22 +185,43 @@ export function pickRecentConferenceRooms<T extends RecentRoomLike>(
   squad: string,
   limit = 5,
 ): T[] {
-  const timeOf = (room: T) => {
-    const ms = Date.parse(room.updatedAt || room.createdAt || "");
-    return Number.isFinite(ms) ? ms : 0;
-  };
-  return rooms
-    .map((room, index) => ({ room, index, time: timeOf(room) }))
-    .filter(({ room }) => {
-      if (room.archived) return false;
-      if (room.squad !== squad) return false;
-      if (!isSafeRoomId(room.id)) return false;
-      const rounds = typeof room.roundCount === "number" ? room.roundCount : (room.rounds?.length ?? 0);
-      return rounds >= 1;
-    })
-    .sort((a, b) => (b.time - a.time) || (b.index - a.index))
+  return eligibleRecentRooms(rooms, squad)
+    .sort((a, b) => (b.updated - a.updated) || (b.index - a.index))
     .slice(0, Math.max(0, limit))
     .map(({ room }) => room);
+}
+
+/** Resolve `room: latest` for a fence written at `messageTs`.
+ * Picks the eligible squad room with the latest round start at or before `messageTs`
+ * (falling back to `createdAt` for rooms that carry no round times), so later activity
+ * does not shift what an older message resolves to across reloads or devices.
+ * Falls back to the newest room by `updatedAt` when `messageTs` is unknown or no room qualifies. */
+export function resolveLatestConferenceRoom<T extends RecentRoomLike>(
+  rooms: readonly T[],
+  squad: string,
+  messageTs?: string,
+): T | undefined {
+  const eligible = eligibleRecentRooms(rooms, squad);
+  if (!eligible.length) return undefined;
+  const asOfMs = messageTs ? Date.parse(messageTs) : Number.NaN;
+  if (Number.isFinite(asOfMs)) {
+    const atOrBefore = eligible
+      .map(entry => {
+        if (entry.roundStarts.length) {
+          let latestAtOrBefore = 0;
+          for (const ts of entry.roundStarts) {
+            if (ts <= asOfMs && ts > latestAtOrBefore) latestAtOrBefore = ts;
+          }
+          return { ...entry, activity: latestAtOrBefore };
+        }
+        return { ...entry, activity: entry.created > 0 && entry.created <= asOfMs ? entry.created : 0 };
+      })
+      .filter(entry => entry.activity > 0)
+      .sort((a, b) => (b.activity - a.activity) || (b.created - a.created) || (b.index - a.index));
+    if (atOrBefore.length) return atOrBefore[0].room;
+  }
+  return eligible
+    .sort((a, b) => (b.updated - a.updated) || (b.index - a.index))[0]?.room;
 }
 
 /** Format a room timestamp for the owner in US Eastern time (R15). */

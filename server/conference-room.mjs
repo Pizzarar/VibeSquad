@@ -1064,7 +1064,9 @@ export function createConferenceRoom(opts = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
       .map(({ rounds, docs = [], ...room }) => ({
         ...room, docs: docs.map(({ text, ...metadata }) => metadata),
-        roundCount: rounds.length, status: rounds.at(-1)?.status,
+        roundCount: rounds.length,
+        roundTimes: rounds.map(r => r.ts).filter(Boolean),
+        status: rounds.at(-1)?.status,
       }));
   }
   return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, retryFinalizer, round, startRetryFinalizer, startRound, stop };
