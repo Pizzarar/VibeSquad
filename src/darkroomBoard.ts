@@ -57,7 +57,7 @@ export function filterAudioTracks<T extends MediaAsset>(tracks: readonly T[], se
 export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): AssetTab {
   const manifest = asset.manifest;
   const verdict = (verdicts[assetKey(asset)] ?? manifest?.verdict)?.trim().toUpperCase();
-  if (manifest?.pruned || verdict === "REJECTED" || verdict === "FAIL") return "Old / Cleanup";
+  if (manifest?.pruned || verdict === "REMOVED" || verdict === "REJECTED" || verdict === "FAIL") return "Old / Cleanup";
   if (verdict === "PASS" || verdict === "APPROVED" || manifest?.promotedTo) return "Good";
   if (verdict === "WIP" || verdict === "NEEDS_REVIEW") return "Needs Review";
   if (isMediaNoise(asset.path) || (manifest && manifest.source !== "generated") || /^scratch\//i.test(asset.path)) return "Old / Cleanup";
@@ -122,13 +122,14 @@ export function cleanupTakeLabel(take: BoardAsset, label?: string): string {
 export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string, string>>) {
   if (asset.manifest?.pruned) return "pruned";
   const verdict = (verdicts[assetKey(asset)] ?? asset.manifest?.verdict)?.trim().toUpperCase();
+  if (verdict === "REMOVED") return "REMOVED";
   if (verdict === "REJECTED" || verdict === "FAIL") return "REJECTED";
   return assetStatus(asset, verdicts) === "Good" ? "PASS" : "NEEDS_REVIEW";
 }
 
-/** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW. */
+/** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW / REJECTED / REMOVED. */
 export const verdictWords = (verdict: ReturnType<typeof takeVerdict>) =>
-  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", pruned: "Deleted" })[verdict];
+  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", REMOVED: "Removed", pruned: "Deleted" })[verdict];
 
 export function switchTake(takes: readonly BoardAsset[], index: number, viewport?: StageTransform) {
   const take = takes[index];

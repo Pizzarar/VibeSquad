@@ -112,6 +112,42 @@ export function batchTarget({ artAgents, otherAgents }: Pick<ReturnType<typeof r
   return artAgents[0] ?? otherAgents.find(a => a.labels.role === "lead") ?? otherAgents.find(a => a.labels.role === "brainstorm");
 }
 
+/** Who gets the project deletion request: the project's Overlord / lead first, then Buddy. */
+export function deleteRequestTarget({ artAgents, otherAgents }: Pick<ReturnType<typeof resolveDarkroomTargets>, "artAgents" | "otherAgents">) {
+  return otherAgents.find(a => a.labels.role === "lead") ?? otherAgents.find(a => a.labels.role === "brainstorm") ?? artAgents[0];
+}
+
+/** Prepares a single plain-language request listing removed files for the project's Overlord. Never deletes anything itself. */
+export function assembleDeleteRequestBrief(projectName: string, files: readonly string[], note = ""): string {
+  const unique = [...new Set(files.map((f) => f.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  if (!unique.length) throw new Error("No files are marked as removed.");
+  const count = unique.length;
+  const heading = `Please remove ${count} unused ${count === 1 ? "file" : "files"} from ${projectName || "this project"}.`;
+  const steps = [
+    "1. Work on a new branch (do not delete directly on the main branch).",
+    "2. Check that nothing in the code, scenes, manifests, or docs still uses these files.",
+    "3. Remove only the files that are truly unused, and open a normal review listing what you checked and anything you kept.",
+  ];
+  return [
+    heading,
+    steps.join("\n"),
+    note.trim() && `Note: ${note.trim()}`,
+    `Files (${count}):\n${unique.map((file) => `- ${file}`).join("\n")}`,
+  ].filter(Boolean).join("\n\n");
+}
+
+/** Prepares one shared redo note covering several selected pictures at once. */
+export function assembleBulkRedoBrief(paths: readonly string[], note: string): string {
+  const unique = [...new Set(paths.map((p) => p.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  if (!unique.length) throw new Error("No pictures selected.");
+  const count = unique.length;
+  return [
+    `Please redo ${count} ${count === 1 ? "picture" : "pictures"} from Darkroom.`,
+    note.trim() && `What to change (for all of them): ${note.trim()}`,
+    `Pictures (${count}):\n${unique.map((p) => `- ${p}`).join("\n")}`,
+  ].filter(Boolean).join("\n\n");
+}
+
 export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string, takes = 1) {
   return [
     `Generate ${takes > 1 ? `${takes} new takes` : "a new take"} for this Darkroom subject. Keep the reference take intact.` + HAND_IN
