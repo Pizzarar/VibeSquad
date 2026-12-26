@@ -214,6 +214,7 @@ export const conference = {
     request<{ room: Room; doc: RoomDoc }>(docPath(id, docId), "PATCH", patch),
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
+  retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
   toInbox: (id: string, requestId?: string) =>
     request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", requestId ? { requestId } : {}),

@@ -8,6 +8,7 @@ import test from "node:test";
 import { createConferenceRoom, handleConference, parseSlateItems, slateToInboxRequestId } from "../server/conference-room.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { readInboxCards } from "../server/inbox.mjs";
+import { canRetryFinalizer } from "../src/conferenceRoomLogic.ts";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 
@@ -182,6 +183,119 @@ test("to-inbox refuses empty Slate (400) and running round (409), while Graduate
     assert.equal(grad.status, 200);
     assert.equal(grad.data.agentId, "riff-1");
     assert.equal(sent.length, 1);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("retry-finalizer re-runs only the last seat with the round's saved context after a timeout or empty Slate", async () => {
+  const baseHome = makeHome();
+  try {
+    const calls = [];
+    let attempt = 0;
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async ({ seat, prompt }) => {
+        attempt += 1;
+        calls.push({ seat: seat.model, prompt });
+        if (attempt === 1) return { ok: true, text: "Seat 1 recommends keeping undo simple." };
+        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
+        // Retry call (attempt 3): returns a valid Slate.
+        return {
+          ok: true,
+          text: "Merged.\n```slate\n## Decisions\n- Keep undo simple and visible\n```",
+        };
+      },
+    });
+
+    const room = await service.create({
+      squad: "vibesquad",
+      title: "Undo Retry Test",
+      lineup: seats,
+      docs: [{ name: "brief.md", text: "Saved context fact: max 12 cards.", enabled: true, pinned: false }],
+    });
+
+    const firstRound = await service.round(room.id, { message: "How should undo work?" });
+    assert.equal(firstRound.room.slate, "");
+    assert.equal(firstRound.room.slateFlagged, true);
+    assert.equal(firstRound.round.replies.length, 2);
+    assert.equal(firstRound.round.replies[1].status, "timeout");
+    assert.equal(calls.length, 2);
+    assert.equal(canRetryFinalizer(firstRound.room), true);
+
+    // Retry finalizer via service (re-runs ONLY the last seat).
+    const retried = await service.retryFinalizer(room.id);
+    assert.equal(calls.length, 3, "only the last seat should run on retry");
+    assert.equal(calls[2].seat, seats[1].model);
+    assert.match(calls[2].prompt, /How should undo work\?/);
+    assert.match(calls[2].prompt, /Seat 1 recommends keeping undo simple\./);
+    assert.match(calls[2].prompt, /Saved context fact: max 12 cards\./);
+    assert.equal(retried.room.slateFlagged, false);
+    assert.match(retried.room.slate, /Keep undo simple and visible/);
+    assert.equal(retried.round.replies.length, 2);
+    assert.equal(retried.round.replies[0].text, "Seat 1 recommends keeping undo simple.");
+    assert.equal(retried.round.replies[1].status, "ok");
+    assert.equal(canRetryFinalizer(retried.room), false);
+
+    // Refuses retry once the last seat succeeded cleanly.
+    const alreadyDone = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(alreadyDone.status, 400);
+    assert.match(alreadyDone.data.error, /already wrote/i);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("retry-finalizer is refused (409) while a round is running and works after an empty Slate", async () => {
+  const baseHome = makeHome();
+  try {
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    let callCount = 0;
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          await hold;
+          return { ok: true, text: "Seat 1 done" };
+        }
+        if (callCount === 2) {
+          // Finalizer answered without a ```slate block -> empty Slate.
+          return { ok: true, text: "Forgot the fenced block" };
+        }
+        return { ok: true, text: "Fixed.\n```slate\n- Recovered outcome\n```" };
+      },
+    });
+
+    const room = await service.create({ squad: "vibesquad", title: "Empty Slate Retry", lineup: seats });
+    const noRound = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(noRound.status, 400);
+
+    const started = await service.startRound(room.id, { message: "Check running refusal" });
+    const busy = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(busy.status, 409);
+    assert.match(busy.data.error, /round in progress/i);
+
+    release();
+    const afterRound = await started.done;
+    assert.equal(afterRound.room.slate, "");
+    assert.equal(afterRound.room.slateFlagged, true);
+
+    // HTTP endpoint returns 202 and completes with the recovered Slate.
+    const retryHttp = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(retryHttp.status, 202);
+    assert.equal(retryHttp.data.ok, true);
+    // Wait briefly for the in-process mock runGuest to persist.
+    for (let i = 0; i < 40 && service.get(room.id).rounds.at(-1).status === "running"; i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    const finalRoom = service.get(room.id);
+    assert.equal(finalRoom.slateFlagged, false);
+    assert.match(finalRoom.slate, /Recovered outcome/);
+    assert.equal(callCount, 3);
   } finally {
     rmSync(baseHome, { recursive: true, force: true });
   }

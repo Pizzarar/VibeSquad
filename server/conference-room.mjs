@@ -553,7 +553,7 @@ export function createConferenceRoom(opts = {}) {
         delete current.draftPitch;
         current.rounds.push({
           roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
-          slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
+          slateBefore: current.slate, slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
         dropped = current.rounds.slice(0, -CONFERENCE_ROUNDS_KEEP);
         current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
@@ -573,6 +573,113 @@ export function createConferenceRoom(opts = {}) {
   async function round(id, input) {
     const { done } = await startRound(id, input);
     return done;
+  }
+
+  async function startRetryFinalizer(id) {
+    await council.warmGuestSeats(opts.capOpts);
+    const controller = new AbortController();
+    let seatIndex = -1;
+    let roundId = "";
+    let room;
+    try {
+      room = await write(rooms => {
+        const current = roomById(rooms, id);
+        if (running(current)) throw new RoomError(409, "round in progress");
+        const latest = current.rounds.at(-1);
+        if (!latest) throw new RoomError(400, "no round to retry");
+        if (!current.lineup.length) throw new RoomError(400, "lineup is empty");
+        seatIndex = Number.isInteger(current.finalizer) && current.lineup[current.finalizer]
+          ? current.finalizer
+          : current.lineup.length - 1;
+        const prevReply = latest.replies.find(r => r.seatIndex === seatIndex);
+        const needsRetry = Boolean(current.slateFlagged) || !current.slate.trim() || !prevReply || prevReply.status !== "ok" || !latest.slateParseOk;
+        if (!needsRetry) throw new RoomError(400, "last seat already wrote the outcome");
+        const [validatedSeat] = validateLineup([current.lineup[seatIndex]], opts.capOpts, 1);
+        current.lineup[seatIndex] = validatedSeat;
+        latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
+        latest.status = "running";
+        latest.seatStartedAt = timestamp();
+        latest.slateParseOk = false;
+        roundId = latest.roundId;
+        controllers.set(roundId, controller);
+        return current;
+      });
+    } catch (error) {
+      if (roundId) controllers.delete(roundId);
+      throw error;
+    }
+    const done = relayFinalizer(room, seatIndex, controller);
+    done.catch(error => console.warn("conference retry finalizer cleanup failed", error));
+    return { room, round: room.rounds.at(-1), roundId, done };
+  }
+
+  async function retryFinalizer(id) {
+    const { done } = await startRetryFinalizer(id);
+    return done;
+  }
+
+  async function relayFinalizer(room, seatIndex, controller) {
+    const { id } = room;
+    const latestRound = room.rounds.at(-1);
+    const { roundId, owner, images = [] } = latestRound;
+    try {
+      const priorSlate = latestRound.slateBefore ?? room.slate;
+      const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound === roundId || d.sentInRound == null));
+      let payload = null;
+      if (images.length) {
+        try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }
+        catch (e) { console.warn("conference images unreadable", e?.message ?? e); }
+      }
+      if (!controller.signal.aborted) {
+        const onDisk = read().find(r => r.id === id)?.rounds.at(-1);
+        if (onDisk?.roundId === roundId && onDisk.status === "running") {
+          const seat = room.lineup[seatIndex];
+          const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
+          const priorReplies = latestRound.replies.filter(r => r.seatIndex !== seatIndex);
+          const prompt = buildRelayPrompt({ docs: activeDocs, slate: priorSlate, owner, replies: priorReplies, isFinalizer: true, images, imageSkip });
+          const result = await runSeat(opts, seat, seatIndex, prompt, controller.signal, true, room.squad, !images.length || imageSkip ? null : payload);
+          if (!controller.signal.aborted) {
+            const { reply } = result;
+            if (imageSkip) reply.images = { sent: 0, skipped: images.length, reason: imageSkip };
+            room = await write(rooms => {
+              const current = roomById(rooms, id);
+              const active = current.rounds.at(-1);
+              if (active.roundId !== roundId || !running(current)) return current;
+              active.replies = active.replies.filter(r => r.seatIndex !== seatIndex);
+              active.replies.push(reply);
+              active.replies.sort((a, b) => a.seatIndex - b.seatIndex);
+              if (result.slate) current.slate = result.slate;
+              current.slateFlagged = !result.slate;
+              active.slateParseOk = Boolean(result.slate);
+              active.slateAfter = current.slate;
+              active.status = "done";
+              const included = new Set(activeDocs.map(d => d.id));
+              for (const doc of current.docs) {
+                if (included.has(doc.id)) doc.sentInRound ??= roundId;
+              }
+              return current;
+            });
+            const after = room.rounds.at(-1);
+            if (after.roundId === roundId && after.status !== "stopped" && after.status !== "interrupted") {
+              if (reply.status === "ok" && !result.usageRecorded) {
+                try {
+                  council.recordGuestUsage({ askId: `${roundId}-retry-${seatIndex}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
+                } catch (e) { console.warn("conference usage recording failed", e); }
+              }
+              try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
+              catch (e) { console.warn("conference update failed", e); }
+            }
+          }
+        }
+      }
+      if (controller.signal.aborted) room = roomById(read(), id);
+    } catch (error) {
+      console.warn("conference retry finalizer failed", error);
+      room = await stop(id, roundId);
+    } finally {
+      controllers.delete(roundId);
+    }
+    return { room, round: room.rounds.find(r => r.roundId === roundId) };
   }
 
   async function relay(room, controller) {
@@ -765,7 +872,7 @@ export function createConferenceRoom(opts = {}) {
         roundCount: rounds.length, status: rounds.at(-1)?.status,
       }));
   }
-  return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, round, startRound, stop };
+  return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, retryFinalizer, round, startRetryFinalizer, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -778,9 +885,10 @@ export async function handleConference(req, res, ctx) {
   const docs = /^rooms\/([\w-]+)\/docs(?:\/([\w-]+))?$/.exec(path);
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
   const toInbox = /^rooms\/([\w-]+)\/to-inbox$/.exec(path);
+  const retryFinalizer = /^rooms\/([\w-]+)\/retry-finalizer$/.exec(path);
   const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop|interrupt)$/.exec(path);
-  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !images) return fail(404, "unknown conference route");
+  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !retryFinalizer && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
     if (images) return await handleImages(req, res, ctx, service, images[1], images[2], searchParams);
@@ -802,6 +910,10 @@ export async function handleConference(req, res, ctx) {
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");
     if (graduate) return ok(await service.graduate(graduate[1], ctx));
+    if (retryFinalizer) {
+      const { room, round, roundId } = await service.startRetryFinalizer(retryFinalizer[1]);
+      return ctx.sendJson(res, 202, { ok: true, roundId, room, round });
+    }
     if (toInbox) {
       let body;
       if (ctx.readBody) {

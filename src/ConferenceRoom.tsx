@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -812,6 +812,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [creatingCards, setCreatingCards] = useState(false);
   const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean } | null>(null);
   const [cardsError, setCardsError] = useState("");
+  const [retryingFinalizer, setRetryingFinalizer] = useState(false);
 
   // idea-2923 round 4 M1: re-fetch while a seat's availability check is pending, so it turns into a verdict on its own.
   useEffect(() => watchSeats(signal => conference.seats(signal), {
@@ -941,7 +942,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
   }, [unlocked]);
 
-  const locked = running || pitching || stopping || busy;
+  const locked = running || pitching || stopping || busy || retryingFinalizer;
   // A question whose subject is gone goes away for good; it must not come back later on its own.
   const askArchive = asking === "archive" && !locked;
   const askInterrupt = asking !== null && asking !== "archive" && running && room?.relayActive === false && latest?.roundId === asking.interrupt && !stopping
@@ -953,6 +954,29 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const problemNames = problems.map(p => `${p.label} (${p.reason})`).join(", ");
 
   const canGraduate = !locked && !!room.slate.trim() && (slateDraft === null || slateDraft === room.slate);
+  const showRetryFinalizer = !locked && canRetryFinalizer(room);
+
+  async function retryFinalizer() {
+    if (!showRetryFinalizer || lock.current) return;
+    lock.current = true;
+    setRetryingFinalizer(true);
+    setError("");
+    setGraduated(false);
+    setInboxPreview(false);
+    setCreatedCards(null);
+    setCardsError("");
+    try {
+      const { room: updated } = await conference.retryFinalizer(id);
+      roomGen.current += 1;
+      setRoom(updated);
+    } catch (cause) {
+      setError(errorText(cause));
+      setSeatsCheck(n => n + 1);
+    } finally {
+      setRetryingFinalizer(false);
+      lock.current = false;
+    }
+  }
 
   async function graduate() {
     if (!canGraduate || lock.current) return;
@@ -1551,6 +1575,12 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                   <span className="conf-mock-slate-sub">{room.slateFlagged ? (room.slate.trim() ? "From an earlier round. The last round did not write a new one." : "The last round did not write one.") : slateSummary.subtitle}</span>
                   <span className="conf-mock-slate-open">{slateOpen ? "Close ▴" : "Open ▾"}</span>
                 </button>
+                {showRetryFinalizer && (
+                  <button type="button" className="mock-b1 conf-mock-decide-btn" data-testid="conf-retry-finalizer-btn"
+                    disabled={locked} onClick={() => void retryFinalizer()}>
+                    Try the last seat again
+                  </button>
+                )}
                 <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-to-inbox-btn"
                   disabled={!canGraduate || creatingCards}
                   title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Turn this outcome into Inbox cards"}
@@ -1566,7 +1596,14 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               </div>
               {inboxCardsPanel}
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
-                {room.slateFlagged && <p className="conf-warning">The last round ended without a new outcome from {finalizerName}. Ask again, or let another model write it.</p>}
+                {room.slateFlagged && (
+                  <p className="conf-warning">
+                    The last round ended without a new outcome from {finalizerName}.{" "}
+                    {showRetryFinalizer && (
+                      <button type="button" className="mock-t" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
+                    )}
+                  </p>
+                )}
                 {slateDraft === null && <div className="conf-mock-slate-read">
                   {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(slateText)} /> : <p>One model writes the outcome at the end of each round. You can also write it yourself.</p>}
                   <button type="button" className="mock-b2" disabled={locked} onClick={() => setSlateDraft(room.slate)}>{room.slate.trim() ? "Edit the outcome" : "Write the outcome"}</button>
@@ -1669,6 +1706,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button type="button" onClick={() => setRename(null)}>Cancel</button>
           </form>}
         <button disabled={locked} onClick={event => { askedFrom.current = event.currentTarget; setAsking("archive"); }}>Archive room</button>
+        {showRetryFinalizer && (
+          <button type="button" data-testid="conf-retry-finalizer-btn" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
+        )}
         <button type="button" data-testid="conf-to-inbox-btn" disabled={!canGraduate || creatingCards} onClick={() => { setInboxPreview(open => !open); setCardsError(""); }}>To Inbox cards</button>
         <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
         {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}

@@ -184,5 +184,17 @@ export function previewSlateCards(slate: string): SlateCardPreview {
   return parseSlateItems(slate) as SlateCardPreview;
 }
 
+/** True when the latest finished round's finalizer timed out, errored, or left an empty/missing Slate. */
+export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "slate" | "slateFlagged" | "rounds">): boolean {
+  if (!room.lineup.length || !room.rounds.length) return false;
+  const latest = room.rounds[room.rounds.length - 1];
+  if (!latest || latest.status === "running") return false;
+  const seatIndex = Number.isInteger(room.finalizer) && room.lineup[room.finalizer]
+    ? room.finalizer
+    : room.lineup.length - 1;
+  const reply = latest.replies.find(r => r.seatIndex === seatIndex);
+  return Boolean(room.slateFlagged || !room.slate.trim() || !reply || reply.status !== "ok");
+}
+
 export const transcriptFileName = (title: string) =>
   `${title.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "conference"}.md`;
