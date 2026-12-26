@@ -741,7 +741,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
     navigation: ReactNode;
     exposure: ReactNode;
     onOverview?: () => void;
-    onExitOverview?: () => void;
+    onExitOverview?: (pushesRoute?: boolean) => void;
     /** Navigate → Project overview content shown inside the cockpit grid so the rail and station stay mounted (idea-3567). */
     overview?: ReactNode;
   };

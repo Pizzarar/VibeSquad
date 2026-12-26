@@ -620,15 +620,27 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const restoreFocusAfterOverviewCloseRef = useRef(false);
   const navFocusInitRef = useRef(navGen);
   // Keep reload consistent with initial projectOverview=false by clearing any persisted vsOverview flag on load (idea-3560).
-  useEffect(() => { clearOverviewHistoryFlag(); }, []);
-  const exitOverviewInPlace = () => {
+  // Preserve it on overview sub-tab URLs (?tab=inbox|standup) so newLookTab keeps overview tabs across reload/Back (idea-3839).
+  useEffect(() => { if (!url0?.tab) clearOverviewHistoryFlag(); }, []);
+  const exitOverviewInPlace = (pushesRoute = false) => {
     setProjectOverview(false);
     if (overviewBackInFlight()) cancelOverviewReopen();
-    else clearOverviewHistoryFlag();
+    else if (!pushesRoute) clearOverviewHistoryFlag();
   };
-  const exitOverviewForStation = () => {
+  const exitOverviewForStation = (pushesRoute = false) => {
+    const onOverviewTab = overviewTab === "overview";
     setOverviewTab("overview");
-    exitOverviewInPlace();
+    setProjectOverview(false);
+    if (overviewBackInFlight()) {
+      cancelOverviewReopen();
+      return;
+    }
+    if (pushesRoute) return; // keep vsOverview on the previous entry so Back returns to Overview / Idea Inbox instead of a duplicate
+    if (onOverviewTab && typeof history !== "undefined" && history.state?.vsOverview) {
+      beginOverviewBack();
+      return;
+    }
+    clearOverviewHistoryFlag();
   };
   const requestProjectOverview = () => {
     // Push an overview-only entry so browser Back closes Project overview without copying other pages' state flags (idea-3560).
@@ -1360,8 +1372,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const memberAgent = (id: string | null) => (id ? agents.get(id) : undefined);
   /** Open the project overview, switching projects when needed. */
   const openProject = (id: string) => {
-    if (id !== activeTeamId) { onSelectSquad(id); setShellCardId(undefined); }
-    exitOverviewInPlace();
+    const switchingProject = id !== activeTeamId;
+    if (switchingProject) { onSelectSquad(id); setShellCardId(undefined); }
+    exitOverviewInPlace(switchingProject);
     // Multiple projects can stay expanded: keep the one we leave open.
     setMode("project");
   };
@@ -1580,7 +1593,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const stoppedAgents = decideAttentionRows.filter(({ item }) => item.kind === "error");
   const openOneDecide = (projectId: string | null = null, focusHeading = true) => {
     setDecisionProject(projectId);
-    exitOverviewInPlace();
+    exitOverviewInPlace(true);
     setMode("decisions");
     if (shellV2 && owner) schedulerFeed.refresh();
     if (focusHeading) requestDecideHeadingFocus();

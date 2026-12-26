@@ -181,7 +181,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   /** New look: called when a station is opened so Home/Decide/Return exit and the URL tracks the station. */
   onStationOpen?: (stationId: string) => void;
   /** Called when opening a station directly from Project overview so overview state and breadcrumb exit cleanly (idea-3560). */
-  onExitOverview?: () => void;
+  onExitOverview?: (pushesRoute?: boolean) => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
   mockBar?: MockBarChrome;
 }) {
@@ -298,6 +298,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
     openProject?.();
     const sameOverviewRoute = hiddenByOverview && !openProject && activeRouteStation === stationId;
+    const pushesRoute = Boolean((isMock || (openProject && stationId === "timeline")) && !sameOverviewRoute);
     if (isMock || (openProject && stationId === "timeline")) {
       commitSelection(undefined);
       if (!sameOverviewRoute) openAgent(`station:${stationId}`);
@@ -309,7 +310,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     setTryPanelFromOverview(prev => cockpit && !skinOn && !isMock && stationId === "try" && (hiddenByOverview || prev));
     setHiddenByDecide(false);
     setOverviewStation(true);
-    if (hiddenByOverview) onExitOverview?.();
+    if (hiddenByOverview) onExitOverview?.(pushesRoute);
   }, [isMock, cockpit, skinOn, project, onNeedsProject, onStationOpen, onExitOverview, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
