@@ -447,6 +447,74 @@ test("L3: target picture swapped, deleted, or replaced with symlink during scan 
   }
 });
 
+test("parent-folder pass filters 2,000 concrete sibling mentions while streaming, reaching none-found or maybe, and enforces byte cap", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  const siblings = Array.from({ length: 2000 }, (_, i) => `res://art/pipeline/other/item_${String(i).padStart(4, "0")}.png`).join("\n") + "\n";
+
+  for (const engineMode of engines) {
+    const cwdNone = mkdtempSync(join(temp, `busy-none-${engineMode.label}-`));
+    put(join(cwdNone, "art", "pipeline", "orphan", "unused_pic.png"));
+    put(join(cwdNone, "data", "manifest.txt"), siblings);
+
+    const resNone = await scanDarkroomUsage(cwdNone, "art/pipeline/orphan/unused_pic.png", { rg: engineMode.rg, max: 500 });
+    assert.equal(resNone.ok, true);
+    assert.equal(resNone.state, "none-found", `${engineMode.label} should reach none-found past 2,000 siblings`);
+    assert.equal(resNone.unused, true);
+    assert.equal(resNone.incomplete, false);
+    assert.equal(resNone.truncated, false);
+    assert.deepEqual(resNone.usedBy, []);
+    assert.deepEqual(resNone.possibleUses, []);
+
+    const cwdMaybe = mkdtempSync(join(temp, `busy-maybe-${engineMode.label}-`));
+    put(join(cwdMaybe, "art", "pipeline", "orphan", "unused_pic.png"));
+    put(join(cwdMaybe, "data", "manifest.txt"), siblings);
+    put(join(cwdMaybe, "scripts", "loader.gd"), 'const PIPE_DIR = "res://art/pipeline/"\n');
+
+    const resMaybe = await scanDarkroomUsage(cwdMaybe, "art/pipeline/orphan/unused_pic.png", { rg: engineMode.rg, max: 500 });
+    assert.equal(resMaybe.ok, true);
+    assert.equal(resMaybe.state, "maybe", `${engineMode.label} should reach maybe past 2,000 siblings`);
+    assert.equal(resMaybe.unused, false);
+    assert.equal(resMaybe.incomplete, false);
+    assert.deepEqual(resMaybe.possibleUses.map((u) => [u.file, u.line, u.folder]), [["scripts/loader.gd", 1, "art/pipeline"]]);
+
+    const resByteCap = await scanDarkroomUsage(cwdNone, "art/pipeline/orphan/unused_pic.png", {
+      rg: engineMode.rg,
+      max: 500,
+      maxStdoutBytes: 8192,
+    });
+    assert.equal(resByteCap.ok, true);
+    assert.equal(resByteCap.state, "incomplete");
+    assert.equal(resByteCap.unused, false);
+    assert.equal(resByteCap.incomplete, true);
+    assert.ok(resByteCap.incompleteReasons.includes("bytes-limit"));
+  }
+});
+
+test("sha256sum binary-mode '*' prefix is treated as a delimiter without matching globs", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `sha-${engineMode.label}-`));
+    put(join(cwd, "tools", "visual_goldens", "60_title_1920x1080.png"));
+    put(join(cwd, "tools", "visual_goldens", "SHA256SUMS"), "9163539707182f8aed9004f759a550172b34f615db949930565e5dd067f5ab76 *60_title_1920x1080.png\n");
+    put(join(cwd, "tools", "visual_goldens", "glob.txt"), 'pattern = "*60_title_1920x1080.png"\n');
+
+    const res = await scanDarkroomUsage(cwd, "tools/visual_goldens/60_title_1920x1080.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "used");
+    assert.equal(res.unused, false);
+    assert.deepEqual(
+      res.usedBy.map((u) => [u.file, u.line, u.matchKind]),
+      [["tools/visual_goldens/SHA256SUMS", 1, "path"]],
+    );
+  }
+});
+
 test("refuses path traversal, outside-project paths, .git, symlink escapes, and invalid params", async (t) => {
   const { dir, get, getRaw } = await httpFixture(t);
   const outside = mkdtempSync(join(temp, "outside-"));

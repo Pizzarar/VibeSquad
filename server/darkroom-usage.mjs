@@ -7,6 +7,8 @@ const MAX_IMPORT_BYTES = 256 * 1024;
 // Full hit lines are verified up to MAX_LINE_CHARS before giving up as incomplete (never silently sliced).
 const MAX_LINE_CHARS = 512 * 1024;
 const MAX_STDOUT_BUF = 2 * 1024 * 1024;
+// Separate total-output byte budget for streaming searches (keeps busy-folder scans bounded).
+const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 const BLOCKED_SEGMENTS = new Set([".git", ".trash", ".registry", "node_modules"]);
 const SKIP_MATCH_DIRS = new Set([".git", ".trash", ".registry", ".godot", ".vibesquad", "node_modules"]);
 
@@ -257,6 +259,8 @@ async function runLiteralSearch(cwd, literal, {
   inGit,
   maxLineChars = MAX_LINE_CHARS,
   maxStdoutBuf = MAX_STDOUT_BUF,
+  maxStdoutBytes = MAX_STDOUT_BYTES,
+  filter,
 }) {
   const engine = rg ? "rg" : "git";
   if (!literal || signal?.aborted) {
@@ -283,6 +287,7 @@ async function runLiteralSearch(cwd, literal, {
     let timedOut = false;
     let stopped = false;
     let buf = "";
+    let bytesRead = 0;
     let settled = false;
     let killTimer = null;
     const addIncomplete = (reason) => {
@@ -323,6 +328,13 @@ async function runLiteralSearch(cwd, literal, {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (stopped) return;
+      bytesRead += Buffer.byteLength(chunk, "utf8");
+      if (bytesRead > maxStdoutBytes) {
+        addIncomplete("bytes-limit");
+        buf = "";
+        stop();
+        return;
+      }
       if (!chunk.includes("\n") && buf.length + chunk.length > maxStdoutBuf) {
         addIncomplete("overflow");
         buf = "";
@@ -346,6 +358,7 @@ async function runLiteralSearch(cwd, literal, {
           addIncomplete("unreadable-match");
           continue;
         }
+        if (filter && !filter(m)) continue;
         if (matches.length >= max) {
           addIncomplete("cap");
           buf = "";
@@ -372,7 +385,7 @@ async function runLiteralSearch(cwd, literal, {
           const m = parse(buf);
           if (m?.unparseable) {
             addIncomplete("unreadable-match");
-          } else if (m) {
+          } else if (m && (!filter || filter(m))) {
             if (matches.length >= max) {
               addIncomplete("cap");
             } else {
@@ -464,6 +477,11 @@ function extractPathCandidates(lineText, base) {
     let token = lineText.slice(start, endIdx).trim();
     if (token.startsWith("url(")) token = token.slice(4).trim();
     token = token.replace(/^["'`]+/, "");
+    // In checksum lines ("<hex> *path/to/file.png"), treat "*" as a binary-mode delimiter
+    // without stripping "*" from unrelated globs like "*hero.png".
+    if (token.startsWith("*") && /^[0-9a-f]{32,128}[ \t]+$/i.test(lineText.slice(0, start).trimStart())) {
+      token = token.slice(1);
+    }
     if (token) out.push(token);
   }
   return out;
@@ -648,6 +666,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
   rg = findRg(),
   maxLineChars = MAX_LINE_CHARS,
   maxStdoutBuf = MAX_STDOUT_BUF,
+  maxStdoutBytes = MAX_STDOUT_BYTES,
   onBeforeFinalCheck,
 } = {}) {
   const confined = confineAssetPath(cwd, rawPath);
@@ -723,7 +742,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     possibleByKey.set(key, formatEntry(file, line, "folder", text, { folder }));
   };
 
-  const runSearch = async (literal) => {
+  const runSearch = async (literal, { filter } = {}) => {
     if (signal?.aborted) {
       markIncomplete("aborted");
       return [];
@@ -741,6 +760,8 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       inGit,
       maxLineChars,
       maxStdoutBuf,
+      maxStdoutBytes,
+      filter,
     });
     absorbSearchMeta(r);
     return r.matches;
@@ -779,6 +800,7 @@ export async function scanDarkroomUsage(cwd, rawPath, {
   }
 
   // 4. Parent-folder mention search (depth >= 2) to flag folder-only / runtime-built loads as possible uses.
+  // Filter while streaming so concrete sibling paths do not consume the match cap.
   if (!signal?.aborted) {
     const parentFolders = getSearchableParentFolders(relPath, resRelPath);
     for (const { folder, isResPath } of parentFolders) {
@@ -786,12 +808,11 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         markIncomplete("aborted");
         break;
       }
-      const matches = await runSearch(isResPath ? `res://${folder}` : folder);
+      const matches = await runSearch(isResPath ? `res://${folder}` : folder, {
+        filter: (m) => !isSkippedMatchFile(m.file, relPath) && lineMentionsFolder(m.text, folder, isResPath),
+      });
       for (const m of matches) {
-        if (isSkippedMatchFile(m.file, relPath)) continue;
-        if (lineMentionsFolder(m.text, folder, isResPath)) {
-          addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text);
-        }
+        addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text);
       }
     }
   }
