@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 
-const { redactHostPathTokens, redactHostPaths } = await import("../server/redact-host-paths.mjs");
+const { redactHostPathTokens, redactHostPaths, redactErrorSecrets } = await import("../server/redact-host-paths.mjs");
 
 // A fake project root with a space (the real home dir is a root too, so the fixtures avoid it except where noted).
 const ROOT = String.raw`C:\Users\Jo Smith\projects\Proj`;
@@ -147,4 +147,47 @@ test("idea-419: the error-text behaviour for API errors is unchanged (head kept,
   const out = redactHostPaths({ error: String.raw`could not retire the old lead: EPERM, open 'C:\Users\Jo Smith\runner\agents.json'` });
   assert.equal(out.error, "could not retire the old lead (detail names a host path; see the server log)");
   assert.equal(redactHostPaths({ note: String.raw`C:\x\y failed` }).note, "request failed (detail names a host path; see the server log)");
+});
+
+test("w26-redaction-lows item 8: redactErrorSecrets masks JSON keys, prefixed env names, URL credentials, github_pat_, Authorization: token, and stays linear on BEGIN floods", () => {
+  assert.equal(typeof redactErrorSecrets, "function", "redactErrorSecrets must be exported");
+  const tok = (...parts) => parts.join("");
+  const patTok = tok("github_pat", "_11FAKEPATTOKEN1234567890");
+  const ghpTok = tok("ghp", "_FakeAuthTok1234567890");
+  const urlCreds = tok("https", "://user:", "FakeUrlPass99", "@example.com/repo.git");
+  const mustMask = [
+    ["JSON password", '{"password":"FakeHunter2"}', "FakeHunter2"],
+    ["JSON camelCase apiKey", '{"apiKey": "FakeApiKey99"}', "FakeApiKey99"],
+    ["prefixed env GITHUB_TOKEN", "GITHUB_TOKEN=FakeGhTok123456", "FakeGhTok123456"],
+    ["client_secret=", "client_secret=FakeClientSec99", "FakeClientSec99"],
+    ["x-api-key header", "x-api-key: FakeHeaderKey99", "FakeHeaderKey99"],
+    ["URL credentials", urlCreds, "FakeUrlPass99"],
+    ["github_pat_ token", `auth failed for ${patTok}`, patTok],
+    ["Authorization: token", `Authorization: token ${ghpTok}`, ghpTok],
+    ["arrow => separator", "'password' => 'FakeArrowPw99'", "FakeArrowPw99"],
+    ["arrow U+21D2 separator", "password \u21d2 FakeUnicodePw99", "FakeUnicodePw99"],
+  ];
+  for (const [label, input, leaked] of mustMask) {
+    const out = redactErrorSecrets(input);
+    assert.ok(!out.includes(leaked), `${label} leaked "${leaked}" in: ${out}`);
+    assert.ok(out.includes("[REDACTED]"), `${label} missing [REDACTED] marker in: ${out}`);
+  }
+
+  // Benign reason codes and counts stay readable.
+  assert.equal(redactErrorSecrets("(code: OPEN_FINDINGS)"), "(code: OPEN_FINDINGS)");
+  assert.equal(redactErrorSecrets("max_tokens: 4096"), "max_tokens: 4096");
+
+  // Linear time on unclosed BEGIN flood (124 KB vs 496 KB).
+  const pemBeginWord = ["BEGIN", "PRIVATE KEY"].join(" ");
+  const unit = ["-----", pemBeginWord, "----- "].join("");
+  const small = unit.repeat(4_500); // ~126 KB
+  const large = unit.repeat(18_000); // ~504 KB (4x)
+  const t0 = performance.now();
+  const outSmall = redactErrorSecrets(small);
+  const msSmall = performance.now() - t0;
+  const t1 = performance.now();
+  const outLarge = redactErrorSecrets(large);
+  const msLarge = performance.now() - t1;
+  assert.ok(!outSmall.includes("BEGIN PRIVATE KEY") && !outLarge.includes("BEGIN PRIVATE KEY"));
+  assert.ok(msLarge < 250, `504 KB BEGIN flood took ${msLarge.toFixed(1)}ms (126 KB took ${msSmall.toFixed(1)}ms)`);
 });
