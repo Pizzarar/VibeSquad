@@ -412,7 +412,9 @@ test("Focus flow: default mode, slow saves 15x@250ms, failing save, moving on du
 
   // 7. Undo with a filter on reveals the hidden line and reverts its mark
   await page.getByTestId("sb-focus-chrome-toggle").click();
-  await page.getByTestId("sb-text-filters-toggle").click().catch(() => {});
+  if (await page.getByTestId("sb-text-filters-toggle").isVisible()) {
+    await page.getByTestId("sb-text-filters-toggle").click();
+  }
   await page.getByTestId("sb-text-unreviewed").click();
   await page.getByTestId("sb-focus-chrome-toggle").click();
   // Line 16 was just marked OK (actually line 15 is last undoable user mark!)
@@ -471,8 +473,8 @@ test("Focus flow: default mode, slow saves 15x@250ms, failing save, moving on du
   };
   // Jump to line 5 (which has a drafted rewrite -> pressing OK sets status "OK (draft)")
   await page.getByTestId("sb-focus-chrome-toggle").click();
-  await page.getByTestId("sb-text-search").fill("number 5.");
-  await page.waitForTimeout(100);
+  await page.getByTestId("sb-text-search").fill("s_005");
+  await page.waitForFunction(() => document.querySelector('[data-testid="sb-focus-view"]')?.getAttribute("data-sb-row") === "line\u0000s_005", null, { timeout: 5_000 });
   await page.getByTestId("sb-focus-chrome-toggle").click();
   await page.evaluate(() => document.activeElement?.blur());
   // Ensure line 5 is marked OK (it was marked in step 5 with drafted rewrite!)
