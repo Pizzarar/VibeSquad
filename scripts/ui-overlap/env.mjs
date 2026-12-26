@@ -463,7 +463,9 @@ export async function serveDist() {
   const server = createServer((req, res) => {
     const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
     let filePath = path.join(distDir, pathname === "/" ? "index.html" : pathname);
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(distDir, "index.html");
+    let isFile = false;
+    try { isFile = fs.statSync(filePath).isFile(); } catch {}
+    if (!isFile) filePath = path.join(distDir, "index.html");
     res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
     fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
   });

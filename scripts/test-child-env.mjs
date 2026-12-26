@@ -15,9 +15,9 @@ import path from "node:path";
 const LIVE_ENV = /^(VS_|VIBESQUAD_|PASEO_)/i;
 // Opt-in test knobs a developer passes on purpose (audit 11-23: every VS_* a test reads without setting it itself):
 // VS_TEST_* (FILE_TIMEOUT_MS, STRICT_TIMING, LOAD_FACTOR, DUMP, REAL_HOME), VS_BENCH (timing asserts), VS_SMOKE (live provider
-// smokes, test/runner-adapters.test.mjs), and the documented opt-outs VS_ALLOW_REAL_HOME (server/test-guard.mjs) and
-// VS_ALLOW_LIVE_SERVER (test/helpers/default-test-isolation.mjs).
-const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$|VS_ALLOW_LIVE_SERVER$)/i;
+// smokes, test/runner-adapters.test.mjs), and the documented opt-outs VS_ALLOW_REAL_HOME (server/test-guard.mjs),
+// VS_ALLOW_LIVE_SERVER (test/helpers/default-test-isolation.mjs) and VS_ALLOW_E2E_SKIP (browser e2e tests).
+const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$|VS_ALLOW_LIVE_SERVER$|VS_ALLOW_E2E_SKIP$)/i;
 
 const realHomeDir = () => { try { return os.userInfo().homedir || os.homedir(); } catch { return os.homedir(); } };
 

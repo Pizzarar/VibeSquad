@@ -32,7 +32,7 @@ const ALLOWLIST = new Map([
 
 // scripts/test-child-env.mjs LIVE_ENV / KEEP_ENV (case-insensitive there too): opt-in knobs a developer passes on purpose.
 const LIVE_ENV = /^(VS_|VIBESQUAD_|PASEO_)/i;
-const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$|VS_ALLOW_LIVE_SERVER$)/i;
+const KEEP_ENV = /^(VS_TEST_|VS_BENCH$|VS_SMOKE$|VS_ALLOW_REAL_HOME$|VS_ALLOW_LIVE_SERVER$|VS_ALLOW_E2E_SKIP$)/i;
 
 /** Blank out // and block comments, keeping newlines so reported line numbers stay right. */
 function stripComments(src) {

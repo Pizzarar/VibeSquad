@@ -45,12 +45,12 @@ const owner = { "x-vibesquad-token": getLocalToken() };
 const url = path => `http://127.0.0.1:${srv.address().port}/__vibesquad/conference/${path}`;
 async function upload(roomId, bytes, mime, name = "shot.png", headers = owner) {
   const res = await fetch(url(`rooms/${roomId}/attachments?name=${encodeURIComponent(name)}`), {
-    method: "POST", headers: { ...headers, ...(mime ? { "content-type": mime } : {}) }, body: bytes,
+    method: "POST", headers: { connection: "close", ...headers, ...(mime ? { "content-type": mime } : {}) }, body: bytes,
   });
   return { status: res.status, ...await res.json() };
 }
 async function call(method, path, headers = owner) {
-  const res = await fetch(url(path), { method, headers });
+  const res = await fetch(url(path), { method, headers: { connection: "close", ...headers } });
   const type = res.headers.get("content-type") ?? "";
   return { status: res.status, headers: res.headers, ...(type.startsWith("application/json") ? await res.json() : { body: Buffer.from(await res.arrayBuffer()) }) };
 }
@@ -101,7 +101,7 @@ test("refuses SVG, GIF, renamed text, type mismatch, missing type (400), oversiz
   // Chunked (no Content-Length) bodies hit the route's own raw reader cap.
   const big = PNG(CONFERENCE_IMAGE_MAX_BYTES + 1);
   const chunked = await fetch(url(`rooms/${id}/attachments?name=big.png`), {
-    method: "POST", headers: { ...owner, "content-type": "image/png" }, duplex: "half",
+    method: "POST", headers: { connection: "close", ...owner, "content-type": "image/png" }, duplex: "half",
     body: new ReadableStream({ start(c) { for (let i = 0; i < big.length; i += 65536) c.enqueue(big.subarray(i, i + 65536)); c.close(); } }),
   });
   assert.deepEqual({ status: chunked.status, ...await chunked.json() }, { status: 413, ok: false, error: "image too large (3.75 MiB max)" });
