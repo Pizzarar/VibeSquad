@@ -3191,10 +3191,11 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
           }
 
           const mediaEl = document.querySelector(".pv-donut-detail-col .pv-detail-media");
+          const mediaVisible = Boolean(mediaEl && getComputedStyle(mediaEl).display !== "none");
           const thumbEl = document.querySelector(".pv-donut-detail-col .pv-thumb-lg:not([data-missing='true'])");
           const imgEl = thumbEl?.querySelector("img:not(.pv-worker-sprite)");
-          const mediaRect = mediaEl?.getBoundingClientRect();
-          const thumbRect = thumbEl?.getBoundingClientRect();
+          const mediaRect = mediaVisible ? mediaEl.getBoundingClientRect() : null;
+          const thumbRect = mediaVisible ? thumbEl?.getBoundingClientRect() : null;
           const thumbRatio = thumbRect && thumbRect.height > 0 ? thumbRect.width / thumbRect.height : 0;
           const natRatio = imgEl && imgEl.complete && imgEl.naturalHeight > 0 ? imgEl.naturalWidth / imgEl.naturalHeight : 0;
           const expectedH = thumbRect && natRatio > 0 ? thumbRect.width / natRatio : 0;
