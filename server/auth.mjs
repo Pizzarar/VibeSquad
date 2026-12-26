@@ -479,10 +479,12 @@ function readCaText(crtFile, opensslFn = openssl) {
   }
 }
 
-function isCertWithinValidity(cert, nowMs = Date.now()) {
+const LEAF_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isCertWithinValidity(cert, nowMs = Date.now(), renewLeadMs = 0) {
   const from = Date.parse(cert.validFrom);
   const to = Date.parse(cert.validTo);
-  return Number.isFinite(from) && Number.isFinite(to) && nowMs >= from && nowMs <= to;
+  return Number.isFinite(from) && Number.isFinite(to) && nowMs >= from && nowMs <= to - renewLeadMs;
 }
 
 function readCaCert(crtFile, errDir) {
@@ -640,13 +642,14 @@ function listLeftoverEntries(dir) {
         backups.push({ name: entry.name, path: full, mtimeMs });
       } else if (entry.name.startsWith(".renew-")) {
         let mtimeMs = 0;
+        let unreadableError = null;
         try {
           mtimeMs = statSync(full).mtimeMs;
         } catch (err) {
           if (err?.code === "ENOENT") continue;
-          throw unreadableTlsError(full, err?.code || "read error");
+          unreadableError = err;
         }
-        stages.push({ name: entry.name, path: full, mtimeMs });
+        stages.push({ name: entry.name, path: full, mtimeMs, unreadableError });
       }
     } else if (entry.isFile() && entry.name.endsWith(".restore-tmp")) {
       restoreTmps.push({ name: entry.name, path: full });
@@ -766,7 +769,17 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   }
   const readableStages = [];
   for (const stage of stages) {
-    const files = listBackupFiles(stage.path);
+    if (stage.unreadableError) {
+      if (live.complete) continue;
+      throw unreadableTlsError(stage.path, stage.unreadableError?.code || "read error");
+    }
+    let files;
+    try {
+      files = listBackupFiles(stage.path);
+    } catch (err) {
+      if (live.complete) continue;
+      throw err;
+    }
     if (files === null) continue;
     readableStages.push({ ...stage, files });
   }
@@ -1232,7 +1245,7 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
  * pair matches, is signed by `ca.crt`, and both certs are within their validity dates, it keeps serving with no file
  * writes and logs one warning per process start; otherwise it throws a plain error without modifying any file.
  */
-export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync } = {}) {
+export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, nowMs = Date.now() } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   const dir = tlsDir();
   lockDownVibesquadHome();
@@ -1382,7 +1395,8 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         if (leafPair.status === "unreadable") throw unreadableTlsError(dir, leafPair.code);
         const leafExists = leafPair.status === "ok";
         const leafSignedByCa = leafExists && certSignedByCa(leafPair.cert, caPair.cert);
-        if (!(meshnetChanged && leafSignedByCa)) {
+        const leafFresh = leafExists && isCertWithinValidity(leafPair.cert, nowMs, LEAF_RENEW_WINDOW_MS);
+        if (!(meshnetChanged && leafSignedByCa && leafFresh)) {
           const caMeta = meta.ca;
           const hasCaMeshnet = Boolean(caMeta.ip || caMeta.host);
           // RFC 5280: every leaf SAN must be permitted by the active CA's /32 nameConstraints. Kept Meshnet CAs keep
@@ -1403,6 +1417,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
           const wantLeaf = { host: effectiveLeafHost, ip: effectiveLeafMeshIp, lanIp: effectiveLeafLanIp };
           const leafOk =
             leafSignedByCa &&
+            leafFresh &&
             leafHasLanIp &&
             meta.leaf?.host === wantLeaf.host &&
             meta.leaf?.ip === wantLeaf.ip &&
@@ -1420,7 +1435,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         }
       }
 
-      if (metaDirty) writeFileSync(metaFile, JSON.stringify(meta));
+      if (metaDirty) writeMetaAtomic(metaFile, meta, renameFn, fsyncFn);
       lockDown(dir);
       tlsRefusedError = null;
       tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };

@@ -2709,3 +2709,69 @@ describe("idea-3780: fsync staged TLS files and directory before renames", () =>
     }
   });
 });
+
+describe("idea-3782: expired leaf reissue and unreadable .renew-* skip", () => {
+  test("L1: expired or nearly-expired leaf beside healthy CA is reissued while keeping the CA", async () => {
+    const { X509Certificate } = await import("node:crypto");
+    const subHome = mkdtempSync(join(tmpdir(), "vs-leaf-exp-"));
+    const prev = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = subHome;
+    try {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      const first = auth.ensureTls(cfg);
+      const caBefore = Buffer.from(first.ca);
+      const leafBefore = new X509Certificate(first.cert);
+      const validToMs = Date.parse(leafBefore.validTo);
+
+      // Well before expiry: leaf is kept untouched.
+      const stillFresh = auth.ensureTls(cfg, { nowMs: validToMs - 60 * 24 * 60 * 60 * 1000 });
+      assert.ok(stillFresh.cert.equals(first.cert), "fresh leaf should not be reissued");
+      assert.ok(stillFresh.ca.equals(caBefore), "CA must stay untouched");
+
+      // Within 30-day renewal window (nearly expired): leaf is reissued, CA is kept.
+      const nearExp = auth.ensureTls(cfg, { nowMs: validToMs - 10 * 24 * 60 * 60 * 1000 });
+      assert.ok(nearExp.ca.equals(caBefore), "CA must be kept on nearly-expired leaf reissue");
+      assert.equal(nearExp.cert.equals(first.cert), false, "nearly-expired leaf must be reissued");
+      assert.equal(new X509Certificate(nearExp.cert).verify(new X509Certificate(caBefore).publicKey), true);
+
+      // Past expiry: leaf is reissued, CA is kept.
+      const pastExp = auth.ensureTls(cfg, { nowMs: validToMs + 60_000 });
+      assert.ok(pastExp.ca.equals(caBefore), "CA must be kept on expired leaf reissue");
+      assert.equal(pastExp.cert.equals(nearExp.cert), false, "expired leaf must be reissued");
+      assert.equal(new X509Certificate(pastExp.cert).verify(new X509Certificate(caBefore).publicKey), true);
+    } finally {
+      if (prev === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prev;
+      rmSync(subHome, { recursive: true, force: true });
+    }
+  });
+
+  test("L2: unreadable leftover .renew-* folder does not block startup or renewTls when live set is complete", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const { chmodSync } = await import("node:fs");
+    const subHome = mkdtempSync(join(tmpdir(), "vs-odd-renew-"));
+    const prev = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = subHome;
+    const oddStage = join(subHome, "tls", ".renew-unreadable");
+    try {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      const first = auth.ensureTls(cfg);
+      mkdirSync(oddStage, { mode: 0o700 });
+      writeFileSync(join(oddStage, "ca.crt"), "junk");
+      chmodSync(oddStage, 0o000);
+
+      // Startup succeeds and keeps live CA despite unreadable .renew-* folder.
+      const second = auth.ensureTls(cfg);
+      assert.ok(second.ca.equals(first.ca), "live CA kept despite unreadable .renew-*");
+
+      // Explicit renewTls also succeeds.
+      const info = auth.renewTls(cfg);
+      assert.equal(info.exists, true);
+    } finally {
+      try { chmodSync(oddStage, 0o700); } catch {}
+      if (prev === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prev;
+      rmSync(subHome, { recursive: true, force: true });
+    }
+  });
+});
