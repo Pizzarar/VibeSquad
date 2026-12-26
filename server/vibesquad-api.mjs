@@ -2871,13 +2871,14 @@ async function handleTryBuilds(req, res, caller, rootDir, opts) {
   const read = req.method === "GET";
   if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   try {
-    const body = read ? { project: new URL(req.url, "http://x").searchParams.get("project") } : await readCleanBody(req);
+    const params = read ? new URL(req.url, "http://x").searchParams : null;
+    const body = read ? { project: params.get("project"), q: params.get("q") } : await readCleanBody(req);
     const project = typeof body.project === "string" ? body.project.toLowerCase() : null;
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "Invalid project slug" });
     const repoRoot = opts.repoRoot ?? laneWorkingDir(project, project, rootDir);
     if (!repoRoot) return sendJson(res, 404, { ok: false, error: "This project has no folder on this computer." });
     const scope = { project, repoRoot, home: opts.homeDir };
-    if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions(scope) });
+    if (read) return sendJson(res, 200, { ok: true, options: await listTryOptions({ ...scope, query: typeof body.q === "string" ? body.q : "" }) });
     if (typeof body.stillOff === "string") return sendJson(res, 200, { ok: true, reopened: await reopenCardHits(project, body.stillOff, { home: opts.homeDir }) });
     if (body.stop === true) {
       const stopped = await stopTryBuild({ ...scope, ref: body.ref, ...opts.tryPreview });

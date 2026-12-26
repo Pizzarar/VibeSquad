@@ -337,8 +337,11 @@ export async function reopenTryMark(projectId: string, mark: TryMark, build: Try
   return { told };
 }
 
-export async function fetchTryOptions(projectId: string, signal: AbortSignal, request = fetch): Promise<TryOption[]> {
-  const response = await request(`/__vibesquad/try-builds?${new URLSearchParams({ project: projectId.toLowerCase() })}`, { signal, cache: "no-store" });
+export async function fetchTryOptions(projectId: string, signal: AbortSignal, request = fetch, query = ""): Promise<TryOption[]> {
+  const params = new URLSearchParams({ project: projectId.toLowerCase() });
+  const trimmed = query.trim();
+  if (trimmed) params.set("q", trimmed.slice(0, 120));
+  const response = await request(`/__vibesquad/try-builds?${params}`, { signal, cache: "no-store" });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true) throw new Error("Could not load what is ready to try.");
   return Array.isArray(result.options) ? result.options : [];

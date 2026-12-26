@@ -344,32 +344,47 @@ function MarkDrawing({ mark, size, ring }: { mark: { shape: TryShape; from: TryP
 }
 
 /** Everything the owner could try, started or not. */
-function TryPicker({ options, currentId, starting, stopping, error, onOpen, onStart, onStop }: {
+function TryPicker({ options, currentId, starting, stopping, error, search, onSearch, onOpen, onStart, onStop }: {
   options: TryOption[]; currentId?: string; starting: string | null; stopping: string | null; error: string | null;
+  search: string; onSearch: (value: string) => void;
   onOpen: (option: TryOption) => void; onStart: (option: TryOption) => void; onStop: (option: TryOption) => void;
 }) {
   return <section className="try-mock-picks" aria-label="Pick something to try">
     <h3 className="mock-px">Pick something to try</h3>
     <p>Each one opens as its own copy. What you use every day keeps running.</p>
+    <div className="try-mock-search">
+      <input type="search" value={search} maxLength={120} aria-label="Search branches" placeholder="Search branches…"
+        onChange={event => onSearch(event.target.value)} />
+      {search && <button type="button" className="mock-t" onClick={() => onSearch("")}>Clear</button>}
+    </div>
     {error && <p role="alert">{error}</p>}
-    <ul>{options.map(option => {
-      const busy = option.state === "building" || starting === option.ref;
-      const open = option.state === "running";
-      const isStopping = stopping === option.ref;
-      const label = option.landed ? "everything finished so far" : option.title;
-      return <li key={option.ref}>
-        <div>
-          <b>{option.landed ? "Everything finished so far" : option.title}</b>
-          <span role={busy ? "status" : undefined}>{busy ? "Building now. This can take a few minutes" : option.state === "failed" ? option.error
-            : `${option.landed ? `Newest: ${option.title}, ` : "Changed "}${agoText(option.updatedAt)}`}</span>
-        </div>
-        {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}
-          onClick={() => onStop(option)}>{isStopping ? "Stopping…" : "Stop"}</button>}
-        {open && option.versionId === currentId ? <span>Open now</span>
-          : <button type="button" className={open ? "mock-b1" : "mock-b2"} disabled={busy || isStopping} aria-label={`${open ? "Open" : "Try"} ${label}`}
-            onClick={() => (open ? onOpen : onStart)(option)}>{busy ? "Building…" : open ? "Open" : option.state === "failed" ? "Try again" : "Build and try"}</button>}
-      </li>;
-    })}</ul>
+    {options.length === 0 ? (
+      <p className="try-mock-quiet" role="status">{search.trim() ? `No branches match “${search.trim()}”.` : "No branches to try yet."}</p>
+    ) : (
+      <ul>{options.map(option => {
+        const busy = option.state === "building" || starting === option.ref;
+        const open = option.state === "running";
+        const isStopping = stopping === option.ref;
+        const label = option.landed ? "everything finished so far" : option.title;
+        return <li key={option.ref}>
+          <div>
+            <b>
+              {option.landed ? "Everything finished so far" : option.title}
+              {open && <span className="try-mock-pill" data-state="running">Ready to play</span>}
+              {busy && <span className="try-mock-pill" data-state="building">Building</span>}
+              {option.state === "failed" && <span className="try-mock-pill" data-state="failed">Failed</span>}
+            </b>
+            <span role={busy ? "status" : undefined}>{busy ? "Building… usually about 30 seconds" : option.state === "failed" ? option.error
+              : `${option.landed ? `Newest: ${option.title}, ` : ""}${option.ref} · ${agoText(option.updatedAt)}`}</span>
+          </div>
+          {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}
+            onClick={() => onStop(option)}>{isStopping ? "Stopping…" : "Stop"}</button>}
+          {open && option.versionId === currentId ? <span>Open now</span>
+            : <button type="button" className={open ? "mock-b1" : "mock-b2"} disabled={busy || isStopping} aria-label={`${open ? "Open" : "Try"} ${label}`}
+              onClick={() => (open ? onOpen : onStart)(option)}>{busy ? "Building…" : open ? "Open" : option.state === "failed" ? "Try again" : "Build and try"}</button>}
+        </li>;
+      })}</ul>
+    )}
   </section>;
 }
 
@@ -476,6 +491,7 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
   const refresh = useCallback(() => setRevision(value => value + 1), []);
   const [options, setOptions] = useState<TryOption[]>([]);
   const [optionsRevision, setOptionsRevision] = useState(0);
+  const [branchSearch, setBranchSearch] = useState("");
   const [starting, setStarting] = useState<string | null>(null);
   const [stopping, setStopping] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
@@ -507,13 +523,14 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
 
   useEffect(() => {
     const controller = new AbortController();
-    const load = () => fetchTryOptions(projectId, controller.signal).then(next => {
+    const load = () => fetchTryOptions(projectId, controller.signal, undefined, branchSearch).then(next => {
       if (!controller.signal.aborted) setOptions(next);
     }).catch(() => { /* The builds already listed still work, and the next check may succeed. */ });
-    void load();
+    const debounce = branchSearch.trim() ? setTimeout(load, 150) : null;
+    if (!debounce) void load();
     const timer = setInterval(() => { if (!document.hidden) void load(); }, building ? BUILDING_POLL_MS : OPTIONS_POLL_MS);
-    return () => { clearInterval(timer); controller.abort(); };
-  }, [projectId, building, optionsRevision]);
+    return () => { if (debounce) clearTimeout(debounce); clearInterval(timer); controller.abort(); };
+  }, [projectId, building, optionsRevision, branchSearch]);
   useEffect(() => {
     if (wasBuilding.current && !building) refresh();
     wasBuilding.current = building;
@@ -576,19 +593,19 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
           : options.length ? "Nothing is open yet." : "There is nothing to open here yet."}</span>
         {!loading && <button type="button" className="mock-b2" disabled={checking} onClick={refresh}>{error ? "Retry" : "Refresh"}</button>}
       </header>
-      {!loading && (options.length ? <TryPicker {...{ options, starting, stopping }} error={startError} onOpen={refresh} onStart={option => void start(option)} onStop={option => void stop(option)} />
+      {!loading && ((options.length > 0 || branchSearch.trim().length > 0) ? <TryPicker {...{ options, starting, stopping }} search={branchSearch} onSearch={setBranchSearch} error={startError} onOpen={refresh} onStart={option => void start(option)} onStop={option => void stop(option)} />
         : <TryNothingYet changes={changes} unavailable={error} />)}
     </section>;
   }
-  return <TryMockStage {...{ projectId, reportHits, changes, marks, marksError, error, refresh, options, starting, stopping, startError }} onStart={start} onStop={stop} builds={builds ?? [build]}
+  return <TryMockStage {...{ projectId, reportHits, changes, marks, marksError, error, refresh, options, starting, stopping, startError }} branchSearch={branchSearch} onBranchSearch={setBranchSearch} onStart={start} onStop={stop} builds={builds ?? [build]}
     build={builds?.find(item => item.versionId === build.versionId) ?? build}
     newBuild={builds?.[0] && builds[0].versionId !== seenNewest && builds[0].versionId !== build.versionId ? builds[0] : null}
     onLater={() => setSeenNewest(builds?.[0]?.versionId ?? null)}
     onSwitch={next => { setBuild(next); setSeenNewest(builds?.[0]?.versionId ?? null); }} />;
 }
 
-function TryMockStage({ projectId, reportHits, build, builds, changes, marks, marksError, error, newBuild, refresh, options, starting, stopping, startError, onStart, onStop, onLater, onSwitch }: {
-  options: TryOption[]; starting: string | null; stopping: string | null; startError: string | null; onStart: (option: TryOption) => Promise<void>; onStop: (option: TryOption) => Promise<void>;
+function TryMockStage({ projectId, reportHits, build, builds, changes, marks, marksError, error, newBuild, refresh, options, starting, stopping, startError, branchSearch, onBranchSearch, onStart, onStop, onLater, onSwitch }: {
+  options: TryOption[]; starting: string | null; stopping: string | null; startError: string | null; branchSearch: string; onBranchSearch: (value: string) => void; onStart: (option: TryOption) => Promise<void>; onStop: (option: TryOption) => Promise<void>;
   projectId: string; reportHits: boolean; build: TryBuildEntry; builds: TryBuildEntry[]; changes: ReturnProject["changes"];
   marks: TryMark[] | null; marksError: boolean; error: boolean; newBuild: TryBuildEntry | null;
   refresh: () => void; onLater: () => void; onSwitch: (build: TryBuildEntry) => void;
@@ -878,7 +895,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         {index < 0 && <option value={build.versionId}>{build.label}</option>}
         {builds.map(item => <option key={item.versionId} value={item.versionId}>{item.label}</option>)}
       </select>
-      {options.length > 0 && <button type="button" className="mock-t" aria-expanded={picking} disabled={locked} title={lockTitle}
+      {(options.length > 0 || branchSearch.trim().length > 0) && <button type="button" className="mock-t" aria-expanded={picking} disabled={locked} title={lockTitle}
         onClick={() => { setTool("play"); setPicking(value => !value); }}>More to try</button>}
       <button type="button" className="mock-t" disabled={locked || rebuilding} title={rebuilding ? "Wait for the newer build" : lockTitle} onClick={() => restart()}>Restart</button>
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
@@ -913,7 +930,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             </>}
           </div>}
           {!loads && <p className="try-mock-elsewhere" role="status">{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>}
-          {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} onStart={item => void onStart(item)} onStop={item => void onStop(item)}
+          {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} search={branchSearch} onSearch={onBranchSearch} onStart={item => void onStart(item)} onStop={item => void onStop(item)}
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>

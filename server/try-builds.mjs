@@ -6,6 +6,8 @@ import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
 
 const SHOWN = 12;
+const SEARCH_SHOWN = 50;
+const MAX_QUERY = 120;
 const MAX_BUILDING = 2;
 /** `${project}:${ref}` -> { state: "building" | "failed", error?, startedAt?, cancelled?, controller? }. A restart forgets it; the started builds themselves stay. */
 const jobs = new Map();
@@ -56,7 +58,9 @@ async function opensInBrowser(project, repoRoot, ref) {
 }
 
 /** Everything finished so far comes first, then work already started here, then unfinished work, newest first. */
-export async function listTryOptions({ project, repoRoot, home }) {
+export async function listTryOptions({ project, repoRoot, home, query = "" }) {
+  const needle = typeof query === "string" ? query.trim().slice(0, MAX_QUERY).toLowerCase() : "";
+  const matches = item => !needle || item.ref.toLowerCase().includes(needle) || item.title.toLowerCase().includes(needle);
   const rows = async args => (await git(repoRoot, ["for-each-ref", "--sort=-committerdate", ROW, ...args])).split("\n").filter(Boolean).map(line => {
     const [ref, sha, updatedAt, ...subject] = line.split("\t");
     return { ref, sha, updatedAt, title: plainSubject(subject.join(" ")) ?? spoken(ref) };
@@ -68,17 +72,18 @@ export async function listTryOptions({ project, repoRoot, home }) {
   const unfinished = web ? await rows([`--no-merged=${base.ref}`, "refs/heads"]) : [];
   const newest = new Map();
   // Several branches often hold the same work. Show the newest of them, and any already started.
+  // Filter with literal substring matching BEFORE slicing so search reaches past the newest 12 without passing user input to git.
   const open = unfinished.filter(item => {
     if (isMainline(item.ref)) return false;
     const repeat = newest.has(item.sha) || newest.has(item.title);
     newest.set(item.sha).set(item.title);
-    return !repeat || previews.has(item.ref);
-  }).slice(0, SHOWN);
-  const landed = web ? [{ ...base, landed: true }] : [];
+    return (!repeat || previews.has(item.ref)) && matches(item);
+  }).slice(0, needle ? SEARCH_SHOWN : SHOWN);
+  const landed = web && matches(base) ? [{ ...base, landed: true }] : [];
   const seen = new Set([...open, ...landed].map(item => item.ref));
   // An older copy of the main branch is worth a row only while it is running.
   const started = [...previews.keys()].filter(ref => !seen.has(ref) && (!isMainline(ref) || previews.get(ref).running));
-  const older = started.length ? await rows(started.flatMap(ref => [`refs/heads/${ref}`, `refs/remotes/${ref}`])) : [];
+  const older = (started.length ? await rows(started.flatMap(ref => [`refs/heads/${ref}`, `refs/remotes/${ref}`])) : []).filter(matches);
   const items = [...landed, ...older, ...open];
   // Counted off the server's own thread: the page asks again every few seconds.
   const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, sha }) =>

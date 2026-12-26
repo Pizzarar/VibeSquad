@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
+  buildKeepRef, defaultMarkText, fetchTryFrameUrl, fetchTryMarks, fetchTryOptions, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
   reopenTryMark, resolveTryFrameUrl, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, tryMarkStatus, fixesText, opensHere, placeHref, plainLanding, previousBuild, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
@@ -202,6 +202,19 @@ test("fetchTryFrameUrl mints a try-frame URL and returns null on refusal or non-
   assert.equal(okUrl, "/__vibesquad/try-frame/tok123/");
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => new Response(null, { status: 404 })), null);
   assert.equal(await fetchTryFrameUrl("Studio", "pv_aaaaaa", signal, async () => Response.json({ ok: true, url: "https://evil.example/" })), null);
+});
+
+test("fetchTryOptions forwards query parameter q only when non-empty", async () => {
+  const { signal } = new AbortController();
+  const urls = [];
+  const fake = async url => {
+    urls.push(String(url));
+    return Response.json({ ok: true, options: [] });
+  };
+  await fetchTryOptions("Studio", signal, fake, "  ");
+  await fetchTryOptions("Studio", signal, fake, " lantern ");
+  assert.equal(urls[0], "/__vibesquad/try-builds?project=studio");
+  assert.equal(urls[1], "/__vibesquad/try-builds?project=studio&q=lantern");
 });
 
 test("stopTryOption posts stop: true and surfaces plain errors", async () => {

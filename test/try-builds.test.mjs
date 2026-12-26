@@ -333,3 +333,63 @@ test("stopTryBuild cancels an in-progress build (killing only its owned process 
   assert.equal(listPreviews(project, { home }).length, 0, "running record removed");
   assert.equal(existsSync(pinFilePath), true, "pin file preserved after stop");
 });
+
+test("listTryOptions search reaches past the newest 12 using literal substring matching only", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-search-")), repoRoot = join(base, "repo"), root = join(base, "scratch"), home = join(base, "home"), project = "search-demo";
+  for (const dir of [repoRoot, root, home]) mkdirSync(dir);
+  t.after(async () => {
+    for (const preview of listPreviews(project, { home })) await stopPreview({ project, ref: preview.ref, repoRoot, root, home }).catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  });
+  let day = 1;
+  const commit = message => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message],
+    { cwd: repoRoot, env: { ...process.env, GIT_COMMITTER_DATE: `2026-01-${String(day++).padStart(2, "0")}T00:00:00Z` } });
+  git(repoRoot, "init", "-q", "-b", "master");
+  writeFileSync(join(repoRoot, "vite.config.ts"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.ts");
+  commit("feat: base app");
+
+  for (let i = 1; i <= 15; i++) {
+    git(repoRoot, "checkout", "-q", "-b", i === 1 ? "ancient-lantern-fix" : `recent-branch-${String(i).padStart(2, "0")}`, "master");
+    commit(i === 1 ? "fix: lantern glow in cave" : `feat: recent change ${i}`);
+  }
+  const scope = { project, repoRoot, home };
+  const defaultList = await listTryOptions(scope);
+  assert.equal(defaultList.length, 13, "master + 12 newest branches by default");
+  assert.equal(defaultList.some(item => item.ref === "ancient-lantern-fix"), false, "oldest branch hidden without search");
+
+  // Search by ref and by title reaches past the 12 cap.
+  const byRef = await listTryOptions({ ...scope, query: "lantern" });
+  assert.deepEqual(byRef.map(item => item.ref), ["ancient-lantern-fix"]);
+  assert.ok(Number.isFinite(Date.parse(byRef[0].updatedAt)), "updatedAt age present");
+  assert.equal(byRef[0].state, "ready");
+
+  const byTitle = await listTryOptions({ ...scope, query: "GLOW IN CAVE" });
+  assert.deepEqual(byTitle.map(item => item.ref), ["ancient-lantern-fix"]);
+
+  // Literal substring only: regex metacharacters and git-flag-like strings must match nothing literally, never error.
+  assert.deepEqual(await listTryOptions({ ...scope, query: "--all" }), []);
+  assert.deepEqual(await listTryOptions({ ...scope, query: ".*" }), []);
+  assert.deepEqual(await listTryOptions({ ...scope, query: "recent-branch-[0-9]" }), []);
+
+  // Build one and verify state=running shows up in search results.
+  await (await startTryBuild({ ...scope, root, ref: "ancient-lantern-fix", build })).done;
+  const builtSearch = await listTryOptions({ ...scope, query: "ancient-lantern" });
+  assert.equal(builtSearch[0].state, "running");
+  assert.ok(builtSearch[0].versionId);
+
+  // Verify HTTP ?q= parameter forwards literal query.
+  writeFileSync(resolveTeamsFilePath(base), JSON.stringify({ teams: [{ id: project, name: "Search Demo", paths: [repoRoot], lanes: [] }] }));
+  const mw = createVibesquadMiddleware(base, { homeDir: home, repoRoot, tryPreview: { root } });
+  const srv = createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const token = ensureLocalToken();
+  const resp = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/try-builds?project=${project}&q=lantern`, {
+    headers: { [LOCAL_TOKEN_HEADER]: token },
+  });
+  assert.equal(resp.status, 200);
+  const json = await resp.json();
+  assert.deepEqual(json.options.map(item => item.ref), ["ancient-lantern-fix"]);
+});

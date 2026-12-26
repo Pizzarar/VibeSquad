@@ -446,6 +446,51 @@ html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty)
 }
 html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li > div { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
 html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li button { flex: none; }
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-search input {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 420px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--well);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-search input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-pill {
+  display: inline-block;
+  margin-inline-start: 8px;
+  padding: 1px 6px;
+  background: var(--panel-hi);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-pill[data-state="running"] {
+  background: var(--emerald);
+  color: #07040f;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-pill[data-state="building"] {
+  background: var(--amber);
+  color: #07040f;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-pill[data-state="failed"] {
+  background: var(--hot-pink);
+  color: #07040f;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-elsewhere {
   position: absolute;
   inset: 0;
