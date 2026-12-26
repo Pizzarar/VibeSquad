@@ -4596,14 +4596,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const providerSwapped = !!want.provider && want.provider !== callerPm.provider;
           // A swapped provider can't keep the caller's model/mode/thinking: they belong to the old one.
+          // An untrusted Lead spawn can't keep caller overrides either, even when the profile leaves a field blank.
+          const dropCallerFields = providerSwapped || untrustedLeadSpawn;
           if (want.provider) next.provider = want.provider;
-          const model = want.model || (providerSwapped ? "" : callerPm.model);
+          const model = want.model || (dropCallerFields ? "" : callerPm.model);
           if (model) next.model = model;
           else delete next.model;
           if (matchedProfile.modeId) next.modeId = matchedProfile.modeId;
-          else if (providerSwapped) delete next.modeId;
+          else if (dropCallerFields) delete next.modeId;
           if (matchedProfile.thinkingOptionId) next.thinkingOptionId = matchedProfile.thinkingOptionId;
-          else if (providerSwapped) delete next.thinkingOptionId;
+          else if (dropCallerFields) delete next.thinkingOptionId;
           if (matchedProfile.featureValues && Object.keys(matchedProfile.featureValues).length > 0) {
             next.featureValues = { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
           }

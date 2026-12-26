@@ -3,12 +3,13 @@ import { createServer, get } from "node:http";
 import { guardHandler, installUncaughtGuard } from "./safe-handler.mjs";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createTcpServer } from "node:net";
-import { createReadStream, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { openUrlPosix } from "./open-url.mjs";
 import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
 import { sharedSchedules, vsHome } from "./schedules.mjs";
+import { SERVER_DISCOVERY_FILE } from "./local-token.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
@@ -708,6 +709,18 @@ if (isMain) {
     }
     console.log(`VibeSquad serving ${distDir} on ${url}`);
     logServerStart({ rootDir });
+    if (serverLock?.stillOwned()) {
+      const boundPort = Number(server.address()?.port ?? port);
+      const discFile = join(vsHome(), SERVER_DISCOVERY_FILE);
+      const discBody = { port: boundPort, pid: process.pid, bootId: serverLock.bootId, startedAt: new Date().toISOString() };
+      try { writeFileSync(discFile, JSON.stringify(discBody) + "\n", { mode: 0o600 }); } catch {}
+      server.once("close", () => {
+        try {
+          const cur = JSON.parse(readFileSync(discFile, "utf8"));
+          if (cur?.pid === process.pid && cur?.bootId === serverLock.bootId) rmSync(discFile, { force: true });
+        } catch {}
+      });
+    }
     // idea-116: clear server-restart debt for whatever commit this process loaded, so a manual/desktop-respawn restart
     // (which never writes a vs-restart record) isn't reported as "pending" on the next sync.
     try {

@@ -793,3 +793,11 @@ test("Solid205 L3: a waiver card cannot request a grant in a different lane of t
   assert.match(err.error, /lane/i);
   assert.equal(waiverGrantCalls, before);
 });
+
+test("Solid280 L4: waiver card raised from another lane (including hub) tells caller the lane's own lead must raise it", async () => {
+  const args = { team, lane, branch: "desk-branch", reason: "Capped" };
+  await assert.rejects(
+    prepareOwnerAction({ id: "ny-wrong-lane", squad: team, lane: "vibesquad", action: { verb: "review-waiver", args } }, { caller: { kind: "owner" } }),
+    (err) => err.status === 400 && /proposing lane/i.test(err.message) && /own lead/i.test(err.message),
+  );
+});

@@ -8,12 +8,13 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // a claim until then. Calls to the VS server carry x-vs-agent-id + x-vs-agent-token and never the owner's local token.
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
+import { homedir } from "node:os";
 import path from "node:path";
 import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
 import { underTestRunner } from "../test-guard.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
-import { fetchWithLocalToken, localTokenPath, readLocalToken } from "../local-token.mjs";
+import { SERVER_DISCOVERY_FILE, fetchWithLocalToken, localTokenPath, readLocalToken, readServerPort } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
@@ -200,7 +201,11 @@ async function requestAsCaller(ctx, route, { method, body, timeoutMs }) {
       });
   } catch (e) {
     if (e?.proofFailed) throw e;
-    throw Object.assign(new Error(`VS server unreachable: ${e?.message ?? e}`), { unreachable: true });
+    throw Object.assign(new Error(`VS server unreachable: ${e?.message ?? e}`), {
+      unreachable: true,
+      ...(e?.timedOut ? { timedOut: true } : {}),
+      ...(e?.mayHaveBeenSent ? { mayHaveBeenSent: true } : {}),
+    });
   }
 }
 
@@ -324,19 +329,45 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       async spawnViaServer(body) {
         const testRun = underTestRunner();
         const portVar = String((testRun && ctx?.env === process.env ? "" : ctx?.env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
+        const homeVar = String((testRun && ctx?.env === process.env ? "" : ctx?.env?.VIBESQUAD_HOME) || (testRun ? "" : process.env.VIBESQUAD_HOME) || "").trim();
+        const defaultHome = path.resolve(path.join(homedir(), ".vibesquad"));
+        const isCustomHome = Boolean(homeVar) && path.resolve(homeVar) !== defaultHome;
         const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
-        const port = portVar ? (portOk ? Number(portVar) : NaN) : 4180;
-        const url = `http://127.0.0.1:${portVar ? (portOk ? port : "(invalid port)") : 4180}${VS_SERVER_SPAWN_ROUTE}`;
+        let resolvedPort = portVar ? (portOk ? Number(portVar) : NaN) : null;
+        if (!portVar && !testRun && isCustomHome) {
+          resolvedPort = readServerPort(homeVar);
+        }
+        const displayPort = portVar
+          ? (portOk ? resolvedPort : "(invalid port)")
+          : (resolvedPort ?? (isCustomHome ? "(unknown port)" : 4180));
+        const url = `http://127.0.0.1:${displayPort}${VS_SERVER_SPAWN_ROUTE}`;
         const down = (why) => Object.assign(
           new Error(`VS server unreachable at ${url} (${why}): owner-shell spawns run through the VibeSquad server so they see its in-memory review waivers; nothing was spawned. Start or restart VibeSquad, then retry.`),
           { code: "VS_SERVER_DOWN", status: 503, unreachable: true },
         );
         if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
         if (portVar && !portOk) throw down(`VIBESQUAD_PORT ${JSON.stringify(portVar.slice(0, 32))} is not a port number (1-65535)`);
+        if (!resolvedPort && isCustomHome) {
+          throw down(`VIBESQUAD_HOME is set (${homeVar}) without VIBESQUAD_PORT and no live ${SERVER_DISCOVERY_FILE} port was found for that home; refusing to fall back to 127.0.0.1:4180`);
+        }
+        const port = resolvedPort ?? 4180;
         let json;
         try {
           json = await postToVsServer({ ...ctx, env: { ...ctx.env, VIBESQUAD_PORT: String(port) } }, VS_SERVER_SPAWN_ROUTE, body, { timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS });
         } catch (e) {
+          if (e?.timedOut) {
+            throw Object.assign(
+              new Error(`VS server did not answer the spawn in ${Math.round(VS_SERVER_SPAWN_TIMEOUT_MS / 1000)}s (${url}): the spawn may still land; check vs who before retrying.`),
+              { code: "VS_SERVER_TIMEOUT", status: 504 },
+            );
+          }
+          if (e?.mayHaveBeenSent) {
+            const detail = String(e?.message ?? e).replace(/^VS server unreachable:\s*/i, "");
+            throw Object.assign(
+              new Error(`VS server reply was lost after sending the spawn (${url}: ${detail}): the spawn may still land; check vs who before retrying.`),
+              { code: "VS_SERVER_REPLY_LOST", status: 502 },
+            );
+          }
           if (e?.unreachable) throw down(e.message);
           throw e;
         }

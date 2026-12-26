@@ -75,7 +75,7 @@ import { writerReviewAdmission } from "./review-eligibility.mjs";
 import { formatReviewWaits, REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, pairReviewVerdict, reservedPeerCountsAsUnavailable, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
 import { pairReviewWriters, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
-import { isForeignModel, stripProviderModelPrefix } from "./route-override.mjs";
+import { hasForeignModelPrefix, isForeignModel, markRouteOverridePrefixStripped, stripRouteOverrideOnce } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
 export {
   ALLOW_MAIN_CHECKOUT_ENV,
@@ -352,8 +352,29 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   }
   const found = roleNameHit(hint, table, { override });
   const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, advertisedModels, callerModel: override ? undefined : callerModel, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
-  const strippedOv = stripProviderModelPrefix(override?.provider, override?.model);
+  const strippedOv = stripRouteOverrideOnce(override);
   const ovModelRaw = strippedOv.model;
+  if (hasForeignModelPrefix(strippedOv)) {
+    const badProv = strippedOv.provider;
+    const exclusions = { [badProv]: "model-unavailable" };
+    return {
+      profile: null,
+      route: {
+        provider: undefined, model: undefined, effort: undefined, modeId: undefined,
+        tier: found.role.tier, reason: "model-unavailable", reasons: ["model-unavailable"],
+        spill: { source: badProv, exclusions },
+        capped: false, softFailover: false, softReason: null, interruptible: false,
+        stakes: normalizeStakes(stakes), role: found.key, legacy: found.legacy?.name ?? null, alias: found.legacy?.alias ?? null,
+        hop: null, walk: [], skipped: [], disabledOverride: false,
+      },
+      explicitCapped: false,
+      override: { provider: badProv, model: ovModelRaw, hopped: false, modelDropped: true, refused: true, reason: "model-unavailable" },
+      refusal: Object.assign(
+        new Error(`refused ${hint} spawn: model "${ovModelRaw}" is not served by provider "${badProv}" (foreign provider/model prefix)`),
+        { spawnRefused: true, code: "MODEL_UNAVAILABLE" },
+      ),
+    };
+  }
   const pinCovered = (model) => reviewPinCovers(authorizedReviewPins, model);
   const tierAPin = isReviewRole(found.key) &&
     [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes) && !pinCovered(model));
@@ -371,8 +392,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const ovModelFam = routeProviderFamily(ovModel);
   /** @type {{provider?: string, model?: string} | null} */
   let explicit = null;
-  if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
-  else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
+  if (ovProvider) explicit = markRouteOverridePrefixStripped({ provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) });
+  else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = markRouteOverridePrefixStripped({ model: ovModel });
   // A writer-filtered default chain is still automatic. An arm preference
   // or a user order is authoritative even if filtering makes it look default.
   const routeOptions = { roles: table, originalProviders: preferHit ? undefined : order0 };

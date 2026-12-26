@@ -53,16 +53,36 @@ export function routeOverrideLabel({ provider, model } = {}) {
   return [p && !/\s/.test(p) ? `provider=${p}` : "", m && !/\s/.test(m) ? `model=${m}` : ""].filter(Boolean).join(" ");
 }
 
+const PREFIX_STRIPPED = Symbol("vs.routePrefixStripped");
+const FOREIGN_PREFIX = Symbol("vs.routeForeignPrefix");
+
+/** Mark a `{ provider, model }` object as already prefix-stripped so downstream route helpers skip re-stripping. */
+export function markRouteOverridePrefixStripped(pair) {
+  if (pair && typeof pair === "object") {
+    Object.defineProperty(pair, PREFIX_STRIPPED, { value: true, configurable: true });
+  }
+  return pair;
+}
+
+/** True when a model-only override promoted a provider head whose model is foreign to that provider (e.g. agy/gpt-6.2-sol). */
+export function hasForeignModelPrefix(pair) {
+  return Boolean(pair && typeof pair === "object" && pair[FOREIGN_PREFIX] === true);
+}
+
 /**
  * Strip a redundant leading provider prefix from a non-vendor model id
  * (e.g. "claude/claude-sonnet-5-5" -> { provider: "claude", model: "claude-sonnet-5-5" }),
  * while preserving vendor-prefixed ids (e.g. "opencode-go/kimi-k3.1-pro", "deepseek/...").
  */
 export function stripProviderModelPrefix(provider, model) {
-  let prov = String(provider ?? "").trim();
+  const origProv = String(provider ?? "").trim();
+  let prov = origProv;
   let mod = String(model ?? "").trim();
   const targetProv = providerOfAlias(prov);
-  if (targetProv && PROVIDERS[targetProv]?.vendorModelIds) return { provider: prov, model: mod };
+  if (targetProv && PROVIDERS[targetProv]?.vendorModelIds) {
+    return markRouteOverridePrefixStripped({ provider: prov, model: mod });
+  }
+  let promoted = false;
   while (mod) {
     const slash = mod.indexOf("/");
     if (slash <= 0) break;
@@ -71,10 +91,24 @@ export function stripProviderModelPrefix(provider, model) {
     if (!rest) break;
     const headProv = providerOfAlias(head);
     if (!headProv || PROVIDERS[headProv]?.vendorModelIds) break;
-    if (!prov) prov = headProv;
+    if (!prov) {
+      prov = headProv;
+      promoted = true;
+    }
     mod = rest;
   }
-  return { provider: prov, model: mod };
+  const out = markRouteOverridePrefixStripped({ provider: prov, model: mod });
+  if (promoted && isForeignModel(prov, mod)) {
+    Object.defineProperty(out, FOREIGN_PREFIX, { value: true, configurable: true });
+  }
+  return out;
+}
+
+/** Strip a `{ provider, model }` pair at most once across parseRouteOverride -> roleSpawnProfile -> resolveRouteAt. */
+export function stripRouteOverrideOnce(pair) {
+  if (!pair || typeof pair !== "object") return { provider: "", model: "" };
+  if (pair[PREFIX_STRIPPED]) return pair;
+  return stripProviderModelPrefix(pair.provider, pair.model);
 }
 
 /** ROUTE_OVERRIDE_LABEL value -> `{provider, model}` (blank parts ""), or null when it names neither. */
@@ -85,7 +119,7 @@ export function parseRouteOverride(raw) {
     if (m) out[m[1]] = m[2];
   }
   if (!out.provider && !out.model) return null;
-  return out.model ? stripProviderModelPrefix(out.provider, out.model) : out;
+  return out.model ? stripProviderModelPrefix(out.provider, out.model) : markRouteOverridePrefixStripped(out);
 }
 
 export const OVERRIDE_REASON = "vs.override-reason";

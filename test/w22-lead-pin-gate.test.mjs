@@ -328,3 +328,75 @@ test("L3: title-only and unknown-profile Lead requests do not pass untrusted con
   assert.equal(trusted.config.model, "claude-sonnet-5-5");
   assert.equal(trusted.config.thinkingOptionId, "low");
 });
+
+test("Solid273 L1: model-only agy/<gpt> override is refused clearly instead of silently landing on Gemini", async (t) => {
+  const ov = parseRouteOverride("model=agy/gpt-6.2-sol");
+  const rp = roleSpawnProfile("Implement", { override: ov });
+  assert.ok(rp.refusal, "roleSpawnProfile must refuse model=agy/gpt-6.2-sol instead of dropping to Gemini");
+  assert.equal(rp.refusal.code, "MODEL_UNAVAILABLE");
+  assert.match(rp.refusal.message, /gpt-6\.2-sol.*antigravity-cli|not served by provider/i);
+
+  const rpRev = roleSpawnProfile("Review", { override: ov });
+  assert.ok(rpRev.refusal, "Review must also refuse model=agy/gpt-6.2-sol");
+  assert.equal(rpRev.refusal.code, "MODEL_UNAVAILABLE");
+
+  const direct = resolveRoute({ role: "Implement", explicit: { model: "agy/gpt-6.2-sol" } });
+  assert.equal(direct.reason, "model-unavailable");
+  assert.equal(direct.provider, undefined);
+
+  // Explicit provider=agy + model=gpt-6.2-sol keeps existing model-dropped=family behavior.
+  const explicitForeign = roleSpawnProfile("Implement", { override: { provider: "agy", model: "gpt-6.2-sol" } });
+  assert.equal(explicitForeign.refusal, undefined);
+  assert.equal(explicitForeign.override?.modelDropped, true);
+  assert.equal(explicitForeign.profile?.provider, "antigravity-cli");
+
+  // Full hook refuses model=agy/gpt-6.2-sol for an Implement worker.
+  const { vsHome } = withHookEnv(t);
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const h = makeHookHarness({ dispatchSlots, reviewCaller: overlordCaller });
+  t.after(() => h.stop?.());
+  await assert.rejects(
+    () => h.spawn(
+      { title: "Hub1 · worker" },
+      { labels: { role: "worker", team: "vibesquad", lane: "vibesquad", profile: "Implement", [ROUTE_OVERRIDE_LABEL]: "model=agy/gpt-6.2-sol" } },
+    ),
+    (err) => err?.code === "MODEL_UNAVAILABLE" && /gpt-6\.2-sol/i.test(err.message),
+  );
+});
+
+test("Solid273 L2: custom Lead profile with empty model/effort/mode never keeps untrusted caller overrides", async (t) => {
+  const { vsHome, profilesPath } = withHookEnv(t);
+  const customLead = {
+    name: "Custom Lead",
+    role: "lead",
+    provider: "claude",
+    model: "",
+    thinkingOptionId: "",
+    modeId: "",
+  };
+  fs.writeFileSync(profilesPath, JSON.stringify({ profiles: [...DEFAULT_PACK_PROFILES, customLead] }));
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const hBuddy = makeHookHarness({ dispatchSlots, reviewCaller: buddyCaller });
+  const hLead = makeHookHarness({ dispatchSlots, reviewCaller: plainLeadCaller });
+  t.after(() => { hBuddy.stop?.(); hLead.stop?.(); });
+
+  const leadLabels = { role: "lead", team: "vibesquad", lane: "vibesquad", profile: "Custom Lead" };
+  for (const [callerName, h] of [["buddy", hBuddy], ["plain-lead", hLead]]) {
+    const out = await h.spawn(
+      { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "low", modeId: "plan" },
+      { labels: leadLabels },
+    );
+    assert.equal(out.config.provider, "claude", `${callerName} provider`);
+    assert.equal(out.config.model, undefined, `${callerName} must not keep caller model on empty profile model`);
+    assert.equal(out.config.thinkingOptionId, undefined, `${callerName} must not keep caller effort on empty profile effort`);
+    assert.equal(out.config.modeId, undefined, `${callerName} must not keep caller mode on empty profile mode`);
+  }
+});
+
+test("Solid273 L3: parsed route override is marked stripped so downstream helpers do not strip again", async () => {
+  const { stripRouteOverrideOnce } = await import("../server/route-override.mjs");
+  const parsed = parseRouteOverride("model=claude/claude-sonnet-5-5");
+  assert.equal(stripRouteOverrideOnce(parsed), parsed, "already-parsed override must be reused without re-stripping");
+  const vendor = parseRouteOverride("model=opencode-go/kimi-k3.1-pro");
+  assert.equal(stripRouteOverrideOnce(vendor), vendor, "vendor-prefixed parsed override must also be marked stripped");
+});
