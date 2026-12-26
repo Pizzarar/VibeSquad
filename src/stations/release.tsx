@@ -7,7 +7,7 @@ import { prefillOverlordChat } from "../prefillOverlordChat";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "../shellV2BugsHits";
 import { fetchLog } from "../TeamFeed";
 import { isHubLane, saveTeamDirection, type TeamDef } from "../teams";
-import { getDeviceRole, useLocalReadOnly } from "../userName";
+import { useDeviceRole, useLocalReadOnly } from "../userName";
 import { useSkin } from "../useSkin";
 import { useStationProject, useStationProjects } from "./project";
 import { fetchHubCwd, skyZonesFor } from "../skyZonesLogic";
@@ -78,8 +78,9 @@ function ReleaseStation({ project }: { project: string }) {
   const views = useStationProjects();
   const finalMock = useSkin();
   const theme = useSyncExternalStore<"dark" | "light">(subscribeTheme, readTheme, () => "dark");
+  const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
-  const ownerCanEdit = getDeviceRole() === "owner" && !readOnly && !DEMO;
+  const ownerCanEdit = role === "owner" && !readOnly && !DEMO;
 
   const [entries, setEntries] = useState<FeedEntry[]>([]);
   const [loading, setLoading] = useState(Boolean(team?.id));

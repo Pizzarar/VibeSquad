@@ -26,7 +26,7 @@ test("One Decide Open chat opens the agent without ContextAnswerForm, and answer
       routes: async context => {
         await context.route("**/__vibesquad/**", route => {
           const path = new URL(route.request().url()).pathname;
-          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "full" } });
+          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "owner" } });
           if (path.endsWith("/versions")) return route.fulfill({ json: { versions: [{ versionId, label: "Nightly preview" }] } });
           if (path.endsWith("/decisions")) return route.fulfill({ json: { items } });
           if (path.endsWith("/decisions/answer")) {
@@ -113,7 +113,7 @@ test("a chat question has one action and its pin clears after a composer reply",
         await context.route("**/api/teams", route => route.fulfill({ json: { teams: [team], revision: "test" } }));
         await context.route("**/__vibesquad/**", route => {
           const path = new URL(route.request().url()).pathname;
-          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "full" } });
+          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "owner" } });
           if (path.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true, lanes: [] } });
           if (path.endsWith("/runner/events")) return route.fulfill({ contentType: "text/event-stream",
             body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: [agent] })}\n\n` });
@@ -209,7 +209,7 @@ test("a queued reply while the agent is running keeps its pinned question open",
         await context.route("**/api/teams", route => route.fulfill({ json: { teams: [team], revision: "test" } }));
         await context.route("**/__vibesquad/**", route => {
           const path = new URL(route.request().url()).pathname;
-          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "full" } });
+          if (path.endsWith("/health")) return route.fulfill({ json: { ok: true, localAccess: "owner" } });
           if (path.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true, lanes: [] } });
           if (path.endsWith("/runner/events")) return route.fulfill({ contentType: "text/event-stream",
             body: `retry: 60000\ndata: ${JSON.stringify({ kind: "roster", agents: [agent] })}\n\n` });

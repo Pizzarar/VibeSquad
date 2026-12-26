@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { clearFocusedInboxCard, sendInboxCardClient, triageInbox, useFocusedInboxCard, useInboxCards } from "../IdeaInbox";
-import { useDeviceRole } from "../userName";
+import { useDeviceRole, useLocalReadOnly } from "../userName";
 import type { InboxCard } from "../types";
 import { useStationProject } from "./project";
 import "./inbox.css";
@@ -131,7 +131,9 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
     setSelectedId(focusedCard);
     clearFocusedInboxCard();
   }, [focusedCard, allItems]);
-  const canAct = useDeviceRole() !== "read-only";
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canAct = role === "owner" && !readOnly;
 
   const proposalCount = allItems.filter((i) => i.kind === "Proposal").length;
   const ideaCount = allItems.filter((i) => i.kind === "Idea").length;
