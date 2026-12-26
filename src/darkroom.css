@@ -246,6 +246,72 @@ html:root .dr-root .dr-manifest button.dr-promotion {
   background: var(--dr-panel);
 }
 .dr-board-card:focus-within, .dr-board-card:hover { border-color: var(--dr-active); }
+.dr-board-card[data-new-take="true"], .dr-mock-tile-wrap[data-new-take="true"] {
+  border-color: var(--dr-active);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-active) 35%, transparent);
+}
+.dr-waiting-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px dashed var(--dr-active);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dr-panel) 90%, var(--dr-active) 10%);
+  color: var(--dr-active);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dr-board-art .dr-waiting-badge {
+  position: absolute;
+  inset-block-end: 44px;
+  inset-inline-start: 6px;
+  pointer-events: none;
+}
+.dr-take-strip button[data-new-take="true"],
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take[data-new-take="true"] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-active) 55%, transparent);
+}
+.dr-new-take-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dr-active);
+  color: #0b1616;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1.4;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-new-take-pill,
+html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-new-take-pill {
+  color: #ffffff;
+}
+.dr-board-art .dr-new-take-pill {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-start: 6px;
+  z-index: 2;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-stage { position: relative; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-stage .dr-new-take-pill {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-start: 6px;
+  z-index: 2;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
 .dr-board-art { position: relative; }
 html:root .dr-root button.dr-board-open {
   display: block;
@@ -944,7 +1010,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-wrap:is(:hover,
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-triage button {
   border-radius: 0;
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 5px;
 }
 
@@ -1407,3 +1473,302 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm-counts { dis
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-count { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 13px; color: var(--dr-muted); }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-count > span { margin-right: 4px; }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tweak-form .dr-mock-count, html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-slot-brief ~ .dr-mock-count { margin: 8px 0; }
+
+/* Inline "Fix picture" toolbar & stage overlays (crop, resize, cutout, sprite-sheet slice) */
+.dr-edit-bar {
+  flex: none;
+  display: grid;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+  border-bottom: 1px solid var(--dr-line);
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-edit-bar,
+html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-edit-bar {
+  --dr-bg: var(--bg, #eeeaf6);
+  --dr-panel: var(--panel, #faf8ff);
+  --dr-control: var(--panel-hi, #e8ddf8);
+  --dr-line: var(--line, #a99bbd);
+  --dr-ink: var(--text, #241934);
+  --dr-muted: var(--muted, #5b4b71);
+  --dr-active: var(--cyan-t, #006a68);
+  --dr-review: var(--amber-t, #986100);
+  --dr-reject: var(--pink-t, #b32337);
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+}
+.dr-edit-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.dr-edit-controls {
+  min-width: 0;
+  align-items: center;
+}
+.dr-edit-head {
+  justify-content: space-between;
+}
+.dr-edit-modes,
+.dr-edit-actions,
+.dr-edit-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+html:root .dr-root .dr-edit-bar :is(button, input[type="number"], input[type="text"]) {
+  background: var(--dr-bg);
+  color: var(--dr-ink);
+  border: 1px solid var(--dr-line);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+  box-shadow: none;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-edit-bar :is(button, input[type="number"], input[type="text"]) {
+  border-radius: 0;
+}
+html:root .dr-root .dr-edit-bar button:hover:not(:disabled),
+html:root .dr-root .dr-edit-bar button:focus-visible:not(:disabled) {
+  border-color: var(--dr-active);
+}
+html:root .dr-root .dr-edit-bar button[aria-pressed="true"],
+html:root .dr-root .dr-edit-bar button[aria-selected="true"] {
+  background: var(--dr-control);
+  color: var(--dr-active);
+  border-color: var(--dr-active);
+  font-weight: 600;
+}
+html:root .dr-root .dr-edit-bar button.dr-edit-save {
+  background: var(--dr-active);
+  color: #0b1616;
+  border-color: var(--dr-active);
+  font-weight: 700;
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-edit-bar button.dr-edit-save,
+html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-edit-bar button.dr-edit-save {
+  color: #ffffff;
+}
+html:root .dr-root .dr-edit-bar button.dr-edit-save:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.dr-edit-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--dr-muted);
+}
+.dr-edit-field input[type="number"] {
+  width: 68px;
+  font-variant-numeric: tabular-nums;
+}
+.dr-edit-hex {
+  width: 78px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.dr-edit-color-field input[type="color"] {
+  width: 28px;
+  height: 28px;
+  padding: 1px;
+  border: 1px solid var(--dr-line);
+  background: var(--dr-bg);
+  cursor: pointer;
+}
+.dr-edit-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 5px;
+  border: 1px solid var(--dr-line);
+  vertical-align: -1px;
+}
+.dr-edit-slider-field output {
+  display: inline-block;
+  min-width: 2.2em;
+  color: var(--dr-ink);
+  font-variant-numeric: tabular-nums;
+}
+.dr-edit-slider-field input[type="range"] {
+  appearance: auto;
+  width: 110px;
+  padding: 0;
+  border: 0;
+  accent-color: var(--dr-active);
+}
+.dr-edit-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--dr-ink);
+  cursor: pointer;
+}
+.dr-edit-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--dr-active);
+}
+.dr-edit-meta {
+  font-size: 12px;
+  color: var(--dr-muted);
+}
+.dr-edit-meta button {
+  margin-left: 4px;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+.dr-edit-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--dr-active);
+}
+.dr-edit-note[role="alert"] {
+  color: var(--dr-reject, #ff9b9b);
+}
+.dr-edit-warning {
+  color: var(--dr-review, #ffc46c);
+}
+
+/* Stage edit overlays */
+.dr-edit-overlay-wrap {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.dr-edit-cutout-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  max-width: none;
+  max-height: none;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+.dr-edit-overlay {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+.dr-edit-interactive {
+  touch-action: none;
+}
+.dr-edit-eyedropper {
+  pointer-events: all;
+  cursor: crosshair;
+}
+.dr-edit-crop-mask {
+  fill: rgba(10, 6, 20, 0.58);
+  pointer-events: none;
+}
+.dr-edit-crop-rect-outline {
+  fill: none;
+  stroke: rgba(10, 6, 20, 0.92);
+  stroke-width: 4;
+  pointer-events: none;
+}
+.dr-edit-crop-rect {
+  fill: transparent;
+  stroke: #4ff4e4;
+  stroke-width: 2;
+  stroke-dasharray: 6 3;
+  pointer-events: all;
+}
+.dr-edit-crop-handle {
+  fill: #4ff4e4;
+  stroke: #140c26;
+  stroke-width: 2;
+  pointer-events: none;
+}
+.dr-edit-crop-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+.dr-edit-grid rect.dr-edit-grid-outline,
+.dr-edit-grid line.dr-edit-grid-outline {
+  fill: none;
+  stroke: rgba(10, 6, 20, 0.9);
+  stroke-width: 3.5;
+  stroke-dasharray: none;
+}
+.dr-edit-grid rect.dr-edit-grid-outline-border {
+  stroke-width: 4;
+}
+.dr-edit-grid rect,
+.dr-edit-grid line {
+  fill: none;
+  stroke: #4ff4e4;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 3;
+}
+.dr-edit-grid-border {
+  stroke-dasharray: none;
+  stroke-width: 2;
+}
+.dr-edit-grid-invalid rect,
+.dr-edit-grid-invalid line {
+  stroke: #ff68a8;
+}
+.dr-edit-grid-invalid rect.dr-edit-grid-outline,
+.dr-edit-grid-invalid line.dr-edit-grid-outline {
+  stroke: rgba(10, 6, 20, 0.9);
+}
+@media (pointer: coarse), (max-width: 860px) {
+  .dr-edit-bar {
+    max-height: 44vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px 10px;
+  }
+  html:root .dr-root .dr-edit-bar :is(button, input[type="number"], input[type="text"]) {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .dr-edit-color-field input[type="color"] {
+    width: 44px;
+    height: 44px;
+  }
+  .dr-edit-check {
+    min-height: 44px;
+    padding: 0 4px;
+  }
+  .dr-edit-check input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+  }
+  .dr-edit-slider-field {
+    min-height: 44px;
+  }
+  .dr-edit-slider-field input[type="range"] {
+    min-height: 44px;
+    width: 120px;
+  }
+  .dr-edit-meta button {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .dr-stage-header {
+    overflow-x: hidden;
+  }
+}
+.dr-edit-overlay-badge {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  margin: 0;
+  padding: 4px 9px;
+  background: rgba(20, 12, 38, 0.88);
+  color: #f7f0ff;
+  border: 1px solid #4fd6cf;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}

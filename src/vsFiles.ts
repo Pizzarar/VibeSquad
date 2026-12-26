@@ -119,8 +119,8 @@ export function vsWatchFile(cwd: string, path: string, onChange: () => void): ()
   return () => ac.abort();
 }
 
-export async function vsListProjectMedia(project: string, signal: AbortSignal, includeNoise = false): Promise<{ cwd: string; files: string[]; truncated: boolean; modifiedAt?: Record<string, string> }> {
-  const query = new URLSearchParams({ project, media: "1", timestamps: "1" });
+export async function vsListProjectMedia(project: string, signal: AbortSignal, includeNoise = false): Promise<{ cwd: string; files: string[]; truncated: boolean; modifiedAt?: Record<string, string>; sizes?: Record<string, number>; hashes?: Record<string, string> }> {
+  const query = new URLSearchParams({ project, media: "1", timestamps: "1", fingerprints: "1" });
   if (includeNoise) query.set("includeNoise", "1");
   const response = await fetch(`/__vibesquad/files?${query}`, { signal });
   const message = "Could not load project media.";

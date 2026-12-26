@@ -97,9 +97,11 @@ test("manifest entries match the full unit-relative path, last duplicate wins, g
   assert.equal(first.promotedTo, "old.png");
   assert.equal(first.prompt, undefined);
   const r2 = find("cast/r2/a.png");
+  assert.match(r2.contentHash, /^[0-9a-f]{64}$/);
+  assert.equal(r2.parentTake, undefined);
   assert.deepEqual(r2, {
     source: "generated", lane: "art", unit: "cast", path: "art/cast/r2/a.png", file: "r2/a.png",
-    name: "a.png", ext: "png", size: bytes.length, modifiedAt: r2.modifiedAt, ...second,
+    name: "a.png", ext: "png", size: bytes.length, modifiedAt: r2.modifiedAt, contentHash: r2.contentHash, ...second,
   });
   for (const path of ["cast/gallery.png", "cast/loose.png", "bad/r1/a.png"]) {
     const item = find(path);
@@ -108,6 +110,28 @@ test("manifest entries match the full unit-relative path, last duplicate wins, g
     assert.equal(item.prompt, undefined);
     assert.equal(item.round, undefined);
   }
+});
+
+test("manifest parentTake is surfaced in generated asset metadata and empty values are omitted", async (t) => {
+  const { generated, index } = await fixture(t);
+  const dir = join(generated, "art", "hero");
+  for (const file of ["knight.png", "knight_v2.png", "knight_v3.png", "knight_v4.png"]) put(join(dir, file));
+  put(join(dir, "manifest.json"), JSON.stringify({
+    unit: "hero",
+    lane: "art",
+    entries: [
+      { file: "knight.png" },
+      { file: "knight_v2.png", parentTake: "generated:art/hero/knight.png" },
+      { file: "knight_v3.png", parentTake: "" },
+      { file: "knight_v4.png", parentTake: 42 },
+    ],
+  }));
+  const { items } = await index();
+  const byPath = new Map(items.map((item) => [item.path, item]));
+  assert.equal(byPath.get("art/hero/knight.png").parentTake, undefined);
+  assert.equal(byPath.get("art/hero/knight_v2.png").parentTake, "generated:art/hero/knight.png");
+  assert.equal(Object.hasOwn(byPath.get("art/hero/knight_v3.png"), "parentTake"), false);
+  assert.equal(Object.hasOwn(byPath.get("art/hero/knight_v4.png"), "parentTake"), false);
 });
 
 test("scratch sources backfill by unit, sorted across roots, with scoped cache and reset", async (t) => {
@@ -313,6 +337,14 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
   const item = items.find((item) => item.path === take.path);
   assert.deepEqual([item.takeLabel, item.layer, item.anchorRef, item.verdict, item.pinned], ["Rain", "sky", "a1", "PASS", false]);
   assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const missingLane = { source: "generated", path: "no-such-lane/no-such-unit/r1/a.png" };
+  const missingUnit = { source: "generated", path: "lane/no-such-unit/r1/a.png" };
+  assert.deepEqual(await (await post("prune", { items: [missingLane, missingUnit] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+  const live = { source: "generated", path: "lane/unit/r1/b.png" };
+  put(join(generated, live.path));
+  assert.deepEqual(await (await post("prune", { items: [missingUnit, live] })).json(), { ok: true, prunedCount: 1, reclaimedBytes: bytes.length });
+  symlinkSync(join(generated, "lane/unit"), join(generated, "lane/sym-unit"), "dir");
+  assert.equal((await post("prune", { items: [{ source: "generated", path: "lane/sym-unit/r1/a.png" }] })).status, 400);
 });
 
 test("project and scratch verdicts survive cache reset without editing the project", async (t) => {
@@ -385,4 +417,291 @@ test("a manifest too large to save after pruning leaves the entire batch intact"
   assert.deepEqual(readFileSync(target), bytes);
   assert.deepEqual(readFileSync(draft), bytes);
   assert.equal(json(manifest).entries[0].pruned, undefined);
+});
+
+test("prune and pin respect unit manifest lock and fail fast on symlink locks", async (t) => {
+  const { generated, post } = await mutationFixture(t);
+  const target = put(join(generated, take.path));
+  const manifest = put(join(generated, "lane/unit/manifest.json"), JSON.stringify({ entries: [{ file: "r1/a.png" }] }));
+  const lockPath = join(generated, "lane/unit/.manifest.lock");
+
+  // Symlink lock fails fast on prune and leaves target + manifest untouched.
+  const other = put(join(generated, "keep.txt"), "safe");
+  symlinkSync(other, lockPath);
+  const start = Date.now();
+  assert.equal((await post("prune", { items: [take] })).status, 400);
+  assert.ok(Date.now() - start < 1000);
+  assert.equal(existsSync(target), true);
+  assert.equal(readFileSync(other, "utf8"), "safe");
+  rmSync(lockPath);
+
+  // Holding the lock delays prune until released, then prune succeeds cleanly.
+  put(lockPath, "4242\n");
+  const prunePromise = post("prune", { items: [take] });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(existsSync(target), true, "prune must wait for .manifest.lock");
+  assert.equal(json(manifest).entries[0].pruned, undefined);
+  rmSync(lockPath);
+  const res = await prunePromise;
+  assert.equal(res.status, 200);
+  assert.equal(existsSync(target), false);
+  assert.equal(json(manifest).entries[0].pruned, true);
+});
+
+test("L3: unit manifest lock keeps old lock of a proven-live process and reaps dead or mismatched processStart locks", async () => {
+  const { spawn } = await import("node:child_process");
+  const { recordGeneratedPromotion } = await import("../server/darkroom-assets.mjs");
+  const { processStart } = await import("../server/file-lock.mjs");
+
+  const home = mkdtempSync(join(temp, "l3-home-"));
+  const relPath = "art/live-unit/r1/a.png";
+  const unitDir = join(home, "generated", project, "art/live-unit");
+  put(join(home, "generated", project, relPath));
+  const manifestPath = put(join(unitDir, "manifest.json"), JSON.stringify({ entries: [{ file: "r1/a.png" }] }));
+  const lockPath = join(unitDir, ".manifest.lock");
+
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  const childStart = processStart(child.pid);
+  assert.ok(childStart, "processStart should resolve for live child");
+  try {
+    // 1) Old lock (60s) held by a proven-live process MUST NOT be stolen.
+    put(lockPath, JSON.stringify({ pid: child.pid, processStart: childStart, startedAt: Date.now() - 60_000, token: "t1" }));
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, oldTime, oldTime);
+
+    const promotePromise = recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/a.png",
+      branch: "art/a-1111111111",
+      commit: "a".repeat(40),
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(json(manifestPath).entries[0].promotedTo, undefined, "live holder lock >30s old must not be stolen");
+    assert.equal(existsSync(lockPath), true);
+
+    // Once the holder exits, the lock is reclaimed and the write completes.
+    child.kill("SIGKILL");
+    await new Promise((resolve) => child.once("exit", resolve));
+    const res = await promotePromise;
+    assert.equal(res.manifestUpdated, true);
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/a.png");
+    assert.equal(existsSync(lockPath), false);
+
+    // 2) Fresh lock with mismatched processStart (PID reuse) is reclaimed immediately.
+    put(lockPath, JSON.stringify({ pid: process.pid, processStart: "stale-boot/999", startedAt: Date.now(), token: "t2" }));
+    const startReuse = Date.now();
+    const resReuse = await recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/b.png",
+      branch: "art/b-2222222222",
+      commit: "b".repeat(40),
+    });
+    assert.equal(resReuse.manifestUpdated, true);
+    assert.ok(Date.now() - startReuse < 1000, "mismatched processStart lock must be reclaimed immediately");
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/b.png");
+
+    // 3) Fresh lock held by a dead PID is reclaimed immediately.
+    put(lockPath, JSON.stringify({ pid: child.pid, processStart: childStart, startedAt: Date.now(), token: "t3" }));
+    const startDead = Date.now();
+    const resDead = await recordGeneratedPromotion(home, project, relPath, {
+      targetPath: "art/c.png",
+      branch: "art/c-3333333333",
+      commit: "c".repeat(40),
+    });
+    assert.equal(resDead.manifestUpdated, true);
+    assert.ok(Date.now() - startDead < 1000, "dead pid lock must be reclaimed immediately");
+    assert.equal(json(manifestPath).entries[0].promotedTo, "art/c.png");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+  }
+});
+
+test("paging reaches every item past 2,000, validates paging params, and reports skipped folders", async (t) => {
+  const { generated, index, get, query } = await fixture(t);
+  mkdirSync(generated, { recursive: true });
+  for (let i = 0; i < 2505; i++) writeFileSync(join(generated, `${String(i).padStart(4, "0")}.png`), "");
+
+  const p0 = await index({ offset: "0", limit: "1000" });
+  assert.equal(p0.items.length, 1000);
+  assert.equal(p0.total, 2505);
+  assert.equal(p0.hasMore, true);
+  assert.equal(p0.nextOffset, 1000);
+  assert.equal(p0.truncated, false);
+
+  const p1 = await index({ offset: "1000", limit: "1000" });
+  assert.equal(p1.items.length, 1000);
+  assert.equal(p1.nextOffset, 2000);
+
+  const p2 = await index({ offset: "2000", limit: "1000" });
+  assert.equal(p2.items.length, 505);
+  assert.equal(p2.hasMore, false);
+  assert.equal(p2.nextOffset, null);
+
+  const unique = new Set([...p0.items, ...p1.items, ...p2.items].map((item) => item.path));
+  assert.equal(unique.size, 2505);
+
+  assert.equal((await get("generated?" + query({ offset: "-1", limit: "10" }))).status, 400);
+  assert.equal((await get("generated?" + query({ offset: "0", limit: "0" }))).status, 400);
+  assert.equal((await get("generated?" + query({ offset: "abc", limit: "10" }))).status, 400);
+});
+
+test("contentHash is attached only to size-colliding exact duplicates and symlink dirs appear in skippedFolders", async (t) => {
+  const { home, generated, index } = await fixture(t);
+  const contentA = Buffer.from("EXACT-DUPE-PAYLOAD-12345");
+  const contentB = Buffer.from("DIFFERENT-SAME-SIZE-9999");
+  const contentC = Buffer.from("UNIQUE-LENGTH-FILE");
+  put(join(generated, "a/one.png"), contentA);
+  put(join(generated, "b/two.png"), contentA);
+  put(join(generated, "c/diff.png"), contentB);
+  put(join(generated, "d/uniq.png"), contentC);
+  symlinkSync(join(home, "nowhere"), join(generated, "bad-link"), "dir");
+
+  const result = await index();
+  const byPath = new Map(result.items.map((item) => [item.path, item]));
+  assert.ok(byPath.get("a/one.png").contentHash);
+  assert.equal(byPath.get("a/one.png").contentHash, byPath.get("b/two.png").contentHash);
+  assert.notEqual(byPath.get("a/one.png").contentHash, byPath.get("c/diff.png").contentHash);
+  assert.equal(byPath.get("d/uniq.png").contentHash, undefined);
+  assert.ok(result.skippedFolders.some((s) => s.folder === "bad-link" && s.reason === "symlink skipped"));
+});
+
+test("batch status updates persist REMOVED, clear verdicts with null for undo, and fail closed on unsafe paths", async (t) => {
+  const { generated, cwd, post, index } = await mutationFixture(t);
+  const p1 = put(join(cwd, "art/p1.png"));
+  put(join(cwd, "art/p2.png"));
+  put(join(generated, "lane/unit/r1/g1.png"));
+  put(join(generated, "lane/unit/manifest.json"), JSON.stringify({ entries: [{ file: "r1/g1.png", verdict: "NEEDS_REVIEW" }] }));
+
+  // Batch remove across project + generated in one atomic request
+  const res = await post("status", {
+    items: [
+      { source: "project", path: "art/p1.png", verdict: "REMOVED" },
+      { source: "project", path: "art/p2.png", verdict: "PASS" },
+      { source: "generated", path: "lane/unit/r1/g1.png", verdict: "REMOVED" },
+    ],
+  });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).updatedCount, 3);
+  // Files must NEVER be deleted by status REMOVED
+  assert.ok(existsSync(p1));
+
+  resetDarkroomCache();
+  const after = await index();
+  assert.equal(after.verdicts["project:art/p1.png"], "REMOVED");
+  assert.equal(after.verdicts["project:art/p2.png"], "PASS");
+  assert.equal(after.items.find((i) => i.path === "lane/unit/r1/g1.png").verdict, "REMOVED");
+
+  // Mixed batch applies valid items and reports unsafe/missing items in failed
+  const partial = await post("status", {
+    items: [
+      { source: "project", path: "art/p1.png", verdict: "REDO" },
+      { source: "project", path: "../secret.png", verdict: "PASS" },
+      { source: "project", path: "art/missing.png", verdict: "PASS" },
+    ],
+  });
+  assert.equal(partial.status, 200);
+  const partialBody = await partial.json();
+  assert.equal(partialBody.updatedCount, 1);
+  assert.equal(partialBody.failed.length, 2);
+  assert.deepEqual(partialBody.failed.map((f) => f.path).sort(), ["../secret.png", "art/missing.png"]);
+  resetDarkroomCache();
+  assert.equal((await index()).verdicts["project:art/p1.png"], "REDO");
+
+  // All-failing batch (only unsafe path) returns 400 with structured failed list
+  const allBad = await post("status", {
+    items: [
+      { source: "project", path: "../secret.png", verdict: "PASS" },
+    ],
+  });
+  assert.equal(allBad.status, 400);
+  const allBadBody = await allBad.json();
+  assert.equal(allBadBody.ok, false);
+  assert.equal(allBadBody.failed.length, 1);
+  assert.equal(allBadBody.failed[0].path, "../secret.png");
+
+  // Null verdict clears saved state cleanly for exact Undo
+  const undo = await post("status", {
+    items: [
+      { source: "project", path: "art/p1.png", verdict: null },
+      { source: "generated", path: "lane/unit/r1/g1.png", verdict: "NEEDS_REVIEW" },
+    ],
+  });
+  assert.equal(undo.status, 200);
+  resetDarkroomCache();
+  const undone = await index();
+  assert.equal(undone.verdicts["project:art/p1.png"], undefined);
+  assert.equal(undone.items.find((i) => i.path === "lane/unit/r1/g1.png").verdict, "NEEDS_REVIEW");
+});
+
+test("directory scan continues past the old 20,000 visit limit", async (t) => {
+  const { generated, index } = await fixture(t);
+  mkdirSync(generated, { recursive: true });
+  for (let i = 0; i < 20_050; i++) writeFileSync(join(generated, `f_${i}.txt`), "");
+  writeFileSync(join(generated, "zzz_last.png"), "");
+
+  const result = await index({ offset: "0", limit: "100" });
+  assert.equal(result.truncated, false);
+  assert.equal(result.skippedFolders.length, 0);
+  assert.ok(result.items.some((item) => item.name === "zzz_last.png"));
+});
+
+test("manifest-less generated files can be sorted safely via manifest writer or sidecar state, while bad manifests fail closed", async (t) => {
+  const { generated, post, index } = await mutationFixture(t);
+  put(join(generated, "art/nomanifest/first.png"));
+  put(join(generated, "art/withmanifest/listed.png"));
+  put(join(generated, "art/withmanifest/unlisted.png"));
+  put(join(generated, "art/withmanifest/gallery.png"));
+  put(join(generated, "art/withmanifest/manifest.json"), JSON.stringify({
+    lane: "art", unit: "withmanifest", entries: [{ file: "listed.png", verdict: "PASS" }],
+  }));
+  put(join(generated, "loose.png"));
+  put(join(generated, "art/corrupt/manifest.json"), "{not-json");
+  put(join(generated, "art/corrupt/pic.png"));
+
+  // Single status on folder with no manifest creates manifest.json safely
+  const r1 = await post("status", { source: "generated", path: "art/nomanifest/first.png", verdict: "PASS" });
+  assert.equal(r1.status, 200);
+  assert.deepEqual(json(join(generated, "art/nomanifest/manifest.json")), {
+    lane: "art", unit: "nomanifest", entries: [{ file: "first.png", verdict: "PASS" }],
+  });
+
+  // Batch status appends unlisted entry, preserves existing entry, stores gallery.png & loose.png in sidecar
+  const r2 = await post("status", {
+    items: [
+      { source: "generated", path: "art/withmanifest/unlisted.png", verdict: "REMOVED" },
+      { source: "generated", path: "art/withmanifest/gallery.png", verdict: "PASS" },
+      { source: "generated", path: "loose.png", verdict: "REDO" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal((await r2.json()).updatedCount, 3);
+  const wm = json(join(generated, "art/withmanifest/manifest.json"));
+  assert.equal(wm.entries.find((e) => e.file === "listed.png").verdict, "PASS");
+  assert.equal(wm.entries.find((e) => e.file === "unlisted.png").verdict, "REMOVED");
+
+  resetDarkroomCache();
+  const after = await index();
+  assert.equal(after.items.find((i) => i.path === "art/nomanifest/first.png").verdict, "PASS");
+  assert.equal(after.items.find((i) => i.path === "art/withmanifest/unlisted.png").verdict, "REMOVED");
+  assert.equal(after.items.find((i) => i.path === "art/withmanifest/gallery.png").verdict, "PASS");
+  assert.equal(after.items.find((i) => i.path === "loose.png").verdict, "REDO");
+
+  // Corrupt manifest still fails closed and reports metadata unreadable
+  const bad = await post("status", {
+    items: [{ source: "generated", path: "art/corrupt/pic.png", verdict: "PASS" }],
+  });
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json();
+  assert.equal(badBody.ok, false);
+  assert.equal(badBody.failed[0].error, "metadata unreadable");
+});
+
+test("async content hashing stays accurate and bounded across duplicate files", async (t) => {
+  const { generated, index } = await fixture(t);
+  const payload = Buffer.alloc(192 * 1024, 0x42);
+  put(join(generated, "d1/a.png"), payload);
+  put(join(generated, "d2/b.png"), payload);
+  const { items } = await index();
+  const a = items.find((i) => i.path === "d1/a.png");
+  const b = items.find((i) => i.path === "d2/b.png");
+  assert.match(a.contentHash, /^[0-9a-f]{64}$/);
+  assert.equal(a.contentHash, b.contentHash);
 });

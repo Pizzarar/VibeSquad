@@ -89,6 +89,7 @@ import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleDarkroomEdit } from "./darkroom-edit.mjs";
 import { handleDarkroomUsage } from "./darkroom-usage.mjs";
+import { handleDarkroomApply } from "./darkroom-apply.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -5022,6 +5023,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/edit":
       case "/__vibesquad/darkroom/slice":
         return handleDarkroomEdit(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
+      case "/__vibesquad/darkroom/apply":
+        // Linked worktrees may target only attached project roots as their main repo (never arbitrary runner cwds from navRoots).
+        return handleDarkroomApply(req, res, navRoots(rootDir, opts), sendJson, readBody, owner, {
+          mainRepoRoots: allowedAttachRoots(rootDir, opts).filter((r) => !isUnsafeRoot(r)),
+        });
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
