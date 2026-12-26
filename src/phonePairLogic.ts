@@ -396,3 +396,20 @@ export function formatLanCertNotice(input: LanCertNoticeInput): string {
   const head = parts.command ? `${parts.lead} ${parts.command}.` : parts.lead;
   return [head, parts.detail, parts.rePairNote, parts.alt, parts.backupNote].filter(Boolean).join(" ");
 }
+
+/** Label for the pairing banner's re-check button when no direct network is usable. */
+export function lanCertRetryLabel(action: LanCertAction | string | null | undefined): string {
+  if (action === "lan-off") return "Check again";
+  if (
+    action === "restart-listener" ||
+    action === "meshnet-new" ||
+    action === "meshnet-ip-changed" ||
+    action === "meshnet-uncovered" ||
+    action === "restart" ||
+    action === "turn-on-meshnet" ||
+    action === "ca-key-problem"
+  ) {
+    return "I've restarted, check again";
+  }
+  return "Retry";
+}

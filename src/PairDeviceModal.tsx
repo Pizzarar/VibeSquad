@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, lanCertNoticeParts, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import { formatLanCertNotice, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -1142,7 +1142,7 @@ export function PairDeviceModal({
                     if (!testerBlocked) mintCurrent();
                   }}
                 >
-                  {busy ? "Checking…" : "Retry"}
+                  {busy ? "Checking…" : lanCertRetryLabel(showCertNotice ? lanCertAction : null)}
                 </button>
               )}
             </div>
