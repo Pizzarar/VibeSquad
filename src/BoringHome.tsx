@@ -67,6 +67,7 @@ const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
 export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const skinOn = useSkin();
+  const runnerLink = useRunnerLink();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -208,7 +209,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        decideCountsByProject={countsByProject} watch={watch} />
+        decideCountsByProject={countsByProject} watch={watch} runnerKnown={runnerLink === "up"} />
     </div>
   );
 }

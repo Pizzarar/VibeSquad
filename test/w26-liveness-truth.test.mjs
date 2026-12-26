@@ -11,6 +11,8 @@ import { after, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
+import { createServer } from "vite";
+import reactPlugin from "@vitejs/plugin-react";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (file) => readFileSync(join(root, "src", file), "utf8");
@@ -86,11 +88,94 @@ test("idea-3218: BoringPanePicker suppresses Working/Active/live claims when run
   assert.equal(up.active.length, 2);
 });
 
+test("idea-3218: classic BoringHome passes useRunnerLink() to HomeProjects and gates Running badges", async () => {
+  const prevDocument = globalThis.document;
+  const prevStorage = globalThis.localStorage;
+  const prevLink = globalThis.__vsTestRunnerLink;
+  globalThis.document = { addEventListener() {}, documentElement: { dataset: {}, style: { setProperty() {} } } };
+  globalThis.localStorage = { getItem: () => null };
+  let vite;
+  try {
+    vite = await createServer({
+      configFile: false,
+      cacheDir: join(dir, "vite-cache"),
+      plugins: [reactPlugin(), {
+        name: "stub-browser-deps",
+        transform(source, id) {
+          if (id.endsWith("/src/TerminalPanel.tsx")) return "export const TerminalPanel = () => null;";
+          if (id.endsWith("/src/WorkingSignal.tsx")) {
+            const next = source.replace(
+              'getRunnerLink, () => "unknown"',
+              '() => (globalThis.__vsTestRunnerLink ?? "unknown"), () => (globalThis.__vsTestRunnerLink ?? "unknown")',
+            );
+            assert.notEqual(next, source, "WorkingSignal useRunnerLink SSR stub must match");
+            return next;
+          }
+        },
+      }],
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true, include: [] },
+    });
+    const { BoringHome } = await vite.ssrLoadModule("/src/BoringHome.tsx");
+    const { boringSidebarModel } = await vite.ssrLoadModule("/src/BoringAde.tsx");
+    const now = Date.parse("2026-12-26T05:00:00Z");
+    const lane = { id: "ui", name: "UI", code: "ui" };
+    const lead = {
+      agent: { id: "rn-lead-1", title: "Lead 1", status: "running", updatedAt: new Date(now).toISOString(), labels: { role: "lead", lane: "ui" } },
+      kind: "lead", laneId: "ui", attention: null,
+    };
+    const team = { id: "alpha", name: "Alpha", paths: [], lanes: [lane] };
+    const views = [{ team, lanes: [{ lane, members: [lead], lead, brainstorm: null }], members: [lead], running: 1 }];
+    const renderHome = (link) => {
+      globalThis.__vsTestRunnerLink = link;
+      return renderToStaticMarkup(React.createElement(BoringHome, {
+        owner: "Owner",
+        views,
+        folders: [],
+        attention: [],
+        decisions: [],
+        decideCount: 0,
+        now,
+        projectModel: boringSidebarModel,
+        renderDirection: () => null,
+        onOpenAttentionRow() {},
+        onOpenDecide() {},
+        onOpenProject() {},
+        onOpenLane() {},
+        onOpenAttention() {},
+        onOpenMain() {},
+      }));
+    };
+
+    for (const link of ["unknown", "down"]) {
+      const html = renderHome(link);
+      assert.doesNotMatch(html, />Running</, `runnerLink=${link}: Running badge must not render`);
+      assert.doesNotMatch(html, /data-status="running"/, `runnerLink=${link}: running status attr must not render`);
+      assert.match(html, />Status unknown</, `runnerLink=${link}: Status unknown must render`);
+      assert.match(html, /data-status="status unknown"/, `runnerLink=${link}: status unknown attr must render`);
+    }
+
+    const upHtml = renderHome("up");
+    assert.match(upHtml, /<span class="home-badge" data-status="running">Running<\/span>/, "runnerLink=up: card Running badge must render");
+    assert.match(upHtml, /<span class="home-badge" data-status="running">Running<\/span>.*<span class="home-badge" data-status="running">Running<\/span>/s, "runnerLink=up: both card and lane Running badges must render");
+    assert.doesNotMatch(upHtml, /Status unknown/, "runnerLink=up: Status unknown must not render");
+  } finally {
+    await vite?.close();
+    if (prevLink === undefined) delete globalThis.__vsTestRunnerLink;
+    else globalThis.__vsTestRunnerLink = prevLink;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+});
+
 test("idea-3218: BoringHome, WorkingBar, TreeCaret, and BoringAde gate live roster claims on runner link", () => {
   const home = read("BoringHome.tsx");
   assert.match(home, /runnerLink === "up" && view\.running > 0 && <span className="home-mock-lane-state">\{view\.running\} active<\/span>/);
   assert.match(home, /runnerKnown && \(cardView\.running > 0 \|\| status\?\.running\) && <span className="home-badge" data-status="running">Running<\/span>/);
   assert.match(home, /!runnerKnown \? "Status unknown" : lane\.running \? "Running"/);
+  assert.match(home, /decideCountsByProject=\{countsByProject\} watch=\{watch\} runnerKnown=\{runnerLink === "up"\}/);
 
   const wb = read("WorkingBar.tsx");
   assert.match(wb, /useRunnerLink\(\) === "up"/);
@@ -117,6 +202,7 @@ test("idea-3576 & idea-3221: Waves, Board, and Header gate Wave number, All/Card
   assert.match(tl, /const count = gate\.known \? rawCount : "—";/);
   assert.match(tl, /\["Cards", gate\.known \? model\.cards\.length : "—"\]/);
   assert.match(tl, /\["Cards", gate\.known \? spaceCards\.length : "—"\]/);
+  assert.match(tl, /\["Needs you", gate\.known \? selectedSpace\.needsCount : "—"\]/);
   assert.match(tl, /\["Agents building", !gate\.known \? "—" :/);
   assert.match(tl, /gate\.known && model\.waveNumber \? ` · Wave \$\{model\.waveNumber\}` : ""/);
 

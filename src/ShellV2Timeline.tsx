@@ -1428,7 +1428,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is waiting on this." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : selectedSpace ? <>
             <FactTiles facts={[["Cards", gate.known ? spaceCards.length : "—"], ["Shipped", gate.known ? spaceCards.filter(card => card.wave === "shipped").length : "—"],
-              ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Needs you", selectedSpace.needsCount]]} />
+              ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Needs you", gate.known ? selectedSpace.needsCount : "—"]]} />
             <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No cross-space prerequisites." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
             <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No other space is waiting on this one." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : <>
