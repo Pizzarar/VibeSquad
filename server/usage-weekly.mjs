@@ -113,7 +113,15 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
   const days0 = ledger.filter((r) => r?.kind === "day");
   const watch = rows().filter((r) => r.status === "watch");
   const unknown = rows().filter((r) => r.family === "unknown" || r.family === "");
-  const overdue = findOverdueDrift({ cards: cards ?? readInboxCards(dir), researchDir, now });
+  let inboxWarning = null;
+  let overdue = [];
+  try {
+    const inboxCards = cards ?? readInboxCards(dir);
+    overdue = findOverdueDrift({ cards: inboxCards, researchDir, now });
+  } catch (e) {
+    inboxWarning = `inbox.json could not be read (${e?.message ?? e})`;
+    console.warn(`[vibesquad] usage-weekly: ${inboxWarning}`);
+  }
   let limitsNow = [];
   try { limitsNow = readLimits(dir, { now }) ?? []; } catch { /* optional */ }
 
@@ -151,11 +159,15 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     ...watch.slice(0, 40).map((r) => `- watch: ${r.provider}/${r.id}`),
     ...unknown.slice(0, 40).map((r) => `- unknown: ${r.provider}/${r.id}`),
     "",
-    `## Drift research: ${overdue.length} overdue (>48h, no MODEL_RESEARCH_*.md names the id)`,
-    ...(overdue.length ? overdue.map((o) => (o.unparsed ? `- overdue: ${o.id} (unparsed) "${o.text}"` : `- overdue: ${o.modelId} (card ${o.id}, drift ${o.driftAt})`)) : ["- none"]),
+    ...(inboxWarning
+      ? [`## Drift research: unavailable (${inboxWarning})`]
+      : [
+          `## Drift research: ${overdue.length} overdue (>48h, no MODEL_RESEARCH_*.md names the id)`,
+          ...(overdue.length ? overdue.map((o) => (o.unparsed ? `- overdue: ${o.id} (unparsed) "${o.text}"` : `- overdue: ${o.modelId} (card ${o.id}, drift ${o.driftAt})`)) : ["- none"]),
+        ]),
     "",
   ].join("\n");
-  return { label, weeks, deltas, ...(comparisonHeld ? { comparisonHeld: true } : {}), overdue, watchCount: watch.length, unknownCount: unknown.length, md };
+  return { label, weeks, deltas, ...(comparisonHeld ? { comparisonHeld: true } : {}), ...(inboxWarning ? { inboxWarning } : {}), overdue, watchCount: watch.length, unknownCount: unknown.length, md };
 }
 
 /** Append one kind:"week" row per ISO week not already in the ledger (first write wins). Returns rows appended. */
@@ -181,7 +193,10 @@ export async function runUsageWeekly({ home, now = Date.now(), runVs, readLedger
   fs.writeFileSync(file, d.md);
   fs.writeFileSync(latestPath(dir), d.md);
   const appended = appendWeekRows(dir, d.weeks, ledger);
-  if (runVs) await Promise.resolve(runVs(["log", "metric", `usage-weekly digest ${file} (${d.overdue.length} overdue drift)`, "--team", "vibesquad", "--lane", "usage"])).catch(() => null);
+  if (runVs) {
+    const driftLabel = d.inboxWarning ? "inbox unreadable" : `${d.overdue.length} overdue drift`;
+    await Promise.resolve(runVs(["log", "metric", `usage-weekly digest ${file} (${driftLabel})`, "--team", "vibesquad", "--lane", "usage"])).catch(() => null);
+  }
   return { file, appended, digest: d };
 }
 
