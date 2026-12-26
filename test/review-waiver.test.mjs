@@ -675,3 +675,192 @@ test("Solid205 L2: waiver reservation comment and CLI hint reflect memory-only l
   const cliSrc = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
   assert.match(cliSrc, /interrupted dispatch leaves a reserved grant while the server is running/i);
 });
+
+test("Solid280 L5: owner-shell callTool('spawn_worker') uses the real switch in tools.mjs to reach VS server /spawn", async () => {
+  const { callTool, createContext } = await import("../server/mcp/tools.mjs");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+  const { ensureLocalToken, localTokenPath } = await import("../server/local-token.mjs");
+  const dir = mkdtempSync(join(process.env.VIBESQUAD_HOME, "owner-switch-"));
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevId = process.env.VS_AGENT_ID;
+  const prevTok = process.env.VS_AGENT_TOKEN;
+  delete process.env.VS_AGENT_ID;
+  delete process.env.VS_AGENT_TOKEN;
+  process.env.VIBESQUAD_HOME = dir;
+  const serverSpawns = [];
+  const book = createReviewWaivers({
+    laneExists: (t, l) => t === scope.team && l === scope.lane,
+    appendLog: () => {},
+  });
+  ensureLocalToken(localTokenPath(dir));
+  writeFileSync(join(dir, "teams.json"), JSON.stringify({
+    teams: [{ id: scope.team, lanes: [{ id: scope.lane }] }],
+  }));
+  const api = createVibesquadMiddleware(dir, {
+    backend: {
+      listAgents: async () => [],
+      hookHost: async () => ({
+        listReviewWaivers: book.list,
+        grantReviewWaiver: book.grant,
+        revokeReviewWaivers: book.revoke,
+      }),
+      async createAgent(req) {
+        serverSpawns.push(req);
+        return {
+          id: "rn-switch-hit",
+          title: req.config.title,
+          provider: req.config.provider,
+          model: req.config.model,
+          labels: { ...req.labels },
+        };
+      },
+    },
+  });
+  const srv = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  const port = srv.address().port;
+  try {
+    // No withBackend override: if tools.mjs's !agentCallerOf(ctx) && spawnViaServer switch is removed,
+    // this call bypasses our throwaway server and serverSpawns stays empty.
+    const ctx = createContext({
+      env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+      identity: { team: scope.team, lane: scope.lane, role: "owner" },
+    });
+    const out = await callTool(ctx, "spawn_worker", {
+      title: "Switch check worker",
+      profile: "Implement - Sonnet",
+      prompt: "verify owner switch",
+      cwd: dir,
+    });
+    assert.equal(out.id, "rn-switch-hit");
+    assert.equal(serverSpawns.length, 1, "spawn_worker must hit VS server /spawn through spawnViaServer");
+    assert.equal(serverSpawns[0].caller, undefined, "owner spawn must arrive with no agent caller");
+  } finally {
+    await new Promise(resolve => srv.close(() => resolve()));
+    process.env.VIBESQUAD_HOME = prevHome;
+    if (prevId !== undefined) process.env.VS_AGENT_ID = prevId;
+    if (prevTok !== undefined) process.env.VS_AGENT_TOKEN = prevTok;
+  }
+});
+
+test("Solid280 M1: owner-shell spawn tells timeout / lost reply apart from pre-connect failure", async () => {
+  const { callTool, createContext } = await import("../server/mcp/tools.mjs");
+  const { ensureLocalToken, localTokenPath } = await import("../server/local-token.mjs");
+  const { localProof } = await import("../server/auth.mjs");
+  const dir = mkdtempSync(join(process.env.VIBESQUAD_HOME, "owner-timeout-"));
+  const token = ensureLocalToken(localTokenPath(dir));
+  const port = 54321;
+  const makeFetch = (spawnErr) => async (url) => {
+    const u = new URL(url);
+    if (u.pathname === "/__vibesquad/local-proof") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ proof: localProof(token, u.searchParams.get("c"), port), port }),
+      };
+    }
+    throw spawnErr;
+  };
+  const baseArgs = { title: "Timeout check", profile: "Implement - Sonnet", prompt: "do work", cwd: dir };
+
+  // 1. Timeout after proof: must say the spawn may still land and to check vs who (NOT "nothing was spawned").
+  const timeoutErr = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+  const timeoutCtx = createContext({
+    env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+    identity: { team: scope.team, lane: scope.lane, role: "owner" },
+    fetch: makeFetch(timeoutErr),
+  });
+  await assert.rejects(
+    () => callTool(timeoutCtx, "spawn_worker", baseArgs),
+    (e) => e.code === "VS_SERVER_TIMEOUT" && e.status === 504 && /may still land/i.test(e.message) && /vs who/i.test(e.message) && !/nothing was spawned/i.test(e.message),
+  );
+
+  // 2. Reply lost after proof (ECONNRESET): also may have landed; must warn to check vs who.
+  const resetErr = Object.assign(new Error("fetch failed"), { cause: { code: "ECONNRESET" } });
+  const resetCtx = createContext({
+    env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+    identity: { team: scope.team, lane: scope.lane, role: "owner" },
+    fetch: makeFetch(resetErr),
+  });
+  await assert.rejects(
+    () => callTool(resetCtx, "spawn_worker", baseArgs),
+    (e) => e.code === "VS_SERVER_REPLY_LOST" && /may still land/i.test(e.message) && /vs who/i.test(e.message) && !/nothing was spawned/i.test(e.message),
+  );
+
+  // 3. Could not connect at all (ECONNREFUSED on proof): keeps "nothing was spawned ... retry".
+  const refusedErr = Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  const refusedCtx = createContext({
+    env: { VIBESQUAD_HOME: dir, VIBESQUAD_PORT: String(port) },
+    identity: { team: scope.team, lane: scope.lane, role: "owner" },
+    fetch: async () => { throw refusedErr; },
+  });
+  await assert.rejects(
+    () => callTool(refusedCtx, "spawn_worker", baseArgs),
+    (e) => e.code === "VS_SERVER_DOWN" && e.status === 503 && /nothing was spawned/i.test(e.message),
+  );
+});
+
+test("Solid280 L2: sandbox shell with VIBESQUAD_HOME and no VIBESQUAD_PORT never falls back to :4180", () => {
+  const dir = mkdtempSync(join(process.env.VIBESQUAD_HOME, "owner-sandbox-"));
+  const toolsUrl = new URL("../server/mcp/tools.mjs", import.meta.url).href;
+  const localTokenUrl = new URL("../server/local-token.mjs", import.meta.url).href;
+  const authUrl = new URL("../server/auth.mjs", import.meta.url).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import path from "node:path";
+    import { createContext } from ${JSON.stringify(toolsUrl)};
+    import { ensureLocalToken, localTokenPath } from ${JSON.stringify(localTokenUrl)};
+    import { localProof } from ${JSON.stringify(authUrl)};
+
+    const dir = process.env.VIBESQUAD_HOME;
+    const token = ensureLocalToken(localTokenPath(dir));
+    const seen = [];
+    const ctxNoPort = createContext({
+      env: { VIBESQUAD_HOME: dir },
+      identity: { team: "vibesquad", lane: "desk", role: "owner" },
+      fetch: async (url) => {
+        seen.push(url);
+        throw Object.assign(new Error("blocked"), { cause: { code: "ECONNREFUSED" } });
+      },
+    });
+    let err = null;
+    try {
+      await ctxNoPort.spawnViaServer({ config: { provider: "claude", cwd: dir, title: "t" }, labels: {}, env: {} });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, "missing server.json must fail closed");
+    assert.equal(seen.length, 0, "must never call :4180 when VIBESQUAD_HOME is set without VIBESQUAD_PORT");
+    assert.match(err.message, /VIBESQUAD_HOME|VIBESQUAD_PORT|server\\.json/);
+
+    // With server.json naming the sandbox server's port, it connects there (never :4180).
+    const discPort = 51234;
+    fs.writeFileSync(path.join(dir, "server.json"), JSON.stringify({ port: discPort, pid: process.pid, bootId: "b1" }));
+    const seenDisc = [];
+    const ctxDisc = createContext({
+      env: { VIBESQUAD_HOME: dir },
+      identity: { team: "vibesquad", lane: "desk", role: "owner" },
+      fetch: async (url) => {
+        seenDisc.push(url);
+        const u = new URL(url);
+        if (u.pathname === "/__vibesquad/local-proof") {
+          return { ok: true, status: 200, json: async () => ({ proof: localProof(token, u.searchParams.get("c"), discPort), port: discPort }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ agent: { id: "rn-from-disc" } }) };
+      },
+    });
+    const out = await ctxDisc.spawnViaServer({ config: { provider: "claude", cwd: dir, title: "t" }, labels: {}, env: {} });
+    assert.equal(out.id, "rn-from-disc");
+    assert.ok(seenDisc.every((u) => new URL(u).port === String(discPort)), "must talk only to server.json port");
+  `;
+  const cleanEnv = { ...process.env, VIBESQUAD_HOME: dir };
+  delete cleanEnv.VIBESQUAD_PORT;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  delete cleanEnv.VITEST;
+  delete cleanEnv.NODE_ENV;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    env: cleanEnv,
+    stdio: "pipe",
+  });
+});

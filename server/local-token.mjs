@@ -10,9 +10,37 @@ import { join } from "node:path";
 
 export const LOCAL_TOKEN_HEADER = "x-vibesquad-token";
 export const LOCAL_TOKEN_FILE = "local-token";
+export const SERVER_DISCOVERY_FILE = "server.json";
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 
 export const localTokenPath = (home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad")) => join(home, LOCAL_TOKEN_FILE);
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+}
+
+/**
+ * Port published by a live VS server for `home` (`<home>/server.json`), or null when missing, invalid, or stale.
+ * Mirrors runner.json discovery; the caller still proves the listener holds `home`'s local token before sending it.
+ */
+export function readServerPort(home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad")) {
+  if (!home) return null;
+  try {
+    const info = JSON.parse(readFileSync(join(home, SERVER_DISCOVERY_FILE), "utf8"));
+    const port = Number(info?.port);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return null;
+    if (info?.pid !== undefined && !isPidAlive(Number(info.pid))) return null;
+    return port;
+  } catch {
+    return null;
+  }
+}
 
 /** The token, or null when the file is missing or malformed (server not started yet). */
 export function readLocalToken(file = localTokenPath()) {
@@ -156,7 +184,13 @@ export async function fetchWithLocalToken(
       });
     } catch (e) {
       if (e?.proofFailed) throw e;
-      throw unreachableError(port, e);
+      const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+      const code = e?.cause?.code ?? e?.code;
+      const preConnect = !timedOut && (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH");
+      throw Object.assign(unreachableError(port, e), {
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(preConnect ? {} : { mayHaveBeenSent: true }),
+      });
     }
   } finally {
     client?.close();

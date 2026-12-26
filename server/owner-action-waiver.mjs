@@ -31,7 +31,7 @@ export const reviewWaiverAction = {
 
   async preview(args, context) {
     if (context.card.squad !== args.team) throw invalid("Waiver must belong to the proposing Squad");
-    if (context.card.lane !== args.lane) throw invalid("Waiver must belong to the proposing lane");
+    if (context.card.lane !== args.lane) throw invalid("Waiver must belong to the proposing lane; that lane's own lead must raise it (even the Overlord cannot raise it from the hub lane)");
     const target = { ...args, scope: "branch", maxUses: 1 };
     const { grants } = await ownerReviewWaiver("GET", context);
     return {
