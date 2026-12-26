@@ -65,64 +65,71 @@ function cleanup(t, dir, r, srv) {
   });
 }
 
-test('idea-2491: owner chat, serverPing/watch ping, and archived retired lead redirect to live successor', async (t) => {
+test('idea-2491 (H1): agent sends to retired lead (live or archived) redirect to live successor; owner and server sends stay on addressed lead', async (t) => {
   const dir = tmp();
   const s = fakeSpawn();
   const r = boot(dir, s);
   cleanup(t, dir, r);
 
+  const worker = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootw', meta: { team: 'sq', lane: 'feat', role: 'worker', labels: { team: 'sq', lane: 'feat', role: 'worker' } } });
   const lead1 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot1', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } } });
   const lead2 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot2', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } } });
   await tick();
-  s.childOf(lead1).finish();
-  s.childOf(lead2).finish();
+  for (const id of [worker, lead1, lead2]) s.childOf(id).finish();
   await tick();
 
   r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
 
-  // Owner chat
+  // Another agent's send redirects to live successor
+  const ackAgent = r.send(lead1, 'worker report', { senderId: worker });
+  assert.equal(ackAgent.redirectedTo, lead2);
+  await tick();
+  s.childOf(lead2).finish();
+  await tick();
+
+  // Owner chat and server pings stay with the addressed lead (H1)
   const ackOwner = r.send(lead1, 'owner hello', { owner: true });
-  assert.equal(ackOwner.redirectedTo, lead2);
+  assert.equal(ackOwner.redirectedTo, undefined);
   await tick();
-  s.childOf(lead2).finish();
-  await tick();
-
-  // Server ping / watch ping / worker finish notice
-  const ackPing = r.send(lead1, 'watch ping: worker done', { serverPing: true });
-  assert.equal(ackPing.redirectedTo, lead2);
-  await tick();
-  s.childOf(lead2).finish();
+  s.childOf(lead1).finish();
   await tick();
 
-  // Archived retired lead also redirects to live successor instead of throwing "not running"
+  const ackPing = r.send(lead1, 'server ping', { serverPing: true });
+  assert.equal(ackPing.redirectedTo, undefined);
+  await tick();
+  s.childOf(lead1).finish();
+  await tick();
+
+  // Archived retired lead also redirects agent sends to live successor instead of throwing "not running"
   r.archive(lead1);
-  const ackArchived = r.send(lead1, 'after archive', { owner: true });
+  const ackArchived = r.send(lead1, 'after archive', { senderId: worker });
   assert.equal(ackArchived.redirectedTo, lead2);
   await tick();
   s.childOf(lead2).finish();
   await tick();
 
-  assert.deepEqual(s.textsOf(lead1), ['boot1'], 'retired lead1 must never receive redirected messages');
-  assert.deepEqual(s.textsOf(lead2), ['boot2', 'owner hello', 'watch ping: worker done', 'after archive']);
+  assert.deepEqual(s.textsOf(lead1), ['boot1', 'owner hello', 'server ping']);
+  assert.deepEqual(s.textsOf(lead2), ['boot2', 'worker report', 'after archive']);
 });
 
-test('idea-2491: chain of two handoffs (lead1 -> lead2 -> lead3) redirects to lead3', async (t) => {
+test('idea-2491: chain of two handoffs (lead1 -> lead2 -> lead3) redirects agent sends to lead3', async (t) => {
   const dir = tmp();
   const s = fakeSpawn();
   const r = boot(dir, s);
   cleanup(t, dir, r);
 
+  const worker = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootw', meta: { team: 'sq', lane: 'feat', role: 'worker', labels: { team: 'sq', lane: 'feat', role: 'worker' } } });
   const lead1 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot1', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } } });
   const lead2 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot2', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } } });
   const lead3 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot3', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '3' } } });
   await tick();
-  for (const id of [lead1, lead2, lead3]) s.childOf(id).finish();
+  for (const id of [worker, lead1, lead2, lead3]) s.childOf(id).finish();
   await tick();
 
   r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
   r.updateMeta(lead2, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '2', 'handoff-successor': lead3 } });
 
-  const ack = r.send(lead1, 'across two handoffs', { owner: true });
+  const ack = r.send(lead1, 'across two handoffs', { senderId: worker });
   assert.equal(ack.redirectedTo, lead3);
   await tick();
   assert.deepEqual(s.textsOf(lead1), ['boot1']);
@@ -130,28 +137,40 @@ test('idea-2491: chain of two handoffs (lead1 -> lead2 -> lead3) redirects to le
   assert.deepEqual(s.textsOf(lead3), ['boot3', 'across two handoffs']);
 });
 
-test('idea-2491: retired lead with no live successor throws clear 409 error; cycle in handoff-successor does not loop', async (t) => {
+test('idea-2491: retired lead with no live successor throws clear 409 error for agent sends; cycle does not loop; errored successor is not live (M1)', async (t) => {
   const dir = tmp();
   const s = fakeSpawn();
   const r = boot(dir, s);
   cleanup(t, dir, r);
 
+  const worker = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootw', meta: { team: 'sq', lane: 'feat', role: 'worker', labels: { team: 'sq', lane: 'feat', role: 'worker' } } });
   const lead1 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot1', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } } });
   const lead2 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot2', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } } });
   await tick();
-  s.childOf(lead1).finish();
-  s.childOf(lead2).finish();
+  for (const id of [worker, lead1, lead2]) s.childOf(id).finish();
   await tick();
 
   r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
   r.updateMeta(lead2, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '2', 'handoff-successor': lead1 } });
 
   assert.throws(
-    () => r.send(lead1, 'nobody home', { owner: true }),
+    () => r.send(lead1, 'nobody home', { senderId: worker }),
     (err) => /retired and has no live successor/.test(err.message) && err.status === 409,
   );
   assert.deepEqual(s.textsOf(lead1), ['boot1']);
   assert.deepEqual(s.textsOf(lead2), ['boot2']);
+
+  // M1: a successor in status 'error' must not be counted as live
+  const leadErr = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootErr', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '3' } } });
+  await tick();
+  r.live.get(leadErr).status = 'error';
+  r.store.append(leadErr, 'status', { status: 'error' });
+  r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': leadErr } });
+  assert.equal(r.status(leadErr).status, 'error');
+  assert.throws(
+    () => r.send(lead1, 'to errored successor', { senderId: worker }),
+    (err) => /retired and has no live successor/.test(err.message) && err.status === 409,
+  );
 });
 
 test('idea-2491: clientMsgId deduplicates across redirect (old lead then new lead) so message lands once', async (t) => {
@@ -160,21 +179,21 @@ test('idea-2491: clientMsgId deduplicates across redirect (old lead then new lea
   const r = boot(dir, s);
   cleanup(t, dir, r);
 
+  const worker = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootw', meta: { team: 'sq', lane: 'feat', role: 'worker', labels: { team: 'sq', lane: 'feat', role: 'worker' } } });
   const lead1 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot1', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } } });
   const lead2 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot2', meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } } });
   await tick();
-  s.childOf(lead1).finish();
-  s.childOf(lead2).finish();
+  for (const id of [worker, lead1, lead2]) s.childOf(id).finish();
   await tick();
   r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
 
-  const ack1 = r.send(lead1, 'once only', { owner: true, clientMsgId: 'msg-dedupe-1' });
+  const ack1 = r.send(lead1, 'once only', { senderId: worker, clientMsgId: 'msg-dedupe-1' });
   assert.equal(ack1.redirectedTo, lead2);
   // Retry to old lead
-  const ack2 = r.send(lead1, 'once only', { owner: true, clientMsgId: 'msg-dedupe-1' });
+  const ack2 = r.send(lead1, 'once only', { senderId: worker, clientMsgId: 'msg-dedupe-1' });
   assert.equal(ack2.redirectedTo, lead2);
   // Retry directly to new lead with same clientMsgId
-  const ack3 = r.send(lead2, 'once only', { owner: true, clientMsgId: 'msg-dedupe-1' });
+  const ack3 = r.send(lead2, 'once only', { senderId: worker, clientMsgId: 'msg-dedupe-1' });
   assert.equal(ack3.redirectedTo, undefined);
   await tick();
   assert.deepEqual(s.textsOf(lead2), ['boot2', 'once only']);
@@ -217,11 +236,12 @@ test('idea-2491: HTTP POST /agents/:id/input redirects retired lead and refuses 
   const { port } = srv.address();
   cleanup(t, dir, r, srv);
 
+  const worker = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootw', meta: { team: 'sqA', lane: 'feat', role: 'worker', labels: { team: 'sqA', lane: 'feat', role: 'worker' } } });
   const lead1 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot1', meta: { team: 'sqA', lane: 'feat', role: 'lead', labels: { team: 'sqA', lane: 'feat', role: 'lead', ord: '1' } } });
   const leadOtherSquad = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'bootB', meta: { team: 'sqB', lane: 'feat', role: 'lead', labels: { team: 'sqB', lane: 'feat', role: 'lead', ord: '2' } } });
   const lead2 = r.create({ provider: 'claude', cwd: process.cwd(), prompt: 'boot2', meta: { team: 'sqA', lane: 'feat', role: 'lead', labels: { team: 'sqA', lane: 'feat', role: 'lead', ord: '2' } } });
   await tick();
-  for (const id of [lead1, leadOtherSquad, lead2]) s.childOf(id).finish();
+  for (const id of [worker, lead1, leadOtherSquad, lead2]) s.childOf(id).finish();
   await tick();
   // Even if handoff-successor points to another Squad, runner must ignore it and pick same-Squad lead2
   r.updateMeta(lead1, { labels: { team: 'sqA', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': leadOtherSquad } });
@@ -229,7 +249,7 @@ test('idea-2491: HTTP POST /agents/:id/input redirects retired lead and refuses 
   const res = await fetch(`http://127.0.0.1:${port}/agents/${lead1}/input`, {
     method: 'POST',
     headers: { authorization: 'Bearer admin-tok', 'content-type': 'application/json' },
-    body: JSON.stringify({ text: 'via http', owner: true }),
+    body: JSON.stringify({ text: 'via http', senderId: worker }),
   });
   assert.equal(res.status, 202);
   const body = await res.json();

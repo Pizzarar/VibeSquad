@@ -1753,7 +1753,7 @@ export class Runner {
     }
     const fail = (message, extra = {}) => { try { this.store.append(id, 'error', { message: `bg-wake: ${message}`, ...extra }); } catch { /* log gone */ } };
     try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
-      if (err?.status === 409 && err.message === WORKTREE_CLEANUP_BUSY) {
+      if (err?.status === 409 && (err.message === WORKTREE_CLEANUP_BUSY || err.inSwap)) {
         const remaining = deadline - Date.now();
         if (remaining > 0) {
           const t = setTimeout(() => { this._bgWakeTimers.delete(t); this._forcedWake(id, work, heldMs, reason, deadline); }, Math.min(250, remaining));
@@ -2104,6 +2104,18 @@ export class Runner {
   // turn starts (drain hook in-turn, _drainRefusesHold at its end). A send that throws falls back to the old park.
   _wakeAfterBackground(id, entry) {
     const work = entry.heldWork;
+    // M1: while a swap is in flight (predecessor not yet retired), defer the bg-wake instead of dropping it so an
+    // abandoned swap (e.g. tab closed before retirement) never loses the old lead's background-shell wake.
+    if (this._resolveRetiredLeadTarget(id).inSwap) {
+      clearTimeout(entry.parkTimer);
+      entry.parkTimer = setTimeout(() => {
+        entry.parkTimer = null;
+        if (this._shutDown || this.live.get(id) !== entry || !entry.heldWork) return;
+        this._wakeAfterBackground(id, entry);
+      }, Math.min(250, this.parkGraceMs));
+      entry.parkTimer.unref?.();
+      return;
+    }
     entry.heldWork = null;
     this.store.append(id, 'bg-wake', { work });
     try { this.send(id, bgWakeText(work), { origin: 'bg-wake' }); this._pump(); } catch (err) { // pump: a wake queued behind a turn cap leaves this agent idle-parkable, so a job waiting for room may now fit
@@ -2509,9 +2521,8 @@ export class Runner {
 
   _resumeAgent(id) {
     if (this.live.has(id) || this.queue.some((j) => j.id === id)) return true;
-    // idea-3186 Race 2: re-check retired/mid-swap state AFTER any async budget await so resume() never revives a retired lead.
-    const resolved = this._resolveRetiredLeadTarget(id);
-    if (resolved.retired && (resolved.targetId || !resolved.autoArchived)) return false;
+    // idea-3186 Race 2 (H3): refuse resume only for a lead caught mid-swap, not every retired lead.
+    if (this._resolveRetiredLeadTarget(id).inSwap) return false;
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
     if (!spec) return false;
@@ -2821,6 +2832,7 @@ export class Runner {
     const isLiveLead = (candSt) => (
       Boolean(candSt)
       && candSt.status !== 'exited'
+      && candSt.status !== 'error'
       && !candSt.exit
       && !candSt.archivedAt
       && !isRetiredMeta(candSt.meta)
@@ -2831,14 +2843,17 @@ export class Runner {
     if (retired) {
       this._swapInFlight?.delete(id);
     } else {
-      // idea-3233: between vs.swap-if-idle successor spawn and predecessor retirement, redirect sends/workers to the successor.
+      // idea-3233 (M1): between vs.swap-if-idle successor spawn and predecessor retirement, a swap is only in-flight
+      // while the successor is still live and booting (queued/starting/running). Once the successor finishes booting
+      // without retiring the predecessor (e.g. tab closed) or enters error/exited/archived, the in-flight mark ends.
       const swapSucc = this._swapInFlight?.get(id);
-      if (!swapSucc) return { retired: false };
+      if (!swapSucc) return { retired: false, inSwap: false };
       let succSt = null;
       try { succSt = this.store.exists(swapSucc) ? this.status(swapSucc) : null; } catch { succSt = null; }
-      if (isLiveLead(succSt)) return { retired: true, targetId: swapSucc, autoArchived: false };
+      const succBooting = succSt && (succSt.status === 'queued' || succSt.status === 'starting' || succSt.status === 'running');
+      if (isLiveLead(succSt) && succBooting) return { retired: true, inSwap: true, targetId: swapSucc, autoArchived: false, revived: false };
       this._swapInFlight.delete(id);
-      return { retired: false };
+      return { retired: false, inSwap: false };
     }
     const visited = new Set([id]);
     let curMeta = st.meta;
@@ -2850,7 +2865,7 @@ export class Runner {
       let nextSt = null;
       try { nextSt = this.status(nextId); } catch { break; }
       if (!nextSt || !sameLane(nextSt.meta)) break;
-      if (isLiveLead(nextSt)) return { retired: true, targetId: nextId, autoArchived: false };
+      if (isLiveLead(nextSt)) return { retired: true, inSwap: false, targetId: nextId, autoArchived: false, revived: false };
       if (isRetiredLeadMeta(nextSt.meta)) { curMeta = nextSt.meta; continue; }
       break;
     }
@@ -2868,10 +2883,11 @@ export class Runner {
           best = { id: other, ord, ts };
         }
       }
-      if (best) return { retired: true, targetId: best.id, autoArchived: false };
+      if (best) return { retired: true, inSwap: false, targetId: best.id, autoArchived: false, revived: false };
     }
     const autoArchived = Boolean(st.archivedAt && st.meta?.labels?.['vs.auto-archived'] === '1');
-    return { retired: true, targetId: null, autoArchived };
+    const revived = Boolean(!st.archivedAt && (this._revivedRetired?.has(id) || st.meta?.labels?.['vs.auto-archived'] === ''));
+    return { retired: true, inSwap: false, targetId: null, autoArchived, revived };
   }
 
   send(id, text, opts = {}) {
@@ -2879,13 +2895,16 @@ export class Runner {
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
       // idea-3186 Race 1: a background-shell exit wake must never start a new turn on a retired or mid-swap lead.
-      if (this._resolveRetiredLeadTarget(id).retired) {
+      const resolved = this._resolveRetiredLeadTarget(id);
+      if (resolved.retired) {
         const err = new Error(`agent ${id} is retired/swapping; skipping bg-wake`);
         err.status = 409;
         err.code = 'RETIRED_BG_WAKE';
+        if (resolved.inSwap) err.inSwap = true;
         throw err;
       }
-    } else if (opts.steerOnly !== true) {
+    } else if (opts.steerOnly !== true && opts.senderId) {
+      // H1: only another agent's send to a retired (or mid-swap) lead is redirected; owner and server sends stay on `id`.
       const resolved = this._resolveRetiredLeadTarget(id);
       if (resolved.retired) {
         if (resolved.targetId) {
@@ -2894,7 +2913,7 @@ export class Runner {
             targetId = resolved.targetId;
             redirectedTo = resolved.targetId;
           }
-        } else if (!resolved.autoArchived) {
+        } else if (!resolved.autoArchived && !resolved.revived) {
           const err = new Error(`agent ${id} is retired and has no live successor`);
           err.status = 409;
           err.code = 'RETIRED_NO_SUCCESSOR';
@@ -3294,6 +3313,7 @@ export class Runner {
         e.archiveTimer.unref?.();
       }
     } else this._reapArchivedNotLive(id);
+    this._revivedRetired?.delete(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
@@ -3332,8 +3352,10 @@ export class Runner {
         if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
       }
       if (!isDirectory) throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
+      const wasAutoArchived = this._fold(id)?.meta?.labels?.['vs.auto-archived'] === '1';
       this._clearArchive(this.live.get(id));
       this.store.append(id, 'unarchive', {});
+      if (wasAutoArchived) (this._revivedRetired ??= new Set()).add(id);
     });
   }
 

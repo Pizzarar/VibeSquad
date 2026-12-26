@@ -83,10 +83,10 @@ function cleanup(t, dir, r, srv) {
 }
 
 // ── Race 1: bg-wake / wake starts a turn on a retired or mid-swap lead ──
-test('idea-3186 Race 1: bg-wake does not start a turn on a retired or mid-swap lead', async (t) => {
+test('idea-3186 Race 1 (M1): bg-wake does not start a turn on a mid-swap or retired lead; abandoned swap does not lose deferred bg-wake', async (t) => {
   const dir = tmp();
   const s = fakeSpawn();
-  const r = boot(dir, s);
+  const r = boot(dir, s, { parkGraceMs: 60_000 });
   cleanup(t, dir, r);
 
   const lead1 = r.create({
@@ -99,7 +99,7 @@ test('idea-3186 Race 1: bg-wake does not start a turn on a retired or mid-swap l
   s.childOf(lead1).finish();
   await tick();
 
-  // Start a vs.swap-if-idle swap (lead1 is now in _swapInFlight before retirement)
+  // Start a vs.swap-if-idle swap (lead2 is booting -> lead1 is mid-swap before retirement)
   const lead2 = r.create({
     provider: 'claude',
     cwd: process.cwd(),
@@ -112,27 +112,39 @@ test('idea-3186 Race 1: bg-wake does not start a turn on a retired or mid-swap l
     },
   });
   await tick();
-  s.childOf(lead2).finish();
-  await tick();
 
-  // Background work exits during the swap window -> _wakeAfterBackground calls send(..., { origin: 'bg-wake' })
+  // Direct bg-wake send during the swap window is refused with 409 + inSwap
   assert.throws(
     () => r.send(lead1, 'background work exited', { origin: 'bg-wake' }),
-    (err) => err.status === 409 && /retired|swapping/i.test(err.message),
+    (err) => err.status === 409 && err.inSwap === true && /retired|swapping/i.test(err.message),
   );
   assert.deepEqual(s.textsOf(lead1), ['boot1'], 'mid-swap lead1 must not start a bg-wake turn');
 
-  // Also after retirement
+  // M1: _wakeAfterBackground defers while mid-swap; if the swap is abandoned (lead2 finishes booting without retiring lead1),
+  // the deferred bg-wake is delivered instead of lost.
+  const entry1 = r.live.get(lead1);
+  assert.ok(entry1, 'lead1 is still live');
+  entry1.heldWork = [{ pid: 1234, cmd: 'sleep 1' }];
+  r._wakeAfterBackground(lead1, entry1);
+  assert.ok(entry1.heldWork, 'heldWork stays armed while swap is in flight');
+  assert.deepEqual(s.textsOf(lead1), ['boot1']);
+  // Swap abandoned: lead2 finishes booting without retiring lead1; deferred timer (<=250ms) retries and delivers wake
+  s.childOf(lead2).finish();
+  await tick(350);
+  assert.ok(s.textsOf(lead1).some((txt) => /Background work/i.test(txt)), 'abandoned swap must still deliver deferred bg-wake');
+  s.childOf(lead1).finish();
+  await tick();
+
+  // After retirement, bg-wake is permanently refused
   r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
   assert.throws(
     () => r.send(lead1, 'background work exited after retire', { origin: 'bg-wake' }),
-    (err) => err.status === 409 && /retired|swapping/i.test(err.message),
+    (err) => err.status === 409 && !err.inSwap && /retired|swapping/i.test(err.message),
   );
-  assert.deepEqual(s.textsOf(lead1), ['boot1'], 'retired lead1 must not start a bg-wake turn');
 });
 
-// ── Race 2: metered resume() admits after budget await ──
-test('idea-3186 Race 2: metered resume() refuses to admit when lead retires during budget await', async (t) => {
+// ── Race 2 (H3): metered resume() refuses only a lead caught mid-swap, not every retired lead ──
+test('idea-3186 Race 2 (H3): metered resume() refuses when lead enters mid-swap during budget await, but allows retired lead not mid-swap', async (t) => {
   const dir = tmp();
   const s = fakeSpawn();
   const r = boot(dir, s);
@@ -144,15 +156,8 @@ test('idea-3186 Race 2: metered resume() refuses to admit when lead retires duri
     prompt: 'boot1',
     meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1' } },
   });
-  const lead2 = r.create({
-    provider: 'claude',
-    cwd: process.cwd(),
-    prompt: 'boot2',
-    meta: { team: 'sq', lane: 'feat', role: 'lead', labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2' } },
-  });
   await tick();
   s.childOf(lead1).finish();
-  s.childOf(lead2).finish();
   await tick();
 
   // Park lead1 so resume() will try to revive it
@@ -161,19 +166,38 @@ test('idea-3186 Race 2: metered resume() refuses to admit when lead retires duri
 
   // Inject deterministic barrier in _withBudget (simulating async metered checkPoolBudget)
   const b = barrier();
+  const origWithBudget = r._withBudget.bind(r);
   r._withBudget = (_id, _model, apply) => b.wait().then(apply);
 
   const resumePromise = r.resume(lead1);
   await b.arrived;
 
-  // While resume() is suspended at the budget await, lead1 is retired to lead2
-  r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
+  // While resume() is suspended at the budget await, a One Chat swap starts for lead1
+  const lead2 = r.create({
+    provider: 'claude',
+    cwd: process.cwd(),
+    prompt: 'boot2',
+    meta: {
+      team: 'sq',
+      lane: 'feat',
+      role: 'lead',
+      labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '2', 'vs.handoff-from': lead1, 'vs.swap-if-idle': '1' },
+    },
+  });
+  await tick();
 
   b.release();
   const resumed = await resumePromise;
-  assert.equal(resumed, false, 'resume() must return false when lead retired during budget await');
-  assert.equal(r.live.has(lead1), false, 'retired lead1 must not be resumed');
-  assert.equal(r.queue.some((j) => j.id === lead1), false, 'retired lead1 must not be queued');
+  assert.equal(resumed, false, 'resume() must return false when lead is caught mid-swap');
+  assert.equal(r.live.has(lead1), false, 'mid-swap lead1 must not be resumed');
+  assert.equal(r.queue.some((j) => j.id === lead1), false, 'mid-swap lead1 must not be queued');
+
+  // Once lead1 is retired (no longer mid-swap), resume() is allowed again (H3)
+  r._withBudget = origWithBudget;
+  r.updateMeta(lead1, { labels: { team: 'sq', lane: 'feat', role: 'former-lead', ord: '1', 'handoff-successor': lead2 } });
+  const resumedRetired = await r.resume(lead1);
+  assert.equal(resumedRetired, true, 'retired lead not mid-swap must still be resumable');
+  s.childOf(lead2).finish();
 });
 
 // ── Race 3: failed spawnSuccessor in auto-250 / hard-300 leaves stamps/sets stuck ──
@@ -205,6 +229,8 @@ test('idea-3186 Race 3: auto-250 and hard-300 roll back in-memory set and label 
     };
     agents.set(lead.id, lead);
     let createAttempt = 0;
+    const clearBarrier = barrier();
+    let blockedClear = false;
     const coord = createLeadHandoffCoordinator({
       rootDir: dir,
       baseHome: dir,
@@ -214,6 +240,11 @@ test('idea-3186 Race 3: auto-250 and hard-300 roll back in-memory set and label 
       setLabels: async (id, labels, title) => {
         const a = agents.get(id);
         if (!a) return;
+        // M2: pause during the rollback label clear to prove the in-memory claim is still held until the clear finishes.
+        if (labels && labels[labelKey] === '' && !blockedClear) {
+          blockedClear = true;
+          await clearBarrier.wait();
+        }
         if (labels) a.labels = { ...a.labels, ...labels };
         if (title) a.title = title;
       },
@@ -228,7 +259,13 @@ test('idea-3186 Race 3: auto-250 and hard-300 roll back in-memory set and label 
       reownWatches: async () => ({ reowned: [] }),
     });
 
-    await assert.rejects(() => coord.evaluateLead(lead), /transient spawn failure/);
+    const firstPromise = coord.evaluateLead(lead);
+    await clearBarrier.arrived;
+    // Concurrent tick while rollback label clear is awaited MUST still see the in-memory claim (M2)
+    const concurrent = await coord.evaluateLead({ ...lead, labels: { ...lead.labels, [labelKey]: '' } });
+    assert.equal(concurrent.triggered, false, `${stage}: in-memory claim must stay held until label clear completes`);
+    clearBarrier.release();
+    await assert.rejects(() => firstPromise, /transient spawn failure/);
     assert.equal(lead.labels[labelKey] || '', '', `${stage}: stamp ${labelKey} must be cleared after failed spawn`);
 
     // Retry must succeed instead of being permanently stuck at triggered: false
@@ -310,8 +347,19 @@ test('idea-3186 Race 5: evicting a dead pending successor rolls back inherited w
     parentAgentId: lead.id,
     labels: { team: 'sq', lane: 'feat', role: 'worker', 'vs.parent': lead.id },
   };
+  const movedWorker = {
+    id: 'rn-worker-moved',
+    title: 'Worker Moved',
+    provider: 'claude',
+    model: 'claude-sonnet-4-6',
+    cwd: dir,
+    status: 'running',
+    parentAgentId: lead.id,
+    labels: { team: 'sq', lane: 'feat', role: 'worker', 'vs.parent': lead.id },
+  };
   agents.set(lead.id, lead);
   agents.set(worker.id, worker);
+  agents.set(movedWorker.id, movedWorker);
 
   const watchOwners = new Map([['w-1', lead.id]]);
   const reownCalls = [];
@@ -348,19 +396,25 @@ test('idea-3186 Race 5: evicting a dead pending successor rolls back inherited w
     },
   });
 
-  // First handoff spawns succ-1 (pending confirmation), moves worker + watch to succ-1
+  // First handoff spawns succ-1 (pending confirmation), moves workers + watch to succ-1
   const first = await coord.triggerSelfHandoff(lead, { retireImmediately: false });
   assert.equal(first.successorId, 'rn-succ-1');
   assert.equal(worker.labels['vs.parent'], 'rn-succ-1');
+  assert.equal(movedWorker.labels['vs.parent'], 'rn-succ-1');
   assert.equal(watchOwners.get('w-1'), 'rn-succ-1');
+
+  // L1: movedWorker has since moved to a newer lead before succ-1 is evicted
+  movedWorker.labels['vs.parent'] = 'rn-other-lead';
+  movedWorker.parentAgentId = 'rn-other-lead';
 
   // succ-1 dies (archived) before confirmTakeover
   agents.get('rn-succ-1').archivedAt = new Date().toISOString();
 
-  // Retry handoff evicts succ-1 and spawns succ-2: worker and watch must end up on succ-2, NOT stranded on dead succ-1
+  // Retry handoff evicts succ-1 and spawns succ-2: worker and watch must end up on succ-2, while movedWorker stays on rn-other-lead
   const second = await coord.triggerSelfHandoff(lead, { retireImmediately: false });
   assert.equal(second.successorId, 'rn-succ-2');
   assert.equal(worker.labels['vs.parent'], 'rn-succ-2', 'worker must be rolled back and transferred to succ-2');
+  assert.equal(movedWorker.labels['vs.parent'], 'rn-other-lead', 'L1: worker moved to another lead must not be pulled back');
   assert.equal(watchOwners.get('w-1'), 'rn-succ-2', 'watch must be rolled back and transferred to succ-2');
 });
 
