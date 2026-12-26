@@ -101,7 +101,8 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWa
   .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from "./token-flag-text.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
-writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "drafts.mjs"), transformSync("drafts.ts", readFileSync(join(ROOT, "src", "drafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace(/from "\.\/drafts(?:\.ts)?"/, 'from "./drafts.mjs"'));
 writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(join(ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 

@@ -4942,6 +4942,36 @@ export function BoringDecisionDesk({
     const linkedFeature = mockLinkedFeature;
     const showSide = Boolean(attachment || linkedFeature);
     const leanChoice: StagedChoice = leanAlt >= 0 ? { choice: `alt:${leanAlt}` } : { choice: "lean" };
+    const savedPick: StagedChoice | null =
+      sel && sel.choice !== "reply" && sel.choice !== "dismiss"
+        ? (sel.choice === "not"
+            ? (rowType === "yesno" ? sel : null)
+            : sel.choice === "lean"
+              ? (hasLean ? sel : null)
+              : (item.alts?.[Number(sel.choice.slice(4))]?.trim() ? sel : null))
+        : null;
+    const otherPickStaged = Boolean(savedPick && !leanStaged);
+    const primaryChoice: StagedChoice = otherPickStaged && savedPick
+      ? { choice: savedPick.choice }
+      : leanChoice;
+    const pickedRaw = primaryChoice.choice === "not"
+      ? notChoiceLabel(item)
+      : primaryChoice.choice === "lean"
+        ? (item.lean ?? "")
+        : (item.alts?.[Number(primaryChoice.choice.slice(4))] ?? "");
+    const pickedText = splitOptionText(pickedRaw);
+    const pickedLabel = pickedText.label || primaryChoice.choice;
+    const primaryLabel = otherPickStaged
+      ? (pickFailed
+          ? `Send again: ${pickedLabel}`
+          : typedReply
+            ? `Send ${pickedLabel} and your note`
+            : `Send ${pickedLabel}`)
+      : (leanStaged && pickFailed
+          ? "Send again"
+          : typedReply
+            ? "Go with this and your note"
+            : "Go with this");
     const nonLeanAlts = (item.alts ?? [])
       .map((alt, idx) => ({ alt, idx }))
       .filter(({ alt, idx }) => alt.trim().length > 0 && idx !== leanAlt);
@@ -5053,22 +5083,23 @@ export function BoringDecisionDesk({
             ) : (
               <>
                 {canAnswer && hasLean && !bareUnresolved && (
-                  <div className="bdd-mock-lean-box" data-testid={`decide-mock-lean-box-${item.id}`}>
+                  <div className={`bdd-mock-lean-box${leanStaged || otherPickStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
-                      <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
-                      <span className="bdd-mock-lean-title"><AskText text={leanText.label} /></span>
-                      {leanText.detail && <p className="bdd-mock-lean-rationale"><AskText text={leanText.detail} /></p>}
-                      {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
+                      <span className="bdd-mock-lean-kicker mock-px">{otherPickStaged ? (pickFailed ? "Not sent yet" : "Your saved pick") : "I'd pick this"}</span>
+                      <span className="bdd-mock-lean-title"><AskText text={otherPickStaged ? pickedLabel : leanText.label} /></span>
+                      {(otherPickStaged ? pickedText.detail : leanText.detail) && <p className="bdd-mock-lean-rationale"><AskText text={otherPickStaged ? pickedText.detail : leanText.detail} /></p>}
+                      {!otherPickStaged && rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
                         <button
                           type="button"
                           className="mock-b1"
-                          data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                          data-testid={otherPickStaged ? `decide-mock-send-saved-${item.id}` : (leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`)}
+                          aria-pressed={otherPickStaged || leanStaged}
                           disabled={busy(item.id)}
-                          onClick={() => answerNow(item, leanChoice)}
+                          onClick={() => answerNow(item, primaryChoice)}
                         >
-                          {leanStaged && pickFailed ? "Send again" : typedReply ? "Go with this and your note" : "Go with this"}
+                          {primaryLabel}
                         </button>
                       </div>
                     </div>
@@ -5078,32 +5109,48 @@ export function BoringDecisionDesk({
                   <div className="bdd-mock-alts">
                     <button
                       type="button"
-                      className="bdd-mock-alt-btn"
+                      className={`bdd-mock-alt-btn${leanStaged ? " is-staged" : ""}`}
                       data-testid={`boring-decision-lean-${item.id}`}
+                      aria-pressed={leanStaged}
                       disabled={busy(item.id)}
                       onClick={() => answerNow(item, { choice: "lean" })}
                     >
-                      <span className="bdd-mock-alt-name">{`The agent's pick: ${item.lean}`}</span>
+                      <span className="bdd-mock-alt-name">{`${leanStaged ? "✓ " : ""}The agent's pick: ${item.lean}`}</span>
                       <span className="bdd-mock-q-sub">{`The agent did not say what this stands for.${hasSourceDisclosure(item) ? " Show source has its message." : ""}`}</span>
                     </button>
                   </div>
                 )}
                 {canAnswer && !hasLean && hasOptions && <p className="bdd-mock-hint">The agent did not recommend an option. Tap one to answer.</p>}
-                {canAnswer && nonLeanAlts.length > 0 && (
+                {canAnswer && (nonLeanAlts.length > 0 || (otherPickStaged && hasLean && !bareUnresolved)) && (
                   <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${item.ask}`}>
+                    {otherPickStaged && hasLean && !bareUnresolved && (
+                      <button
+                        type="button"
+                        className="bdd-mock-alt-btn"
+                        data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                        aria-pressed={false}
+                        disabled={busy(item.id)}
+                        onClick={() => answerNow(item, leanChoice)}
+                      >
+                        <span className="bdd-mock-alt-name"><AskText text={leanText.label} /></span>
+                        <span className="bdd-mock-q-sub">{leanText.detail ? `Agent's pick · ${leanText.detail}` : "Agent's pick"}</span>
+                      </button>
+                    )}
                     {nonLeanAlts.map(({ alt, idx }) => {
                       const key = `alt:${idx}` as const;
+                      const isPicked = sel?.choice === key;
                       const { label, detail } = splitOptionText(alt);
                       return (
                         <button
                           key={key}
                           type="button"
-                          className="bdd-mock-alt-btn"
+                          className={`bdd-mock-alt-btn${isPicked ? " is-staged" : ""}`}
                           data-testid={`boring-decision-alt-${item.id}-${idx}`}
+                          aria-pressed={isPicked}
                           disabled={busy(item.id)}
                           onClick={() => answerNow(item, { choice: key })}
                         >
-                          <span className="bdd-mock-alt-name"><AskText text={label} /></span>
+                          <span className="bdd-mock-alt-name">{isPicked ? "✓ " : ""}<AskText text={label} /></span>
                           {detail && <span className="bdd-mock-q-sub"><AskText text={detail} /></span>}
                         </button>
                       );
@@ -5138,12 +5185,13 @@ export function BoringDecisionDesk({
                   {canAnswer && rowType === "yesno" && (
                     <button
                       type="button"
-                      className="mock-t"
+                      className={`mock-t${sel?.choice === "not" ? " is-staged" : ""}`}
                       data-testid={`boring-decision-not-${item.id}`}
+                      aria-pressed={sel?.choice === "not"}
                       disabled={busy(item.id)}
                       onClick={() => answerNow(item, { choice: "not" })}
                     >
-                      {decisionOptionCount(item) >= 2 ? "None of these" : "Not that"}
+                      {`${sel?.choice === "not" ? "✓ " : ""}${decisionOptionCount(item) >= 2 ? "None of these" : "Not that"}`}
                     </button>
                   )}
                   {canAnswer && (
@@ -5704,7 +5752,7 @@ export function BoringDecisionDesk({
   // Held and blocked work sits below the mock's three groups, so a pinned line of counts keeps every group in view or one press away.
   const queueMark = (id: string) => locked.has(id)
     ? <span className="bdd-mock-q-staged">✓ Answered</span>
-    : staged[id] ? <span className="bdd-mock-q-staged">Draft</span> : null;
+    : staged[id] ? <span className="bdd-mock-q-staged">Not sent yet</span> : null;
   const mockJumps = [
     { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
     { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
