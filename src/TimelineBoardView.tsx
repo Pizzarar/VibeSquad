@@ -4,8 +4,9 @@ import { UnknownNote, WorkingSignal, useRunnerLink } from "./WorkingSignal";
 import { liveClaim, liveness } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
-import { LANE_BLOCKED_CAP, NO_LANE_ID } from "./timelineBoardLogic";
-import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, waitingGroups, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
+import { isBlockedUnitHold, LANE_BLOCKED_CAP, NO_LANE_ID, waitingLabel } from "./timelineBoardLogic";
+import { fetchFullLaneBlocked } from "./laneBlockedClient";
+import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, waitingGroups, type BoardFeedState, type BoardFilter, type WaitingGroup } from "./timelineBoardLayout";
 import "./timelineBoardView.css";
 
 export type { BoardFeedState };
@@ -77,10 +78,54 @@ function FoldControl({ hidden, noAgent, expanded, noun, onToggle }: { hidden: nu
   </button>;
 }
 
-function WaitingFold({ lane, open, onToggle, compact = false }: { lane: BoardLane; open: boolean; onToggle: () => void; compact?: boolean }) {
+function groupFetchedHolds(lane: Pick<BoardLane, "laneId" | "name">, units: readonly { id: string; goal: string; reason: string; feature?: string; needsOwner?: boolean }[]): WaitingGroup[] {
+  const byKey = new Map<string, WaitingGroup>();
+  for (const u of units) {
+    if (!isBlockedUnitHold(u)) continue;
+    const feat = (u.feature ?? "").trim();
+    const label = feat || waitingLabel(lane.name);
+    const key = feat ? `feat:${feat.toLowerCase()}` : "lane";
+    const item: BoardItem = {
+      key: `blocked:${lane.laneId.toLowerCase()}:${u.id}`,
+      bucket: "blocked",
+      source: "laneBlocked",
+      lane: lane.laneId,
+      title: label,
+      ...(feat ? { feature: feat } : {}),
+      fullGoal: u.goal.trim().replace(/\s+/g, " "),
+      state: "waiting",
+      hold: true,
+      reason: label,
+      reasonRecorded: true,
+      waitsOn: "other",
+    };
+    const cur = byKey.get(key);
+    if (cur) { cur.count += 1; cur.items.push(item); }
+    else byKey.set(key, { key, label, count: 1, items: [item] });
+  }
+  return [...byKey.values()].sort((a, b) => (a.key === "lane" ? 1 : b.key === "lane" ? -1 : a.label.localeCompare(b.label, "en", { sensitivity: "base" })));
+}
+
+function WaitingFold({ lane, open, onToggle, compact = false, projectId }: { lane: BoardLane; open: boolean; onToggle: () => void; compact?: boolean; projectId?: string }) {
   const { groups, more } = waitingGroups(lane);
   const count = lane.waitingCount;
+  const [fullState, setFullState] = useState<{ expanded: boolean; loading: boolean; error: string | null; groups: WaitingGroup[] | null; holdTotal: number }>({
+    expanded: false, loading: false, error: null, groups: null, holdTotal: 0,
+  });
   if (count <= 0) return null;
+  const loadFull = async () => {
+    if (!projectId) return;
+    setFullState(s => ({ ...s, expanded: true, loading: true, error: null }));
+    try {
+      const res = await fetchFullLaneBlocked(projectId, lane.laneId);
+      const nextGroups = groupFetchedHolds(lane, res.units);
+      const holdTotal = nextGroups.reduce((s, g) => s + g.count, 0);
+      setFullState({ expanded: true, loading: false, error: null, groups: nextGroups, holdTotal });
+    } catch (e) {
+      setFullState({ expanded: true, loading: false, error: e instanceof Error ? e.message : "Couldn't load the full list.", groups: null, holdTotal: 0 });
+    }
+  };
+  const shownGroups = fullState.expanded && fullState.groups ? fullState.groups : groups;
   const listId = `tb-hold-list-${safeLaneDir(lane.laneId)}`;
   return <div className={compact ? "tb-waiting tb-waiting-compact" : "tb-waiting"} data-open={open || undefined}>
     <button type="button" className="tb-waiting-line" data-testid={`tb-waiting-${lane.laneId}`} aria-expanded={open} aria-controls={listId}
@@ -88,7 +133,7 @@ function WaitingFold({ lane, open, onToggle, compact = false }: { lane: BoardLan
       <span aria-hidden="true">{open ? "▾" : "▸"}</span> {count} on hold
     </button>
     {open && <ul className="tb-waiting-list" id={listId} aria-label={`${lane.name} on hold`}>
-      {groups.map(g => <li key={g.key}>
+      {shownGroups.map(g => <li key={g.key}>
         <details className="tb-waiting-group">
           <summary>{g.label}{g.count > 1 ? ` (${g.count})` : ""}</summary>
           <ul className="tb-waiting-goals">
@@ -96,15 +141,39 @@ function WaitingFold({ lane, open, onToggle, compact = false }: { lane: BoardLan
           </ul>
         </details>
       </li>)}
-      {more > 0 && <li className="tb-waiting-more" title={`First ${LANE_BLOCKED_CAP} items in this lane shown (all ${count} on hold in docs/lanes/${safeLaneDir(lane.laneId)}/TASKS.json)`}>{more} more on hold, not shown here. Ask the Lead for the full list.</li>}
+      {more > 0 && (
+        <li className="tb-waiting-more" title={`First ${LANE_BLOCKED_CAP} items in this lane shown (all ${count} on hold in docs/lanes/${safeLaneDir(lane.laneId)}/TASKS.json)`}>
+          {!projectId ? (
+            <span>{more} more on hold — see docs/lanes/{safeLaneDir(lane.laneId)}/TASKS.json for all {count}.</span>
+          ) : !fullState.expanded ? (
+            <>
+              <span>{more} more on hold, not shown here. </span>
+              <button type="button" className="tb-waiting-more-btn" data-testid={`tb-waiting-more-${lane.laneId}`} onClick={() => void loadFull()}>
+                Show all {count} on hold
+              </button>
+            </>
+          ) : fullState.loading ? (
+            <span role="status">Loading full list…</span>
+          ) : fullState.error ? (
+            <span role="alert">{fullState.error} <button type="button" className="tb-waiting-more-btn" onClick={() => void loadFull()}>Retry</button></span>
+          ) : (
+            <>
+              {fullState.holdTotal < count && <span>Showing {fullState.holdTotal} of {count} on hold. </span>}
+              <button type="button" className="tb-waiting-more-btn" onClick={() => setFullState(s => ({ ...s, expanded: false }))}>
+                Show fewer
+              </button>
+            </>
+          )}
+        </li>
+      )}
     </ul>}
   </div>;
 }
 
-function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }: {
+function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live, projectId }: {
   live: boolean; lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem) => void;
   /** Which folded sides of this lane the owner opened. */
-  open: ReadonlySet<string>; onToggle: (side: string) => void;
+  open: ReadonlySet<string>; onToggle: (side: string) => void; projectId?: string;
 }) {
   const show = (bucket: BoardBucket) => !filter || filter === bucket;
   const finished = filter ? [] : lane.recentlyFinished;
@@ -141,14 +210,15 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
       {show("blocked") && lane.blockedMore > 0 && <span className="tb-plain" title="The feed lists only the first blocked items for this lane">{lane.blockedMore} blocked {lane.blockedMore === 1 ? "item" : "items"} without details</span>}
       {show("coming") && lane.coming.length > 0 && <div className="tb-coming">{com.shown.map(pick)}</div>}
       {show("coming") && control("coming", com.hidden, 0, "coming", lane.coming.length)}
-      {show("blocked") && lane.waitingCount > 0 && <WaitingFold lane={lane} open={open.has("waiting")} onToggle={() => onToggle("waiting")} />}
+      {show("blocked") && lane.waitingCount > 0 && <WaitingFold lane={lane} open={open.has("waiting")} onToggle={() => onToggle("waiting")} projectId={projectId} />}
     </div>
   </div>;
 }
 
-export function TimelineBoardView({ board, projectName, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle, statusUnknown = false }: {
+export function TimelineBoardView({ board, projectName, projectId, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle, statusUnknown = false }: {
   board: TimelineBoard;
   projectName: string;
+  projectId?: string;
   now: number;
   filter: BoardFilter;
   onFilter: (next: BoardFilter) => void;
@@ -250,13 +320,13 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>
       </ul>
       {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={effectiveQuietOpen || undefined}>
-        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"}{narrow ? "" : " hidden"}{quietWaiting ? ` · ${quietWaiting} on hold` : ""}{!allKnown ? " (part of the board did not load)" : ""} ·</span>
-          : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"}${narrow ? "" : " hidden"} · status unknown ·`} />}
+        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{quietWaiting ? ` · ${quietWaiting} on hold` : ""}{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+          : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"} hidden · status unknown ·`} />}
         <button type="button" aria-expanded={effectiveQuietOpen} aria-controls="tb-quiet-list" onClick={toggleQuiet}>{effectiveQuietOpen ? "hide" : "show"}</button>
       </div>}
     </div>
     {!fs.waiting && effectiveQuietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" data-narrow={narrow || undefined} id="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => l.waitingCount > 0
-      ? <li key={l.laneId} className="tb-quiet-wait" title={l.name}><span>{l.name}</span><WaitingFold lane={l} open={open.has(`${l.laneId}|waiting`)} onToggle={() => toggleSide(l.laneId, "waiting")} compact /></li>
+      ? <li key={l.laneId} className="tb-quiet-wait" title={l.name}><span>{l.name}</span><WaitingFold lane={l} open={open.has(`${l.laneId}|waiting`)} onToggle={() => toggleSide(l.laneId, "waiting")} compact projectId={projectId} /></li>
       : <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
     {fs.problems.length > 0 && <div className="tb-notice" role="alert">
       <span>{fs.problems.join(" ")}</span>
@@ -273,7 +343,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       <div className="tb-axis" aria-hidden="true"><span>Active · recently finished</span><span>Blocked · coming next</span></div>
       <div className="tb-lanes">
         <div className="tb-now" aria-hidden="true"><span>NOW</span></div>
-        {layout.lanes.map(lane => <Lane key={lane.laneId} live={live} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect}
+        {layout.lanes.map(lane => <Lane key={lane.laneId} live={live} lane={lane} filter={filter} now={now} selectedKey={shownSelection?.item.key ?? null} onSelect={onSelect} projectId={projectId}
           open={new Set([...open].filter(k => k.startsWith(`${lane.laneId}|`)).map(k => k.slice(lane.laneId.length + 1)))} onToggle={side => toggleSide(lane.laneId, side)} />)}
         {!layout.lanes.length && <p className="tb-empty">{filter ? !live ? <UnknownNote text="Status unknown: cannot tell." /> : !fs.known[filter] ? `Cannot tell what is ${BUCKET_LABEL[filter].toLowerCase()}: part of the board did not load.`
           : filter === "coming" ? "Nothing is listed as coming yet. Upcoming work appears once the feed lists promises or next-up lane units." : `Nothing ${BUCKET_LABEL[filter].toLowerCase()} right now.`

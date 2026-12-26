@@ -717,12 +717,18 @@ export function createDeviceRoutes({
             console.warn(`[device-routes] shutdown skipped stopping practice phone ${targetId}: a live peer holds the device lock, so the emulator is left running with no owner in this process`);
           }
           restorePrev();
+          const code = isBusy
+            ? "DEPLOY_BUSY"
+            : e?.code === "DEVICE_KEY_UNAVAILABLE"
+              ? "DEVICE_KEY_UNAVAILABLE"
+              : "LOCK_FAILED";
+          const status = isBusy ? 409 : 503;
           const msg = isPeer
             ? plainPracticeError("PEER_BUSY", "stop")
             : isBusy
               ? plainPracticeError("DEPLOY_BUSY", "stop")
               : "Couldn't check if another VibeSquad server is using this phone, so Stop paused for safety. Wait a moment and press Stop again.";
-          return { status: 409, ok: false, code: "DEPLOY_BUSY", error: msg, ...(isPeer ? { otherServer: true } : {}) };
+          return { status, ok: false, code, error: msg, ...(isPeer ? { otherServer: true } : {}) };
         }
       }
     }

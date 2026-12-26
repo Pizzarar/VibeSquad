@@ -9,6 +9,7 @@ import { ownerText } from "./featureTimelineLogic.ts";
 import { plainOwnerReason, type FeatureTimelineTiming, type TimelineGap } from "./featureTimelineTiming.ts";
 import { groupStatusLine, type FeatureGroup, type FeatureGroupCategory, type FeatureGroups, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups.ts";
 import { barPieces, plural } from "./featureGanttOrder.ts";
+import { isClosedWork } from "./shellV2Logic.ts";
 
 export const CALM_MAX_ROWS = 5;
 
@@ -560,7 +561,7 @@ export function confirmedBuiltNotLivePieces(
     ].map(v => (typeof v === "string" ? v.trim().toLowerCase() : "")).filter(Boolean);
     const matchedLanding = landedUnits.has(id) || landedWorkIds.has(id) || wShas.some(s => setHasSha(landedShas, s));
     const matchedUnknown = unknownUnits.has(id) || unknownWorkIds.has(id) || wShas.some(s => setHasSha(unknownShas, s));
-    if (w.state === "done" && (pendingRestartWork || (w.publish?.state !== "published" && w.retired?.outcome !== "merged"))) {
+    if (w.state === "done" && !isClosedWork(w) && (pendingRestartWork || (w.publish?.state !== "published" && w.retired?.outcome !== "merged"))) {
       if (!matchedLanding && (pendingRestartWork || !matchedUnknown)) {
         unlandedWorkIds.add(id);
         unlandedWorkKeys.add(`work:${rawId}`);

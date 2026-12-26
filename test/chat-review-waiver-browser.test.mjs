@@ -161,7 +161,7 @@ function makeRoutes({ entries, entriesByAgent, itemsRef, health, onPreview, onRu
     ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
     ["**/__vibesquad/decisions", (route) => route.fulfill({ json: { items: itemsRef.items, agentsOk: true } })],
     [/\/__vibesquad\/owner-actions\/preview(?:\?|$)/, (route) => onPreview ? onPreview(route) : route.fulfill({ json: makePreview(itemsRef.items[0]) })],
-    [/\/__vibesquad\/owner-actions\/run(?:\?|$)/, (route) => onRun ? onRun(route) : route.fulfill({ json: { ok: true, result: { grant: { id: "g-1", expires: Date.now() + 24 * 3_600_000 } } } })],
+    [/\/__vibesquad\/owner-actions\/run(?:\?|$)/, (route) => onRun ? onRun(route) : route.fulfill({ json: { ok: true, result: { grant: { id: "g-1", expires: Date.now() + 24 * 3_600_000, maxUses: 1 } } } })],
     [/\/runner\/agents\/[^/]+\/input(?:\?|$)/, (route) => {
       onInput?.(route.request().postDataJSON?.() ?? {});
       return route.fulfill({ json: { ok: true, delivered: true } });
@@ -353,7 +353,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
               runCalls++;
               runBody = route.request().postDataJSON?.() ?? null;
               itemsRef.items = [otherItem];
-              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-1", expires: Date.now() + 24 * 3_600_000 } } } });
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-1", expires: Date.now() + 24 * 3_600_000, maxUses: 1 } } } });
             },
           }),
         });
@@ -423,6 +423,9 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           assert.match(slideText, /A check by a different AI is required/);
           assert.match(slideText, /Works once, and ends 24 hours after you allow it/);
           assert.doesNotMatch(slideText, /Cross-family review required|Review waiver grant/);
+          // Solid297 L4: SkipPreviewDetails inside PhoneActionConfirmation must not repeat What is skipped / Limits.
+          const factLabels = await card.locator(".boring-waiver-facts dt").allInnerTexts();
+          assert.deepEqual(factLabels.map((s) => s.trim()), ["Where", "Covers", "Why"]);
           if (SHOTS_DIR && look === "default") {
             await card.first().evaluate((el) => el.scrollIntoView({ block: "center" }));
             await page.waitForTimeout(100);
@@ -435,6 +438,8 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
             assert.ok(btn.contrast >= 4.5, `confirm btn "${btn.label}" contrast ${btn.contrast.toFixed(2)} < 4.5 (${look}-${label}-${theme})`);
           }
           assert.match(confirmAudit.text, /Works once, and ends 24 hours after you allow it/);
+          // Solid297 L2: Cancel comes first in desktop confirm step too.
+          assert.equal(confirmAudit.buttons[0]?.label, "Cancel", `Cancel must be first button in confirm (${look}-${label}-${theme})`);
         }
         const captureSeries = Boolean(SHOTS_DIR) && ((look === "default" && theme === "dark") || (look === "psycho" && width <= 600 && theme === "light"));
         if (captureSeries) {
@@ -458,7 +463,8 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         }
         if (beforeGeom && afterGeom) {
           assert.ok(afterGeom.insideScroller, `result card must be fully inside scroller just after grant (${look}-${label}-${theme}): ${JSON.stringify(afterGeom)}`);
-          if (beforeGeom.cardTopInViewport >= 0) {
+          const alignedEnd = await card.first().evaluate((el) => Boolean(el.closest(".tl-waiver-slot-align-end")));
+          if (!alignedEnd && beforeGeom.cardTopInViewport >= 0) {
             assert.ok(afterGeom.cardTopInViewport <= beforeGeom.cardTopInViewport + 4, `result card dropped from ${beforeGeom.cardTopInViewport} to ${afterGeom.cardTopInViewport} (${look}-${label}-${theme})`);
           }
         }
@@ -477,6 +483,11 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           const settledGeom = await cardGeometry(page);
           assert.ok(settledGeom && settledGeom.gap <= 2, `settled slot kept blank gap of ${settledGeom?.gap}px (${look}-${label}-${theme})`);
           assert.ok(settledGeom && settledGeom.insideScroller, `settled card must be inside scroller (${look}-${label}-${theme}): ${JSON.stringify(settledGeom)}`);
+          // Solid297 L1: phone result must not jump 342 px when the 0.8s reserve collapses.
+          if (width <= 600 && afterGeom && settledGeom) {
+            const topShift = Math.abs(settledGeom.cardTopInViewport - afterGeom.cardTopInViewport);
+            assert.ok(topShift <= 48, `phone result jumped ${topShift}px at 0.8s (${look}-${label}-${theme}): after=${JSON.stringify(afterGeom)} settled=${JSON.stringify(settledGeom)}`);
+          }
           if (captureSeries) {
             await page.screenshot({ path: join(SHOTS_DIR, `series-${look}-${label}-${theme}-settled.png`), fullPage: false });
           }
@@ -644,7 +655,7 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
             onPreview: (route) => route.fulfill({ json: makePreview(liveItem, { expiresAfterMs: 7 * 24 * 3_600_000, maxUses: 3 }) }),
             onRun: (route) => {
               itemsRef.items = [];
-              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-3", expires: Date.now() + 7 * 24 * 3_600_000 } } } });
+              return route.fulfill({ json: { ok: true, result: { grant: { id: "g-3", expires: Date.now() + 7 * 24 * 3_600_000, maxUses: 3 } } } });
             },
           }),
         });
@@ -670,6 +681,35 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         assert.match(settledText, /3 times/i);
         assert.doesNotMatch(settledText, /\bonce\b/i);
         await page.close?.();
+        // Solid296 L3: if server grant omits maxUses, UI must NOT fall back to preview.maxUses (3).
+        {
+          const itemsRef = { items: [liveItem] };
+          const { page } = await openPage({
+            url: null,
+            contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+            initScript: makeInit("dark", "default"),
+            routeHandlers: makeRoutes({
+              entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+              itemsRef,
+              onPreview: (route) => route.fulfill({ json: makePreview(liveItem, { expiresAfterMs: 7 * 24 * 3_600_000, maxUses: 3 }) }),
+              onRun: (route) => {
+                itemsRef.items = [];
+                return route.fulfill({ json: { ok: true, result: { grant: { id: "g-nomax", expires: Date.now() + 7 * 24 * 3_600_000 } } } });
+              },
+            }),
+          });
+          await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+          const card = page.getByTestId("tl-waiver-card");
+          await card.waitFor({ timeout: 20_000 });
+          await card.getByRole("button", { name: "See the details" }).click();
+          await card.getByRole("button", { name: "Allow this skip" }).click();
+          await card.getByRole("button", { name: "Yes, allow it" }).click();
+          await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').waitFor({ timeout: 5_000 });
+          const settledText = await card.innerText();
+          assert.match(settledText, /Review skip allowed/i);
+          assert.doesNotMatch(settledText, /3 times/i, "must not fall back to preview.maxUses when server grant omits maxUses");
+          await page.close?.();
+        }
       }
 
       // G. Code M2 / UX L2: Unknown limits hide the approve button, say limits are unknown, give a next step, and Dismiss is explained
@@ -825,12 +865,21 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await openBtn.focus();
         await page.keyboard.down("Enter");
         await page.waitForTimeout(50);
-        const focusedAfterOpen = await page.evaluate(() => ({
-          tag: document.activeElement?.tagName,
-          text: document.activeElement?.textContent?.trim() ?? "",
-          isGrantBtn: Boolean(document.activeElement?.classList?.contains("boring-waiver-approve")),
-        }));
+        const focusedAfterOpen = await page.evaluate(() => {
+          const el = document.activeElement;
+          return {
+            tag: el?.tagName,
+            role: el?.getAttribute?.("role") ?? "",
+            label: el?.getAttribute?.("aria-label") ?? "",
+            text: el?.textContent?.trim() ?? "",
+            isGrantBtn: Boolean(el?.classList?.contains("boring-waiver-approve")),
+          };
+        });
         assert.equal(focusedAfterOpen.isGrantBtn, false, `Open in Decide must not focus grant button (got ${JSON.stringify(focusedAfterOpen)})`);
+        // Solid297 L2: focused Decide card must have an accessible name without raw ny- IDs.
+        assert.equal(focusedAfterOpen.role, "group");
+        assert.ok(focusedAfterOpen.label.length > 0, "focused Decide card must have an accessible name");
+        assert.doesNotMatch(focusedAfterOpen.label, RAW_NY_RE, "focused Decide card label must not expose raw ny- id");
         // Simulate OS auto-repeat while Enter stays held.
         await page.keyboard.down("Enter");
         await page.keyboard.down("Enter");
@@ -971,12 +1020,102 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
         await page.waitForTimeout(150);
         assert.equal(runCalls, 0, "phone grant button must ignore orphaned Space keyup");
 
-        // Deliberate Space on phone grant button still grants.
+        // Deliberate Space on phone grant button held past repeat delay (~600ms) still grants once (Solid296 L1).
         await phoneCancel.focus();
         await phoneGrant.focus();
-        await page.keyboard.press(" ");
+        await page.keyboard.down(" ");
+        await page.keyboard.down(" "); // repeat: true while initial Space started on phoneGrant
+        await page.keyboard.up(" ");
         await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="done"]').waitFor({ timeout: 5_000 });
-        assert.equal(runCalls, 1, "deliberate Space on phone grant button must still grant");
+        assert.equal(runCalls, 1, "deliberate held Space on phone grant button must still grant once");
+        await page.close?.();
+      }
+
+      // H2 (Solid296 L2): On phone, Open in Decide must skip a hidden/inert Decide card and navigate to ?view=decisions.
+      {
+        const itemsRef = { items: [liveItem] };
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: makeRoutes({
+            entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+            itemsRef,
+            onRun: (route) => route.fulfill({ status: 500, body: "not-json" }),
+          }),
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        // Simulate a hidden/inert Decide panel staying mounted on phone while Chat is visible.
+        await page.evaluate((id) => {
+          const panel = document.createElement("div");
+          panel.setAttribute("inert", "");
+          panel.setAttribute("hidden", "");
+          const fakeHost = document.createElement("div");
+          fakeHost.setAttribute("data-owner-action-card", id);
+          fakeHost.setAttribute("data-surface", "decide");
+          fakeHost.tabIndex = -1;
+          panel.appendChild(fakeHost);
+          document.body.appendChild(panel);
+        }, LIVE_CARD_ID);
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        await card.getByRole("button", { name: "Open in Decide" }).waitFor({ timeout: 10_000 });
+        await Promise.all([
+          page.waitForURL((u) => u.searchParams.get("view") === "decisions", { timeout: 10_000 }),
+          card.getByRole("button", { name: "Open in Decide" }).click(),
+        ]);
+        await page.close?.();
+      }
+
+      // H3 (Solid297 M1): Retained "unconfirmed" reconciles when live decisions feed shows the card is no longer open,
+      // and offers Clear without re-mounting approve buttons.
+      {
+        const itemsRef = { items: [liveItem] };
+        let runHits = 0;
+        let decisionsDown = false;
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: [
+            ["**/__vibesquad/decisions", (route) => decisionsDown
+              ? route.fulfill({ status: 500, json: { error: "down" } })
+              : route.fulfill({ json: { items: itemsRef.items, agentsOk: true } })],
+            ...makeRoutes({
+              entriesByAgent: { "rn-feature-lead": liveEntries, "rn-overlord": [] },
+              itemsRef,
+              onRun: (route) => {
+                runHits++;
+                decisionsDown = true;
+                return route.fulfill({ status: 500, body: "not-json" });
+              },
+            }).filter(([pat]) => pat !== "**/__vibesquad/decisions"),
+          ],
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const card = page.getByTestId("tl-waiver-card");
+        await card.waitFor({ timeout: 20_000 });
+        await card.getByRole("button", { name: "See the details" }).click();
+        await card.getByRole("button", { name: "Allow this skip" }).click();
+        await card.getByRole("button", { name: "Yes, allow it" }).click();
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-outcome="unconfirmed"]').waitFor({ timeout: 5_000 });
+        assert.equal(runHits, 1);
+        // While decisions feed is down, stay sticky "Not confirmed" with NO Clear button.
+        assert.equal(await card.getByTestId("tl-waiver-clear").count(), 0);
+        // Now the card was answered/resolved in Decide and the healthy feed no longer lists it.
+        decisionsDown = false;
+        itemsRef.items = [];
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="resolved"]').waitFor({ timeout: 10_000 });
+        assert.match(await card.innerText(), /no longer open/i);
+        assert.equal(await card.getByRole("button", { name: /See the details|Allow this skip|Yes, allow it|Approve|Dismiss/i }).count(), 0);
+        assert.equal(await card.getByRole("button", { name: "Open in Decide" }).count(), 1);
+        await card.getByTestId("tl-waiver-clear").click();
+        await page.waitForTimeout(100);
+        assert.equal(await card.count(), 0, "Clear must remove the resolved unconfirmed note");
         await page.close?.();
       }
 
@@ -1189,13 +1328,18 @@ test("inline review-waiver card in chat: desktop & phone, dark & light, default/
           }
           if (firstBefore && firstAfter) {
             assert.ok(firstAfter.insideScroller, `first result card must be inside scroller (${width})`);
-            if (firstBefore.cardTopInViewport >= 0) {
+            const firstAlignedEnd = await cards.first().evaluate((el) => Boolean(el.closest(".tl-waiver-slot-align-end")));
+            if (!firstAlignedEnd && firstBefore.cardTopInViewport >= 0) {
               assert.ok(firstAfter.cardTopInViewport <= firstBefore.cardTopInViewport + 4, `first result card dropped (${width})`);
             }
           }
           await page.locator('[data-testid="tl-waiver-card"][data-waiver-state="settled"]').first().waitFor({ timeout: 5_000 });
           const firstSettled = await cardGeometry(page, 0);
           assert.ok(firstSettled && firstSettled.gap <= 2, `first settled slot kept blank gap of ${firstSettled?.gap}px (${width})`);
+          if (width <= 600 && firstAfter && firstSettled) {
+            const topShift = Math.abs(firstSettled.cardTopInViewport - firstAfter.cardTopInViewport);
+            assert.ok(topShift <= 48, `two-card phone result jumped ${topShift}px at 0.8s: after=${JSON.stringify(firstAfter)} settled=${JSON.stringify(firstSettled)}`);
+          }
           assert.match(await cards.nth(1).innerText(), /feat-billing/);
           if (SHOTS_DIR) {
             await page.screenshot({ path: join(SHOTS_DIR, `waiver-two-cards-${width}.png`), fullPage: false });

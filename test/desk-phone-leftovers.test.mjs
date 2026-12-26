@@ -46,7 +46,7 @@ const imports = {
     export const useDeviceRole = () => getDeviceRole();
     export const useLocalReadOnly = () => getLocalReadOnly();
   `),
-  "./useSkin": moduleUrl("export const useSkin = () => false;"),
+  "./useSkin": moduleUrl("export const useSkin = () => Boolean(globalThis.roSkin);"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => { throw Error('Unexpected navigation'); };"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,
 };
@@ -462,7 +462,8 @@ test("idea-3668: ProposalApplyCard read-only cancel wording notes prior authoriz
     plain: true,
     cancelledByReadOnly: true,
   }));
-  assert.match(plainHtml, /your earlier approval still stands/);
+  assert.match(plainHtml, /This change was not approved; the earlier approval covers only the previous version\./);
+  assert.doesNotMatch(plainHtml, /\byour\b/i);
   assert.doesNotMatch(plainHtml, /Nothing was approved\./);
 
   // Review L4: never say "not approved; rN is still authorized" when N is the current revision.
@@ -517,6 +518,127 @@ test("idea-3668: ProposalApplyCard read-only cancel wording notes prior authoriz
   }));
   assert.doesNotMatch(authPlainHtml, /not approved/i);
   assert.match(authPlainHtml, /already approved\./);
+});
+
+test("phone approval card uses plain wording with no revision jargon and matches all 4 read-only states", async (t) => {
+  const prevSkin = globalThis.roSkin;
+  globalThis.roSkin = true;
+  t.after(() => { globalThis.roSkin = prevSkin; });
+
+  const phoneApproval = {
+    undoHost: null,
+    renderConfirm: (label) => `CONFIRM:${label}`,
+  };
+  const baseProp = {
+    id: "prop-phone-plain",
+    revision: 3,
+    title: "Update preview banner",
+    status: "open",
+    promise: { kind: "explore", direction: "Update one line", caps: {} },
+  };
+  const cases = [
+    {
+      state: "authorized",
+      extra: { buildAuthorization: { revision: 3 } },
+      expect: /Read-only turned on\. This change was already approved\./,
+      forbid: /not approved|authorized|\br\d+\b|\brevision\b|\byour\b/i,
+    },
+    {
+      state: "stale",
+      extra: { buildAuthorization: { revision: 2 } },
+      expect: /Read-only turned on\. This change was not approved; the earlier approval covers only the previous version\./,
+      forbid: /authorized|\br\d+\b|\brevision\b|\byour\b/i,
+    },
+    {
+      state: "revoked",
+      extra: {},
+      expect: /Read-only turned on\. The earlier approval was taken back; this change was not approved\./,
+      forbid: /authorized|\br\d+\b|\brevision\b|\byour\b|Nothing was approved\./i,
+    },
+    {
+      state: "none",
+      extra: {},
+      expect: /Read-only turned on\. Nothing was approved\./,
+      forbid: /authorized|\br\d+\b|\brevision\b|\byour\b|earlier approval/i,
+    },
+  ];
+
+  // Test ProposalApplyView with phoneApproval and plain:false (classic look on phone still uses plain read-only notice).
+  for (const c of cases) {
+    const out = renderToStaticMarkup(createElement(ProposalApplyView, {
+      item: { laneId: "solid", authorizationState: c.state, proposal: { ...baseProp, ...c.extra } },
+      owner: true,
+      phase: "idle",
+      phoneApproval,
+      plain: false,
+      cancelledByReadOnly: true,
+    }));
+    const reason = out.match(/data-testid="proposal-apply-reason"[^>]*>([^<]+)</)?.[1] ?? "";
+    assert.match(reason, c.expect, `phoneApproval plain=false ${c.state}: got "${reason}"`);
+    assert.doesNotMatch(reason, c.forbid, `phoneApproval plain=false ${c.state}: got "${reason}"`);
+  }
+
+  // Render ProposalApplyCard with useSkin()=true and phoneApproval context: entire visible text must stay plain (no r2/r3/revision).
+  const cardHooks = { cursor: 0, state: [], effects: [] };
+  globalThis.roHooks = cardHooks;
+  globalThis.roAccess = { role: "owner", readOnly: false };
+  const prevFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prevFetch; });
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      laneId: "solid",
+      authorizationState: "stale",
+      proposal: { ...baseProp, buildAuthorization: { revision: 2 } },
+    }),
+  });
+  const cardCodeWithPhone = code.replace(
+    /from "([^"]+)"/g,
+    (_, specifier) => {
+      if (specifier === "react") {
+        return `from ${JSON.stringify(moduleUrl(`
+          export const createContext = (value) => ({ value });
+          export const useContext = () => ({ undoHost: null, renderConfirm: (label) => "CONFIRM:" + label });
+          export const useState = (initial) => {
+            const hooks = globalThis.roHooks;
+            const slot = hooks.cursor++;
+            if (!(slot in hooks.state)) hooks.state[slot] = initial;
+            return [hooks.state[slot], (v) => { hooks.state[slot] = v; }];
+          };
+          export const useRef = (initial) => {
+            const [ref] = useState({ current: initial });
+            return ref;
+          };
+          export const useCallback = (fn) => fn;
+          export const useEffect = (fn, deps) => {
+            const [effect] = useState({});
+            const same = effect.deps?.length === deps?.length && effect.deps.every((v, i) => Object.is(v, deps[i]));
+            if (same) return;
+            globalThis.roHooks.effects.push(() => { effect.cleanup?.(); Object.assign(effect, { deps, cleanup: fn() }); });
+          };
+        `))}`;
+      }
+      return `from ${JSON.stringify(imports[specifier] ?? import.meta.resolve(specifier))}`;
+    },
+  );
+  const { ProposalApplyCard: PhoneCard, ProposalApplyView: PhoneView } = await import(moduleUrl(cardCodeWithPhone));
+  const flushPhone = async () => {
+    cardHooks.cursor = 0;
+    const tree = PhoneCard({ teamId: "fixture", laneId: "solid", proposalId: baseProp.id });
+    while (cardHooks.effects.length) cardHooks.effects.shift()();
+    await setImmediate();
+    await setImmediate();
+    return tree;
+  };
+  await flushPhone();
+  await flushPhone();
+  cardHooks.cursor = 0;
+  const el = PhoneCard({ teamId: "fixture", laneId: "solid", proposalId: baseProp.id });
+  assert.equal(el.type, PhoneView);
+  assert.equal(el.props.plain, true, "ProposalApplyCard on phone with skin on must pass plain=true");
+  const visible = renderToStaticMarkup(createElement(PhoneView, el.props)).replace(/<[^>]*>/g, " ");
+  assert.doesNotMatch(visible, /\br\d+\b|\brevision\b|Authorized/i, `visible phone card text must stay plain, got: ${visible}`);
 });
 
 test("idea-3668: Retry projects focus handoff waits for props when callback returns true", async (t) => {

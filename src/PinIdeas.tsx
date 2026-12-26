@@ -412,9 +412,15 @@ export function IdeaBox({
   const draftInChat = async () => {
     const targetId = await openOneChat();
     if (!targetId || getPaseoState().agents.get(targetId)?.labels?.team !== view.team.id) { setErr("One Chat is not on screen for this project. Turn the fold off or type the idea here."); return; }
-    const verb = newTeamVerbDraft(name, selectedProfile || undefined);
     const key = `${targetId}:draft`;
     const cur = getDraft(key);
+    const hasTeamName = Boolean(name.replace(/"/g, " ").trim());
+    if (!hasTeamName && cur.trim()) {
+      setErr("Enter a team name before adding it to your existing chat draft.");
+      nameRef.current?.focus();
+      return;
+    }
+    const verb = newTeamVerbDraft(name, selectedProfile || undefined);
     setDraft(key, cur.trim() ? `${verb}${cur}` : verb);
     onClose();
     focusOneChat(targetId);

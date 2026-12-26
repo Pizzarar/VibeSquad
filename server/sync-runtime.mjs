@@ -790,8 +790,9 @@ const isRunnerHashedMjs = (p) => p.startsWith("runner/") && p.endsWith(".mjs");
 export function inferLiveNeeds(paths, graph = {}) {
   const out = new Set();
   for (const p of paths) {
-    // Align with RR1 (`runner/server.mjs` hashRunnerFiles): every `runner/**/*.mjs` (including `*.test.mjs`)
-    // and anything in the runner import closure requires a runner restart, so classify before skipping tests.
+    // RR1 (`runner/server.mjs` hashRunnerFiles) now hashes the exact `runnerImportClosure` (`graph.runner`).
+    // Keep `isRunnerHashedMjs` conservatively here so any `runner/**/*.mjs` (including `*.test.mjs`) still
+    // requires a runner restart (preserving existing fail-closed inference tests and older-runner parity).
     if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");

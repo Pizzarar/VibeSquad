@@ -779,6 +779,53 @@ function applySingleOp(parsed, op) {
     return text.slice(0, a.start) + rawB + text.slice(a.end, b.start) + rawA + text.slice(b.end);
   }
 
+  if (op.op === "rename-key") {
+    const parent = getNodeAt(root, op.path);
+    if (!parent || parent.kind !== "object") {
+      throw new JsonSpanError(`Cannot rename key on non-object JSON path "${op.path.join(".")}".`);
+    }
+    const { fromKey, toKey } = op;
+    if (typeof fromKey !== "string" || typeof toKey !== "string" || !toKey) {
+      throw new JsonSpanError("Invalid rename-key operation.", 400);
+    }
+    if (FORBIDDEN_KEYS.has(toKey)) {
+      throw new JsonSpanError(`Forbidden key "${toKey}".`, 400);
+    }
+    const prop = parent.props.find((p) => p.key === fromKey);
+    if (!prop) {
+      throw new JsonSpanError(`Key "${fromKey}" not found at "${op.path.join(".")}".`);
+    }
+    if (fromKey === toKey) return text;
+    if (parent.props.some((p) => p.key === toKey)) {
+      throw new JsonSpanError(`Key "${toKey}" already exists at "${op.path.join(".")}".`, 409);
+    }
+    return text.slice(0, prop.keyStart) + JSON.stringify(toKey) + text.slice(prop.keyEnd);
+  }
+
+  if (op.op === "swap-keys") {
+    const parent = getNodeAt(root, op.path);
+    if (!parent || parent.kind !== "object") {
+      throw new JsonSpanError(`Cannot reorder keys on non-object JSON path "${op.path.join(".")}".`);
+    }
+    const { keyA, keyB } = op;
+    if (typeof keyA !== "string" || typeof keyB !== "string") {
+      throw new JsonSpanError("Invalid swap-keys operation.", 400);
+    }
+    const idxA = parent.props.findIndex((p) => p.key === keyA);
+    const idxB = parent.props.findIndex((p) => p.key === keyB);
+    if (idxA < 0 || idxB < 0) {
+      throw new JsonSpanError(`Key not found for reorder at "${op.path.join(".")}".`);
+    }
+    if (idxA === idxB) return text;
+    const i = Math.min(idxA, idxB);
+    const j = Math.max(idxA, idxB);
+    const a = parent.props[i];
+    const b = parent.props[j];
+    const rawA = text.slice(a.start, a.end);
+    const rawB = text.slice(b.start, b.end);
+    return text.slice(0, a.start) + rawB + text.slice(a.end, b.start) + rawA + text.slice(b.end);
+  }
+
   throw new JsonSpanError(`Unsupported JSON edit op "${op.op}".`);
 }
 
@@ -798,8 +845,9 @@ function deepEqualJson(a, b) {
   const ak = Object.keys(a);
   const bk = Object.keys(b);
   if (ak.length !== bk.length) return false;
-  for (const k of ak) {
-    if (!Object.hasOwn(b, k)) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i];
+    if (k !== bk[i]) return false;
     if (!deepEqualJson(a[k], b[k])) return false;
   }
   return true;

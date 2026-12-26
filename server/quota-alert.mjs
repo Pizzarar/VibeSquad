@@ -237,7 +237,7 @@ export async function resolveOverlord(runVs) {
   const r = await Promise.resolve(runVs(["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"])).catch(() => null);
   if (!r?.ok) return null;
   const out = String(r.out ?? "");
-  if (/^\s*(?:ASLEEP|NONE|CONFLICT)\b/i.test(out)) return null;
+  if (/^\s*(?:ASLEEP|NONE|CONFLICT)[ \t]*(?:\r?\n|$)/i.test(out)) return null;
   return /\brn-[0-9a-f]+\b/.exec(out)?.[0] ?? null;
 }
 

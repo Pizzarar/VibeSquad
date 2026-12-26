@@ -810,7 +810,7 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   assert.match(markup(), /No eligible directories\. Pin with \.vs-keep or merge\./);
   previewOK = false;
   previewResponse = { code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "raw backend detail" };
-  await button("Refresh preview").props.onClick();
+  await button("Check again").props.onClick();
   assert.match(markup(), /Ask the lead to check the squad log before dismissing/);
   assert.doesNotMatch(markup(), /raw backend detail/);
   assert.ok(button("Dismiss"));
@@ -930,6 +930,7 @@ test("catch-up card presents the reviewed refs and WIP and keeps a paused action
   await button("Review catch-up").props.onClick();
   for (const field of [target.path, target.tip, target.targetSha, target.recoveryRef, "draft.txt"]) assert.ok(markup().includes(field));
   button("Approve").props.onClick();
+  assert.ok(markup().indexOf("Cancel") < markup().indexOf("Confirm catch-up"), "Cancel must precede Confirm catch-up");
   assert.ok(markup().indexOf("Confirm catch-up") < markup().indexOf("Work in progress"));
   assert.equal(approvals.length, 0);
   button("Cancel").props.onClick();
@@ -946,7 +947,7 @@ test("catch-up card presents the reviewed refs and WIP and keeps a paused action
   previewResponse = { ...fresh, blocked: "The main checkout has staged changes." };
   await button("Review catch-up").props.onClick();
   assert.match(markup(), /main checkout has staged changes/);
-  assert.ok(button("Refresh preview"));
+  assert.ok(button("Check again"));
   assert.equal(button("Approve"), undefined);
 });
 

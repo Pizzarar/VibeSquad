@@ -187,7 +187,12 @@ describe("routes on a temp repo", () => {
   });
 
   test("idea-3646: tag named main or origin/main never shadows the base branch in diff, commits, or detectBaseRef", async () => {
-    const firstSha = sh(repo, "rev-list", "--max-parents=0", "HEAD").trim();
+    const firstSha = sh(repo, "rev-parse", "refs/heads/main").trim();
+    const emptyTree = sh(repo, "hash-object", "-t", "tree", "-w", ...(process.platform === "win32" ? ["NUL"] : ["/dev/null"])).trim();
+    const mainHead = sh(repo, "commit-tree", emptyTree, "-p", firstSha, "-m", "tip-on-main").trim();
+    // Move refs/heads/main (and HEAD) to a commit with a different tree without touching the working tree/index,
+    // and point the conflicting tags at `firstSha`.
+    sh(repo, "update-ref", "refs/heads/main", mainHead);
     sh(repo, "tag", "main", firstSha);
     sh(repo, "tag", "origin/main", firstSha);
     try {
@@ -196,9 +201,10 @@ describe("routes on a temp repo", () => {
       assert.deepEqual(diff.files, [], "diff against base must compare to refs/heads/main, not tag main");
       const commits = (await call("GET", "commits", { cwd: repo })).body;
       assert.equal(commits.baseRef, "main");
-      assert.ok(commits.commits.every((c) => !c.notOnBase), "commits on refs/heads/main must not read as notOnBase");
+      assert.ok(commits.commits.length >= 2 && commits.commits.every((c) => c.isOnBase === true), "commits on refs/heads/main must read as isOnBase=true");
     } finally {
       sh(repo, "tag", "-d", "main", "origin/main");
+      sh(repo, "update-ref", "refs/heads/main", firstSha);
     }
   });
 

@@ -1351,7 +1351,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     </>}
     {viewMode === "board" && <>
       {promiseError && <div className="tb-notice" role="alert"><span>{promiseError}</span><button type="button" onClick={retryAll}>Retry</button></div>}
-      <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
+      <TimelineBoardView board={board} projectName={view?.team.name ?? project} projectId={project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
         feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onClose={() => setBoardPick(null)}

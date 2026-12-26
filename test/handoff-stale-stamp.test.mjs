@@ -97,7 +97,7 @@ test("handoff-stale-stamp: legacy stamp=1 with no successor (crash between stamp
   const cases = [
     { stage: "hard-300", stampKey: "handoff-hard-300", atKey: HARD_300_AT_LABEL, tokens: 310_000, turns: 5 },
     { stage: "auto-250", stampKey: "handoff-auto-250", atKey: AUTO_250_AT_LABEL, tokens: 260_000, turns: 5 },
-    { stage: "turn-rotation", stampKey: TURN_ROTATION_LABEL, atKey: TURN_ROTATION_AT_LABEL, tokens: 50_000, turns: 85 },
+    { stage: "turn-rotation", stampKey: TURN_ROTATION_LABEL, atKey: TURN_ROTATION_AT_LABEL, tokens: 50_000, turns: 85, turnHandoff: "80" },
   ];
 
   for (const c of cases) {
@@ -122,7 +122,17 @@ test("handoff-stale-stamp: legacy stamp=1 with no successor (crash between stamp
       },
     };
     const { coord, getCreateCount } = makeHarness(env, { lead });
-    const res = await coord.evaluateLead(lead);
+    const prevTurnHandoff = process.env.VS_LEAD_TURN_HANDOFF;
+    if (c.turnHandoff !== undefined) process.env.VS_LEAD_TURN_HANDOFF = c.turnHandoff;
+    let res;
+    try {
+      res = await coord.evaluateLead(lead);
+    } finally {
+      if (c.turnHandoff !== undefined) {
+        if (prevTurnHandoff === undefined) delete process.env.VS_LEAD_TURN_HANDOFF;
+        else process.env.VS_LEAD_TURN_HANDOFF = prevTurnHandoff;
+      }
+    }
     assert.equal(res.stage, c.stage, `${c.stage}: stage matches`);
     assert.equal(res.triggered, true, `${c.stage}: stale stamp with no successor must retry and trigger`);
     assert.equal(res.successorId, "rn-succ-1", `${c.stage}: successor created`);

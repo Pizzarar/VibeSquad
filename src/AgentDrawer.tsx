@@ -325,10 +325,16 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       if (!aside) return;
       // Focus inside the drawer is handled by <aside>'s onKeyDown (leaving inputs/dialogs inside Tools alone).
       if (e.target instanceof Node && aside.contains(e.target)) return;
+      const isVisible = (el: HTMLElement) => {
+        if (typeof el.checkVisibility === "function" && !el.checkVisibility({ visibilityProperty: true })) return false;
+        if (el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden" && cs.visibility !== "collapse";
+      };
       const panel = aside.querySelector<HTMLElement>(".chat-tools-panel");
-      if (!panel || panel.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      if (!panel || !isVisible(panel)) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
-      if ([...document.querySelectorAll<HTMLElement>('[role="menu"]')].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false)) return;
+      if ([...document.querySelectorAll<HTMLElement>('[role="menu"]')].some(isVisible)) return;
       if (e.target instanceof Element && e.target.closest(".shell-v2-cockpit-menu[open], [data-owns-escape]")) return;
       e.preventDefault();
       e.stopPropagation();

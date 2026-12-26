@@ -51,7 +51,11 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
         if (!body.ok) throw new Error(body.error ?? "the server refused the request");
         if (!Array.isArray(body.items)) throw new Error("the reply had no proposal list");
         return { teamId, items: (body.items as ApplyItem[]).filter(isWaiting) };
-      } catch (e) { return { teamId, error: (e as Error).message }; }
+      } catch (e) {
+        // Ignore aborted polls so superseded or unmounted requests never report an error.
+        if (ac.signal.aborted) return { teamId };
+        return { teamId, error: (e as Error).message };
+      }
     }));
     if (ac.signal.aborted) return;
     const fresh = settled.flatMap((s) => s.items?.map((i) => ({ ...i, teamId: s.teamId })) ?? []);

@@ -190,39 +190,169 @@ test("idea-3609: Escape yields to an open dialog even when focus is outside the 
 
 test("idea-3638: Escape closes an open context menu before chat Tools", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
-    const { page, chat, tools, panel } = await open(openPage, baseUrl, { skin: "final-mock" });
-    const msg = chat.locator(".tl-assistant").last();
-    await msg.waitFor();
-    const menu = page.getByTestId("custom-context-menu");
+    for (const skin of ["off", "final-mock"]) {
+      await t.test(`skin=${skin}`, async () => {
+        const menu = (page) => page.getByTestId("custom-context-menu");
+        if (skin === "off") {
+          // With skin="off", Tools overlays .drawer-shell and hides .tl-assistant; open the real context menu from Home's visible project actions button.
+          const { page, tools, panel } = await open(openPage, baseUrl, { skin, url: "/?team=vibesquad&view=home" });
+          const actions = page.getByRole("button", { name: "Project actions" });
+          await actions.waitFor();
 
-    // Focus inside the chat drawer (right-clicked message)
-    await tools.click();
-    await panel.waitFor();
-    await msg.scrollIntoViewIfNeeded();
-    await msg.click({ button: "right" });
-    await menu.waitFor();
-    assert.equal(await menu.getAttribute("role"), "menu");
-    await page.keyboard.press("Escape");
-    await menu.waitFor({ state: "detached", timeout: 5_000 });
-    assert.equal(await panel.count(), 1, "first Escape closes only the context menu, not Tools");
-    await page.keyboard.press("Escape");
-    await panel.waitFor({ state: "detached", timeout: 5_000 });
-    assert.ok(await focused(tools), "second Escape closes Tools");
+          await tools.click();
+          await panel.waitFor();
+          await actions.click();
+          await menu(page).waitFor();
+          assert.equal(await menu(page).getAttribute("role"), "menu");
+          await menu(page).locator('[role="menuitem"]').first().focus();
+          assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#shell-v2-overlord-chat")), false, "focus is on the menu outside the chat drawer");
+          await page.keyboard.press("Escape");
+          await menu(page).waitFor({ state: "detached", timeout: 5_000 });
+          assert.equal(await panel.count(), 1, "first Escape closes only the context menu, not Tools");
+          await page.keyboard.press("Escape");
+          await panel.waitFor({ state: "detached", timeout: 5_000 });
+          assert.ok(await focused(tools), "second Escape closes Tools");
+          await page.close();
+          return;
+        }
 
-    // Focus moved onto a menuitem (outside #shell-v2-overlord-chat)
-    await tools.click();
-    await panel.waitFor();
-    await msg.scrollIntoViewIfNeeded();
-    await msg.click({ button: "right" });
-    await menu.waitFor();
-    await menu.locator('[role="menuitem"]').first().focus();
-    assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#shell-v2-overlord-chat")), false, "focus is on the menu outside the chat drawer");
-    await page.keyboard.press("Escape");
-    await menu.waitFor({ state: "detached", timeout: 5_000 });
-    assert.equal(await panel.count(), 1, "first Escape from menuitem closes only the context menu, not Tools");
-    await page.keyboard.press("Escape");
-    await panel.waitFor({ state: "detached", timeout: 5_000 });
-    assert.ok(await focused(tools), "second Escape from menuitem closes Tools");
+        const { page, chat, tools, panel } = await open(openPage, baseUrl, { skin });
+        const msg = chat.locator(".tl-assistant").last();
+        await msg.waitFor();
+
+        // Focus inside the chat drawer (right-clicked message)
+        await tools.click();
+        await panel.waitFor();
+        await msg.scrollIntoViewIfNeeded();
+        await msg.click({ button: "right" });
+        await menu(page).waitFor();
+        assert.equal(await menu(page).getAttribute("role"), "menu");
+        await page.keyboard.press("Escape");
+        await menu(page).waitFor({ state: "detached", timeout: 5_000 });
+        assert.equal(await panel.count(), 1, "first Escape closes only the context menu, not Tools");
+        await page.keyboard.press("Escape");
+        await panel.waitFor({ state: "detached", timeout: 5_000 });
+        assert.ok(await focused(tools), "second Escape closes Tools");
+
+        // Focus moved onto a menuitem (outside #shell-v2-overlord-chat)
+        await tools.click();
+        await panel.waitFor();
+        await msg.scrollIntoViewIfNeeded();
+        await msg.click({ button: "right" });
+        await menu(page).waitFor();
+        await menu(page).locator('[role="menuitem"]').first().focus();
+        assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#shell-v2-overlord-chat")), false, "focus is on the menu outside the chat drawer");
+        await page.keyboard.press("Escape");
+        await menu(page).waitFor({ state: "detached", timeout: 5_000 });
+        assert.equal(await panel.count(), 1, "first Escape from menuitem closes only the context menu, not Tools");
+        await page.keyboard.press("Escape");
+        await panel.waitFor({ state: "detached", timeout: 5_000 });
+        assert.ok(await focused(tools), "second Escape from menuitem closes Tools");
+        await page.close();
+      });
+    }
+  });
+});
+
+test("idea-3647: Escape closes a visible [role='menu'] before closing an open station when chat Tools is closed", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    for (const skin of ["off", "final-mock"]) {
+      await t.test(`skin=${skin}`, async () => {
+        const startUrl = skin === "final-mock" ? "/?team=vibesquad&focus=1" : "/?team=vibesquad&focus=1&agent=station%3Ausage";
+        const { page, chat, panel } = await open(openPage, baseUrl, { skin, url: startUrl });
+        await openUsageFromTimeline(page, skin);
+        const stationPanel = page.getByTestId("shell-v2-station-panel");
+        await stationPanel.waitFor();
+        assert.equal(await panel.count(), 0, "chat Tools is closed");
+
+        const msg = chat.locator(".tl-assistant").last();
+        await msg.waitFor();
+        await msg.scrollIntoViewIfNeeded();
+        await msg.click({ button: "right" });
+        const menu = page.getByTestId("custom-context-menu");
+        await menu.waitFor();
+        const stationUrl = page.url();
+
+        await page.keyboard.press("Escape");
+        await menu.waitFor({ state: "detached", timeout: 5_000 });
+        assert.equal(page.url(), stationUrl, "first Escape closes only the menu, not the station");
+        assert.equal(await page.locator("#station-tab-usage").getAttribute("aria-pressed"), "true", "Usage stays open after first Escape");
+
+        const backTab = skin === "final-mock" ? "#station-tab-timeline" : "#station-tab-try";
+        await page.keyboard.press("Escape");
+        await page.locator('#station-tab-usage[aria-pressed="false"]').waitFor({ state: "attached", timeout: 5_000 });
+        assert.equal(await page.locator(backTab).getAttribute("aria-pressed"), "true", `second Escape returns to ${backTab}`);
+        await page.close();
+      });
+    }
+  });
+});
+
+test("idea-3254: AgentDrawer guards a second send while the first send is in-flight", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const idleOverlord = { ...overlord, status: "idle" };
+    const sent = [];
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.firstRunDone", "1");
+        window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
+          setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: ${JSON.stringify([idleOverlord])} }); }, 0); } close() {} };
+      `,
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, route => route.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+        ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [], projects: {} } })],
+        ["**/__vibesquad/inbox?*", route => route.fulfill({ json: { ok: true, cards: [] } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/proposals/stages", route => route.fulfill({ json: { ok: true, stages: {} } })],
+        ["**/__vibesquad/leave?*", route => route.fulfill({ json: { ok: true, projects: [] } })],
+        ["**/__vibesquad/conference/**", route => route.fulfill({ json: { ok: true, rooms: [] } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries, hasOlder: false } })],
+        [/\/runner\/agents\/[^/]+\/input$/, async route => {
+          const body = JSON.parse(route.request().postData() || "{}");
+          sent.push(body.text);
+          if (sent.length === 1) await firstGate;
+          await route.fulfill({ json: { ok: true } });
+        }],
+        [/\/__vibesquad\/fs\/list/, route => route.fulfill({ json: { entries: [] } })],
+        [/\/__vibesquad\/terminals(?:\?|$)/, route => route.fulfill({ json: { terminals: [] } })],
+      ],
+      url: baseUrl + "/?team=vibesquad&focus=1",
+    });
+    const chat = page.locator("#shell-v2-overlord-chat");
+    const box = chat.getByRole("textbox", { name: "Message Overlord" });
+    await box.waitFor();
+    await box.fill("first message");
+
+    // Fire two Enter presses in the same tick (before React re-renders busy=true) to exercise sendLock.current.held.
+    await box.evaluate((el) => {
+      const fire = () => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      fire();
+      fire();
+    });
+    await page.waitForTimeout(150);
+    assert.deepEqual(sent, ["first message"], "same-tick double Enter sends only once while first send is in-flight");
+
+    // Also verify a subsequent send button click while still in-flight does not dispatch a second request.
+    await chat.locator(".shell-v2-chat-send").click({ force: true }).catch(() => {});
+    await page.waitForTimeout(100);
+    assert.deepEqual(sent, ["first message"], "send remains guarded while first send is still in-flight");
+
+    releaseFirst();
+    await page.waitForTimeout(150);
+    await box.fill("second message");
+    await box.press("Enter");
+    await page.waitForFunction(() => true);
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent, ["first message", "second message"], "lock releases once first send settles");
+    await page.close();
   });
 });
 

@@ -31,9 +31,13 @@ export function useGrantKeyGuard() {
       if (event.key !== "Enter" && event.key !== " ") return;
       if (event.repeat) {
         event.preventDefault();
-        pressedKeyRef.current = null;
-        blockedRef.current = true;
-        clearBlockedSoon();
+        // A deliberate Space held past repeat delay must still activate once on keyup;
+        // only cancel the repeat without clearing/blocking the remembered Space press.
+        if (event.key === "Enter" || pressedKeyRef.current !== " ") {
+          pressedKeyRef.current = null;
+          blockedRef.current = true;
+          clearBlockedSoon();
+        }
         return;
       }
       pressedKeyRef.current = event.key;

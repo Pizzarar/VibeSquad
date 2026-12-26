@@ -91,7 +91,7 @@ import { liveQuotaUsage } from "../server/limits-read.mjs";
 import { createAgyUsagePoller, LimitStore, usageTableProviders } from "../runner/limits.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
-import { fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, requestLocalLoginUrl } from "../server/local-token.mjs";
+import { fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, requestLocalLoginUrl } from "../server/local-token.mjs";
 import {
   readLaneSpec,
   writeLaneSpec,
@@ -838,7 +838,7 @@ Usage:
   vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider> | refresh [<pool>]]
-  vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
+  vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--team <team>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   --category defaults to caller's VS_LANE; --scope team requires --team or VS_TEAM and shows up to 2 recent team lessons on matching team spawns; retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
@@ -3381,15 +3381,19 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
 }
 
 /** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet/relay address. */
-export async function requestPairStart({ port, file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
+export async function requestPairStart({ port, file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams, onPort } = {}) {
   // X1 E4a L3: whatever listens on the port must prove it holds this install's token before the token leaves this process.
   const scoped = role === "bug-tester" || role === "owner";
   const headers = { "x-vs-pair-source": "cli", ...(scoped ? { "content-type": "application/json" } : {}) };
   const resolvePort = makeServerPortResolver({ port, home: BASE_DIR });
+  const trackPort = () => {
+    const targetPort = resolvePort();
+    onPort?.(targetPort);
+    return targetPort;
+  };
   const res = await fetchWithLocalToken("/__vibesquad/pair/start", {
     method: "POST",
-    port: resolvePort(),
-    resolvePort,
+    resolvePort: trackPort,
     retry: true,
     file,
     fetchImpl,
@@ -3420,8 +3424,8 @@ export function parsePairScope(flags) {
 async function commandPair(flags) {
   if (flags._.length) throw new Error(PAIR_USAGE);
   const scope = parsePairScope(flags);
-  const p = await requestPairStart({ ...scope });
-  const port = Number(process.env.VIBESQUAD_PORT || 0) || readServerPort(BASE_DIR) || 4180;
+  let usedPort = 4180;
+  const p = await requestPairStart({ ...scope, onPort: (port) => { usedPort = port; } });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
   const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
   const plain = {
@@ -3435,7 +3439,7 @@ async function commandPair(flags) {
   const { qrTerminal } = await import("../server/qr.mjs");
   const qrTarget = plain.pairUrl || plain.relay?.link || "";
   const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
-  process.stdout.write(formatPairOutput(plain, qr, { port }));
+  process.stdout.write(formatPairOutput(plain, qr, { port: usedPort }));
   return 0;
 }
 
@@ -5371,12 +5375,29 @@ function commandLesson(flags) {
   if (sub === "add") {
     const title = String(flags._[1] ?? flags.title ?? "").trim();
     const rule = String(flags._[2] ?? flags.rule ?? "").trim();
-    const category = String(flags.category ?? "general").trim();
+    const scope = flags.scope === undefined ? "" : String(flags.scope).trim().toLowerCase();
+    if (scope && scope !== "team" && scope !== "lane") {
+      throw new Error('lesson add --scope must be "lane" or "team"');
+    }
+    const rawCat = flags.category === undefined ? "" : String(flags.category).trim();
+    const category = rawCat || String(process.env.VS_LANE ?? "").trim() || "general";
+    const rawTeam = flags.team === true ? "" : (flags.team ?? process.env.VS_TEAM ?? "");
+    const team = scope === "team" ? String(rawTeam).trim() : "";
+    if (scope === "team" && !team) {
+      throw new Error('lesson add --scope team requires --team <team> or VS_TEAM');
+    }
     const cause = String(flags.cause ?? title).trim();
     if (!title || !rule) {
-      throw new Error('lesson add needs title and rule: vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <cause>]');
+      throw new Error('lesson add needs title and rule: vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--cause <cause>]');
     }
-    const saved = appendLesson({ category, title, cause, rule });
+    const saved = appendLesson({
+      category,
+      title,
+      cause,
+      rule,
+      ...(scope ? { scope } : {}),
+      ...(team ? { team } : {}),
+    });
     if (flags.json) {
       process.stdout.write(JSON.stringify(saved, null, 2) + "\n");
     } else {

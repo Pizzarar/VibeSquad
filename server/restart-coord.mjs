@@ -734,3 +734,185 @@ export function conferenceDescription(rounds) {
   const extra = list.length > 3 ? `; +${list.length - 3} more` : "";
   return `${list.length} running conference rounds (${shown}${extra})`;
 }
+
+/**
+ * Calm Restarts S1 (RC3): single shared drain-admission handler for both `server/restart-request.mjs`
+ * (POST /drain/request) and `scripts/restart-runtime.mjs` (POST /drain).
+ *
+ * When a runner answers HTTP 409 (restart gate closed because RR1 is about to swap it), this handler
+ * waits and retries through subsequent 409s, HTTP 503s (RUNNER_DOWN), stale-token 401s, and transport
+ * errors while `rediscover()` locates the replacement runner. The deferral is strictly bounded by the
+ * 409's `until` (clamped to <= RESTART_GATE_MAX_TTL_MS = 120s) and a bounded rediscovery window
+ * (`rediscoveryWindowMs`). Permanent non-gate errors (e.g. 403/500/400) return `status: "failed"`
+ * immediately instead of sticking as rediscovery forever.
+ *
+ * Outcomes:
+ * - `{ status: "accepted", ... }`: runner accepted the drain (2xx).
+ * - `{ status: "deferred", reason: "restart-gate", gateClosed: true, gateUntil, gateMaxUntil, ... }`:
+ *   gate is actively closed (409) or within the short rediscovery window after a 409.
+ * - `{ status: "gate-expired", reason: "restart-gate-expired", gateClosed: true, gateUntil, gateMaxUntil, ... }`:
+ *   the gate TTL or rediscovery window expired while the runner was down/errored (or repeated 409s
+ *   exceeded RESTART_GATE_MAX_TTL_MS); callers should fall back to base behavior instead of hanging.
+ * - `{ status: "unsupported", httpStatus: 404, ... }`: legacy runner without `/drain`.
+ * - `{ status: "failed", httpStatus, ... }`: non-gate / non-rediscovery failure.
+ */
+export const DRAIN_ADMIT_TIMEOUT_MS = 15_000;
+export const DRAIN_ADMIT_INTERVAL_MS = 250;
+export const RESTART_GATE_DEFAULT_TTL_MS = 30_000;
+export const RESTART_GATE_MAX_TTL_MS = 120_000;
+export const DRAIN_GATE_REDISCOVERY_MAX_MS = 30_000;
+export const DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS = 8;
+
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TRANSPORT_ERR_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOTFOUND",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "ABORT_ERR",
+]);
+
+export function isDrainTransportOr503(status, err) {
+  if (status === 503 || status === 0) return true;
+  if (!err) return false;
+  if (err.status === 503 || err.status === 0 || err.code === "RUNNER_DOWN" || err.transport === true) return true;
+  const code = err.code ?? err.cause?.code;
+  if (code && TRANSPORT_ERR_CODES.has(String(code))) return true;
+  if (err.status === undefined && (err.name === "TimeoutError" || /timeout|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|EPIPE/i.test(String(err.message ?? "")))) {
+    return true;
+  }
+  return false;
+}
+
+export function isDrainRediscoveryFailure(status, err) {
+  return status === 401 || isDrainTransportOr503(status, err);
+}
+
+/** Clamp a 409 response's `until` timestamp into `[tNow, maxUntil]` (defaulting to +30s when absent). */
+export function clampRestartGateUntil(rawUntil, tNow, maxUntil = tNow + RESTART_GATE_MAX_TTL_MS) {
+  const n = Number(rawUntil);
+  if (Number.isFinite(n) && n > 0) return Math.min(n, maxUntil);
+  return Math.min(tNow + RESTART_GATE_DEFAULT_TTL_MS, maxUntil);
+}
+
+/**
+ * Shared dispatch helper for `admitRunnerDrain()` results so call sites do not repeat
+ * the 4/5-way status mapping (`accepted` / `deferred` / `gate-expired` / `unsupported` / `failed`).
+ */
+export function handleDrainAdmission(adm, { onAccepted, onDeferred, onGateExpired, onUnsupported, onFailed } = {}) {
+  if (adm?.status === "accepted") return onAccepted?.(adm);
+  if (adm?.status === "deferred") return onDeferred?.(adm);
+  if (adm?.status === "gate-expired") return (onGateExpired ?? onFailed)?.(adm);
+  if (adm?.status === "unsupported") return (onUnsupported ?? onFailed)?.(adm);
+  return onFailed?.(adm);
+}
+
+export async function admitRunnerDrain({
+  attempt,
+  rediscover = null,
+  sleep = defaultSleep,
+  now = () => Date.now(),
+  timeoutMs = DRAIN_ADMIT_TIMEOUT_MS,
+  intervalMs = DRAIN_ADMIT_INTERVAL_MS,
+  rediscoveryWindowMs = DRAIN_ADMIT_TIMEOUT_MS,
+  gateClosed: initialGateClosed = false,
+  gateUntil: initialGateUntil = null,
+  gateMaxUntil: initialGateMaxUntil = null,
+  gateStartedAt: initialGateStartedAt = null,
+} = {}) {
+  let gateClosed = Boolean(initialGateClosed);
+  let gateStartedAt = Number.isFinite(initialGateStartedAt) ? initialGateStartedAt : null;
+  let gateMaxUntil = Number.isFinite(initialGateMaxUntil) ? initialGateMaxUntil : null;
+  let gateUntil = Number.isFinite(initialGateUntil) ? initialGateUntil : null;
+  const start = now();
+  const deadline = start + Math.max(0, Number(timeoutMs) || 0);
+  const stepMs = Math.max(1, Number(intervalMs) || DRAIN_ADMIT_INTERVAL_MS);
+  const rediscovMax = Math.max(0, Number(rediscoveryWindowMs) || 0);
+  let attempts = 0;
+  let lastStatus = null;
+  let lastError = "";
+
+  for (;;) {
+    attempts += 1;
+    let status = null;
+    let body = null;
+    let err = null;
+    try {
+      const res = await attempt();
+      if (res && typeof res === "object" && typeof res.status === "number") {
+        status = res.status;
+        body = res.body ?? null;
+      } else {
+        status = 200;
+        body = res ?? null;
+      }
+    } catch (e) {
+      err = e;
+      status = typeof e?.status === "number" ? e.status : null;
+    }
+
+    if (status !== null && status >= 200 && status < 300) {
+      return { status: "accepted", httpStatus: status, body, attempts, gateClosed, gateUntil };
+    }
+
+    const tNow = now();
+    const msg = String(body?.error ?? err?.message ?? (status ? `HTTP ${status}` : "drain failed"));
+    if (status === 409) {
+      // Anchor gateStartedAt to `start` (same origin as `deadline`) so attempt latency
+      // cannot let `left <= 0` fire before `rediscoveryWindowMs` when both match.
+      if (!gateClosed || gateStartedAt === null) gateStartedAt = start;
+      if (gateMaxUntil === null) gateMaxUntil = gateStartedAt + RESTART_GATE_MAX_TTL_MS;
+      gateClosed = true;
+      gateUntil = clampRestartGateUntil(body?.until ?? err?.until, tNow, gateMaxUntil);
+      lastStatus = 409;
+      lastError = msg;
+    } else if (gateClosed && isDrainRediscoveryFailure(status, err)) {
+      // Once 409 was seen (RR1 swap in progress), 503 / transport errors / stale-token 401 are part of
+      // runner rediscovery within the bounded gate TTL and rediscovery window.
+      if (gateStartedAt === null) gateStartedAt = start;
+      if (gateMaxUntil === null) gateMaxUntil = gateStartedAt + RESTART_GATE_MAX_TTL_MS;
+      if (gateUntil === null) gateUntil = Math.min(gateStartedAt + RESTART_GATE_DEFAULT_TTL_MS, gateMaxUntil);
+      lastStatus = status ?? 0;
+      lastError = msg;
+    } else if (status === 404) {
+      return { status: "unsupported", httpStatus: 404, attempts, gateClosed: false, error: msg };
+    } else {
+      return { status: "failed", httpStatus: status, attempts, gateClosed, lastStatus: status, gateUntil, gateMaxUntil, error: msg };
+    }
+
+    const effectiveMax = gateMaxUntil ?? (tNow + RESTART_GATE_MAX_TTL_MS);
+    const effectiveUntil = Math.min(gateUntil ?? effectiveMax, effectiveMax);
+    const elapsedSinceGate = gateStartedAt !== null ? tNow - gateStartedAt : 0;
+    const rediscoveryExpired = lastStatus !== 409 && elapsedSinceGate >= rediscovMax;
+    if (tNow >= effectiveMax || (lastStatus !== 409 && tNow >= effectiveUntil) || rediscoveryExpired) {
+      return {
+        status: "gate-expired",
+        reason: "restart-gate-expired",
+        gateClosed: true,
+        gateUntil: effectiveUntil,
+        gateMaxUntil: effectiveMax,
+        gateStartedAt,
+        lastStatus,
+        error: lastError,
+        attempts,
+      };
+    }
+
+    const left = Math.min(deadline, effectiveMax, lastStatus === 409 ? effectiveMax : Math.min(effectiveUntil, gateStartedAt + rediscovMax)) - tNow;
+    if (left <= 0) {
+      return {
+        status: "deferred",
+        reason: "restart-gate",
+        gateClosed: true,
+        gateUntil: effectiveUntil,
+        gateMaxUntil: effectiveMax,
+        gateStartedAt,
+        lastStatus,
+        error: lastError,
+        attempts,
+      };
+    }
+    await sleep(Math.min(stepMs, left));
+    if (rediscover) {
+      try { await rediscover(); } catch { /* rediscovery failure retries until deadline */ }
+    }
+  }
+}

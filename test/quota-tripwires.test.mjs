@@ -616,7 +616,17 @@ test("w23-wakes L4: resolveOverlord never returns an ASLEEP Overlord even if run
   assert.equal(await resolveOverlord(async () => ({ ok: false, out: asleepOut })), null);
   assert.equal(await resolveOverlord(async () => ({ ok: true, out: asleepOut })), null, "ASLEEP header must not wake Overlord");
   assert.equal(await resolveOverlord(async () => ({ ok: true, out: "CONFLICT\n★ Overlord (rn-deadbeef1234)\n" })), null);
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "NONE\n" })), null);
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "  NONE  \n" })), null);
   assert.equal(await resolveOverlord(async () => ({ ok: true, out: "★ Overlord (rn-deadbeef1234)\n" })), "rn-deadbeef1234");
+});
+
+test("w23-wakes-left L2: resolveOverlord accepts Overlord titles starting with Conflict, None, or Asleep", async () => {
+  const { resolveOverlord } = await import("../server/quota-alert.mjs");
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "Conflict Resolver · rn-deadbeef1234 · idle · 12k\n" })), "rn-deadbeef1234");
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "Conflict · rn-1234567890ab · idle · 1k\n" })), "rn-1234567890ab");
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "None-the-wiser · rn-abcdef012345 · idle · 8k\n" })), "rn-abcdef012345");
+  assert.equal(await resolveOverlord(async () => ({ ok: true, out: "Asleep No More · rn-fedcba987654 · idle · 2k\n" })), "rn-fedcba987654");
 });
 
 test("idea-2665: revalidates stored wow alerts after ledger backfill, preserves valid alerts, and unblocks later genuine alerts", async () => {

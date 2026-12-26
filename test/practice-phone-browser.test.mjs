@@ -553,6 +553,20 @@ test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/ex
         const stopFailMsg = await page.evaluate(() => document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || "");
         assert.match(stopFailMsg, /Press Stop practice phone to try again/i, `expected button-matched stop_failed text, got: ${stopFailMsg}`);
 
+        // UX: after a failed Stop, "Next steps" must not suggest picking another device or reconnecting.
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 900);
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (el) { el.style.width = ""; el.style.maxWidth = ""; }
+        });
+        await waitFrames(page, 3);
+        const guideCount = await pane.getByTestId("phone-guidance").count();
+        if (guideCount > 0) {
+          const guideText = (await pane.getByTestId("phone-guidance").innerText()).trim();
+          assert.doesNotMatch(guideText, /Pick another device|reconnect/i, `stop_failed guidance must not conflict with Stop retry: ${guideText}`);
+        }
+
         // Retry Stop succeeds -> focus moves to Start practice phone.
         await page.setViewportSize({ width: 1085, height: 640 });
         await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
@@ -1186,14 +1200,29 @@ test("browser: crossing 520px mid-start moves Cancel cleanly and direct running 
           });
         });
         await page.keyboard.press("Enter");
-        await page.waitForTimeout(120);
+        await page.waitForTimeout(80);
         assert.equal(stopHits, 0, "immediate Enter right after Start auto-focuses Stop must be ignored (400 ms guard)");
+        const guardNote = pane.getByTestId("phone-stop-guard-note");
+        assert.equal(await guardNote.isVisible(), true, "deliberate press inside 400 ms guard must show a brief not-ready message, never nothing");
 
-        // After the 400 ms window, Enter stops normally (here returning stop_failed while still live).
-        await page.waitForTimeout(350);
+        // After the 400 ms window, held-key repeat events (Enter/Space ev.repeat=true) must be ignored.
+        await page.waitForTimeout(400);
+        const repeatPrevented = await page.evaluate(() => {
+          const btn = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+          if (!btn) return { enter: false, space: false };
+          const enterEv = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+          const spaceEv = new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true });
+          btn.dispatchEvent(enterEv);
+          btn.dispatchEvent(spaceEv);
+          return { enter: enterEv.defaultPrevented, space: spaceEv.defaultPrevented };
+        });
+        assert.deepEqual(repeatPrevented, { enter: true, space: true }, "repeated Enter/Space keydown on Stop must be prevented");
+        assert.equal(stopHits, 0, "repeated keydown events must not send POST /practice/stop");
+
         await page.keyboard.press("Enter");
         await page.waitForFunction(() => /stop failed, retry/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 5_000 });
         assert.equal(stopHits, 1, "Enter after 400 ms guard must send POST /practice/stop");
+        assert.equal(await guardNote.count(), 0, "guard note must clear when Stop proceeds");
 
         // UX M3: when live + stop_failed, status pill ("Live · In control") is hidden beside "Stop failed, retry",
         // and the inline error matches the visible "Stop phone" button label.

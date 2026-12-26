@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatSkipUntil,
+  isOwnerCardVisible,
   OwnerActionCard,
   refreshDecisions,
   useDecideOwnsAction,
@@ -79,8 +80,9 @@ function viewForSquad(teamId: string): TeamView[] {
 
 function openInDecide(cardId: string, squad: string) {
   const safe = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(cardId) : cardId;
-  const host = document.querySelector<HTMLElement>(`[data-owner-action-card="${safe}"][data-surface="decide"]`);
-  if (host) {
+  const hosts = document.querySelectorAll<HTMLElement>(`[data-owner-action-card="${safe}"][data-surface="decide"]`);
+  for (const host of hosts) {
+    if (!isOwnerCardVisible(host)) continue;
     host.scrollIntoView?.({ block: "center" });
     if (!host.hasAttribute("tabindex")) host.tabIndex = -1;
     host.focus({ preventScroll: true });
@@ -106,13 +108,22 @@ function formatSettledDoneLine(result: WaiverResult, fallbackLabel: string): str
   return ["Review skip allowed", what, uses, until].filter(Boolean).join(" · ");
 }
 
-function ensureCardVisible(el: HTMLElement | null, onScrollUp?: () => void, alwaysUnpin = false) {
+function ensureCardVisible(el: HTMLElement | null, onScrollUp?: () => void, alwaysUnpin = false, alignEnd = false) {
   if (alwaysUnpin) onScrollUp?.();
   if (!el) return;
   const tl = el.closest(".timeline") as HTMLElement | null;
   if (!tl) {
     el.scrollIntoView?.({ block: "nearest" });
     return;
+  }
+  if (alignEnd) {
+    const tr = tl.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    const belowCard = tl.scrollHeight - (tl.scrollTop + (er.bottom - tr.top));
+    if (er.height + belowCard + 8 <= tl.clientHeight) {
+      tl.scrollTop = Math.max(0, tl.scrollHeight - tl.clientHeight);
+      return;
+    }
   }
   const tr = tl.getBoundingClientRect();
   const er = el.getBoundingClientRect();
@@ -150,13 +161,19 @@ export function ChatReviewWaiverCard({
   item,
   phoneChat = false,
   outcome,
+  stillOpen,
+  decisionsKnown,
   onOutcome,
+  onClearOutcome,
   onRevealResult,
 }: {
   item: DecisionItem;
   phoneChat?: boolean;
   outcome?: RetainedWaiverOutcome;
+  stillOpen?: boolean;
+  decisionsKnown?: boolean;
   onOutcome?: (next: RetainedWaiverOutcome) => void;
+  onClearOutcome?: () => void;
   onRevealResult?: () => void;
 }) {
   const role = useDeviceRole();
@@ -178,7 +195,9 @@ export function ChatReviewWaiverCard({
   const prevOutcomeRef = useRef<RetainedWaiverOutcome | undefined>(outcome);
   const shouldFocusOutcomeRef = useRef(false);
   const [reservedHeight, setReservedHeight] = useState<number | null>(null);
+  const [alignEnd, setAlignEnd] = useState(false);
   const [settled, setSettled] = useState(() => Boolean(outcome && !isStickyOutcome(outcome)));
+  const unconfirmedResolved = Boolean(outcome?.kind === "unconfirmed" && decisionsKnown && stillOpen === false);
 
   const captureLiveHeight = useCallback(() => {
     if (outcome) return;
@@ -221,7 +240,22 @@ export function ChatReviewWaiverCard({
       || Boolean(sectionRef.current?.contains(active));
     recordedLocallyRef.current = true;
     captureLiveHeight();
-    setReservedHeight((prev) => prev ?? (liveHeightRef.current > 0 ? liveHeightRef.current : null));
+    const reserve = liveHeightRef.current > 0 ? liveHeightRef.current : null;
+    setReservedHeight((prev) => prev ?? reserve);
+    if (reserve !== null) {
+      const slot = slotRef.current;
+      const tl = slot?.closest(".timeline") as HTMLElement | null;
+      const cs = tl && typeof getComputedStyle === "function" ? getComputedStyle(tl) : null;
+      const isBottomAligned = Boolean(cs && /end/.test(cs.justifyContent));
+      const estimatedDelta = Math.max(0, reserve - 68);
+      const nextScrollHeight = tl ? tl.scrollHeight - estimatedDelta : 0;
+      const nextMaxScrollTop = tl ? Math.max(0, nextScrollHeight - tl.clientHeight) : 0;
+      // Align the transient result card to flex-end whenever collapsing the reserve will clamp
+      // scrollTop down or trigger safe flex-end bottom alignment, preventing a delayed jump at 0.8s.
+      setAlignEnd(Boolean(tl && (nextMaxScrollTop < tl.scrollTop - 2 || (isBottomAligned && nextScrollHeight <= tl.clientHeight + 2))));
+    } else {
+      setAlignEnd(false);
+    }
     setSettled(false);
     onOutcome?.(next);
   }, [captureLiveHeight, onOutcome]);
@@ -238,6 +272,7 @@ export function ChatReviewWaiverCard({
         prevScrollTop: tl.scrollTop,
       };
     }
+    setAlignEnd(false);
     setReservedHeight(null);
   }, []);
 
@@ -259,6 +294,19 @@ export function ChatReviewWaiverCard({
     return () => window.clearTimeout(timer);
   }, [outcome, releaseReserve]);
 
+  // While waiting on an unconfirmed outcome, re-check the live decisions feed when the owner returns.
+  useEffect(() => {
+    if (outcome?.kind !== "unconfirmed" || unconfirmedResolved || typeof window === "undefined") return;
+    const onReturn = () => { void refreshDecisions(); };
+    const onVis = () => { if (document.visibilityState === "visible") void refreshDecisions(); };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [outcome?.kind, unconfirmedResolved]);
+
   const onRevealResultRef = useRef(onRevealResult);
   onRevealResultRef.current = onRevealResult;
 
@@ -279,6 +327,9 @@ export function ChatReviewWaiverCard({
     }
   }, [reservedHeight]);
 
+  const alignEndRef = useRef(false);
+  alignEndRef.current = alignEnd;
+
   // Immediately after a local action resolves, move focus to the result (never stealing from the composer)
   // and scroll the entire result card into view inside the timeline scroller.
   useLayoutEffect(() => {
@@ -295,7 +346,7 @@ export function ChatReviewWaiverCard({
         || Boolean(sectionRef.current?.contains(active));
       if (safeToFocus) resultFocusRef.current?.focus({ preventScroll: true });
     }
-    ensureCardVisible(sectionRef.current, onRevealResultRef.current, true);
+    ensureCardVisible(sectionRef.current, onRevealResultRef.current, true, alignEndRef.current);
   }, [outcome]);
 
   const outcomeLine = useMemo(() => {
@@ -311,18 +362,24 @@ export function ChatReviewWaiverCard({
         : "This request is no longer open. It may already be answered, expired, or withdrawn. Nothing to do.";
     }
     if (outcome.kind === "unconfirmed") {
-      return "Not confirmed. Open in Decide to see if it was allowed.";
+      return unconfirmedResolved
+        ? "This request is no longer open. Open in Decide to check the result, or clear this note."
+        : "Not confirmed. Open in Decide to see if it was allowed.";
     }
-    return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
-  }, [outcome, settled, laneLabel, teamLabel, branch, workLabel]);
+    return "This ran, but the result was not saved. Open in Decide and ask the Overlord to check it before dismissing.";
+  }, [outcome, settled, unconfirmedResolved, laneLabel, teamLabel, branch, workLabel]);
 
   const liveAnnouncement = useMemo(() => {
     if (!outcome) return "";
     if (outcome.kind === "done") return formatSettledDoneLine(outcome.result, laneLabel || teamLabel);
     if (outcome.kind === "gone") return "This request is no longer open. It may already be answered, expired, or withdrawn. Nothing to do.";
-    if (outcome.kind === "unconfirmed") return "Not confirmed. Open in Decide to see if it was allowed.";
-    return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
-  }, [outcome, laneLabel, teamLabel]);
+    if (outcome.kind === "unconfirmed") {
+      return unconfirmedResolved
+        ? "This request is no longer open. Open in Decide to check the result, or clear this note."
+        : "Not confirmed. Open in Decide to see if it was allowed.";
+    }
+    return "This ran, but the result was not saved. Open in Decide and ask the Overlord to check it before dismissing.";
+  }, [outcome, unconfirmedResolved, laneLabel, teamLabel]);
 
   if (!canDecide) return null;
 
@@ -349,13 +406,13 @@ export function ChatReviewWaiverCard({
         ? "tl-waiver-card tl-waiver-card-settled"
         : "tl-waiver-card";
     return (
-      <div className="tl-waiver-slot" ref={slotRef} style={reservedStyle}>
+      <div className={alignEnd && reservedHeight !== null ? "tl-waiver-slot tl-waiver-slot-align-end" : "tl-waiver-slot"} ref={slotRef} style={reservedStyle}>
         {liveRegion}
         <section
           ref={sectionRef}
           className={className}
           data-testid="tl-waiver-card"
-          data-waiver-state={isSettled ? "settled" : outcome.kind}
+          data-waiver-state={unconfirmedResolved ? "resolved" : isSettled ? "settled" : outcome.kind}
           data-waiver-outcome={outcome.kind}
           aria-label="Review skip result"
         >
@@ -365,7 +422,7 @@ export function ChatReviewWaiverCard({
                 {outcome.kind === "audit"
                   ? "Review skip ran — result not saved"
                   : outcome.kind === "unconfirmed"
-                    ? "Review skip not confirmed"
+                    ? (unconfirmedResolved ? "Review skip no longer open" : "Review skip not confirmed")
                     : "Review skip no longer open"}
               </strong>
               {workLabel && <span className="tl-waiver-card-meta">{workLabel}</span>}
@@ -374,8 +431,8 @@ export function ChatReviewWaiverCard({
           <p
             ref={resultFocusRef}
             tabIndex={-1}
-            className={outcome.kind === "done" ? "tl-waiver-card-status" : "boring-owner-alert tl-waiver-result-alert"}
-            role={outcome.kind === "done" ? undefined : "alert"}
+            className={outcome.kind === "done" || unconfirmedResolved ? "tl-waiver-card-status" : "boring-owner-alert tl-waiver-result-alert"}
+            role={outcome.kind === "done" || unconfirmedResolved ? undefined : "alert"}
           >
             {outcomeLine}
           </p>
@@ -388,6 +445,15 @@ export function ChatReviewWaiverCard({
               >
                 Open in Decide
               </button>
+              {unconfirmedResolved && onClearOutcome && (
+                <button
+                  type="button"
+                  data-testid="tl-waiver-clear"
+                  onClick={onClearOutcome}
+                >
+                  Clear
+                </button>
+              )}
             </div>
           )}
         </section>
@@ -468,6 +534,7 @@ export function ChatReviewWaiverCard({
           }}
           onWaiverUnconfirmed={() => {
             recordOutcome({ kind: "unconfirmed" });
+            void refreshDecisions();
           }}
         />
       </section>

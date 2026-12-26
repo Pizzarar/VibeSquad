@@ -863,7 +863,7 @@ test("idea-3750b: Apply works on phone (360x640) in Overlord, Buddy, Bugs, and R
           revision: 3,
           targetSha: sha,
         }], `${c.name}: authorize payload mismatch`);
-        await card.getByText("Authorized r3 ✓", { exact: true }).first().waitFor();
+        await card.getByText("Approved ✓", { exact: true }).first().waitFor();
         await page.close();
       });
     }

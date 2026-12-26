@@ -16,7 +16,7 @@ import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
 import { buildTimelineBoard, LANE_BLOCKED_CAP, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
-import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import { cockpitTrack, isClosedWork, isLandedWork, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
 import { legacyProfileRole } from "../server/legacy-profile-roles.mjs";
@@ -442,7 +442,6 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
 
   const work = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
   const workById = new Map(work.map(w => [w.workId, w]));
-  const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   type PromiseEntry = NonNullable<SchedulerStatus["promises"]>[number];
   const parseRev = parseRevision;
   const promiseById = new Map<string, PromiseEntry>();
@@ -1252,7 +1251,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (wtKey && sameStr(wtKey[1], projectId)) rowUnits.add(low(wtKey[2]));
     if (r.key.startsWith("unit:")) rowUnits.add(low(r.key.slice(5)));
     const promiseWorkIds = new Set(rowPromises.flatMap(p => p.workIds ?? []).map(id => low(clean(id))));
-    const rowWorks = work.filter(w => r.workIds?.includes(w.workId) || (promiseWorkIds.has(low(w.workId)) && !isLandedWork(w)));
+    const rowWorks = work.filter(w => r.workIds?.includes(w.workId) || (promiseWorkIds.has(low(w.workId)) && !isLandedWork(w) && !isClosedWork(w)));
     const attemptIds = new Set(rowWorks.flatMap(w => (w.dispatch?.attempts ?? []).map(a => clean(a?.agentId))));
     const loose: number[] = [];
     for (const m of named) {

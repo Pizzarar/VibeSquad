@@ -1058,7 +1058,7 @@ test('K2b agy: a bare /compact ending in end_turn -> synthesized compacted befor
   assert.deepEqual(after.map((e) => [e.contextTokens, !!e.estimated]), [[41000, false]]);
 });
 
-test('K2b agy: no boundary for "/compact <focus>", a cancelled /compact, or a /compact behind the first-turn system text; the held usage_update is applied', async () => {
+test('K2b agy: no boundary for "/compact <focus>" or a cancelled /compact; the held usage_update is applied; first-turn /compact stays bare and defers system text', async () => {
   const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }),
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 9000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
@@ -1081,8 +1081,11 @@ test('K2b agy: no boundary for "/compact <focus>", a cancelled /compact, or a /c
   const r2 = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter(spawnImpl, 'antigravity-cli') } });
   const id2 = r2.create({ provider: 'antigravity-cli', cwd: '.', prompt: '/compact', systemPrompt: 'You are a Buddy.' });
   await settle();
-  assert.match(spawnImpl.last.written.find((m) => m.method === 'session/prompt').params.prompt[0].text, /^You are a Buddy\.\n\n\/compact$/);
-  assert.equal(r2.timeline(id2).filter((e) => e.type === 'compacted').length, 0);
+  assert.equal(spawnImpl.last.written.find((m) => m.method === 'session/prompt').params.prompt[0].text, '/compact');
+  r2.send(id2, 'hello');
+  await settle();
+  const sent = spawnImpl.last.written.filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text);
+  assert.deepEqual(sent, ['/compact', 'You are a Buddy.\n\nhello']);
 });
 
 test('K2b r1 (Review-Sonnet m1): agy /compact without PromptResponse.usage -> after = the summarizing call this turn wrote to the transcript; none -> unmeasured, no usage', async () => {
@@ -1399,6 +1402,71 @@ test('idea-3850 non-agy ACP (opencode): keeps emitting first post-compact usage_
     runner.timeline(id).slice(n1).filter((e) => e.type === 'usage').map((e) => [e.contextTokens, !!e.estimated, !!e.compacted]),
     [[45000, false, false]],
   );
+});
+
+test('idea-3850 + rules-reach: post-compact stale usage is held back AND rules are re-sent, including across a thrown error', async () => {
+  const RULES = 'TEAM_RULES_MERGE_TEST';
+  const prompts = [];
+  const handlers = [
+    (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 200000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
+    // /compact stays bare and synthesizes compaction with post-compact estimate 5000
+    (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200000, outputTokens: 5000 } } }); },
+    // First post-compact turn: rules re-sent, stale 200k held back, then RPC error discards stale count & restores rules
+    (c, m) => {
+      upd(c, { sessionUpdate: 'usage_update', used: 200000, size: 1048576 });
+      c.push({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'transient post-compact error' } });
+    },
+    // Retry turn: rules re-sent again, stale 200k still held back and dropped on thought, real 22k emitted
+    (c, m) => {
+      upd(c, { sessionUpdate: 'usage_update', used: 200000, size: 1048576 });
+      upd(c, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
+      upd(c, { sessionUpdate: 'usage_update', used: 22000, size: 1048576 });
+      c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
+    // Later turn: rules are not repeated
+    (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
+  ];
+  let turnIdx = 0;
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: 'gemini-4-neon-low', availableModels: [{ modelId: 'gemini-4-neon-low' }] } } });
+    if (m.method === 'session/prompt') {
+      prompts.push(m.params.prompt.map((p) => p.text ?? '').join(''));
+      handlers[turnIdx++](child, m);
+    }
+  });
+  const runner = trackRunner(new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter(spawnImpl, 'antigravity-cli') } }));
+  const id = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon-low', cwd: '.', prompt: 'first', systemPrompt: RULES });
+  await settle();
+  runner.send(id, '/compact');
+  await settle();
+  const nErr = runner.timeline(id).length;
+  runner.send(id, 'post-compact error');
+  await settle();
+  const errEvents = runner.timeline(id).slice(nErr);
+  assert.deepEqual(errEvents.filter((e) => e.type === 'usage'), [], 'stale 200k must be held back and dropped on error');
+  assert.ok(errEvents.some((e) => e.type === 'error' && /transient post-compact error/.test(e.message)));
+  assert.equal(runner.status(id).usage.contextTokens, 5000);
+  assert.equal(runner.status(id).usage.compacted, true);
+
+  const nRetry = runner.timeline(id).length;
+  runner.send(id, 'post-compact retry');
+  await settle();
+  assert.deepEqual(
+    runner.timeline(id).slice(nRetry).filter((e) => e.type === 'usage').map((e) => [e.contextTokens, !!e.estimated, !!e.compacted]),
+    [[22000, false, false]],
+  );
+  assert.equal(runner.status(id).usage.compacted, undefined);
+
+  runner.send(id, 'later turn');
+  await settle();
+  assert.deepEqual(prompts, [
+    `${RULES}\n\nfirst`,
+    '/compact',
+    `${RULES}\n\npost-compact error`,
+    `${RULES}\n\npost-compact retry`,
+    'later turn',
+  ]);
 });
 
 // --- usa-71: dated pricing tiers + gemini-4-carbon ---

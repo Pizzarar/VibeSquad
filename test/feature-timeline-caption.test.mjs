@@ -121,7 +121,8 @@ test("w26 holds UX major: plain Features view surfaces real failures above the f
   const html = render(withFailAndNeeds);
   // Real failures appear above the fold without expanding Quiet, with plain wording and sub-line.
   assert.match(html, /data-testid="fx-quiet-failures"/, "failures box renders above the fold");
-  assert.match(text(html), /2 failed · no action needed from you yet/);
+  assert.match(text(html), /2 failed · handled by the Lead/);
+  assert.doesNotMatch(text(html), /no action needed from you yet/i);
   assert.match(text(html), /Tap one to see why\./);
   assert.doesNotMatch(text(html), /nothing to tap/i);
   assert.match(text(html), /Phone app build fails/);
@@ -138,13 +139,14 @@ test("w26 holds UX major: plain Features view surfaces real failures above the f
   assert.doesNotMatch(whyText, /nothing needs you/i);
   // Quiet count matches what expands inside Quiet (excludes the 2 failed rows already shown above).
   assert.match(text(html), /Quiet \(1\)/);
-  // If a failed item needs the owner, never claim "no action needed from you yet".
+  // If a failed item needs the owner, never claim "handled by the Lead".
   const failNeeds = tl({
     shown: [],
     quiet: [row("f1", "errored", { name: "Build broke", reasonCode: "BUILD_FAILED", ask: { id: "ask-1", text: "Fix build?" } })],
     counts: { now: 0, needsYou: 0, coming: 0, done: null },
   });
   const failNeedsText = text(render(failNeeds));
+  assert.doesNotMatch(failNeedsText, /handled by the Lead/i);
   assert.doesNotMatch(failNeedsText, /no action needed from you yet/i);
   assert.match(failNeedsText, /1 failed · needs your review/);
   // Also when nothing is shown except quiet failures, never claim "nothing needs you".

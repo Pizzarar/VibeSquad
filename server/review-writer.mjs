@@ -273,9 +273,11 @@ export function isWriterRun(a) {
 }
 
 /**
- * idea-3269: worker runs excluded from isWriterRun solely by a non-code profile name (UX Review, audit, check, scout).
- * They never enter normal writer candidates, and can explain a commit ONLY when their own worktree's HEAD reflog
- * (`st.made`) explicitly contains that commit SHA (lifetime alone never explains a commit: Solid223 H3).
+ * idea-3269 / Solid287 H1: worker runs excluded from isWriterRun solely by a non-code profile name (UX Review, audit,
+ * check, scout). They never enter normal writer candidates and never explain a commit; cumulativeWriters adds them only
+ * as extra writers (to exclude their family) when their own worktree's HEAD reflog (`st.made`) contains an in-scope
+ * commit whose time overlaps their window (or, in a shared builder worktree, when their log shows a commit/merge/rebase/
+ * pull call or cannot be safely read).
  */
 export function isCommitCapableNonWriter(a) {
   if (!a || typeof a !== "object") return false;
@@ -840,9 +842,44 @@ function commandChangesDir(toks) {
   return checkSeg(words);
 }
 
+// L1 (Solid299): files and dirs git reads/executes outside the repo that could indirectly tamper with git behavior.
+const GIT_EXTERNAL_SEG_RE = /^\.(?:gitconfig|gitattributes|gitignore|gitignore_global|gitmodules|git-credentials|gitcookies|git|ssh|gnupg)$|^fsmonitor$/i;
+const GIT_EXTERNAL_PATH_RE = /(?:^|\/)(?:\.config\/git|etc\/git(?:config|attributes|ignore)?)(?:\/|$)/i;
+
+function isUnderNormPath(normPath, normRoot, caseInsensitive) {
+  const p = caseInsensitive ? normPath.toLowerCase() : normPath;
+  const r = caseInsensitive ? normRoot.toLowerCase() : normRoot;
+  return p === r || p.startsWith(`${r}/`);
+}
+
+function isGitReadExternalPath(rawPath, env = process.env) {
+  if (!rawPath || typeof rawPath !== "string") return true;
+  const norm = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!norm) return true;
+  if (GIT_EXTERNAL_PATH_RE.test(norm)) return true;
+  const segs = norm.split("/");
+  if (segs.some((s) => GIT_EXTERNAL_SEG_RE.test(s))) return true;
+  if (env && typeof env === "object") {
+    const ci = path.sep === "\\";
+    for (const key of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH"]) {
+      const val = clean(env[key]);
+      if (!val || !path.isAbsolute(val) || val === "/dev/null") continue;
+      const evNorm = val.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (evNorm && isUnderNormPath(norm, evNorm, ci)) return true;
+    }
+    const xdg = clean(env.XDG_CONFIG_HOME);
+    if (xdg && path.isAbsolute(xdg)) {
+      const xdgGit = `${xdg.replace(/\\/g, "/").replace(/\/+$/, "")}/git`;
+      if (isUnderNormPath(norm, xdgGit, ci)) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * idea-3677 / Solid223 H2 / Solid277 H2+L2+L3: a shell redirect target counts as outside ONLY when it is absolute with
- * no `..`, not under scratch (/tmp, .cache), not under /proc, /sys or /dev (written path, any symlink hop, or real path),
+ * idea-3677 / Solid223 H2 / Solid277 H2+L2+L3 / Solid299 L1: a shell redirect target counts as outside ONLY when it is
+ * absolute with no `..`, not under scratch (/tmp, .cache), not under /proc, /sys or /dev (written path, any symlink hop,
+ * or real path), not a file/dir git reads outside the repo (~/.gitconfig, ~/.config/git/*, $GIT_CONFIG_GLOBAL, etc.),
  * not an existing file with more than one hard link (`nlink > 1`), and its real path (symlinks resolved on nearest
  * existing parent) is not under `cwd`, the managed worktree folder, any `git worktree list` path, or the repo's common dir.
  * Anything else counts as a write.
@@ -860,6 +897,8 @@ function isSafeExternalRedirect(target, redirectOpts) {
   } else {
     if (SCRATCH_PATH_RE.test(t) || isSpecialFsPath(t)) return false;
   }
+  const env = redirectOpts.env ?? process.env;
+  if (isGitReadExternalPath(t, env)) return false;
   const fsOps = redirectOpts.fsOps ?? fs;
   const realTarget = resolveRealTargetPath(t, fsOps, { rejectSpecialFs: !isWin });
   if (!realTarget) return false;
@@ -874,6 +913,7 @@ function isSafeExternalRedirect(target, redirectOpts) {
   if (isWin ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : (SCRATCH_PATH_RE.test(realTarget) || isSpecialFsPath(realTarget))) {
     return false;
   }
+  if (isGitReadExternalPath(realTarget, env)) return false;
   // Solid277 L3: refuse an existing target with more than one hard link (it may share an inode with a worktree file).
   try {
     const st = fsOps.lstatSync(realTarget);
@@ -1083,19 +1123,34 @@ export function pathOutsideCwd(target, cwd, pathApi = path, redirectOpts = null)
     return isSafeExternalRedirect(p.resolve(c, t), redirectOpts);
   }
   if (redirectOpts) {
-    // Solid277 M1 + Solid287 M1: when repo roots are supplied (or explicitly requested and failed to load), resolve
-    // relative tool-edit paths (e.g. agy's `File ../../../scratch/...`) against the real run cwd so only leading `..`
-    // is permitted and the resolved target goes through the same roots, real-path, symlink, /proc|/sys|/dev, and nlink>1
-    // checks as shell redirects. Unknown/nonexistent cwd or interior `..` fails closed (counts as a write).
+    // Solid277 M1 + Solid287 M1 + Solid299 L3: when repo roots are supplied (or explicitly requested and failed to load),
+    // resolve the run cwd (even for absolute targets) and relative tool-edit paths (e.g. agy's `File ../../../scratch/...`)
+    // against the real run cwd so only leading `..` is permitted and the resolved target goes through the same roots,
+    // real-path, symlink, /proc|/sys|/dev, git-external, and nlink>1 checks as shell redirects. For symlinked run folders
+    // with relative `..` paths, check both the physical target (open relative to real cwd) and logical target (path.resolve
+    // against raw cwd). Unknown/nonexistent/symlinked-to-special-fs cwd or interior `..` fails closed (counts as a write).
     if (hasUnsafeDotDot(t, isAbs)) return false;
     const fsOps = redirectOpts.fsOps ?? fs;
-    const baseCwd = isAbs ? c : resolveRealTargetPath(c, fsOps, { rejectSpecialFs: true, _requireExist: true });
-    if (!baseCwd) return false;
-    const abs = p.resolve(baseCwd, t);
-    if (SCRATCH_PATH_RE.test(abs)) return false;
-    const rel = p.relative(p.resolve(baseCwd), abs);
-    if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
-    return isSafeExternalRedirect(abs, redirectOpts);
+    const realCwd = resolveRealTargetPath(c, fsOps, { rejectSpecialFs: true, _requireExist: true });
+    if (!realCwd) return false;
+    const resolvedRawCwd = p.resolve(c);
+    const physAbs = isAbs ? p.resolve(t) : p.resolve(realCwd, t);
+    if (SCRATCH_PATH_RE.test(physAbs)) return false;
+    const relReal = p.relative(realCwd, physAbs);
+    if (!(relReal === ".." || relReal.startsWith(`..${p.sep}`) || p.isAbsolute(relReal))) return false;
+    const relRaw = p.relative(resolvedRawCwd, physAbs);
+    if (!(relRaw === ".." || relRaw.startsWith(`..${p.sep}`) || p.isAbsolute(relRaw))) return false;
+    if (!isSafeExternalRedirect(physAbs, redirectOpts)) return false;
+    if (!isAbs && realCwd !== resolvedRawCwd) {
+      const logAbs = p.resolve(resolvedRawCwd, t);
+      if (logAbs !== physAbs) {
+        if (SCRATCH_PATH_RE.test(logAbs)) return false;
+        const logRel = p.relative(resolvedRawCwd, logAbs);
+        if (!(logRel === ".." || logRel.startsWith(`..${p.sep}`) || p.isAbsolute(logRel))) return false;
+        if (!isSafeExternalRedirect(logAbs, redirectOpts)) return false;
+      }
+    }
+    return true;
   }
   const abs = p.resolve(c, t);
   if (SCRATCH_PATH_RE.test(abs)) return false;
@@ -1134,10 +1189,11 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
   const repoMeta = opts?.repoRootTracker
     ? { repoRoots: opts.repoRoots, repoRootTracker: opts.repoRootTracker }
     : {};
+  const envMeta = opts?.env ? { env: opts.env } : {};
   const redirectOpts = Array.isArray(opts?.resolvedRoots)
-    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
+    ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta, ...envMeta }
     : hasRedirectRoots
-      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta }
+      ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}), ...repoMeta, ...envMeta }
       : null;
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
@@ -1156,6 +1212,153 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
   if (name.startsWith("mcp__vibesquad__")) return "none";
   if (name.startsWith("mcp__playwright__")) return maybe(PLAYWRIGHT_WRITE_RE.test(name));
   return "maybe"; // Agent/Task (subagents), anything unknown
+}
+
+function stripOuterQuotes(s) {
+  if (typeof s !== "string" || s.length < 2) return s;
+  const f = s[0];
+  const l = s[s.length - 1];
+  return (f === "'" && l === "'") || (f === '"' && l === '"') ? s.slice(1, -1) : s;
+}
+
+function pathTouchesRoots(rawPath, baseDir, repoRoots, repoRootStrings, fsOps = fs) {
+  if (typeof rawPath !== "string" || !rawPath) return false;
+  if (repoRootStrings?.some((r) => pathMatchesRootBoundary(rawPath, r))) return true;
+  if (!baseDir || !path.isAbsolute(baseDir) || !Array.isArray(repoRoots) || !repoRoots.length) return false;
+  const abs = path.resolve(baseDir, rawPath);
+  if (repoRoots.some((r) => r && isUnderRoot(abs, r))) return true;
+  const real = resolveRealTargetPath(abs, fsOps);
+  if (real && repoRoots.some((r) => r && isUnderRoot(real, r))) return true;
+  return false;
+}
+
+function nextCdOperand(args) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-") && args[i] !== "-" && args[i] !== "--") i++;
+  if (args[i] === "--") i++;
+  const dir = args[i];
+  return dir && dir !== "-" ? dir : "";
+}
+
+/**
+ * Solid299 L2: true when a shell command touches any forbidden repo root either literally or through relative
+ * `cd`/`pushd`/`env -C`/`git -C`, redirects, or `..` path operands resolved against the run's cwd (tracking sequential `cd`).
+ */
+function shellCmdTouchesRoots(cmd, cwd, repoRoots, repoRootStrings, fsOps = fs) {
+  if (typeof cmd !== "string" || !cmd) return false;
+  if (repoRootStrings?.some((r) => pathMatchesRootBoundary(cmd, r))) return true;
+  if (!cwd || !path.isAbsolute(cwd) || !Array.isArray(repoRoots) || !repoRoots.length) return false;
+  const advanceDir = (curDir, dir) => {
+    const abs = path.resolve(curDir, dir);
+    return resolveRealTargetPath(abs, fsOps) ?? abs;
+  };
+  const checkSeg = (words, redirs, curDir) => {
+    for (const r of redirs) {
+      if (pathTouchesRoots(r, curDir, repoRoots, repoRootStrings, fsOps)) return { hit: true, curDir };
+    }
+    let i = 0;
+    while (i < words.length && SHELL_LEAD_KEYWORDS.has(words[i])) i++;
+    while (words[i] === "timeout") {
+      if (!DURATION_RE.test(words[i + 1] ?? "")) break;
+      i += 2;
+    }
+    while (words[i] === "builtin" || words[i] === "command") {
+      i++;
+      while (i < words.length && words[i].startsWith("-") && words[i] !== "--") i++;
+      if (words[i] === "--") i++;
+    }
+    let nextDir = curDir;
+    if (i < words.length) {
+      const base = path.posix.basename(words[i]);
+      const args = words.slice(i + 1);
+      if (base === "cd" || base === "pushd") {
+        const dir = nextCdOperand(args);
+        if (dir) {
+          if (pathTouchesRoots(dir, curDir, repoRoots, repoRootStrings, fsOps)) return { hit: true, curDir };
+          nextDir = advanceDir(curDir, dir);
+        }
+      } else if (base === "env") {
+        for (let j = 0; j < args.length; j++) {
+          const a = args[j];
+          if (a === "--") break;
+          let dir = "";
+          if (a === "-C" || a === "--chdir") { dir = args[j + 1] ?? ""; j++; }
+          else if (a.startsWith("--chdir=")) dir = a.slice("--chdir=".length);
+          else if (a.startsWith("-C") && a.length > 2) dir = a.slice(2);
+          else if (/^-[^-]*C/.test(a)) {
+            const idx = a.indexOf("C");
+            dir = idx < a.length - 1 ? a.slice(idx + 1) : (args[++j] ?? "");
+          }
+          if (dir && pathTouchesRoots(dir, curDir, repoRoots, repoRootStrings, fsOps)) return { hit: true, curDir };
+        }
+      } else if (base === "git") {
+        for (let j = 0; j < args.length; j++) {
+          const a = args[j];
+          if (a === "--") break;
+          if (a === "-C" || (a.startsWith("-C") && a.length > 2)) {
+            const dir = a === "-C" ? (args[++j] ?? "") : a.slice(2);
+            if (dir && pathTouchesRoots(dir, curDir, repoRoots, repoRootStrings, fsOps)) return { hit: true, curDir };
+          }
+        }
+      }
+      for (const w of args) {
+        if (w.split(/[\\/]/).includes("..") && pathTouchesRoots(w, curDir, repoRoots, repoRootStrings, fsOps)) {
+          return { hit: true, curDir };
+        }
+      }
+    }
+    return { hit: false, curDir: nextDir };
+  };
+  const toks = shellWords(cmd);
+  if (toks) {
+    let curDir = cwd;
+    let words = [];
+    let redirs = [];
+    for (let k = 0; k < toks.length; k++) {
+      const t = toks[k];
+      if (t.redir) {
+        const target = toks[k + 1]?.w ?? "";
+        if (target) redirs.push(target);
+        k++;
+        continue;
+      }
+      if (t.op === "<") { k++; continue; }
+      if (t.op) {
+        const res = checkSeg(words, redirs, curDir);
+        if (res.hit) return true;
+        curDir = res.curDir;
+        words = [];
+        redirs = [];
+        continue;
+      }
+      words.push(t.w);
+    }
+    return checkSeg(words, redirs, curDir).hit;
+  }
+  // Fallback when shellWords fails (e.g. `cd ../this-wt && echo "$x" > auth.ts`): scan simple segment tokens.
+  let curDir = cwd;
+  for (const seg of cmd.split(/&&|\|\||[;\n|]/)) {
+    const rawToks = seg.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    const words = [];
+    const redirs = [];
+    for (let k = 0; k < rawToks.length; k++) {
+      const tok = rawToks[k];
+      if (/^\d*&?>>?$/.test(tok)) {
+        if (rawToks[k + 1]) redirs.push(stripOuterQuotes(rawToks[++k]));
+        continue;
+      }
+      const rMatch = /^(?:\d*&?>>?)(.+)$/.exec(tok);
+      if (rMatch) {
+        redirs.push(stripOuterQuotes(rMatch[1]));
+        continue;
+      }
+      words.push(stripOuterQuotes(tok));
+    }
+    const res = checkSeg(words, redirs, curDir);
+    if (res.hit) return true;
+    curDir = res.curDir;
+  }
+  return false;
 }
 
 const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session", "permission"]);
@@ -1185,7 +1388,7 @@ export function runActivityFromLog(text, opts = null) {
     const fsOps = opts.fsOps ?? fs;
     const repoRoots = resolveRepoRoots(opts.redirectRoots, fsOps);
     const c = clean(curCwd);
-    const realCwd = c && path.isAbsolute(c) ? resolveRealTargetPath(c, fsOps) : null;
+    const realCwd = c && path.isAbsolute(c) ? resolveRealTargetPath(c, fsOps, { rejectSpecialFs: true }) : null;
     const resolvedRoots = repoRoots && realCwd ? [...new Set([realCwd, ...repoRoots])] : [];
     const repoRootStrings = [...new Set([...opts.redirectRoots, ...(repoRoots ?? [])].filter((r) => typeof r === "string" && path.isAbsolute(r)))];
     cachedCallOpts = { ...opts, resolvedRoots, repoRoots: repoRoots ?? [], repoRootStrings, repoRootTracker };
@@ -1222,8 +1425,9 @@ export function runActivityFromLog(text, opts = null) {
           const target = kind === "edit" && /^File /.test(name)
             ? name.slice(5)
             : CLAUDE_FILE_TOOLS.has(name) ? (e.input?.file_path ?? e.input?.notebook_path) : null;
-          if ((typeof cmd === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(cmd, r))) ||
-              (typeof target === "string" && callOpts.repoRootStrings.some((r) => pathMatchesRootBoundary(target, r)))) {
+          const fsOps = callOpts.fsOps ?? fs;
+          if (shellCmdTouchesRoots(cmd, cwd, callOpts.repoRoots, callOpts.repoRootStrings, fsOps) ||
+              pathTouchesRoots(target, cwd, callOpts.repoRoots, callOpts.repoRootStrings, fsOps)) {
             callOpts.repoRootTracker.touched = true;
           }
         }
