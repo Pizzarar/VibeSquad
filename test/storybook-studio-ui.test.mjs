@@ -317,7 +317,11 @@ test("round 3: dialogue text titles, outline filters, deep link round trip and c
   await page.locator(".studio-card-title").filter({ hasText: "The last keeper logged the tides here." }).waitFor();
   assert.equal(await outline.getByRole("button", { name: "start", exact: true }).count(), 0);
 
-  // Act / faction / area / speaker filters narrow the outline; a speaker on a single node counts for its dialogue.
+  // Act / faction / area / speaker filters start collapsed on desktop (idea-3023); opening reveals the 4 facet selects.
+  const filters = outline.locator("details.studio-filters");
+  assert.equal(await filters.evaluate((el) => el.open), false, "filters start collapsed on desktop");
+  await filters.locator("summary").click();
+  assert.equal(await filters.evaluate((el) => el.open), true);
   for (const name of ["Act", "Faction", "Area", "Speaker"]) assert.equal(await outline.getByRole("combobox", { name, exact: true }).count(), 1, name);
   await outline.getByRole("combobox", { name: "Speaker" }).selectOption("npc.keeper");
   const rows = () => outline.locator(".studio-outline-list > section > ul > li > .studio-outline-button").allInnerTexts();

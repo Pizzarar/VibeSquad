@@ -60,7 +60,7 @@ function ItemBar({ item, lane, now, selected, onSelect, live }: { item: BoardIte
   return <button type="button" className="tb-it" data-unknown={!live || undefined} data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
     title={clip(`${full} (${lane.name})`)} onClick={onSelect}>
     <span className="tb-hd">
-      {kind === "run" || kind === "rev" ? <WorkingSignal running={1} marker="dot" className="tb-dot" testId="board-row-working-signal" /> : null}
+      {kind === "run" || kind === "rev" ? <WorkingSignal running={1} marker="dot" announce={false} className="tb-dot" testId="board-row-working-signal" /> : null}
       {item.bucket === "blocked" && !item.hold && <span className="tb-glyph" aria-hidden="true">⛔</span>}
       {tag && <em>{tag}</em>}
       <b>{item.title}</b>

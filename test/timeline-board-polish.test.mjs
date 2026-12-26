@@ -58,11 +58,13 @@ test("one working dot per running row, none at the lane header", { skip }, async
       header: document.querySelectorAll(".tb-name .vs-working-signal").length,
       rows: [...document.querySelectorAll('.tb-it[data-kind="run"], .tb-it[data-kind="rev"]')].map(b => b.querySelectorAll(".vs-working-signal").length),
       other: document.querySelectorAll('.tb-it:not([data-kind="run"]):not([data-kind="rev"]) .vs-working-signal').length,
+      nestedStatus: document.querySelectorAll('button [role="status"]').length,
     }));
     assert.equal(r.header, 0);
     assert.ok(r.rows.length > 0);
     assert.ok(r.rows.every(n => n === 1), JSON.stringify(r.rows));
     assert.equal(r.other, 0);
+    assert.equal(r.nestedStatus, 0, "no role=status nested inside a <button>");
     await context.close();
   });
 });
@@ -84,7 +86,12 @@ test("2560x1440: the board lanes reach the bottom of the board area", { skip }, 
 
 test("chip styling is source-level: rounded active pills, teal tokens, light overrides", () => {
   const css = readFileSync(new URL("../src/timelineBoardView.css", import.meta.url), "utf8");
-  assert.match(css, /\.tb-it\[data-kind="run"\][^{]*\{[^}]*border: 1\.5px solid var\(--tb-teal-line\)/);
-  assert.match(css, /\.light \.tb \{ --tb-teal:/);
+  const tlCss = readFileSync(new URL("../src/shellV2Timeline.css", import.meta.url), "utf8");
+  assert.match(css, /\.tb-it\[data-kind="run"\][^{]*\{[^}]*border-radius: 14px/);
+  assert.match(css, /html\[data-vibe="boring"\] \.tb-it\[data-kind="run"\][^{]*\{[^}]*border-radius: 14px/);
+  assert.match(css, /\.tb-it\[data-kind="run"\][^{]*\{[^}]*border: 1\.5px solid var\(--tl-teal-line\)/);
+  assert.doesNotMatch(css, /--tb-teal/);
+  assert.match(tlCss, /\.shell-v2-timeline \{[^}]*--tl-teal:/);
+  assert.match(tlCss, /\.light \.shell-v2-timeline \{[^}]*--tl-teal:/);
   assert.doesNotMatch(css, /\.tb-tile i \{[^}]*text-overflow: ellipsis/);
 });
