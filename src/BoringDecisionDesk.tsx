@@ -1918,7 +1918,7 @@ export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, onW
         <>
           <div className="boring-decision-choices">
             {unconfirmed && slotSurface === "chat" && onOpenDecide ? (
-              <button type="button" className="tl-waiver-open-decide" data-testid="tl-waiver-open-decide" onClick={onOpenDecide}>
+              <button type="button" data-testid="tl-waiver-open-decide" onClick={onOpenDecide}>
                 Open in Decide
               </button>
             ) : canReview && (ready
