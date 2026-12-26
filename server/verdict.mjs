@@ -101,7 +101,12 @@ const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 /** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
 const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 // rn-f1a71bf4c7cd M1: FAIL may run straight into a closing marker (`__FAIL__`): a marker, not a word character, ends the word.
-const FAIL_END = `(?:${EMPH_MARK}(?![A-Za-z0-9_])|(?![A-Za-z0-9_]))`;
+// idea-3848: hyphenated words like `Fail-closed`, `fail-safe`, `fail-open`, `fail-fast` are prose/headings, not FAIL verdicts.
+// Consume doubled markers without backtracking to a single marker (`*`/`_` followed by another `*`/`_`) so `**FAIL**-closed`
+// cannot match the first `*` and treat the second `*` as the word boundary.
+const EMPH_MARK_ATOMIC = `(?:${EMPHASIS_CHARS.map((c) => { const e = reEsc(c); return `${e}${e}|${e}(?!${e})`; }).join("|")})`;
+const NOT_WORD_OR_HYPHEN_WORD = "(?![A-Za-z0-9_]|-[A-Za-z])";
+const FAIL_END = `(?:${EMPH_MARK_ATOMIC}${NOT_WORD_OR_HYPHEN_WORD}|(?!${EMPH_MARK})${NOT_WORD_OR_HYPHEN_WORD})`;
 const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefix(EMPH_MARK) + "FAIL" + FAIL_END, "i");
 // idea-3627/3558: behind a markdown lead (LEAD_SRC, non-empty) a FAIL is an attempt when it is verdict-shaped: after a
 // `VERDICT:` label, or followed by counts, a key=value count, a letter severity and sha, a sha, or nothing. A findings
@@ -436,7 +441,7 @@ function scanVerdicts(text) {
 }
 
 /** The legacy uppercase failure words (agent-duties' archive sweep and watch-sets' coverage check used this alone). */
-const FAILURE_WORD_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
+const FAILURE_WORD_RE = new RegExp(`\\b(?:FAIL(?:ED)?|NO-VERDICT)${FAIL_END}`);
 /** rn-f1a71bf4c7cd L1: a report that names a failure, for the archive sweep and watch coverage: the uppercase FAIL / FAILED /
  * NO-VERDICT word anywhere, or any line the gate reads as a FAIL (a parsed FAIL, a lowercase or garbled compact FAIL, an
  * emphasis-wrapped FAIL, a PASS reporting crit/major findings), also after an `UNVERIFIED (...):` digest prefix. */
