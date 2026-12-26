@@ -3147,10 +3147,6 @@ export function BoringDecisionDesk({
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
   const proposalsPaneRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!useMockLayout) return;
-    void import("./boringDecideMock.css");
-  }, [useMockLayout]);
   const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
   const dedupedHeldWork = useMemo(() => {
     if (!isOneDecide || heldWork.length === 0) return heldWork;

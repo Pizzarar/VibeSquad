@@ -244,8 +244,53 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         await mountRoutes(page, { agents, decisions, limitsPayload: freshLimits, postedAnswers, now, qrSvg });
         await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
         await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+        const initialSheetHrefs = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => l.getAttribute("href") || ""));
         await page.locator("#shell-v2-phone-tab-needs").tap();
         await page.getByTestId("decide-mock-queue").waitFor({ timeout: 10_000 });
+
+        // Regression guard: Decide styles must be bundled up front so phones never flash fake window buttons or unstyled layout.
+        const flashCheck = await page.evaluate((before) => {
+          const beforeSet = new Set(before);
+          const links = [...document.querySelectorAll('link[rel="stylesheet"]')];
+          const lateDecideSheet = links
+            .map((l) => ({ href: l.getAttribute("href") || "", loaded: Boolean(l.sheet) }))
+            .find((l) => !beforeSet.has(l.href) && l.href.includes("boringDecideMock")) ?? null;
+          const winBtns = document.querySelector(".bdd-mock-ramp .mock-win-btns");
+          const winBtnsVisible = winBtns ? getComputedStyle(winBtns).display !== "none" && winBtns.getBoundingClientRect().width > 0 : false;
+          const hasDecideHideRule = (() => {
+            const visit = (rules) => {
+              for (const r of rules) {
+                if (r.selectorText?.includes(".bdd-mock-ramp") && r.selectorText?.includes(".mock-win-btns") && r.style?.display === "none") return true;
+                if (r.cssRules && visit(r.cssRules)) return true;
+              }
+              return false;
+            };
+            for (const sheet of document.styleSheets) {
+              try { if (sheet.cssRules && visit(sheet.cssRules)) return true; } catch {}
+            }
+            return false;
+          })();
+          return { lateDecideSheet, winBtnsVisible, hasDecideHideRule };
+        }, initialSheetHrefs);
+        assert.equal(flashCheck.lateDecideSheet, null, `${vp.width}x${vp.height} Decide CSS must not be lazy-loaded after tapping Needs`);
+        assert.equal(flashCheck.hasDecideHideRule, true, `${vp.width}x${vp.height} Decide hide rule for fake window buttons must already be loaded on first render`);
+        assert.equal(flashCheck.winBtnsVisible, false, `${vp.width}x${vp.height} fake window buttons flashed visible on first render`);
+
+        // Wait until all stylesheets and the Decide stylesheet rule are applied before measuring layout.
+        await page.waitForFunction(() => {
+          if (![...document.querySelectorAll('link[rel="stylesheet"]')].every((l) => Boolean(l.sheet))) return false;
+          const visit = (rules) => {
+            for (const r of rules) {
+              if (r.selectorText?.includes(".bdd-mock-ramp") && r.selectorText?.includes(".mock-win-btns") && r.style?.display === "none") return true;
+              if (r.cssRules && visit(r.cssRules)) return true;
+            }
+            return false;
+          };
+          for (const sheet of document.styleSheets) {
+            try { if (sheet.cssRules && visit(sheet.cssRules)) return true; } catch {}
+          }
+          return false;
+        }, { timeout: 5_000 });
 
         // Fix 2 & 3: queue not covered by question card, fake window buttons hidden, single scroll, 44px hit areas
         const initial = await page.evaluate(() => {
