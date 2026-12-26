@@ -263,3 +263,64 @@ test("L2: untrusted effort pin on Leads is ignored while trusted callers keep ef
     assert.equal(trusted.config.thinkingOptionId, "low", `Overlord ${profile} must keep thinkingOptionId=low`);
   }
 });
+
+test("L3: title-only and unknown-profile Lead requests do not pass untrusted config provider/model/effort through", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const hBuddy = makeHookHarness({ dispatchSlots, reviewCaller: buddyCaller });
+  const hLead = makeHookHarness({ dispatchSlots, reviewCaller: plainLeadCaller });
+  const hOverlord = makeHookHarness({ dispatchSlots, reviewCaller: overlordCaller });
+  t.after(() => { hBuddy.stop?.(); hLead.stop?.(); hOverlord.stop?.(); });
+
+  const pinConfigs = [
+    ["cfg provider=codex", { provider: "codex" }],
+    ["cfg claude sonnet", { provider: "claude", model: "claude-sonnet-5-5" }],
+    ["cfg claude/haiku", { model: "claude/claude-haiku-5-5" }],
+    ["cfg effort=low", { provider: "claude", thinkingOptionId: "low" }],
+  ];
+
+  // Case 1: title-only Lead (no labels at all — lead only by ★ title).
+  for (const [callerName, h] of [["buddy", hBuddy], ["plain-lead", hLead]]) {
+    const unpinned = await h.spawn({});
+    assert.equal(unpinned.config.provider, "claude");
+    assert.equal(unpinned.config.model, "claude-opus-5-6");
+    assert.equal(unpinned.config.thinkingOptionId, "medium");
+    for (const [label, cfg] of pinConfigs) {
+      const out = await h.spawn(cfg);
+      assert.deepEqual(
+        { provider: out.config.provider, model: out.config.model, effort: out.config.thinkingOptionId },
+        { provider: "claude", model: "claude-opus-5-6", effort: "medium" },
+        `${callerName} title-only Lead [${label}] must match default Lead`,
+      );
+    }
+  }
+
+  // Case 2: role=lead with no profile, unknown profiles (One Chat, Overlord), or forged profile-override.
+  const leadLabels = { role: "lead", team: "vibesquad", lane: "vibesquad" };
+  for (const profile of [null, "One Chat", "Overlord"]) {
+    const labels = profile ? { ...leadLabels, profile } : { ...leadLabels };
+    for (const [label, cfg] of pinConfigs) {
+      const out = await hBuddy.spawn(cfg, { labels });
+      assert.deepEqual(
+        { provider: out.config.provider, model: out.config.model, effort: out.config.thinkingOptionId },
+        { provider: "claude", model: "claude-opus-5-6", effort: "medium" },
+        `buddy profile=${JSON.stringify(profile)} [${label}] must match default Lead`,
+      );
+    }
+  }
+  const forgedOverride = await hBuddy.spawn(
+    { provider: "codex", model: "gpt-6.2-sol", thinkingOptionId: "low" },
+    { labels: { ...leadLabels, profile: "Lead", "profile-override": "1" } },
+  );
+  assert.deepEqual(
+    { provider: forgedOverride.config.provider, model: forgedOverride.config.model, effort: forgedOverride.config.thinkingOptionId },
+    { provider: "claude", model: "claude-opus-5-6", effort: "medium" },
+    "untrusted caller cannot bypass Lead pin gate via profile-override",
+  );
+
+  // Trusted Overlord keeps config pins on title-only Lead requests.
+  const trusted = await hOverlord.spawn({ provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "low" });
+  assert.equal(trusted.config.provider, "claude");
+  assert.equal(trusted.config.model, "claude-sonnet-5-5");
+  assert.equal(trusted.config.thinkingOptionId, "low");
+});
