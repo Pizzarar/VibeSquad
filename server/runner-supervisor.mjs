@@ -127,7 +127,14 @@ export async function closeRestartGate(owner, { ttlMs = RESTART_GATE_TTL_MS } = 
   try {
     const r = await owner.rc.request("POST", "/restart-gate", { ttlMs });
     if (r?.gated === true) return { gated: true };
-    return { gated: false, busy: true, running: r?.running ?? null, held: r?.held ?? null, ids: Array.isArray(r?.ids) ? r.ids : [] };
+    return {
+      gated: false,
+      busy: true,
+      running: r?.running ?? null,
+      held: r?.held ?? null,
+      ids: Array.isArray(r?.ids) ? r.ids : [],
+      ...(r?.drain ? { drain: r.drain } : {}),
+    };
   } catch (e) {
     if (e?.status === 404 || e?.status === 0 || (e?.transport && !e?.timedOut)) return { gated: false, legacy: true };
     return { gated: false, busy: true, unknown: true, ids: [], error: String(e?.message ?? e) };
@@ -190,6 +197,8 @@ export function superviseRunner(owner, {
   let restartedFor = null; // the disk hash we already restarted for (restart at most once per distinct hash)
   let gaveUpLogged = false; // "still stale after restart" logged once per stuck hash
   let drainLogged = false; // "deferred to vs restart" logged once per drain
+  let gateDrainLogged = false; // "restart gate busy (drain active)" logged once per drain
+  let diskHashErrorLogged = false; // "closure hash unavailable" logged once per outage
   const tick = async () => {
     let delay = checkMs;
     try {
@@ -207,8 +216,20 @@ export function superviseRunner(owner, {
         const disk = diskHash();
         const health = await healthInfo(owner);
         const hash = health?.hash;
-        // A runner whose /health has no hash field (old build) is stale; so is a hash that differs from the runtime files.
-        const stale = typeof hash !== "string" || hash !== disk;
+        // Fail safe: if the disk closure hash cannot be computed (null/empty), skip stale-hash restarts so a broken or
+        // mid-sync disk tree never kills a healthy live runner. Explicit owner-armed restarts still run.
+        let stale = false;
+        if (typeof disk !== "string" || !disk) {
+          if (!diskHashErrorLogged) {
+            diskHashErrorLogged = true;
+            log("runner restart: runtime runner closure hash unavailable (fail safe; skipping stale-hash check)");
+          }
+        } else {
+          diskHashErrorLogged = false;
+          // A runner whose /health has no hash field (old build) is stale; so is a hash that differs from the runtime files.
+          stale = typeof hash !== "string" || hash !== disk;
+        }
+        if (!health?.drain) gateDrainLogged = false;
         if (!health?.drain || health.drain.kind === "request") drainLogged = false;
         const wanted = idleRestarts.get(owner) ?? null; // idea-786: the owner's "Restart runner", armed while busy
         if (!stale && !wanted) {
@@ -250,6 +271,13 @@ export function superviseRunner(owner, {
               pendingLogged = true;
               if (wanted) idleRestarts.set(owner, wanted);
               const g = r.gate ?? {};
+              if (g.drain) {
+                if (!gateDrainLogged) {
+                  gateDrainLogged = true;
+                  log(`runner restart pending: drain active (${g.drain.kind || "restart"}${g.drain.reason ? `: ${g.drain.reason}` : ""}), nothing killed, waiting for drain to finish${wanted ? " [owner restart armed]" : ""}`);
+                }
+                return true;
+              }
               log(`runner restart pending: the runner turned busy before the kill (${g.unknown ? `restart gate unanswered: ${g.error ?? "unknown"}` : `${g.running ?? "?"} running, ${g.held ?? "?"} held${g.ids?.length ? `: ${g.ids.slice(0, 8).join(", ")}` : ""}`}), nothing killed, waiting for them to finish${wanted ? " [owner restart armed]" : ""}`);
               return true;
             };

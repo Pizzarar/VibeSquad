@@ -14,13 +14,14 @@
 import { startLoopLagMonitor, loopLagStats } from './loop-lag.mjs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
+import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
@@ -43,44 +44,69 @@ const SSE_HEARTBEAT_MS = 15000;
 const GATE_BUSY = new Set(['running', 'initializing', 'starting', 'working']);
 
 /**
- * Content hash of a runner's own *.mjs files, recursive (adapters/ etc.), one process = one set. The supervisor hashes
- * the runtime runner/ dir on disk the same way and compares against the hash the live runner reports on /health, so a
- * build → sync-runtime that changed runner code is detected and the runner auto-restarts (RR1).
- * Cached by (relative path, size, mtimeMs): a tick that rehashes unchanged files only stats them, never re-reads them.
+ * Content hash of the exact static ESM import closure of `runner/server.mjs` (from `server/runner-closure.mjs`),
+ * so `runner-supervisor` (RR1) and `sync-runtime` share one definition of "runner code changed".
+ * Accepts either `<root>/runner` (default / `runtimeRunnerDir()`) or `<root>` directly.
+ * Cached by (relative path, size, mtimeMs): unchanged ticks only stat cached closure files.
+ * Fails safe: returns `null` if the closure cannot be computed (missing file, dynamic import, symlink/escape).
  */
-const runnerHashCache = new Map(); // dir -> { key, hash }
+const runnerHashCache = new Map(); // root -> { files, key, hash }
+const NOOP_VALIDATE_SYNTAX = () => ({ ok: true, deps: {} });
+function resolveClosureRoot(dir) {
+  const abs = path.resolve(dir);
+  if (path.basename(abs).toLowerCase() === 'runner') {
+    const parent = path.dirname(abs);
+    try {
+      if (lstatSync(path.join(parent, ...RUNNER_ENTRY.split('/'))).isFile()) return parent;
+    } catch { /* fall through */ }
+  }
+  return abs;
+}
+
 export function hashRunnerFiles(dir = path.dirname(fileURLToPath(import.meta.url))) {
-  const files = [];
-  const walk = (d, rel) => {
-    let entries;
-    try { entries = readdirSync(d, { withFileTypes: true }); } catch { return; } // dir missing: empty digest
-    for (const ent of entries) {
-      if (ent.isSymbolicLink()) continue; // never follow links (node_modules, junctions)
-      const p = path.join(d, ent.name);
-      const r = rel ? `${rel}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) walk(p, r);
-      else if (ent.name.endsWith('.mjs')) {
-        try {
-          const st = statSync(p);
-          files.push({ r, size: st.size, mtimeMs: st.mtimeMs });
-        } catch { /* vanished mid-walk */ }
-      }
+  const root = resolveClosureRoot(dir);
+  const hit = runnerHashCache.get(root);
+  if (hit) {
+    let same = true;
+    const parts = [];
+    for (const rel of hit.files) {
+      try {
+        const st = lstatSync(path.join(root, ...rel.split('/')));
+        if (st.isSymbolicLink() || !st.isFile()) { same = false; break; }
+        parts.push(`${rel}\u0000${st.size}\u0000${st.mtimeMs}`);
+      } catch { same = false; break; }
     }
-  };
-  walk(dir, '');
-  files.sort((a, b) => (a.r < b.r ? -1 : 1));
-  const key = files.map((f) => `${f.r}\u0000${f.size}\u0000${f.mtimeMs}`).join('\n');
-  const hit = runnerHashCache.get(dir);
-  if (hit && hit.key === key) return hit.hash;
+    if (same && parts.join('\n') === hit.key) return hit.hash;
+  }
+  const closure = runnerImportClosure(root, 'disk', {
+    entry: RUNNER_ENTRY,
+    gitBatch: readDiskFilesBatch,
+    validateSyntax: NOOP_VALIDATE_SYNTAX,
+  });
+  if (!closure.ok) {
+    runnerHashCache.delete(root);
+    return null;
+  }
+  const files = [...closure.files].sort();
   const h = createHash('sha256');
-  for (const f of files) {
-    h.update(f.r);
-    h.update('\0');
-    try { h.update(readFileSync(path.join(dir, f.r))); } catch { /* file vanished mid-read */ }
-    h.update('\0');
+  const keyParts = [];
+  for (const rel of files) {
+    const abs = path.join(root, ...rel.split('/'));
+    try {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile()) { runnerHashCache.delete(root); return null; }
+      keyParts.push(`${rel}\u0000${st.size}\u0000${st.mtimeMs}`);
+      h.update(rel);
+      h.update('\0');
+      h.update(readFileSync(abs));
+      h.update('\0');
+    } catch {
+      runnerHashCache.delete(root);
+      return null;
+    }
   }
   const hash = h.digest('hex');
-  runnerHashCache.set(dir, { key, hash });
+  runnerHashCache.set(root, { files, key: keyParts.join('\n'), hash });
   return hash;
 }
 
@@ -200,6 +226,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           return json(res, 200, { ok: true, cleared, drain: runner.drainState() }); // an open restart request's drain stays (idea-476)
         }
         const b = await readBody(req);
+        // S1 mutex: refuse drain admission while the restart gate is closed (409), so callers wait/rediscover instead of racing RR1.
+        const gate = runner.restartGateState?.() ?? null;
+        if (gate) return json(res, 409, { ok: false, error: 'restart gate is closed', code: 'RESTART_GATE_CLOSED', until: gate.until });
         const drain = runner.setDrain({ ttlMs: b.ttlMs, reason: typeof b.reason === 'string' ? b.reason : '' });
         console.log(JSON.stringify({ drain: 'set', ...drain }));
         return json(res, 200, { ok: true, drain });
@@ -215,6 +244,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           console.log(JSON.stringify({ drain: 'request-cleared', id: b.id ?? null, active: cleared }));
           return json(res, 200, { ok: true, cleared, drain: runner.drainState() });
         }
+        const gate = runner.restartGateState?.() ?? null;
+        if (gate) return json(res, 409, { ok: false, error: 'restart gate is closed', code: 'RESTART_GATE_CLOSED', until: gate.until });
         const drain = runner.setRequestDrain({ id: b.id, tip: typeof b.tip === 'string' ? b.tip : '', ttlMs: b.ttlMs, reason: typeof b.reason === 'string' ? b.reason : '' });
         return json(res, 200, { ok: true, drain });
       }
@@ -222,7 +253,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         // idea-870: the VS server's runner restart (owner "Restart runner", RR1) closes this gate right before its kill. POST
         // { ttlMs } checks idle and closes the gate in one synchronous step (no await between them), so no turn can start
         // between the idle check and the kill: a new turn queues instead (recoverQueued replays it on the next runner).
-        // Busy -> { gated: false, running, held, ids } and the gate stays open. DELETE reopens it. Admin only, as /drain.
+        // Busy (running, held, or any active drain: vs restart or request) -> { gated: false, busy: true, ... } and the gate stays open.
+        // DELETE reopens it. Admin only, as /drain.
         if (isAgent) return forbid(res, 'restart-gate is admin only (the VS server restart)');
         if (!token) return json(res, 403, { error: 'restart gate not enabled' }); // as /drain: a tokenless runner fails closed
         if (typeof runner.setRestartGate !== 'function') return json(res, 404, { error: 'not found' });
@@ -234,10 +266,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         for (const [id, e] of runner.live) if (e.inflight > 0 || GATE_BUSY.has(e.status)) { running += 1; ids.add(id); }
         const heldAgents = runner.heldIds?.() ?? [];
         for (const id of heldAgents) ids.add(id);
-        if (running > 0 || heldAgents.length > 0) return json(res, 200, { ok: true, gated: false, running, held: heldAgents.length, ids: [...ids] });
+        const drain = runner.drainState?.() ?? null;
+        if (running > 0 || heldAgents.length > 0 || drain) {
+          return json(res, 200, { ok: true, gated: false, busy: true, running, held: heldAgents.length, ids: [...ids], ...(drain ? { drain } : {}) });
+        }
         const gate = runner.setRestartGate(b.ttlMs);
         console.log(JSON.stringify({ restartGate: 'closed', until: gate.until }));
-        return json(res, 200, { ok: true, gated: true, until: gate.until, running: 0, held: 0, ids: [] });
+        return json(res, 200, { ok: true, gated: true, busy: false, until: gate.until, running: 0, held: 0, ids: [] });
       }
       if (req.method === 'GET' && parts[0] === 'verify-agent' && parts.length === 1) {
         // Who is calling, from runner memory: the VS server forwards an agent's headers here once per request (X1c).
