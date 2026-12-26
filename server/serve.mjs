@@ -681,6 +681,7 @@ if (isMain) {
     console.error("reconcileWavesOnBoot failed (server continues booting):", err?.message ?? err);
   }
   getApi();
+  setLanListeningState({ enabled: Boolean(lanEnabled) });
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
     if (process.env.VS_RUNNER_HOOKS !== "0") {

@@ -172,11 +172,11 @@ function childEnv({ baseDir, vsHome, port }) {
   return env;
 }
 
-function spawnRealServer({ baseDir, vsHome, port }) {
+function spawnRealServer({ baseDir, vsHome, port, nodeArgs = [], extraEnv = {} }) {
   const logs = [];
-  const child = spawn(process.execPath, [join(REPO_ROOT, "server", "serve.mjs")], {
+  const child = spawn(process.execPath, [...nodeArgs, join(REPO_ROOT, "server", "serve.mjs")], {
     cwd: REPO_ROOT,
-    env: childEnv({ baseDir, vsHome, port }),
+    env: { ...childEnv({ baseDir, vsHome, port }), ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.setEncoding("utf8");
@@ -343,6 +343,129 @@ describe("real serve.mjs start with damaged ca.key and unusable leaf", () => {
       assert.match(ps2Body.pairUrl ?? "", new RegExp(`^https://${MESH_IP.replace(/\./g, "\\.")}:${port}/pair\\?code=`));
     } finally {
       await proc2.killByPid();
+    }
+  });
+
+  test("reports LAN listening state before server.listen so startup requests never get dead links", { skip: !existsSync(join(REPO_ROOT, "dist", "index.html")) ? "dist/index.html not built" : false }, async () => {
+    for (const lanEnabled of [true, false]) {
+      const baseDir = mkdtempSync(join(tmpdir(), `vs-real-startup-gate-${lanEnabled ? "on" : "off"}-`));
+      tempDirs.push(baseDir);
+      const vsHome = join(baseDir, "vs-home");
+      mkdirSync(vsHome, { recursive: true });
+      writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: [] }));
+      writeFileSync(join(vsHome, "settings.json"), JSON.stringify({ lanEnabled }));
+
+      const prevHome = process.env.VIBESQUAD_HOME;
+      process.env.VIBESQUAD_HOME = vsHome;
+      const auth = await import("../server/auth.mjs");
+      try {
+        auth.resetTlsCacheForTest();
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+      } finally {
+        if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+        else process.env.VIBESQUAD_HOME = prevHome;
+        auth.resetTlsCacheForTest();
+      }
+
+      const pausedFile = join(baseDir, "paused");
+      const releaseFile = join(baseDir, "release");
+      const preload = join(baseDir, "pause-lifecycle.mjs");
+      writeFileSync(
+        preload,
+        [
+          'import fs from "node:fs";',
+          'import http from "node:http";',
+          'const pausedFile = process.env.VS_TEST_PAUSED_FILE;',
+          'const releaseFile = process.env.VS_TEST_RELEASE_FILE;',
+          'const origListen = http.Server.prototype.listen;',
+          'let listening = false;',
+          'http.Server.prototype.listen = function (...args) {',
+          '  listening = true;',
+          '  return origListen.apply(this, args);',
+          '};',
+          'const origReaddir = fs.promises.readdir.bind(fs.promises);',
+          'let pausedOnce = false;',
+          'fs.promises.readdir = async function (p, ...args) {',
+          '  if (listening && !pausedOnce && typeof p === "string" && (p.endsWith("/agents") || p.endsWith("\\\\agents"))) {',
+          '    pausedOnce = true;',
+          '    fs.writeFileSync(pausedFile, p);',
+          '    const deadline = Date.now() + 10_000;',
+          '    while (!fs.existsSync(releaseFile) && Date.now() < deadline) {',
+          '      await new Promise((r) => setTimeout(r, 25));',
+          '    }',
+          '  }',
+          '  return origReaddir(p, ...args);',
+          '};',
+          "",
+        ].join("\n"),
+      );
+
+      const port = await getFreePort();
+      assert.notEqual(port, 4180);
+      const proc = spawnRealServer({
+        baseDir,
+        vsHome,
+        port,
+        nodeArgs: ["--import", preload],
+        extraEnv: {
+          VIBESQUAD_LAN: lanEnabled ? "1" : "0",
+          VS_RUNNER_HOOKS: "1",
+          VS_TEST_PAUSED_FILE: pausedFile,
+          VS_TEST_RELEASE_FILE: releaseFile,
+        },
+      });
+      try {
+        const deadline = Date.now() + 10_000;
+        while (!existsSync(pausedFile) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.equal(existsSync(pausedFile), true, `expected startup to pause in startRunnerLifecycle (lanEnabled=${lanEnabled})\n${proc.logs()}`);
+
+        const token = readFileSync(join(vsHome, "local-token"), "utf8").trim();
+        const authHeaders = { "x-vibesquad-token": token };
+
+        // While startRunnerLifecycle is still running, no LAN/Meshnet listener exists yet.
+        assert.equal(await probeTcpClosed(LAN_IP, port), true, `LAN must not listen yet (lanEnabled=${lanEnabled})`);
+        assert.equal(await probeTcpClosed(MESH_IP, port), true, `Meshnet must not listen yet (lanEnabled=${lanEnabled})`);
+
+        const st = JSON.parse((await httpRequest({ port, path: "/api/auth/status", headers: authHeaders })).body);
+        assert.equal(st.ok, true);
+        assert.equal(st.lanCertCovered, false, `lanCertCovered must be false before listeners bind (lanEnabled=${lanEnabled})\n${JSON.stringify(st)}\nLOGS:\n${proc.logs()}`);
+        assert.equal(st.lanHttpsUrl, null, `lanHttpsUrl must be null before listeners bind (lanEnabled=${lanEnabled})`);
+        assert.equal(st.meshnetHttpsUrl, null, `meshnetHttpsUrl must be null before listeners bind (lanEnabled=${lanEnabled})`);
+        assert.equal(st.caHttpUrl, null);
+        assert.equal(st.desktopSetupHttpUrl, null);
+
+        const ps = await httpRequest({ port, path: "/__vibesquad/pair/start", method: "POST", headers: authHeaders });
+        assert.equal(ps.status, 503, `pair/start must return 503 before listeners bind (lanEnabled=${lanEnabled})`);
+        const psBody = JSON.parse(ps.body);
+        assert.equal(psBody.code, undefined);
+        assert.equal(psBody.lanCertAction, lanEnabled ? "restart-listener" : "lan-off");
+
+        const dev = JSON.parse((await httpRequest({ port, path: "/__vibesquad/devices", headers: authHeaders })).body);
+        assert.equal(dev.lanCertCovered, false);
+        assert.equal(dev.lanHttpsUrl, null);
+        assert.equal(dev.meshnetIp, null);
+        assert.equal(dev.lanCertAction, lanEnabled ? "restart-listener" : "lan-off");
+
+        // Let startup finish.
+        writeFileSync(releaseFile, "1");
+        if (lanEnabled) {
+          await waitForTcpOpen(LAN_IP, port);
+          const stAfter = JSON.parse((await httpRequest({ port, path: "/api/auth/status", headers: authHeaders })).body);
+          assert.equal(stAfter.lanCertCovered, true);
+          assert.equal(stAfter.lanHttpsUrl, `https://${LAN_IP}:${port}`);
+          assert.equal(stAfter.meshnetHttpsUrl, `https://${MESH_HOST}:${port}`);
+        } else {
+          await waitForLog(proc.logs, /Loopback only\./);
+          assert.equal(await probeTcpClosed(LAN_IP, port), true);
+          const stAfter = JSON.parse((await httpRequest({ port, path: "/api/auth/status", headers: authHeaders })).body);
+          assert.equal(stAfter.lanCertCovered, false);
+          assert.equal(stAfter.lanHttpsUrl, null);
+        }
+      } finally {
+        await proc.killByPid();
+      }
     }
   });
 });
