@@ -130,6 +130,7 @@ import {
   invalidWriterTokensOf,
   splitReviewWaits,
   parseWriterFamilies,
+  reservedPeerCountsAsUnavailable,
   resolveWriterFamilies,
   REVIEW_RANGE_LABEL_KEYS,
   REVIEWABLE_ROLES,
@@ -3521,7 +3522,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
           }
         }
-        const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model);
+        const bareCoordinatorAlias = /^(?:lead|brainstorm)$/i.test(requestedProfileName);
+        const hasCoordinatorOverride = bareCoordinatorAlias && Boolean(routeOverride?.provider || routeOverride?.model);
         const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
@@ -3691,10 +3693,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let paired = false;
         // idea-2990: UX Review checks UI/UX and cannot attest a code verdict (isReviewerAgent === false).
         // Skip path-risk Tier A elevation only for unambiguous live role-routed UX Review spawns
-        // (spawnRoles present, i.e. not an explicitly stored profile that skips role routing and can
-        // fall into the legacy fallback, with roleNameHit === "ux-review") so post-merge FF-landed
-        // tips (where historicalFork has no merge boundary) are not falsely refused as unverifiable
-        // Tier A. Explicit Tier A stakes still require a base.
+        // (spawnRoles present and !profileMatch?.explicit — spawnRoles is also loaded for bare
+        // Lead/Brainstorm aliases with an override — so explicitly stored profiles that skip role
+        // routing and can fall into the legacy fallback are still excluded; with roleNameHit === "ux-review")
+        // so post-merge FF-landed tips (where historicalFork has no merge boundary) are not falsely
+        // refused as unverifiable Tier A. Explicit Tier A stakes still require a base.
         const uxReviewHints = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey, reqLabels.profile, env?.VS_PROFILE].filter(Boolean);
         const uxReviewSpawn = Boolean(
           reviewSpawn &&
@@ -3830,12 +3833,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossRole = crossRoleHit && isReviewRole(crossRoleHit.key) ? crossRoleHit.key : "review";
         const crossChain = ((crossRoleHit && crossRoleHit.key === crossRole ? crossRoleHit.role.providers : null) ?? [])
           .map((p: string) => routeProviderFamily(p)).filter(Boolean);
+        const crossQuota = reviewWriter ? quotaSnapshot(usageList, [provider], { role: crossRole, stakes: stakesRaw }) : null;
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], { role: crossRole }) : [];
+        const crossWriterRoute = new Set((reviewWriter?.families ?? []).flatMap(routeFamiliesOf));
         const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw, undefined, crossRole) : undefined;
         const crossDisabled = reviewAvailability?.unavailable ?? new Set<string>();
         const crossScope = reviewWriter
           ? { role: crossRole, ...(crossChain.length ? { chain: crossChain } : {}), ladder: loadTierLadder(), routingModes: reviewAvailability?.routingModes }
           : {};
+        const crossReservedNow = (stakes = stakesRaw): { reservedOn: string[]; reservedReasons: Record<string, string> } => {
+          const reservedOn: string[] = [];
+          const reservedReasons: Record<string, string> = {};
+          if (!reviewWriter || !slots) return { reservedOn, reservedReasons };
+          slots.refresh?.();
+          const pools = crossChain.length ? crossChain : Object.keys(crossQuota?.quota ?? {});
+          for (const p of pools) {
+            if (crossWriterRoute.has(p) || crossCaps.includes(p) || crossDisabled.has(p)) continue;
+            const q = (crossQuota?.quota as Record<string, any> | undefined)?.[p] ?? poolQuota(p, usageList, { ignoreDiskCaps: true, role: crossRole, stakes });
+            const known = Number.isFinite(q.usedPct);
+            const slot = slots.state(p, crossRole, known && !q.overQuota);
+            const count = slot?.count ?? 0;
+            const noHeadroom = known && (!Number.isFinite(q.hard) || q.usedPct + count >= q.hard);
+            const reason = slot?.blocked || (noHeadroom ? "reserved" : "");
+            if (isTemporaryExclusion(reason)) {
+              reservedOn.push(p);
+              reservedReasons[p] = reason;
+            }
+          }
+          return { reservedOn, reservedReasons };
+        };
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
           const capMap = readCappedProviderMap();
@@ -3856,8 +3882,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-3427: Tier A keeps the strict flag; below it a credit-corroborated scope may take the same-family line.
         const crossUnresolvedNow = () => normalizeStakes(stakesRaw).startsWith("tierA")
           ? reviewWriter?.unresolved === true : reviewWriter?.crossUnresolved === true;
-        const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
+        const crossJudge = (family: string, model: string, stakes = stakesRaw, { allowReserved = false } = {}) => {
           const d = crossData(family);
+          const reserved = allowReserved && reservedPeerCountsAsUnavailable(stakes)
+            ? crossReservedNow(stakes).reservedOn
+            : [];
           return crossLineVerdict({
             family, waived: Boolean(waiver),
             writers: reviewWriter!.families,
@@ -3867,6 +3896,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
             disabled: crossDisabled,
+            reserved,
             ...crossScope,
             stakes,
             reviewerModel: model,
@@ -3886,7 +3916,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string, opts?: { allowReserved?: boolean }) =>
+          (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model, stakesRaw, opts).ok;
         // Only evidenced writers (never caller-supplied labels) can establish pair eligibility.
         const pairAllowedNow = (stakes = stakesRaw) => {
           if (needsIndependent || !reviewWriter || reviewWriter.unresolved === true) return false;
@@ -4253,7 +4284,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
             const pairHit = hit?.route?.pairReview;
             if (hit && !hit.reviewWaits && pairHit && pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)) legacyCross = hit;
-            else if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""))) legacyCross = hit;
+            else if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""), { allowReserved: true })) legacyCross = hit;
           }
           // idea-2951: an ordinary Review under an explicitly named old profile that would park takes the
           // unpinned `Review` role route (an independent family, else its cross-line / self-review line).
@@ -4268,7 +4299,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const hitFam = reviewFamilyOf(hit?.route?.provider, hit?.route?.model);
             if (hit?.profile && !hit.reviewWaits && !hit.refusal && !hit.route?.capped &&
                 (pairHit ? pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)
-                  : lineFam ? crossOk(lineFam, String(hit.route.model ?? "")) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
+                  : lineFam ? crossOk(lineFam, String(hit.route.model ?? ""), { allowReserved: true }) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
               legacyCross = hit;
               legacyFallback = true;
             }
@@ -5273,6 +5304,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
             );
           }
+          const callerPinnedReview = Boolean(
+            keepCaller ||
+            legacyReviewPinned ||
+            (roleRoute ? Boolean(roleRoute.override && !roleRoute.override.hopped) : (Boolean(rawPin) || !wasExplicit)),
+          );
           const pairVerdict = onWriter && !waiver && pairAllowedNow(admission.stakes) &&
             admission.possibleFamilies.every((f: string) => reviewWriter!.families.includes(f))
             ? pairJudge(finalFam, finalModel, admission.stakes)
@@ -5280,7 +5316,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const verdict = pairVerdict?.ok
             ? pairVerdict
             : onWriter
-              ? crossJudge(finalFam, finalModel, admission.stakes)
+              ? crossJudge(finalFam, finalModel, admission.stakes, { allowReserved: !callerPinnedReview })
               : null;
           if (verdict?.ok) {
             // idea-1798 claude-cross (B3: cross-line, any family) / idea-3583 pair cross-review: allowed.
@@ -5321,7 +5357,38 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const promiseContext = await resolvePromiseContext(reviewWriter.families);
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext });
+            let text: string;
+            if (callerPinnedReview) {
+              text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam, promiseContext });
+            } else {
+              const { reservedOn, reservedReasons } = crossReservedNow(admission.stakes);
+              const cappedPeers = crossCaps.filter((f) => !ROUTE_POOLS[f] && !crossWriterRoute.has(f));
+              const disabledPeers = [...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !crossWriterRoute.has(f));
+              const waits = splitReviewWaits(
+                [...cappedPeers, ...disabledPeers, ...reservedOn],
+                reservedReasons,
+                reviewAvailability,
+              );
+              const uncapped = /^uncapped:(.+)$/.exec(String(verdict.reason ?? ""))?.[1]?.split("+").filter(Boolean) ?? [];
+              const cleared = uncapped.filter((f) => !waits.reservedOn?.includes(f));
+              const structuralReasons = cleared.length
+                ? {
+                    ...(waits.structuralReasons ?? {}),
+                    ...Object.fromEntries(cleared.map((f) => [f, "independent peer now available (dispatch lease cleared)"])),
+                  }
+                : waits.structuralReasons;
+              text = formatReviewWaits({
+                ...waits,
+                ...(structuralReasons ? { structuralReasons } : {}),
+                ...reviewCapInfo(waits.waitingOn ?? []),
+                independent: needsIndependent,
+                writer: reviewWriter.families,
+                pinned: "",
+                crossReason: verdict.reason,
+                family: finalFam,
+                promiseContext,
+              });
+            }
             const promiseTag = reviewWriter.scope === "promise" ? " scope=promise" : "";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source}${promiseTag} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {

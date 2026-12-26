@@ -64,7 +64,7 @@ import {
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, reviewModelRequiresTierA, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
 import { writerReviewAdmission } from "./review-eligibility.mjs";
-import { formatReviewWaits, REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, pairReviewVerdict, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
+import { formatReviewWaits, REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, pairReviewVerdict, reservedPeerCountsAsUnavailable, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
 import { pairReviewWriters, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
@@ -508,7 +508,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       let refused = "";
       let refusedFamily = "";
       // U4: the writer families the rule lets review themselves (review lines + an own provider), writer order.
-      const reserved = !explicit && Array.isArray(reviewWaits.reservedOn) ? reviewWaits.reservedOn : [];
+      const reserved = !explicit && reservedPeerCountsAsUnavailable(stakes) && Array.isArray(reviewWaits.reservedOn) ? reviewWaits.reservedOn : [];
       for (const { family } of rule.self) {
         if (!lineData[family]) continue;
         const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });

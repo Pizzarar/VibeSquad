@@ -1074,6 +1074,12 @@ function isTierAStakes(stakes) {
   const s = normalizeStakes(stakes);
   return s === "tierA-security" || s === "tierA-invariant";
 }
+/** idea-3216: a lease-reserved peer counts as not up only at normal/mechanical stakes (UX Review included);
+ * at tierA-invariant and tierA-security a leased peer is up and the review waits until leases finish. */
+export function reservedPeerCountsAsUnavailable(stakes) {
+  const s = normalizeStakes(stakes);
+  return s === "normal" || s === "mechanical";
+}
 /** idea-2217 L3: the Claude lines a Review at these stakes may land on (tierA never lands on Haiku). */
 export function claudeReviewLines(stakes) {
   return familyReviewLines(DEFAULT_REVIEW_FAMILY, stakes);
@@ -1154,7 +1160,7 @@ function capRouteFamilies(caps) {
  * B3: the preconditions of a `family` cross-line review that do not depend on the reviewer: "" when met, else why not
  * (writer-not-<family> | writer-family-unknown | uncapped:<route families>). `writersUnresolved` = some writer run's
  * family is unknown (it may be any family, any line): never a grant.
- * @param {{waived?: boolean, family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{waived?: boolean, family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, reserved?: string[], caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
 export function crossLineBlocker({ waived = false, family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), reserved = [], stakes = "", role, chain, ladder, routingModes } = {}) {
   const fam = canonicalFamily(family);
@@ -1166,9 +1172,11 @@ export function crossLineBlocker({ waived = false, family = "", writers = [], wr
   // single-family scope takes the binding same-family review (normal stakes keep the B3 cross-line rule for mixed writers).
   if (normalizeStakes(stakes) === "tierA-invariant" && new Set(writers.map((w) => canonicalFamily(w) || w)).size > 1) return "mixed-writers";
   const capped = capRouteFamilies(caps);
-  const reservedSet = new Set(Array.isArray(reserved) ? reserved : []);
+  const reservedSet = reservedPeerCountsAsUnavailable(stakes)
+    ? new Set(Array.isArray(reserved) ? reserved : [])
+    : new Set();
   // idea-3379/3369: only routes with an active rung for this role and tier count as an independent reviewer that is up.
-  // idea-3216: for unpinned non-tierA-security reviews, a lease-reserved peer (at headroom limit) is not currently up.
+  // idea-3216: for unpinned normal/mechanical reviews, a lease-reserved peer (at headroom limit) is not currently up.
   const scope = { ...(role ? { role } : {}), ...(chain ? { chain } : {}), ...(ladder ? { ladder } : {}), ...(routingModes ? { routingModes } : {}) };
   const tier = stakesTier(stakes) ?? "mid";
   const open = crossCapFamilies(fam, tier, scope)
@@ -1207,7 +1215,7 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
  * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
  * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
- * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, pinAuthorized?: boolean, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, pinAuthorized?: boolean, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, reserved?: string[], caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self" | "waived", family: string}}
  */
 export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", pinAuthorized = false, ...pre } = {}) {
@@ -1711,7 +1719,11 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   for (const f of enabled) {
     // Legacy spill also uses "disabled" for model restrictions. Provider switches were split out first.
     const manual = opts.manualRungs?.get(f);
-    const reason = opts.unavailable?.has(f) || exclusions[f] === "disabled" ? "inactive-or-role-tier" : exclusions[f];
+    const reason = isTemporaryExclusion(exclusions[f])
+      ? exclusions[f]
+      : opts.unavailable?.has(f) || exclusions[f] === "disabled"
+        ? "inactive-or-role-tier"
+        : exclusions[f];
     if (manual) {
       const tier = opts.tier === "top" ? "Tier A" : opts.tier;
       structural.push([f, `${tier} review rung ${manual} is manual-only (pin it with owner/Overlord approval or set it active)`]);

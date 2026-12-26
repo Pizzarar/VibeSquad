@@ -5,11 +5,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
-import { quotaSnapshot, roleNameHit, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
-import { crossLineBlocker } from "../server/review-writer.mjs";
+import { ROUTE_OVERRIDE_LABEL, quotaSnapshot, roleNameHit, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { CLAUDE_CROSS_LABEL, crossLineBlocker } from "../server/review-writer.mjs";
 import { eligibleReviewersForWriter, writerReviewAdmission } from "../server/review-eligibility.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
 
 const now = Date.now();
 const exhausted = (id) => ({ id, usedPct: 100, status: "exhausted" });
@@ -99,8 +102,8 @@ test("B (idea-3216): lease-reserved independent family allows same-family fallba
   const freeSlots = { state: () => ({ count: 0 }) };
   const usage = [open("codex"), ...REVIEW_PEERS.filter((p) => p !== "codex").map(exhausted), exhausted("agy-claude")];
 
-  // Unpinned normal / UX Review / tierA-invariant fall back to binding same-family when codex is lease-reserved.
-  for (const [hint, stakes] of [["Review", "normal"], ["UX Review", "normal"], ["Review", "tierA-invariant"]]) {
+  // Unpinned normal / mechanical / UX Review fall back to binding same-family when codex is lease-reserved.
+  for (const [hint, stakes] of [["Review", "normal"], ["Review", "mechanical"], ["UX Review", "normal"]]) {
     const role = hint === "Review" ? "review" : "ux-review";
     const quota = quotaSnapshot(usage, [], { role, stakes, now, ignoreDiskCaps: true });
     const r = roleSpawnProfile(hint, {
@@ -109,9 +112,6 @@ test("B (idea-3216): lease-reserved independent family allows same-family fallba
     assert.equal(r.reviewWaits ?? null, null, `${hint} ${stakes}: ${JSON.stringify(r.reviewWaits)}`);
     assert.equal(r.route?.provider, "claude", `${hint} ${stakes}`);
     assert.equal(r.route?.crossLine?.family, "claude", `${hint} ${stakes}`);
-    if (stakes === "tierA-invariant") {
-      assert.notEqual(r.route?.model, "claude-haiku-5-5", "Tier A never lands on weakest line");
-    }
   }
 
   // Negative 1: when codex has a free slot, codex reviews (no same-family fallback).
@@ -122,14 +122,16 @@ test("B (idea-3216): lease-reserved independent family allows same-family fallba
   assert.equal(rFree.route?.provider, "codex");
   assert.equal(rFree.route?.crossLine, undefined);
 
-  // Negative 2: tierA-security STILL waits (never falls back to same-family).
-  const qSec = quotaSnapshot(usage, [], { role: "review", stakes: "tierA-security", now, ignoreDiskCaps: true });
-  const rSec = roleSpawnProfile("Review", {
-    ...qSec, usageList: usage, now, slots: leasedCodex, stakes: "tierA-security", action: "spawn", writerFamilies: ["claude"], claudeCross,
-  });
-  assert.equal(rSec.profile, null);
-  assert.ok(rSec.reviewWaits);
-  assert.ok(rSec.reviewWaits.reservedOn?.includes("codex"));
+  // Negative 2: tierA-invariant and tierA-security STILL wait when codex is only lease-reserved.
+  for (const stakes of ["tierA-invariant", "tierA-security"]) {
+    const qTierA = quotaSnapshot(usage, [], { role: "review", stakes, now, ignoreDiskCaps: true });
+    const rTierA = roleSpawnProfile("Review", {
+      ...qTierA, usageList: usage, now, slots: leasedCodex, stakes, action: "spawn", writerFamilies: ["claude"], claudeCross,
+    });
+    assert.equal(rTierA.profile, null, stakes);
+    assert.ok(rTierA.reviewWaits, stakes);
+    assert.ok(rTierA.reviewWaits.reservedOn?.includes("codex"), stakes);
+  }
 
   // Negative 3: explicit pin into writer's family is STILL refused while codex is only lease-reserved (eligible family up).
   const rPin = roleSpawnProfile("Review", {
@@ -277,4 +279,282 @@ test("C (idea-2634): resolveLeadProfile does not count a lease-reserved Claude s
   assert.equal(leasedRole.spawnCfg.provider, "codex");
   assert.ok(leasedRole.failover);
   assert.match(leasedRole.failover.reason, /reserved/);
+});
+
+// ---------------------------------------------------------------------------
+// Group D: Hook-level tests through createPlugin and real dispatch slots
+// ---------------------------------------------------------------------------
+const HOOK_ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
+
+function withHookEnv(t) {
+  const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR;
+  assert.ok(base, "hermetic test tmpdir must be set");
+  const dir = fs.mkdtempSync(path.join(base, "w22-hook-"));
+  const vsHome = path.join(dir, ".vibesquad");
+  fs.mkdirSync(vsHome, { recursive: true });
+  const teamsFile = path.join(vsHome, "teams.json");
+  fs.writeFileSync(
+    teamsFile,
+    JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+  );
+  const profilesPath = path.join(vsHome, "profiles.json");
+  fs.writeFileSync(profilesPath, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
+  const prev = Object.fromEntries(HOOK_ENV_KEYS.map((k) => [k, process.env[k]]));
+  process.env.VIBESQUAD_HOME = vsHome;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  process.env.VIBESQUAD_PROFILES_PATH = profilesPath;
+  process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = path.join(vsHome, "capped-providers.json");
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, vsHome, profilesPath };
+}
+
+function makeHookHarness({ usage = [], cappedProviders = {}, dispatchSlots, queueInboxCard, reviewCaller } = {}) {
+  const before = new Map();
+  const on = new Map();
+  const server = {
+    before: (name, fn) => { before.set(name, fn); return () => before.delete(name); },
+    on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
+  };
+  const stop = createPlugin({
+    dispatchSlots,
+    startWatcher: false,
+    usageProviders: () => usage,
+    cappedProviders,
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+    log: () => {},
+    ...(queueInboxCard ? { queueInboxCard } : {}),
+  })(server);
+  const spawn = async (config = {}, extra = {}) => {
+    const req = { config: { title: "Rev", cwd: "/projects/VibeSquad/.worktrees/w22-hook", ...config }, prompt: "review diff", ...extra };
+    if (reviewCaller) {
+      return inspectSpawn((ctx) => before.get("agent.create")({ ...ctx, reviewCaller }), req);
+    }
+    return inspectSpawn(routingFixture(before.get("agent.create")), req);
+  };
+  const created = (agent) => on.get("agent.created")?.({ agent }, { paseo: null });
+  return { spawn, created, stop };
+}
+
+test("D (hook): Claude writer, codex leased, all other peers capped — normal & mechanical admit mode=self + spot-check; tierA waits; pin/mixed/unknown wait", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const slotsFile = path.join(vsHome, "dispatch-slots.json");
+  const dispatchSlots = createDispatchSlots({ file: slotsFile });
+  // Codex has 2% headroom (usedPct=93, hard=95); reserve 2 real leases so codex is at headroom limit.
+  await dispatchSlots.reserve("codex", "review", { usedPct: 93, hard: 95 }, "codex-lease-1");
+  await dispatchSlots.reserve("codex", "review", { usedPct: 93, hard: 95 }, "codex-lease-2");
+
+  const peerUsage = [
+    { id: "codex", usedPct: 93, status: "ok", checkedAt: Date.now() },
+    { id: "claude", usedPct: 10, status: "ok", checkedAt: Date.now() },
+    ...REVIEW_PEERS.filter((p) => p !== "codex").map(exhausted),
+    exhausted("agy-claude"),
+  ];
+  const cappedProviders = Object.fromEntries(
+    [...REVIEW_PEERS.filter((p) => p !== "codex"), "agy-claude"].map((p) => [p, { capped: true }]),
+  );
+  const cards = [];
+  const h = makeHookHarness({
+    usage: peerUsage,
+    cappedProviders,
+    dispatchSlots,
+    queueInboxCard: async (body, scope) => { cards.push({ body, scope }); return { ok: true }; },
+  });
+  t.after(() => h.stop?.());
+
+  // 1. normal and mechanical (and UX Review at normal) are admitted on claude with mode=self label and queued spot-check.
+  let idx = 0;
+  for (const [profile, stakes] of [["Review", "normal"], ["Review", "mechanical"], ["UX Review", "normal"]]) {
+    idx++;
+    const beforeCards = cards.length;
+    const out = await h.spawn(
+      {},
+      { labels: { profile, role: "worker", team: "vibesquad", lane: "vibesquad", stakes, writer: "claude", branch: `w22-b-${idx}` } },
+    );
+    assert.equal(out.config.provider, "claude", `${profile} ${stakes} must land on claude`);
+    const stamp = String(out.labels?.[CLAUDE_CROSS_LABEL] ?? "");
+    assert.match(stamp, /\bmode=self\b/, `${profile} ${stakes} must stamp mode=self label (got ${stamp})`);
+    await h.created({
+      id: `rn-w22-rev-${idx}`,
+      title: "Rev",
+      cwd: out.config.cwd,
+      provider: out.config.provider,
+      model: out.config.model,
+      labels: out.labels,
+    });
+    assert.equal(cards.length, beforeCards + 1, `${profile} ${stakes} must queue a cross-family spot-check`);
+    assert.equal(cards.at(-1).scope.source, "claude-cross");
+    assert.equal(cards.at(-1).scope.meta?.claudeCross?.mode, "self");
+  }
+
+  // 2. tierA-invariant and tierA-security wait with the accurate reserved message.
+  for (const stakes of ["tierA-invariant", "tierA-security"]) {
+    await assert.rejects(
+      () => h.spawn(
+        {},
+        { labels: { profile: "Review", role: "worker", team: "vibesquad", lane: "vibesquad", stakes, writer: "claude" } },
+      ),
+      (err) => {
+        assert.equal(err.code, "REVIEW_WAITS_WRITER_FAMILY", `${stakes}: ${err.message}`);
+        assert.match(err.message, /codex temporarily reserved/i, `${stakes}: ${err.message}`);
+        assert.match(err.message, /retry the Review spawn when leases finish/i, `${stakes}: ${err.message}`);
+        assert.doesNotMatch(err.message, /pinned provider/i, `${stakes} must not say pinned: ${err.message}`);
+        return true;
+      },
+    );
+  }
+
+  // 3. Explicit pin into writer's family is still refused while codex is only leased, and says "pinned".
+  await assert.rejects(
+    () => h.spawn(
+      {},
+      {
+        labels: {
+          profile: "Review",
+          role: "worker",
+          team: "vibesquad",
+          lane: "vibesquad",
+          stakes: "normal",
+          writer: "claude",
+          [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-sonnet-5-5",
+        },
+      },
+    ),
+    (err) => {
+      assert.equal(err.code, "REVIEW_WAITS_WRITER_FAMILY");
+      assert.match(err.message, /pinned provider/i);
+      return true;
+    },
+  );
+
+  // 4. Mixed writers and unknown writers still wait.
+  await assert.rejects(
+    () => h.spawn(
+      {},
+      { labels: { profile: "Review", role: "worker", team: "vibesquad", lane: "vibesquad", stakes: "normal", writer: "claude+codex" } },
+    ),
+    (err) => err.code === "REVIEW_WAITS_WRITER_FAMILY",
+  );
+  await assert.rejects(
+    () => h.spawn(
+      {},
+      { labels: { profile: "Review", role: "worker", team: "vibesquad", lane: "vibesquad", stakes: "normal", writer: "mistral" } },
+    ),
+    (err) => err.code === "REVIEW_WAITS_WRITER_FAMILY",
+  );
+});
+
+test("D (hook): lease cleared between roleSpawnProfile and final check refuses with accurate wait (not pinned, never binds without record)", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const slotsFile = path.join(vsHome, "dispatch-slots.json");
+  const realSlots = createDispatchSlots({ file: slotsFile });
+  await realSlots.reserve("codex", "review", { usedPct: 93, hard: 95 }, "codex-race-1");
+  await realSlots.reserve("codex", "review", { usedPct: 93, hard: 95 }, "codex-race-2");
+
+  // Simulate the codex leases finishing right after roleSpawnProfile checks state, before the final check.
+  let codexChecks = 0;
+  const racingSlots = {
+    ...realSlots,
+    refresh: () => realSlots.refresh(),
+    state: (pool, role, known) => {
+      if (pool === "codex") {
+        codexChecks++;
+        if (codexChecks > 1) return { count: 0 };
+      }
+      return realSlots.state(pool, role, known);
+    },
+  };
+
+  const peerUsage = [
+    { id: "codex", usedPct: 93, status: "ok", checkedAt: Date.now() },
+    { id: "claude", usedPct: 10, status: "ok", checkedAt: Date.now() },
+    ...REVIEW_PEERS.filter((p) => p !== "codex").map(exhausted),
+    exhausted("agy-claude"),
+  ];
+  const cappedProviders = Object.fromEntries(
+    [...REVIEW_PEERS.filter((p) => p !== "codex"), "agy-claude"].map((p) => [p, { capped: true }]),
+  );
+  const h = makeHookHarness({ usage: peerUsage, cappedProviders, dispatchSlots: racingSlots });
+  t.after(() => h.stop?.());
+
+  await assert.rejects(
+    () => h.spawn(
+      {},
+      { labels: { profile: "Review", role: "worker", team: "vibesquad", lane: "vibesquad", stakes: "normal", writer: "claude" } },
+    ),
+    (err) => {
+      assert.equal(err.code, "REVIEW_WAITS_WRITER_FAMILY", err.message);
+      assert.doesNotMatch(err.message, /pinned provider/i, `must not say pinned when unpinned: ${err.message}`);
+      assert.match(err.message, /codex/i, `must mention codex: ${err.message}`);
+      return true;
+    },
+  );
+});
+
+test("D (hook): bare Lead override from untrusted Buddy still applies existing Lead guard", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const h = makeHookHarness({
+    usage: [open("claude"), open("codex"), open("antigravity-cli")],
+    dispatchSlots,
+    reviewCaller: async () => ({ kind: "agent", role: "brainstorm", overlord: false, team: "vibesquad", lane: "vibesquad" }),
+  });
+  t.after(() => h.stop?.());
+
+  const out = await h.spawn(
+    {},
+    {
+      labels: {
+        profile: "Lead",
+        role: "lead",
+        team: "vibesquad",
+        lane: "vibesquad",
+        [ROUTE_OVERRIDE_LABEL]: "provider=antigravity-cli model=gemini-4-hydrogen-low",
+      },
+    },
+  );
+  assert.equal(out.config.provider, "antigravity-cli");
+  assert.doesNotMatch(String(out.config.model ?? ""), /hydrogen/i, "untrusted Buddy override must not bypass leadHydrogenGuard");
+});
+
+test("D (handoff): malformed dispatch-slots.json warns and continues at handoff, while spawn hook still refuses", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const badSlotsFile = path.join(vsHome, "dispatch-slots.json");
+  fs.writeFileSync(badSlotsFile, "{malformed json", "utf8");
+  const badSlots = createDispatchSlots({ file: badSlotsFile });
+
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    const res = resolveLeadProfile(
+      { labels: { profile: "Lead - Claude" } },
+      undefined,
+      { usageProviders: [open("claude"), open("codex")], slots: badSlots },
+    );
+    assert.equal(res.profileName, "Lead - Claude");
+    assert.equal(res.spawnCfg.provider, "claude");
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.ok(
+    warnings.some((w) => /dispatch-slots/i.test(w) && /continuing without slot data/i.test(w)),
+    `expected clear warning, got: ${JSON.stringify(warnings)}`,
+  );
+
+  // The spawn hook keeps its own refusal on malformed dispatch-slots.json.
+  const h = makeHookHarness({
+    usage: [open("claude"), open("codex")],
+    dispatchSlots: createDispatchSlots({ file: badSlotsFile }),
+  });
+  t.after(() => h.stop?.());
+  await assert.rejects(
+    () => h.spawn({}, { labels: { profile: "Implement", role: "worker", team: "vibesquad", lane: "vibesquad" } }),
+    (err) => err.code === "NO_ELIGIBLE_POOL" && err.spawnRefused === true,
+  );
 });

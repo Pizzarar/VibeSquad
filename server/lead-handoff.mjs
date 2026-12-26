@@ -1795,8 +1795,15 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const storedHit = profiles.some((p) => String(p?.name ?? "").toLowerCase() === desiredKey.toLowerCase());
   // Over-quota providers (usageProviders, >=95%) are skipped like capped ones, as the spawn hook does. Capped families
   // FIRST: isProviderOverQuota reads the first entry per family, so a live quota row must not shadow a `vs cap` (G2).
-  const slots = typeof opts === "object" && opts ? (opts.slots ?? null) : null;
-  slots?.refresh?.();
+  let slots = typeof opts === "object" && opts ? (opts.slots ?? null) : null;
+  if (slots) {
+    try {
+      slots.refresh?.();
+    } catch (err) {
+      console.warn(`[vibesquad] lead-handoff: dispatch-slots refresh failed; continuing without slot data: ${err?.message ?? err}`);
+      slots = null;
+    }
+  }
   const usageList = capUsageList(capOpts);
   const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList, ...(slots ? { slots } : {}) });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.

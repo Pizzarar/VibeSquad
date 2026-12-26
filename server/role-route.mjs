@@ -1,6 +1,6 @@
 import { cachedModelLists } from "./model-advertisements.mjs";
 import { WRITER_ROLES } from "./review-rule.mjs";
-import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-spill.mjs";
+import { isRegistryOrder, isTemporaryExclusion, rankRoleWalk, rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
 // one ladder: role default tier x stakes -> tier -> provider rung (server/stakes-ladder.mjs DEFAULT_TIER_LADDER).
 // The caller may supply a routingModes snapshot and passes the ladders (loadTierLadder()/loadStakesLadder() for the
@@ -303,7 +303,20 @@ export function resolveRoute(input = {}, opts = {}) {
   if (!route || !REVIEW_ROLES.has(route.role) || route.legacy || route.tier !== "cheap" || stakesTier(route.stakes) !== "cheap" ||
       nonEmpty(ex.provider) || nonEmpty(ex.model) || (route.provider && !route.capped)) return route;
   const up = resolveRouteAt(input, { ...opts, reviewStepUp: true });
-  if (!up?.provider || up.capped) return route;
+  if (!up?.provider || up.capped) {
+    const upEx = up?.spill?.exclusions;
+    if (upEx && route.spill?.exclusions) {
+      let merged = null;
+      for (const [pool, reason] of Object.entries(upEx)) {
+        if (isTemporaryExclusion(reason) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
+          merged ??= { ...route.spill.exclusions };
+          merged[pool] = reason;
+        }
+      }
+      if (merged) return { ...route, spill: { ...route.spill, exclusions: merged } };
+    }
+    return route;
+  }
   const reasons = REASON_ORDER.filter(r => r === "review-step-up" || r === "stakes" || up.reasons.includes(r));
   return { ...up, reason: reasons[0], reasons, stepUpFrom: { tier: route.tier, exclusions: route.spill?.exclusions ?? {} } };
 }
