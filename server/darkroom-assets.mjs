@@ -20,21 +20,21 @@ export const resetDarkroomCache = () => cache.clear();
 
 const STATE = ".darkroom-state.json";
 const blocked = new Set([STATE, "manifest.json", ".registry", ".trash", ".git", "node_modules"]);
-const safeSegment = (s) => typeof s === "string" && !!s && !/[/\\:\p{Cc}]/u.test(s) && !/[. ]$/.test(s) && !blocked.has(s.toLowerCase());
-const safeProject = (s) => safeSegment(s) && !s.startsWith(".") && !s.includes("..") && s === s.trim();
+export const safeSegment = (s) => typeof s === "string" && !!s && !/[/\\:\p{Cc}]/u.test(s) && !/[. ]$/.test(s) && !blocked.has(s.toLowerCase());
+export const safeProject = (s) => safeSegment(s) && !s.startsWith(".") && !s.includes("..") && s === s.trim();
 
-const safeMedia = (path) => typeof path === "string" && path.split("/").every(safeSegment) && isMediaPath(path);
-const darkroomHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+export const safeMedia = (path) => typeof path === "string" && path.split("/").every(safeSegment) && isMediaPath(path);
+export const darkroomHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
 // Each anchor is trusted (configured home or confined cwd). Disallow redirected
 // source roots as well as links within them, including links to sibling projects.
-function sourceRoot([anchor, ...parts]) {
+export function sourceRoot([anchor, ...parts]) {
   const expected = join(realpathSync(anchor), ...parts);
   if (realpathSync(expected) !== expected) return null;
   return expected;
 }
 
-function confinedStat(root, path, optional = false) {
+export function confinedStat(root, path, optional = false) {
   const target = join(root, path);
   const stat = lstatSync(target, { throwIfNoEntry: !optional });
   if (!stat) return;
@@ -45,7 +45,7 @@ function confinedStat(root, path, optional = false) {
 }
 
 // Open only regular files, then verify the descriptor before reading any bytes.
-function openFile(root, path) {
+export function openFile(root, path) {
   const st = confinedStat(root, path);
   if (!st?.isFile()) return null;
   const fd = openSync(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -81,7 +81,7 @@ function readJson(root, path, budget) {
   }
 }
 
-function manifestFor(root, dir, budget) {
+export function manifestFor(root, dir, budget) {
   const data = readJson(root, dir + "/manifest.json", budget);
   if (data === undefined) return;
   if (!Array.isArray(data?.entries)) throw new Error("Invalid manifest");
@@ -258,7 +258,7 @@ function requireValid(condition) {
 }
 
 // Create missing state directories one level at a time, never through a link.
-function mutationRoot(home, source, project, create = false) {
+export function mutationRoot(home, source, project, create = false) {
   let root = realpathSync(home);
   for (const segment of [source, project]) {
     const path = join(root, segment);
@@ -293,7 +293,7 @@ function discardTemp(tmp) {
   try { unlinkSync(tmp); } catch { /* best effort */ }
 }
 
-function stageJson(root, path, data) {
+export function stageJson(root, path, data) {
   const dir = posix.dirname(path);
   if (dir !== ".") requireValid(confinedStat(root, dir)?.isDirectory());
   else requireValid(realpathSync(root) === root);
@@ -311,7 +311,7 @@ function stageJson(root, path, data) {
   }
 }
 
-function commitJson({ tmp, target }) {
+export function commitJson({ tmp, target }) {
   try {
     renameSync(tmp, target);
   } catch (error) {
