@@ -32,6 +32,7 @@ import {
   parkedByTriage,
   triageInboxCards,
 } from "../server/inbox.mjs";
+import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
 import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
 
@@ -311,6 +312,7 @@ export function parseArgs(argv) {
   const flags = { _: [], ref: [], alt: [] };
   const valued = new Set([
     "reason",
+    "toSquad",
     "steer",
     "agent",
     "team",
@@ -737,6 +739,7 @@ Usage:
   vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
+  vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
@@ -1523,7 +1526,46 @@ async function commandInbox(flags) {
     return 0;
   }
 
-  throw new Error(`unknown inbox subcommand "${sub}". Use: vs inbox add | list | triage | reply`);
+  if (sub === "move") {
+    const cardId = String(flags._.shift() ?? "").trim();
+    const toSquad = String(flags.toSquad ?? "").trim();
+    const reason = flags.reason ? String(flags.reason).trim() : undefined;
+    const dryRun = Boolean(flags.dryRun);
+    if (!cardId || !toSquad) {
+      throw new Error('inbox move needs a card id and target Squad: vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]');
+    }
+    const me = resolveIdentity(flags, { recordWins: true });
+    const ctx = createContext({ env: process.env, identity: callerIdentity(me) });
+    const caller = agentCallerOf(ctx);
+    if (caller) {
+      await verifyCaller(ctx);
+    } else if (!(await hasOwnerProof(ctx))) {
+      throw new Error("vs inbox move: no owner proof; only the owner's shell or the card's Squad Overlord may move a card between Squads.");
+    }
+    const body = { cardId, toSquad, ...(reason ? { reason } : {}), ...(dryRun ? { dryRun: true } : {}) };
+    let res;
+    if (caller) {
+      res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
+    } else {
+      try {
+        res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
+      } catch (e) {
+        if (e?.unreachable) {
+          res = await moveInboxCard({ ...body, baseHome }, undefined, { caller: { kind: "owner" } });
+        } else {
+          throw e;
+        }
+      }
+    }
+    if (res.dryRun) {
+      process.stdout.write(`[dry-run] would move ${res.oldCardId} (${res.fromSquad.id}) → Squad ${res.toSquad.name} (${res.toSquad.id}, _unassigned)${reason ? ` — ${reason}` : ""}\n`);
+    } else {
+      process.stdout.write(`moved ${res.oldCardId} → ${res.newCardId} in Squad ${res.toSquad.name} (${res.toSquad.id})\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`unknown inbox subcommand "${sub}". Use: vs inbox add | list | triage | reply | move`);
 }
 
 const WHO_TARGETS = new Set(["lead", "brainstorm", "buddy", "workers", "worker", "all"]);

@@ -107,7 +107,7 @@ function updateInboxCardsSync(baseHome, mutate, opts = {}) {
 }
 
 /** Async (never blocks the event loop while waiting, idea-227): every server request path. Resolves to the written cards. */
-function updateInboxCards(baseHome, mutate, opts = {}) {
+export function updateInboxCards(baseHome, mutate, opts = {}) {
   return updateJsonFile(getInboxPath(baseHome), cardsMutation(mutate), { fallback: [], ...opts });
 }
 
@@ -599,9 +599,11 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
   const teams = loadTeamsForInbox(rootDir);
 
   const rawIdeas =
-    Array.isArray(body.ideas) && body.ideas.length > 0
-      ? splitIdeaDump(body.ideas, Boolean(body.splitDump))
-      : splitIdeaDump(body.text ?? "", Boolean(body.splitDump));
+    scope?.preserveText && Array.isArray(body.ideas)
+      ? body.ideas.filter((item) => typeof item === "string" && item.length > 0)
+      : Array.isArray(body.ideas) && body.ideas.length > 0
+        ? splitIdeaDump(body.ideas, Boolean(body.splitDump))
+        : splitIdeaDump(body.text ?? "", Boolean(body.splitDump));
 
   if (!rawIdeas.length) {
     throw new Error("No idea text provided");
@@ -665,20 +667,20 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
       const card = {
         id: nextCardId(working),
         text: ideaText,
-        title: scope?.title ? buildConciseTitle(scope.title) : sorted.title,
+        title: typeof scope?.exactTitle === "string" && scope.exactTitle ? scope.exactTitle : scope?.title ? buildConciseTitle(scope.title) : sorted.title,
         teamId: finalTeam,
         laneId: finalLane,
-        scope: sorted.scope,
-        relatedCardId: sorted.relatedCardId ?? null,
-        relatedReason: sorted.relatedReason ?? null,
-        mergedFromIds: [],
+        scope: typeof scope?.cardScope === "string" && INBOX_SCOPES.includes(scope.cardScope) ? scope.cardScope : sorted.scope,
+        relatedCardId: scope?.skipRelated ? null : (sorted.relatedCardId ?? null),
+        relatedReason: scope?.skipRelated ? null : (sorted.relatedReason ?? null),
+        mergedFromIds: Array.isArray(scope?.mergedFromIds) ? [...scope.mergedFromIds] : [],
         status: "parked",
         topicAgentId: null,
         summaryNote: null,
         source,
         requestId,
         ...(typed.cardType ? { cardType: typed.cardType, payload: JSON.parse(JSON.stringify(typed.payload)) } : {}),
-        createdAt: now,
+        createdAt: typeof scope?.createdAt === "string" && scope.createdAt ? scope.createdAt : now,
         updatedAt: now,
       };
       for (const [k, v] of Object.entries(scopeMeta)) if (!(k in card)) card[k] = v;
@@ -751,16 +753,16 @@ export function assertInboxTriageCaller(caller = {}, cardIds = [], baseHome) {
 }
 
 /** Merge / bounce / update / archive / delete cards (sync lock; CLI fallback). Server request paths use triageInboxCardsAsync. */
-export function triageInboxCards(body = {}, rootDir = REPO_ROOT) {
-  return triageInboxCardsWith(updateInboxCardsSync, body, rootDir);
+export function triageInboxCards(body = {}, rootDir = REPO_ROOT, opts = {}) {
+  return triageInboxCardsWith(updateInboxCardsSync, body, rootDir, opts);
 }
 
 /** triageInboxCards for the server process: waits for the inbox lock without blocking the event loop. */
-export async function triageInboxCardsAsync(body = {}, rootDir = REPO_ROOT) {
-  return triageInboxCardsWith(updateInboxCards, body, rootDir);
+export async function triageInboxCardsAsync(body = {}, rootDir = REPO_ROOT, opts = {}) {
+  return triageInboxCardsWith(updateInboxCards, body, rootDir, opts);
 }
 
-function triageInboxCardsWith(update, body, rootDir) {
+function triageInboxCardsWith(update, body, rootDir, opts = {}) {
   const baseHome = body.baseHome;
   const action = String(body.action || "").trim();
 
@@ -971,6 +973,12 @@ function triageInboxCardsWith(update, body, rootDir) {
       if (action === "archive" || body.archive === true) {
         cards[idx].status = "archived";
         delete cards[idx].parkedAt;
+        if (typeof body.summaryNote === "string" && body.summaryNote.trim()) {
+          cards[idx].summaryNote = body.summaryNote.trim();
+        }
+        if (opts?.movedTo && typeof opts.movedTo === "object") {
+          cards[idx].movedTo = forcedCardMeta(opts.movedTo);
+        }
         cards[idx].updatedAt = now;
         removeInboxMedia(cardId, baseHome);
         result = { action, card: cards[idx] };
@@ -990,6 +998,10 @@ function triageInboxCardsWith(update, body, rootDir) {
 
 /** Cards being delivered right now: a double-click while the first send is in flight must not send twice. */
 const delivering = new Set();
+
+export function isCardDelivering(cardId) {
+  return delivering.has(String(cardId ?? "").trim());
+}
 
 const UNASSIGNED_LANE = "_unassigned";
 
