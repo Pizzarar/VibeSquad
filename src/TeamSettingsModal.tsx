@@ -26,6 +26,7 @@ import {
   resetTeamsToDisk,
   saveTeams,
   snapshotTeams,
+  teamsErrorNow,
   teamsSettledNow,
   useTeams,
   type AgentType,
@@ -569,7 +570,7 @@ export function TeamSettingsModal({
   useEffect(() => {
     if (!show("teams") || !revealSetting) return;
     if (!teams.length) {
-      if (teamsSettledNow()) onRevealSettingDoneRef.current?.(revealSetting.seq);
+      if (teamsSettledNow() || teamsErrorNow()) onRevealSettingDoneRef.current?.(revealSetting.seq);
       return;
     }
     const target = revealProjectSettingTarget(revealSetting.id, teams, crunchTargetId);
@@ -585,7 +586,7 @@ export function TeamSettingsModal({
     const root = rootRef.current;
     if (root && flashSettingTarget(root, revealSetting.id)) {
       onRevealSettingDoneRef.current?.(revealSetting.seq);
-    } else if (!target && teamsSettledNow()) {
+    } else if (teamsSettledNow() || teamsErrorNow()) {
       onRevealSettingDoneRef.current?.(revealSetting.seq);
     }
   }, [revealSetting, teams, crunchTargetId, openProjects, openAdvanced, teamsVersion]);
@@ -1236,48 +1237,48 @@ export function TeamSettingsModal({
                   <summary className="ts-project-advanced-toggle">Advanced</summary>
                   <div className="ts-project-advanced-body">
                     <p className="muted small ts-project-advanced-note">
-                      VibeSquad looks after these by itself.
+                      VibeSquad looks after these by itself. Chat size limits are in tokens (about ¾ of a word each).
                     </p>
                     <div className="ts-token-grid" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
-                      <Field label="Buddy: warn when its chat reaches (tokens)">
+                      <Field label="Buddy (planning chat): warn at (tokens)">
                         <input
                           type="number"
-                          aria-label="Buddy: warn when its chat reaches (tokens)"
+                          aria-label="Buddy (planning chat): warn at (tokens)"
                           data-setting-focus={i === 0 ? "" : undefined}
                           value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
                           onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
                         />
                       </Field>
-                      <Field label="Buddy: restart it when its chat reaches (tokens)">
+                      <Field label="Buddy (planning chat): restart at (tokens)">
                         <input
                           type="number"
-                          aria-label="Buddy: restart it when its chat reaches (tokens)"
+                          aria-label="Buddy (planning chat): restart at (tokens)"
                           value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
                           onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
                         />
                       </Field>
-                      <Field label="Lead: shorten its chat when it reaches (tokens)">
+                      <Field label="Lead (work coordinator): shorten chat at (tokens)">
                         <input
                           type="number"
-                          aria-label="Lead: shorten its chat when it reaches (tokens)"
+                          aria-label="Lead (work coordinator): shorten chat at (tokens)"
                           data-testid="lead-flag-tokens"
                           value={t.leadFlagTokens ?? LEAD_FLAG_DEFAULT}
                           onChange={(e) => patch(i, { leadFlagTokens: Number(e.target.value) || LEAD_FLAG_DEFAULT })}
                         />
                       </Field>
-                      <Field label="Lead: hand over to a fresh agent when its chat reaches (tokens)">
+                      <Field label="Lead (work coordinator): start fresh at (tokens)">
                         <input
                           type="number"
-                          aria-label="Lead: hand over to a fresh agent when its chat reaches (tokens)"
+                          aria-label="Lead (work coordinator): start fresh at (tokens)"
                           data-testid="lead-auto-handoff-tokens"
                           value={t.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT}
                           onChange={(e) => patch(i, { leadAutoHandoffTokens: Number(e.target.value) || LEAD_AUTO_HANDOFF_DEFAULT })}
                         />
                       </Field>
-                      <Field label="Lead: force the hand-over when its chat reaches (tokens)">
+                      <Field label="Lead (work coordinator): force fresh start at (tokens)">
                         <input
                           type="number"
-                          aria-label="Lead: force the hand-over when its chat reaches (tokens)"
+                          aria-label="Lead (work coordinator): force fresh start at (tokens)"
                           data-testid="lead-hard-cap-tokens"
                           value={t.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT}
                           onChange={(e) => patch(i, { leadHardCapTokens: Number(e.target.value) || LEAD_HARD_CAP_DEFAULT })}
@@ -1285,22 +1286,28 @@ export function TeamSettingsModal({
                       </Field>
                     </div>
                     <div className="ts-project-subsection">
-                      <div className="field-label">AREAS OF WORK (short id, name, other names)</div>
+                      <div className="field-label">AREAS OF WORK</div>
+                      <div className="muted small">
+                        Separate parts of this project, each with a short name, a display name, and any nicknames separated by commas.
+                      </div>
                       {t.lanes.map((l, k) => (
                         <div key={k} className="row-lane">
                           <input
                             value={l.id}
-                            placeholder="short id"
+                            aria-label="Area short name"
+                            placeholder="short name"
                             onChange={(e) => patchLane(i, k, { id: e.target.value })}
                           />
                           <input
                             value={l.name}
-                            placeholder="name"
+                            aria-label="Area display name"
+                            placeholder="display name"
                             onChange={(e) => patchLane(i, k, { name: e.target.value })}
                           />
                           <input
                             value={(l.aliases ?? []).join(", ")}
-                            placeholder="other names, with commas between"
+                            aria-label="Area nicknames"
+                            placeholder="nicknames, with commas between"
                             onChange={(e) => patchLane(i, k, { aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })}
                           />
                           <button

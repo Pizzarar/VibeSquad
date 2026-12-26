@@ -118,8 +118,13 @@ test("Settings Projects: compact rows, add project, save round trip preserving h
     // Open Advanced and verify note + 5 token limits + areas of work.
     await page.locator('[data-testid="project-advanced-0"] > summary').click();
     await page.getByTestId("project-advanced-0").locator('[data-setting-id="token-thresholds"]').waitFor({ state: "visible" });
-    assert.match(await page.getByTestId("project-advanced-0").innerText(), /VibeSquad looks after these by itself\./);
-    assert.doesNotMatch(await page.getByTestId("project-advanced-0").innerText(), /\b(lane|lanes|squad|squads|team|teams)\b/i);
+    const advText = await page.getByTestId("project-advanced-0").innerText();
+    assert.match(advText, /VibeSquad looks after these by itself\./);
+    assert.match(advText, /Buddy \(planning chat\)/i);
+    assert.match(advText, /Lead \(work coordinator\)/i);
+    assert.match(advText, /AREAS OF WORK/i);
+    assert.doesNotMatch(advText, /short id|hand-over|fresh agent/i);
+    assert.doesNotMatch(advText, /\b(lane|lanes|squad|squads|team|teams)\b/i);
 
     // Add a project asking only for name + folder -> derives slug id.
     await page.getByTestId("add-project-btn").click();
@@ -194,7 +199,7 @@ test("Settings Projects: search Open jumps reveal and focus all 5 project target
       { query: "Project folders", hitText: "Project folders", check: () => document.activeElement?.getAttribute("aria-label") === "Folder 1" },
       { query: "Crunch mode", hitText: "Crunch mode (per project)", check: () => document.activeElement?.getAttribute("aria-label") === "Crunch mode" },
       { query: "Storybook Studio", hitText: "Storybook Studio (per project)", check: () => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for ") },
-      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy: warn when its chat reaches (tokens)" },
+      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy (planning chat): warn at (tokens)" },
     ];
     for (const c of cases) {
       const { page } = await openPage({
@@ -232,6 +237,46 @@ test("Settings Projects: search Open jumps reveal and focus all 5 project target
     releaseTeams();
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for "), undefined, { timeout: 5_000 });
     await page.close();
+
+    // Missing non-project target (start-at-login is hidden outside desktop) clears jumpingRef so next section switch resets scroll.
+    {
+      const { page: missPage } = await openPage({
+        url: baseUrl + "/",
+        contextOptions: { viewport: { width: 1280, height: 800 } },
+        initScript: skinInit("dark"),
+        routeHandlers: routes(route => route.fulfill({ json: seedRegistry() })),
+        defaultTimeout: 10_000,
+      });
+      await openPaletteSetting(missPage, "Settings: Your name", "Settings: Your name");
+      await missPage.getByTestId("settings-search").fill("Start at login");
+      await missPage.getByTestId("settings-search-hit").filter({ hasText: "Start at login" }).first().getByRole("button", { name: /Open/ }).click();
+      await missPage.getByTestId("settings-section-about").waitFor({ state: "visible" });
+      await missPage.getByTestId("settings-pane").evaluate((el) => { el.scrollTop = 120; });
+      await missPage.getByTestId("settings-nav-app").click();
+      await missPage.getByTestId("settings-section-app").waitFor({ state: "visible" });
+      const scrolled = await missPage.getByTestId("settings-pane").evaluate((el) => el.scrollTop);
+      assert.equal(scrolled, 0, "missed jump target does not leave jumpingRef stuck");
+      await missPage.close();
+    }
+
+    // Empty /api/teams clears jumpingRef when jumping to a Projects target so future jumps/switches are not stuck.
+    {
+      const { page: emptyPage } = await openPage({
+        url: baseUrl + "/",
+        contextOptions: { viewport: { width: 1280, height: 800 } },
+        initScript: skinInit("dark"),
+        routeHandlers: routes(route => route.fulfill({ json: { revision: "rev-empty", teams: [] } })),
+        defaultTimeout: 10_000,
+      });
+      await openPaletteSetting(emptyPage, "Settings: Your name", "Settings: Your name");
+      await emptyPage.getByTestId("settings-search").fill("Storybook Studio");
+      await emptyPage.getByTestId("settings-search-hit").filter({ hasText: "Storybook Studio (per project)" }).first().getByRole("button", { name: /Open/ }).click();
+      await emptyPage.getByTestId("settings-section-projects").waitFor({ state: "visible" });
+      await emptyPage.getByTestId("settings-search").fill("Your name");
+      await emptyPage.getByTestId("settings-search-hit").filter({ hasText: "Your name" }).first().getByRole("button", { name: /Open/ }).click();
+      await emptyPage.waitForFunction(() => document.querySelector('[data-setting-id="user-name"]')?.hasAttribute("data-flash"), undefined, { timeout: 5_000 });
+      await emptyPage.close();
+    }
   });
 });
 
@@ -254,6 +299,31 @@ test("Settings Projects: 390px narrow layout has no sideways scroll in dark and 
       await page.getByTestId("project-toggle-0").click();
       await page.getByTestId("project-body-0").waitFor();
       await checkNoOverflow("projects-open");
+      const footerMetrics = await page.evaluate(() => {
+        const foot = document.querySelector(".settings-embedded .modal-foot");
+        const outer = document.querySelector(".settings-home > .modal-foot");
+        if (!foot || !outer) return null;
+        const fr = foot.getBoundingClientRect();
+        const or = outer.getBoundingClientRect();
+        const btnHeights = [...foot.querySelectorAll("button")].map(b => Math.round(b.getBoundingClientRect().height));
+        const outerBtnHeights = [...outer.querySelectorAll("button")].map(b => Math.round(b.getBoundingClientRect().height));
+        const btnTops = [...foot.querySelectorAll("button")].map(b => Math.round(b.getBoundingClientRect().top));
+        return {
+          h: Math.round(fr.height),
+          bottom: Math.round(fr.bottom),
+          outerTop: Math.round(or.top),
+          outerH: Math.round(or.height),
+          btnHeights,
+          outerBtnHeights,
+          sameRow: new Set(btnTops).size === 1,
+        };
+      });
+      assert.ok(footerMetrics, `${theme}: sticky projects footer present`);
+      assert.ok(footerMetrics.sameRow, `${theme}: sticky projects footer buttons stay on one row (${JSON.stringify(footerMetrics)})`);
+      assert.ok(footerMetrics.h <= 64, `${theme}: sticky projects footer height ${footerMetrics.h}px <= 64px`);
+      assert.ok(footerMetrics.bottom <= footerMetrics.outerTop + 1, `${theme}: sticky projects footer (${footerMetrics.bottom}) does not overlap outer footer (${footerMetrics.outerTop})`);
+      assert.ok(footerMetrics.btnHeights.every(h => h >= 44), `${theme}: sticky footer buttons >= 44px (${footerMetrics.btnHeights.join(",")})`);
+      assert.ok(footerMetrics.outerBtnHeights.every(h => h >= 44), `${theme}: outer footer buttons >= 44px (${footerMetrics.outerBtnHeights.join(",")})`);
       await page.locator('[data-testid="project-advanced-0"] > summary').click();
       await checkNoOverflow("projects-advanced");
       await page.getByTestId("settings-nav-app").click();
