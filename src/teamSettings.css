@@ -203,6 +203,25 @@
   line-height: 1.4;
 }
 
+.pair-restart-action {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pair-restart-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pair-restart-action .btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .pair-option-seg button.is-unavailable,
 .pair-option-seg button:disabled {
   opacity: 1;
