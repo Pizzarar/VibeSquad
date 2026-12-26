@@ -244,7 +244,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       {error && <p className="shell-v2-try-feedback" role="alert">Could not refresh playable results. Showing the last build.</p>}
       {frameTarget.relay && !frameTarget.pending && !frameHref && (
         <p className="shell-v2-try-feedback" role="status">
-          Couldn't open this build over the relay. <button type="button" onClick={frameTarget.retry}>Try again</button>
+          Couldn't open this build from here. <button type="button" onClick={frameTarget.retry}>Try again</button>
         </p>
       )}
       <div className="shell-v2-try-stage">
@@ -982,7 +982,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             </>}
           </div>}
           {!loads && <div className="try-mock-elsewhere" role="status">
-            <p>{frameTarget.relay ? "Couldn't open this build over the relay. Check your connection and try again." : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
+            <p>{frameTarget.relay ? "Couldn't open this build from here. Check your connection and try again." : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
             <button type="button" className="mock-b2" onClick={() => { frameTarget.retry(); refresh(); }}>Try again</button>
           </div>}
           {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} search={branchSearch} onSearch={onBranchSearch} onStart={item => void onStart(item)} onStop={item => void onStop(item)}

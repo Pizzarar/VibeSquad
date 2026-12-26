@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactEventHandler, type RefObject } from "react";
 import { isRelaySessionActive } from "./relayFetchShim";
 import {
+  decideRelayPlayTransition,
   extractTryFrameBasePath,
   formatRelayMegabytes,
   formatRelayProgress,
   isLoopbackHref,
-  isRelayConnectionError,
+  isRelayConnectionHttpStatus,
+  isRelayTransferFailure,
   isTryFrameEntryValid,
   nextTryFrameCacheState,
   probeTryBuildSize,
@@ -13,6 +15,7 @@ import {
   resolveTryFrameLink,
   shouldFetchTryFrame,
   TRY_RELAY_LARGE_BUILD_BYTES,
+  TRY_RELAY_STALL_MS,
   TRY_RELAY_UNAVAILABLE_MESSAGE,
   type TryBuild,
   type TryFrameCacheEntry,
@@ -27,7 +30,6 @@ export const TRY_FRAME_SANDBOX = "allow-scripts allow-forms allow-pointer-lock";
 const TRY_SANDBOX_URL = "/try-sandbox";
 const MAX_TIMER_MS = 0x7fffffff;
 const PLAY_SETTLE_MS = 250;
-const PLAY_IDLE_FALLBACK_MS = 650;
 
 // Per-window save gate for relay sandbox iframes: immediately blocks save reads/writes on teardown,
 // build switch, or self-navigation/reload, and requires a per-mount saveToken on relay writes so
@@ -201,9 +203,12 @@ function RelayTrySandboxedFrame({
   const teardownFrameRef = useRef<HTMLIFrameElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const confirmedRef = useRef(false);
   const probedTotalRef = useRef<number | null>(null);
+  const lastLoadedBytesRef = useRef(0);
+  const hasTransferErrorRef = useRef(false);
+  const phaseRef = useRef<RelayPhase>("checking");
   const runIdRef = useRef(0);
 
   const [attempt, setAttempt] = useState(0);
@@ -211,23 +216,45 @@ function RelayTrySandboxedFrame({
   const [sizeBytes, setSizeBytes] = useState<number | null>(null);
   const [loadedBytes, setLoadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
+  const [stalled, setStalled] = useState(false);
+  const [connectionNotice, setConnectionNotice] = useState(false);
   const mountKey = `${basePath}:${attempt}`;
+
+  const setPhaseNow = useCallback((next: RelayPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
 
   const setFrameNode = useCallback((node: HTMLIFrameElement | null) => {
     localFrameRef.current = node;
     if (frameRef) frameRef.current = node;
   }, [frameRef]);
 
+  const clearStallTimer = useCallback(() => {
+    if (stallTimerRef.current !== null) {
+      clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+  }, []);
+
   const clearTimers = useCallback(() => {
     if (settleTimerRef.current !== null) {
       clearTimeout(settleTimerRef.current);
       settleTimerRef.current = null;
     }
-    if (idleTimerRef.current !== null) {
-      clearTimeout(idleTimerRef.current);
-      idleTimerRef.current = null;
-    }
-  }, []);
+    clearStallTimer();
+  }, [clearStallTimer]);
+
+  const scheduleStallTimer = useCallback(() => {
+    clearStallTimer();
+    if (phaseRef.current !== "loading") return;
+    const expectedRun = runIdRef.current;
+    stallTimerRef.current = setTimeout(() => {
+      stallTimerRef.current = null;
+      if (phaseRef.current !== "loading" || runIdRef.current !== expectedRun) return;
+      setStalled(true);
+    }, TRY_RELAY_STALL_MS);
+  }, [clearStallTimer]);
 
   const teardownBridge = useCallback((blankFrame = true) => {
     clearTimers();
@@ -262,12 +289,27 @@ function RelayTrySandboxedFrame({
     probedTotalRef.current = null;
     bridgeMountKeyRef.current = null;
     teardownFrameRef.current = null;
+    lastLoadedBytesRef.current = 0;
+    hasTransferErrorRef.current = false;
     setSizeBytes(null);
     setLoadedBytes(0);
     setTotalBytes(null);
-    setPhase("checking");
+    setStalled(false);
+    setConnectionNotice(false);
+    setPhaseNow("checking");
     setAttempt(0);
-  }, [basePath]);
+  }, [basePath, setPhaseNow]);
+
+  // Keep the 20 s stall timer armed while loading (covers the initial "Starting…" state before onLoad too).
+  useEffect(() => {
+    if (phase !== "loading") {
+      clearStallTimer();
+      setStalled(false);
+      return;
+    }
+    scheduleStallTimer();
+    return () => clearStallTimer();
+  }, [phase, attempt, clearStallTimer, scheduleStallTimer]);
 
   // Preflight check: verify /try-sandbox is deployed (404/503 -> unavailable message) and probe build size.
   useEffect(() => {
@@ -280,18 +322,18 @@ function RelayTrySandboxedFrame({
       const sandbox = await probeTrySandboxAvailable(abort.signal);
       if (abort.signal.aborted || runId !== runIdRef.current) return;
       if (sandbox === "unavailable") {
-        setPhase("unavailable");
+        setPhaseNow("unavailable");
         return;
       }
       if (sandbox === "error") {
-        setPhase("lost");
+        setPhaseNow("lost");
         return;
       }
 
       const probed = await probeTryBuildSize(basePath, abort.signal);
       if (abort.signal.aborted || runId !== runIdRef.current) return;
       if (probed.status !== "ok") {
-        setPhase(probed.status === "expired" ? "expired" : "lost");
+        setPhaseNow(probed.status === "expired" ? "expired" : "lost");
         return;
       }
 
@@ -299,17 +341,17 @@ function RelayTrySandboxedFrame({
       setSizeBytes(probed.totalBytes);
       setTotalBytes(probed.totalBytes);
       if (!confirmedRef.current && probed.totalBytes !== null && probed.totalBytes > TRY_RELAY_LARGE_BUILD_BYTES) {
-        setPhase("confirm-size");
+        setPhaseNow("confirm-size");
         return;
       }
-      setPhase("loading");
+      setPhaseNow("loading");
     })();
 
     return () => {
       if (abortRef.current === abort) abortRef.current = null;
       abort.abort();
     };
-  }, [basePath, phase, attempt]);
+  }, [basePath, phase, attempt, setPhaseNow]);
 
   // Expiry timer: tear down the bridge immediately when the minted try-frame token expires.
   useEffect(() => {
@@ -318,15 +360,15 @@ function RelayTrySandboxedFrame({
     const remaining = expiresAt - Date.now();
     if (remaining <= 0) {
       teardownBridge(true);
-      setPhase("expired");
+      setPhaseNow("expired");
       return;
     }
     const timer = setTimeout(() => {
       teardownBridge(true);
-      setPhase("expired");
+      setPhaseNow("expired");
     }, Math.min(remaining, MAX_TIMER_MS));
     return () => clearTimeout(timer);
-  }, [expiresAt, phase, teardownBridge]);
+  }, [expiresAt, phase, teardownBridge, setPhaseNow]);
 
   // Unmount / basePath change teardown.
   useEffect(() => {
@@ -341,14 +383,14 @@ function RelayTrySandboxedFrame({
     // Ignore our own about:blank teardown navigations on a retired iframe element.
     if (teardownFrameRef.current === iframe) return;
     if (localFrameRef.current && iframe !== localFrameRef.current) return;
-    if (phase !== "loading" && phase !== "playing") return;
+    if (phaseRef.current !== "loading" && phaseRef.current !== "playing") return;
     if (!iframe.contentWindow) return;
 
     // One bridge per mount: any later load on this same frame means the build navigated or reloaded itself.
     if (bridgeMountKeyRef.current === mountKey) {
       runIdRef.current += 1;
       teardownBridge(true);
-      setPhase("reloaded");
+      setPhaseNow("reloaded");
       return;
     }
 
@@ -362,6 +404,25 @@ function RelayTrySandboxedFrame({
     abortRef.current = abort;
     let sawBytes = false;
     let knownTotalFromStreams = 0;
+    lastLoadedBytesRef.current = 0;
+    hasTransferErrorRef.current = false;
+    setStalled(false);
+    setConnectionNotice(false);
+    scheduleStallTimer();
+
+    const reportTransferFailure = () => {
+      if (abort.signal.aborted || runId !== runIdRef.current) return;
+      if (phaseRef.current === "playing") {
+        setConnectionNotice(true);
+        return;
+      }
+      if (phaseRef.current === "loading") {
+        hasTransferErrorRef.current = true;
+        teardownBridge(true);
+        setStalled(false);
+        setPhaseNow("lost");
+      }
+    };
 
     // Share one fair 6-request budget across all streams and Range slices for this build.
     const requestQueue = createTryRelayRequestQueue(DEFAULT_MAX_RELAY_REQUESTS);
@@ -370,6 +431,7 @@ function RelayTrySandboxedFrame({
       if (abort.signal.aborted || runId !== runIdRef.current) {
         throw new DOMException("Aborted", "AbortError");
       }
+      let sizeConfirmAbort = false;
       const linked = new AbortController();
       const onParentAbort = () => linked.abort(abort.signal.reason);
       const onChildAbort = () => linked.abort(opts?.signal?.reason);
@@ -383,32 +445,40 @@ function RelayTrySandboxedFrame({
         const crMatch = crHeader ? /^bytes\s+\d+-\d+\/(\d+)$/i.exec(crHeader.trim()) : null;
         const crTotal = crMatch ? Number(crMatch[1]) : 0;
         const assetSize = !opts?.range ? cl : crTotal;
-        if (assetSize > 0) {
+        if (assetSize > 0 && (res.status === 200 || res.status === 206)) {
           if (!opts?.range) knownTotalFromStreams += assetSize;
           if (!confirmedRef.current && Math.max(assetSize, knownTotalFromStreams) > TRY_RELAY_LARGE_BUILD_BYTES) {
             const discovered = Math.max(assetSize, knownTotalFromStreams, probedTotalRef.current ?? 0);
+            sizeConfirmAbort = true;
             void res.body?.cancel().catch(() => {});
             teardownBridge(true);
             probedTotalRef.current = discovered;
             setSizeBytes(discovered);
             setTotalBytes(discovered);
-            setPhase("confirm-size");
+            setStalled(false);
+            setPhaseNow("confirm-size");
             throw new DOMException("Waiting for size confirmation", "AbortError");
           }
         }
         const isRootDoc = path === "" || path === "index.html";
         if (res.status === 401 || res.status === 403 || (isRootDoc && res.status === 404)) {
           teardownBridge(true);
-          setPhase("expired");
-        } else if (isRootDoc && res.status >= 502 && res.status <= 504) {
-          teardownBridge(true);
-          setPhase("lost");
+          setStalled(false);
+          setPhaseNow("expired");
+        } else if (isRelayConnectionHttpStatus(res.status)) {
+          reportTransferFailure();
         }
         return res;
       } catch (err) {
-        if (!abort.signal.aborted && runId === runIdRef.current && isRelayConnectionError(err)) {
-          teardownBridge(true);
-          setPhase("lost");
+        if (
+          runId === runIdRef.current &&
+          isRelayTransferFailure(err, {
+            parentAborted: abort.signal.aborted,
+            requestAborted: Boolean(opts?.signal?.aborted),
+            sizeConfirmAbort,
+          })
+        ) {
+          reportTransferFailure();
         }
         throw err;
       } finally {
@@ -420,10 +490,18 @@ function RelayTrySandboxedFrame({
     const bridge = createTryRelayBridge({
       targetWindow: iframe.contentWindow,
       fetcher: wrappedFetcher,
+      onError: () => {
+        reportTransferFailure();
+      },
       onProgress: (progress) => {
         if (abort.signal.aborted || runId !== runIdRef.current) return;
         const nextTotal = Math.max(progress.totalBytes ?? 0, probedTotalRef.current ?? 0) || null;
         if (progress.loadedBytes > 0) sawBytes = true;
+        if (progress.loadedBytes > lastLoadedBytesRef.current) {
+          lastLoadedBytesRef.current = progress.loadedBytes;
+          setStalled(false);
+          if (phaseRef.current === "loading") scheduleStallTimer();
+        }
         setLoadedBytes(progress.loadedBytes);
         setTotalBytes(nextTotal);
 
@@ -431,65 +509,83 @@ function RelayTrySandboxedFrame({
           clearTimeout(settleTimerRef.current);
           settleTimerRef.current = null;
         }
-        if (idleTimerRef.current !== null) {
-          clearTimeout(idleTimerRef.current);
-          idleTimerRef.current = null;
-        }
 
-        // Godot loads its two small AudioWorklet scripts asynchronously right around VSDEMO_READY
-        // (openStreams is briefly 2 until they finish). Keep the 99% / 650 ms settle fallback so the
-        // loading overlay clears promptly once the main bundle is ready.
-        const nearlyDone = nextTotal !== null && nextTotal > 0 && progress.loadedBytes >= nextTotal * 0.99;
-        if (sawBytes && progress.activeRequests === 0 && (progress.openStreams === 0 || nearlyDone)) {
+        const decision = decideRelayPlayTransition({
+          sawBytes,
+          loadedBytes: progress.loadedBytes,
+          bridgeTotalBytes: progress.totalBytes,
+          probedTotalBytes: probedTotalRef.current,
+          activeRequests: progress.activeRequests,
+          openStreams: progress.openStreams,
+          pendingRequests: progress.pendingRequests,
+          hasTransferError: hasTransferErrorRef.current,
+        });
+        if (decision === "settle" && phaseRef.current === "loading") {
           settleTimerRef.current = setTimeout(() => {
             if (abort.signal.aborted || runId !== runIdRef.current) return;
-            setPhase(current => (current === "loading" ? "playing" : current));
+            if (phaseRef.current === "loading" && !hasTransferErrorRef.current) {
+              clearStallTimer();
+              setStalled(false);
+              setPhaseNow("playing");
+            }
           }, PLAY_SETTLE_MS);
-        } else if (sawBytes && progress.activeRequests === 0) {
-          idleTimerRef.current = setTimeout(() => {
-            if (abort.signal.aborted || runId !== runIdRef.current) return;
-            setPhase(current => (current === "loading" ? "playing" : current));
-          }, PLAY_IDLE_FALLBACK_MS);
         }
       },
     });
     bridgeRef.current = bridge;
     onLoad?.(event);
-  }, [basePath, mountKey, onLoad, phase, teardownBridge]);
+  }, [basePath, mountKey, onLoad, teardownBridge, scheduleStallTimer, clearStallTimer, setPhaseNow]);
 
   const handleCancel = useCallback(() => {
     runIdRef.current += 1;
     confirmedRef.current = false;
+    hasTransferErrorRef.current = false;
+    lastLoadedBytesRef.current = 0;
     teardownBridge(true);
-    setPhase("cancelled");
-  }, [teardownBridge]);
+    setStalled(false);
+    setConnectionNotice(false);
+    setPhaseNow("cancelled");
+  }, [teardownBridge, setPhaseNow]);
 
   const handleConfirmDownload = useCallback(() => {
     confirmedRef.current = true;
+    hasTransferErrorRef.current = false;
+    lastLoadedBytesRef.current = 0;
     setLoadedBytes(0);
+    setStalled(false);
+    setConnectionNotice(false);
     setAttempt(count => count + 1);
-    setPhase("loading");
-  }, []);
+    setPhaseNow("loading");
+  }, [setPhaseNow]);
 
   const handleRetry = useCallback(() => {
     runIdRef.current += 1;
     teardownBridge(true);
+    hasTransferErrorRef.current = false;
+    lastLoadedBytesRef.current = 0;
     setLoadedBytes(0);
-    if (phase === "expired" && onRetry) {
+    setTotalBytes(null);
+    setStalled(false);
+    setConnectionNotice(false);
+    if (phaseRef.current === "expired" && onRetry) {
       onRetry();
       return;
     }
     setAttempt(count => count + 1);
-    setPhase("checking");
-  }, [onRetry, phase, teardownBridge]);
+    setPhaseNow("checking");
+  }, [onRetry, teardownBridge, setPhaseNow]);
 
   const handleReload = useCallback(() => {
     runIdRef.current += 1;
     teardownBridge(true);
+    hasTransferErrorRef.current = false;
+    lastLoadedBytesRef.current = 0;
     setLoadedBytes(0);
+    setStalled(false);
+    setConnectionNotice(false);
     setAttempt(count => count + 1);
-    setPhase("loading");
-  }, [teardownBridge]);
+    setPhaseNow("loading");
+  }, [teardownBridge, setPhaseNow]);
 
   const showIframe = phase === "loading" || phase === "playing";
   const pct = totalBytes && totalBytes > 0 ? Math.min(100, Math.max(0, Math.round((loadedBytes / totalBytes) * 100))) : null;
@@ -513,11 +609,21 @@ function RelayTrySandboxedFrame({
           onLoad={handleFrameLoad}
         />
       )}
+      {phase === "playing" && (
+        <div className="vs-try-relay-bar" data-notice={connectionNotice || undefined}>
+          {connectionNotice && (
+            <span className="vs-try-relay-notice" role="status">
+              Connection lost — some files couldn&apos;t load.
+            </span>
+          )}
+          <button type="button" className="vs-try-relay-btn vs-try-relay-bar-btn" onClick={handleReload}>Reload</button>
+        </div>
+      )}
       {phase === "checking" && (
         <div className="vs-try-relay-overlay" role="status">
           <div className="vs-try-relay-card">
             <p className="vs-try-relay-title">Opening build…</p>
-            <p className="vs-try-relay-text">Checking the build over the relay.</p>
+            <p className="vs-try-relay-text">Checking the build…</p>
             <div className="vs-try-relay-actions">
               <button type="button" className="vs-try-relay-btn" onClick={handleCancel}>Cancel</button>
             </div>
@@ -543,9 +649,9 @@ function RelayTrySandboxedFrame({
         </div>
       )}
       {phase === "loading" && (
-        <div className="vs-try-relay-overlay" role="status" aria-live="polite">
+        <div className="vs-try-relay-overlay" role="status" aria-live="polite" data-stalled={stalled || undefined}>
           <div className="vs-try-relay-card">
-            <p className="vs-try-relay-title">Loading build…</p>
+            <p className="vs-try-relay-title">{stalled ? "The connection is slow" : "Loading build…"}</p>
             <div className="vs-try-relay-progress" aria-hidden="true">
               <div
                 className="vs-try-relay-progress-fill"
@@ -555,6 +661,9 @@ function RelayTrySandboxedFrame({
             </div>
             <p className="vs-try-relay-bytes">{progressText}</p>
             <div className="vs-try-relay-actions">
+              {stalled && (
+                <button type="button" className="vs-try-relay-btn vs-try-relay-btn-primary" onClick={handleRetry}>Try again</button>
+              )}
               <button type="button" className="vs-try-relay-btn" onClick={handleCancel}>Cancel</button>
             </div>
           </div>
@@ -564,7 +673,7 @@ function RelayTrySandboxedFrame({
         <div className="vs-try-relay-overlay" role="alert">
           <div className="vs-try-relay-card">
             <p className="vs-try-relay-title">Build reloaded itself</p>
-            <p className="vs-try-relay-text">The connection and saves were stopped so it cannot reset its own sandbox. Reload to start fresh.</p>
+            <p className="vs-try-relay-text">This build restarted itself, so saving was paused. Reload to start fresh.</p>
             <div className="vs-try-relay-actions">
               <button type="button" className="vs-try-relay-btn vs-try-relay-btn-primary" onClick={handleReload}>Reload</button>
             </div>
@@ -585,8 +694,8 @@ function RelayTrySandboxedFrame({
       {phase === "lost" && (
         <div className="vs-try-relay-overlay" role="alert">
           <div className="vs-try-relay-card">
-            <p className="vs-try-relay-title">Relay connection lost</p>
-            <p className="vs-try-relay-text">Could not reach your computer. Check your connection and try again.</p>
+            <p className="vs-try-relay-title">Lost the connection to your computer</p>
+            <p className="vs-try-relay-text">Check your connection and try again.</p>
             <div className="vs-try-relay-actions">
               <button type="button" className="vs-try-relay-btn vs-try-relay-btn-primary" onClick={handleRetry}>Try again</button>
             </div>

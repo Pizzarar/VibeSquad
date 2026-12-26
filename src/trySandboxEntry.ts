@@ -1719,7 +1719,7 @@ function createSandboxRuntime(port: MessagePort) {
   };
 
   void boot().catch(() => {
-    if (!tornDown) document.body.textContent = "Failed to start sandboxed build";
+    if (!tornDown) document.body.textContent = "Couldn't start this build.";
   });
 }
 

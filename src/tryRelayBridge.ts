@@ -55,6 +55,15 @@ export interface TryRelayBridgeProgress {
   totalBytes: number | null;
   activeRequests: number;
   openStreams: number;
+  pendingRequests?: number;
+}
+
+export interface TryRelayBridgeError {
+  id: number;
+  path: string;
+  status: number;
+  kind: "fetch" | "stream" | "timeout";
+  message: string;
 }
 
 export interface TryRelayBridgeStats {
@@ -75,6 +84,7 @@ export interface TryRelayBridgeOptions {
   targetWindow: TryRelayTargetWindow;
   fetcher: TryRelayAssetFetcher;
   onProgress?: (progress: TryRelayBridgeProgress) => void;
+  onError?: (error: TryRelayBridgeError) => void;
   limits?: TryRelayBridgeLimits;
   MessageChannelImpl?: new () => MessageChannel;
 }
@@ -219,6 +229,7 @@ function toTightArrayBuffer(chunk: Uint8Array): ArrayBuffer {
 
 interface ActiveStream {
   id: number;
+  path: string;
   abortController: AbortController;
   aborted: boolean;
   fetchingHeaders: boolean;
@@ -250,6 +261,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     targetWindow,
     fetcher,
     onProgress,
+    onError,
     limits: rawLimits,
     MessageChannelImpl = MessageChannel,
   } = options;
@@ -298,7 +310,17 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       totalBytes: hasUnknownTotal || totalKnownBytes === 0 ? null : totalKnownBytes,
       activeRequests: activeInFlight,
       openStreams: streams.size,
+      pendingRequests: pendingReqs.length,
     });
+  };
+
+  const emitError = (stream: ActiveStream, status: number, kind: TryRelayBridgeError["kind"], message: string) => {
+    if (destroyed || !onError) return;
+    try {
+      onError({ id: stream.id, path: stream.path, status, kind, message });
+    } catch {
+      // Never let error listeners break stream cleanup.
+    }
   };
 
   const sendError = (id: number, status: number, message: string) => {
@@ -369,6 +391,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       if (!stream || stream.aborted) continue;
       stream.aborted = true;
       stream.abortController.abort();
+      emitError(stream, 504, "timeout", item.message);
       releaseStream(stream);
       sendError(item.id, 504, item.message);
     }
@@ -388,6 +411,11 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     if (!stream || stream.aborted) return;
     stream.aborted = true;
     stream.abortController.abort();
+    if (stream.reqTotal !== null) {
+      const remaining = Math.max(0, stream.reqTotal - stream.reqLoaded);
+      totalKnownBytes = Math.max(0, totalKnownBytes - remaining);
+      stream.reqTotal = stream.reqLoaded;
+    }
     releaseStream(stream);
     drainPendingReqs();
     pumpAll();
@@ -466,6 +494,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           stream.reading = false;
           if (destroyed || stream.aborted || stream.reader !== reader) return;
           const sid = stream.id;
+          emitError(stream, 502, "stream", "Stream error");
           releaseStream(stream);
           sendError(sid, 502, "Stream error");
           drainPendingReqs();
@@ -490,6 +519,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     const now = Date.now();
     const stream: ActiveStream = {
       id,
+      path,
       abortController,
       aborted: false,
       fetchingHeaders: true,
@@ -532,6 +562,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     try {
       promise = Promise.resolve(fetcher(path, fetchOpts));
     } catch {
+      emitError(stream, 502, "fetch", "Asset fetch failed");
       releaseStream(stream);
       sendError(id, 502, "Asset fetch failed");
       drainPendingReqs();
@@ -551,6 +582,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
         }
         if (!res || typeof res.status !== "number" || !Number.isInteger(res.status) || res.status < 100 || res.status > 599) {
           void res?.body?.cancel().catch(() => {});
+          emitError(stream, 502, "fetch", "Asset fetch failed");
           releaseStream(stream);
           sendError(id, 502, "Asset fetch failed");
           drainPendingReqs();
@@ -558,7 +590,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
         }
 
         const headers = sanitizeResponseHeaders(res.headers, limits.maxHeaderValueLength);
-        if (stream.reqTotal === null && method === "GET") {
+        if (stream.reqTotal === null && method === "GET" && (res.status === 200 || res.status === 206)) {
           const cl = headers["content-length"];
           if (cl && /^\d+$/.test(cl)) {
             const parsed = Number(cl);
@@ -584,6 +616,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           stream.reader = res.body!.getReader();
         } catch {
           void res.body?.cancel().catch(() => {});
+          emitError(stream, 502, "fetch", safeStatusErrorMessage(502));
           releaseStream(stream);
           sendError(id, 502, safeStatusErrorMessage(502));
           drainPendingReqs();
@@ -597,6 +630,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       },
       () => {
         if (destroyed || stream.aborted) return;
+        emitError(stream, 502, "fetch", "Asset fetch failed");
         releaseStream(stream);
         sendError(id, 502, "Asset fetch failed");
         drainPendingReqs();

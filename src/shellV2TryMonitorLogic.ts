@@ -369,11 +369,12 @@ export async function stopTryOption(projectId: string, ref: string, request = fe
   return { stopped: result.stopped === true, ...(result.cancelled === true && { cancelled: true }) };
 }
 
-export const TRY_RELAY_UNAVAILABLE_MESSAGE =
-  "This build can't be shown over the relay yet. Open VibeSquad on your home network or the desktop app to play it.";
+export const TRY_RELAY_UNAVAILABLE_MESSAGE = "Couldn't open this build from here.";
 
 /** Ask before downloading a Try build over this size in a relay tab (mobile data guard). */
 export const TRY_RELAY_LARGE_BUILD_BYTES = 25 * 1024 * 1024;
+/** Show "The connection is slow" if no new bytes arrive for this long while loading. */
+export const TRY_RELAY_STALL_MS = 20_000;
 const MAX_SIZE_PROBE_ASSETS = 16;
 const TRY_FRAME_BASE_RE = /^(\/__vibesquad\/try-frame\/[A-Za-z0-9_-]{24,64})(?:\/.*)?$/;
 const RELAY_LOCAL_REF_RE = /^(?!\/)(?!\\)(?![a-zA-Z][a-zA-Z0-9+.-]*:)(?!.*(?:^|\/)\.\.(?:\/|$))[^?#\s"']+$/;
@@ -533,6 +534,63 @@ export function isRelayConnectionError(err: unknown): boolean {
     return /network|fetch|relay|reconnect|session ended|closed|timed? ?out|unreachable|socket/i.test(err.message);
   }
   return false;
+}
+
+/** True for HTTP gateway/transport failure statuses that indicate a dropped or timed-out connection. */
+export function isRelayConnectionHttpStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * True when an asset fetch error indicates a transport drop, timeout, or transport-initiated abort.
+ * Returns false for our own teardown aborts, size-confirmation aborts, and requests cancelled by the build.
+ */
+export function isRelayTransferFailure(
+  err: unknown,
+  opts: { parentAborted?: boolean; requestAborted?: boolean; sizeConfirmAbort?: boolean } = {},
+): boolean {
+  if (opts.parentAborted || opts.requestAborted || opts.sizeConfirmAbort || !err) return false;
+  if (isRelayConnectionError(err)) return true;
+  if (err instanceof DOMException || err instanceof Error) {
+    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  }
+  return false;
+}
+
+export type RelayPlayCheckInput = {
+  sawBytes: boolean;
+  loadedBytes: number;
+  /** Total bytes announced by streams the bridge actually opened (null if unknown). */
+  bridgeTotalBytes: number | null;
+  /** Estimated total bytes from probing index.html (may include files the build never requests). */
+  probedTotalBytes: number | null;
+  activeRequests: number;
+  openStreams: number;
+  pendingRequests?: number;
+  hasTransferError: boolean;
+};
+
+export type RelayPlayDecision = "settle" | "wait";
+
+/**
+ * Decide whether a loading build can transition to playing.
+ * Never transitions after a transfer failure or while an open/requested transfer is short of its known total.
+ * Builds with no known total, or that never request optional files listed in HTML, still settle once idle.
+ */
+export function decideRelayPlayTransition(input: RelayPlayCheckInput): RelayPlayDecision {
+  if (input.hasTransferError || !input.sawBytes) return "wait";
+  if (input.activeRequests > 0 || (input.pendingRequests ?? 0) > 0) return "wait";
+  if (input.openStreams === 0) {
+    if (input.bridgeTotalBytes !== null && input.bridgeTotalBytes > 0 && input.loadedBytes < input.bridgeTotalBytes * 0.99) {
+      return "wait";
+    }
+    return "settle";
+  }
+  const displayTotal = Math.max(input.bridgeTotalBytes ?? 0, input.probedTotalBytes ?? 0) || null;
+  if (displayTotal !== null && displayTotal > 0 && input.loadedBytes >= displayTotal * 0.99) {
+    return "settle";
+  }
+  return "wait";
 }
 
 /** Refresh try-frame links slightly before the server's TTL (2h) expires. */

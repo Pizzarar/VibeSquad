@@ -291,6 +291,40 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
 
   const viteDist = join(tmpRoot, "vite-demo");
   createViteDemoDist(viteDist);
+  const optionalDist = join(tmpRoot, "vite-optional");
+  createViteDemoDist(optionalDist);
+  writeFileSync(
+    join(optionalDist, "assets", "main.js"),
+    `import { readCount, writeCount } from "./store.js";
+const app=document.getElementById("app");
+app.innerHTML='<div class="card"><h1>Optional Demo</h1></div>';
+const p1 = fetch("/optional-missing.json").catch(() => {});
+const ac = new AbortController();
+const p2 = fetch("/assets/cancel-me.bin", { signal: ac.signal }).catch(() => {});
+setTimeout(() => ac.abort(), 10);
+window.__postPlayFetch = (url) => fetch(url).then((r) => r.status, () => -1);
+Promise.all([p1, p2]).finally(() => { window.__viteReady = true; window.__viteCount = readCount(); });`,
+  );
+  // Large (~3 MB) build with a big asset so Range slicing is exercised (first 206 succeeds, later slice drops or stalls).
+  const bigAssetDist = join(tmpRoot, "vite-big");
+  mkdirSync(join(bigAssetDist, "assets"), { recursive: true });
+  const bigBytes = Buffer.alloc(3 * 1024 * 1024, 0x41);
+  writeFileSync(join(bigAssetDist, "assets", "big.bin"), bigBytes);
+  writeFileSync(
+    join(bigAssetDist, "index.html"),
+    `<!doctype html><html><head><meta charset="utf-8"><script>const GODOT_CONFIG = {"fileSizes":{"assets/big.bin":${bigBytes.byteLength}}};</script></head><body><script type="module" src="/assets/main.js"></script></body></html>`,
+  );
+  writeFileSync(
+    join(bigAssetDist, "assets", "main.js"),
+    `fetch("/assets/big.bin").then(r => r.arrayBuffer()).then(b => { window.__bigLen = b.byteLength; window.__viteReady = true; }).catch(e => { window.__bigErr = String(e); });`,
+  );
+  // Build that lists an extra file it never downloads + build served with unknown Content-Length.
+  const extraListedDist = join(tmpRoot, "vite-extra-listed");
+  createViteDemoDist(extraListedDist);
+  writeFileSync(
+    join(extraListedDist, "index.html"),
+    `<!doctype html><html><head><meta charset="utf-8"><script>const GODOT_CONFIG = {"fileSizes":{"assets/main.js":400,"assets/never-fetched.pck":4000000}};</script><link rel="stylesheet" href="/assets/style.css"></head><body><main id="app"></main><script type="module" src="/assets/main.js"></script></body></html>`,
+  );
   const godotBuild = createAndExportGodotDemo(join(tmpRoot, "godot-demo"));
 
   const staticDir = join(tmpRoot, "dist-remote");
@@ -309,6 +343,9 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
   const previews = new Map([
     ["vite-a", [{ project: "vite-a", ref: "main", versionId: "pv_vitea001", distDir: viteDist, scratch: viteDist, pid: process.pid, running: true }]],
     ["vite-b", [{ project: "vite-b", ref: "main", versionId: "pv_viteb001", distDir: viteDist, scratch: viteDist, pid: process.pid, running: true }]],
+    ["vite-opt", [{ project: "vite-opt", ref: "main", versionId: "pv_viteopt1", distDir: optionalDist, scratch: optionalDist, pid: process.pid, running: true }]],
+    ["vite-big", [{ project: "vite-big", ref: "main", versionId: "pv_vitebig1", distDir: bigAssetDist, scratch: bigAssetDist, pid: process.pid, running: true }]],
+    ["vite-extra", [{ project: "vite-extra", ref: "main", versionId: "pv_viteext1", distDir: extraListedDist, scratch: extraListedDist, pid: process.pid, running: true }]],
   ]);
   if (godotBuild.distDir) {
     previews.set("godot-demo", [{ project: "godot-demo", ref: "main", versionId: "pv_godot001", distDir: godotBuild.distDir, scratch: godotBuild.distDir, pid: process.pid, running: true }]);
@@ -316,6 +353,15 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
 
   let delayMs = 0;
   let failAssets = false;
+  let dropBigAfterFirstSlice = false;
+  let hangBigAfterFirstSlice = false;
+  let stripContentLength = false;
+  let pendingBigReleases = [];
+  const releaseHungBig = () => {
+    const fns = pendingBigReleases;
+    pendingBigReleases = [];
+    for (const fn of fns) fn();
+  };
   const tryFrame = createTryFrameStore({
     listPreviews: (slug) => previews.get(slug) ?? [],
     readPreview: (slug, ref) => (previews.get(slug) ?? []).find((p) => p.ref === ref) ?? null,
@@ -339,10 +385,43 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
       return;
     }
     if (isTryFrameAssetPath(path)) {
+      if (path.endsWith("/cancel-me.bin")) {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.statusCode = 200;
+            res.end(Buffer.alloc(1024));
+          }
+        }, 500);
+        return;
+      }
+      if (path.endsWith("/big.bin")) {
+        const range = String(req.headers.range || "");
+        const m = /^bytes=(\d+)-/.exec(range);
+        const start = m ? Number(m[1]) : 0;
+        if (dropBigAfterFirstSlice && start >= 512 * 1024) {
+          res.statusCode = 502;
+          res.end("connection dropped mid-transfer");
+          return;
+        }
+        if (hangBigAfterFirstSlice && start >= 512 * 1024) {
+          pendingBigReleases.push(() => {
+            if (!res.writableEnded) tryFrame.handleAssetRequest(req, res, path);
+          });
+          return;
+        }
+      }
       if (failAssets) {
         res.statusCode = 502;
-        res.end("relay lost");
+        res.end("connection lost");
         return;
+      }
+      if (stripContentLength && req.method === "GET") {
+        const origSetHeader = res.setHeader.bind(res);
+        res.setHeader = (name, value) => {
+          if (String(name).toLowerCase() === "content-length") return res;
+          return origSetHeader(name, value);
+        };
+        if (req.headers.range) delete req.headers.range;
       }
       if (delayMs > 0) {
         setTimeout(() => tryFrame.handleAssetRequest(req, res, path), delayMs);
@@ -580,11 +659,13 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
       console.log("godot-e2e-skipped:", godotBuild.skip);
     }
 
-    // 3. Lost connection shows plain message + Try again.
+    // 3. Lost connection shows plain message + Try again (no "relay"/"sandbox" wording).
     failAssets = true;
     await page.evaluate(() => window.__ui.open("vite-a", "pv_vitea001", "Demo A", 3));
     await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="lost"]', { timeout: 10_000 });
-    assert.match(await page.locator(".vs-try-relay-card").innerText(), /Relay connection lost/i);
+    const lostText = await page.locator(".vs-try-relay-card").innerText();
+    assert.match(lostText, /Lost the connection to your computer/i);
+    assert.doesNotMatch(lostText, /\b(relay|sandbox|sandboxed)\b/i);
     if (SAVE_SHOTS) {
       await page.evaluate(() => window.__ui.setTheme("dark"));
       await page.screenshot({ path: join(SHOTS_DIR, "phone-dark-lost.png") });
@@ -602,12 +683,72 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
     await page.click('button:has-text("Try again")');
     await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
 
+    // 3b. Minor 3: phone playing bar has Reload >= 44px tall and never covers the iframe.
+    const barReloadBtn = page.locator(".vs-try-relay-bar-btn");
+    const barReloadBox = await barReloadBtn.boundingBox();
+    const playingFrameBox = await page.locator(".vs-try-relay-wrap > iframe").boundingBox();
+    assert.ok(barReloadBox && barReloadBox.height >= 44, `Reload button must be >= 44px tall on phone, got ${barReloadBox?.height}`);
+    assert.ok(playingFrameBox && barReloadBox.y >= playingFrameBox.y + playingFrameBox.height - 1, "Reload bar must not cover the game iframe");
+
+    // 3c. Major 1: optional non-root 404 + request aborted by the build itself still reach playing without notice.
+    await page.evaluate(() => window.__ui.open("vite-opt", "pv_viteopt1", "Optional Demo", 1));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    assert.equal(await page.locator('.vs-try-relay-bar[data-notice="true"]').count(), 0, "404 and caller abort must not trigger notice");
+    // Post-play 404 must not show notice; post-play 502 shows unobtrusive notice without covering the game.
+    const fOpt = page.frames().find((f) => f !== page.mainFrame());
+    await fOpt.waitForFunction(() => window.__viteReady === true);
+    assert.equal(await fOpt.evaluate(() => window.__postPlayFetch("/another-missing.json")), 404);
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.vs-try-relay-bar[data-notice="true"]').count(), 0, "post-play 404 must not show notice");
+    failAssets = true;
+    await fOpt.evaluate(() => window.__postPlayFetch("/after-play.bin"));
+    await page.waitForSelector('.vs-try-relay-bar[data-notice="true"]', { timeout: 10_000 });
+    assert.equal(await page.locator('.vs-try-relay-wrap[data-relay-state="playing"]').count(), 1, "post-play drop must not cover the game");
+    const noticeText = await page.locator(".vs-try-relay-notice").innerText();
+    assert.doesNotMatch(noticeText, /\b(relay|sandbox|sandboxed)\b/i);
+    failAssets = false;
+
+    // 3d. Major 1: build listing extra files it never downloads & build with no Content-Length both reach playing.
+    await page.evaluate(() => window.__ui.open("vite-extra", "pv_viteext1", "Extra Listed", 1));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    stripContentLength = true;
+    await page.evaluate(() => window.__ui.open("vite-a", "pv_vitea001", "Unknown Size", 6));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+    stripContentLength = false;
+
+    // 3e. Major 1: mid-transfer drop on a non-root 3 MB file (first slice 206 OK, later slice 502) shows lost card, never playing!
+    dropBigAfterFirstSlice = true;
+    await page.evaluate(() => window.__ui.open("vite-big", "pv_vitebig1", "Big Drop", 1));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="lost"]', { timeout: 15_000 });
+    assert.match(await page.locator(".vs-try-relay-card").innerText(), /Lost the connection to your computer/i);
+    dropBigAfterFirstSlice = false;
+    await page.click('button:has-text("Try again")');
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+
+    // 3f. Major 1: stalled download mid-transfer does NOT switch to playing at 650 ms; after 20 s shows
+    // "The connection is slow" with Cancel and Try again, and recovers automatically when bytes resume!
+    hangBigAfterFirstSlice = true;
+    await page.evaluate(() => window.__ui.open("vite-big", "pv_vitebig1", "Big Stall", 2));
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="loading"]', { timeout: 15_000 });
+    await page.waitForTimeout(1500);
+    assert.equal(await page.locator('.vs-try-relay-wrap[data-relay-state="loading"]').count(), 1, "stalled download must stay in loading past 650 ms idle window");
+    await page.waitForSelector('.vs-try-relay-overlay[data-stalled="true"]', { timeout: 25_000 });
+    const stalledText = await page.locator(".vs-try-relay-card").innerText();
+    assert.match(stalledText, /The connection is slow/i);
+    assert.match(stalledText, /Cancel/i);
+    assert.match(stalledText, /Try again/i);
+    assert.doesNotMatch(stalledText, /\b(relay|sandbox|sandboxed)\b/i);
+    hangBigAfterFirstSlice = false;
+    releaseHungBig();
+    await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
+
     // 4. Not-yet-deployed relay (/try-sandbox 404 or 503) keeps TRY_RELAY_UNAVAILABLE_MESSAGE.
     for (const status of [404, 503]) {
       await page.route("**/try-sandbox", (route) => route.fulfill({ status, body: "missing" }));
       await page.evaluate((v) => window.__ui.open("vite-a", "pv_vitea001", "Demo A", v), 10 + status);
       await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="unavailable"]', { timeout: 10_000 });
       assert.equal(await page.locator(".vs-try-relay-card").innerText(), TRY_RELAY_UNAVAILABLE_MESSAGE);
+      assert.doesNotMatch(TRY_RELAY_UNAVAILABLE_MESSAGE, /\b(relay|sandbox|sandboxed)\b/i);
       await page.unroute("**/try-sandbox");
     }
 
@@ -620,7 +761,8 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
     await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="reloaded"]', { timeout: 10_000 });
     assert.equal(await page.locator(".vs-try-relay-wrap > iframe").count(), 0, "self-navigation must unmount iframe and destroy bridge");
     const reloadCardText = await page.locator(".vs-try-relay-card").innerText();
-    assert.match(reloadCardText, /reloaded|Reload/i);
+    assert.match(reloadCardText, /This build restarted itself, so saving was paused\. Reload to start fresh\./i);
+    assert.doesNotMatch(reloadCardText, /\b(relay|sandbox|sandboxed)\b/i);
     await page.click('button:has-text("Reload")');
     await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="playing"]', { timeout: 15_000 });
     const fAfterReload = page.frames().find((f) => f !== page.mainFrame());

@@ -1313,3 +1313,117 @@ test("real Chromium: /try-sandbox fails closed on non-null origin and preserves 
     await new Promise((r) => normalSrv.close(r));
   }
 });
+
+test("createTryRelayBridge reports stream/fetch/timeout errors via onError, ignores caller abort and 404, and keeps totalBytes accurate", async () => {
+  const target = makeFakeTargetWindow();
+  const errors = [];
+  const progress = [];
+  const bridge = createTryRelayBridge({
+    targetWindow: target,
+    onProgress: (p) => progress.push(p),
+    onError: (e) => errors.push(e),
+    limits: { idleStreamTimeoutMs: 60, requestTimeoutMs: 60 },
+    fetcher: async (path, opts) => {
+      if (path === "opt-404.json") {
+        return { status: 404, headers: { "content-length": "9" }, body: streamFromBytes(new Uint8Array(9)) };
+      }
+      if (path === "mid-drop.wasm") {
+        let sent = false;
+        return {
+          status: 200,
+          headers: { "content-length": "2048" },
+          body: new ReadableStream({
+            pull(ctrl) {
+              if (!sent) {
+                sent = true;
+                ctrl.enqueue(new Uint8Array(512));
+                opts?.onProgress?.(512, 2048);
+                return;
+              }
+              ctrl.error(new Error("relay closed mid-stream"));
+            },
+          }),
+        };
+      }
+      if (path === "fetch-fail.wasm") {
+        throw new TypeError("Failed to fetch");
+      }
+      if (path === "abort-me.wasm") {
+        return {
+          status: 200,
+          headers: { "content-length": "4096" },
+          body: new ReadableStream({
+            pull() {
+              return new Promise(() => {});
+            },
+          }),
+        };
+      }
+      if (path === "timeout-me.wasm") {
+        return new Promise(() => {});
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+  });
+
+  const port = target.sent[0].port;
+  const client = makePortClient(port);
+
+  try {
+    // 1. 404 does NOT trigger onError and does NOT inflate totalBytes.
+    port.postMessage({ op: "req", id: 1, method: "GET", path: "opt-404.json" });
+    const r404 = await client.next();
+    assert.equal(r404.status, 404);
+    assert.equal(errors.length, 0);
+    assert.equal(bridge.getStats().totalBytes, null);
+    port.postMessage({ op: "abort", id: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. Mid-stream error triggers onError(kind: "stream", status: 502).
+    port.postMessage({ op: "req", id: 2, method: "GET", path: "mid-drop.wasm" });
+    const rMid = await client.next();
+    assert.equal(rMid.op, "res");
+    port.postMessage({ op: "pull", id: 2, bytes: 1024 });
+    const c1 = await client.next();
+    assert.equal(c1.op, "chunk");
+    port.postMessage({ op: "ack", id: 2, bytes: c1.buf.byteLength });
+    port.postMessage({ op: "pull", id: 2, bytes: 1024 });
+    const eMid = await client.next();
+    assert.equal(eMid.op, "err");
+    assert.equal(eMid.status, 502);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].kind, "stream");
+    assert.equal(errors[0].path, "mid-drop.wasm");
+
+    // 3. Fetch rejection triggers onError(kind: "fetch", status: 502).
+    port.postMessage({ op: "req", id: 3, method: "GET", path: "fetch-fail.wasm" });
+    const eFetch = await client.next();
+    assert.equal(eFetch.op, "err");
+    assert.equal(errors.length, 2);
+    assert.equal(errors[1].kind, "fetch");
+    assert.equal(errors[1].path, "fetch-fail.wasm");
+
+    // 4. Caller abort does NOT trigger onError and subtracts unreceived bytes from totalBytes.
+    const beforeAbortTotal = bridge.getStats().totalBytes;
+    port.postMessage({ op: "req", id: 4, method: "GET", path: "abort-me.wasm" });
+    const rAbort = await client.next();
+    assert.equal(rAbort.op, "res");
+    assert.equal(bridge.getStats().totalBytes, beforeAbortTotal + 4096);
+    port.postMessage({ op: "abort", id: 4 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(errors.length, 2, "caller abort must not emit onError");
+    assert.equal(bridge.getStats().totalBytes, beforeAbortTotal, "caller abort subtracts remaining bytes");
+
+    // 5. Timeout triggers onError(kind: "timeout", status: 504).
+    port.postMessage({ op: "req", id: 5, method: "GET", path: "timeout-me.wasm" });
+    const eTimeout = await client.next(1000);
+    assert.equal(eTimeout.op, "err");
+    assert.equal(eTimeout.status, 504);
+    assert.equal(errors.length, 3);
+    assert.equal(errors[2].kind, "timeout");
+    assert.equal(errors[2].path, "timeout-me.wasm");
+  } finally {
+    bridge.destroy();
+    port.close();
+  }
+});

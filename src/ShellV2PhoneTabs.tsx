@@ -947,7 +947,7 @@ export function ShellV2PhoneTry({
                   ? <TrySandboxedFrame frameRef={viewerFrameRef} key={`${openKey}:${frameVisit}`} src={openFrameTarget.href} title={openLabel} expiresAt={openFrameTarget.expiresAt} onRetry={openFrameTarget.retry} />
                   : openFrameTarget.relay
                     ? <div className="phone-try-elsewhere" role="status">
-                        <p>Couldn't open this build over the relay. Check your connection and try again.</p>
+                        <p>Couldn't open this build from here. Check your connection and try again.</p>
                         <button type="button" className="mock-b2" onClick={openFrameTarget.retry}>Try again</button>
                       </div>
                     : <div className="phone-try-elsewhere" role="status">
