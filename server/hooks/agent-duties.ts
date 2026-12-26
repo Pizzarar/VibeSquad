@@ -3523,7 +3523,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
         const bareLeadAlias = /^lead$/i.test(requestedProfileName);
-        const bareBrainstormAlias = /^brainstorm$/i.test(requestedProfileName);
+        const bareBrainstormAlias = requestedProfileName.toLowerCase() === "brainstorm";
         // idea-3109 r16 H1: only trusted callers (owner or Overlord) may pin a bare Lead alias via route override.
         const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model) && (
           bareBrainstormAlias || (bareLeadAlias && await leadPinTrustedNow())
