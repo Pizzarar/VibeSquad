@@ -507,6 +507,13 @@ describe("GitHub release APK download (Step 1 primary + local fallback)", () => 
     assert.match(html, /Allow from this source/);
   });
 
+  test("idea-3774: hides 'Use the copy on this computer instead' when GitHub release is available and no local APK exists", () => {
+    const html = renderModal(basePair({ androidApkAvailable: false, androidApkHttpUrl: null, lanAndroidApkUrl: null }), "owner", undefined, validRel);
+    assert.match(html, /data-testid="android-github-release"/);
+    assert.doesNotMatch(html, /data-testid="android-local-fallback"/);
+    assert.doesNotMatch(html, /isn&#x27;t published yet|isn't published yet/);
+  });
+
   test("client repo pin matches server DEFAULT_RELEASE_REPO and rejects other repos", () => {
     assert.equal(PINNED_RELEASE_REPO, DEFAULT_RELEASE_REPO);
     assert.equal(isCleanPinnedGithubApkUrl(GH_URL), true);

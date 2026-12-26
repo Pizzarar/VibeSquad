@@ -1553,6 +1553,7 @@ export function PairDeviceModal({
                   );
 
                   if (ghRelease) {
+                    if (!androidApkAvailable || !apkUrl) return null;
                     return (
                       <details className="pair-local-apk-details" data-testid="android-local-fallback">
                         <summary className="pair-local-apk-summary" data-testid="android-local-fallback-toggle">
