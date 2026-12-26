@@ -20,7 +20,7 @@ export const STORY_STATUSES = ["STORY-TODO", "DRAFT", "NEEDS-REWRITE", "OWNER-OK
 export const OWNER_MARKS = new Set(["OWNER-OK", "NEEDS-REWRITE"]);
 export const ACTIONS = new Set(["ok", "redo", "edit", "clear"]);
 export const NOTE_SEP = " | ";
-const MAX_TEXT = 4000;
+export const MAX_TEXT = 4000;
 const MAX_BATCH = 2000;
 
 // ── pure: csv cells ─────────────────────────────────────────────────────────────
@@ -635,7 +635,7 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
 
-function readRegularFd(full, label) {
+export function readRegularFd(full, label) {
   let fd;
   try {
     fd = fs.openSync(full, fs.constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -661,7 +661,7 @@ function readRegularFd(full, label) {
   }
 }
 
-function assertSafeWorktreeFile(wt, rel) {
+export function assertSafeWorktreeFile(wt, rel) {
   const target = resolveWorktreeEntryNoFollow(wt, rel);
   if (!target) {
     if (typeof wt === "string" && isSafeTxRelPath(String(rel ?? "")) && !fs.lstatSync(wt, { throwIfNoEntry: false })) {
@@ -927,7 +927,7 @@ export function resolveInsideWorktree(wt, rel) {
   }
 }
 
-function getAtPath(obj, segs) {
+export function getAtPath(obj, segs) {
   let cur = obj;
   for (const seg of segs) {
     if (cur == null || typeof cur !== "object") return { ok: false };
@@ -1616,5 +1616,87 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       if (s) s.autoError = null;
       return out;
     }),
+    applyAtomic: (marks) => {
+      if (!Array.isArray(marks) || !marks.length) return Promise.reject(new MarkError("marks must be a non-empty array"));
+      if (marks.length > MAX_BATCH) return Promise.reject(new MarkError(`at most ${MAX_BATCH} marks per request`));
+      return locked(repo, async () => {
+        const s = session();
+        clearTimeout(s?.timer);
+        const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+        const ses = await ensureSession(repo, { ...o, now: now(), create: true });
+        const wt = ses.path;
+        const wtInfo = assertSafeRepo(wt, { expectedCommonDir: repoInfo.commonDirReal });
+        await assertSupportedRefFormat(wt);
+        assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, ses.branch);
+        await recoverStagedTx(wt, wtInfo.gitDirReal);
+
+        const headBefore = await git(wt, ["rev-parse", "HEAD"]);
+        const preStatus = await statusEntries(wt);
+        const outerSnap = snapshotWorktreeFiles(wt, preStatus, { extraFiles: [SHEET] });
+
+        try {
+          const text = readSheet(wt);
+          const res = applyMarks(text, marks, { baseText: null });
+          const failed = (res.results ?? []).filter((r) => !r.ok);
+          if (failed.length) {
+            throw new MarkError(`${failed[0]?.error || "Could not stage vault edit."} Nothing was recorded.`, 409);
+          }
+          if (res.changed) writeSheet(wt, res.text);
+
+          const preview = await previewIn(wt, ses.branch, toolOpts);
+          if (!preview.hasTool) {
+            throw new MarkError(`${preview.reason || "This project does not have tools/review_pack.py."} Nothing was recorded.`, 409);
+          }
+          const readyKeys = new Set(preview.changes.map((c) => `${c.file}\0${normDataPath(c.dataPath)}`));
+          const skippedByKey = new Map(preview.skipped.map((sk) => [`${sk.file}\0${normDataPath(sk.dataPath)}`, sk]));
+          const postRows = splitRecords(readSheet(wt));
+          const postByKey = new Map(
+            postRows.records.map((rec) => {
+              const r = toObj(postRows.header, rec.cells);
+              return [`${r.file}\0${normDataPath(r.data_path)}`, r];
+            }),
+          );
+          const notReady = [];
+          for (const m of marks) {
+            const k = `${m.target.file}\0${normDataPath(m.target.data_path)}`;
+            if (!readyKeys.has(k)) {
+              const sk = skippedByKey.get(k);
+              const postRow = postByKey.get(k);
+              if (sk) {
+                notReady.push(`${sk.id || m.target.file}: ${sk.reason}`);
+              } else if (postRow && csvUnsafe(postRow.status).trim() === "NEEDS-REWRITE") {
+                notReady.push(`${postRow.id || m.target.file}: row is still NEEDS-REWRITE (open contract note)`);
+              } else if (postRow && csvUnsafe(postRow.owner_rewrite).trim() === "" && stripStoryTodo(csvUnsafe(postRow.current_text)) === csvUnsafe(postRow.current_text)) {
+                notReady.push(`${postRow.id || m.target.file}: matches the current game text already`);
+              } else {
+                notReady.push(`${postRow?.id || m.target.file}: not ready to apply`);
+              }
+            }
+          }
+          if (notReady.length) {
+            throw new MarkError(`Could not apply to the game files (${notReady.join("; ")}). Nothing was recorded.`, 409);
+          }
+          if (!preview.changes.length) {
+            throw new MarkError("No changes were ready to apply to the game files. Nothing was recorded.", 409);
+          }
+
+          const applied = await applyIn(wt, ses.branch, preview.digest, toolOpts, repoInfo.commonDirReal);
+          const sAfter = session();
+          if (sAfter) sAfter.autoError = null;
+          return {
+            ...applied,
+            beforeHead: headBefore,
+            baseline: ses.baseline ?? null,
+            created: ses.created,
+          };
+        } catch (err) {
+          await rollbackWorktree(wt, headBefore, outerSnap.preUntracked, outerSnap.savedBuffers, {
+            preDeleted: outerSnap.preDeleted,
+            savedModes: outerSnap.savedModes,
+          });
+          throw err;
+        }
+      });
+    },
   };
 }

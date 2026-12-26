@@ -1076,3 +1076,316 @@ test("E6: every skip reason and early cap truncation mark pages could not be rea
   assert.ok(stTrunc.seen.some((s) => s.kind === "unreadable" && s.relPath === "Locations/Slipway.md" && s.reason === "file-cap"));
   assert.ok(fs.existsSync(path.join(home, "storybook", "harbor", "vault-cache", "Locations", "Slipway.md")));
 });
+
+test("vault Apply never leaves half-done writes on drift, missing tool, partial REFUSED, --yes failure, code row, open contract note, or oversized text", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@l" },
+  });
+  const payloadFor = (st, ids) => ({
+    ids,
+    expected: Object.fromEntries(ids.map((id) => {
+      const r = st.ready.find((x) => x.id === id);
+      assert.ok(r, `expected ${id} in ready`);
+      return [id, { beforeHash: r.beforeHash, afterHash: r.afterHash }];
+    })),
+  });
+
+  // 1. Missing tools/review_pack.py -> 409, no review branch created
+  {
+    const baseDir = path.join(tmp, "atom-notool-base");
+    const liveDir = path.join(tmp, "atom-notool-live");
+    const home = path.join(tmp, "atom-notool-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-notool-repo"));
+    fs.rmSync(path.join(work, "tools", "review_pack.py"));
+    git(work, "add", "-A");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "drop tool");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring ten coils."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /review_pack\.py/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+
+  // 2. Drifted data file -> 409, nothing committed/dirty, and retry after fixing succeeds
+  {
+    const baseDir = path.join(tmp, "atom-drift-base");
+    const liveDir = path.join(tmp, "atom-drift-live");
+    const home = path.join(tmp, "atom-drift-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-drift-repo"));
+    const qlPath = path.join(work, "data", "questlines.json");
+    const origQl = fs.readFileSync(qlPath, "utf8");
+    const driftedQl = JSON.parse(origQl);
+    driftedQl.questlines.bram.steps[0].story = "Unexpected external drift.";
+    fs.writeFileSync(qlPath, JSON.stringify(driftedQl, null, 2));
+    git(work, "add", "data/questlines.json");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "drift json");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh vault wording."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+
+    // Fix the drift and retry: must succeed cleanly
+    fs.writeFileSync(qlPath, origQl);
+    git(work, "add", "data/questlines.json");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "restore json");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+    const applied = await applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o);
+    assert.equal(applied.ok, true);
+    const revQl = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+    assert.equal(revQl.questlines.bram.steps[0].story, "Fresh vault wording.");
+  }
+
+  // 3. Dry-run REFUSED on 1 of 2 selected edits -> 409, ZERO commits & clean sheet; retry with valid edit succeeds
+  {
+    const baseDir = path.join(tmp, "atom-refused-base");
+    const liveDir = path.join(tmp, "atom-refused-live");
+    const home = path.join(tmp, "atom-refused-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-refused-repo"));
+    const toolPath = path.join(work, "tools", "review_pack.py");
+    const origTool = fs.readFileSync(toolPath, "utf8");
+    const refusingTool = origTool.replace(
+      'print(f"UPDATE {fp} {r[\'id\']}")',
+      'if r["id"] == "traders.bram.lines.wary":\n                print(f"  REFUSED {fp} {r[\'data_path\']}: locked by test")\n                continue\n            print(f"UPDATE {fp} {r[\'id\']}")',
+    );
+    fs.writeFileSync(toolPath, refusingTool);
+    git(work, "add", "tools/review_pack.py");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "refuse wary");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Valid quest edit.")
+        .replace("'Saw you hauling lamp oil for the clerk.'", "Refused reaction edit."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    assert.deepEqual(st.ready.map((r) => r.id).sort(), ["bram.wary", "bram_1"]);
+
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1", "bram.wary"]), o),
+      (err) => err.status === 409 && /locked by test/.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "", "worktree must be clean after REFUSED rollback");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim(), "no commit should be created");
+    assert.ok(!fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8").includes("Valid quest edit."));
+
+    // Retry with only the valid edit succeeds
+    const applied = await applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.appliedCount, 1);
+    const revQl = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+    assert.equal(revQl.questlines.bram.steps[0].story, "Valid quest edit.");
+  }
+
+  // 4. --apply --yes fails after modifying a data file -> rolled back byte-for-byte, clean sheet, no commit
+  {
+    const baseDir = path.join(tmp, "atom-yesfail-base");
+    const liveDir = path.join(tmp, "atom-yesfail-live");
+    const home = path.join(tmp, "atom-yesfail-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-yesfail-repo"));
+    const toolPath = path.join(work, "tools", "review_pack.py");
+    const origTool = fs.readFileSync(toolPath, "utf8");
+    fs.writeFileSync(toolPath, origTool.replace('if not dry and applied:\n        write_rows(fieldnames, rows)', 'if not dry:\n        sys.stderr.write("boom mid-apply\\n")\n        sys.exit(2)'));
+    git(work, "add", "tools/review_pack.py");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fail on --yes");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit that fails mid-apply."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    const origCsv = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8");
+    const origQl = fs.readFileSync(path.join(work, "data/questlines.json"), "utf8");
+
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /boom mid-apply/.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "", "worktree must be clean after --yes failure");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim(), "no commit should be created");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv);
+    assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), origQl);
+  }
+
+  // 5. Row with source !== "data" (code file) -> 409, no branch created
+  {
+    const baseDir = path.join(tmp, "atom-code-base");
+    const liveDir = path.join(tmp, "atom-code-live");
+    const home = path.join(tmp, "atom-code-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-code-repo"));
+    const csvPath = path.join(work, "docs/review/text_review.csv");
+    fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace(",data,data/questlines.json,", ",gd,data/questlines.json,"));
+    git(work, "add", "docs/review/text_review.csv");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mark code row");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit on code row."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /code file/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+
+  // 6. Row with NEEDS-REWRITE + open contract note -> 409, nothing recorded, clean sheet
+  {
+    const baseDir = path.join(tmp, "atom-contract-base");
+    const liveDir = path.join(tmp, "atom-contract-live");
+    const home = path.join(tmp, "atom-contract-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-contract-repo"));
+    const csvPath = path.join(work, "docs/review/text_review.csv");
+    fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace(",DRAFT,Bram,,", ",NEEDS-REWRITE,Bram,contract:c1: hold,"));
+    git(work, "add", "docs/review/text_review.csv");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "open contract note");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit with open contract note."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    const origCsv = fs.readFileSync(csvPath, "utf8");
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /NEEDS-REWRITE/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim());
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv);
+  }
+
+  // 7. Oversized text (> 4000 chars) -> 400, never silently truncated
+  {
+    const baseDir = path.join(tmp, "atom-big-base");
+    const liveDir = path.join(tmp, "atom-big-live");
+    const home = path.join(tmp, "atom-big-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-big-repo"));
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "x".repeat(4005)),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 400 && /too long/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+});
+
+test("two pages at once with CRLF and curly quotes commit cleanly in one apply commit, reject repeat, and undo cleanly", async () => {
+  const baseDir = path.join(tmp, "multi-crlf-base");
+  const liveDir = path.join(tmp, "multi-crlf-live");
+  const home = path.join(tmp, "multi-crlf-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "multi-crlf-repo"));
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Locations/Slipway.md"] = FIXTURE_FILES["Locations/Slipway.md"]
+    .replace("A timber barge drifted onto the slipway. The crew secured the hatch.", "The barge\u2019s hull rests beside \u201cnew\u201d pilings.")
+    .replace(/\n/g, "\r\n");
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring ten coils before the tide turns.")
+    .replace("'Saw you hauling lamp oil for the clerk.'", "She set the brass lantern by the gate.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+  const st = await getVaultStatus("harbor", o);
+  assert.deepEqual(st.ready.map((r) => r.id).sort(), ["bram.wary", "bram_1", "locations.json:slipway.text"]);
+  assert.equal(st.seen.length, 0);
+
+  const payload = {
+    ids: st.ready.map((r) => r.id),
+    expected: Object.fromEntries(st.ready.map((r) => [r.id, { beforeHash: r.beforeHash, afterHash: r.afterHash }])),
+  };
+  const applied = await applyVaultChanges("harbor", payload, o);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.appliedCount, 3);
+  assert.equal(applied.beforeHead, git(work, "rev-parse", "main").trim(), "single apply commit sits directly on base");
+
+  const loc = JSON.parse(git(work, "show", `${applied.branch}:data/locations.json`));
+  assert.equal(loc[0].long_haul.text, "The barge\u2019s hull rests beside \u201cnew\u201d pilings.");
+  assert.ok(!loc[0].long_haul.text.includes("\r"));
+
+  // Repeat Apply rejected cleanly
+  await assert.rejects(
+    () => applyVaultChanges("harbor", payload, o),
+    (err) => err.status === 409 && err.code === "vault_mismatch",
+  );
+
+  // Undo restores all three files cleanly
+  const undone = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp] });
+  assert.equal(undone.ok, true);
+  const locAfter = JSON.parse(git(work, "show", `${applied.branch}:data/locations.json`));
+  assert.match(locAfter[0].long_haul.text, /A timber barge drifted/);
+  const qlAfter = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+  assert.match(qlAfter.questlines.bram.steps[0].story, /thirty coils/);
+  const relAfter = JSON.parse(git(work, "show", `${applied.branch}:data/trader_relations.json`));
+  assert.match(relAfter.traders.bram.lines.wary, /hauling lamp oil/);
+});

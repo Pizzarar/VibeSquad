@@ -7,19 +7,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { dataHome, defaultBranch, resolveRef, readFile as gitReadFile, runGit } from "./git-read.mjs";
 import {
+  MAX_TEXT,
   MarkError,
   SHEET,
   assertNoGitRedirections,
   assertSafeRepo,
+  assertSafeWorktreeFile,
   assertSupportedRefFormat,
   buildStagedTx,
   clearStagedTx,
   csvUnsafe,
   ensureSession,
+  getAtPath,
   git,
+  hasReviewTool,
   locked,
   marksFor,
   pendingRows,
+  readRegularFd,
   resolveInsideWorktree,
   rollbackWorktree,
   snapshotWorktreeFiles,
@@ -1114,27 +1119,87 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     throw new MarkError("Nothing selected to apply.", 400);
   }
 
-  // Record beforeHead on the review branch (or base sha if the branch does not exist yet — ensureSession creates it).
+  // Preflight every selected row BEFORE creating a review worktree or writing text_review.csv,
+  // so deterministic refusals leave the review branch untouched and say plainly what stopped Apply.
   const preSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
-  let beforeHead = null;
-  if (preSes.path) {
-    beforeHead = await git(preSes.path, ["rev-parse", "HEAD"]);
-  } else if (sheetInfo.sha) {
-    beforeHead = sheetInfo.sha;
+  const toolCheckDir = preSes.path || repoPath;
+  if (!hasReviewTool(toolCheckDir)) {
+    throw new MarkError("This project does not have tools/review_pack.py. Nothing was recorded.", 409);
   }
 
+  const jsonCache = new Map();
   const marksToWrite = [];
   for (const item of toApply) {
+    if (item.text.length > MAX_TEXT) {
+      throw new MarkError(`"${item.label}" is too long to apply (${item.text.length} characters; max ${MAX_TEXT}). Nothing was recorded.`, 400);
+    }
     const row = sheetInfo.rowsById.get(item.targetId);
-    if (!row) throw new MarkError(`Could not find game row for "${item.label}".`, 409);
+    if (!row) throw new MarkError(`Could not find game row for "${item.label}". Nothing was recorded.`, 409);
+    if (row.source !== "data") {
+      throw new MarkError(`Could not apply "${item.label}" because it lives in a code file, not JSON data. Nothing was recorded.`, 409);
+    }
+    let segs;
+    try {
+      segs = JSON.parse(row.data_path);
+      if (!Array.isArray(segs)) throw new Error("not array");
+    } catch {
+      throw new MarkError(`Could not apply "${item.label}" because its data path is invalid. Nothing was recorded.`, 409);
+    }
+    let parsedJson = jsonCache.get(row.file);
+    if (!parsedJson) {
+      if (preSes.path) {
+        let safe;
+        try {
+          safe = assertSafeWorktreeFile(preSes.path, row.file);
+        } catch (err) {
+          if (err instanceof MarkError) parsedJson = { ok: false, reason: "target file is a symlink or escapes the review worktree" };
+          else throw err;
+        }
+        if (!parsedJson) {
+          if (!safe?.st) parsedJson = { ok: false, reason: "target file not found in the review worktree" };
+          else {
+            try {
+              parsedJson = { ok: true, value: JSON.parse(readRegularFd(safe.full, row.file).buf.toString("utf8")) };
+            } catch (err) {
+              if (err instanceof MarkError) parsedJson = { ok: false, reason: "target file is a symlink or escapes the review worktree" };
+              else parsedJson = { ok: false, reason: "target file is not valid JSON" };
+            }
+          }
+        }
+      } else if (sheetInfo.sha) {
+        const rawJson = await gitReadFile(repoPath, sheetInfo.sha, row.file);
+        if (rawJson == null) parsedJson = { ok: false, reason: "target file not found in the game repo" };
+        else {
+          try {
+            parsedJson = { ok: true, value: JSON.parse(rawJson) };
+          } catch {
+            parsedJson = { ok: false, reason: "target file is not valid JSON" };
+          }
+        }
+      } else {
+        parsedJson = { ok: false, reason: "game revision could not be read" };
+      }
+      jsonCache.set(row.file, parsedJson);
+    }
+    if (!parsedJson.ok) {
+      throw new MarkError(`Could not apply "${item.label}" (${parsedJson.reason}). Nothing was recorded.`, 409);
+    }
+    const found = getAtPath(parsedJson.value, segs);
+    if (!found.ok) {
+      throw new MarkError(`Could not apply "${item.label}" because its path was not found in ${row.file}. Nothing was recorded.`, 409);
+    }
+    const sheetText = csvUnsafe(row.current_text);
+    if (found.value !== sheetText) {
+      throw new MarkError(`Could not apply "${item.label}" because ${row.file} changed since the review sheet was exported. Nothing was recorded.`, 409);
+    }
     marksToWrite.push({
       target: {
         file: row.file,
         data_path: row.data_path,
         where_seen: row.where_seen ?? "",
         line: row.line ?? "",
-        seen: csvUnsafe(row.current_text),
+        seen: sheetText,
       },
       action: "edit",
       text: item.text,
@@ -1142,24 +1207,8 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
   }
 
   const api = marksFor(repoPath, { allowedGitRoots, now: () => now, autoCommitMs: 0, ...marksOpts });
-  const setRes = await api.set(marksToWrite);
-  if (setRes.baseline?.committed) {
-    // A fresh session committed a baseline review_pack --write before our marks; undo back to that baseline so we only revert our edits.
-    beforeHead = setRes.baseline.committed;
-  }
-  const failed = (setRes.results ?? []).filter((r) => !r.ok);
-  if (failed.length) {
-    throw new MarkError(failed[0]?.error || "Could not stage vault edit.", 409);
-  }
-  await api.commit();
-  const preview = await api.previewApply();
-  if (!preview.hasTool) {
-    throw new MarkError(preview.reason || "This project does not have tools/review_pack.py.", 409);
-  }
-  if (!preview.changes.length) {
-    throw new MarkError("No changes were ready to apply to the game files.", 409);
-  }
-  const applied = await api.apply(preview.digest);
+  const applied = await api.applyAtomic(marksToWrite);
+  const beforeHead = applied.beforeHead;
 
   const postSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
   const afterHead = applied.committed ?? (postSes.path ? await git(postSes.path, ["rev-parse", "HEAD"]) : null);
@@ -1169,7 +1218,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     branch: applied.branch,
     beforeHead: (typeof beforeHead === "string" && /^[0-9a-f]{7,40}$/i.test(beforeHead))
       ? beforeHead
-      : (afterHead && postSes.path ? await git(postSes.path, ["rev-parse", `${afterHead}~2`]).catch(() => null) : null),
+      : (afterHead && postSes.path ? await git(postSes.path, ["rev-parse", `${afterHead}~1`]).catch(() => null) : null),
     afterHead,
     committed: applied.committed,
     appliedCount: applied.appliedCount,
