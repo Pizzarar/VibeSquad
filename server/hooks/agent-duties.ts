@@ -6266,7 +6266,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (deadSnap?.labels?.[RESPAWNED_AS_LABEL] !== existingId || deadSnap?.labels?.[AUTO_ARCHIVED_LABEL] === "1") {
               await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: existingId, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
             }
-            if (deadSnap && !deadSnap.archivedAt) {
+            if (deadSnap && !deadSnap.archivedAt && !isWorkerBusy(deadSnap)) {
               await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
             }
             setPendingContextResume(deadId, null);
@@ -6307,6 +6307,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             continue;
           }
           if (deadSnap && !deadSnap.archivedAt) {
+            if (isWorkerBusy(deadSnap)) {
+              setPendingContextResume(deadId, null);
+              if (key !== deadId) setPendingContextResume(key, null);
+              logContextResumeMetric(entry.where, `result=skipped reason=worker-busy(${deadSnap.status}) agent=${deadId}`);
+              continue;
+            }
             let archived = false;
             try {
               await paseo.agents.ref(deadId).archive();

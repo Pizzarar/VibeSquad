@@ -1451,3 +1451,54 @@ test("2067-23: M1 — stale/malformed entries run fallbackAfterArchive (never tw
     hostD.dispose();
   }
 });
+
+test("2067-24: L1 — startup recovery must not archive an old worker that is busy", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const mkEntry = (deadId) => ({
+    deadId,
+    turnId: `t-${deadId}`,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    title: `Worker-${deadId}`,
+    cwd: LINKED_WT,
+    worktreePath: LINKED_WT,
+    profileName: "Implement",
+    fromProvider: "claude",
+    fromModel: "claude-opus-5-5",
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Implement", "vs.parent": "rn-lead" },
+    depth: 0,
+    nextStep: "finish",
+    rawLast: HANDOFF_NOTE,
+    originalPrompt: ORIG_PROMPT,
+    createdAt: Date.now(),
+  });
+
+  // (a) No successor yet, worker is running: must NOT archive or spawn.
+  const wRun = makeWorker("rn-l1-run", { status: "running" });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-l1-run": mkEntry("rn-l1-run") }));
+  const backend1 = makeFakeBackend({ agents: [lead, wRun] });
+  const host1 = await createRunnerHookHost(backend1, { startWatcher: false });
+  try {
+    await host1.dispose.recoverPendingContextResumes();
+    assert.equal(backend1.archived.length, 0, "recovery must not archive a running worker");
+    assert.equal(backend1.created.length, 0, "recovery must not spawn a successor for a running worker");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-l1-run"], undefined, "pending mark cleared");
+  } finally {
+    host1.dispose();
+  }
+
+  // (b) Successor already exists, old worker is busy: must NOT archive while busy.
+  const wBusySucc = makeWorker("rn-l1-busy-succ", { status: "queued" });
+  const succ = makeWorker("rn-l1-s1", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-l1-busy-succ" } });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-l1-busy-succ": mkEntry("rn-l1-busy-succ") }));
+  const backend2 = makeFakeBackend({ agents: [lead, wBusySucc, succ] });
+  const host2 = await createRunnerHookHost(backend2, { startWatcher: false });
+  try {
+    await host2.dispose.recoverPendingContextResumes();
+    assert.equal(backend2.archived.length, 0, "recovery must not archive a busy worker even if successor exists");
+    assert.equal(backend2.created.length, 0);
+  } finally {
+    host2.dispose();
+  }
+});
