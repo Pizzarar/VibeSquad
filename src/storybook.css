@@ -29,6 +29,7 @@
 .sb-refresh-icon { display: none; }
 @keyframes sb-spin { to { transform: rotate(360deg); } }
 .sb-checked-row { display: none; }
+.sb-ref-row { display: none; }
 .sb-sep { color: var(--sb-text2); font-weight: 500; }
 .sb-proj { color: var(--sb-text2); font-weight: 500; }
 .sb-eye { font-size: 22px; color: var(--sb-accent-text); display: inline-block; animation: sb-drift 7s ease-in-out infinite alternate; }
@@ -62,10 +63,26 @@ html[data-theme="light"] .sb-freshness-stale {
 }
 .sb-freshness-review {
   border-color: var(--sb-accent);
-  color: var(--sb-accent-text);
+  color: var(--sb-text);
+}
+.sb-readonly-tag {
+  display: inline-flex; align-items: center; padding: 4px 8px; border-radius: 6px;
+  font-size: 12px; font-weight: 700; white-space: nowrap; flex: 0 0 auto;
+  border: 1px solid var(--sb-accent); color: var(--sb-text);
+  background: color-mix(in srgb, var(--sb-accent) 16%, var(--sb-panel2));
+}
+html[data-theme="light"] .sb-freshness-review {
+  color: #0b5d66;
+  border-color: #0e7480;
+  background: #e6f6f8;
+}
+html[data-theme="light"] .sb-readonly-tag {
+  color: #0b5d66;
+  border-color: #0e7480;
+  background: #e6f6f8;
 }
 .sb-ref-select {
-  min-height: 32px; max-width: 240px; padding: 2px 8px; font: inherit; font-size: 12px; font-weight: 600;
+  min-height: 32px; max-width: 260px; padding: 2px 8px; font: inherit; font-size: 12px; font-weight: 600;
   border-radius: 6px; background: var(--sb-panel2); color: var(--sb-text); border: 1px solid var(--sb-line); cursor: pointer;
 }
 .sb-ref-select:hover { border-color: var(--sb-accent); }
@@ -150,7 +167,21 @@ html[data-theme="light"] .sb-freshness-stale {
   .sb-word, .sb-sep { display: none; } /* UX R22 m2 / R23 m2: the pill already says Storybook; no orphan '·' before the name */
   .sb-title h2 { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } /* ellipsize before the Code/Storybook pill clips */
   .sb-head-right { order: 3; flex: 0 0 auto; width: auto; flex-wrap: nowrap; margin-left: 0; gap: 6px; }
-  .sb-head-right > .sb-sha, .sb-head-right > .sb-checked, .sb-head-right > .sb-freshness, .sb-head-right > .sb-ref-select { display: none; } /* sha/freshness stay desktop-only; the checked note shows as .sb-checked-row under the head */
+  .sb-head-right > .sb-sha, .sb-head-right > .sb-checked, .sb-head-right > .sb-freshness, .sb-head-right > .sb-ref-select, .sb-head-right > .sb-readonly-tag { display: none; } /* sha/freshness/ref move into .sb-ref-row under the head on phone */
+  .sb-ref-row {
+    display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap;
+    margin: 6px 10px 0; min-width: 0; max-width: calc(100% - 20px);
+  }
+  .sb-ref-row .sb-ref-select {
+    flex: 1 1 150px; min-width: 0; max-width: 100%; min-height: 44px; padding: 0 10px; font-size: 13px;
+  }
+  .sb-ref-row .sb-freshness {
+    flex: 0 1 auto; min-height: 32px; padding: 4px 10px; font-size: 12px; max-width: 100%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sb-ref-row .sb-readonly-tag {
+    flex: 0 0 auto; min-height: 28px; padding: 2px 8px; font-size: 12px; max-width: 100%;
+  }
   .sb-head-right .sb-needs { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 10px; display: inline-flex; align-items: center; justify-content: center; }
   .sb-needs-n { font-weight: 700; }
   .sb-needs-txt { display: none; }
@@ -611,7 +642,7 @@ html[data-skin="final-mock"] .sb-mock-subbar-right {
   align-items: center;
   gap: 2px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 /* A toolbar that does not fit wraps to a second line instead of sliding under the station buttons. */
@@ -622,14 +653,34 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar:has(.s
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
   height: auto;
   min-height: 33px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
-  flex-wrap: wrap;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right {
+  flex: 1 1 0;
+  justify-content: flex-end;
   max-width: 100%;
   margin-left: auto;
+  overflow: hidden;
+}
+@media (max-width: 1450px) {
+  html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+  }
+  html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
 }
 
 html[data-skin="final-mock"] .sb-mock-subbar .mock-t:disabled {
@@ -669,6 +720,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .sb-mo
 }
 
 html[data-skin="final-mock"] .sb-mock-summary {
+  flex: 0 1 auto;
+  min-width: 0;
   padding-right: 6px;
   color: var(--muted);
   font-size: 13px;
@@ -678,8 +731,10 @@ html[data-skin="final-mock"] .sb-mock-summary {
 }
 
 html[data-skin="final-mock"] .sb-mock-ref-select {
+  flex: 0 1 auto;
+  min-width: 112px;
   min-height: 26px;
-  max-width: 200px;
+  max-width: 215px;
   margin-right: 4px;
   padding: 1px 6px;
   border-radius: 0;
@@ -689,7 +744,26 @@ html[data-skin="final-mock"] .sb-mock-ref-select {
   border: 1px solid var(--line);
 }
 
+html[data-skin="final-mock"] .sb-mock-readonly-tag {
+  flex: 0 0 auto;
+  margin-right: 4px;
+  padding: 2px 6px;
+  border-radius: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--cyan, #4fd6cf);
+  border: 1px solid var(--cyan, #4fd6cf);
+  background: color-mix(in srgb, var(--cyan, #4fd6cf) 14%, var(--panel, #21163d));
+}
+
+html[data-skin="final-mock"][data-theme="light"] .sb-mock-readonly-tag {
+  color: #116268;
+  border-color: #116268;
+  background: #e6f6f8;
+}
+
 html[data-skin="final-mock"] .sb-mock-freshness {
+  flex: 0 0 auto;
   margin-right: 6px;
   padding: 2px 6px;
   border-radius: 0;
@@ -712,8 +786,15 @@ html[data-skin="final-mock"][data-theme="light"] .sb-mock-freshness.sb-freshness
 }
 
 html[data-skin="final-mock"] .sb-mock-freshness.sb-freshness-review {
-  color: var(--sb-accent-text);
-  border-color: var(--sb-accent);
+  color: var(--cyan, #4fd6cf);
+  border-color: var(--cyan, #4fd6cf);
+  background: color-mix(in srgb, var(--cyan, #4fd6cf) 12%, var(--panel, #21163d));
+}
+
+html[data-skin="final-mock"][data-theme="light"] .sb-mock-freshness.sb-freshness-review {
+  color: #116268;
+  border-color: #116268;
+  background: #e6f6f8;
 }
 
 html[data-skin="final-mock"] .sb-mock-needs {

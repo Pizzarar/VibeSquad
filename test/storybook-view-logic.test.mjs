@@ -873,7 +873,7 @@ describe("V2 Home + findings split", () => {
     assert.equal(stale.badgeText, "Stale · 3d ago");
     assert.match(stale.ariaLabel, /stale/);
 
-    // Fresh commit but never fetched -> unfetched warning
+    // Fresh commit but never fetched -> unfetched warning ("not updated yet")
     const unfetched = L.describeFreshness({
       ref: "origin/main",
       sha: "abcdef1234567890",
@@ -883,7 +883,24 @@ describe("V2 Home + findings split", () => {
     }, now);
     assert.equal(unfetched.stale, false);
     assert.equal(unfetched.unfetched, true);
-    assert.equal(unfetched.badgeText, "2h ago · not fetched");
+    assert.equal(unfetched.fetchedLabel, "not updated yet");
+    assert.equal(unfetched.warning, "Not updated yet");
+    assert.equal(unfetched.badgeText, "2h old · not updated yet");
+    assert.match(unfetched.ariaLabel, /not updated yet/);
+    assert.match(unfetched.tooltip, /not updated yet/);
+
+    // Stale + never fetched -> concise warning with "not updated yet"
+    const staleUnfetched = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-23T12:00:00Z",
+      fetchedAt: null,
+    }, now);
+    assert.equal(staleUnfetched.stale, true);
+    assert.equal(staleUnfetched.unfetched, true);
+    assert.equal(staleUnfetched.warning, "Stale (3d ago) · not updated yet");
+    assert.equal(staleUnfetched.badgeText, "3d old · not updated yet");
 
     // Missing commitDate must NOT fall back to generatedAt ("just now")
     const missingDate = L.describeFreshness({
@@ -909,6 +926,7 @@ describe("V2 Home + findings split", () => {
     assert.equal(reviewFresh.unfetched, false);
     assert.equal(reviewFresh.stale, false);
     assert.equal(reviewFresh.badgeText, "1h ago");
+    assert.match(reviewFresh.ariaLabel, /read-only review copy/);
 
     const reviewStale = L.describeFreshness({
       ref: "storybook/review-2026-12-20",
@@ -921,11 +939,29 @@ describe("V2 Home + findings split", () => {
     assert.equal(reviewStale.unfetched, false);
     assert.equal(reviewStale.badgeText, "Stale · 6d ago");
 
-    // refDisplayLabel & snapshotUrl
-    assert.equal(L.refDisplayLabel("origin/main", "origin/main"), "origin/main");
+    // refDisplayLabel & snapshotUrl (plain-word "Game (<branch>)" instead of raw origin/main)
+    assert.equal(L.refDisplayLabel("origin/main", "origin/main"), "Game (main)");
+    assert.equal(L.refDisplayLabel("origin/develop", "origin/main"), "Game (develop)");
+    assert.equal(L.refDisplayLabel("main", "main"), "Game (main)");
     assert.equal(L.refDisplayLabel("storybook/review-2026-12-26", "origin/main"), "Review (2026-12-26)");
     assert.equal(L.snapshotUrl("efi", null, "origin/main"), "/api/storybook/efi");
     assert.equal(L.snapshotUrl("efi", "origin/main", "origin/main"), "/api/storybook/efi");
     assert.equal(L.snapshotUrl("efi", "storybook/review-2026-12-26", "origin/main"), "/api/storybook/efi?ref=storybook%2Freview-2026-12-26");
+  });
+
+  test("sb-freshness-ref UX fixes: phone row, persistent ref select while loading, read-only tag, select title", () => {
+    const view = readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../src/storybook.css", import.meta.url), "utf8");
+    assert.ok(view.includes("lastKnownAvailableRefs"), "caches availableRefs across loading transitions");
+    assert.ok(view.includes('data-testid="sb-ref-row"'), "renders phone ref/freshness row under header");
+    assert.ok(view.includes('data-testid="sb-ref-select-mobile"'), "phone ref select present");
+    assert.ok(view.includes('data-testid="sb-readonly-tag"'), "renders visible read-only review copy tag");
+    assert.ok(view.includes("Read-only review copy"), "read-only review copy wording present");
+    assert.ok(view.includes("title={refSelectTitle}"), "select uses dynamic full-ref title");
+    assert.ok(view.includes("title={r}"), "each option carries full ref in title");
+    assert.ok(view.includes('data-testid="sb-loading"'), "loading state renders ref-specific message");
+    assert.ok(!view.includes("Back to {defaultRef ?? \"default branch\"}"), "uses plain-word game branch fallback");
+    assert.match(css, /\.sb-ref-row\s*\{[^}]*display:\s*none/s, "desktop hides phone ref row");
+    assert.match(css, /@media\s*\(max-width:\s*600px\)[\s\S]*?\.sb-ref-row\s*\{[^}]*display:\s*flex/s, "phone shows ref row");
   });
 });

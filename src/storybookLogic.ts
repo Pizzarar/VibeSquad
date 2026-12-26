@@ -566,31 +566,32 @@ export function describeFreshness(
   const fetchedMs = Number.isFinite(rawFetch) ? rawFetch : null;
   const isReviewBranch = String(snap.ref ?? "").startsWith("storybook/review-");
   const ageLabel = commitMs !== null ? formatRelativeAge(snap.commitDate, now) : "age unknown";
-  const fetchedLabel = fetchedMs !== null ? formatRelativeAge(snap.fetchedAt, now) : "never fetched";
+  const fetchedLabel = fetchedMs !== null ? formatRelativeAge(snap.fetchedAt, now) : "not updated yet";
   const stale = commitMs !== null && now - commitMs > STALE_COMMIT_MS;
   const unfetched = !isReviewBranch && fetchedMs === null;
 
   let warning: string | null = null;
-  if (stale && unfetched) warning = `Stale (${ageLabel}) · not fetched`;
+  if (stale && unfetched) warning = `Stale (${ageLabel}) · not updated yet`;
   else if (stale) warning = `Stale (${ageLabel})`;
-  else if (unfetched) warning = "Not fetched yet";
+  else if (unfetched) warning = "Not updated yet";
 
+  const shortAge = ageLabel.endsWith(" ago") ? `${ageLabel.slice(0, -4)} old` : ageLabel;
   const badgeText = warning
-    ? (unfetched ? `${ageLabel} · not fetched` : `Stale · ${ageLabel}`)
+    ? (unfetched ? `${shortAge} · not updated yet` : `Stale · ${ageLabel}`)
     : ageLabel;
 
   const ariaParts = [`Commit ${ageLabel}`];
   if (stale) ariaParts.push("stale (older than 24 hours)");
-  if (unfetched) ariaParts.push("not fetched yet");
-  else if (fetchedMs !== null) ariaParts.push(`last fetched ${fetchedLabel}`);
-  if (isReviewBranch) ariaParts.push("local review branch");
+  if (unfetched) ariaParts.push("not updated yet");
+  else if (fetchedMs !== null) ariaParts.push(`last updated ${fetchedLabel}`);
+  if (isReviewBranch) ariaParts.push("read-only review copy");
 
   const tooltip = [
     `${snap.ref} @ ${snap.sha}`,
     `Commit: ${commitMs !== null ? `${etDateTime(commitMs)} (${ageLabel})` : "unknown"}`,
     isReviewBranch
-      ? "Source: local review branch"
-      : `Last fetch: ${fetchedMs !== null ? `${etDateTime(fetchedMs)} (${fetchedLabel})` : "never fetched"}`,
+      ? "Source: read-only local review branch"
+      : `Last updated: ${fetchedMs !== null ? `${etDateTime(fetchedMs)} (${fetchedLabel})` : "not updated yet"}`,
     `Snapshot read: ${etDateTime(snap.generatedAt) || snap.generatedAt}`,
   ].join("\n");
 
@@ -609,9 +610,12 @@ export function describeFreshness(
   };
 }
 
-/** Compact label for the ref selector option. */
+/** Compact plain-word label for the ref selector option. */
 export function refDisplayLabel(ref: string, defaultRef?: string | null): string {
-  if (ref === defaultRef || ref.startsWith("origin/")) return ref;
+  if (ref === defaultRef || ref.startsWith("origin/")) {
+    const branch = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+    return `Game (${branch})`;
+  }
   if (ref.startsWith("storybook/review-")) return `Review (${ref.slice("storybook/review-".length)})`;
   return ref;
 }
