@@ -875,6 +875,9 @@ const providerEntries = {
     family: "grok",
     capPool: GROK_SUB_POOL,
     turnCap: 2,
+    // Deliberately no contextFiles: Grok 2.0.21 loads AGENTS.md/CLAUDE.md only when the folder is trusted
+    // (untrusted scratch dir returned NONE; GROK_FOLDER_TRUST=0 returned the marker). VS launches `grok agent stdio`
+    // without --trust, so keeping contextFiles unset ensures projectRulesBlock injects rules instead of dropping them.
     // Unified Grok launches PATH bash with commands on fd 5, bypassing $SHELL.
     commandHook: "permission",
     process: {
