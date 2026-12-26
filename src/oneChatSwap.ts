@@ -136,7 +136,7 @@ export function startOneChatSwap({ view, lead, profileName, draft }: {
       const { id } = await runLeadSuccessor({
         plan, lead, profile, defaults: defaultSpawnConfigFor(profile.provider), draft, initialProfileName: profileName,
         title: plan.next.title,
-        labels: { ...plan.next.labels, ...automaticPickLabels(profile.name, profileName) },
+        labels: { ...plan.next.labels, ...automaticPickLabels(profile.name, profileName), "vs.swap-if-idle": "1" },
         prompt: plan.promptFor(packet.path), packet, spawnOnce,
         beforeSpawn: assertIdle, // the packet load took time: the lead may be running by now
         onSpawned(id) {

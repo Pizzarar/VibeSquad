@@ -12,6 +12,7 @@ import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { fileRiffHit, sanitizeBucket, sanitizeBuildId, versionCommit } from "./riff-hit.mjs";
 import { reopenCardHits } from "./preview-hits.mjs";
 import { listTryOptions, startTryBuild } from "./try-builds.mjs";
+import { TRY_FRAME_PREFIX, createTryFrameStore, isTryFrameAssetPath } from "./try-frame.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { linesFromEnd, tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -86,6 +87,8 @@ import { contentRevision, createWindowLimiter, defangPromptFences } from "./writ
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
+import { handleDarkroomEdit } from "./darkroom-edit.mjs";
+import { handleDarkroomUsage } from "./darkroom-usage.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -112,15 +115,13 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsGrantOverride, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
-import { revokeCardGrants } from "./review-override-grants.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
-import { handleChatGrantAsk } from "./chat-grant.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isIpListening, isLanDisabled, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, isServedCaCurrent, isTlsRefused, lanCertCoverage, meshnetCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
@@ -154,6 +155,7 @@ import {
   writeInboxCards,
   pickLiveAgent,
 } from "./inbox.mjs";
+import { handleInboxMove } from "./inbox-move.mjs";
 import {
   broadcastWebPush,
   buildVapidHeaders,
@@ -461,6 +463,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/inbox",
   "/__vibesquad/inbox/triage",
   "/__vibesquad/inbox/reply",
+  "/__vibesquad/inbox/move",
   "/__vibesquad/handoff",
   "/__vibesquad/lead-handoff",
   "/__vibesquad/lead-handoff/confirm",
@@ -473,7 +476,6 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   // idea-1395 B4: a verified agent asks for / polls / consumes / cancels its own `vs remote --gui` card. Never an answer:
   // only the owner's Decision Desk answer (decisions/answer, not in this list) approves it.
   /^\/__vibesquad\/remote-gui\/(request|poll|consume|cancel)$/,
-  "/__vibesquad/chat-grant/ask",
   // One Chat K2: coordinator/lead commitment ledger writes (handler enforces owner or lane lead/brainstorm/overlord).
   "/api/commitments",
   "/api/commitments/try",
@@ -705,6 +707,9 @@ function bindCallerId(caller, body, what) {
 const RETURN_PATH = "/__vibesquad/return";
 const SCHEDULER_PATH = "/__vibesquad/scheduler";
 const isSchedulerPath = path => path === SCHEDULER_PATH || String(path).startsWith(SCHEDULER_PATH + "/");
+// Explicit read-only scheduler endpoints verified agents may GET (idea-2978, idea-3170).
+const SCHEDULER_AGENT_READ_RE = /^\/__vibesquad\/scheduler\/(?:status|slots|work|work\/wrk_[a-z0-9]+_[a-f0-9]{6})$/;
+const isSchedulerAgentReadPath = path => SCHEDULER_AGENT_READ_RE.test(String(path ?? ""));
 
 export function isGatedRead(pathOrMethod, urlOrPath = "") {
   const path =
@@ -736,10 +741,10 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (String(path).startsWith("/__vibesquad/council/")) return true; // Conference B1: owner-only seat list + ask history (every council read route)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
   if (String(path).startsWith("/__vibesquad/remote-gui/")) return true; // idea-1395 B4: approval state is POST-only, never an open GET
-  if (String(path).startsWith("/__vibesquad/chat-grant/")) return true; // B1: Overlord-only ask registration
   if (isTerminalsPath(path)) return true; // live shells and script logs
   if (isGitPath(path)) return true; // diffs are file contents (writes are owner-gated as non-GET)
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
+  if (path === "/__vibesquad/darkroom/usage") return true; // Darkroom asset usage scan reads project references
   return false;
 }
 
@@ -1872,9 +1877,8 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
-      // idea-3172 Sol r2 M1: a close takes the card's Desk claim (the owner's Answer / Grant review override hold it while they
-      // run), so a close cannot land mid-issuance, and it revokes any live grant of the card: no live grant outlives its card.
-      // Taken after the last await before the append, so append + revoke run with no interleaving.
+      // A close takes the card's Desk claim (the owner's Answer holds it while running), so a close cannot race an
+      // in-flight Desk answer. Taken after the last await before the append, so append runs with no interleaving.
       const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
       if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
       let resEntry;
@@ -1895,11 +1899,9 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           alt: body.alt,
           kind: body.kind,
           action: body.action,
-          reviewOverrideAsk: body.reviewOverrideAsk,
           closes: close?.closed ? [close.id] : undefined,
           reviewOverrideAuthority,
         });
-        if (close?.closed) revokeCardGrants(close.id);
       } finally {
         releaseClose();
       }
@@ -2596,7 +2598,8 @@ async function handleTimelinePromises(req, res, caller, rootDir, opts) {
 }
 
 async function handleScheduler(req, res, path, caller, rootDir, opts) {
-  if (caller.kind !== "owner") return sendJson(res, 403, { error: "scheduler requires owner" });
+  const agentRead = caller.kind === "agent" && req.method === "GET" && isSchedulerAgentReadPath(path);
+  if (caller.kind !== "owner" && !agentRead) return sendJson(res, 403, { error: "scheduler requires owner" });
   const route = path.slice(SCHEDULER_PATH.length);
   const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
   const storage = { rootDir, homeDir: opts.homeDir };
@@ -4665,12 +4668,20 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
+  const tryFrame = opts.tryFrame ?? createTryFrameStore();
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
   // already has a verdict instead of `pending` seats.
   void warmGuestSeats(opts.councilCapOpts ?? {});
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
+    // Sandboxed try-frame assets carry no cookies and authenticate solely by their random per-build path token.
+    if (isTryFrameAssetPath(path)) return tryFrame.handleAssetRequest(req, res, path);
+    const isApi = path.startsWith("/__vibesquad/") || path.startsWith("/api/");
+    // Sandboxed builds (iframe or direct tab) have opaque origin "null" and must never call VibeSquad's API.
+    if (isApi && String(req.headers?.origin ?? "").trim().toLowerCase() === "null") {
+      return sendCrossSiteRefused(req, res);
+    }
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
     if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
@@ -4681,7 +4692,6 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/local-login") return handleLocalLogin(req, res);
     if (path === "/__vibesquad/local-login/nonce") return handleLocalLoginNonce(req, res);
     if (path === "/__vibesquad/local-proof") return handleLocalProof(req, res); // X1 L3: server proves the token before `vs pair` sends it
-    const isApi = path.startsWith("/__vibesquad/") || path.startsWith("/api/");
     // E6a: a bug-tester never reaches anything through a doubled slash, backslash, %-encoding or dot segment (e.g. //api/settings,
     // which is not an API path and would otherwise fall through to next()). Checked only for such paths, so plain static
     // requests pay nothing.
@@ -4726,6 +4736,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
+      if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
@@ -4775,6 +4786,19 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     if (path === "/__vibesquad/try-builds") {
       return handleTryBuilds(req, res, caller, rootDir, { homeDir: opts.homeDir, repoRoot: opts.repoRoot, tryPreview: opts.tryPreview });
+    }
+    if (path === TRY_FRAME_PREFIX) {
+      if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner-only" });
+      if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+      return readCleanBody(req).then(
+        body => {
+          const result = tryFrame.issueToken({ project: body.project, versionId: body.versionId, homeDir: opts.homeDir });
+          return sendJson(res, result.status, result.status === 200
+            ? { ok: true, url: result.url, expiresAt: result.expiresAt }
+            : { ok: false, error: result.error });
+        },
+        e => sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: "Invalid request" }),
+      );
     }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
@@ -4915,10 +4939,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
           error => sendCaughtError(req, res, error, "return digest", { rootDir }));
       }
       case "/__vibesquad/decisions":
-      case "/__vibesquad/decisions/answer":
-      case "/__vibesquad/decisions/grant-override": { // idea-3172: owner-only single-use Review round-cap override grant
+      case "/__vibesquad/decisions/answer": {
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
-        if (path === "/__vibesquad/decisions/grant-override") return handleDecisionsGrantOverride(req, res, dctx);
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
       }
       // Conference Ask2 B1 (tierA-security): the owner asks one guest model from the RiffBot. Owner-only like the Desk: gated reads +
@@ -4935,8 +4957,6 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/remote-gui/consume":
       case "/__vibesquad/remote-gui/cancel":
         return handleRemoteGui(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), appendLog: appendVsLogEntry });
-      case "/__vibesquad/chat-grant/ask":
-        return handleChatGrantAsk(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}) });
       case "/__vibesquad/brainstorm-restart":
         return handleBrainstormRestart(req, res, rootDir);
       case "/__vibesquad/lead-handoff":
@@ -4951,6 +4971,16 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleInboxSend(req, res, rootDir);
       case "/__vibesquad/inbox/reply":
         return handleInboxReply(req, res);
+      case "/__vibesquad/inbox/move":
+        return handleInboxMove(req, res, {
+          caller: callerOf(req),
+          readBody: readCleanBody,
+          sendJson,
+          sendServerFsError: (r, e, label) => sendServerFsError(r, e, label, INBOX_BUSY),
+          backend: opts.backend ?? sharedRunnerBackend(),
+          rootDir,
+          ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+        });
       case "/__vibesquad/inbox/attachment": // owner-only (non-GET gate above): raw image body, ?cardId=
         return handleInboxAttachment(req, res);
       case "/__vibesquad/push/vapid-public-key":
@@ -4984,9 +5014,14 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/prune":
         // cwd is a request field here, confined like the media reads before any filesystem mutation.
         return handleDarkroomMutation(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
+      case "/__vibesquad/darkroom/edit":
+      case "/__vibesquad/darkroom/slice":
+        return handleDarkroomEdit(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
+      case "/__vibesquad/darkroom/usage":
+        return handleDarkroomUsage(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/blueprint/graph":
         return handleBlueprintApi(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/list":

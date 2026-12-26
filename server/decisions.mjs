@@ -41,7 +41,6 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { GRANT_REF_PREFIX, markGrantDelivered, mintGrant, revokeCardGrants } from "./review-override-grants.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -100,7 +99,30 @@ const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toL
  * own record (from the runner, never entry text) is a lead or Buddy (current or former) of the item's Squad and lane. An
  * unknown agent (no record) closes nothing but its own asks.
  */
+const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
+const BUTTON_ONLY_CARD_TYPES = new Set(["owner-confirm"]);
+
+/**
+ * Hard security invariant (w2-chat-answer-names-card): button-only approval cards
+ * (kind === "action", waiver, sweep-apply, shared-main catch-up, remote-gui/remote-launch,
+ * proposal-authorize, pairing, owner-confirm) must never be treated as chat-answerable,
+ * annotated with `--closes`, or closed via chat / `vs log decision --closes`.
+ */
+export function isButtonOnlyDecision(item, rawEntry = null) {
+  if (!item || typeof item !== "object") return false;
+  if (item.buttonOnly === true) return true;
+  if (item.kind === "action" || Boolean(item.action)) return true;
+  if (typeof item.cardType === "string" && BUTTON_ONLY_CARD_TYPES.has(item.cardType.trim())) return true;
+  const refs = Array.isArray(rawEntry?.refs)
+    ? rawEntry.refs
+    : Array.isArray(item.refs)
+      ? item.refs
+      : [];
+  return refs.some((r) => typeof r === "string" && BUTTON_ONLY_REF_RE.test(r));
+}
+
 export function mayCloseItem(agentId, item, { byId, teams = [] } = {}) {
+  if (isButtonOnlyDecision(item)) return false;
   const who = String(agentId ?? "");
   if (!who) return false;
   if (who === String(item?.askerId ?? "")) return true;
@@ -206,6 +228,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
           continue;
         }
       }
+      const typed = typedMetaOf(e);
+      const buttonOnly = isButtonOnlyDecision({ kind: e.kind, action, ...typed }, e);
       const messagePrefix = `message:${e.agent}/`;
       const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
         typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
@@ -222,11 +246,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
-        // idea-3172: a tagged Review round-cap override ask shows the owner's "Grant review override" button. loggedAskerId
-        // is the agent that logged it (a handoff rewrites askerId below; a grant binds to the logged asker only).
-        ...(structured && e.reviewOverrideAsk === true ? { reviewOverrideAsk: true, loggedAskerId: String(e.agent ?? "") } : {}),
+        ...(buttonOnly ? { buttonOnly: true } : {}),
         structured,
-        ...typedMetaOf(e),
+        ...typed,
         rawText: text,
         ts: tsOf(e.ts),
       });
@@ -246,8 +268,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
-      if (closedByAgent(c, closers, closeCtx)) continue;
-      if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
+      if (!c.buttonOnly && closedByAgent(c, closers, closeCtx)) continue;
+      if (!c.buttonOnly && (laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       if (c.action && startedActions.has(c.id)) c.actionStarted = true;
       if (c.action && failedActions.has(c.id)) c.actionFailed = true;
       items.push(c);
@@ -399,6 +421,8 @@ function slimNeedsYouEntry(e) {
       return null;
     }
   }
+  const buttonOnlyRefs = Array.isArray(e.refs) ? e.refs.map(String).filter((r) => BUTTON_ONLY_REF_RE.test(r)) : [];
+  const cardType = typeof e.cardType === "string" && BUTTON_ONLY_CARD_TYPES.has(e.cardType.trim()) ? e.cardType.trim() : undefined;
   return {
     type: e.type,
     agent: String(e.agent ?? ""),
@@ -406,6 +430,8 @@ function slimNeedsYouEntry(e) {
     ts: e.ts,
     text: String(e.text ?? ""),
     ...(action ? { kind: "action", action } : {}),
+    ...(cardType ? { cardType } : {}),
+    ...(buttonOnlyRefs.length ? { refs: buttonOnlyRefs } : {}),
   };
 }
 
@@ -945,18 +971,107 @@ export async function resolveLogClose({ caller, type, closes, teamId, backend, t
   let item;
   if (want === CLOSES_LAST) {
     // Newest first: items come oldest first, so the last of the caller's own is its newest open needs-you.
-    item = items.filter((i) => i.askerId === caller.id && inSquad(i)).at(-1);
+    // Button-only approval cards are never closed by `vs log decision --closes`.
+    item = items.filter((i) => i.askerId === caller.id && inSquad(i) && !isButtonOnlyDecision(i)).at(-1);
     if (!item) return { closed: false, reason: "you have no open needs-you" };
   } else {
     item = items.find((i) => i.id === want);
     if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
     if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
+    if (isButtonOnlyDecision(item)) {
+      return { id: item.id, closed: false, reason: "button-only approval cards cannot be closed by decision log; the owner must act on the Decision Desk" };
+    }
   }
   if (item.askerId === caller.id) return { id: item.id, closed: true, as: "asker" };
   const rec = (agents ?? []).find((a) => a?.id === caller.id);
   const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
   if (role === "lead" || role === "brainstorm") return { id: item.id, closed: true, as: role === "lead" ? "lead" : "buddy" };
   return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, may close it` };
+}
+
+// ---- w2-chat-answer-names-card: annotate owner chat with open non-action needs-you cards ----
+export const CHAT_OPEN_CARDS_MAX = 5;
+export const CHAT_OPEN_CARD_ASK_MAX = 140;
+
+/**
+ * Pure: open chat-answerable (non-button-only) needs-you cards relevant to `target`, newest first.
+ * Matches cards asked by `target` itself, plus any non-button-only open card in `target`'s lane when
+ * `target` is a non-retired lead or Buddy of that Squad and lane.
+ */
+export function chatAnswerableDecisionsForAgent(items, target, { teams = [] } = {}) {
+  if (!target?.id || !Array.isArray(items) || items.length === 0) return [];
+  const identity = resolveAgentIdentity(target, { teams, cwd: target.cwd });
+  if (identity.isOrphan || !identity.teamId) return [];
+  const isLaneCoordinator = !identity.isRetired && (identity.effectiveRole === "lead" || identity.effectiveRole === "brainstorm");
+  return items
+    .filter((item) => {
+      if (!item || !DECISION_ID_RE.test(String(item.id ?? "")) || isButtonOnlyDecision(item)) return false;
+      if (!sameText(item.squad, identity.teamId)) return false;
+      if (item.askerId === target.id) return true;
+      return isLaneCoordinator && sameText(item.lane, identity.laneId);
+    })
+    .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+}
+
+const cleanChatCardAsk = (raw, max) => {
+  const s = defangPromptFences(String(raw ?? ""))
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069"`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s.length > max ? `${s.slice(0, Math.max(1, max - 1))}…` : s;
+};
+
+/**
+ * Pure: compact footer naming each open chat-answerable card and its exact `vs log decision "<why>" --closes <id>` command.
+ * Button-only cards are filtered out again here as defense in depth. Returns "" when no eligible cards exist.
+ */
+export function formatOpenDecisionChatAnnotation(items, { maxCards = CHAT_OPEN_CARDS_MAX, askMax = CHAT_OPEN_CARD_ASK_MAX } = {}) {
+  const eligible = (Array.isArray(items) ? items : []).filter((i) => i && DECISION_ID_RE.test(String(i.id ?? "")) && !isButtonOnlyDecision(i));
+  if (eligible.length === 0) return "";
+  const cap = Math.max(1, Number(maxCards) || CHAT_OPEN_CARDS_MAX);
+  const shown = eligible.slice(0, cap);
+  const header = shown.length === 1
+    ? "[Decision Desk — open needs-you card in this lane]"
+    : "[Decision Desk — open needs-you cards in this lane]";
+  const intro = shown.length === 1
+    ? "If the owner's message above answers this card, close it with:"
+    : "If the owner's message above answers any of these cards, close each answered card with:";
+  const lines = [header, intro];
+  for (const item of shown) {
+    const ask = cleanChatCardAsk(item.ask || item.rawText || "", askMax);
+    const label = ask ? `"${ask}" ` : "";
+    lines.push(`- ${item.id}: ${label}-> \`vs log decision "<why>" --closes ${item.id}\``);
+  }
+  const extra = eligible.length - shown.length;
+  if (extra > 0) lines.push(`(+${extra} older open card${extra === 1 ? "" : "s"} not listed)`);
+  return lines.join("\n");
+}
+
+/**
+ * Annotates an owner chat message with open non-action needs-you card IDs and `--closes <id>` commands
+ * for `target`'s lane/context. Never annotates slash commands, empty text, or button-only approval cards.
+ */
+export async function annotateOwnerChatForOpenDecisions({ text, target, agents, teams = [], homeDir = vsHome(), now = Date.now(), maxCards = CHAT_OPEN_CARDS_MAX } = {}) {
+  const raw = String(text ?? "");
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("/") || !target?.id || !Array.isArray(teams) || teams.length === 0) return raw;
+  const identity = resolveAgentIdentity(target, { teams, cwd: target.cwd });
+  if (identity.isOrphan || !identity.teamId) return raw;
+  const teamRec = teams.find((t) => sameText(t?.id, identity.teamId));
+  if (!teamRec) return raw;
+  const roster = Array.isArray(agents) && agents.length ? agents : [target];
+  const open = await collectOpenDecisions({
+    teams,
+    selectedTeams: [teamRec],
+    agents: roster,
+    homeDir,
+    now,
+    maxItems: Infinity,
+    closedIds: new Set(closedHere.keys()),
+  });
+  const matched = chatAnswerableDecisionsForAgent(open, target, { teams });
+  const annotation = formatOpenDecisionChatAnnotation(matched, { maxCards });
+  return annotation ? `${raw}\n\n${annotation}` : raw;
 }
 
 // ---- C1 (docs/PLAN_DESK_DD_CHOICES.md): the asker's message as context ----
@@ -1538,27 +1653,21 @@ function applyAssistCached(assistant, items) {
  * Closes and logs one source item after its bundle succeeded (or after a dismiss). Failed outcomes return untouched so every
  * item of a failed bundle stays open and unlogged.
  */
-async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = [], { grantDelivered = false } = {}) {
+async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = []) {
   if (!outcome || outcome.status === "failed") {
     return outcome ?? { status: "failed", error: "answer failed before delivery; see the server log" };
   }
   const deliveredTo = outcome.target ?? null;
   const via = outcome.via ?? null;
-  // idea-3172 Sol r3 M1: the one Desk close write. Every close (answer, dismiss, superseded ask) revokes the card's live grant,
-  // except the grant handler's own successful delivery (the grant is the answer). A grant left live after a failed delivery
-  // thus never outlives its card.
   closedHere.set(item.id, Date.now());
-  if (!grantDelivered) revokeCardGrants(item.id);
-  for (const id of alsoCloses) { closedHere.set(id, Date.now()); revokeCardGrants(id); }
+  for (const id of alsoCloses) closedHere.set(id, Date.now());
   notifyAnswered(item, ans);
   const summary = choiceLabel(item, ans);
   const text = deliveryLogSummary(item, ans, { deliveredTo, via });
   let logged = true;
-  let closeRef = "";
   try {
     // G1: superseded older asks of the same asker close with this entry (first ref stays the answered item).
-    const appended = appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
-    closeRef = String(appended?.entry?.id ?? appended?.entry?.ts ?? "");
+    appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
   } catch (e) {
     logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
@@ -1586,7 +1695,6 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
     status: outcome.status,
     ...(deliveredTo ? { target: deliveredTo, via } : {}),
     logged,
-    ...(grantDelivered && closeRef ? { closeRef } : {}),
     summary,
     summaryFull: choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity }),
   };
@@ -1839,123 +1947,4 @@ export async function handleDecisionsAnswer(req, res, ctx) {
   }
   const ok = results.every((r) => r.status === "delivered" || r.status === "dismissed");
   return sendJson(res, 200, { ok, results });
-}
-
-/**
- * idea-3172: why a card cannot take a Review override grant, or "" when it can. Allowlist: only a still-open logged needs-you
- * its agent asker tagged `reviewOverrideAsk`, not handed off since, whose asker the Desk showed (`shownAsker`) and is live.
- */
-export function grantRefusal(item, { shownAsker, agents = [] } = {}) {
-  if (!item) return "unknown or closed decision id";
-  if (item.source !== "log" || item.reviewOverrideAsk !== true || item.action) return "this card is not a Review override ask";
-  const logged = String(item.loggedAskerId ?? "");
-  if (!logged.startsWith("rn-")) return "the ask has no agent asker to bind the grant to";
-  if (String(item.askerId ?? "") !== logged) return `this ask was handed off from ${logged}; have the lane ask again`;
-  if (shownAsker !== logged) return `the card showed ${shownAsker || "no asker"}, but the ask was logged by ${logged}; reload the Desk`;
-  const a = agents.find((x) => x?.id === logged);
-  if (!a || !isLiveAgent(a) || isRetiredAgent(a)) return `the asker ${logged} is not live; have the lane ask again`;
-  return "";
-}
-
-/** The reply the asker receives with its grant. */
-export function grantReplyText(grant) {
-  const ref = `${GRANT_REF_PREFIX}${grant.id}`;
-  return `Review override granted by the owner (Grant review override button). Pass overrideAuthRef ${ref} (CLI --override-auth-ref ${ref}) on your next Review spawn before ${grant.expiresAt}. Single use, bound to you (${grant.caller}) in lane ${grant.lane}; Review round cap only, not a provider/model pin.`;
-}
-
-/**
- * idea-3172: POST /__vibesquad/decisions/grant-override { id, asker }. Owner-only (gated read + not in AGENT_WRITE_ALLOWLIST,
- * then this check). Claims the card first (an Answer POST, log close or second click for it is refused while this runs), then
- * re-reads it, mints the card's one grant (a retry reuses its live grant; a used or expired one is refused) and delivers it
- * only to the verified grantee (the logged, live asker) as the card's answer, which closes the card. Only this handler mints;
- * answers (lean/option/reply) never do.
- */
-export async function handleDecisionsGrantOverride(req, res, ctx) {
-  const { owner, sendJson, readBody, backend, rootDir, appendLog } = ctx;
-  if (!owner) return sendJson(res, 403, { ok: false, error: "forbidden: review override grants are owner-only" });
-  if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
-  if (!isJsonRequest(req)) return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
-  if (!postLimiter.take()) return sendJson(res, 429, { ok: false, error: `too many answer batches: ${DECISIONS_POSTS_PER_MIN} per minute` });
-  let id;
-  let shownAsker;
-  try {
-    const body = await readBody(req);
-    id = typeof body?.id === "string" ? body.id.trim() : "";
-    shownAsker = typeof body?.asker === "string" ? body.asker.trim().slice(0, 128) : "";
-  } catch (e) {
-    return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: "body must be JSON" });
-  }
-  if (!DECISION_ID_RE.test(id)) return sendJson(res, 400, { ok: false, error: "id must be a Decision Desk id" });
-  const now = ctx.now?.() ?? Date.now();
-  pruneClosed(now);
-  // Sol r1 M1: claim the card (synchronously, before any await) so an Answer POST for it is rejected while this runs, and
-  // read the card only after the claim, so an answer, close or handoff that landed first shows up and nothing is minted.
-  if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
-  const release = claimDecision(id);
-  if (!release) return sendJson(res, 409, { ok: false, error: "an answer for this card is being sent; no grant was issued" });
-  try {
-    const teams = loadTeamsRegistry(rootDir);
-    const readCard = async () => {
-      const agents = await backend.listAgents();
-      const items = await collectOpenDecisions({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
-      return { agents, item: items.find((i) => i.id === id) };
-    };
-    let item;
-    let agents;
-    for (const pass of ["check", "recheck"]) {
-      try {
-        ({ agents, item } = await readCard());
-      } catch (e) {
-        console.warn(`[vibesquad] decisions grant: could not read agents / logs: ${e?.message ?? e}`);
-        if (pass === "recheck") revokeCardGrants(id);
-        return sendJson(res, 503, { ok: false, error: "could not read the agent list or the logs; nothing was granted", retryable: true });
-      }
-      if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
-      const refusal = grantRefusal(item, { shownAsker, agents });
-      if (refusal) {
-        // Sol r2 M2: a handoff (or exit) that retired the asker after the first read: revoke any live grant of the card (a
-        // resend) and mint nothing; the card stays open for the lane's successor to re-ask.
-        if (pass === "recheck") revokeCardGrants(id);
-        return sendJson(res, 409, { ok: false, error: `${refusal}; no grant was issued` });
-      }
-      // Sol r2 M2: the second read is the last await before mint + delivery, so a retirement that lands during the first
-      // (log) read is seen. Only the send itself can still race a retirement; a retired agent fails verifyAgent
-      // (runner/runner.mjs), so it cannot redeem what it is sent.
-    }
-    const grantee = agents.find((a) => a?.id === item.loggedAskerId);
-    const ownerName = String(loadUserSettings().userName || "you");
-    let minted;
-    try {
-      minted = mintGrant({ team: item.squad, lane: item.lane, caller: item.loggedAskerId, cardId: item.id, issuer: ownerName, now });
-    } catch (e) {
-      console.warn(`[vibesquad] decisions grant: mint refused for ${id}: ${e?.message ?? e}`);
-      const spent = e?.code === "GRANT_CARD_SPENT";
-      return sendJson(res, spent ? 409 : 500, { ok: false, error: spent ? `${e.message}; no grant was issued` : "could not record the grant; nothing was issued" });
-    }
-    const { grant } = minted;
-    // Delivered only to the verified grantee (the card's logged, live agent asker), never the lead/Buddy fallback.
-    const ans = { id, choice: "reply", altIndex: null, text: grantReplyText(grant) };
-    let outcome;
-    try {
-      const prompt = buildAnswerPrompt(item, ans, { ownerName, target: String(grantee?.title || grantee?.id || grant.caller), via: "asker" });
-      await backend.sendAgentPrompt(grant.caller, prompt, { owner: true });
-      outcome = { status: "delivered", target: grant.caller, via: "asker" };
-    } catch (e) {
-      console.warn(`[vibesquad] decisions grant: delivery to ${grant.caller} failed for ${id}: ${e?.message ?? e}`);
-      outcome = { status: "failed", error: "delivery failed; the grant stays live until it expires, click again to resend it" };
-    }
-    const result = { id, choice: "reply", ...(await finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, [], { grantDelivered: outcome.status === "delivered" })) };
-    const delivered = result.status === "delivered";
-    // Sol r3 M1 / Bug57 (a): only this, the grant's own delivery closing its card, makes the grant redeemable.
-    if (delivered) markGrantDelivered(grant.id, { closeRef: result.closeRef, now });
-    delete result.closeRef;
-    const results = [result];
-    return sendJson(res, 200, {
-      ok: delivered,
-      grant: { ref: `${GRANT_REF_PREFIX}${grant.id}`, caller: grant.caller, lane: grant.lane, expiresAt: grant.expiresAt, reused: minted.reused },
-      results,
-    });
-  } finally {
-    release();
-  }
 }

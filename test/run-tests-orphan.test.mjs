@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { finishSlot, readLast, suitePaths, tryAcquireSlot } from "../scripts/suite-lock.mjs";
+import { finishSlot, readLast, SMALL_MAX_FILES, smallLockPath, smallQueuePaths, suitePaths, tryAcquireSlot, tryAcquireSmallSlot } from "../scripts/suite-lock.mjs";
 import { readLock } from "../runner/lock.mjs";
 import { isLauncher, killTree, launchChain, listProcs, startOrphanGuard, startSlack, treePids } from "../scripts/orphan-guard.mjs";
 
@@ -84,12 +84,18 @@ test("holds the slot", async () => {
   await new Promise((r) => setTimeout(r, 600000));
 });
 `);
-  const wrapper = launch(ctx, ["--queue", file]);
+  // > SMALL_MAX_FILES puts the run on the main suite slot so an orphaned run writes the shared last record.
+  const extras = Array.from({ length: SMALL_MAX_FILES }, (_, i) => {
+    const f = path.join(dir, `noop-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("noop", () => {});\n');
+    return f;
+  });
+  const wrapper = launch(ctx, ["--queue", file, ...extras]);
   const rt = await runnerPid(ctx);
   let tree = null;
   await until(() => (tree = readJson(held)), "the test file to start");
   for (const pid of Object.values(tree)) ctx.pids.add(pid);
-  assert.equal(readLock(paths.lock)?.pid, rt, "the runner holds the slot");
+  assert.equal(readLock(paths.lock)?.pid, rt, "the runner holds the suite slot");
 
   wrapper.kill("SIGKILL"); // the wrapper alone: the runner and its tree survive it, as after a TaskStop
   await until(() => !existsSync(paths.lock) && !alive(rt) && !alive(tree.runner) && !alive(tree.file) && !alive(tree.grandchild),
@@ -109,9 +115,13 @@ test("an orphaned queued waiter leaves the queue and exits; the holder's lock is
   const mine = tryAcquireSlot(paths, { pid: process.pid, agentId: "holder" }); // a live foreign holder the runner must wait behind
   assert.ok(mine);
   t.after(() => { try { finishSlot(paths, mine); } catch {} }); // after hooks run in order: the temp dir may already be gone
-  const file = path.join(dir, "pass.test.mjs");
-  writeFileSync(file, 'import test from "node:test";\ntest("ok", () => {});\n');
-  const wrapper = launch(ctx, ["--queue", file]);
+  // > SMALL_MAX_FILES puts the run on the full-suite queue behind `mine`.
+  const files = Array.from({ length: SMALL_MAX_FILES + 1 }, (_, i) => {
+    const f = path.join(dir, `pass-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("ok", () => {});\n');
+    return f;
+  });
+  const wrapper = launch(ctx, ["--queue", ...files]);
   const rt = await runnerPid(ctx);
   const ops = () => (existsSync(paths.queue) ? readFileSync(paths.queue, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   await until(() => ops().some((e) => e.op === "join" && e.pid === rt) && /queued: #1/.test(log(dir)), "the runner to join the queue");
@@ -122,6 +132,30 @@ test("an orphaned queued waiter leaves the queue and exits; the holder's lock is
   assert.ok(ops().some((e) => e.op === "done" && e.id === id), "the waiter wrote its done line");
   assert.equal(readLock(paths.lock)?.pid, process.pid, "the holder's lock is untouched");
   assert.equal(readLock(paths.lock)?.startedAt, mine.startedAt);
+  assert.match(log(dir), /leaving the suite queue/);
+});
+
+test("an orphaned small-lane queued waiter leaves the small queue and exits; holders are untouched", { timeout: 180000 }, async (t) => {
+  const ctx = setup(t);
+  const { dir, paths } = ctx;
+  const s0 = tryAcquireSmallSlot(paths, { pid: process.pid, agentId: "s0" });
+  const s1 = tryAcquireSmallSlot(paths, { pid: process.pid, agentId: "s1" });
+  assert.ok(s0 && s1);
+  t.after(() => { try { finishSlot(paths, s0); } catch {} try { finishSlot(paths, s1); } catch {} });
+  const file = path.join(dir, "pass.test.mjs");
+  writeFileSync(file, 'import test from "node:test";\ntest("ok", () => {});\n');
+  const qp = smallQueuePaths(paths);
+  const wrapper = launch(ctx, ["--queue", file]);
+  const rt = await runnerPid(ctx);
+  const ops = () => (existsSync(qp.queue) ? readFileSync(qp.queue, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  await until(() => ops().some((e) => e.op === "join" && e.pid === rt) && /queued \(small lane\): #1/.test(log(dir)), "the runner to join the small queue");
+  const id = ops().find((e) => e.op === "join" && e.pid === rt).id;
+
+  wrapper.kill("SIGKILL");
+  await until(() => !alive(rt), "the orphaned small-lane waiter to exit");
+  assert.ok(ops().some((e) => e.op === "done" && e.id === id), "the waiter wrote its done line");
+  assert.equal(readLock(smallLockPath(paths, 0))?.pid, process.pid, "small slot 0 untouched");
+  assert.equal(readLock(smallLockPath(paths, 1))?.pid, process.pid, "small slot 1 untouched");
   assert.match(log(dir), /leaving the suite queue/);
 });
 

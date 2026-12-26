@@ -1482,6 +1482,78 @@ pub fn render_reconnecting_page(_cfg: &DesktopConfig, last_error: &str) -> Strin
     )
 }
 
+/// Static "Request Timed Out" card served when an HTML navigation hits the proxy deadline.
+/// Unlike `render_reconnecting_page`, it does NOT auto-poll `/__desktop/ping` or auto-reload the
+/// slow page in a loop: the owner decides whether to Retry, go Home, or switch servers.
+pub fn render_timeout_page(_cfg: &DesktopConfig, last_error: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VibeSquad — Request Timed Out</title>
+<style>
+  :root {{ --bg:#0c0b14; --panel:#121120; --panel-hi:#18172b; --line:#282644; --cyan:#00f0ff; --pink:#ff2a85; --amber:#ffb800; --text:#eef2ff; --muted:#8a93b2; }}
+  * {{ box-sizing: border-box; user-select: none; }}
+  body {{ margin:0; min-height:100vh; background:radial-gradient(circle at 50% 0%, #24132c 0%, var(--bg) 65%); color:var(--text);
+    font-family:"JetBrains Mono","Cascadia Mono",Consolas,monospace; display:flex; align-items:center; justify-content:center; padding:24px; }}
+  .shell {{ width:100%; max-width:560px; background:var(--panel); border:1px solid var(--line); box-shadow:0 20px 60px rgba(0,0,0,.65),0 0 28px rgba(255,42,133,.1); padding:28px; position:relative; }}
+  .shell::before {{ content:""; position:absolute; top:0; left:0; right:0; height:3px; background:linear-gradient(90deg,var(--pink),var(--amber)); }}
+  h1 {{ margin:0 0 12px; font-size:18px; font-weight:800; color:var(--pink); letter-spacing:1.4px; text-transform:uppercase; }}
+  .status-pill {{ display:inline-flex; align-items:center; gap:7px; padding:4px 9px; font-size:11px; background:rgba(255,42,133,.12); border:1px solid var(--pink); color:#ffd6e7; }}
+  p {{ font-size:12px; line-height:1.5; color:var(--muted); margin:14px 0 0; }}
+  .err-detail {{ margin-top:10px; font-size:11px; color:var(--muted); word-break:break-all; }}
+  .actions {{ display:flex; gap:10px; margin-top:20px; flex-wrap:wrap; }}
+  .btn-primary {{ flex:1; min-width:120px; padding:11px 16px; background:var(--cyan); color:#05060d; border:none; font-family:inherit; font-size:12px; font-weight:800; letter-spacing:1px; text-transform:uppercase; cursor:pointer; }}
+  .btn-secondary {{ padding:11px 14px; background:var(--panel-hi); color:var(--text); border:1px solid var(--line); font-family:inherit; font-size:12px; font-weight:600; text-decoration:none; display:inline-flex; align-items:center; cursor:pointer; }}
+  .btn-secondary:hover {{ border-color:var(--cyan); color:var(--cyan); }}
+</style>
+</head>
+<body>
+  <div class="shell" id="timeout-card" data-testid="desktop-timeout-page">
+    <h1 id="title">Request Timed Out</h1>
+    <span class="status-pill"><span>This page took too long to respond</span></span>
+    <p id="body-text">The server did not finish responding before the deadline. Auto-reload is paused so this page does not repeat on its own.</p>
+    <div class="err-detail" id="err-detail">{last_error}</div>
+    <div class="actions" id="actions">
+      <button type="button" class="btn-primary" id="retry-btn">Retry</button>
+      <a href="/" class="btn-secondary" id="home-btn">Home</a>
+      <a href="/__desktop/setup" class="btn-secondary" id="switch-server-btn">Switch server / Re-pair</a>
+      <a href="/__desktop/mode" class="btn-secondary" id="first-time-setup-btn">First-Time Setup</a>
+      <button type="button" class="btn-secondary" id="check-update-btn" data-testid="desktop-check-update-btn">Check for Updates</button>
+    </div>
+  </div>
+  <script>
+    document.getElementById('retry-btn').addEventListener('click', () => {{ window.location.reload(); }});
+    const checkUpdateBtn = document.getElementById('check-update-btn');
+    if (checkUpdateBtn) {{
+      checkUpdateBtn.addEventListener('click', async () => {{
+        checkUpdateBtn.disabled = true;
+        checkUpdateBtn.textContent = 'Checking for updates…';
+        try {{
+          const res = await fetch('/__desktop/updater/check', {{ method: 'POST' }});
+          const data = await res.json().catch(() => ({{}}));
+          if (data && data.updateAvailable && data.downloaded) {{
+            checkUpdateBtn.textContent = 'Installing v' + data.availableVersion + '…';
+            await fetch('/__desktop/updater/install', {{ method: 'POST' }});
+            return;
+          }}
+          checkUpdateBtn.textContent = data && data.currentVersion ? ('Up to date (v' + data.currentVersion + ')') : 'Up to date';
+        }} catch (_) {{
+          checkUpdateBtn.textContent = 'Update check failed';
+        }} finally {{
+          checkUpdateBtn.disabled = false;
+        }}
+      }});
+    }}
+  </script>
+</body>
+</html>"#,
+        last_error = html_escape(last_error),
+    )
+}
+
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")

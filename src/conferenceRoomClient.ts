@@ -34,6 +34,8 @@ export type Round = {
   interruptedLabel?: string;
   replies: Reply[];
   images?: RoomImage[];
+  slateAfter?: string;
+  slateParseOk?: boolean;
 };
 export type RoomDoc = {
   id: string;
@@ -56,6 +58,7 @@ type RoomFields = {
   finalizerPinned?: boolean;
   slate: string;
   slateFlagged: boolean;
+  slateEditedAfterRound?: string | null;
   /** Server-computed on GET: this process holds a live relay for the running round. False after a restart orphaned it. */
   relayActive?: boolean;
   archived: boolean;
@@ -182,6 +185,28 @@ async function uploadImage(id: string, file: File) {
   return data as { room: Room; image: RoomImage };
 }
 
+export type CreatedInboxCard = {
+  id: string;
+  title: string;
+  itemText?: string;
+  text: string;
+  teamId: string;
+  laneId: string;
+  status: string;
+  requestId?: string;
+};
+export type ToInboxResult = {
+  roomId: string;
+  batch?: "first" | "rest";
+  requestId: string;
+  replayed: boolean;
+  fallback: boolean;
+  total?: number;
+  omitted?: number;
+  remaining?: number;
+  cards: CreatedInboxCard[];
+};
+
 export const conference = {
   addImage: uploadImage,
   removeImage: (id: string, imageId: string) => request<{ room: Room }>(`${roomPath(id)}/attachments/${encodeURIComponent(imageId)}`, "DELETE"),
@@ -197,7 +222,10 @@ export const conference = {
     request<{ room: Room; doc: RoomDoc }>(docPath(id, docId), "PATCH", patch),
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
+  retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  toInbox: (id: string, batch?: "first" | "rest") =>
+    request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", batch === "rest" ? { batch: "rest" } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };

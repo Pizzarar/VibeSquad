@@ -14,6 +14,7 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   LOCK_WAIT_MS,
+  MAX_CRASH_RELAUNCHES,
   REPO_ROOT,
   VITE_BUILD_MS,
   browserSkipReason,
@@ -22,6 +23,8 @@ import {
   findBrowser,
   resolvePlaywright,
   withBrowserSession,
+  withDefaultBrowserExecutable,
+  withHeadlessGpuFlag,
   withStepTimeout,
 } from "../scripts/ui-overlap/env.mjs";
 
@@ -473,4 +476,107 @@ test("real Playwright + Chromium: a hung renderer evaluate under t.signal timeou
       try { process.kill(browserPid, "SIGKILL"); } catch {}
     }
   }
+});
+
+test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage closes failed contexts, and unexpected disconnect does not cascade", async () => {
+  // 1. withHeadlessGpuFlag adds --disable-gpu only for headless launches without an explicit GPU flag.
+  assert.deepEqual(withHeadlessGpuFlag({ headless: true, args: ["--no-sandbox"] }).args, ["--no-sandbox", "--disable-gpu"]);
+  assert.deepEqual(withHeadlessGpuFlag({ headless: true, args: ["--disable-gpu"] }).args, ["--disable-gpu"]);
+  assert.deepEqual(withHeadlessGpuFlag({ headless: true, args: ["--enable-gpu"] }).args, ["--enable-gpu"]);
+  assert.deepEqual(withHeadlessGpuFlag({ headless: false, args: ["--no-sandbox"] }).args, ["--no-sandbox"]);
+  assert.deepEqual(withHeadlessGpuFlag({ headless: true, ignoreDefaultArgs: true, args: ["--no-sandbox"] }).args, ["--no-sandbox"]);
+
+  // 2. openPage closes the context if newPage times out instead of leaking it.
+  let contextClosed = false;
+  const fakeChromiumOpen = {
+    async launch() {
+      return {
+        close: async () => {},
+        newContext: async () => ({
+          setDefaultTimeout() {},
+          setDefaultNavigationTimeout() {},
+          newPage: () => new Promise(() => {}),
+          close: async () => { contextClosed = true; },
+        }),
+      };
+    },
+  };
+  await assert.rejects(
+    () =>
+      withBrowserSession(
+        { chromium: fakeChromiumOpen, exe: process.execPath, ensure: false, serve: false, stepTimeoutMs: 50, closeTimeoutMs: 200 },
+        async ({ openPage }) => { await openPage({ label: "leak-check", routes: false, url: null }); },
+      ),
+    /leak-check: context\.newPage timed out after 50ms/,
+  );
+  assert.equal(contextClosed, true, "openPage closes the half-opened context on newPage timeout");
+
+  // 3. Unexpected browser disconnect relaunches on the next newContext() (capped), never on intentional close().
+  const { EventEmitter } = await import("node:events");
+  const seenOpts = [];
+  const made = [];
+  const makeFakeBrowser = (id) => {
+    const b = new EventEmitter();
+    b.id = id;
+    b.connected = true;
+    b.closed = false;
+    b.isConnected = () => b.connected;
+    b.close = async () => { b.closed = true; b.connected = false; b.emit("disconnected"); };
+    b.newContext = async () => {
+      if (!b.connected) throw new Error("Target page, context or browser has been closed");
+      return { browserId: id };
+    };
+    made.push(b);
+    return b;
+  };
+  const mod = {
+    chromium: {
+      launch: async (opts) => { seenOpts.push(opts); return makeFakeBrowser(made.length); },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, { exe: "/bin/true", applyTmpdir: () => {} });
+  const browser = await wrapped.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+  assert.deepEqual(seenOpts[0].args, ["--no-sandbox", "--disable-gpu"], "headless launch gets --disable-gpu");
+
+  // Normal case uses browser 0.
+  assert.equal((await browser.newContext()).browserId, 0);
+
+  // Unexpected crash disconnects browser 0; the next newContext relaunches browser 1 instead of cascading.
+  made[0].connected = false;
+  made[0].emit("disconnected");
+  assert.equal((await browser.newContext()).browserId, 1, "relaunch isolates next test after unexpected crash");
+  assert.equal(seenOpts.length, 2);
+
+  // Cap at MAX_CRASH_RELAUNCHES: after exhausting relaunches, dead browser errors propagate.
+  for (let i = 1; i <= MAX_CRASH_RELAUNCHES; i++) {
+    made[i].connected = false;
+    made[i].emit("disconnected");
+    if (i < MAX_CRASH_RELAUNCHES) {
+      assert.equal((await browser.newContext()).browserId, i + 1);
+    }
+  }
+  await assert.rejects(() => browser.newContext(), /has been closed/, "cap prevents infinite relaunch loop");
+
+  // Intentional close() never relaunches.
+  const b2 = await wrapped.chromium.launch({ headless: true });
+  const raw2 = made.at(-1);
+  await b2.close();
+  assert.equal(raw2.closed, true);
+  await assert.rejects(() => b2.newContext(), /has been closed/, "intentional close never relaunches");
+
+  // closeBrowser() (graceful and force-kill paths) also marks the wrapper closed so newContext() never relaunches.
+  const launchesBefore = seenOpts.length;
+  const b3 = await wrapped.chromium.launch({ headless: true });
+  const raw3 = made.at(-1);
+  await closeBrowser(b3);
+  assert.equal(raw3.closed, true);
+  await assert.rejects(() => b3.newContext(), /has been closed/, "closeBrowser() marks wrapper closed");
+
+  const b4 = await wrapped.chromium.launch({ headless: true });
+  const raw4 = made.at(-1);
+  raw4.process = () => ({ pid: 0, stdio: [], unref() {} });
+  raw4.connected = false;
+  await closeBrowser(b4, { force: true });
+  await assert.rejects(() => b4.newContext(), /has been closed/, "force closeBrowser() marks wrapper closed");
+  assert.equal(seenOpts.length, launchesBefore + 2, "neither closeBrowser path triggers a relaunch");
 });

@@ -1,0 +1,319 @@
+/* Storybook apply-to-game controls and preview dialog (sb-apply-to-game). Kept separate from storybook.css. */
+
+.sb-root .sb-mbtn-apply {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sb-root .sb-apply-why {
+  font-size: 12px;
+  color: var(--sb-text2, #a8b0c0);
+}
+
+.sb-root .sb-apply-result {
+  flex: 1 0 100%;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(22, 138, 84, 0.14);
+  border: 1px solid rgba(22, 138, 84, 0.45);
+  color: var(--sb-text, inherit);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.sb-root .sb-apply-result-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.sb-apply-backdrop {
+  --sb-panel: var(--surface-1, var(--panel, #181b24));
+  --sb-panel2: var(--surface-2, var(--panel-hi, #222634));
+  --sb-line: var(--border-strong, var(--line, #2e3446));
+  --sb-text: var(--text-1, var(--text, #eceff6));
+  --sb-text2: var(--text-2, var(--muted, #a8b0c0));
+  --sb-err-text: var(--st-err, #ffb4b4);
+  --sb-err-bg: var(--st-err-bg, rgba(235, 92, 92, 0.14));
+  --sb-err-line: color-mix(in srgb, var(--st-err, #eb5c5c) 45%, transparent);
+  --sb-warn-text: var(--st-attn, #f6cf7a);
+  --sb-warn-bg: var(--st-attn-bg, rgba(242, 184, 75, 0.08));
+  --sb-warn-line: color-mix(in srgb, var(--st-attn, #f2b84b) 45%, transparent);
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(8, 10, 16, 0.72);
+}
+
+:root[data-theme="light"] .sb-apply-backdrop {
+  --sb-err-text: var(--st-err, #9c123c);
+  --sb-warn-text: #754a00;
+}
+
+.sb-apply-modal {
+  width: min(720px, 100%);
+  max-height: calc(100dvh - 24px);
+  display: flex;
+  flex-direction: column;
+  background: var(--sb-panel);
+  color: var(--sb-text);
+  border: 1px solid var(--sb-line);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.sb-apply-modal:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.sb-apply-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--sb-line);
+}
+
+.sb-apply-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.sb-apply-close {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line);
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.sb-apply-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sb-apply-summary {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sb-apply-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sb-text2);
+}
+
+.sb-apply-err {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--sb-err-bg);
+  border: 1px solid var(--sb-err-line);
+  color: var(--sb-err-text);
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sb-apply-err .sb-mbtn {
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
+  color: var(--sb-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sb-apply-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sb-apply-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sb-apply-item-skipped {
+  border-color: var(--sb-warn-line);
+  background: var(--sb-warn-bg);
+}
+
+.sb-apply-loc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--sb-text2);
+  word-break: break-word;
+}
+
+.sb-apply-file {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--sb-text);
+}
+
+.sb-apply-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sb-apply-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sb-apply-before {
+  background: rgba(235, 92, 92, 0.12);
+  border-left: 3px solid rgba(235, 92, 92, 0.7);
+}
+
+.sb-apply-after {
+  background: rgba(107, 227, 168, 0.12);
+  border-left: 3px solid rgba(107, 227, 168, 0.75);
+}
+
+.sb-apply-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sb-text2);
+}
+
+.sb-apply-reason {
+  font-size: 12px;
+  color: var(--sb-warn-text);
+}
+
+.sb-apply-section-title {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sb-warn-text);
+}
+
+.sb-apply-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--sb-line);
+}
+
+.sb-apply-foot .sb-btn {
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
+  color: var(--sb-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.sb-apply-foot .sb-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sb-apply-foot .sb-apply-confirm {
+  font-weight: 600;
+  background: #2f8f63;
+  border-color: #3da976;
+  color: #ffffff;
+}
+
+.sb-apply-foot .sb-apply-confirm:hover:not(:disabled) {
+  background: #36a070;
+}
+
+@media (max-width: 640px) {
+  .sb-root .sb-marksbar.sb-marksbar {
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar .sb-marksbar-txt {
+    flex: 1 0 100%;
+    white-space: normal;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar .sb-mbtn-apply {
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .sb-apply-backdrop {
+    padding: 8px;
+  }
+
+  .sb-apply-modal {
+    max-height: calc(100dvh - 16px);
+  }
+
+  .sb-apply-head,
+  .sb-apply-body,
+  .sb-apply-foot {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .sb-apply-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sb-apply-foot .sb-btn {
+    min-height: 44px;
+    width: 100%;
+  }
+}

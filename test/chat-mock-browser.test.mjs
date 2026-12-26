@@ -418,10 +418,12 @@ for (const theme of ["dark", "light"]) {
         const ratio = await textContrast(done);
         assert.ok(ratio >= 4.5, `Done, ${state}, is ${ratio.toFixed(2)} to 1`);
       }
-      await page.getByTestId("settings-nav-team").click();
+      await page.getByTestId("settings-nav-projects").click();
       await page.getByRole("button", { name: "Copy settings as text", exact: true }).waitFor();
-      await page.getByRole("button", { name: "Add an area", exact: true }).first().waitFor();
+      await page.getByTestId("project-toggle-0").click();
       await page.getByRole("checkbox", { name: "Crunch mode", exact: true }).first().waitFor();
+      await page.locator('[data-testid="project-advanced-0"] > summary').click();
+      await page.getByRole("button", { name: "Add an area", exact: true }).first().waitFor();
       await page.getByTestId("settings-nav-about").click();
       await page.getByRole("button", { name: "Restart agent service", exact: true }).waitFor();
       assert.match(await page.getByTestId("settings-unstick").innerText(), /Nothing closes until you choose/);

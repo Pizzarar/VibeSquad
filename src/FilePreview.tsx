@@ -1,5 +1,5 @@
 import { formatFileSize } from "./formatFileSize";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 export type PreviewKind =
   | "image"
@@ -67,6 +67,8 @@ const EXT_TO_KIND: Record<string, PreviewKind> = {
   ".tsx": "text",
   ".js": "text",
   ".jsx": "text",
+  ".tscn": "text",
+  ".gd": "text",
   ".mjs": "text",
   ".cjs": "text",
   ".json": "text",
@@ -139,6 +141,8 @@ const EXT_TO_MIME: Record<string, string> = {
   ".ts": "text/plain",
   ".tsx": "text/plain",
   ".jsx": "text/plain",
+  ".tscn": "text/plain",
+  ".gd": "text/plain",
   ".yml": "text/plain",
   ".yaml": "text/plain",
   ".toml": "text/plain",
@@ -468,6 +472,44 @@ function BuiltinMarkdownPreview({ text }: { text: string }) {
   return <div>{blocks}</div>;
 }
 
+export function TextFilePreview({
+  text,
+  highlightLine,
+}: {
+  text: string;
+  highlightLine?: number;
+}) {
+  const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  useEffect(() => {
+    if (!highlightLine) return;
+    lineRefs.current.get(highlightLine)?.scrollIntoView({ block: "center" });
+  }, [text, highlightLine]);
+
+  return (
+    <div className="files-code" data-testid="files-code-view" tabIndex={0}>
+      {text.split("\n").map((line, i) => {
+        const lineNum = i + 1;
+        const isHighlighted = highlightLine === lineNum;
+        return (
+          <div
+            key={lineNum}
+            className={`files-line${isHighlighted ? " highlighted" : ""}`}
+            data-testid={isHighlighted ? "files-highlighted-line" : undefined}
+            data-line={lineNum}
+            ref={(el) => {
+              if (el) lineRefs.current.set(lineNum, el);
+              else lineRefs.current.delete(lineNum);
+            }}
+          >
+            <span className="files-lineno">{lineNum}</span>
+            <span className="files-linetext">{line}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface FilePreviewProps {
   filePath: string;
   mime?: string;
@@ -475,6 +517,7 @@ export interface FilePreviewProps {
   text?: string;
   size?: number;
   agentId?: string;
+  highlightLine?: number;
   renderMarkdown?: (text: string) => ReactNode;
 }
 
@@ -484,6 +527,7 @@ export function FilePreview({
   bytes,
   text,
   size,
+  highlightLine,
   renderMarkdown,
 }: FilePreviewProps) {
   const [zoom, setZoom] = useState<"fit" | number>("fit");
@@ -676,6 +720,10 @@ export function FilePreview({
         />
       </div>
     );
+  }
+
+  if (kind === "text") {
+    return <TextFilePreview text={text ?? decodeBytesToText(bytes)} highlightLine={highlightLine} />;
   }
 
   // Unsupported binary (or fallback)

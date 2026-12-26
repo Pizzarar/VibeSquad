@@ -384,10 +384,45 @@ export function fixerBucket(runs, merges = []) {
   return r;
 }
 
+const MERGE_REF_CANDIDATES = ['origin/master', 'origin/main', 'master', 'main', 'HEAD'];
+const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:origin\/)?(?:main|master)'|(?:origin\/)?(?:main|master)(?=[\s:,(]|$))/i;
+
+export function parseMergeBranch(subject) {
+  const s = String(subject ?? '');
+  if (BACK_MERGE_RE.test(s)) return null;
+  return /^Merge branch '([^']+)'/i.exec(s)?.[1]
+    ?? /^Merge remote-tracking branch 'origin\/([^']+)'/i.exec(s)?.[1]
+    ?? /^Merge (unit-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/.exec(s)?.[1]
+    ?? /^Merge ([A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9._-]*[A-Za-z0-9])(?=:|\s+\()/.exec(s)?.[1]
+    ?? /^Merge pull request #\d+ from [^/\s]+\/(\S*[^\s.,:;)])/.exec(s)?.[1]
+    ?? null;
+}
+
+export function resolveMergeRef(repo) {
+  for (const ref of MERGE_REF_CANDIDATES) {
+    try {
+      execFileSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', ref], { stdio: ['ignore', 'ignore', 'ignore'] });
+      return ref;
+    } catch { /* try next local ref */ }
+  }
+  return null;
+}
+
 export function gitMerges(repo) {
+  const ref = resolveMergeRef(repo);
+  if (!ref) return [];
   try {
-    const out = execFileSync('git', ['-C', repo, 'log', 'master', '--merges', "--format=%ct %s"], { encoding: 'utf8', maxBuffer: 1 << 26 });
-    return out.split('\n').map((l) => l.match(/^(\d+) Merge branch '([^']+)'/)).filter(Boolean).map((m) => ({ ts: +m[1] * 1000, branch: m[2] }));
+    const out = execFileSync('git', ['-C', repo, 'log', ref, '--first-parent', '--merges', '--format=%ct %s'], {
+      encoding: 'utf8',
+      maxBuffer: 1 << 26,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.split('\n').map((l) => {
+      const m = /^(\d+) (.+)$/.exec(l);
+      if (!m) return null;
+      const branch = parseMergeBranch(m[2]);
+      return branch ? { ts: +m[1] * 1000, branch } : null;
+    }).filter(Boolean);
   } catch { return []; }
 }
 

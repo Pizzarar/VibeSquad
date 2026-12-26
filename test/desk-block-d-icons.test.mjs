@@ -71,7 +71,7 @@ test("Block D and remaining station icons replace Normal-mode text glyphs at the
     ["src/BoringAde.tsx", { "search-chats": 1, split: 2 }],
     ["src/BoringAgentHeader.tsx", { "thumb-up": 1, warn: 1 }],
     ["src/ShellV2BuildTimelineStrip.tsx", {}], // the build-gates bar (its warn icon) was cut
-    ["src/Timeline.tsx", { copy: 1, compact: 1, file: 2, park: 2, subagent: 1 }],
+    ["src/Timeline.tsx", { copy: 2, compact: 1, file: 2, park: 3, subagent: 1 }],
     ["src/BoringInbox.tsx", { "needs-you": 1 }],
     ["src/ShellV2PromiseTrack.tsx", { "promise-track": 0 }], // the Promise track column (its heading icon) was removed 12-22
     ["src/BoringHome.tsx", { "new-project": 1 }],

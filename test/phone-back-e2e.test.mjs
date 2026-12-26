@@ -709,7 +709,7 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
     } finally { await context.close(); }
   }
 
-  // 2. Apply to Promise sheet (opened from assistant message Apply to Promise button).
+  // 2. Apply to Promise sheet (opened from assistant message header ⋯ bottom sheet).
   {
     const { context, page, errors } = await openPhone("?team=vibesquad", { initScript: makeRunnerInit(false), setupRoutes: runnerRoutes });
     try {
@@ -717,10 +717,10 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
       const riffUrl = page.url();
       const assistantMsg = page.locator(".tl-assistant").first();
       await assistantMsg.waitFor();
-      await assistantMsg.tap();
-      const applyBtn = assistantMsg.getByRole("button", { name: "Apply to Promise" });
-      await applyBtn.waitFor();
-      await applyBtn.tap();
+      await assistantMsg.getByTestId("tl-msg-menu-btn").tap();
+      const msgSheet = page.getByTestId("tl-msg-menu-sheet");
+      await msgSheet.waitFor();
+      await msgSheet.getByRole("button", { name: "Apply to Promise" }).tap();
       const sheet = page.locator("dialog.promise-sheet");
       await sheet.waitFor();
 
@@ -728,7 +728,9 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
       await sheet.waitFor({ state: "detached" });
       assert.equal(page.url(), riffUrl, "Back closes ApplyToPromiseSheet and stays on page");
 
-      await applyBtn.tap();
+      await assistantMsg.getByTestId("tl-msg-menu-btn").tap();
+      await msgSheet.waitFor();
+      await msgSheet.getByRole("button", { name: "Apply to Promise" }).tap();
       await sheet.waitFor();
       await sheet.getByRole("button", { name: "Cancel" }).tap();
       await sheet.waitFor({ state: "detached" });
@@ -830,7 +832,7 @@ test("phone top bar does not double-pay status-bar inset when limits strip is vi
     quotaAlerts: [{
       provider: "claude",
       window: "5h",
-      usedPct: 92,
+      usedPct: 100,
       resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
     }],
     tripwireAlerts: [],
@@ -907,7 +909,7 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
   };
   const timelineEntries = [
     { timestamp: "2026-12-25T15:00:00.000Z", seqStart: 0, seqEnd: 0, item: { type: "user_message", text: "Hello from phone" } },
-    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Reply ready for long-press menu." } },
+    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Reply ready for file menu on `docs/example.md`." } },
   ];
   const initScript = `
     try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
@@ -928,6 +930,15 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
     await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
     await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
     await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: timelineEntries, hasOlder: false } }));
+    await p.route("**/__vibesquad/fs/resolve?*", (r) => {
+      const name = new URL(r.request().url()).searchParams.get("name");
+      return r.fulfill({ json: { ok: true, cwd: CWD, path: name === "docs/example.md" ? "docs/example.md" : null } });
+    });
+    await p.route("**/__vibesquad/fs/read?*", (r) => r.fulfill({
+      status: 200,
+      body: "# Example\n\nPhone test file.\n",
+      headers: { "content-type": "text/markdown", "x-vs-size": "29", "x-vs-modified": new Date().toISOString() },
+    }));
     await p.route("**/__vibesquad/log*", (r) => r.fulfill({ json: [] }));
   };
   const seedDraftAndPhoto = async (page, text) => {
@@ -946,11 +957,13 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
     assert.equal(await page.locator(".phone-mock-chat .composer-thumb").count(), 1, `${label}: photo survived`);
   };
   const openCtxOnReply = async (page) => {
-    const msg = page.locator(".phone-mock-chat .tl-assistant").first();
-    await msg.waitFor();
-    await msg.scrollIntoViewIfNeeded();
-    const box = await msg.boundingBox();
-    await msg.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
+    // Plain message text leaves contextmenu unhandled on phone so native press-and-hold selection works;
+    // file links inside replies still open ContextMenuHost.
+    const docLink = page.locator(".phone-mock-chat .tl-assistant .tl-file-link", { hasText: "docs/example.md" }).first();
+    await docLink.waitFor();
+    await docLink.scrollIntoViewIfNeeded();
+    const box = await docLink.boundingBox();
+    await docLink.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
     const menu = page.getByTestId("custom-context-menu");
     await menu.waitFor();
     return menu;
@@ -1431,4 +1444,194 @@ test("Storybook Back follow-ups: M1 Open sheet/Show me, M2 overlay close keeps s
     await finePage.waitForFunction((d) => history.state?.sbNav?.depth === d - 1 && history.state?.sbNav?.sel?.quests === null, questDepth);
     assert.deepEqual(fineErrors, []);
   } finally { await fineCtx.close(); }
+});
+
+test("phone Back L1/L4: overlay pop preserves utility tab and synthetic popstate does not close layers", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, appUrl, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/__vibesquad/return-digest*", (r) => r.fulfill({ json: { ok: true, items: [], generatedAt: new Date().toISOString() } }));
+    },
+  });
+  try {
+    // Switch to the Try utility tab and open the ⋯ menu.
+    const tryTab = page.locator('.shell-v2-phone-tabs [role="tab"]', { hasText: "Try" });
+    await tryTab.tap();
+    assert.equal(await tryTab.getAttribute("aria-selected"), "true", "Try tab selected");
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    const layerState = await page.evaluate(() => history.state?.__vsPhoneLayers);
+    assert.ok(Array.isArray(layerState) && layerState.length === 1, "menu pushed one phone layer");
+
+    // L4: bare synthetic popstate must NOT close the open menu.
+    await page.evaluate(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    assert.equal(await page.getByTestId("phone-drawer").count(), 1, "L4: bare synthetic popstate keeps menu open");
+    assert.deepEqual(await page.evaluate(() => history.state?.__vsPhoneLayers), layerState, "L4: bare synthetic popstate leaves layer stack intact");
+
+    // L4: synthetic pushState(null) + PopStateEvent (like CommandPalette/App navigation) must NOT close the open menu.
+    await page.evaluate(() => {
+      history.pushState(null, "", location.href);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    assert.equal(await page.getByTestId("phone-drawer").count(), 1, "L4: pushState(null) + synthetic popstate keeps menu open");
+
+    // Real Back returns to the menu's layer entry (menu still open), second real Back closes only the menu.
+    await page.goBack();
+    await page.waitForFunction((id) => history.state?.__vsPhoneLayers?.[0] === id, layerState[0]);
+    assert.equal(await page.getByTestId("phone-drawer").count(), 1, "real Back to menu entry keeps menu open");
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await tryTab.getAttribute("aria-selected"), "true", "Try tab preserved after closing menu");
+
+    // L1: even when the URL under an open overlay carries ?agent=..., Back closing the overlay must NOT reset utilityTab.
+    await page.evaluate(() => {
+      const p = new URLSearchParams(location.search);
+      p.set("agent", "rn-stale-l1");
+      history.replaceState(history.state, "", `${location.pathname}?${p.toString()}${location.hash}`);
+    });
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await tryTab.getAttribute("aria-selected"), "true", "L1: Try tab preserved when overlay Back fires with ?agent= in URL");
+    assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "L1: stale ?agent= did not pull off Try tab");
+
+    // Back from base entry exits cleanly to about:blank (no dead Back left).
+    assert.ok(page.url().startsWith(appUrl.split("?")[0]), "still on app before final Back");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after L1/L4 checks");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("phone Back over Try viewer preserves pending verdict and note state", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/__vibesquad/return*", (r) => r.fulfill({
+        json: {
+          since: "2026-12-25T00:00:00.000Z",
+          generatedAt: "2026-12-25T21:00:00.000Z",
+          studioBudget: null,
+          projects: [
+            {
+              projectId: "vibesquad",
+              name: "VibeSquad",
+              playable: [{ kind: "storybook", label: "Demo Build", href: "https://example.com/demo" }],
+              changes: [],
+              decisions: { openCount: 0, recentCount: 0 },
+              status: { posture: "push", asleep: false, held: false, blockedCount: 0, budgetTracked: false, budget: "untracked", stoppedAtBudget: null },
+            },
+          ],
+        },
+      }));
+    },
+  });
+  try {
+    const tryTab = page.locator('.shell-v2-phone-tabs [role="tab"]', { hasText: "Try" });
+    await tryTab.tap();
+    const openBtn = page.locator('[data-testid="phone-try-card"] [data-try-open]').first();
+    await openBtn.waitFor();
+    await openBtn.tap();
+
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    await viewer.getByRole("button", { name: "Send it back" }).tap();
+    const noteInput = viewer.locator(".phone-try-note-input");
+    await noteInput.fill("Needs a bigger button");
+
+    // Open ⋯ menu over the Try viewer, then Back to close only the menu.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers && Boolean(history.state?.phoneTryViewer));
+
+    assert.equal(await viewer.count(), 1, "Try viewer remains open");
+    assert.equal(await noteInput.inputValue(), "Needs a bigger button", "pending send-back note survives overlay Back");
+
+    // Next Back closes the Try viewer and clears pending/note; final Back exits cleanly.
+    await page.goBack();
+    await viewer.waitFor({ state: "detached" });
+    assert.equal(await page.locator('[data-testid="phone-try-card"] .phone-try-note-input').count(), 0, "viewer Back clears pending/note");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after Try viewer");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("phone Back M1/L1: in-app synthetic nav clears single and stacked phone layers without stale Back", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const decisionItem = {
+    id: "ny-00000000000000000991",
+    kind: "yesno",
+    source: "log",
+    ask: "Ship synthetic nav fix?",
+    squad: "vibesquad",
+    lane: "android-app",
+    ts: Date.now(),
+  };
+  const { context, page, appUrl, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/__vibesquad/decisions", (r) => r.fulfill({
+        json: { ok: true, items: [decisionItem], count: 1, agentsOk: true, generatedAt: new Date().toISOString() },
+      }));
+    },
+  });
+  try {
+    const pickDecisionFromPalette = async () => {
+      await page.keyboard.press("Control+k");
+      const palette = page.locator(".cmd-palette");
+      await palette.waitFor();
+      await palette.locator("input").fill(decisionItem.ask);
+      const row = palette.locator(".cmd-item", { hasText: decisionItem.ask }).first();
+      await row.waitFor();
+      await row.click();
+      await page.keyboard.press("Enter");
+      await palette.waitFor({ state: "detached" });
+    };
+
+    // 1. Single open layer (⋯ menu) -> DeskPalette decision jump closes layer and replaces entry cleanly.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await pickDecisionFromPalette();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    await page.goBack();
+    await page.waitForFunction((u) => location.href === u, appUrl);
+    assert.equal(await page.getByTestId("phone-drawer").count(), 0, "Back from Decisions does not reopen closed menu");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after single-layer synthetic nav");
+
+    // 2. Stacked layers (⋯ menu + Pair another device) -> DeskPalette decision jump closes both layers and unwinds history.
+    await page.goto(appUrl, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-pair-open").scrollIntoViewIfNeeded();
+    await page.getByTestId("phone-pair-open").tap();
+    await page.getByTestId("phone-pair-sheet").waitFor();
+    await pickDecisionFromPalette();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.getByTestId("phone-pair-sheet").waitFor({ state: "detached" });
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    await page.goBack();
+    await page.waitForFunction((u) => location.href === u, appUrl);
+    assert.equal(await page.getByTestId("phone-drawer").count(), 0, "Back from Decisions does not reopen stacked menu");
+    assert.equal(await page.getByTestId("phone-pair-sheet").count(), 0, "Back from Decisions does not reopen stacked pair sheet");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after stacked synthetic nav");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });

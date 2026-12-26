@@ -105,7 +105,7 @@ export function configChangeMetric(runner, teamLog, id, body, source) {
 }
 
 // teamLog(entry): appends { team, lane, agent, type, text, refs } to the VS team log (teamLogWriter); a no-op when not wired (tests).
-export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, maxInputBytes = MAX_INPUT_BYTES, heartbeatMs = SSE_HEARTBEAT_MS, hash = hashRunnerFiles(), onShutdown = null, teamLog = () => {}, processSnapshot, processSnapshotTtlMs } = {}) {
+export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, maxInputBytes = MAX_INPUT_BYTES, heartbeatMs = SSE_HEARTBEAT_MS, hash = hashRunnerFiles(), onShutdown = null, teamLog = () => {}, processSnapshot, processSnapshotTtlMs, checkBudget = checkPoolBudget } = {}) {
   const getHealthProcs = createHealthSnapshotCache({
     ...(processSnapshot !== undefined ? { snapshot: processSnapshot } : {}),
     ...(processSnapshotTtlMs !== undefined ? { ttlMs: processSnapshotTtlMs } : {}),
@@ -304,7 +304,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
           const model = b.meta?.model ?? b.model;
           const pool = budgetPool(b.provider, model);
-          if (pool) await checkPoolBudget(pool, runner.budgetHome, model);
+          if (pool) await checkBudget(pool, runner.budgetHome, model);
+          // idea-3186 Race 4: if the coordinator/client disconnected while awaiting budget, do not commit an orphan create.
+          if (res.destroyed || res.writableEnded || req.socket?.destroyed) return;
           const nid = runner.create(b);
           return json(res, 201, { id: nid, ...runner.queuePosition(nid), ...(seat ? { seatSecurity: SEAT_SECURITY } : {}) }); // over a turn cap it queues and answers at once
         }

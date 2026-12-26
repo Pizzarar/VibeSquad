@@ -24,6 +24,8 @@ export interface InboxCard {
   cardType?: InboxCardType;
   mergedTyped?: { id: string; cardType: InboxCardType; payload: Record<string, unknown> }[];
   payload?: Record<string, unknown>;
+  movedFrom?: { cardId: string; teamId: string; laneId?: string; movedBy: string; movedAt: string; reason?: string };
+  movedTo?: { cardId: string; teamId: string; teamName?: string; movedBy: string; movedAt: string; reason?: string };
   createdAt: string;
   updatedAt: string;
 }

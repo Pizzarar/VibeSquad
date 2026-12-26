@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { hasWebSearch } from "./councilAsk";
 import { conference, MAX_LINEUP, type Room, type RoomSummary, type Seat, type TraySeat } from "./conferenceRoomClient";
-import { modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
+import { filterRooms, modelName, plainRoomError, topicTitle, unavailableGroups, unavailableLine } from "./conferenceRoomLogic";
 import { watchSeats } from "./seatWatch";
 
 const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
@@ -128,6 +128,7 @@ export function ConferenceStartForm({ squad, lastLineup, onCreated, onCancel }: 
 /** Archived rooms for this project, each with a way back. Loads when opened. */
 export function ArchivedRooms({ squad, onRestored }: { squad: string; onRestored: (room: Room) => void }) {
   const [rooms, setRooms] = useState<RoomSummary[]>();
+  const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [open, setOpen] = useState(false);
@@ -151,17 +152,28 @@ export function ArchivedRooms({ squad, onRestored }: { squad: string; onRestored
     finally { setBusy(""); }
   }
 
+  const shown = rooms ? filterRooms(rooms, query) : [];
+
   return (
     <details className="conf-archived" data-testid="conf-archived" onToggle={e => setOpen(e.currentTarget.open)}>
       <summary className="mock-t">Archived rooms ▾</summary>
       {error ? <p className="conf-warning" role="alert">{error}</p> : !rooms ? <p role="status">Loading…</p>
         : !rooms.length ? <p>No archived rooms.</p>
-        : <ul>{rooms.map(room => (
-          <li key={room.id}>
-            <span title={room.title}>{room.title}</span>
-            <button type="button" className="mock-t" aria-label={`Bring back ${room.title}`} disabled={!!busy} onClick={() => void restore(room.id)}>Bring back</button>
-          </li>
-        ))}</ul>}
+        : (
+          <>
+            <input type="search" className="conf-room-search" data-testid="conf-archived-search"
+              aria-label="Search archived rooms" placeholder="Search archived rooms…" value={query}
+              onChange={e => setQuery(e.target.value)} />
+            {!shown.length ? <p className="conf-room-search-empty">No archived rooms match.</p> : (
+              <ul>{shown.map(room => (
+                <li key={room.id}>
+                  <span title={room.title}>{room.title}</span>
+                  <button type="button" className="mock-t" aria-label={`Bring back ${room.title}`} disabled={!!busy} onClick={() => void restore(room.id)}>Bring back</button>
+                </li>
+              ))}</ul>
+            )}
+          </>
+        )}
     </details>
   );
 }

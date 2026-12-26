@@ -4,7 +4,7 @@
 // with git's reason so the dialog can say why.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
@@ -12,6 +12,7 @@ import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
+import { gitCommonDirOf } from "./stale-runtime.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
@@ -720,6 +721,50 @@ export function detachDependencyLinks(wtPath, { unlinkLink = unlinkLinkOnly, lst
   return detached;
 }
 
+function normWorktreePath(p) {
+  let out = resolve(String(p));
+  try {
+    out = realpathSync(out);
+  } catch {
+    try { out = join(realpathSync(dirname(out)), basename(out)); } catch {}
+  }
+  out = out.replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+/**
+ * Remove ONLY the single git worktree metadata entry under `<commonDir>/worktrees/<id>` whose `gitdir`
+ * points to `wtPath/.git` (and is not locked, and whose working tree `wtPath` no longer exists).
+ * Avoids repo-wide `git worktree prune`, which destroys metadata for other lanes' moved or mid-repair worktrees.
+ */
+export function pruneWorktreeEntry(repoRoot, wtPath) {
+  if (!repoRoot || !wtPath) return false;
+  if (existsSync(wtPath)) return false;
+  const commonDir = gitCommonDirOf(repoRoot);
+  if (!commonDir) return false;
+  const worktreesDir = join(commonDir, "worktrees");
+  let entries;
+  try { entries = readdirSync(worktreesDir, { withFileTypes: true }); } catch { return false; }
+  const target = normWorktreePath(wtPath);
+  let removed = false;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const entryDir = join(worktreesDir, e.name);
+    if (existsSync(join(entryDir, "locked"))) continue;
+    let gitdirRaw;
+    try { gitdirRaw = readFileSync(join(entryDir, "gitdir"), "utf8").trim(); } catch { continue; }
+    if (!gitdirRaw) continue;
+    const registeredWt = dirname(resolve(entryDir, gitdirRaw));
+    if (normWorktreePath(registeredWt) !== target) continue;
+    if (existsSync(registeredWt) || existsSync(wtPath)) continue;
+    try {
+      rmSync(entryDir, { recursive: true, force: true });
+      removed = true;
+    } catch {}
+  }
+  return removed;
+}
+
 /**
  * Parse `git worktree list --porcelain` into `[{ path, head, branch, bare, prunable }]`
  * where `branch` has the `refs/heads/` prefix stripped.
@@ -1182,6 +1227,14 @@ function withinArchiveHold(agent, now, holdMs) {
   return !Number.isFinite(at) || now - at < holdMs;
 }
 
+function isLiveAgent(a, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  if (!a) return false;
+  if (a.archivedAt || a.archived) {
+    return isAutoArchivedAgent(a) && withinArchiveHold(a, now, holdMs);
+  }
+  return !(a.status === "closed" && a.resumable !== true && a.lost !== true);
+}
+
 /**
  * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
  * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
@@ -1191,12 +1244,23 @@ function withinArchiveHold(agent, now, holdMs) {
 export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = [];
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a) continue;
-    if (a.archivedAt || a.archived) {
-      if (!isAutoArchivedAgent(a) || !withinArchiveHold(a, now, holdMs)) continue;
-    } else if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
+    if (!isLiveAgent(a, { now, holdMs })) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
+  }
+  return out;
+}
+
+/**
+ * Agent IDs of live or resumable runs (same liveness predicate as liveAgentCwds). Used by managed scratch cleanup
+ * (idea-2463) so a scratch dir created or reused by a live run whose cwd is elsewhere is never swept out from under it.
+ */
+export function liveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  const out = [];
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!isLiveAgent(a, { now, holdMs })) continue;
+    const id = String(a.id ?? "").trim();
+    if (id) out.push(id);
   }
   return out;
 }
@@ -1239,11 +1303,20 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
 
 /**
  * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
- * idleFinishedWorker records. Holds (holdAgentCwds) and the scratch sweep keep the full live set.
+ * idleFinishedWorker records. Holds (holdAgentCwds) keep the full live set.
  */
 export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
   return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+}
+
+/**
+ * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records,
+ * reusing the same idleFinishedWorker rule as sweepLiveAgentCwds (idea-3484).
+ */
+export function sweepLiveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  return liveAgentIds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
 }
 
 /** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
@@ -1461,7 +1534,7 @@ export function worktreeInUse(wtPath, { now = Date.now(), activityMs = GIT_ACTIV
  * `pick(agents, { now })` chooses the cwds that hold (default liveAgentCwds: the full live set, for scratch and R1
  * retention); the merged-worktree sweep passes sweepLiveAgentCwds so idle finished workers do not hold (idea-3484 H1).
  */
-export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], pick = liveAgentCwds } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], alsoHoldAgentIds = [], pick = liveAgentCwds, pickIds = sweepLiveAgentIds } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1478,8 +1551,15 @@ export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [], p
       const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && pick([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
-    if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
-    reason = "live-cwd";
+    if ([wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) {
+      reason = "live-cwd";
+    } else if (alsoHoldAgentIds.length) {
+      const liveIds = new Set(pickIds(agents, { now }));
+      if (alsoHoldAgentIds.some((id) => liveIds.has(id))) reason = "live-creator";
+      else return { release };
+    } else {
+      return { release };
+    }
   } catch (err) {
     // A partial roster can hide a run. Keep the diagnostic on one line, without echoing host paths from fs errors.
     const detail = err?.code
@@ -1704,7 +1784,7 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick, inUseProbe = null } = {},
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
@@ -1723,6 +1803,17 @@ export function removeSweptWorktree(
       detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
     } catch (e) {
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
+    }
+    if (typeof inUseProbe === "function") {
+      // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
+      // deleting build output above. A throw fails closed ("in-use-unknown").
+      let busy = null;
+      try {
+        busy = inUseProbe(wtPath) || null;
+      } catch {
+        busy = "in-use-unknown";
+      }
+      if (busy) return { removed: false, reason: busy };
     }
     try {
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
@@ -1905,6 +1996,16 @@ export function throttledLiveCwds(readAgents, { intervalMs = 30_000, clock = Dat
     }
     return cwds;
   };
+}
+
+/** idea-2463: throttledLiveCwds for live/revivable agent IDs (scratch creator guard). */
+export function throttledLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => liveAgentIds(agents, { now: clock(), holdMs }) });
+}
+
+/** idea-3793: throttledLiveCwds for live agent IDs with the sweep's idleFinishedWorker rule (sweepLiveAgentIds). */
+export function throttledSweepLiveAgentIds(readAgents, { intervalMs = 30_000, clock = Date.now, holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
+  return throttledLiveCwds(readAgents, { intervalMs, clock, pick: (agents) => sweepLiveAgentIds(agents, { now: clock(), holdMs, idleMs }) });
 }
 
 /** idea-3484: throttledLiveCwds with the sweep's rule (sweepLiveAgentCwds: idle finished workers do not hold). */
@@ -2124,6 +2225,7 @@ export function sweepMergedWorktrees(
       const res = removeSweptWorktree(repoRoot, wt.path, {
         git, buildOutput: dirt.buildOutput, deadline: step.deadline, livePick: removalLivePick,
         approveRemoval: approveRemoval && (() => approveRemoval(wt)),
+        inUseProbe,
       });
       if (res.removed) {
         r.action = "removed";
@@ -2132,7 +2234,11 @@ export function sweepMergedWorktrees(
     }
   });
 
-  if (apply && removedAny && prune) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
+  if (apply && removedAny && prune) {
+    for (const r of results) {
+      if (r.action === "removed") pruneWorktreeEntry(repoRoot, r.path);
+    }
+  }
   return { repoRoot: repoRootAbs, apply, defaultBranch: def.name, refs: def.refs, results };
 }
 
@@ -2797,7 +2903,7 @@ export function archiveWorktree(
   if (why2) return rollback(why2);
   const res = removeSweptWorktree(repoRoot, base, { git, buildOutput: sc.buildDirs ?? [], force: true });
   if (res.reason?.startsWith("live-cwd")) return rollback(res.reason);
-  if (res.removed) tryGit(git, ["worktree", "prune"], repoRoot);
+  if (res.removed) pruneWorktreeEntry(repoRoot, base);
   return { archived: true, ref, commit, removed: res.removed, ...(res.removed ? {} : { removeReason: res.reason }) };
 }
 
@@ -3087,6 +3193,20 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
       links.skipped.push({ rel: l.rel, why: `link-failed (${e?.code ?? "error"})` });
     }
   }
+  out.links = links;
+  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
+  let verified = false;
+  try {
+    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
+    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
+    const sc = scanWorktreeNoFollow(dest);
+    const plan = planWip(dest, { git, links: sc.links });
+    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
+  } catch {}
+  out.verified = verified;
+  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
+  // idea-2468: attach deps / start background pnpmInstall only after verification passes, so a failed restore never
+  // triggers an install and the verification scan never races node_modules writes.
   if (isPnpmRepo(dest)) {
     // idea-1801: pnpm repos need a real install, never a junction; same background install as create
     try {
@@ -3105,18 +3225,6 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules
   } catch {}
-  out.links = links;
-  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
-  let verified = false;
-  try {
-    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
-    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
-    const sc = scanWorktreeNoFollow(dest);
-    const plan = planWip(dest, { git, links: sc.links });
-    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
-  } catch {}
-  out.verified = verified;
-  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
   const retired = `${RESTORED_REF_PREFIX}${unit}/${now}`;
   if (tryGit(git, ["update-ref", "-m", `vs-archive restored ${unit}`, retired, commit, ""], repo) !== null) {
     tryGit(git, ["update-ref", "-d", ref, commit], repo);

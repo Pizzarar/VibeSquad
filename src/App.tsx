@@ -75,7 +75,7 @@ import { readDarkroomProject } from "./darkroomLogic";
 import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
-import { takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
+import { navigateFromPhoneLayersToUrl, takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { useSkinAttribute } from "./useSkin";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -256,12 +256,29 @@ export async function startLaneBrainstorm(opts: {
 }
 
 // Fire a desktop notification (and the optional chime) when an agent newly needs you. Settings ›
-// Notifications picks which events alert.
-function useAttentionAlerts(members: Member[]) {
+// Notifications picks which events alert. On a phone or remote session without OS notification
+// permission, show a tappable in-app toast instead (never doubling up when OS notifications are granted).
+function openAlertAgent(teamId: string, agentId: string, onPhone: boolean) {
+  closeBlueprint("replace");
+  closeDarkroom("replace");
+  closeStorybook("replace");
+  if (onPhone) {
+    const search = serializeUrlState({ team: teamId, agent: agentId }, location.search);
+    history.pushState({ phoneWorkerPushed: true }, "", `${location.pathname}${search}${location.hash}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    return;
+  }
+  selectAgent(agentId);
+}
+
+function useAttentionAlerts(members: Member[], phoneShell: boolean) {
   const seen = useRef(new Map<string, string>());
   useEffect(() => {
     const prefs = getPrefs();
     let chime = false;
+    const osGranted = "Notification" in window && Notification.permission === "granted";
+    const inAppFallback = !osGranted && (phoneShell || isRemote());
+    const raised: Array<{ title: string; reason: string; tone: NonNullable<Member["attention"]>["tone"]; teamId: string; agentId: string }> = [];
     for (const m of members) {
       const key = m.attention ? `${m.attention.tone}:${m.attention.reason}` : "";
       const prev = seen.current.get(m.agent.id);
@@ -270,12 +287,32 @@ function useAttentionAlerts(members: Member[]) {
       if (!key || prev === undefined || prev === key || !alertEnabled(m.attention!.tone, prefs)) continue;
       if (!claimAlert(m.agent.id, m.attention!.tone)) continue; // the daemon event already alerted
       chime = true;
-      if ("Notification" in window && Notification.permission === "granted") {
-        new Notification(`${m.team.name}: ${agentDisplayName(m.agent, { isHubLaneId })}`, { body: m.attention!.reason, tag: m.agent.id });
+      const title = `${m.team.name}: ${agentDisplayName(m.agent, { isHubLaneId })}`;
+      const reason = m.attention!.reason;
+      if (osGranted) {
+        new Notification(title, { body: reason, tag: m.agent.id });
+      } else if (inAppFallback) {
+        raised.push({ title, reason, tone: m.attention!.tone, teamId: m.team.id, agentId: m.agent.id });
       }
     }
+    if (raised.length > 0) {
+      const first = raised[0];
+      const extra = raised.length > 1 ? ` (+${raised.length - 1} more)` : "";
+      const toNeeds = raised.length > 1 || first.tone === "needs-you";
+      showPinToast(`${first.title}${extra}`, {
+        detail: first.reason,
+        durationMs: 6000,
+        action: {
+          label: toNeeds ? "Open Needs you" : "Open chat",
+          onClick: () => {
+            if (toNeeds) openTopNeedsYou();
+            else openAlertAgent(first.teamId, first.agentId, phoneShell);
+          },
+        },
+      });
+    }
     if (chime && prefs["notify.sound"]) playAlertChime();
-  }, [members]);
+  }, [members, phoneShell]);
 }
 
 const quotaTone = (pct?: number) => (pct === undefined ? "" : pct >= 85 ? "hot" : pct >= 60 ? "warn" : "ok");
@@ -1605,7 +1642,7 @@ export function App() {
   const [showArchived, setShowArchived] = useState(false);
   const [dateGroup, setDateGroup] = useState<DateBucket | "all">("all");
   const archivedMembers = useMemo(() => resolve(archivedAgents), [archivedAgents, teamsVersion]);
-  useAttentionAlerts(members);
+  useAttentionAlerts(members, phoneShell);
   // Settings › App › "Confirm before closing while agents run": the beforeunload hook in drafts.ts asks this.
   const membersRef = useRef(members);
   membersRef.current = members;
@@ -1800,8 +1837,7 @@ export function App() {
       return;
     }
     const search = serializeUrlState({ team: conferenceTarget?.squad ?? activeTeamId, agent: null }, location.search);
-    history.replaceState(history.state, "", `${location.pathname}${search}${location.hash}`);
-    window.dispatchEvent(new PopStateEvent("popstate"));
+    navigateFromPhoneLayersToUrl(`${location.pathname}${search}${location.hash}`, { replace: true });
   };
   const popGen = useRef(0); // U2: the latest pop, synchronously (navGen is its render-time copy); the URL sync waits for BoringApp to land it
   useEffect(() => {
@@ -2278,8 +2314,7 @@ export function App() {
         onDecision={() => {
           const search = serializeUrlState({ team: null, agent: null, view: "decisions" }, location.search);
           if (search === location.search) return;
-          history.pushState(null, "", `${location.pathname}${search}${location.hash}`);
-          window.dispatchEvent(new PopStateEvent("popstate"));
+          navigateFromPhoneLayersToUrl(`${location.pathname}${search}${location.hash}`);
         }}
         actions={paletteActions}
       />

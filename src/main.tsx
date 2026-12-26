@@ -27,6 +27,8 @@ import "./styles.css";
 import "./boring.css";
 import "./boring-fonts.css";
 import "./shellV2MockSkin.css";
+// Loaded up front (after shellV2MockSkin.css) so Decide never flashes unstyled or shows fake window buttons on phones.
+import "./boringDecideMock.css";
 import "./mockStation.css";
 
 // ?cast=1 shows the whole cast for art review; it needs no daemon.

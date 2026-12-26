@@ -32,6 +32,7 @@ import {
   parkedByTriage,
   triageInboxCards,
 } from "../server/inbox.mjs";
+import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
 import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
 
@@ -40,7 +41,7 @@ import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
-import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
+import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
@@ -105,6 +106,7 @@ import {
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
+  throttledSweepLiveAgentIds,
   throttledSweepLiveCwds,
   landOrDropReport,
   formatLandOrDrop,
@@ -112,6 +114,7 @@ import {
   worktreeInUse,
   liveAgentCwds,
   sweepLiveAgentCwds,
+  sweepLiveAgentIds,
   holdAgentCwds,
   cleanupProjectsFolder,
   resolveManagedWorktreeRoot,
@@ -311,6 +314,7 @@ export function parseArgs(argv) {
   const flags = { _: [], ref: [], alt: [] };
   const valued = new Set([
     "reason",
+    "toSquad",
     "steer",
     "agent",
     "team",
@@ -737,6 +741,7 @@ Usage:
   vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
+  vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
@@ -796,12 +801,12 @@ Usage:
     preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA. NOTE: building a branch runs that branch's own vite config (same trust as running its tests); the build env is scrubbed (no VIBESQUAD_*/tokens, HOME/TMPDIR in the scratch) and sync-runtime is never run. Hit repros are limited to node <script in the branch> or npm test|run <script>
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
-  vs task list [--lane <lane>] [--json]
-  vs task add <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task list [@<lane>] [--lane <lane>] [--json]
+  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     A new unit; refuses an id that exists.
-  vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
-    vs task @<lane> list|add|set ... is short for --lane <lane>.
+    vs task @<lane> list|add|set ... and vs task list|add|set @<lane> ... are short for --lane <lane>.
   vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
   vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]
@@ -919,7 +924,12 @@ async function commandLog(flags) {
     if (typeof flags.overrideCaller !== "string" || typeof flags.overrideLane !== "string") {
       throw new Error('usage: vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>');
     }
-    textRaw = formatReviewOverrideAuth({ caller: flags.overrideCaller, lane: flags.overrideLane, note: textRaw });
+    textRaw = formatReviewOverrideAuth({
+      caller: flags.overrideCaller,
+      lane: flags.overrideLane,
+      note: textRaw,
+      canonicalizeLane: (raw) => canonicalOverrideLane(raw, loadTeamsFile().teams, identity.team?.id ?? identity.team),
+    });
   }
   if (overrideWindowAuth) {
     if (rawType !== "decision") throw new Error("--override-lanes/--override-until/--override-model apply to decision entries only");
@@ -1523,7 +1533,46 @@ async function commandInbox(flags) {
     return 0;
   }
 
-  throw new Error(`unknown inbox subcommand "${sub}". Use: vs inbox add | list | triage | reply`);
+  if (sub === "move") {
+    const cardId = String(flags._.shift() ?? "").trim();
+    const toSquad = String(flags.toSquad ?? "").trim();
+    const reason = flags.reason ? String(flags.reason).trim() : undefined;
+    const dryRun = Boolean(flags.dryRun);
+    if (!cardId || !toSquad) {
+      throw new Error('inbox move needs a card id and target Squad: vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]');
+    }
+    const me = resolveIdentity(flags, { recordWins: true });
+    const ctx = createContext({ env: process.env, identity: callerIdentity(me) });
+    const caller = agentCallerOf(ctx);
+    if (caller) {
+      await verifyCaller(ctx);
+    } else if (!(await hasOwnerProof(ctx))) {
+      throw new Error("vs inbox move: no owner proof; only the owner's shell or the card's Squad Overlord may move a card between Squads.");
+    }
+    const body = { cardId, toSquad, ...(reason ? { reason } : {}), ...(dryRun ? { dryRun: true } : {}) };
+    let res;
+    if (caller) {
+      res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
+    } else {
+      try {
+        res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
+      } catch (e) {
+        if (e?.unreachable) {
+          res = await moveInboxCard({ ...body, baseHome }, undefined, { caller: { kind: "owner" } });
+        } else {
+          throw e;
+        }
+      }
+    }
+    if (res.dryRun) {
+      process.stdout.write(`[dry-run] would move ${res.oldCardId} (${res.fromSquad.id}) → Squad ${res.toSquad.name} (${res.toSquad.id}, _unassigned)${reason ? ` — ${reason}` : ""}\n`);
+    } else {
+      process.stdout.write(`moved ${res.oldCardId} → ${res.newCardId} in Squad ${res.toSquad.name} (${res.toSquad.id})\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`unknown inbox subcommand "${sub}". Use: vs inbox add | list | triage | reply | move`);
 }
 
 const WHO_TARGETS = new Set(["lead", "brainstorm", "buddy", "workers", "worker", "all"]);
@@ -3192,16 +3241,22 @@ async function commandOpen(flags) {
 export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   const lines = [];
   const code = String(p.code ?? "");
+  const hasDirect = typeof p.pairUrl === "string" && p.pairUrl.length > 0;
+  const relayLink = typeof p.relay?.link === "string" && p.relay.link.length > 0 ? p.relay.link : "";
   lines.push(`Pairing code:   ${code.slice(0, 3)} ${code.slice(3)}   (expires ${p.expiresAt ? new Date(p.expiresAt).toLocaleTimeString() : "in 5 min"})`);
   if (p.role === "bug-tester") lines.push(`Role:           bug-tester [${(p.allowedTeams ?? []).join(", ")}]  (Log Bug + Bug Desk chat only)`);
-  if (p.pairUrl) lines.push(`Pairing link:   ${p.pairUrl}`);
+  if (hasDirect) lines.push(`Pairing link:   ${p.pairUrl}`);
+  else if (relayLink) lines.push(`Direct pairing: unavailable (using relay)`);
+  if (relayLink) lines.push(`Relay link:     ${relayLink}`);
+  if (p.relay?.browserLink) lines.push(`Relay browser:  ${p.relay.browserLink}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
   if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
-  if (p.relay?.link) lines.push(`Relay link:     ${p.relay.link}`);
-  if (p.relay?.browserLink) lines.push(`Browser link:   ${p.relay.browserLink}`);
-  lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
-  if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
+  if (hasDirect || p.caFingerprint?.full || p.caFingerprint?.short) {
+    lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
+  }
+  const hostId = p.hostId || p.relay?.hostId;
+  if (hostId) lines.push(`Host id:        ${hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
   const apkShaFull = typeof p.androidApkSha256?.full === "string" && /^[0-9a-f]{64}$/i.test(p.androidApkSha256.full) ? p.androidApkSha256.full : "";
   if (p.androidApkAvailable && p.androidApkHttpUrl && apkShaFull) {
@@ -3209,7 +3264,11 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
     lines.push(`APK SHA-256:    ${apkShaFull}`);
   }
   lines.push("");
-  lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  if (hasDirect) {
+    lines.push("Scan with the VibeSquad app (or open the link and type the code), then install the CA if asked.");
+  } else {
+    lines.push("Scan with the VibeSquad app (or open the relay link) to pair over the relay.");
+  }
   lines.push(`Paired devices: vs devices list   ·   lost phone: vs devices revoke <id|--all>   (port ${port})`);
   return lines.join("\n") + "\n" + (qr ? "\n" + qr : "");
 }
@@ -3230,9 +3289,9 @@ export async function requestPairStart({ port = Number(process.env.VIBESQUAD_POR
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`pairing refused (${res.status}): ${body?.error ?? "is the server running this version?"}`);
-  if (typeof body?.code !== "string" || (typeof body?.pairUrl !== "string" && typeof body?.relay?.link !== "string")) {
-    throw new Error("unexpected pair/start response");
-  }
+  const hasDirect = typeof body?.pairUrl === "string" && body.pairUrl.length > 0;
+  const hasRelay = typeof body?.relay?.link === "string" && body.relay.link.length > 0;
+  if (typeof body?.code !== "string" || (!hasDirect && !hasRelay)) throw new Error("unexpected pair/start response");
   return body;
 }
 
@@ -3264,7 +3323,7 @@ async function commandPair(flags) {
     return 0;
   }
   const { qrTerminal } = await import("../server/qr.mjs");
-  const qrTarget = p.pairUrl || p.relay?.link || "";
+  const qrTarget = plain.pairUrl || plain.relay?.link || "";
   const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
   process.stdout.write(formatPairOutput(plain, qr, { port }));
   return 0;
@@ -3499,15 +3558,44 @@ function commandSpec(flags) {
   throw new Error(`unknown spec subcommand "${sub}". Use: vs spec show | write`);
 }
 
+const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]';
+
+function sameTaskLane(a, b, preferTeamId = "") {
+  const hitA = findLane(a, preferTeamId);
+  const hitB = findLane(b, preferTeamId);
+  if (hitA && hitB) return hitA.team.id === hitB.team.id && hitA.lane.id === hitB.lane.id;
+  if (hitA || hitB) return false;
+  return String(a).trim().replace(/^@+/, "").toLowerCase() === String(b).trim().replace(/^@+/, "").toLowerCase();
+}
+
 function commandTask(flags) {
-  const [handle, ...rest] = flags._;
-  if (/^@./.test(handle ?? "")) flags = { ...flags, _: rest, lane: flags.lane ?? handle };
-  const identity = resolveIdentity(flags);
-  const rootDir = LANE_SPEC_ROOT;
-  const baseDir = laneArtifactBase(identity, rootDir);
-  const sub = String(flags._[0] ?? "list").toLowerCase();
+  let args = flags._;
+  let laneHandle;
+  if (/^@./.test(args[0] ?? "")) {
+    [laneHandle, ...args] = args;
+  }
+  const sub = String(args[0] ?? "list").toLowerCase();
+  if (!laneHandle && ["list", "ls", "set", "add"].includes(sub) && /^@./.test(args[1] ?? "")) {
+    laneHandle = args[1];
+    args = [args[0], ...args.slice(2)];
+  }
+  if (laneHandle !== undefined) {
+    if (flags.lane !== undefined && !sameTaskLane(laneHandle, flags.lane, flags.team || "")) {
+      throw new Error(`conflicting lane "${laneHandle}" and --lane "${flags.lane}". Use only one.`);
+    }
+    flags = { ...flags, _: args, lane: laneHandle };
+  } else {
+    flags = { ...flags, _: args };
+  }
 
   if (sub === "list" || sub === "ls") {
+    const extra = args.slice(1);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task [@<lane>] list [--lane <lane>] [--json]`);
+    }
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const board = readLaneTasks(identity.team.id, identity.lane, rootDir, baseDir);
     if (flags.json) {
       process.stdout.write(JSON.stringify(board, null, 2) + "\n");
@@ -3522,8 +3610,12 @@ function commandTask(flags) {
   }
 
   if (sub === "set" || sub === "add") {
-    const id = String(flags._[1] ?? "").trim();
-    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]`);
+    const id = String(args[1] ?? "").trim();
+    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    const extra = args.slice(2);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    }
     const status = flags.status !== undefined ? String(flags.status) : undefined;
     if (status && !["todo", "running", "done", "blocked"].includes(status)) {
       throw new Error(`--status must be todo|running|done|blocked (got "${status}")`);
@@ -3537,6 +3629,9 @@ function commandTask(flags) {
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
 
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
@@ -3547,7 +3642,7 @@ function commandTask(flags) {
     return 0;
   }
 
-  throw new Error(`unknown task subcommand "${sub}". Use: vs task list | add | set`);
+  throw new Error(`unknown task subcommand "${sub}". Use: vs task [@<lane>] list | add | set`);
 }
 
 const PROMISE_USAGE = [
@@ -3558,11 +3653,15 @@ const PROMISE_USAGE = [
   '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
 ].join("\n");
 
+const PROMISE_READ_SUBS = new Set(["list", "ls"]);
+
 /**
  * Caller check for `vs promise`: lead, Overlord (hub lead) of the target Squad, or owner shell (owner proof, no agent env).
+ * Read-only `list`/`ls` also allows verified same-Squad workers and Buddies (idea-3712).
  * Uses the same verified-token pattern as assertPinAdminCaller / assertRestartCaller (never trusts VS_ROLE/VS_LANE/VS_TEAM).
  */
 export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = process.env, { identity = null, hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env) } = {}) {
+  const isRead = PROMISE_READ_SUBS.has(String(sub ?? "").toLowerCase());
   const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
   const hasToken = Boolean(String(env.VS_AGENT_TOKEN ?? "").trim());
   if (!id || !isRunnerId(id)) {
@@ -3591,7 +3690,7 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
   }
   const role = String(who.role ?? "").trim().toLowerCase();
   const callerTeam = String(who.team?.id ?? "").trim();
-  if (role !== "lead") {
+  if (!isRead && role !== "lead") {
     throw new Error(`vs promise ${sub}: ${id} is a ${role || "worker"}; only a lead, the Overlord or the owner may run vs promise.`);
   }
   const wantTeam = String(teamId ?? "").trim();
@@ -3601,7 +3700,8 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
     const wantCanon = wantHit.kind === "found" ? wantHit.team.id : wantTeam;
     const callerCanon = callerHit.kind === "found" ? callerHit.team.id : callerTeam;
     if (!callerCanon || callerCanon.toLowerCase() !== wantCanon.toLowerCase()) {
-      throw new Error(`vs promise ${sub}: ${id} is a lead of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
+      const whoLabel = role === "lead" ? "lead" : role || "worker";
+      throw new Error(`vs promise ${sub}: ${id} is a ${whoLabel} of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
     }
   }
   return { owner: false, id, role, team: callerTeam, lane: who.lane ?? "" };
@@ -4917,6 +5017,7 @@ function commandWorktree(flags) {
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
     let liveCwds = null;
+    let liveIds = null;
     let wtLiveCwds = null;
     let holdCwds = null;
     let creatorCwds = null;
@@ -4927,7 +5028,8 @@ function commandWorktree(flags) {
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
-        // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
+        liveIds = sweepLiveAgentIds(agents);
+        // idea-3484 + idea-3793: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch cwd holds keep the full liveCwds set, while scratch holder IDs use sweepLiveAgentIds.
         wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own
@@ -4950,7 +5052,8 @@ function commandWorktree(flags) {
     // idea-2040: managed scratch is judged in the same pass under the same lock (forge dirs); remote records that pass every
     // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
     const scratchRoot = resolveManagedScratchRoot();
-    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null;
+    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
+    const refreshScratchIds = apply ? throttledSweepLiveAgentIds(() => listRunnerAgentsSync({ requireComplete: true }), { intervalMs: 0 }) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds: wtLiveCwds,
@@ -4962,8 +5065,10 @@ function commandWorktree(flags) {
               root: scratchRoot,
               apply,
               liveCwds,
+              liveAgentIds: liveIds,
               creatorCwds,
               refreshLiveCwds: refreshScratchCwds,
+              refreshLiveAgentIds: refreshScratchIds,
               heartbeat,
               dryRunGoneBranches: apply ? null : new Set((report?.repos ?? []).flatMap((r) => (r.results ?? []).filter((x) => x.action === "would-remove" && x.branch).map((x) => x.branch))),
             }),
@@ -4992,11 +5097,15 @@ function commandWorktree(flags) {
         if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);
         // H4: the apply re-judge needs the roster (a live cwd in the unit's worktree keeps its remote dir); re-read it now.
         let remoteLiveCwds = null;
+        let remoteLiveIds = null;
         try {
-          const agents = listRunnerAgentsSync();
-          if (agents.length) remoteLiveCwds = liveAgentCwds(agents);
+          const agents = listRunnerAgentsSync({ requireComplete: true });
+          if (agents.length) {
+            remoteLiveCwds = liveAgentCwds(agents);
+            remoteLiveIds = sweepLiveAgentIds(agents);
+          }
         } catch {}
-        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds });
+        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds, liveAgentIds: remoteLiveIds });
         res.scratch = { ...res.scratch, remoteResults: remote.results, ...(remote.busy ? { remoteBusy: true } : {}) };
         const s = res.summary?.scratch;
         if (s) {
@@ -5281,8 +5390,23 @@ export async function commandController(flags, ctx = createContext(), out = s =>
   return 0;
 }
 
+const SCHEDULER_WORK_ID_RE = /^wrk_[a-z0-9]+_[a-f0-9]{6}$/;
+
+/** Explicit allowlist of read-only `vs scheduler` actions agents may run; everything else stays owner-only. */
+export function isSchedulerReadAction(flags) {
+  const [action = "status", target, value, extra] = flags._;
+  if (extra || flags.workId) return false;
+  if (action === "slots") return !target;
+  if (action === "status") return !value;
+  if (action === "work" && target === "list") return !value;
+  if (action === "work" && target === "show") return SCHEDULER_WORK_ID_RE.test(value);
+  return false;
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
-  assertOwnerShell("vs scheduler", ctx.env);
+  if (!isSchedulerReadAction(flags)) assertOwnerShell("vs scheduler", ctx.env);
+  // Ensure a partial ctx ({ env, fetch }) still resolves agent identity from ctx.env so an agent shell never falls back to owner auth.
+  if (ctx?.identity === undefined) ctx = { ...ctx, identity: createContext({ env: ctx?.env }).identity };
   const [action = "status", target, value, extra] = flags._;
   const base = "/__vibesquad/scheduler";
   const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
@@ -5311,7 +5435,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     if (project) query.set("project", project);
     if (flags.lane) query.set("lane", flags.lane);
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
-  } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
+  } else if (action === "work" && SCHEDULER_WORK_ID_RE.test(value)) {
     const path = base + "/work/" + value;
     if (target === "dispatch" || target === "reset-dispatch") {
       const reset = target === "reset-dispatch";

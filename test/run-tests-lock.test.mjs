@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { callerAgentId, finishSlot, readLast, readQueue, suitePaths, tryAcquireSlot, waitForSlot } from "../scripts/suite-lock.mjs";
+import { callerAgentId, classifyTestRun, finishSlot, readLast, readQueue, SMALL_MAX_FILES, SMALL_SLOT_MAX, smallLockPath, smallQueuePaths, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "../scripts/suite-lock.mjs";
 import { acquireStartLock, readLock } from "../runner/lock.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -306,7 +306,9 @@ const RUN_TESTS = path.join(root, "scripts", "run-tests.mjs");
 test("run-tests.mjs: a normal run keeps the spec output, writes the last record, and leaves no lock", { timeout: 60000 }, (t) => {
   const dir = tmp(t);
   const { pass, fail } = suiteFiles(dir);
-  const r = spawnSync(process.execPath, [RUN_TESTS, pass, fail], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "agent-e2e" }), encoding: "utf8" });
+  // Use a glob pattern so the run takes the main suite slot (small-lane runs do not write the shared last record).
+  const glob = path.join(dir, "*.test.mjs").split(path.sep).join("/");
+  const r = spawnSync(process.execPath, [RUN_TESTS, glob], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "agent-e2e" }), encoding: "utf8" });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stdout, /✔ ok case/);
   assert.match(r.stdout, /✖ bad case/);
@@ -319,14 +321,15 @@ test("run-tests.mjs: a normal run keeps the spec output, writes the last record,
   assert.deepEqual([last.tests, last.pass, last.fail], [2, 1, 1]);
   assert.deepEqual(last.failingFiles, [path.relative(root, fail).split(path.sep).join("/")]);
   assert.equal(last.full, false, "file args = a partial run");
-  assert.deepEqual(last.files, [pass, fail]);
+  assert.deepEqual(last.files, [glob]);
   assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("vibesquad-")), ["vibesquad-npm-test-last.json"], "no lock, queue or summary left");
 });
 
 test("run-tests.mjs: a non-zero exit with no counted failure records fail >= 1, never a silent pass", { timeout: 60000 }, (t) => {
   const dir = tmp(t);
-  const missing = path.join(dir, "missing.test.mjs");
-  const r = spawnSync(process.execPath, [RUN_TESTS, missing], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir }), encoding: "utf8" });
+  // > SMALL_MAX_FILES puts the run on the main suite slot so it writes the shared last record.
+  const missing = Array.from({ length: SMALL_MAX_FILES + 1 }, (_, i) => path.join(dir, `missing-${i}.test.mjs`));
+  const r = spawnSync(process.execPath, [RUN_TESTS, ...missing], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir }), encoding: "utf8" });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   const last = JSON.parse(readFileSync(path.join(dir, "vibesquad-npm-test-last.json"), "utf8"));
   assert.ok(last.fail >= 1, JSON.stringify(last));
@@ -335,18 +338,30 @@ test("run-tests.mjs: a non-zero exit with no counted failure records fail >= 1, 
   assert.equal(existsSync(path.join(dir, "vibesquad-npm-test.lock")), false);
 });
 
-test("run-tests.mjs: without --queue a held slot still exits 1; with --queue it waits and then runs", { timeout: 60000 }, async (t) => {
+test("run-tests.mjs: without --queue a held full slot refuses non-small runs; with --queue they wait and then run", { timeout: 60000 }, async (t) => {
   const dir = tmp(t);
   const paths = suitePaths(dir);
   const { pass } = suiteFiles(dir);
+  // 5 files (> SMALL_MAX_FILES) is classified as a non-small run and uses the full-suite slot.
+  const many = Array.from({ length: SMALL_MAX_FILES + 1 }, (_, i) => {
+    const f = path.join(dir, `many-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("ok", () => {});\n');
+    return f;
+  });
   const env = cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir });
   const held = tryAcquireSlot(paths, { agentId: "holder" });
-  const refused = spawnSync(process.execPath, [RUN_TESTS, pass], { cwd: root, env, encoding: "utf8" });
+  const refused = spawnSync(process.execPath, [RUN_TESTS, ...many], { cwd: root, env, encoding: "utf8" });
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /npm test refused: another suite is running \(pid \d+, agent holder/);
   assert.equal(readLock(paths.lock).agentId, "holder");
 
-  const q = spawn(process.execPath, [RUN_TESTS, "--queue", pass], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  // idea-3534: a single-file run uses the small lane and runs immediately even while the full slot is held.
+  const solo = spawnSync(process.execPath, [RUN_TESTS, "--queue", pass], { cwd: root, env, encoding: "utf8" });
+  assert.equal(solo.status, 0, solo.stdout + solo.stderr);
+  assert.match(solo.stdout, /ℹ pass 1/);
+  assert.equal(readLock(paths.lock).agentId, "holder", "full slot holder untouched by small run");
+
+  const q = spawn(process.execPath, [RUN_TESTS, "--queue", ...many], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   q.stdout.on("data", (d) => (out += d));
   q.stderr.on("data", (d) => (out += d));
@@ -354,11 +369,164 @@ test("run-tests.mjs: without --queue a held slot still exits 1; with --queue it 
   await until(() => out.includes("npm test queued: #1 of 1"), "queued position printed");
   finishSlot(paths, held);
   assert.equal(await code, 0, out);
-  assert.match(out, /ℹ pass 1/);
+  assert.match(out, new RegExp(`ℹ pass ${many.length}`));
   const last = readLast(paths);
-  assert.deepEqual([last.agentId, last.tests, last.pass, last.fail, last.failingFiles, last.full, last.files], [null, 1, 1, 0, [], false, [pass]], "--queue is not a file arg");
+  assert.deepEqual([last.agentId, last.tests, last.pass, last.fail, last.failingFiles, last.full, last.files], [null, many.length, many.length, 0, [], false, many], "--queue is not a file arg");
   assert.equal(existsSync(paths.lock), false);
   assert.equal(existsSync(paths.queue), false);
+});
+
+test("idea-3534: classifyTestRun only allows 1..SMALL_MAX_FILES explicit test files into the small lane", (t) => {
+  const dir = tmp(t);
+  const f = (n) => path.join(dir, n);
+  mkdirSync(f("subdir"));
+  mkdirSync(f("sneaky.test.mjs")); // directory named like a test file
+  const opts = { root: dir };
+
+  assert.deepEqual(classifyTestRun([], opts).full, true);
+  assert.equal(classifyTestRun([], opts).small, false);
+  assert.equal(classifyTestRun(["a.test.mjs"], opts).small, true);
+  assert.equal(classifyTestRun(["a.test.mjs", "b.test.ts", "c.spec.mjs", "d.fixture.mjs"], opts).small, true);
+  assert.equal(classifyTestRun(["a.test.mjs", "b.test.mjs", "c.test.mjs", "d.test.mjs", "e.test.mjs"], opts).small, false, "more than SMALL_MAX_FILES");
+  for (const bad of [
+    "test/*.test.mjs",
+    "test/a?.test.mjs",
+    "test/[ab].test.mjs",
+    "test/{a,b}.test.mjs",
+    "subdir",
+    "subdir/",
+    ".",
+    "sneaky.test.mjs",
+    "--test-name-pattern=foo",
+    "--shard=1/2",
+    "scripts/run-tests.mjs",
+    "",
+    "   ",
+  ]) {
+    const c = classifyTestRun([bad], opts);
+    assert.equal(c.small, false, `expected ${JSON.stringify(bad)} not to be small`);
+    assert.equal(c.full, false);
+  }
+  assert.equal(classifyTestRun([f("missing.test.mjs")], opts).small, true, "single missing test file fails fast in small lane");
+});
+
+test("idea-3534: small lane allows SMALL_SLOT_MAX concurrent runs, refuses/queues the next, and leaves full slot untouched", { timeout: 60000 }, async (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  const { pass } = suiteFiles(dir);
+  const env = cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir });
+  const full = tryAcquireSlot(paths, { agentId: "full-holder", full: true });
+  const s0 = tryAcquireSmallSlot(paths, { agentId: "s0", files: ["a.test.mjs"] });
+  const s1 = tryAcquireSmallSlot(paths, { agentId: "s1", files: ["b.test.mjs"] });
+  assert.ok(full && s0 && s1);
+  assert.equal(SMALL_SLOT_MAX, 2);
+  assert.equal(tryAcquireSmallSlot(paths, { agentId: "s2", files: ["c.test.mjs"] }), null, "3rd small slot refused");
+
+  const refused = spawnSync(process.execPath, [RUN_TESTS, pass], { cwd: root, env, encoding: "utf8" });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /npm test refused: all 2 small-run slots are busy/);
+
+  const q = spawn(process.execPath, [RUN_TESTS, "--queue", pass], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  q.stdout.on("data", (d) => (out += d));
+  q.stderr.on("data", (d) => (out += d));
+  const code = new Promise((r) => q.on("exit", r));
+  await until(() => out.includes("npm test queued (small lane): #1 of 1"), "small-lane queue position printed");
+  finishSlot(paths, s0);
+  assert.equal(await code, 0, out);
+  assert.match(out, /ℹ pass 1/);
+  finishSlot(paths, s1);
+  assert.equal(readLock(paths.lock).agentId, "full-holder", "full slot untouched");
+  assert.equal(existsSync(smallLockPath(paths, 0)), false);
+  assert.equal(existsSync(smallLockPath(paths, 1)), false);
+  assert.equal(existsSync(smallQueuePaths(paths).queue), false);
+  finishSlot(paths, full);
+});
+
+test("idea-3534: a crashed or stale small-slot holder is reclaimed without clobbering a full-suite last record or racing stealers", { timeout: 30000 }, async (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  const fullResult = { agentId: "full-run", pid: DEAD_PID, startedAt: 100, finishedAt: 200, full: true, files: [], tests: 10, pass: 10, fail: 0, failingFiles: [] };
+  writeFileSync(paths.last, JSON.stringify(fullResult));
+
+  // Dead holder in slot 0, stale live holder in slot 1.
+  writeFileSync(smallLockPath(paths, 0), JSON.stringify({ pid: DEAD_PID, agentId: "dead-s0", startedAt: 1, full: false, lane: "small", slotIndex: 0, files: ["a.test.mjs"] }));
+  writeFileSync(smallLockPath(paths, 1), JSON.stringify({ pid: process.pid, agentId: "stale-s1", startedAt: 2, full: false, lane: "small", slotIndex: 1, files: ["b.test.mjs"] }));
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  utimesSync(smallLockPath(paths, 1), old, old);
+
+  const stolen = [];
+  const next0 = tryAcquireSmallSlot(paths, { agentId: "new-s0", files: ["c.test.mjs"], onSteal: (old, reason, idx) => stolen.push({ pid: old.pid, reason, idx }) });
+  const next1 = tryAcquireSmallSlot(paths, { agentId: "new-s1", files: ["d.test.mjs"], onSteal: (old, reason, idx) => stolen.push({ pid: old.pid, reason, idx }) });
+  assert.ok(next0 && next1);
+  assert.deepEqual(stolen, [
+    { pid: DEAD_PID, reason: "dead", idx: 0 },
+    { pid: process.pid, reason: "stale", idx: 1 },
+  ]);
+  assert.deepEqual(readLast(paths), fullResult, "stealing dead/stale small slots must not clobber full-suite last record");
+  assert.equal(smallSlotHolders(paths).filter((h) => h.fresh).length, 2);
+  finishSlot(paths, next0);
+  finishSlot(paths, next1);
+
+  // Dead small-slot queued waiter is skipped and does not block waiters behind it.
+  const hold0 = tryAcquireSmallSlot(paths, { max: 1, agentId: "h0" });
+  const qp = smallQueuePaths(paths);
+  const now = Date.now();
+  writeFileSync(qp.queue, [
+    JSON.stringify({ op: "join", id: "dead-w", pid: DEAD_PID, agentId: "ghost", at: now }),
+  ].join("\n") + "\n");
+  const waiting = waitForSmallSlot(paths, { max: 1, agentId: "live-w", pollMs: 20 });
+  await sleep(40);
+  finishSlot(paths, hold0);
+  const won = await waiting;
+  assert.equal(won.agentId, "live-w");
+  finishSlot(paths, won);
+  assert.equal(existsSync(smallLockPath(paths, 0)), false);
+  assert.equal(existsSync(qp.queue), false);
+
+  // Racing stealers of a dead small-slot holder never both hold slot 0.
+  writeFileSync(smallLockPath(paths, 0), JSON.stringify({ pid: DEAD_PID, agentId: "dead-race", startedAt: 1, full: false, lane: "small", slotIndex: 0 }));
+  const A = 111, B = 222;
+  let raced = false;
+  const alive = (pid) => {
+    if (pid === DEAD_PID && !raced) {
+      raced = true;
+      assert.ok(tryAcquireSmallSlot(paths, { max: 1, pid: A, agentId: "A", alive: (p) => p === A }), "A steals first");
+    }
+    return pid === A;
+  };
+  assert.equal(tryAcquireSmallSlot(paths, { max: 1, pid: B, agentId: "B", alive }), null, "B must not also hold slot 0");
+  assert.equal(readLock(smallLockPath(paths, 0)).pid, A);
+  assert.equal(existsSync(`${smallLockPath(paths, 0)}.steal`), false);
+  rmSync(smallLockPath(paths, 0), { force: true });
+});
+
+test("M1 (idea-3534): a small-lane run finishing after a full-suite PASS does not overwrite the shared last record", { timeout: 60000 }, (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  const { pass, fail } = suiteFiles(dir);
+
+  // Full suite finishes with a PASS.
+  const fullSlot = tryAcquireSlot(paths, { agentId: "full-lead", full: true, files: [] });
+  assert.ok(fullSlot);
+  finishSlot(paths, fullSlot, { tests: 100, pass: 100, fail: 0, failingFiles: [] });
+  const expected = readLast(paths);
+  assert.equal(expected.full, true);
+  assert.equal(expected.fail, 0);
+  assert.equal(expected.agentId, "full-lead");
+
+  // Direct finishSlot on a small-lane slot leaves the shared record untouched and releases its own lock.
+  const smallSlot = tryAcquireSmallSlot(paths, { agentId: "small-worker", files: [fail] });
+  assert.ok(smallSlot);
+  finishSlot(paths, smallSlot, { tests: 1, pass: 0, fail: 1, failingFiles: [fail] });
+  assert.equal(existsSync(smallSlot.lockFile), false);
+  assert.deepEqual(readLast(paths), expected, "small finishSlot must preserve full-suite PASS record");
+
+  // End-to-end run-tests.mjs on the small lane also preserves the shared record (even when failing).
+  const r = spawnSync(process.execPath, [RUN_TESTS, pass, fail], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "small-e2e" }), encoding: "utf8" });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(readLast(paths), expected, "small run-tests.mjs must preserve full-suite PASS record");
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("vibesquad-")), ["vibesquad-npm-test-last.json"]);
 });
 
 // idea-309: a wedged file (test running, no events) is named, killed with its child process, and the run ends failed.
@@ -389,7 +557,12 @@ test("wedged", async () => {
   await new Promise(() => {});
 });
 `);
-  const r = spawnSync(process.execPath, [RUN_TESTS, hung], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_TEST_FILE_TIMEOUT_MS: "3000" }), encoding: "utf8", timeout: 80000 });
+  const okFiles = Array.from({ length: SMALL_MAX_FILES }, (_, i) => {
+    const f = path.join(dir, `ok-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("ok", () => {});\n');
+    return f;
+  });
+  const r = spawnSync(process.execPath, [RUN_TESTS, hung, ...okFiles], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_TEST_FILE_TIMEOUT_MS: "3000" }), encoding: "utf8", timeout: 80000 });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stderr, /TEST FILE TIMEOUT: .*hung\.test\.mjs/);
   const childPid = Number(readFileSync(pidFile, "utf8"));
@@ -531,7 +704,8 @@ test("run-tests.mjs: runs .test.ts files with hermetic preload and summary repor
     tsFail,
     'import test from "node:test";\ntest("ts bad", () => { const msg: string = "ts-boom"; throw new Error(msg); });\n',
   );
-  const r = spawnSync(process.execPath, [RUN_TESTS, tsPass, tsFail], {
+  const glob = path.join(dir, "*.test.ts").split(path.sep).join("/");
+  const r = spawnSync(process.execPath, [RUN_TESTS, glob], {
     cwd: root,
     env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "agent-ts" }),
     encoding: "utf8",

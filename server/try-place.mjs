@@ -1,8 +1,9 @@
 // What a build served by branch-preview-serve.mjs gets when (and only when) it is opened inside a frame, as the Try page does.
 // The frame is sandboxed with no origin of its own, so storage and service workers are stood in for. The script tells the Try page where
 // the owner is (address and scroll), goes back there on request, and holds the picture still while the owner draws on it.
-function bridge() {
+function bridge(basePath) {
   if (window.parent === window) return;
+  const base = typeof basePath === "string" && basePath.endsWith("/") ? basePath.slice(0, -1) : (basePath || "");
   for (const name of ["localStorage", "sessionStorage"]) {
     try { void window[name]; } catch {
       const kept = new Map();
@@ -41,7 +42,9 @@ function bridge() {
   }
   let last = "";
   const tell = () => {
-    const place = location.pathname + location.search + location.hash;
+    let p = location.pathname;
+    if (base && (p === base || p.startsWith(base + "/"))) p = p.slice(base.length) || "/";
+    const place = p + location.search + location.hash;
     const at = { vsTry: 1, place, scroll: [Math.round(scrollX), Math.round(scrollY)] };
     if (JSON.stringify(at) === last) return;
     last = JSON.stringify(at);
@@ -63,8 +66,8 @@ function bridge() {
 }
 
 /** Put the script ahead of everything else the page runs. */
-export function withTryPlace(html) {
-  const script = `<script>(${bridge})()</script>`;
+export function withTryPlace(html, { basePath = "" } = {}) {
+  const script = `<script>(${bridge})(${JSON.stringify(basePath)})</script>`;
   const head = /<head[^>]*>/i.exec(html) ?? /<!doctype[^>]*>/i.exec(html);
   return head ? html.slice(0, head.index + head[0].length) + script + html.slice(head.index + head[0].length) : script + html;
 }

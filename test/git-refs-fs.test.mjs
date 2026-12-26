@@ -234,3 +234,35 @@ test("H1 callers: null from git-refs-fs makes the duties sweep, spawn snapshot a
     assert.deepEqual(seen, ["for-each-ref"]);
   });
 });
+
+test("idea-3632: gitDirsFs ignores a stray empty .git dir (no HEAD) and respects GIT_CEILING_DIRECTORIES", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "vs-git-ceil-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  // Empty stray .git (like the Dec 23 ~/.cache/vibesquad-tmp/.git incident).
+  fs.mkdirSync(path.join(base, ".git"));
+  const child = path.join(base, "sub", "project");
+  fs.mkdirSync(child, { recursive: true });
+  assert.equal(await gitDirsFs(child, { env: {} }), null, "empty .git without HEAD is ignored");
+
+  // Even a real repo in an enclosing temp dir is not leaked past GIT_CEILING_DIRECTORIES.
+  fs.writeFileSync(path.join(base, ".git", "HEAD"), "ref: refs/heads/master\n");
+  assert.ok(await gitDirsFs(child, { env: {} }), "without ceiling, enclosing real .git is found");
+  const ceil = path.join(base, "sub");
+  assert.equal(await gitDirsFs(child, { env: { GIT_CEILING_DIRECTORIES: ceil } }), null, "ceiling stops upward walk");
+  assert.equal(
+    (await gitDirsFs(base, { env: { GIT_CEILING_DIRECTORIES: base } }))?.gitDir,
+    path.join(base, ".git"),
+    "git never excludes the starting directory itself",
+  );
+  assert.equal(
+    (await gitDirsFs(ceil, { env: { GIT_CEILING_DIRECTORIES: ceil } }))?.gitDir,
+    path.join(base, ".git"),
+    "ceiling on the starting directory does not block walking past it to an enclosing repo",
+  );
+
+  // A repo created INSIDE a subdir below the ceiling is still found.
+  fs.mkdirSync(path.join(child, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(child, ".git", "HEAD"), "ref: refs/heads/main\n");
+  const inner = await gitDirsFs(child, { env: { GIT_CEILING_DIRECTORIES: ceil } });
+  assert.equal(inner?.gitDir, path.join(child, ".git"));
+});

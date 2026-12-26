@@ -67,7 +67,8 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx
   .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from ${JSON.stringify(pathToFileURL(join(ROOT, "server", "token-flag-text.mjs")).href)}`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
-writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "drafts.mjs"), transformSync("drafts.ts", readFileSync(join(ROOT, "src", "drafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace(/from "\.\/drafts(?:\.ts)?"/, 'from "./drafts.mjs"'));
 writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(join(ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
@@ -87,9 +88,6 @@ const {
   notChoiceLabel,
   decisionOptionCount,
   nextNeedLookId,
-  GrantOverrideButton,
-  grantOverrideRequestBody,
-  showsGrantOverride,
 } = await import(pathToFileURL(join(dir, "BoringDecisionDesk.mjs")).href);
 const F = await import(pathToFileURL(join(dir, "decisionFilter.mjs")).href);
 
@@ -443,30 +441,4 @@ test("S2 CSS contracts (idea-1081, idea-1164, idea-1165): rail 8-char code paddi
   assert.match(s2Css, /\.boring-decision-banner-item\s*\{\s*display:\s*block;/);
   assert.match(s2Css, /\.boring-decision-card\.is-flash[,{]/);
   assert.match(css.slice(f1Start), /\.boring-decision-pill-staged-dot\s*\{/);
-});
-
-test("idea-3172: only a tagged override ask shows Grant review override; lean/option answers carry no grant fields", async () => {
-  const { renderToStaticMarkup } = await import("react-dom/server");
-  const React = (await import("react")).default;
-  const base = { id: "ny-00000000000000000abc", squad: "vibesquad", lane: "bug-chaser", askerId: "rn-lead", asker: { id: "rn-lead", title: "Bug Lead", live: true },
-    ask: "Allow Review round 3?", lean: "Allow one more round", alts: ["Split instead"], decides: "", kind: "yesno", structured: true };
-  const tagged = { ...base, reviewOverrideAsk: true };
-  assert.equal(showsGrantOverride(tagged), true);
-  assert.equal(showsGrantOverride(base), false);
-  assert.equal(showsGrantOverride({ ...tagged, action: { verb: "x", args: {} } }), false);
-  const html = renderToStaticMarkup(React.createElement(GrantOverrideButton, { item: tagged }));
-  assert.match(html, />Grant review override</);
-  assert.match(html, /data-testid="boring-decision-grant-btn-ny-00000000000000000abc"/);
-  assert.match(html, /Bug Lead only/);
-  assert.equal(renderToStaticMarkup(React.createElement(GrantOverrideButton, { item: base })), "");
-  assert.deepEqual(grantOverrideRequestBody(tagged), { id: tagged.id, asker: "rn-lead" });
-  for (const staged of [{ choice: "lean" }, { choice: "alt:0" }, { choice: "reply", text: "grant it" }]) {
-    const [a] = buildAnswerBatch([tagged], { [tagged.id]: staged });
-    assert.deepEqual(Object.keys(a).filter((k) => /grant/i.test(k)), [], JSON.stringify(a));
-  }
-  // The server answer batch drops any client grant field: only the grant-override endpoint mints.
-  const [v] = validateAnswerBatch({ answers: [{ id: tagged.id, choice: "lean", grantOverride: true }] });
-  assert.equal("grantOverride" in v, false);
-  assert.match(ddSrc, /"\/__vibesquad\/decisions\/grant-override"/);
-  assert.match(readFileSync(join(ROOT, "src", "ShellV2RightStack.tsx"), "utf8"), /<GrantOverrideButton item=\{item\}/);
 });

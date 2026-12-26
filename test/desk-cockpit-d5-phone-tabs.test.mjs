@@ -15,32 +15,50 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
   if (specifier === "./shellV2RailInitials") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const railInitials = (n) => n.slice(0, 2).toUpperCase();"))}`;
   if (specifier === "./skyZonesLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const skyZonesFor = () => ({ overlord: { member: null } });"))}`;
   if (specifier === "./pixel") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const inkFor = () => '#000';"))}`;
+  if (specifier === "./phoneBack") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const isPhoneBackPop = () => false;"))}`;
   if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const opensHere = () => true;"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });
-const { ShellV2PhoneTabs } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
+const { ShellV2PhoneTabs, countToTry } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
 
-test("phone tabs: Home, Chat, Try, one Needs you entry with its count; no Decide, Direction, or Projects", () => {
+test("phone tabs: Home, Chat, Timeline, Try, one Needs you entry with its count; no Decide, Direction, or Projects", () => {
   const props = { active: "Needs", onPick: () => {}, needsCount: 3 };
   const html = renderToStaticMarkup(ShellV2PhoneTabs(props));
   const tabs = [...html.matchAll(/id="shell-v2-phone-tab-(\w+)"[^>]+aria-selected="(true|false)"/g)];
-  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [["home", "false"], ["chat", "false"], ["try", "false"], ["needs", "true"]]);
+  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [
+    ["home", "false"],
+    ["chat", "false"],
+    ["timeline", "false"],
+    ["try", "false"],
+    ["needs", "true"],
+  ]);
   assert.match(html, /Needs you<span class="shell-v2-decide-count">3<\/span>/);
   assert.doesNotMatch(html, /Decide|Direction|Projects/);
   assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction|Projects/);
   assert.match(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 3 })), /Try<span class="shell-v2-decide-count">3<\/span>/);
+  assert.match(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: "3+" })), /Try<span class="shell-v2-decide-count">3\+<\/span>/);
   assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 0 })), /shell-v2-decide-count/);
   assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: null })), /shell-v2-decide-count/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: "" })), /shell-v2-decide-count/);
+});
+
+test("countToTry keeps the '+' suffix on partial digests and hides when partial count is 0", () => {
+  const item = { kind: "preview", label: "HUD", href: "/__fixture/preview.html" };
+  assert.equal(countToTry({ projects: [{ projectId: "alpha", playable: [item, { ...item, label: "Map", href: "/__fixture/map.html" }] }] }), 2);
+  assert.equal(countToTry({ registryFault: { title: "Unavailable" }, projects: [{ projectId: "alpha", playable: [item] }] }), "1+");
+  assert.equal(countToTry({ projects: [{ projectId: "alpha", playable: [item] }, { projectId: "beta" }] }), "1+");
+  assert.equal(countToTry({ registryFault: { title: "Unavailable" }, projects: [{ projectId: "alpha", playable: [] }] }), null);
+  assert.equal(countToTry(null), null);
 });
 
 test("phone tab navigation wraps and focuses the same tab it activates", () => {
   const actions = [];
   const { props } = ShellV2PhoneTabs({ active: "Home", onPick: tab => actions.push(tab), needsCount: 0 });
-  const currentTarget = { querySelectorAll: () => Array.from({ length: 4 }, (_, index) => ({ focus: () => actions.push(index) })) };
+  const currentTarget = { querySelectorAll: () => Array.from({ length: 5 }, (_, index) => ({ focus: () => actions.push(index) })) };
   const preventDefault = () => actions.push("handled");
   props.onKeyDown({ key: "Tab", currentTarget, preventDefault });
   assert.deepEqual(actions, []);
   props.onKeyDown({ key: "ArrowLeft", currentTarget, preventDefault });
-  assert.deepEqual(actions, ["handled", "Needs", 3]);
+  assert.deepEqual(actions, ["handled", "Needs", 4]);
 });

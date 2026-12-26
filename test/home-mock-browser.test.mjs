@@ -1295,7 +1295,8 @@ test("Settings final-mock: Reset section and Reset all ask in the page and name 
     let browserBoxes = 0;
     page.on("dialog", d => { browserBoxes++; void d.dismiss(); });
     await openSettings(page, "token thresholds", "Chat size limits (tokens)");
-    await page.getByTestId("settings-section-team").waitFor();
+    await page.getByTestId("settings-section-projects").waitFor();
+    await page.locator('[data-setting-id="token-thresholds"]').waitFor({ state: "visible" });
 
     await page.getByTestId("settings-nav-chat").click();
     const reset = page.getByTestId("settings-reset-chat");

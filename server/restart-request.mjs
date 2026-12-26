@@ -267,6 +267,15 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     if (active && window && (current.state !== "queued" || current.cooldownUntil)) {
       throw Object.assign(new Error(`vs restart request: cannot schedule --window while ${current.id} is ${current.state}. Retry after it closes.`), { status: 409 });
     }
+    // idea-2631: a second request for the same target commit already being restarted to (ready/firing)
+    // joins the in-flight request instead of chaining a second full drain, unless it needs more (build,
+    // runner-restart, wider scope) or targets a different commit.
+    if (chain && sameTargetCommit(t, current.tip) && needsCoveredBy(current.needs, need) && scopeCoveredBy(current, { scope, team: String(team ?? "") })) {
+      recordExtraRequester(current, by);
+      event(current, at, `joined by ${by} (same tip ${t}, already ${current.state})`);
+      if (why) event(current, at, `reason from ${by} for ${t}: ${why}`);
+      return current;
+    }
     const cooldown = window || urgent ? null : cooldownEnd(doc.lastSuccessfulFinishedAt, now);
     let req = chain ? current.next : active ? current : null;
     if (req) {
@@ -354,11 +363,37 @@ function startDrain(req, now) {
   req.deadline = iso(now + req.deadlineMin * 60_000);
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
+
+function sameTargetCommit(a, b) {
+  const x = String(a ?? "").trim().toLowerCase();
+  const y = String(b ?? "").trim().toLowerCase();
+  if (!HEX_SHA_RE.test(x) || !HEX_SHA_RE.test(y)) return false;
+  return x === y || x.startsWith(y) || y.startsWith(x);
+}
+
+function needsCoveredBy(have, want) {
+  return mergeNeeds(have, want) === String(have ?? "");
+}
+
+function scopeCoveredBy(cur, { scope, team }) {
+  if (cur.scope === "all") return true;
+  if (scope === "all") return false;
+  return !team || team === cur.team;
+}
+
+function recordExtraRequester(req, by) {
+  if (!by || by === "owner" || by === req.requestedBy) return;
+  req.requesters = Array.isArray(req.requesters) ? req.requesters : [];
+  if (!req.requesters.includes(by)) req.requesters.push(by);
+}
+
 function foldInto(cur, { tip, by, team, needs, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
   if (!cur.tips.includes(tip)) cur.tips.push(tip);
   cur.tip = tip;
+  recordExtraRequester(cur, by);
   const merged = mergeNeeds(cur.needs, needs);
   const widen = cur.scope === "team" && (scope === "all" || (team && team !== cur.team));
   if (widen) cur.scope = "all";
@@ -472,13 +507,15 @@ export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
  */
 export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const list = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const busyLanes = new Set();
   const byLane = new Map();
   for (const a of list) {
     if (!a || !isLiveAgent(a)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId || !who.laneId) continue;
-    if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     const key = `${who.teamId}/${who.laneId}`;
+    if (RUNNING.has(String(a.status ?? "").toLowerCase())) busyLanes.add(key);
+    if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     if (!byLane.has(key)) byLane.set(key, { team: who.teamId, lane: who.laneId, cands: [] });
     byLane.get(key).cands.push(a);
   }
@@ -486,7 +523,17 @@ export function liveLeads(agents, teams = loadTeamsRegistry()) {
   for (const { team, lane, cands } of byLane.values()) {
     const r = resolveLeadWinner(cands);
     const picked = r.winner ? [r.winner] : r.conflict ? cands.filter((a) => (r.contenders ?? []).includes(a.id)) : [];
-    for (const a of picked) out.push({ leadId: a.id, team, lane, title: String(a.title ?? a.name ?? "").split(" · ")[0].trim() || null });
+    const laneActive = busyLanes.has(`${team}/${lane}`);
+    for (const a of picked) {
+      const active = laneActive || RUNNING.has(String(a.status ?? "").toLowerCase());
+      out.push({
+        leadId: a.id,
+        team,
+        lane,
+        title: String(a.title ?? a.name ?? "").split(" · ")[0].trim() || null,
+        ...(active ? { active: true } : {}),
+      });
+    }
   }
   return out;
 }
@@ -805,12 +852,14 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         let a = req.asked[l.leadId];
         if (!a) {
           a = req.asked[l.leadId] = { team: l.team, lane: l.lane, title: l.title ?? null, askedAt: at };
+          if (l.active) a.wasActive = true;
           if (verdict?.ok) { a.quiet = true; autoDrain(l, a); }
           else if (verdict?.unprobedOnly) { a.quiet = true; a.holdoff = at; }
           else ask(l, a);
           continue;
         }
         if (req.gone[l.leadId]) continue;
+        if (l.active) a.wasActive = true;
         if (req.drained[l.leadId]) {
           // An auto-drained lead that was never prompted and whose lane now shows real shells: the drain is withdrawn and the
           // lead asked (it would otherwise block silently until the deadline). Unprobed-only holders just block until probed.
@@ -1022,10 +1071,12 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   // idea-1856: leads the restart script's done broadcast already sent restart-done to (it ran inside this request's fire).
   if (done) for (const id of req.result?.doneBroadcastLeads ?? []) wokenIds.add(String(id));
 
-  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads that were asked to hold.
+  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads that were asked to hold,
+  // or active leads that this request auto-drained (idea-2632).
   for (const [id, a] of askedEntries) {
-    if (a?.quiet) {
-      skipped.push({ leadId: id, reason: "not asked" }); // idea-1856: never prompted, held nothing: the log line is enough
+    const wakeAutoDrained = Boolean(a?.auto && a?.wasActive && (done || req.firedAt));
+    if (a?.quiet && !wakeAutoDrained) {
+      skipped.push({ leadId: id, reason: "not asked" }); // idea-1856: never prompted and already idle before the restart
       continue;
     }
     if (wokenIds.has(id)) {
@@ -1098,20 +1149,32 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   for (const w of woken) {
     actions.push({ kind: "send", leadId: w.leadId, text, ...(w.resolved ? { resolved: true } : {}) });
   }
-  // idea-1856: the requester is told the outcome once, in its own words (it held nothing, so nothing to lift).
+  // idea-1856 / idea-2631: the requester (and any joined/folded extra requesters) are told the outcome once,
+  // in their own words (they held nothing, so nothing to lift).
   const by = String(req.requestedBy ?? "");
   const why = String(req.abortReason ?? "");
-  const selfAbort = !done && Boolean(by) && [`aborted by ${by}`, `vs restart abort by ${by}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
-  if (requester && !selfAbort && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
+  const isSelfAbort = (who) => !done && Boolean(who) && [`aborted by ${who}`, `vs restart abort by ${who}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
+  const reqText = done
+    ? `${DONE_TEXT}: the VS restart finished (${at}) (restart-request ${req.id}, tip ${req.tip})${stale}. You requested it; there is no hold to lift.`
+    : isFailureDone || isFailedAbort
+      ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
+      : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
+  if (requester && !isSelfAbort(by) && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
+    wokenIds.add(by);
     req.wake.requester = by;
     // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
-    const reqText = done
-      ? `${DONE_TEXT}: the VS restart finished (${at}) (restart-request ${req.id}, tip ${req.tip})${stale}. You requested it; there is no hold to lift.`
-      : isFailureDone || isFailedAbort
-        ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
-        : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
     actions.push({ kind: "send", leadId: by, text: reqText, resolved: true });
   }
+  const extraNotified = [];
+  for (const extraRaw of Array.isArray(req.requesters) ? req.requesters : []) {
+    const extraBy = String(extraRaw ?? "");
+    if (!requester || !extraBy || extraBy === "owner" || isSelfAbort(extraBy) || wokenIds.has(extraBy)) continue;
+    if (watchedNow(requesterWatched, { ...req, requestedBy: extraBy })) continue;
+    wokenIds.add(extraBy);
+    extraNotified.push(extraBy);
+    actions.push({ kind: "send", leadId: extraBy, text: reqText, resolved: true });
+  }
+  if (extraNotified.length) req.wake.requesters = extraNotified;
   return actions;
 }
 
@@ -1199,13 +1262,22 @@ export function foldedAncestors(req) {
   return req.tips.map((t) => String(t ?? "").trim()).filter((t) => t && t !== tip);
 }
 
+function resolveRefCommitAsync(repoRoot, ref) {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", repoRoot, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], { windowsHide: true, timeout: 15_000 }, (err, out) => {
+      const sha = String(out ?? "").trim();
+      resolve(!err && /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null);
+    });
+  });
+}
+
 /**
  * Run the tip sync via the live runtime (its git guard, drain guard, build-if-stale and copy) async, so the loop never
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
- * Returns { ok: true, commit, built } | { ok: false, reason }.
+ * Returns { ok: true, commit, built, warnings? } | { ok: false, reason }.
  */
-export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
-  if (!repoRoot) return Promise.resolve({ ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" });
+export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
+  if (!repoRoot) return { ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" };
   // The stamp names the object store and shared dependencies. Its checkout can be hundreds of commits behind.
   const script = path.join(import.meta.dirname, "restart-sync.mjs");
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
@@ -1213,10 +1285,28 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
   for (const k of AGENT_ENV_KEYS) delete e[k];
   const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
   const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
+  const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
+  let pinnedTip = wantTip;
+  if (wantTip && !/^[0-9a-f]{7,40}$/i.test(wantTip)) {
+    const sha = await resolveRefCommitAsync(repoRoot, wantTip);
+    if (!sha) return { ok: false, reason: `refused: requested tip ${wantTip} is not a known commit` };
+    pinnedTip = sha;
+  }
+  const pinnedAncestors = [];
+  for (const a of reqAncestors) {
+    if (/^[0-9a-f]{7,40}$/i.test(a)) {
+      pinnedAncestors.push(a);
+    } else {
+      const sha = await resolveRefCommitAsync(repoRoot, a);
+      if (!sha) return { ok: false, reason: `refused: earlier folded tip ${a} is not a known commit` };
+      pinnedAncestors.push(sha);
+    }
+  }
+  const pinnedTargets = [pinnedTip, ...pinnedAncestors].filter(Boolean);
   const args = [
     script,
-    ...(wantTip ? ["--tip", wantTip] : []),
-    ...reqAncestors.flatMap((a) => ["--require-ancestor", a]),
+    ...(pinnedTip ? ["--tip", pinnedTip] : []),
+    ...pinnedAncestors.flatMap((a) => ["--require-ancestor", a]),
   ];
   return new Promise((resolve) => {
     let out = "";
@@ -1236,12 +1326,14 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
-        const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
-        const allHex = allRequested.length > 0 && allRequested.every((t) => /^[0-9a-f]{7,40}$/i.test(t));
-        if (allHex && (!res.commit || !allRequested.some((t) => tipMatches(t, res.commit)))) {
-          return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+        if (pinnedTargets.length > 0) {
+          const matched = Boolean(res.commit) && pinnedTargets.some((t) => tipMatches(t, res.commit));
+          if (!matched) {
+            return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+          }
         }
-        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built) });
+        const warnings = Array.isArray(res.warnings) ? res.warnings.map((w) => String(w ?? "").trim()).filter(Boolean) : [];
+        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built), ...(warnings.length ? { warnings } : {}) });
       }
       const why = timedOut ? `sync-runtime timed out after ${Math.round(timeoutMs / 60_000)} min`
         : res?.skipped ? `skipped: ${res.skipped}`
@@ -1695,18 +1787,22 @@ export function createRestartRequestLoop({
           const gotShort = gotSha ? String(gotSha).slice(0, 7) : "?";
           const wantShort = /^[0-9a-f]{13,40}$/i.test(String(req.tip ?? "")) ? String(req.tip).slice(0, 7) : String(req.tip ?? "?");
           let closeActions = [];
+          let syncRequesters = [];
           await mutateAsync(home, (doc) => {
             if (doc.current?.id !== req.id) return;
             const at = iso(now());
             if (s?.ok) {
-              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built) };
+              const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
+              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built), ...(warnings.length ? { warnings } : {}) };
               event(doc.current, at, `synced the runtime to ${String(s.commit ?? "?").slice(0, 7)}`);
+              for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
             } else {
               doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
               doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
               const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
               abort(doc.current, at, failReason);
-              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // the requester gets the needs-you below
+              syncRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
+              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // requesters get the needs-you below
             }
           });
           log(text);
@@ -1716,11 +1812,14 @@ export function createRestartRequestLoop({
             const ny = notUpdatedNeedsYouText(req, s.note);
             const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
             if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
-            if (req.requestedBy && req.requestedBy !== "owner") {
-              const sr = await runVs(["send", req.requestedBy, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-              if (!sr?.ok) log(`restart-request ${req.id}: send to ${req.requestedBy} failed: ${sr?.error}`);
-            }
             const closeSent = new Set();
+            for (const whoRaw of syncRequesters) {
+              const who = String(whoRaw ?? "");
+              if (!who || who === "owner" || closeSent.has(who)) continue;
+              closeSent.add(who);
+              const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+              if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
+            }
             for (const ca of closeActions) {
               if (ca.kind === "send") {
                 if (!ca.resolved) {

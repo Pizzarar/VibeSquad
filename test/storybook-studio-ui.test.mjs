@@ -266,12 +266,13 @@ test("settings toggle persists studioEnabled to teams.json and reopens as Studio
   const page = await ctx.newPage();
   await page.goto(origin + "/?demo=1");
   await page.getByTestId("boring-settings-btn").click();
-  await page.getByTestId("settings-nav-team").click();
-  const settings = page.getByTestId("settings-section-team");
+  await page.getByTestId("settings-nav-projects").click();
+  const settings = page.getByTestId("settings-section-projects");
+  await settings.getByRole("button", { name: "Suggested Story" }).click();
   const toggle = settings.getByRole("checkbox", { name: "Enable Storybook Studio for Suggested Story" });
-  await toggle.locator("..").getByText("Recommended because this Squad has a studio/ folder.", { exact: false }).waitFor();
+  await toggle.locator("..").getByText("Recommended because this project has a studio/ folder.", { exact: false }).waitFor();
   assert.equal(await toggle.isChecked(), false);
-  const saved = settings.getByText("Saved to browser and teams.json", { exact: true });
+  const saved = settings.getByText("Saved", { exact: true });
   const studioOnDisk = () => JSON.parse(fs.readFileSync(teamsFile, "utf8")).teams.find((team) => team.id === "suggested").studioEnabled;
   // Save swaps the notice to "Saving…" first, so each wait sees this save's notice, not the previous one.
   const saveAndWait = async () => {

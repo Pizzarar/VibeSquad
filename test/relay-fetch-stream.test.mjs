@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { connectRelay as connectRelayStrict } from "../src/remoteRelayTransport.ts";
-import { installRelayFetchShim, isRelayStreamRequest, RELAY_STREAM_MAX_BUFFERED_BYTES } from "../src/relayFetchShim.ts";
+import { installRelayFetchShim, isRelaySessionActive, isRelayStreamRequest, RELAY_STREAM_MAX_BUFFERED_BYTES } from "../src/relayFetchShim.ts";
 import { LOG_STREAM_MAX_FAILURES, resumableLogStream, resumableTerminalStream, STREAM_ACCEPT } from "../src/terminalStream.ts";
 import { createInProcessDispatcher, createInProcessStreamBridge, createRelayHost, loadOrCreateHostKeypair } from "../server/relay-tunnel.mjs";
 import { makeRelay } from "./helpers/fake-relay.mjs";
@@ -141,6 +141,21 @@ describe("isRelayStreamRequest: the narrow opt-in rule", () => {
 });
 
 describe("relayed fetch streaming over the SSE bridge", () => {
+  test("isRelaySessionActive tracks install/uninstall per window", async () => {
+    const relay = makeRelay();
+    startHost(relay);
+    const otherWin = { fetch: async () => new Response("ok"), location: { href: PAGE } };
+    assert.equal(isRelaySessionActive(otherWin), false);
+    const { win, shim } = await shimmed(relay);
+    assert.equal(isRelaySessionActive(win), true);
+    assert.equal(isRelaySessionActive(otherWin), false);
+    shim.uninstall();
+    assert.equal(isRelaySessionActive(win), false);
+    // Double uninstall must not underflow or break future sessions
+    shim.uninstall();
+    assert.equal(isRelaySessionActive(win), false);
+  });
+
   test("a stream delivers chunks as the host writes them, well past the buffered cap; the same request without the Accept still 504s", async () => {
     const relay = makeRelay();
     const h = startHost(relay);

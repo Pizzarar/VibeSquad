@@ -118,8 +118,6 @@ export type DecisionItem = {
   kind?: DecisionKind | string;
   structured?: boolean;
   action?: { verb: string; args: Record<string, unknown> };
-  /** idea-3172: the asker tagged this a Review round-cap override ask; only its card shows "Grant review override". */
-  reviewOverrideAsk?: boolean;
   actionStarted?: boolean;
   actionFailed?: boolean;
   /** D3 Assistant pass may infer fields on unstructured needs-you entries; optional. */
@@ -1190,66 +1188,6 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
   if (closed.size > 0 || hasClosedErr) invalidateInFlightDecisions(true);
   return { ok: Boolean(body?.ok), results };
-}
-
-/** idea-3172: POST /__vibesquad/decisions/grant-override body: the card id and the asker the card showed (the server binds to it). */
-export function grantOverrideRequestBody(item: Pick<DecisionItem, "id" | "asker" | "askerId">): { id: string; asker: string } {
-  return { id: item.id, asker: String(item.asker?.id || item.askerId || "") };
-}
-
-/** idea-3172: only a tagged override ask gets the grant button; lean/option/reply answers never grant. */
-export const showsGrantOverride = (item: Pick<DecisionItem, "reviewOverrideAsk" | "action">): boolean => item.reviewOverrideAsk === true && !item.action;
-
-export async function requestOverrideGrant(item: DecisionItem): Promise<{ ok: boolean; ref?: string; expiresAt?: string; error?: string }> {
-  if (storeState.demoFallback) return { ok: false, error: "demo data: nothing to grant" };
-  const res = await fetch("/__vibesquad/decisions/grant-override", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(grantOverrideRequestBody(item)),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (res.status === 409 && isAlreadyAnsweredError(body?.error)) {
-      closeAlreadyAnswered([item.id]);
-    }
-    return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
-  }
-  if (body?.ok) setStore({ items: storeState.items.filter((i) => i.id !== item.id) });
-  return {
-    ok: Boolean(body?.ok), ref: body?.grant?.ref, expiresAt: body?.grant?.expiresAt,
-    ...(body?.ok ? {} : { error: body?.results?.[0]?.error || "the grant was minted but not delivered; click again to resend it" }),
-  };
-}
-
-/** idea-3172: the distinct "Grant review override" control on a tagged card (Desk + right stack). */
-export function GrantOverrideButton({ item, className = "btn small" }: { item: DecisionItem; className?: string }) {
-  const [state, setState] = useState<{ busy: boolean; msg: string; err: boolean }>({ busy: false, msg: "", err: false });
-  if (!showsGrantOverride(item)) return null;
-  const who = item.asker?.title?.trim() || item.asker?.id || item.askerId || "the asker";
-  return (
-    <div className="boring-decision-grant" data-testid={`boring-decision-grant-${item.id}`}>
-      <button
-        type="button"
-        className={className}
-        data-testid={`boring-decision-grant-btn-${item.id}`}
-        disabled={state.busy}
-        title={`Sends ${who} a single-use 15-min Review round-cap override for lane ${item.lane}. Not a provider/model pin.`}
-        onClick={async () => {
-          setState({ busy: true, msg: "", err: false });
-          try {
-            const r = await requestOverrideGrant(item);
-            setState({ busy: false, msg: r.ok ? `Granted ${r.ref ?? ""}` : (r.error ?? "grant failed"), err: !r.ok });
-          } catch (e) {
-            setState({ busy: false, msg: `grant failed: ${(e as Error)?.message ?? e}`, err: true });
-          }
-        }}
-      >
-        {state.busy ? "Granting…" : "Grant review override"}
-      </button>
-      <span className="boring-decision-grant-note">One Review, 15 min, {who} only</span>
-      {state.msg && <span role={state.err ? "alert" : "status"} className={state.err ? "boring-decision-grant-err" : "boring-decision-grant-ok"}>{state.msg}</span>}
-    </div>
-  );
 }
 
 type SweepTarget = {
@@ -3147,10 +3085,6 @@ export function BoringDecisionDesk({
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
   const proposalsPaneRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!useMockLayout) return;
-    void import("./boringDecideMock.css");
-  }, [useMockLayout]);
   const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
   const dedupedHeldWork = useMemo(() => {
     if (!isOneDecide || heldWork.length === 0) return heldWork;
@@ -3922,7 +3856,7 @@ export function BoringDecisionDesk({
     () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
-  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, actions, or review overrides).
+  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions or actions).
   const goWithAllLeanIds = useMemo(
     () => ownedFeed.filter((i) =>
       classifyDecisionRow(i) === "yesno"
@@ -3930,7 +3864,6 @@ export function BoringDecisionDesk({
       && !isUnresolvedBareLean(i)
       && !i.older
       && !i.action
-      && !i.reviewOverrideAsk
       && !staged[i.id]
       && !locked.has(i.id),
     ).map((i) => i.id),
@@ -4607,7 +4540,6 @@ export function BoringDecisionDesk({
                   <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                 </div>
               )}
-              {canAnswer && <GrantOverrideButton item={item} />}
 
               <SourceDisclosure
                 item={item}
@@ -4942,6 +4874,36 @@ export function BoringDecisionDesk({
     const linkedFeature = mockLinkedFeature;
     const showSide = Boolean(attachment || linkedFeature);
     const leanChoice: StagedChoice = leanAlt >= 0 ? { choice: `alt:${leanAlt}` } : { choice: "lean" };
+    const savedPick: StagedChoice | null =
+      sel && sel.choice !== "reply" && sel.choice !== "dismiss"
+        ? (sel.choice === "not"
+            ? (rowType === "yesno" ? sel : null)
+            : sel.choice === "lean"
+              ? (hasLean ? sel : null)
+              : (item.alts?.[Number(sel.choice.slice(4))]?.trim() ? sel : null))
+        : null;
+    const otherPickStaged = Boolean(savedPick && !leanStaged);
+    const primaryChoice: StagedChoice = otherPickStaged && savedPick
+      ? { choice: savedPick.choice }
+      : leanChoice;
+    const pickedRaw = primaryChoice.choice === "not"
+      ? notChoiceLabel(item)
+      : primaryChoice.choice === "lean"
+        ? (item.lean ?? "")
+        : (item.alts?.[Number(primaryChoice.choice.slice(4))] ?? "");
+    const pickedText = splitOptionText(pickedRaw);
+    const pickedLabel = pickedText.label || primaryChoice.choice;
+    const primaryLabel = otherPickStaged
+      ? (pickFailed
+          ? `Send again: ${pickedLabel}`
+          : typedReply
+            ? `Send ${pickedLabel} and your note`
+            : `Send ${pickedLabel}`)
+      : (leanStaged && pickFailed
+          ? "Send again"
+          : typedReply
+            ? "Go with this and your note"
+            : "Go with this");
     const nonLeanAlts = (item.alts ?? [])
       .map((alt, idx) => ({ alt, idx }))
       .filter(({ alt, idx }) => alt.trim().length > 0 && idx !== leanAlt);
@@ -5043,7 +5005,6 @@ export function BoringDecisionDesk({
                     </button>
                   </div>
                 )}
-                {canAnswer && <GrantOverrideButton item={item} />}
                 <SourceDisclosure
                   item={item}
                   open={Boolean(sourceOpen[item.id])}
@@ -5053,22 +5014,23 @@ export function BoringDecisionDesk({
             ) : (
               <>
                 {canAnswer && hasLean && !bareUnresolved && (
-                  <div className="bdd-mock-lean-box" data-testid={`decide-mock-lean-box-${item.id}`}>
+                  <div className={`bdd-mock-lean-box${leanStaged || otherPickStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
-                      <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
-                      <span className="bdd-mock-lean-title"><AskText text={leanText.label} /></span>
-                      {leanText.detail && <p className="bdd-mock-lean-rationale"><AskText text={leanText.detail} /></p>}
-                      {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
+                      <span className="bdd-mock-lean-kicker mock-px">{otherPickStaged ? (pickFailed ? "Not sent yet" : "Your saved pick") : "I'd pick this"}</span>
+                      <span className="bdd-mock-lean-title"><AskText text={otherPickStaged ? pickedLabel : leanText.label} /></span>
+                      {(otherPickStaged ? pickedText.detail : leanText.detail) && <p className="bdd-mock-lean-rationale"><AskText text={otherPickStaged ? pickedText.detail : leanText.detail} /></p>}
+                      {!otherPickStaged && rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
                         <button
                           type="button"
                           className="mock-b1"
-                          data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                          data-testid={otherPickStaged ? `decide-mock-send-saved-${item.id}` : (leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`)}
+                          aria-pressed={otherPickStaged || leanStaged}
                           disabled={busy(item.id)}
-                          onClick={() => answerNow(item, leanChoice)}
+                          onClick={() => answerNow(item, primaryChoice)}
                         >
-                          {leanStaged && pickFailed ? "Send again" : typedReply ? "Go with this and your note" : "Go with this"}
+                          {primaryLabel}
                         </button>
                       </div>
                     </div>
@@ -5078,32 +5040,48 @@ export function BoringDecisionDesk({
                   <div className="bdd-mock-alts">
                     <button
                       type="button"
-                      className="bdd-mock-alt-btn"
+                      className={`bdd-mock-alt-btn${leanStaged ? " is-staged" : ""}`}
                       data-testid={`boring-decision-lean-${item.id}`}
+                      aria-pressed={leanStaged}
                       disabled={busy(item.id)}
                       onClick={() => answerNow(item, { choice: "lean" })}
                     >
-                      <span className="bdd-mock-alt-name">{`The agent's pick: ${item.lean}`}</span>
+                      <span className="bdd-mock-alt-name">{`${leanStaged ? "✓ " : ""}The agent's pick: ${item.lean}`}</span>
                       <span className="bdd-mock-q-sub">{`The agent did not say what this stands for.${hasSourceDisclosure(item) ? " Show source has its message." : ""}`}</span>
                     </button>
                   </div>
                 )}
                 {canAnswer && !hasLean && hasOptions && <p className="bdd-mock-hint">The agent did not recommend an option. Tap one to answer.</p>}
-                {canAnswer && nonLeanAlts.length > 0 && (
+                {canAnswer && (nonLeanAlts.length > 0 || (otherPickStaged && hasLean && !bareUnresolved)) && (
                   <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${item.ask}`}>
+                    {otherPickStaged && hasLean && !bareUnresolved && (
+                      <button
+                        type="button"
+                        className="bdd-mock-alt-btn"
+                        data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                        aria-pressed={false}
+                        disabled={busy(item.id)}
+                        onClick={() => answerNow(item, leanChoice)}
+                      >
+                        <span className="bdd-mock-alt-name"><AskText text={leanText.label} /></span>
+                        <span className="bdd-mock-q-sub">{leanText.detail ? `Agent's pick · ${leanText.detail}` : "Agent's pick"}</span>
+                      </button>
+                    )}
                     {nonLeanAlts.map(({ alt, idx }) => {
                       const key = `alt:${idx}` as const;
+                      const isPicked = sel?.choice === key;
                       const { label, detail } = splitOptionText(alt);
                       return (
                         <button
                           key={key}
                           type="button"
-                          className="bdd-mock-alt-btn"
+                          className={`bdd-mock-alt-btn${isPicked ? " is-staged" : ""}`}
                           data-testid={`boring-decision-alt-${item.id}-${idx}`}
+                          aria-pressed={isPicked}
                           disabled={busy(item.id)}
                           onClick={() => answerNow(item, { choice: key })}
                         >
-                          <span className="bdd-mock-alt-name"><AskText text={label} /></span>
+                          <span className="bdd-mock-alt-name">{isPicked ? "✓ " : ""}<AskText text={label} /></span>
                           {detail && <span className="bdd-mock-q-sub"><AskText text={detail} /></span>}
                         </button>
                       );
@@ -5138,12 +5116,13 @@ export function BoringDecisionDesk({
                   {canAnswer && rowType === "yesno" && (
                     <button
                       type="button"
-                      className="mock-t"
+                      className={`mock-t${sel?.choice === "not" ? " is-staged" : ""}`}
                       data-testid={`boring-decision-not-${item.id}`}
+                      aria-pressed={sel?.choice === "not"}
                       disabled={busy(item.id)}
                       onClick={() => answerNow(item, { choice: "not" })}
                     >
-                      {decisionOptionCount(item) >= 2 ? "None of these" : "Not that"}
+                      {`${sel?.choice === "not" ? "✓ " : ""}${decisionOptionCount(item) >= 2 ? "None of these" : "Not that"}`}
                     </button>
                   )}
                   {canAnswer && (
@@ -5162,7 +5141,6 @@ export function BoringDecisionDesk({
                       Open chat
                     </button>
                   )}
-                  {canAnswer && <GrantOverrideButton item={item} />}
                   <SourceDisclosure
                     item={item}
                     open={Boolean(sourceOpen[item.id])}
@@ -5704,7 +5682,7 @@ export function BoringDecisionDesk({
   // Held and blocked work sits below the mock's three groups, so a pinned line of counts keeps every group in view or one press away.
   const queueMark = (id: string) => locked.has(id)
     ? <span className="bdd-mock-q-staged">✓ Answered</span>
-    : staged[id] ? <span className="bdd-mock-q-staged">Draft</span> : null;
+    : staged[id] ? <span className="bdd-mock-q-staged">Not sent yet</span> : null;
   const mockJumps = [
     { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
     { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
@@ -6484,7 +6462,6 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                       </div>
                     )}
-                    {canAnswer && <GrantOverrideButton item={item} />}
                     <SourceDisclosure
                       item={item}
                       open={Boolean(sourceOpen[item.id])}

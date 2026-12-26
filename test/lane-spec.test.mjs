@@ -436,6 +436,189 @@ test("vs task set validates status and requires an id", () => {
   }
 });
 
+function makeMultiLaneCliEnv() {
+  const env = makeCliEnv();
+  writeFileSync(
+    env.teamsFile,
+    JSON.stringify({
+      teams: [
+        {
+          id: "squad",
+          name: "Squad",
+          paths: [env.specRoot],
+          lanes: [
+            { id: "bug-chaser", name: "Bug Chaser", code: "Bug" },
+            { id: "feat-x", name: "Feat X", code: "Fx" },
+          ],
+        },
+      ],
+    }) + "\n",
+  );
+  const runWithEnv = (args, extraEnv = {}) =>
+    spawnSync(process.execPath, [CLI_PATH, ...args], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PASEO_(AGENT_|CLI)|VS_)/.test(k))),
+        VIBESQUAD_HOME: env.vsHome,
+        VIBESQUAD_ROOT: env.specRoot,
+        VIBESQUAD_RUNTIME_DIR: join(env.dir, "runtime"),
+        VIBESQUAD_TEAMS_FILE: env.teamsFile,
+        PASEO_HOME: env.paseoHome,
+        ...extraEnv,
+      },
+    });
+  const tasksPath = (lane) => join(env.specRoot, "docs", "lanes", lane, "TASKS.json");
+  const readBoard = (lane) => (existsSync(tasksPath(lane)) ? JSON.parse(readFileSync(tasksPath(lane), "utf8")) : null);
+  return { ...env, runWithEnv, tasksPath, readBoard };
+}
+
+test("idea-2790/3630: vs task set/add/list accept @<lane> after verb and by code", () => {
+  const env = makeMultiLaneCliEnv();
+  try {
+    const addById = env.run(["task", "add", "@bug-chaser", "u1", "--goal", "first"]);
+    assert.equal(addById.status, 0, addById.stderr);
+    const setById = env.run(["task", "set", "@bug-chaser", "u1", "--status", "done"]);
+    assert.equal(setById.status, 0, setById.stderr);
+    const addByCode = env.run(["task", "add", "@bug", "u2", "--goal", "second"]);
+    assert.equal(addByCode.status, 0, addByCode.stderr);
+    const setByCode = env.runWithEnv(["task", "set", "@bug", "u2", "--status", "running"], { VS_LANE: "feat-x" });
+    assert.equal(setByCode.status, 0, setByCode.stderr);
+
+    const board = env.readBoard("bug-chaser");
+    assert.deepEqual(
+      board.units.map((u) => [u.id, u.status, u.goal]),
+      [
+        ["u1", "done", "first"],
+        ["u2", "running", "second"],
+      ],
+    );
+    assert.equal(env.readBoard("feat-x"), null);
+
+    const listAfter = env.run(["task", "list", "@bug-chaser", "--json"]);
+    assert.equal(listAfter.status, 0, listAfter.stderr);
+    assert.equal(JSON.parse(listAfter.stdout).units.length, 2);
+    const lsCode = env.run(["task", "ls", "@bug", "--json"]);
+    assert.equal(lsCode.status, 0, lsCode.stderr);
+    assert.equal(JSON.parse(lsCode.stdout).units.length, 2);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("idea-2790/3630: conflicting @<lane> and --lane are refused; matching code/id is allowed", () => {
+  const env = makeMultiLaneCliEnv();
+  try {
+    for (const args of [
+      ["task", "set", "@bug", "u1", "--lane", "feat-x"],
+      ["task", "add", "@bug", "u1", "--lane", "feat-x"],
+      ["task", "@bug", "list", "--lane", "feat-x"],
+      ["task", "list", "@bug", "--lane", "@fx"],
+      ["task", "set", "@bug", "u1", "--lane", ""],
+    ]) {
+      const r = env.run(args);
+      assert.notEqual(r.status, 0, args.join(" "));
+      assert.match(r.stderr, /conflict/i, args.join(" "));
+      assert.equal(env.readBoard("bug-chaser"), null);
+      assert.equal(env.readBoard("feat-x"), null);
+    }
+
+    const same = env.run(["task", "set", "@bug", "u1", "--lane", "bug-chaser", "--status", "done"]);
+    assert.equal(same.status, 0, same.stderr);
+    assert.deepEqual(env.readBoard("bug-chaser").units.map((u) => [u.id, u.status]), [["u1", "done"]]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("idea-2790/3630: extra or unknown positionals are refused with one usage line and nothing written", () => {
+  const env = makeMultiLaneCliEnv();
+  try {
+    for (const args of [
+      ["task", "set", "u1", "u2", "--lane", "feat-x"],
+      ["task", "set", "@bug", "u1", "extra"],
+      ["task", "add", "u1", "u2", "--lane", "feat-x"],
+      ["task", "add", "@bug", "u1", "extra"],
+      ["task", "list", "extra", "--lane", "feat-x"],
+      ["task", "ls", "extra", "--lane", "feat-x"],
+      ["task", "@bug", "list", "extra"],
+      ["task", "@bug", "set", "@bug", "u1"],
+    ]) {
+      const r = env.run(args);
+      assert.notEqual(r.status, 0, args.join(" "));
+      const lines = r.stderr.trim().split(/\r?\n/);
+      assert.equal(lines.length, 1, `${args.join(" ")}: expected 1 line, got: ${r.stderr}`);
+      assert.match(lines[0], /vs task/i, args.join(" "));
+      assert.equal(env.readBoard("bug-chaser"), null);
+      assert.equal(env.readBoard("feat-x"), null);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("idea-2790/3630: unit ids starting with '@' are refused on write but existing ones still load and list", () => {
+  const { root } = setupLib();
+  assert.throws(() => upsertLaneTask("squad", "feat-x", { id: "@bug-chaser" }, root), /cannot start with "@"/);
+  assert.throws(() => upsertLaneTask("squad", "feat-x", { id: "@" }, root), /cannot start with "@"/);
+  assert.throws(() => upsertLaneTask("squad", "feat-x", { id: "  @bug  " }, root, undefined, { create: true }), /cannot start with "@"/);
+  assert.equal(readLaneTasks("squad", "feat-x", root).exists, false);
+
+  const env = makeMultiLaneCliEnv();
+  try {
+    for (const args of [
+      ["task", "set", "@bug-chaser", "--status", "done"],
+      ["task", "add", "@bug-chaser", "--goal", "x"],
+      ["task", "@bug-chaser", "set", "@bug-chaser", "--status", "done"],
+      ["task", "set", " @bug-chaser", "--status", "done", "--lane", "bug-chaser"],
+      ["task", "set", "@", "--status", "done", "--lane", "bug-chaser"],
+    ]) {
+      const r = env.run(args);
+      assert.notEqual(r.status, 0, args.join(" "));
+      assert.equal(env.readBoard("bug-chaser"), null, args.join(" "));
+    }
+
+    // Legacy file with an existing "@bug-chaser" unit still loads and lists; other units remain writable.
+    const boardPath = env.tasksPath("bug-chaser");
+    mkdirSync(join(env.specRoot, "docs", "lanes", "bug-chaser"), { recursive: true });
+    writeFileSync(
+      boardPath,
+      JSON.stringify({ laneId: "bug-chaser", updatedAt: "", units: [{ id: "@bug-chaser", status: "todo", goal: "legacy", files: [], doneCheck: "" }] }, null, 2),
+      "utf8",
+    );
+    const listText = env.run(["task", "list", "--lane", "bug-chaser"]);
+    assert.equal(listText.status, 0, listText.stderr);
+    assert.match(listText.stdout, /@bug-chaser \[todo\]/);
+    const listJson = env.run(["task", "list", "--lane", "bug-chaser", "--json"]);
+    assert.equal(listJson.status, 0, listJson.stderr);
+    assert.equal(JSON.parse(listJson.stdout).units[0].id, "@bug-chaser");
+
+    // Updating the legacy "@" unit itself is refused and leaves the file intact.
+    const before = readFileSync(boardPath, "utf8");
+    const updateAt = env.run(["task", "@bug-chaser", "set", "@bug-chaser", "--status", "done"]);
+    assert.notEqual(updateAt.status, 0);
+    assert.equal(readFileSync(boardPath, "utf8"), before);
+
+    // Updating a normal unit in the same file still works and keeps the legacy entry.
+    const updateOk = env.run(["task", "set", "@bug-chaser", "u1", "--status", "done"]);
+    assert.equal(updateOk.status, 0, updateOk.stderr);
+    assert.deepEqual(
+      env.readBoard("bug-chaser").units.map((u) => [u.id, u.status]),
+      [
+        ["@bug-chaser", "todo"],
+        ["u1", "done"],
+      ],
+    );
+
+    const help = env.run(["--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /vs task set \[@<lane>\] <unit-id>/);
+    assert.match(help.stdout, /vs task add \[@<lane>\] <unit-id>/);
+  } finally {
+    env.cleanup();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // CLI: vs cap
 // ---------------------------------------------------------------------------

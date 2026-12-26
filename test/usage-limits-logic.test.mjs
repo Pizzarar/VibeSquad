@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildLimitEntries, finishedFeatureCosts, mergedFeatureName, resetText, shiftWorkDraft, summarizeLimits } from "../src/usageLimitsLogic.ts";
+import { buildLimitEntries, finishedFeatureCosts, limitsToolbarNote, mergedFeatureName, resetText, shiftWorkDraft, summarizeLimits } from "../src/usageLimitsLogic.ts";
 import { isBuilderName } from "../src/builderNames.ts";
 import { providerBoxes } from "../src/usageHelpers.ts";
 
@@ -121,4 +121,139 @@ test("names only the builders know are counted in the total, not listed", () => 
   assert.equal(c.behindCount, 1);
   const only = finishedFeatureCosts([unit(2, "verdict gate fix", 5)], "p");
   assert.deepEqual([only.rows.length, only.totalUsd], [0, 5]);
+});
+
+test("old weekly reading is shown in amber below when the same provider has a fresh 5-hour reading", () => {
+  const old = new Date(NOW - 7 * 3600_000).toISOString();
+  const pastReset = new Date(NOW - 3600_000).toISOString();
+  const mixed = row("claude", "Claude", [
+    lim("claude", "5h", 40, "2026-12-24T05:50:00Z"),
+    lim("claude", "weekly", 82, pastReset, { checkedAt: old }),
+  ]);
+  const codexFresh = row("codex", "Codex", [
+    lim("codex", "5h", 25, "2026-12-24T06:50:00Z"),
+  ]);
+  const entries = entriesFor(mixed, codexFresh);
+  assert.equal(entries.length, 3);
+  assert.deepEqual(
+    entries.map((e) => ({ p: e.providerId, w: e.windowLabel, fresh: e.hasFreshData, stale: !!e.staleReading, tone: e.tone })),
+    [
+      { p: "claude", w: "5-hour", fresh: true, stale: false, tone: "ok" },
+      { p: "codex", w: "5-hour", fresh: true, stale: false, tone: "ok" },
+      { p: "claude", w: "weekly", fresh: false, stale: true, tone: "warn" },
+    ],
+  );
+  assert.equal(entries[2].leftPct, 18);
+  assert.equal(entries[2].leftText, "18% left");
+  assert.equal(entries[2].note, "Last known · read 7h ago");
+  // Stale reading never drives the headline or tip.
+  const s = summarizeLimits(entries, NOW);
+  assert.equal(s.headline, "Plenty left");
+  assert.equal(s.tone, "ok");
+});
+
+test("old weekly reading stays visible in amber when the same provider has a capped fresh 5-hour reading", () => {
+  const mixed = row("claude", "Claude", [
+    lim("claude", "5h", 100, "2026-12-24T05:50:00Z"),
+    lim("claude", "weekly", 60, "2026-12-27T00:00:00Z", { checkedAt: null }),
+  ]);
+  const entries = entriesFor(mixed);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].windowLabel, "5-hour");
+  assert.equal(entries[0].capped, true);
+  assert.equal(entries[0].hasFreshData, true);
+  assert.equal(entries[1].windowLabel, "weekly");
+  assert.equal(entries[1].staleReading, true);
+  assert.equal(entries[1].tone, "warn");
+  assert.equal(entries[1].note, "Last known · age unknown");
+  assert.equal(summarizeLimits(entries, NOW).headline, "Claude is used up");
+});
+
+test("old limit stays visible below a fresh prepaid credit bar", () => {
+  const creditOnly = { provider: "deepseek", balance: 12.5, currency: "USD", checkedAt: at, status: "ok", capped: false };
+  const p = row("opencode", "OpenCode", [lim("opencode", "weekly", 70, "2026-12-20T00:00:00Z", { checkedAt: null })], {
+    credits: [creditOnly],
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "ok", limits: [], credits: [creditOnly], spendTodayUsd: 0, spend7dUsd: 0 },
+    ],
+  });
+  const entries = entriesFor(p);
+  assert.deepEqual(
+    entries.map((e) => ({ credit: e.credit, stale: !!e.staleReading, tone: e.tone })),
+    [
+      { credit: true, stale: false, tone: "ok" },
+      { credit: false, stale: true, tone: "warn" },
+    ],
+  );
+});
+
+test("limitsToolbarNote names old row(s) when fresh rows are also present", () => {
+  const old = new Date(NOW - 7 * 3600_000).toISOString();
+  const c5 = row("claude", "Claude", [
+    lim("claude", "5h", 40, "2026-12-24T05:50:00Z"),
+    lim("claude", "weekly", 82, "2026-12-20T00:00:00Z", { checkedAt: null }),
+  ]);
+  const x5 = row("codex", "Codex", [lim("codex", "5h", 25, "2026-12-24T06:50:00Z")]);
+  assert.equal(limitsToolbarNote(entriesFor(c5, x5), NOW), "Old: Claude weekly (age unknown)");
+
+  const c5Aged = row("claude", "Claude", [
+    lim("claude", "5h", 40, "2026-12-24T05:50:00Z"),
+    lim("claude", "weekly", 82, "2026-12-20T00:00:00Z", { checkedAt: old }),
+  ]);
+  assert.equal(limitsToolbarNote(entriesFor(c5Aged, x5), NOW), "Old: Claude weekly (7h ago)");
+
+  // Two old rows + one fresh row
+  const twoUnknown = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 40, "2026-12-24T05:50:00Z"), lim("claude", "weekly", 82, null, { checkedAt: null })]),
+    row("codex", "Codex", [lim("codex", "5h", 25, null, { checkedAt: null })]),
+  );
+  assert.equal(limitsToolbarNote(twoUnknown, NOW), "Old: Claude weekly, Codex 5-hour (age unknown)");
+
+  const twoMixedAge = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 40, "2026-12-24T05:50:00Z"), lim("claude", "weekly", 82, null, { checkedAt: null })]),
+    row("codex", "Codex", [lim("codex", "5h", 25, null, { checkedAt: old })]),
+  );
+  assert.equal(limitsToolbarNote(twoMixedAge, NOW), "Old: Claude weekly, Codex 5-hour (1 age unknown)");
+
+  const twoKnownAge = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 40, "2026-12-24T05:50:00Z"), lim("claude", "weekly", 82, null, { checkedAt: old })]),
+    row("codex", "Codex", [lim("codex", "5h", 25, null, { checkedAt: old })]),
+  );
+  assert.equal(limitsToolbarNote(twoKnownAge, NOW), "Old: Claude weekly, Codex 5-hour");
+
+  // Four old rows + one fresh row -> compact "+2 more"
+  const fourOld = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 40, "2026-12-24T05:50:00Z"), lim("claude", "weekly", 82, null, { checkedAt: old })]),
+    row("codex", "Codex", [lim("codex", "5h", 25, null, { checkedAt: old })]),
+    row("gemini", "Gemini", [lim("gemini", "5h", 20, null, { checkedAt: old })]),
+    row("grok", "Grok", [lim("grok", "5h", 15, null, { checkedAt: old })]),
+  );
+  assert.equal(limitsToolbarNote(fourOld, NOW), "Old: Claude weekly, Codex 5-hour +2 more");
+
+  // All stale with unknown age keeps "Last known, age unknown"
+  const allUnknown = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 50, null, { checkedAt: null }), lim("claude", "weekly", 82, null, { checkedAt: null })]),
+  );
+  assert.equal(limitsToolbarNote(allUnknown, NOW), "Last known, age unknown");
+
+  // Single stale row with known age names the row
+  const oneAged = entriesFor(row("claude", "Claude", [lim("claude", "weekly", 82, null, { checkedAt: old })]));
+  assert.equal(limitsToolbarNote(oneAged, NOW), "Old: Claude weekly (7h ago)");
+
+  // All stale with mix of known and unknown ages
+  const allStaleMixed = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 50, null, { checkedAt: old }), lim("claude", "weekly", 82, null, { checkedAt: null })]),
+  );
+  assert.equal(limitsToolbarNote(allStaleMixed, NOW), "Last known readings (2 old, 1 age unknown)");
+
+  // All stale with known ages
+  const allStaleKnown = entriesFor(
+    row("claude", "Claude", [lim("claude", "5h", 50, null, { checkedAt: old }), lim("claude", "weekly", 82, null, { checkedAt: old })]),
+  );
+  assert.equal(limitsToolbarNote(allStaleKnown, NOW), "Last known readings (2 old)");
+
+  // Refresh error, noData, and all-fresh precedence
+  assert.equal(limitsToolbarNote(entriesFor(c5, x5), NOW, "network down"), "Could not refresh, showing the last reading");
+  assert.equal(limitsToolbarNote(entriesFor(row("p", "Plan", [])), NOW), "1 lacks limit data");
+  assert.equal(limitsToolbarNote(entriesFor(claude, codex), NOW), "As of 9:50 PM ET");
 });

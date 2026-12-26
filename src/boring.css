@@ -3135,22 +3135,6 @@ html[data-vibe="boring"] .boring-decision-note-input:disabled {
   cursor: default;
 }
 
-/* idea-3172: "Grant review override" on a tagged Review round-cap override ask (Desk card + right stack). */
-html[data-vibe="boring"] .boring-decision-grant {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin: 6px 0;
-  padding: 6px 8px;
-  border: 1px dashed var(--accent, #c78a1c);
-  border-radius: 6px;
-}
-html[data-vibe="boring"] .boring-decision-grant button { font-weight: 600; }
-html[data-vibe="boring"] .boring-decision-grant-note { font-size: 12px; color: var(--text-3); }
-html[data-vibe="boring"] .boring-decision-grant-ok { font-size: 12px; color: var(--ok, #2f8f46); overflow-wrap: anywhere; }
-html[data-vibe="boring"] .boring-decision-grant-err { font-size: 12px; color: var(--danger, #c0392b); overflow-wrap: anywhere; }
-
 /* @desk F1 (PLAN_DESK_DD_FILTER): Decision Desk project filter pills */
 html[data-vibe="boring"] .boring-decision-pills { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding-top: 2px; }
 html[data-vibe="boring"] .boring-decision-pill-presets { display: inline-flex; align-items: center; gap: 4px; padding-right: 10px; border-right: 1px solid var(--border); }

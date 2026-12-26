@@ -307,7 +307,8 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
   writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
   writeFileSync(join(dir, "proposalApplyLogic.mjs"), transformSync("proposalApplyLogic.ts", readFileSync(join(ROOT, "src", "proposalApplyLogic.ts"), "utf8"), { lang: "ts" }).code);
   writeFileSync(join(dir, "proposalsWaiting.mjs"), transformSync("proposalsWaiting.ts", readFileSync(join(ROOT, "src", "proposalsWaiting.ts"), "utf8"), { lang: "ts" }).code);
-  writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
+  writeFileSync(join(dir, "drafts.mjs"), transformSync("drafts.ts", readFileSync(join(ROOT, "src", "drafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
+  writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace(/from "\.\/drafts(?:\.ts)?"/, 'from "./drafts.mjs"'));
   writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(join(ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
   const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
   const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } }).code
@@ -332,9 +333,8 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
     alts: ["Wait"],
     kind: "yesno",
     ts: 1000,
-    reviewOverrideAsk: true,
   };
-  const offscreen = { ...item, id: "ny-ro-off", kind: "offscreen", reviewOverrideAsk: false };
+  const offscreen = { ...item, id: "ny-ro-off", kind: "offscreen" };
   const prevFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     if (String(url) === "/__vibesquad/decisions") {
@@ -356,7 +356,6 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
     assert.doesNotMatch(html, /data-testid="boring-decision-alt-ny-ro-1-0"/, "read-only device must not get Alt button");
     assert.doesNotMatch(html, /data-testid="boring-decision-not-ny-ro-1"/, "read-only device must not get Not button");
     assert.doesNotMatch(html, /data-testid="boring-decision-input-ny-ro-1"/, "read-only device must not get reply input");
-    assert.doesNotMatch(html, /data-testid="boring-decision-grant-btn-ny-ro-1"/, "read-only device must not get Grant override button");
     assert.doesNotMatch(html, /data-testid="boring-decision-done-ny-ro-off"/, "read-only device must not get Mark done button");
     assert.doesNotMatch(html, /data-testid="boring-decision-dismiss-ny-ro-off"/, "read-only device must not get Dismiss button");
     assert.doesNotMatch(html, /boring-waiver-new/, "read-only device must not get New waiver button");

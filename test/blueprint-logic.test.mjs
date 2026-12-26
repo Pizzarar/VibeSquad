@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  blueprintMap, blueprintUrl, clampViewport, filterBlueprint, fitViewport, indexBlueprint, layoutBlueprint,
-  readBlueprintProject, summarizeHealth, zoomViewport,
+  blueprintMap, blueprintUrl, clampViewport, filterBlueprint, fitViewport, folderDisplayName, folderEndpointId,
+  groupNodesByFolder, indexBlueprint, LARGE_MAP_THRESHOLD, layoutBlueprint, layoutBlueprintFolders, nodeFolder,
+  READABLE_MIN_SCALE, readBlueprintProject, ROOT_FOLDER_KEY, shouldCollapseFoldersByDefault, shouldGroupByFolder, summarizeHealth, zoomViewport,
 } from "../src/blueprintLogic.ts";
 import { darkroomCloseAction, darkroomUrl } from "../src/darkroomLogic.ts";
 
@@ -106,4 +107,58 @@ test("Blueprint wraps 1,000 nodes into a bounded grid at readable initial zoom",
   assert.ok(fitted.x >= 0 && fitted.y >= 0);
   assert.ok(fitted.x + layout.width * fitted.scale <= stage.width);
   assert.ok(fitted.y + layout.height * fitted.scale <= stage.height);
+});
+
+test("folder grouping collapses large multi-folder maps and lays out open and closed folders without overlap", () => {
+  assert.equal(nodeFolder("App.tsx"), ROOT_FOLDER_KEY);
+  assert.equal(nodeFolder("scenes/menus/Title.tscn"), "scenes/menus");
+  assert.equal(folderDisplayName(ROOT_FOLDER_KEY), "Root folder");
+  assert.equal(folderDisplayName("scenes/menus"), "scenes/menus");
+
+  const smallSame = Array.from({ length: 5 }, (_, i) => ({
+    id: `s-${i}`, kind: "screen", label: `S${i}`, adapter: "react", status: "ok", file: `src/S${i}.tsx`, line: 1,
+  }));
+  assert.equal(shouldGroupByFolder(smallSame), false);
+
+  const many = Array.from({ length: LARGE_MAP_THRESHOLD + 5 }, (_, i) => ({
+    id: `m-${i}`, kind: "screen", label: `M${i}`, adapter: "godot", status: i === 0 ? "dead" : "ok",
+    file: `scenes/zone_${i % 5}/Screen${i}.tscn`, line: 1,
+  }));
+  assert.equal(shouldGroupByFolder(many), true);
+  const groups = groupNodesByFolder(many);
+  assert.equal(groups.length, 5);
+  assert.equal(shouldCollapseFoldersByDefault(many, groups.length), true);
+  assert.equal(shouldCollapseFoldersByDefault(smallSame, 1), false);
+
+  // Closed layout: 5 folder cards, zero node placements, all nodes mapped to folder endpoints.
+  const closed = layoutBlueprintFolders(groups, new Set(), new Set(["m-0"]));
+  assert.equal(closed.folderBoxes.length, 5);
+  assert.equal(closed.placements.size, 0);
+  assert.equal(closed.folderEndpoint.get("m-0"), folderEndpointId("scenes/zone_0"));
+  assert.equal(closed.folderBoxes[0].deadCount, 1);
+
+  // Partially open layout: open folder frame and closed folder cards do not overlap.
+  const partial = layoutBlueprintFolders(groups, new Set(["scenes/zone_0"]), new Set(["m-0"]));
+  assert.equal(partial.placements.size, 9);
+  assert.equal(partial.folderEndpoint.get("m-0"), "m-0");
+  assert.equal(partial.folderEndpoint.get("m-1"), folderEndpointId("scenes/zone_1"));
+  for (let i = 0; i < partial.folderBoxes.length; i++) {
+    for (let j = i + 1; j < partial.folderBoxes.length; j++) {
+      const a = partial.folderBoxes[i];
+      const b = partial.folderBoxes[j];
+      const overlap = a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+      assert.equal(overlap, false, `${a.folder} overlaps ${b.folder}`);
+    }
+  }
+
+  // Root folder sorts first; items inside each folder sort deterministically by label; readable floor keeps 14px names >= 12px.
+  const withRoot = [
+    { id: "r2", kind: "screen", label: "Zeta", adapter: "react", status: "ok", file: "Zeta.tsx", line: 1 },
+    { id: "a1", kind: "screen", label: "Alpha", adapter: "react", status: "ok", file: "src/Alpha.tsx", line: 1 },
+    { id: "r1", kind: "screen", label: "Beta", adapter: "react", status: "ok", file: "Beta.tsx", line: 1 },
+  ];
+  const rootedGroups = groupNodesByFolder(withRoot);
+  assert.deepEqual(rootedGroups.map((g) => g.folder), [ROOT_FOLDER_KEY, "src"]);
+  assert.deepEqual(rootedGroups[0].nodes.map((n) => n.label), ["Beta", "Zeta"]);
+  assert.ok(READABLE_MIN_SCALE * 14 >= 12);
 });

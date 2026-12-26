@@ -30,7 +30,9 @@ function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>, open = tru
     const root = rootRef.current;
     if (!root) return;
     const dialog = root.closest<HTMLElement>(".modal") ?? root;
-    if (!dialog.contains(document.activeElement)) root.focus();
+    const active = document.activeElement;
+    // Modal (child) focuses .modal in its own effect before this parent effect runs; move focus to root when no control inside took it.
+    if (!dialog.contains(active) || (root !== dialog && active === dialog)) root.focus();
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Tab") return;

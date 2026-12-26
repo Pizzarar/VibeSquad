@@ -22,7 +22,7 @@ import {
   type UsageTab,
 } from "./usageHelpers";
 import {
-  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, RESET_SINCE_TEXT, shiftWorkDraft, summarizeLimits, whenEt, type CostItem, type LimitEntry,
+  buildLimitEntries, finishedFeatureCosts, limitRowLabel, limitsToolbarNote, monthDayEt, RESET_SINCE_TEXT, shiftWorkDraft, summarizeLimits, whenEt, type CostItem, type LimitEntry,
 } from "./usageLimitsLogic";
 import "./usageMock.css";
 
@@ -702,9 +702,6 @@ export function UsageMockView({
 
   const limits = useMemo(() => buildLimitEntries(boxes, now), [boxes, now]);
   const summary = useMemo(() => summarizeLimits(limits, now), [limits, now]);
-  const noDataCount = limits.filter((l) => !l.hasFreshData && !l.staleReading).length;
-  const staleCount = limits.filter((l) => l.staleReading).length;
-  const unknownAgeCount = limits.filter((l) => l.staleReading && l.checkedAtMs == null).length;
 
   const featureCosts = useMemo(
     () => buildFeatureCostRows(status, currentProjectId, views, now),
@@ -736,17 +733,13 @@ export function UsageMockView({
     prefillOverlordChat(overlordId, shiftWorkDraft(summary, limits));
   };
 
-  const toolbarNote = refreshError
-    ? "Could not refresh, showing the last reading"
-    : noDataCount > 0
-      ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data`
-      : staleCount > 0
-        ? unknownAgeCount === staleCount
-          ? "Last known, age unknown"
-          : unknownAgeCount > 0
-            ? `Last known readings (${staleCount} old, ${unknownAgeCount} age unknown)`
-            : `Last known readings (${staleCount} old)`
-        : `As of ${clockEt(now)}`;
+  const toolbarNote = limitsToolbarNote(limits, now, refreshError);
+  const staleRows = limits.filter((l) => l.staleReading);
+  const toolbarNoteTitle = refreshError
+    ? `${toolbarNote}: ${refreshError}`
+    : staleRows.length > 3
+      ? `Old: ${staleRows.map((r) => `${limitRowLabel(r)} (${r.ageText ?? "age unknown"})`).join(", ")}`
+      : toolbarNote;
 
   const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
   const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));
@@ -845,7 +838,7 @@ export function UsageMockView({
           {detailsOpen ? "Overview details" : "All details"}
         </button>
       </div>
-      <span className="usage-mock-toolbar-note is-status" title={refreshError ? `${toolbarNote}: ${refreshError}` : toolbarNote} data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
+      <span className="usage-mock-toolbar-note is-status" title={toolbarNoteTitle} data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
       {refreshError && onRefresh ? <button type="button" className="mock-t usage-mock-tb-btn" data-testid="usage-mock-refresh" onClick={onRefresh}>Try again</button> : null}
     </div>
   );

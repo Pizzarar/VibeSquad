@@ -962,3 +962,255 @@ html[data-skin="final-mock"] .pair-phone-step-box[tabindex="-1"]:focus {
   border-color: color-mix(in srgb, var(--pink-t, #9d174d) 55%, var(--line));
   background: color-mix(in srgb, var(--pink-t, #9d174d) 8%, var(--panel, #fff));
 }
+
+/* Settings › Projects compact accordion + Specialists lead */
+.settings-section-lead {
+  margin: -4px 0 12px;
+}
+
+.ts-project {
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--cyan);
+  border-radius: 6px;
+  background: var(--panel);
+  margin-bottom: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ts-project-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: none;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ts-project-head:hover {
+  background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, transparent);
+}
+
+.ts-project-head:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.ts-project-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+}
+
+.ts-project-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-project-chevron {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ts-project-body {
+  border-top: 1px solid var(--line);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ts-project-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+}
+
+.ts-project-fields .field,
+.ts-token-grid .field {
+  min-width: 0;
+}
+
+.ts-project-fields input,
+.ts-token-grid input,
+.ts-project-subsection input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ts-project-fields .color-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ts-project-fields .color-row input[type="color"] {
+  width: 34px;
+  height: 30px;
+  flex: none;
+  padding: 1px;
+}
+
+.ts-project-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ts-project-subsection > .btn {
+  align-self: flex-start;
+}
+
+.ts-project-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.ts-project-check input[type="checkbox"] {
+  margin-top: 2px;
+  flex: none;
+}
+
+.ts-project-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ts-project-advanced {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 80%, var(--bg));
+  min-width: 0;
+}
+
+.ts-project-advanced-toggle {
+  cursor: pointer;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+}
+
+.ts-project-advanced-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.ts-project-advanced-toggle::before {
+  content: "▸";
+  font-size: 11px;
+}
+
+.ts-project-advanced[open] > .ts-project-advanced-toggle::before {
+  content: "▾";
+}
+
+.ts-project-advanced-toggle:hover {
+  color: var(--text);
+}
+
+.ts-project-advanced-toggle:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.ts-project-advanced-body {
+  border-top: 1px solid var(--line);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ts-project-advanced-note {
+  margin: 0;
+}
+
+.ts-token-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+}
+
+.ts-project-add-form {
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.ts-add-project-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 600px) {
+  .ts-project-fields,
+  .ts-token-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ts-project-body .row-lane:not(.paths) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .ts-project-body .row-lane:not(.paths) > input:nth-child(2),
+  .ts-project-body .row-lane:not(.paths) > input:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+
+  .ts-project-body .row-lane:not(.paths) > button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .ts-scale-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .settings-home .settings-pane {
+    padding: 10px;
+    overflow-x: hidden;
+  }
+}

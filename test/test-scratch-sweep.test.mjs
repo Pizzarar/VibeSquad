@@ -10,6 +10,11 @@ test("idea-977: hermetic.mjs points os.tmpdir() at a per-process vs-t- scratch d
   assert.ok(tmpdir().split(/[\\/]/).pop().startsWith(TEST_SCRATCH_PREFIX), tmpdir());
 });
 
+test("idea-3632: hermetic.mjs sets GIT_CEILING_DIRECTORIES to the per-process scratch dir", () => {
+  const dirs = String(process.env.GIT_CEILING_DIRECTORIES || "").split(process.platform === "win32" ? ";" : ":");
+  assert.ok(dirs.includes(tmpdir()), `expected ${tmpdir()} in GIT_CEILING_DIRECTORIES (${process.env.GIT_CEILING_DIRECTORIES})`);
+});
+
 test("idea-977: sweepTestScratch removes only old vs-t- dirs", () => {
   const base = mkdtempSync(join(tmpdir(), "sweep-base-"));
   const old = join(base, `${TEST_SCRATCH_PREFIX}old111`);

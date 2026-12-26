@@ -38,12 +38,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
   const hasAlt = raw.alt !== undefined && !(Array.isArray(raw.alt) && raw.alt.length === 0);
   const hasKind = raw.kind !== undefined;
   const hasAction = raw.action !== undefined;
-  // idea-3172: the asker tags a Review round-cap override ask; only then does the Desk show its "Grant review override" button.
-  if (raw.reviewOverrideAsk !== undefined && raw.reviewOverrideAsk !== null && typeof raw.reviewOverrideAsk !== "boolean") {
-    throw new Error("reviewOverrideAsk must be a boolean");
-  }
-  const overrideAsk = raw.reviewOverrideAsk === true;
-  if (!hasSummary && !hasDecides && !hasDo && !hasAlt && !hasKind && !hasAction && !overrideAsk) return null;
+  if (!hasSummary && !hasDecides && !hasDo && !hasAlt && !hasKind && !hasAction) return null;
 
   const summary = hasSummary ? checkStringField("summary", raw.summary) : checkStringField("summary", String(text ?? ""));
   const decides = hasDecides ? checkStringField("decides", raw.decides) : "";
@@ -69,7 +64,6 @@ export function validateNeedsYouFields(type, text, raw = {}) {
   }
   if (kind === "action" && !hasAction) throw new Error("kind action requires an action payload");
   if (hasAction && kind !== "action") throw new Error("action requires kind action");
-  if (overrideAsk && kind === "action") throw new Error("reviewOverrideAsk does not apply to an owner action");
 
   return {
     summary,
@@ -78,7 +72,6 @@ export function validateNeedsYouFields(type, text, raw = {}) {
     ...(alts.length ? { alt: alts } : {}),
     ...(kind ? { kind } : {}),
     ...(hasAction ? { action: validateOwnerAction(raw.action) } : {}),
-    ...(overrideAsk ? { reviewOverrideAsk: true } : {}),
   };
 }
 

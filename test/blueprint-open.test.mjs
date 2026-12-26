@@ -121,6 +121,70 @@ test("other projects only open in Wireframe when Wireframe has that screen", () 
   );
 });
 
+test("source file fallback opens .tscn, .gd, .tsx, and .jsx at the right line while rejecting unsafe or unsupported files", () => {
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-game",
+      node: screen("menu", "MainMenu", { file: "scenes/MainMenu.tscn", line: 12 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "scenes/MainMenu.tscn", line: 12, label: "Main Menu" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-game",
+      node: screen("hud", "HudScript", { file: "scripts/Hud.gd", line: 4 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "scripts/Hud.gd", line: 4, label: "Hud Script" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "vibesquad",
+      node: screen("feat", "FeatureDetailView", { file: "src/FeatureDetailView.tsx", line: 42 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "src/FeatureDetailView.tsx", line: 42, label: "Feature Detail" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-app",
+      node: screen("legacy", "LegacyPage", { file: "src/LegacyPage.jsx", line: 0 }),
+      stations,
+      wireframeScreens: [],
+    }),
+    { ok: true, target: { kind: "file", path: "src/LegacyPage.jsx", line: 1, label: "Legacy Page" } },
+  );
+  assert.equal(openScreenTitle({ kind: "file", path: "scenes/MainMenu.tscn", line: 12, label: "MainMenu" }), "Open scenes/MainMenu.tscn:12");
+
+  // Wireframe still wins over source file when present.
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-game",
+      node: screen("shop", "Shop", { file: "scenes/Shop.tscn", line: 7 }),
+      stations,
+      wireframeScreens: [{ screenId: "shop", name: "Shop" }],
+    }),
+    { ok: true, target: { kind: "wireframe", screenId: "shop", label: "Shop" } },
+  );
+
+  // Unsafe paths and non-source extensions are rejected.
+  for (const file of ["../outside.tsx", "/abs/Screen.gd", "C:\\win\\Screen.tsx", "src/banner.png", "src/data.json"]) {
+    assert.deepEqual(
+      resolveOpenScreen({
+        projectId: "my-game",
+        node: screen("bad", "Bad", { file, line: 3 }),
+        stations,
+        wireframeScreens: [],
+      }),
+      { ok: false, reason: "No preview yet" },
+    );
+  }
+});
+
 test("mergeWireframeScreens deduplicates, keeps names, and ignores invalid ids", () => {
   assert.deepEqual(
     mergeWireframeScreens(

@@ -2,21 +2,22 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
-  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepMergedWorktrees, worktreeInUse,
+  listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepLiveAgentIds, sweepMergedWorktrees, worktreeInUse,
 } from "./team-worktrees.mjs";
-import { assertManagedScratchPath, LOCAL_HOST, sweepScratch } from "./managed-scratch.mjs";
+import { assertManagedScratchPath, LOCAL_HOST, recheckScratchRecordForRemoval, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 
 function rosterSnapshot(readRoster) {
   try {
     const agents = readRoster({ requireComplete: true });
     const live = liveAgentCwds(agents);
+    const liveIds = sweepLiveAgentIds(agents);
     const hold = holdAgentCwds(agents);
-    // idea-3484: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch keeps `live`.
+    // idea-3484 + idea-3793: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch cwd holds keep `live`, while scratch holder IDs use sweepLiveAgentIds.
     const sweepLive = sweepLiveAgentCwds(agents);
-    if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, hold, sweepLive };
+    if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, liveIds, hold, sweepLive };
   } catch {}
-  return { agents: [], live: null, hold: null, sweepLive: null };
+  return { agents: [], live: null, liveIds: null, hold: null, sweepLive: null };
 }
 
 // Both managed roots use the same <project>/<unit> layout.
@@ -58,7 +59,7 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
         outcomes.set(row.path, { action: row.action, reason: row.reason ?? null });
         return;
       }
-      if (row.reason === "live-cwd") excluded++;
+      if (row.reason === "live-cwd" || row.reason === "live-creator") excluded++;
       if (row.action !== "would-remove") return;
       const identity = unitIdentity(row.path, root, project);
       if (!identity || claimedPaths.has(row.path)) return;
@@ -99,7 +100,7 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
 
     const records = new Map();
     const scratch = sweepScratch({
-      root: scratchRoot, worktreeRoot, apply, liveCwds: roster.live,
+      root: scratchRoot, worktreeRoot, apply, liveCwds: roster.live, liveAgentIds: roster.liveIds,
       sizeOf: apply ? () => ({}) : undefined,
       heartbeat: release?.beat, purgeOldTrash: false,
       dryRunGonePaths: new Set(targets.filter((t) => t.kind === "worktree").map((t) => t.path)),
@@ -115,7 +116,8 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
         return true;
       },
       guardRemoval(row, rec, remove) {
-        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)] });
+        const knownHolderIds = scratchHolderIds(rec);
+        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)], alsoHoldAgentIds: knownHolderIds });
         if (guard.reason) return { action: "kept", reason: guard.reason };
         try {
           const target = approvedPaths.get(row.path);
@@ -123,6 +125,11 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
           if (identity?.key !== target.identity || row.head !== target.head) {
             return { action: "kept", reason: "target-changed" };
           }
+          const recReason = recheckScratchRecordForRemoval(rec, {
+            knownHolderIds,
+            readLiveIds: () => rosterSnapshot(readRoster).liveIds,
+          });
+          if (recReason) return { action: "kept", reason: recReason };
           return remove();
         } finally {
           guard.release();

@@ -47,6 +47,8 @@ export type BoardItem = {
   noConfirmedAgent?: boolean;
   /** Coming only: a proposal waiting for the owner's OK. */
   awaitingOwnerOk?: boolean;
+  /** Coming promise only: slot label such as "Part landed" (idea-3657). */
+  label?: string;
 };
 export type BoardFinished = { workId: string; title: string; lane: string; finishedAt: string | null };
 export type BoardLane = {
@@ -281,7 +283,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
         // Only held work waits on the owner. A stopped row whose record says needs-owner (PROMISE_UNAUTHORIZED) has nothing to answer.
         waitsOn: workWaitsOnOwner(w) ? "owner" : "other", ...(slotState !== "held" && rec?.waitsOwner ? { stopped: true } : {}) });
     } else if (w.workId.startsWith("promise:")) {
-      coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", rank: comingRank.promise });
+      coming.push({ ...base, key: slot.key, bucket: "coming", source: "promise", ...(slot.label ? { label: slot.label } : {}), rank: comingRank.promise });
     } else {
       coming.push({ ...base, key: slot.key, bucket: "coming", source: "work", rank: comingRank.work });
     }
