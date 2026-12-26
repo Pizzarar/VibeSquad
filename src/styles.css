@@ -8032,6 +8032,12 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
   -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
+@media (max-width: 600px) {
+  .tl-backstage-prompt,
+  .tl-backstage-prompt .tl-agent-sender {
+    font-size: 12px;
+  }
+}
 
 .tl-reasoning { cursor: pointer; color: var(--muted); font-size: 0.9em; }
 .tl-reasoning-body { margin-top: 4px; white-space: pre-wrap; }

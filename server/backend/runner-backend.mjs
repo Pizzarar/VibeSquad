@@ -650,7 +650,7 @@ export function resolveWakeTurnOwner(event, toolTurns, invalidatedBefore = 0) {
     const matches = toolTurns.get(id);
     if (!matches || matches.length !== 1) return undefined;
     const hit = matches[0];
-    if (!hit || hit.invalidated === true || hit.index < invalidatedBefore || hit.untrusted === true || hit.mixed === true || !hit.owner || hit.owner === "owner") {
+    if (!hit || hit.index < invalidatedBefore || hit.untrusted === true || hit.mixed === true || !hit.owner || hit.owner === "owner") {
       return undefined;
     }
     if (resolvedTurn === undefined) {

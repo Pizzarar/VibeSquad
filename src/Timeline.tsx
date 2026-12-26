@@ -3185,7 +3185,19 @@ export function Timeline({
   const [expandedRunKeys, setExpandedRunKeys] = useState<Set<string>>(() => new Set());
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   const pendingBackstageAnchorRef = useRef<{ key: string; offset: number } | null>(null);
-  useEffect(() => setExpandedBackstage(new Set()), [scopeKey]);
+  const backstageBasePadTopRef = useRef<number | null>(null);
+  const clearBackstageAnchor = (el: HTMLDivElement | null) => {
+    if (el?.dataset.backstageAnchored) {
+      delete el.dataset.backstageAnchored;
+      el.style.justifyContent = "";
+      el.style.paddingTop = "";
+    }
+    backstageBasePadTopRef.current = null;
+  };
+  useEffect(() => {
+    clearBackstageAnchor(timelineRef.current);
+    setExpandedBackstage(new Set());
+  }, [scopeKey]);
   useLayoutEffect(() => {
     const anchor = pendingBackstageAnchorRef.current;
     const el = timelineRef.current;
@@ -3195,7 +3207,23 @@ export function Timeline({
       .find((node) => node.dataset.backstageKey === anchor.key);
     if (btn) {
       const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
-      el.scrollTop += nextTop - anchor.offset;
+      const targetScroll = el.scrollTop + (nextTop - anchor.offset);
+      if (targetScroll >= 0) {
+        el.scrollTop = targetScroll;
+      } else {
+        // Short bottom-aligned timelines cannot scroll negative; switch to flex-start and pad the top to keep the toggle pinned.
+        if (backstageBasePadTopRef.current === null) {
+          backstageBasePadTopRef.current = parseFloat(getComputedStyle(el).paddingTop) || 0;
+        }
+        const basePad = backstageBasePadTopRef.current;
+        el.dataset.backstageAnchored = "1";
+        el.style.justifyContent = "flex-start";
+        el.style.paddingTop = `${basePad}px`;
+        el.scrollTop = 0;
+        const topFromStart = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        const neededPad = Math.max(0, anchor.offset - topFromStart);
+        el.style.paddingTop = `${basePad + neededPad}px`;
+      }
     }
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
     pinned.current = near;
@@ -3326,6 +3354,7 @@ export function Timeline({
   const revealPendingNow = (el: HTMLDivElement) => {
     pendingRevealRef.current.clear();
     pendingPrependRef.current = null;
+    clearBackstageAnchor(el);
     pinned.current = true;
     setIsPinned((p) => (p ? p : true));
     seenHeight.current = el.clientHeight;
@@ -3699,16 +3728,25 @@ export function Timeline({
         </TimelineErrorBoundary>
       </Fragment>
     ));
-    let promptInfo: BackstagePromptInfo | null = null;
+    let promptInfo: (BackstagePromptInfo & { showSender: boolean }) | null = null;
     if (run && expanded && compactOverlordChat && baseIndexMap) {
       const curEntry = e.kind === "run" ? e.entries[0] : e.entry;
       const curPrompt = curEntry ? findBackstagePrompt(base, baseIndexMap, curEntry) : null;
       if (curPrompt) {
-        const prevRow = i > 0 ? shown[i - 1] : undefined;
-        const prevEntry = prevRow ? (prevRow.kind === "run" ? prevRow.entries[0] : prevRow.entry) : undefined;
-        const sameRunPrev = prevEntry && backstage?.get(prevEntry) === run;
+        // Skip hidden agent-traffic user_message rows so consecutive visible fold items are compared accurately.
+        let prevEntry: Entry | undefined;
+        for (let j = i - 1; j >= 0; j--) {
+          if (agentTrafficRows.has(j)) continue;
+          const prevRow = shown[j];
+          prevEntry = prevRow.kind === "run" ? prevRow.entries[0] : prevRow.entry;
+          break;
+        }
+        const sameRunPrev = Boolean(prevEntry && backstage?.get(prevEntry) === run);
         const prevPrompt = sameRunPrev && prevEntry ? findBackstagePrompt(base, baseIndexMap, prevEntry) : null;
-        if (!prevPrompt || prevPrompt.key !== curPrompt.key) promptInfo = curPrompt;
+        if (!prevPrompt || prevPrompt.key !== curPrompt.key) {
+          const showSender = !prevPrompt || prevPrompt.sender !== curPrompt.sender;
+          if (showSender || curPrompt.text) promptInfo = { ...curPrompt, showSender };
+        }
       }
     }
     const summaryLabel = run ? formatBackstageSummary(run, expanded) : "";
@@ -3745,12 +3783,16 @@ export function Timeline({
           <div className={rows?.last === i ? "tl-backstage-item tl-backstage-item-last" : "tl-backstage-item"}>
             {promptInfo && (
               <div className="tl-backstage-prompt" data-testid="tl-backstage-prompt">
-                <span className="tl-agent-sender" title={promptInfo.sender} aria-label={promptInfo.sender}>
-                  {promptInfo.sender}
-                </span>
-                <span className="tl-backstage-prompt-text">
-                  {promptInfo.text ?? "No prompt in loaded chat"}
-                </span>
+                {promptInfo.showSender && (
+                  <span className="tl-agent-sender" title={promptInfo.sender} aria-label={promptInfo.sender}>
+                    {promptInfo.sender}
+                  </span>
+                )}
+                {promptInfo.text && (
+                  <span className="tl-backstage-prompt-text">
+                    {promptInfo.text}
+                  </span>
+                )}
               </div>
             )}
             {content}
@@ -3767,6 +3809,7 @@ export function Timeline({
       data-testid="tl-jump-bottom"
       onClick={() => {
         const el = timelineRef.current;
+        clearBackstageAnchor(el);
         pinned.current = true;
         setIsPinned(true);
         if (el) el.scrollTop = el.scrollHeight;

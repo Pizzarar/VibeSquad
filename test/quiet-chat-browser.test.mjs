@@ -1,7 +1,7 @@
 // idea-3124, idea-3155, idea-3006: browser check for One Chat quiet chat at 1440x900 and 390x844 (dark & light),
-// non-compact agent-bubble geometry & colour (M1, M2, L1), plain backstage toggle wording (L2),
-// and compact-rail expand stability + prompt display + follow-output control (L3).
-// Viewport-size screenshots saved under the w24-quiet-chat/r2 scratch dir.
+// non-compact agent-bubble geometry & colour across default/classic/Psycho (M1, M2, L1, L3),
+// plain backstage toggle wording, M1/L2 prompt honesty & sender dedup & >=12px phone type,
+// and M2 short/long compact-rail expand/collapse stability (<= 2px) + follow-output return.
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -13,7 +13,7 @@ import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
-const SHOTS_DIR = "/home/brimblebean/.vibesquad/scratch/VibeSquad/w24-quiet-chat/r2";
+const SHOTS_DIR = "/home/brimblebean/.vibesquad/scratch/VibeSquad/w24-quiet-chat/r3/test-shots";
 const LONG_SENDER = "rn-solid-w24-quiet-chat-implementer-with-a-very-long-agent-name-0123456789";
 
 const agents = [
@@ -26,9 +26,11 @@ const agents = [
 const teams = [{
   id: "vibesquad",
   name: "Project",
+  color: "#4fd6cf",
+  paths: ["/workspace/project"],
   lanes: [
-    { id: "hub", name: "Hub", hub: true },
-    { id: "feature", name: "Feature" },
+    { id: "hub", name: "Hub", hub: true, paths: ["/workspace/project"] },
+    { id: "feature", name: "Feature", paths: ["/workspace/project"] },
   ],
 }];
 
@@ -95,12 +97,46 @@ const featureEvents = [
   { type: "status", status: "idle" },
 ].map((event, seq) => ({ ...event, seq, ts: now - 600_000 + seq * 1000 }));
 
-function makeInit(theme) {
+const longQuietEvents = (() => {
+  const out = [];
+  for (let i = 0; i < 6; i++) {
+    out.push(
+      { type: "input", text: `Owner question ${i}: how is lane ${i}?`, owner: true },
+      { type: "output", text: `Owner reply ${i}: lane ${i} is fine and moving along nicely.` },
+      { type: "turn_done" },
+      { type: "status", status: "idle" },
+      { type: "input", text: `Lane status ping ${i} from rn-lane-${i}`, senderId: `rn-lane-${i}` },
+      { type: "tool", phase: "call", id: `t-${i}`, name: "Bash", input: { run_in_background: true } },
+      { type: "tool", phase: "result", id: `t-${i}` },
+      { type: "output", text: `Background check ${i} started.` },
+      { type: "turn_done" },
+      { type: "status", status: "idle" },
+      { type: "status", status: "running" },
+      { type: "wake", toolUseIds: [`t-${i}`] },
+      { type: "output", text: `Resolved wake reply ${i}.` },
+      { type: "turn_done" },
+      { type: "status", status: "idle" },
+    );
+  }
+  out.push(
+    { type: "input", text: "Final owner question", owner: true },
+    { type: "output", text: "Will do." },
+    { type: "turn_done" },
+    { type: "status", status: "idle" },
+  );
+  return out.map((event, seq) => ({ ...event, seq, ts: now - 600_000 + seq * 1000 }));
+})();
+
+function makeInit(theme, look = "classic") {
+  const vibe = look === "psycho" ? "fun" : "boring";
+  const skin = look === "classic" ? `localStorage.setItem("vs.skin", "off");` : "";
+  const shell = look === "psycho" ? "" : `localStorage.setItem("vs.shell", "v2");`;
   return `
-    localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
-    localStorage.setItem("vs.shell", "v2");
+    ${skin}${shell}
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.vibeMigratedNormal", "1");
     localStorage.setItem("vs.firstRunDone", "1");
-    localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}}));
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}, "app.vibe": ${JSON.stringify(vibe)}}));
     class FixtureEventSource {
       constructor() {
         window.emitRunner = event => this.onmessage({ data: JSON.stringify(event) });
@@ -136,11 +172,17 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
 }, async (t) => {
   await mkdir(SHOTS_DIR, { recursive: true });
   const quietEntries = toTimeline(quietEvents);
+  const longQuietEntries = toTimeline(longQuietEvents);
   const featureEntries = toTimeline(featureEvents);
   const routes = makeRoutes({
     "rn-overlord": quietEntries,
     "rn-feature-lead": featureEntries,
     default: quietEntries,
+  });
+  const longRoutes = makeRoutes({
+    "rn-overlord": longQuietEntries,
+    "rn-feature-lead": featureEntries,
+    default: longQuietEntries,
   });
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
@@ -150,7 +192,7 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
           const { page } = await openPage({
             url: null,
             contextOptions: { viewport: { width, height }, colorScheme: theme },
-            initScript: makeInit(theme),
+            initScript: makeInit(theme, "classic"),
             routeHandlers: routes,
           });
 
@@ -189,21 +231,13 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
 
           await page.screenshot({ path: join(SHOTS_DIR, `${label}-${theme}.png`), fullPage: false });
 
-          // L3 (desktop compact rail): expand preserves toggle position, shows sender/prompt, reveals jump-to-latest if newest pushed out
+          // L3 / M1 / M2 (desktop compact rail): expand & collapse preserve toggle position (<= 2px),
+          // no "No prompt in loaded chat", no duplicate consecutive sender, jump-to-latest returns to gap <= 2px.
           if (width >= 1000) {
-            const beforeInfo = await toggle.evaluate((el) => {
+            const snap = () => toggle.evaluate((el) => {
               const scroller = el.closest(".timeline");
-              return {
-                top: el.getBoundingClientRect().top - (scroller?.getBoundingClientRect().top ?? 0),
-                scrollTop: scroller?.scrollTop ?? 0,
-                scrollHeight: scroller?.scrollHeight ?? 0,
-                clientHeight: scroller?.clientHeight ?? 0,
-              };
-            });
-            await toggle.click();
-            await page.waitForTimeout(150);
-            const afterInfo = await toggle.evaluate((el) => {
-              const scroller = el.closest(".timeline");
+              const prompts = Array.from(document.querySelectorAll('[data-testid="tl-backstage-prompt"]'));
+              const senders = prompts.flatMap((p) => Array.from(p.querySelectorAll(".tl-agent-sender")).map((s) => s.textContent));
               return {
                 expanded: el.getAttribute("aria-expanded"),
                 text: el.textContent ?? "",
@@ -211,36 +245,153 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
                 scrollHeight: scroller?.scrollHeight ?? 0,
                 scrollTop: scroller?.scrollTop ?? 0,
                 clientHeight: scroller?.clientHeight ?? 0,
+                senders,
               };
             });
+            const beforeInfo = await snap();
+            await toggle.click();
+            await page.waitForTimeout(150);
+            const afterInfo = await snap();
             assert.equal(afterInfo.expanded, "true");
             assert.match(afterInfo.text, /· Hide$/);
             const expandedText = await scope.innerText();
             assert.match(expandedText, /rn-feature-lead/);
             assert.match(expandedText, /Lane status ping from the lane lead/);
             assert.match(expandedText, /External non-owner check-in/);
+            assert.doesNotMatch(expandedText, /No prompt in loaded chat/i, "M1: wake reply must never print 'No prompt in loaded chat'");
+            assert.deepEqual(afterInfo.senders, ["rn-feature-lead", "server"], "L2: consecutive same sender must not repeat");
             const jumpVisible = afterInfo.scrollHeight - afterInfo.scrollTop - afterInfo.clientHeight > 60;
             if (jumpVisible) {
               const jump = scope.getByTestId("tl-jump-bottom");
               assert.ok(await jump.isVisible(), "jump-to-latest control must be visible when newest reply is pushed out of view");
             }
-            // If scrolled down (room to anchor) the toggle stays pinned within 4px; if already at scrollTop=0
-            // the toggle can only rise by the newly appearing jump-to-latest / overflow clamp.
             const delta = Math.abs(afterInfo.top - beforeInfo.top);
             assert.ok(
-              afterInfo.scrollTop > 0 ? delta <= 4 : delta <= 40,
-              `toggle jumped unexpectedly (before=${JSON.stringify(beforeInfo)}, after=${JSON.stringify(afterInfo)})`,
+              delta <= 2,
+              `M2: toggle jumped on expand by ${delta}px (before=${JSON.stringify(beforeInfo)}, after=${JSON.stringify(afterInfo)})`,
             );
             await page.screenshot({ path: join(SHOTS_DIR, `compact-expanded-${label}-${theme}.png`), fullPage: false });
+
+            // Collapse and assert toggle stays within 2px too
+            await toggle.click();
+            await page.waitForTimeout(150);
+            const collapsedAgain = await snap();
+            const collapseDelta = Math.abs(collapsedAgain.top - afterInfo.top);
+            assert.ok(
+              collapseDelta <= 2,
+              `M2: toggle jumped on collapse by ${collapseDelta}px (after=${JSON.stringify(afterInfo)}, collapsedAgain=${JSON.stringify(collapsedAgain)})`,
+            );
           }
           await page.close?.();
+        });
+
+        await t.test(`compact-default-short-and-long-${label}-${theme}`, async () => {
+          for (const [chatKind, rts] of [["short", routes], ["long", longRoutes]]) {
+            const { page } = await openPage({
+              url: null,
+              contextOptions: { viewport: { width, height }, colorScheme: theme, hasTouch: width <= 600 },
+              initScript: makeInit(theme, "default"),
+              routeHandlers: rts,
+            });
+            await page.goto(baseUrl + (width <= 600 ? "/?team=vibesquad" : "/?team=vibesquad&focus=needs-you"));
+            const scope = width <= 600
+              ? page.getByTestId("phone-cockpit")
+              : page.getByRole("region", { name: "Overlord chat" });
+            if (width <= 600) {
+              await scope.waitFor();
+              const chatTab = page.getByRole("tab", { name: /^Chat/ });
+              if (await chatTab.count()) await chatTab.first().click();
+            }
+            const toggle = scope.locator(".tl-backstage-toggle").last();
+            await toggle.waitFor({ timeout: 20_000 });
+            await page.waitForTimeout(200);
+
+            const snap = () => toggle.evaluate((el) => {
+              const scroller = el.closest(".timeline");
+              const prompts = Array.from(document.querySelectorAll('[data-testid="tl-backstage-prompt"]'));
+              const senders = prompts.flatMap((p) => Array.from(p.querySelectorAll(".tl-agent-sender")).map((s) => s.textContent));
+              const promptFonts = prompts.map((p) => parseFloat(getComputedStyle(p).fontSize));
+              const senderFonts = prompts.flatMap((p) => Array.from(p.querySelectorAll(".tl-agent-sender")).map((s) => parseFloat(getComputedStyle(s).fontSize)));
+              return {
+                top: el.getBoundingClientRect().top - (scroller?.getBoundingClientRect().top ?? 0),
+                scrollTop: scroller?.scrollTop ?? 0,
+                scrollHeight: scroller?.scrollHeight ?? 0,
+                clientHeight: scroller?.clientHeight ?? 0,
+                hasFalsePrompt: document.body.innerText.includes("No prompt in loaded chat"),
+                senders,
+                promptFonts,
+                senderFonts,
+              };
+            });
+
+            const before = await snap();
+            if (chatKind === "short") {
+              // Short chat still rests at the bottom before anything is toggled.
+              assert.ok(
+                before.scrollHeight - before.scrollTop - before.clientHeight <= 2,
+                `short chat should rest at bottom before toggle (${label}-${theme})`,
+              );
+            }
+            if (width <= 600) await toggle.tap(); else await toggle.click();
+            await page.waitForTimeout(200);
+            const expanded = await snap();
+            assert.equal(expanded.hasFalsePrompt, false, `M1: false prompt text shown (${chatKind}-${label}-${theme})`);
+            for (let i = 1; i < expanded.senders.length; i++) {
+              assert.notEqual(
+                expanded.senders[i],
+                expanded.senders[i - 1],
+                `L2: duplicate consecutive sender ${expanded.senders[i]} (${chatKind}-${label}-${theme})`,
+              );
+            }
+            if (width <= 600) {
+              for (const fs of [...expanded.promptFonts, ...expanded.senderFonts]) {
+                assert.ok(fs >= 12, `L2: phone fold prompt font ${fs}px < 12px (${chatKind}-${label}-${theme})`);
+              }
+            }
+            const expandDelta = Math.abs(expanded.top - before.top);
+            assert.ok(
+              expandDelta <= 2,
+              `M2: toggle moved ${expandDelta}px on expand (${chatKind}-${label}-${theme}, before=${before.top}, after=${expanded.top})`,
+            );
+            const gapAfterExpand = expanded.scrollHeight - expanded.scrollTop - expanded.clientHeight;
+            if (gapAfterExpand > 60) {
+              const jump = scope.getByTestId("tl-jump-bottom");
+              assert.ok(await jump.isVisible(), `Follow output must appear when newest reply leaves view (${chatKind}-${label}-${theme})`);
+            }
+
+            // Collapse back and check <= 2px
+            if (width <= 600) await toggle.tap(); else await toggle.click();
+            await page.waitForTimeout(200);
+            const collapsed = await snap();
+            const collapseDelta = Math.abs(collapsed.top - expanded.top);
+            assert.ok(
+              collapseDelta <= 2,
+              `M2: toggle moved ${collapseDelta}px on collapse (${chatKind}-${label}-${theme}, expanded=${expanded.top}, collapsed=${collapsed.top})`,
+            );
+
+            // Re-expand and verify clicking Follow output jumps to the bottom (gap <= 2px)
+            if (gapAfterExpand > 60) {
+              if (width <= 600) await toggle.tap(); else await toggle.click();
+              await page.waitForTimeout(200);
+              const jump = scope.getByTestId("tl-jump-bottom");
+              assert.ok(await jump.isVisible());
+              await jump.click();
+              await page.waitForTimeout(150);
+              const jumpedGap = await toggle.evaluate((el) => {
+                const sc = el.closest(".timeline");
+                return (sc?.scrollHeight ?? 0) - (sc?.scrollTop ?? 0) - (sc?.clientHeight ?? 0);
+              });
+              assert.ok(jumpedGap <= 2, `Follow output must return to bottom (gap=${jumpedGap}px, ${chatKind}-${label}-${theme})`);
+            }
+            await page.close?.();
+          }
         });
 
         await t.test(`non-compact-${label}-${theme}`, async () => {
           const { page } = await openPage({
             url: null,
             contextOptions: { viewport: { width, height }, colorScheme: theme },
-            initScript: makeInit(theme),
+            initScript: makeInit(theme, "classic"),
             routeHandlers: routes,
           });
 
@@ -391,6 +542,43 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
           await page.close?.();
         });
       }
+    }
+
+    // L3: Psycho (app.vibe=fun) agent bubble rail colour differs from owner's (desktop 1440, dark & light)
+    for (const theme of ["dark", "light"]) {
+      await t.test(`non-compact-psycho-desktop-1440-${theme}`, async () => {
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+          initScript: makeInit(theme, "psycho"),
+          routeHandlers: routes,
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-feature-lead`);
+        const firstAgent = page.locator(".tl-user.tl-user-agent").first();
+        await firstAgent.waitFor({ timeout: 20_000 });
+        await firstAgent.evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await page.waitForTimeout(150);
+        const colors = await page.evaluate(() => {
+          const agent = document.querySelector(".tl-user.tl-user-agent");
+          const tl = agent?.closest(".timeline");
+          const owner = tl?.querySelector(".tl-user:not(.tl-user-agent)");
+          if (!agent || !owner) return null;
+          return {
+            agentBorder: getComputedStyle(agent).borderLeftColor,
+            agentBorderWidth: parseFloat(getComputedStyle(agent).borderLeftWidth),
+            ownerBorder: getComputedStyle(owner).borderLeftColor,
+          };
+        });
+        assert.ok(colors, "Psycho desktop must render both agent and owner bubbles");
+        assert.ok(colors.agentBorderWidth >= 1, "Psycho agent bubble must have a visible left rail");
+        assert.notEqual(
+          colors.agentBorder,
+          colors.ownerBorder,
+          `Psycho agent rail ${colors.agentBorder} must differ from owner rail ${colors.ownerBorder} (${theme})`,
+        );
+        await page.screenshot({ path: join(SHOTS_DIR, `feature-psycho-desktop-1440-${theme}.png`), fullPage: false });
+        await page.close?.();
+      });
     }
   });
 });
