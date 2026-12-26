@@ -16,7 +16,9 @@ import {
 } from "./darkroomSortLogic";
 
 export type SortActionOutcome = { ok: boolean; succeededCount: number; failedCount: number };
-type QueuedSortAction = "keep" | "remove" | "restore" | "undo" | "next" | "prev";
+type QueuedSortAction =
+  | { type: "keep" | "remove" | "restore" | "undo" | "next" | "prev" }
+  | { type: "redo"; note: string };
 
 type MediaEntry = { url: string; size: number } | { error: string };
 
@@ -240,17 +242,17 @@ export function DarkroomSortMode({
         const nextAction = queueRef.current[0];
         const a = actionsRef.current;
 
-        if (nextAction === "next" || nextAction === "prev") {
+        if (nextAction.type === "next" || nextAction.type === "prev") {
           queueRef.current.shift();
           setQueuedCount(queueRef.current.length);
           lastMutatedKeyRef.current = null;
-          if (nextAction === "next") a.goNext();
+          if (nextAction.type === "next") a.goNext();
           else a.goPrev();
           await waitForRender();
           continue;
         }
 
-        if (nextAction === "undo") {
+        if (nextAction.type === "undo") {
           if (!a.canSend || !a.lastUndo) {
             queueRef.current.shift();
             setQueuedCount(queueRef.current.length);
@@ -268,7 +270,7 @@ export function DarkroomSortMode({
           continue;
         }
 
-        // Mutation action: keep / remove / restore
+        // Mutation action: keep / remove / restore / redo
         if (!a.current || !a.canSend || !a.writable) {
           clearQueue();
           break;
@@ -289,7 +291,7 @@ export function DarkroomSortMode({
           clearQueue();
           break;
         }
-        if (nextAction === "remove" && latest.isRemoved) {
+        if (nextAction.type === "remove" && latest.isRemoved) {
           queueRef.current.shift();
           setQueuedCount(queueRef.current.length);
           continue;
@@ -301,8 +303,9 @@ export function DarkroomSortMode({
         lastMutatedKeyRef.current = target.key;
 
         let res: SortActionOutcome | void;
-        if (nextAction === "remove") res = await latest.onRemove(target);
-        else if (nextAction === "restore" || latest.isRemoved) res = await latest.onRestore(target);
+        if (nextAction.type === "redo") res = await latest.onRedoNote(target, nextAction.note);
+        else if (nextAction.type === "remove") res = await latest.onRemove(target);
+        else if (nextAction.type === "restore" || latest.isRemoved) res = await latest.onRestore(target);
         else res = await latest.onKeep(target);
 
         if (res && !res.ok) {
@@ -329,34 +332,26 @@ export function DarkroomSortMode({
 
   const openRedoBox = () => {
     if (!current) return;
-    clearQueue();
+    actionsRef.current.redoOpen = true;
     setRedoNote("");
     setRedoOpen(true);
   };
 
   const cancelRedoBox = () => {
+    actionsRef.current.redoOpen = false;
     setRedoOpen(false);
     setRedoNote("");
     requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
   };
 
-  const submitRedoBox = async () => {
+  const submitRedoBox = () => {
     if (!current) return;
     const note = redoNote.trim();
-    const target = current;
+    actionsRef.current.redoOpen = false;
     setRedoOpen(false);
     setRedoNote("");
-    lastMutatedKeyRef.current = target.key;
-    const res = await onRedoNote(target, note);
+    enqueueAction({ type: "redo", note });
     requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
-    if (res && res.ok) {
-      await waitForRender();
-      if (actionsRef.current.current?.key !== target.key) {
-        lastMutatedKeyRef.current = null;
-      }
-    } else {
-      lastMutatedKeyRef.current = null;
-    }
   };
 
   useEffect(() => {
@@ -387,19 +382,19 @@ export function DarkroomSortMode({
       }
       if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         e.preventDefault();
-        enqueueAction("next");
+        enqueueAction({ type: "next" });
         return;
       }
       if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
         e.preventDefault();
-        enqueueAction("prev");
+        enqueueAction({ type: "prev" });
         return;
       }
       const k = e.key.toLowerCase();
       if (k === "u") {
         if (a.lastUndo && a.canSend) {
           e.preventDefault();
-          enqueueAction("undo");
+          enqueueAction({ type: "undo" });
         }
         return;
       }
@@ -411,10 +406,10 @@ export function DarkroomSortMode({
       }
       if (k === "k" && a.canSend && a.writable) {
         e.preventDefault();
-        enqueueAction(a.isRemoved ? "restore" : "keep");
+        enqueueAction({ type: a.isRemoved ? "restore" : "keep" });
       } else if (k === "x" && a.canSend && a.writable && !a.isRemoved) {
         e.preventDefault();
-        enqueueAction("remove");
+        enqueueAction({ type: "remove" });
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -457,7 +452,7 @@ export function DarkroomSortMode({
           <span className="dr-sort-counter" data-testid="dr-sort-counter">
             {entries.length ? `${safeCursor + 1} of ${entries.length}` : "0 of 0"}
           </span>
-          <span className="dr-sort-filter-pill">{filterLabel}</span>
+          {filterLabel !== statusLabel && <span className="dr-sort-filter-pill">{filterLabel}</span>}
           {current && (
             <span className="dr-sort-title" title={current.asset.path}>
               <strong>{current.asset.name}</strong>
@@ -497,7 +492,7 @@ export function DarkroomSortMode({
             </button>
           )}
           {lastUndo && (
-            <button type="button" className="mock-b2" disabled={!canSend} onClick={() => enqueueAction("undo")}>
+            <button type="button" className="mock-b2" disabled={!canSend} onClick={() => enqueueAction({ type: "undo" })}>
               Undo
             </button>
           )}
@@ -516,7 +511,7 @@ export function DarkroomSortMode({
             <p>Nothing left in {filterLabel.toLowerCase()}.</p>
             <div className="dr-sort-done-actions">
               {lastUndo && (
-                <button type="button" className="mock-b2" disabled={busy || !canSend} onClick={() => enqueueAction("undo")}>
+                <button type="button" className="mock-b2" disabled={busy || !canSend} onClick={() => enqueueAction({ type: "undo" })}>
                   Undo last action
                 </button>
               )}
@@ -600,14 +595,14 @@ export function DarkroomSortMode({
       )}
 
       <footer className="dr-sort-actions" role="toolbar" aria-label="Sort actions">
-        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canPrev} onClick={() => enqueueAction("prev")} aria-label="Previous picture">
+        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canPrev} onClick={() => enqueueAction({ type: "prev" })} aria-label="Previous picture">
           ← Prev
         </button>
         <button
           type="button"
           className="mock-b1 dr-sort-btn-keep"
           disabled={!current || !canSend || !writable}
-          onClick={() => current && enqueueAction(isRemoved ? "restore" : "keep")}
+          onClick={() => current && enqueueAction({ type: isRemoved ? "restore" : "keep" })}
         >
           {isRemoved ? "Restore" : "Keep"} <kbd>K</kbd>
         </button>
@@ -618,7 +613,7 @@ export function DarkroomSortMode({
               className="mock-b2 dr-sort-btn-remove"
               title="Hides it here only. Restore or undo any time."
               disabled={!current || !canSend || !writable}
-              onClick={() => current && enqueueAction("remove")}
+              onClick={() => current && enqueueAction({ type: "remove" })}
             >
               Remove <kbd>X</kbd>
             </button>
@@ -634,10 +629,10 @@ export function DarkroomSortMode({
         >
           Redo <kbd>R</kbd>
         </button>
-        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canNext} onClick={() => enqueueAction("next")}>
+        <button type="button" className="mock-b2 dr-sort-btn-nav" disabled={!canNext} onClick={() => enqueueAction({ type: "next" })}>
           Skip <kbd>→</kbd>
         </button>
-        <button type="button" className="mock-b2 dr-sort-btn-undo" disabled={!lastUndo || !canSend} onClick={() => enqueueAction("undo")}>
+        <button type="button" className="mock-b2 dr-sort-btn-undo" disabled={!lastUndo || !canSend} onClick={() => enqueueAction({ type: "undo" })}>
           Undo <kbd>U</kbd>
         </button>
       </footer>

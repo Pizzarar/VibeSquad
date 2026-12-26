@@ -591,6 +591,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const [mockMode, setMockMode] = useState<MockBoardMode>("overview");
   const [legacyBrowse, setLegacyBrowse] = useState(false);
   const dedupedAll = useMemo(() => dedupeAssets(assets, verdicts), [assets, verdicts]);
+  const allSortCounts = useMemo(() => countByFilter(dedupedAll, verdicts), [dedupedAll, verdicts]);
   const skippedNotice = useMemo(() => formatSkippedWarning(skippedFolders, filesTruncated), [skippedFolders, filesTruncated]);
   const currentSortEntries = useMemo(
     () => filterSortEntries(dedupedAll, verdicts, { filter: browseFilter, search: browseSearch, folder: browseFolder }),
@@ -735,20 +736,25 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     return groups.sort((a, b) => kindOrder(a.rawKind) - kindOrder(b.rawKind) || a.title.localeCompare(b.title));
   }, [overviewSubjects, visibleSlots]);
   const summaryCounts = useMemo(() => {
-    let good = 0;
-    let review = 0;
-    for (const card of artSubjects) {
-      if (card.buckets.Good?.some((item) => !item.manifest?.pruned)) good++;
-      else if (card.buckets["Needs Review"]?.some((item) => !item.manifest?.pruned)) review++;
-    }
     let painting = 0;
     let waiting = 0;
     for (const slot of scopedMissing) {
       if (isBeingPainted(slot, painters)) painting++;
       else if (asked[slot.id]) waiting++;
     }
-    return { good, review, painting, waiting, missing: scopedMissing.length - painting - waiting };
-  }, [artSubjects, scopedMissing, painters, asked]);
+    const scopedEntries = currentUnit
+      ? dedupedAll.filter((entry) => assetMatchesUnit(entry.asset, currentUnit))
+      : dedupedAll;
+    const scopedCounts = currentUnit ? countByFilter(scopedEntries, verdicts) : allSortCounts;
+    return {
+      good: scopedCounts.kept,
+      review: scopedCounts.review,
+      redo: scopedCounts.redo,
+      painting,
+      waiting,
+      missing: scopedMissing.length - painting - waiting,
+    };
+  }, [dedupedAll, allSortCounts, currentUnit, verdicts, scopedMissing, painters, asked]);
   const paletteSwatches = useMemo(() => extractPaletteSwatches(scopedAssets), [scopedAssets]);
   const styleAnchor = useMemo(() => findStyleAnchor(scopedAssets), [scopedAssets]);
   // A look belongs to one place, so the mixed "All" view sends none.
@@ -1135,8 +1141,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
 
   if (mockSkin) {
     const summaryParts = [
-      `${summaryCounts.good + summaryCounts.review} made`,
+      `${summaryCounts.good + summaryCounts.review + summaryCounts.redo} made`,
       ...(summaryCounts.review > 0 ? [`${summaryCounts.review} to review`] : []),
+      ...(summaryCounts.redo > 0 ? [`${summaryCounts.redo} redo`] : []),
       ...(summaryCounts.painting > 0 ? [`${summaryCounts.painting} being painted`] : []),
       ...(summaryCounts.waiting > 0 ? [`${summaryCounts.waiting} asked for`] : []),
       `${summaryCounts.missing} missing`,
@@ -1191,34 +1198,36 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     return <section className="dr-board" aria-label="Art Board" hidden={hidden} data-owns-escape={ownsEscape}>
       {inMockFrame && !hidden ? <StationSubbar>{placeToolbar}</StationSubbar> : placeToolbar}
       {addSlotPopover}
-      <div className="dr-mock-viewbar">
-        <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
-          <button type="button" className="mock-t" aria-pressed={mockMode === "overview"}
-            onClick={() => setMockMode("overview")}>What it needs</button>
-          <button type="button" className="mock-t" aria-pressed={mockMode === "browse"}
-            onClick={() => setMockMode("browse")}>Review pile</button>
-          <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
-            onClick={() => setMockMode("match")}>Do they match?</button>
-          <button type="button" className="mock-t" aria-pressed={mockMode === "together"}
-            onClick={() => setMockMode("together")}>All together</button>
+      {mockMode !== "browse" && (
+        <div className="dr-mock-viewbar">
+          <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
+            <button type="button" className="mock-t" aria-pressed={mockMode === "overview"}
+              onClick={() => setMockMode("overview")}>What it needs</button>
+            <button type="button" className="mock-t" aria-pressed={false}
+              onClick={() => setMockMode("browse")}>Review pile</button>
+            <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
+              onClick={() => setMockMode("match")}>Do they match?</button>
+            <button type="button" className="mock-t" aria-pressed={mockMode === "together"}
+              onClick={() => setMockMode("together")}>All together</button>
+          </div>
+          <div className="dr-mock-viewbar-right">
+            <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
+            {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
+              aria-pressed={showMockFilters || mockMode === "status"}
+              onClick={() => {
+                setShowMockFilters(mockMode === "overview" && !showMockFilters);
+                setMockMode("overview");
+              }}>Filter</button>}
+            {currentSortEntries.length > 0 && <button type="button" className="mock-b1 dr-sort-go-btn"
+              data-testid="dr-go-through-btn"
+              onClick={() => onStartSort(currentSortEntries, 0)}>Go through them</button>}
+            {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
+              disabled={!canSend || !batchAgent || batchSending || DEMO}
+              title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
+              aria-expanded={!!confirming} onClick={() => setConfirming(confirming ? undefined : new Set())}>{`Make the ${toMake.length} missing`}</button>}
+          </div>
         </div>
-        <div className="dr-mock-viewbar-right">
-          <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
-          {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
-            aria-pressed={showMockFilters || mockMode === "status"}
-            onClick={() => {
-              setShowMockFilters(mockMode === "overview" && !showMockFilters);
-              setMockMode("overview");
-            }}>Filter</button>}
-          {mockMode !== "browse" && currentSortEntries.length > 0 && <button type="button" className="mock-b1 dr-sort-go-btn"
-            data-testid="dr-go-through-btn"
-            onClick={() => onStartSort(currentSortEntries, 0)}>Go through them</button>}
-          {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
-            disabled={!canSend || !batchAgent || batchSending || DEMO}
-            title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
-            aria-expanded={!!confirming} onClick={() => setConfirming(confirming ? undefined : new Set())}>{`Make the ${toMake.length} missing`}</button>}
-        </div>
-      </div>
+      )}
       {confirming && canSend && batchAgent && toMake.length > 0 && <form className="dr-mock-confirm" aria-label="Ask for the missing art"
         onSubmit={(e) => { e.preventDefault(); void makeMissing(); }}>
         <p>This starts real painting work. {batchAgent.title || batchAgent.id} gets one message with everything ticked here.</p>
@@ -1303,6 +1312,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           redoTarget={askAgent}
           activeKey={activeBrowseKey}
           onStartSort={onStartSort}
+          onBackToViews={() => setMockMode("overview")}
           onOpenAsset={(item) => onOpen({ id: item.path, title: item.name, takes: [item], buckets: {} }, item)}
           onBatchKeep={onBatchKeep}
           onBatchRemove={onBatchRemove}

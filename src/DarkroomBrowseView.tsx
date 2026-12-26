@@ -31,6 +31,7 @@ import {
 type TargetAgent = { id: string; title?: string | null; labels: Readonly<Record<string, string | undefined>> };
 
 const ROW_HEIGHT = 192;
+const PHONE_ROW_HEIGHT = 232;
 const MIN_CARD_WIDTH = 172;
 const GRID_GAP = 10;
 
@@ -111,13 +112,14 @@ function VirtualFolderGrid({
     };
   }, [scrollEl, group.entries.length]);
 
+  const rowHeight = measure.width < 520 ? PHONE_ROW_HEIGHT : ROW_HEIGHT;
   const win = computeVisibleWindow({
     totalItems: group.entries.length,
     containerWidth: measure.width,
     scrollTop: measure.localScrollTop,
     viewportHeight: measure.viewportHeight,
     minCardWidth: MIN_CARD_WIDTH,
-    rowHeight: ROW_HEIGHT,
+    rowHeight,
     gap: GRID_GAP,
     overscanRows: 2,
   });
@@ -233,6 +235,7 @@ export function DarkroomBrowseView({
   redoTarget,
   activeKey,
   onStartSort,
+  onBackToViews,
   onOpenAsset,
   onBatchKeep,
   onBatchRemove,
@@ -263,6 +266,7 @@ export function DarkroomBrowseView({
   redoTarget?: TargetAgent;
   activeKey?: string;
   onStartSort: (entries: readonly DedupedAsset[], startIndex: number) => void;
+  onBackToViews?: () => void;
   onOpenAsset: (asset: MediaAsset) => void;
   onBatchKeep: (entries: readonly DedupedAsset[]) => void;
   onBatchRemove: (entries: readonly DedupedAsset[]) => void;
@@ -458,10 +462,21 @@ export function DarkroomBrowseView({
   };
 
   const anyExpanded = allGroups.some((g) => !isCollapsed(g));
+  const redundantRemovedNotice = filter === "removed" && /^Removed:\s*\d+\.?$/.test(notice.trim());
 
   return (
     <div className="dr-browse" data-testid="dr-browse">
       <div className="dr-browse-bar">
+        {onBackToViews && (
+          <button
+            type="button"
+            className="mock-t dr-browse-views-back"
+            onClick={onBackToViews}
+            title="Show Darkroom views"
+          >
+            ← Views
+          </button>
+        )}
         <div className="dr-browse-filters" role="group" aria-label="Picture status">
           {SORT_FILTER_OPTIONS.map((opt) => (
             <button
@@ -548,7 +563,7 @@ export function DarkroomBrowseView({
           {skippedWarning}
         </div>
       )}
-      {(error || deleteError || notice || deleteStatus) && (
+      {(error || deleteError || deleteStatus || (notice && !redundantRemovedNotice)) && (
         <div className="dr-browse-alert" role={error || deleteError ? "alert" : "status"}>
           {error || deleteError || deleteStatus || notice}
         </div>
@@ -557,7 +572,7 @@ export function DarkroomBrowseView({
       {filter === "removed" && (
         <div className="dr-browse-removed-banner" data-testid="dr-removed-banner">
           <span>
-            Hidden here only. No files are deleted yet.
+            {counts.removed} removed — hidden here only. No files are deleted yet.
           </span>
           <button
             type="button"
@@ -565,7 +580,7 @@ export function DarkroomBrowseView({
             disabled={!removedPaths.length}
             onClick={openDeletePreview}
           >
-            Delete these files from the project
+            Ask to delete files…
           </button>
         </div>
       )}

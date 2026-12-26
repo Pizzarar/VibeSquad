@@ -944,7 +944,7 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-wrap:is(:hover,
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-triage button {
   border-radius: 0;
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 5px;
 }
 

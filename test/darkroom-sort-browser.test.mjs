@@ -122,6 +122,8 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
   const statusPosts = [];
   const sentMessages = [];
   let failPath = null;
+  let statusDelayMs = 0;
+  let failSortStatus = false;
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const errors = [];
@@ -151,6 +153,10 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
         if (url.pathname === "/__vibesquad/darkroom/status") {
           const data = route.request().postDataJSON();
           statusPosts.push(data);
+          if (statusDelayMs > 0) await new Promise((r) => setTimeout(r, statusDelayMs));
+          if (failSortStatus) {
+            return route.fulfill({ status: 400, json: { ok: false, error: "Invalid Darkroom request or inaccessible asset" } });
+          }
           if (failPath && Array.isArray(data.items)) {
             const bad = data.items.filter((i) => i.path === failPath);
             if (bad.length) {
@@ -231,9 +237,18 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.getByTestId("dr-bulk-bar").getByRole("button", { name: "Remove", exact: true }).click();
     await page.getByRole("button", { name: /Removed 20/ }).waitFor();
 
+    // Desktop clutter checks: Folders/Close hidden, 4 mode tabs hidden in Review pile, first card starts above y=266
+    assert.equal(await page.locator(".dr-browse-folders-toggle").isVisible(), false, "Folders toggle hidden on desktop");
+    assert.equal(await page.locator(".dr-folder-sidebar-close").isVisible(), false, "Close button hidden on desktop");
+    assert.equal(await page.locator(".dr-mock-modes").count(), 0, "Mode tabs hidden while Review pile is open");
+    const firstCardBox = await page.getByTestId("dr-browse-card").first().boundingBox();
+    assert.ok(firstCardBox && firstCardBox.y < 266, `Expected first card y < 266 at 1920x1080, got ${firstCardBox?.y}`);
+
     // Open Removed filter -> verify Delete preview does NOT send until user presses Send request
     await page.getByRole("button", { name: /Removed 20/ }).click();
-    await page.getByTestId("dr-removed-banner").getByRole("button", { name: "Delete these files from the project" }).click();
+    assert.match(await page.getByTestId("dr-removed-banner").textContent(), /20 removed/i);
+    assert.equal(await page.locator(".dr-browse-alert").filter({ hasText: /^Removed:/ }).count(), 0, "Removed count merged into banner");
+    await page.getByTestId("dr-removed-banner").getByRole("button", { name: "Ask to delete files…" }).click();
     await page.getByTestId("dr-delete-preview").waitFor();
     assert.equal(sentMessages.length, 0, "Preview must never auto-send");
     const previewText = await page.getByTestId("dr-delete-preview").locator("textarea").inputValue();
@@ -267,6 +282,25 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     const initialCounter = await page.getByTestId("dr-sort-counter").textContent();
     assert.match(initialCounter, /^1 of 83$/);
 
+    // "To review" appears once in the sort header when filter === item status
+    assert.equal(await page.locator(".dr-sort-filter-pill").count(), 0, "Duplicate To review pill omitted");
+    // Remove reassurance hint is shown near Remove
+    assert.match(await page.locator(".dr-sort-remove-hint").textContent(), /hides only/i);
+
+    // Small 64x64 sprite scales to whole-number integer factor > 1x in Fit mode, and 1x/Fit toggle works
+    const img = page.locator(".dr-sort-media").first();
+    await img.waitFor();
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".dr-sort-media");
+      return el && Number(el.getAttribute("data-scale")) > 1;
+    });
+    const fitScale = Number(await img.getAttribute("data-scale"));
+    assert.ok(Number.isInteger(fitScale) && fitScale > 1, `Expected integer scale > 1, got ${fitScale}`);
+    await page.getByRole("group", { name: "Picture size" }).getByRole("button", { name: "1x", exact: true }).click();
+    assert.equal(await img.getAttribute("data-scale"), "1");
+    await page.getByRole("group", { name: "Picture size" }).getByRole("button", { name: "Fit", exact: true }).click();
+    assert.ok(Number(await img.getAttribute("data-scale")) > 1);
+
     // ArrowRight moves to 2 of 83; K keeps and stays at 2 of 82; X removes and stays at 2 of 81; U undoes back to 82
     await page.keyboard.press("ArrowRight");
     assert.match(await page.getByTestId("dr-sort-counter").textContent(), /^2 of 83$/);
@@ -280,8 +314,46 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 82"));
     await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
 
-    // R opens existing "Say what's off" stage view; Esc returns to sort mode and advances
+    // Fast keys queue: 3 rapid presses during slow 120ms saves all apply in order with zero lost keys
+    statusDelayMs = 120;
+    const beforeFast = statusPosts.length;
+    await page.keyboard.press("k");
+    await page.keyboard.press("k");
+    await page.keyboard.press("x");
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 79"), undefined, { timeout: 10_000 });
+    statusDelayMs = 0;
+    assert.equal(statusPosts.length - beforeFast, 3, "All 3 fast keys should have been saved");
+    const last3Verdicts = statusPosts.slice(-3).map((p) => p.verdict);
+    assert.deepEqual(last3Verdicts, ["PASS", "PASS", "REMOVED"]);
+
+    // R opens inline Redo note box inside sort mode (never leaves sort mode or claims Overlord was asked)
     await page.keyboard.press("r");
+    await page.getByTestId("dr-sort-inline-redo").waitFor();
+    await page.getByLabel("Redo note").fill("kxu fix lines");
+    // Esc inside inline redo cancels without leaving sort mode
+    await page.keyboard.press("Escape");
+    assert.equal(await page.getByTestId("dr-sort-inline-redo").count(), 0);
+    await page.getByTestId("dr-sort-mode").waitFor();
+    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 79$/);
+    // R -> Enter marks Redo with note and advances while staying in sort mode
+    await page.keyboard.press("r");
+    await page.getByTestId("dr-sort-inline-redo").waitFor();
+    await page.getByLabel("Redo note").fill("sharper rim");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 78"));
+    await page.getByTestId("dr-sort-mode").waitFor();
+    const redoAlert = await page.getByTestId("dr-sort-alert").textContent();
+    assert.doesNotMatch(redoAlert ?? "", /overlord/i);
+
+    // Server 400 error in sort mode shows alert visibly instead of failing silently
+    failSortStatus = true;
+    await page.keyboard.press("k");
+    await page.locator('[data-testid="dr-sort-alert"][role="alert"]').waitFor();
+    assert.match(await page.getByTestId("dr-sort-counter").textContent(), / of 78$/);
+    failSortStatus = false;
+
+    // Annotate button still opens the full stage editor; Esc returns to sort mode
+    await page.getByRole("button", { name: "Annotate", exact: true }).click();
     await page.getByTestId("darkroom-stage").waitFor();
     await page.keyboard.press("Escape");
     await page.getByTestId("dr-sort-mode").waitFor();
@@ -304,6 +376,13 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${baseUrl}/?team=${project.id}&dr=${project.id}`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("dr-browse").waitFor();
+    const phoneCard = page.getByTestId("dr-browse-card").first();
+    const checkBox = await phoneCard.locator(".dr-browse-check").boundingBox();
+    const keepBox = await phoneCard.locator(".dr-browse-quick button", { hasText: "Keep" }).boundingBox();
+    const removeBox = await phoneCard.locator(".dr-browse-quick button", { hasText: "Remove" }).boundingBox();
+    assert.ok(checkBox && checkBox.height >= 44 && checkBox.width >= 44, `Phone select box < 44px: ${JSON.stringify(checkBox)}`);
+    assert.ok(keepBox && keepBox.height >= 44, `Phone Keep button < 44px: ${JSON.stringify(keepBox)}`);
+    assert.ok(removeBox && removeBox.height >= 44, `Phone Remove button < 44px: ${JSON.stringify(removeBox)}`);
     await page.getByTestId("dr-go-through-btn").click();
     await page.getByTestId("dr-sort-mode").waitFor();
     const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
