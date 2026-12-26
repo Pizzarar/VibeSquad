@@ -24,8 +24,10 @@ const tmp = (prefix = "vs-2067-") => {
 
 const VS_HOME = tmp("vs-2067-home-");
 const VS_ROOT = tmp("vs-2067-root-");
+const CAPS_PATH = path.join(VS_HOME, "capped-providers.json");
 process.env.VIBESQUAD_HOME = VS_HOME;
 process.env.VIBESQUAD_ROOT = VS_ROOT;
+process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = CAPS_PATH;
 process.env.VIBESQUAD_PROFILES_PATH = path.join(VS_HOME, "profiles.json");
 writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ schemaVersion: 2, roles: {} }));
 
@@ -89,6 +91,12 @@ const {
   formatMidRunResumeBrief,
   unwrapOriginalPrompt,
 } = await import("../server/hooks/agent-duties.ts");
+const {
+  ROUTE_OVERRIDE_LABEL,
+  ROUTE_OVERRIDE_ENV,
+  PROVIDER_PIN_LABEL,
+  PROVIDER_PIN_ENV,
+} = await import("../server/route-override.mjs");
 const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
 
 function setGuardMarks(marksObj) {
@@ -113,6 +121,7 @@ function makeFakeBackend({
   const eventsOrder = [];
   const listeners = new Set();
   let seq = 1;
+  let hookHost = null;
 
   for (const a of agents) {
     map.set(a.id, { ...a, labels: { ...(a.labels ?? {}) } });
@@ -125,6 +134,9 @@ function makeFakeBackend({
     sent,
     archived,
     eventsOrder,
+    attachHookHost(host) {
+      hookHost = host;
+    },
     subscribeEvents(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -145,6 +157,22 @@ function makeFakeBackend({
         .map((a) => ({ ...a, labels: { ...(a.labels ?? {}) } }));
     },
     async createAgent({ config = {}, prompt = "", labels = {}, env = {} } = {}) {
+      if (hookHost) {
+        const request = {
+          config: { ...config },
+          env: { ...env },
+          prompt: prompt || undefined,
+          ...(Object.keys(labels).length ? { labels: { ...labels } } : {}),
+        };
+        const out = await hookHost.before("agent.create", {
+          request,
+          reviewCaller: async () => ({ kind: "owner" }),
+        });
+        const next = out ?? request;
+        config = next.config ?? config;
+        env = next.env ?? env;
+        labels = next.labels ?? labels;
+      }
       if (failCreate) throw new Error("runner capacity exhausted");
       const id = `rn-succ-${seq++}`;
       const rec = {
@@ -1060,5 +1088,82 @@ test("2067-19: busy-worktree check counts subfolder cwds and rechecks right befo
     assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-race-rec"], undefined, "pending mark cleared");
   } finally {
     host3.dispose();
+  }
+});
+
+test("2067-20: real before(agent.create) hook pins same provider/model when healthy and refuses family hop when capped", async () => {
+  writeTeams();
+  const prevProfiles = readFileSync(process.env.VIBESQUAD_PROFILES_PATH, "utf8");
+  // Role default prefers antigravity-cli first, then claude — so without the pin/override, Implement routes to antigravity-cli;
+  // and when claude is capped, a normal non-review override would hop to antigravity-cli.
+  writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({
+    schemaVersion: 2,
+    roles: { implement: { providers: ["antigravity-cli", "claude"] } },
+  }));
+  const lead = makeLead();
+  try {
+    // 1. Healthy provider: stays pinned to claude/claude-sonnet-4-6 (does NOT drift to antigravity-cli).
+    writeFileSync(CAPS_PATH, JSON.stringify({}));
+    const wHealthy = makeWorker("rn-pin-ok", {
+      provider: "claude",
+      model: "claude-sonnet-4-6",
+      labels: { profile: "Implement", stakes: "normal" },
+    });
+    setGuardMarks({ "rn-pin-ok": { soft: new Date().toISOString() } });
+    const backendOk = makeFakeBackend({
+      agents: [lead, wHealthy],
+      timelines: { "rn-pin-ok": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    });
+    const hostOk = await createRunnerHookHost(backendOk, { startWatcher: false });
+    backendOk.attachHookHost(hostOk);
+    try {
+      await hostOk.emit("agent.turn_ended", { agent: wHealthy, turnId: "t-pin-ok", outcome: { kind: "completed" } });
+      assert.equal(backendOk.created.length, 1, "healthy pinned provider must spawn successor");
+      const succ = backendOk.created[0];
+      assert.equal(succ.provider, "claude", "successor must stay on claude");
+      assert.equal(succ.model, "claude-sonnet-4-6", "successor must stay on claude-sonnet-4-6");
+      assert.equal(succ.labels[ROUTE_OVERRIDE_LABEL], "provider=claude model=claude-sonnet-4-6");
+      assert.equal(succ.labels[PROVIDER_PIN_LABEL], "1");
+      assert.equal(succ.env[ROUTE_OVERRIDE_ENV], "provider=claude model=claude-sonnet-4-6");
+      assert.equal(succ.env[PROVIDER_PIN_ENV], "1");
+    } finally {
+      hostOk.dispose();
+    }
+
+    // 2. Capped provider: refuses family hop to antigravity-cli and runs post-archive fallback instead.
+    writeFileSync(CAPS_PATH, JSON.stringify({
+      claude: {
+        cappedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        reason: "test cap",
+      },
+    }));
+    const wCapped = makeWorker("rn-pin-cap", {
+      provider: "claude",
+      model: "claude-sonnet-4-6",
+      labels: { profile: "Implement", stakes: "normal", job: "unit-2067-demo" },
+    });
+    setGuardMarks({ "rn-pin-cap": { soft: new Date().toISOString() } });
+    const backendCap = makeFakeBackend({
+      agents: [lead, wCapped],
+      timelines: { "rn-pin-cap": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    });
+    const hostCap = await createRunnerHookHost(backendCap, { startWatcher: false });
+    backendCap.attachHookHost(hostCap);
+    try {
+      await hostCap.emit("agent.turn_ended", { agent: wCapped, turnId: "t-pin-cap", outcome: { kind: "completed" } });
+      assert.equal(backendCap.created.length, 0, "capped pinned provider must NOT hop families or spawn");
+      const ping = backendCap.sent.find((m) => m.id === lead.id);
+      assert.ok(ping, "lead must receive fallback ping when pinned provider is capped");
+      assert.match(ping.text, /spawn-failed.*capped|context resume stays on the same provider\/model/i);
+      assert.match(ping.text, /Done: updated app\.js and committed wip\./, "fallback ping must include final note");
+      const done = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-pin-cap");
+      assert.equal(done.length, 1, "fallback must still write [done] digest");
+    } finally {
+      hostCap.dispose();
+    }
+  } finally {
+    writeFileSync(CAPS_PATH, JSON.stringify({}));
+    writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, prevProfiles);
   }
 });

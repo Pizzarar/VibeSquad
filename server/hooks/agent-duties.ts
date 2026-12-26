@@ -3419,6 +3419,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // (role default tier x stakes), role mode. It then runs as an explicit profile built from that route, so the cap
         // wins and a caller model is dropped when the family changes (P5a review M3). Old names and aliases never get
         // here (stored/pack match first; capitalised "Lead"/"Brainstorm" are aliases): they keep today's walk below.
+        const isContextResume = reqLabels[RESUME_MODE_LABEL] === "context";
         // H1 (idea-974): spawn_worker names the caller's own provider/model in ROUTE_OVERRIDE_LABEL (config alone can't
         // tell them from a filled-in default). A role route takes them as `explicit`: they win, stakes still pick that
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
@@ -3854,6 +3855,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
                 : undefined,
               override: routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null),
+              disallowOverrideHop: isContextResume,
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
@@ -3886,9 +3888,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
               throw Object.assign(
                 new Error(
-                  `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (${capWhy}review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                  isContextResume
+                    ? `refused ${requestedProfileName} context-resume spawn: pinned provider "${fam}" is capped (${capWhy}context resume stays on the same provider/model)`
+                    : `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (${capWhy}review pins never failover across provider families; wait for ${fam} quota or unpin)`,
                 ),
-                { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
+                { spawnRefused: true, code: isContextResume ? "CONTEXT_RESUME_PROVIDER_CAPPED" : "PINNED_REVIEW_CAPPED" },
               );
             }
           }
@@ -3959,6 +3963,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const wasExplicit = Boolean(profileMatch?.explicit);
         const legacyReviewPinned = !roleRoute && wasExplicit && isReviewRole(matchedProfile?.name) &&
           Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
+        const legacyContextPinned = !roleRoute && isContextResume &&
+          Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
 
         // Auto-failover: when the matched profile's provider is over quota or capped, switch
         // to its healthy counterpart before the session is created. No data still
@@ -4001,8 +4007,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (callerModelOnMatched && (overrideOnMatched === callerModelOnMatched
             ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
             : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
-          if (legacyReviewPinned) {
-            // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
+          if (legacyReviewPinned || legacyContextPinned) {
+            // idea-1414 / idea-2067: an explicit provider/model pin on a review-kind or context-resume spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
             const q = isProviderOverQuota(spawnFamily(matchedProfile.provider, matchedProfile.model), usageList, QUOTA_FAILOVER_THRESHOLD, {
               stakes: stakesRaw,
@@ -4015,9 +4021,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const fam = normalizeProviderFamily(matchedProfile.provider) || matchedProfile.provider;
               throw Object.assign(
                 new Error(
-                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}${(q as any).capDetail ? ` (${(q as any).capDetail})` : ""}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                  legacyContextPinned
+                    ? `refused ${matchedProfile.name} context-resume spawn: pinned provider "${fam}" is capped (${q.reason}${(q as any).capDetail ? ` (${(q as any).capDetail})` : ""}; context resume stays on the same provider/model)`
+                    : `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}${(q as any).capDetail ? ` (${(q as any).capDetail})` : ""}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
                 ),
-                { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
+                { spawnRefused: true, code: legacyContextPinned ? "CONTEXT_RESUME_PROVIDER_CAPPED" : "PINNED_REVIEW_CAPPED" },
               );
             }
           } else if (wasExplicit || fuzzyOnCallerProvider) {
@@ -6060,12 +6068,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       });
       const baseRespawn = respawnLabels(labels, profileName, deadId);
       if (!profileName) delete baseRespawn.profile;
+      const overrideVal = routeOverrideLabel({ provider: fromProvider, model: fromModel }) || String(labels[ROUTE_OVERRIDE_LABEL] ?? "").trim();
+      const pinVal = String(labels[PROVIDER_PIN_LABEL] ?? "").trim() || "1";
       const newLabels: Labels = {
         ...baseRespawn,
         ...(fromProvider ? { provider: fromProvider } : {}),
         ...(fromModel ? { model: fromModel } : {}),
+        ...(overrideVal ? { [ROUTE_OVERRIDE_LABEL]: overrideVal } : {}),
+        [PROVIDER_PIN_LABEL]: pinVal,
         [RESUME_MODE_LABEL]: "context",
         [RESUME_DEPTH_LABEL]: String(depth + 1),
+      };
+      const spawnEnv: Record<string, string> = {
+        ...(profileName ? { VS_PROFILE: profileName } : {}),
+        ...(overrideVal ? { [ROUTE_OVERRIDE_ENV]: overrideVal } : {}),
+        [PROVIDER_PIN_ENV]: pinVal,
       };
       // Re-check for a newly appeared live agent (or already-spawned successor) right before create.
       try {
@@ -6099,7 +6116,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           title,
           prompt: spawnPrompt,
           labels: newLabels,
-          ...(profileName ? { env: { VS_PROFILE: profileName } } : {}),
+          ...(Object.keys(spawnEnv).length ? { env: spawnEnv } : {}),
         });
         newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
       } catch (err) {
