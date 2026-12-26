@@ -1076,3 +1076,622 @@ test("E6: every skip reason and early cap truncation mark pages could not be rea
   assert.ok(stTrunc.seen.some((s) => s.kind === "unreadable" && s.relPath === "Locations/Slipway.md" && s.reason === "file-cap"));
   assert.ok(fs.existsSync(path.join(home, "storybook", "harbor", "vault-cache", "Locations", "Slipway.md")));
 });
+
+test("vault Apply never leaves half-done writes on drift, missing tool, partial REFUSED, --yes failure, code row, open contract note, or oversized text", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@l" },
+  });
+  const payloadFor = (st, ids) => ({
+    ids,
+    expected: Object.fromEntries(ids.map((id) => {
+      const r = st.ready.find((x) => x.id === id);
+      assert.ok(r, `expected ${id} in ready`);
+      return [id, { beforeHash: r.beforeHash, afterHash: r.afterHash }];
+    })),
+  });
+
+  // 1. Missing tools/review_pack.py -> 409, no review branch created
+  {
+    const baseDir = path.join(tmp, "atom-notool-base");
+    const liveDir = path.join(tmp, "atom-notool-live");
+    const home = path.join(tmp, "atom-notool-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-notool-repo"));
+    fs.rmSync(path.join(work, "tools", "review_pack.py"));
+    git(work, "add", "-A");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "drop tool");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring ten coils."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /review_pack\.py/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+
+  // 2. Drifted data file -> 409, nothing committed/dirty, and retry after fixing succeeds
+  {
+    const baseDir = path.join(tmp, "atom-drift-base");
+    const liveDir = path.join(tmp, "atom-drift-live");
+    const home = path.join(tmp, "atom-drift-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-drift-repo"));
+    const qlPath = path.join(work, "data", "questlines.json");
+    const origQl = fs.readFileSync(qlPath, "utf8");
+    const driftedQl = JSON.parse(origQl);
+    driftedQl.questlines.bram.steps[0].story = "Unexpected external drift.";
+    fs.writeFileSync(qlPath, JSON.stringify(driftedQl, null, 2));
+    git(work, "add", "data/questlines.json");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "drift json");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh vault wording."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+
+    // Fix the drift and retry: must succeed cleanly
+    fs.writeFileSync(qlPath, origQl);
+    git(work, "add", "data/questlines.json");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "restore json");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+    const applied = await applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o);
+    assert.equal(applied.ok, true);
+    const revQl = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+    assert.equal(revQl.questlines.bram.steps[0].story, "Fresh vault wording.");
+  }
+
+  // 3. Dry-run REFUSED on 1 of 2 selected edits -> 409, ZERO commits & clean sheet; retry with valid edit succeeds
+  {
+    const baseDir = path.join(tmp, "atom-refused-base");
+    const liveDir = path.join(tmp, "atom-refused-live");
+    const home = path.join(tmp, "atom-refused-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-refused-repo"));
+    const toolPath = path.join(work, "tools", "review_pack.py");
+    const origTool = fs.readFileSync(toolPath, "utf8");
+    const refusingTool = origTool.replace(
+      'print(f"UPDATE {fp} {r[\'id\']}")',
+      'if r["id"] == "traders.bram.lines.wary":\n                print(f"  REFUSED {fp} {r[\'data_path\']}: locked by test")\n                continue\n            print(f"UPDATE {fp} {r[\'id\']}")',
+    );
+    fs.writeFileSync(toolPath, refusingTool);
+    git(work, "add", "tools/review_pack.py");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "refuse wary");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Valid quest edit.")
+        .replace("'Saw you hauling lamp oil for the clerk.'", "Refused reaction edit."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    assert.deepEqual(st.ready.map((r) => r.id).sort(), ["bram.wary", "bram_1"]);
+
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1", "bram.wary"]), o),
+      (err) => err.status === 409 && /locked by test/.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "", "worktree must be clean after REFUSED rollback");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim(), "no commit should be created");
+    assert.ok(!fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8").includes("Valid quest edit."));
+
+    // Retry with only the valid edit succeeds
+    const applied = await applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.appliedCount, 1);
+    const revQl = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+    assert.equal(revQl.questlines.bram.steps[0].story, "Valid quest edit.");
+  }
+
+  // 4. --apply --yes fails after modifying a data file -> rolled back byte-for-byte, clean sheet, no commit
+  {
+    const baseDir = path.join(tmp, "atom-yesfail-base");
+    const liveDir = path.join(tmp, "atom-yesfail-live");
+    const home = path.join(tmp, "atom-yesfail-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-yesfail-repo"));
+    const toolPath = path.join(work, "tools", "review_pack.py");
+    const origTool = fs.readFileSync(toolPath, "utf8");
+    fs.writeFileSync(toolPath, origTool.replace('if not dry and applied:\n        write_rows(fieldnames, rows)', 'if not dry:\n        sys.stderr.write("boom mid-apply\\n")\n        sys.exit(2)'));
+    git(work, "add", "tools/review_pack.py");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fail on --yes");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit that fails mid-apply."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    const origCsv = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8");
+    const origQl = fs.readFileSync(path.join(work, "data/questlines.json"), "utf8");
+
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /boom mid-apply/.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "", "worktree must be clean after --yes failure");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim(), "no commit should be created");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv);
+    assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), origQl);
+  }
+
+  // 5. Row with source !== "data" (code file) -> 409, no branch created
+  {
+    const baseDir = path.join(tmp, "atom-code-base");
+    const liveDir = path.join(tmp, "atom-code-live");
+    const home = path.join(tmp, "atom-code-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-code-repo"));
+    const csvPath = path.join(work, "docs/review/text_review.csv");
+    fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace(",data,data/questlines.json,", ",gd,data/questlines.json,"));
+    git(work, "add", "docs/review/text_review.csv");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mark code row");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit on code row."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /code file/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+
+  // 6. Row with NEEDS-REWRITE + open contract note -> 409, nothing recorded, clean sheet
+  {
+    const baseDir = path.join(tmp, "atom-contract-base");
+    const liveDir = path.join(tmp, "atom-contract-live");
+    const home = path.join(tmp, "atom-contract-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-contract-repo"));
+    const csvPath = path.join(work, "docs/review/text_review.csv");
+    fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace(",DRAFT,Bram,,", ",NEEDS-REWRITE,Bram,contract:c1: hold,"));
+    git(work, "add", "docs/review/text_review.csv");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "open contract note");
+    git(work, "push", "-q", "origin", "main");
+    git(work, "fetch", "-q", "origin");
+
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit with open contract note."),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    const origCsv = fs.readFileSync(csvPath, "utf8");
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 409 && /NEEDS-REWRITE/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    const wtList = git(work, "worktree", "list", "--porcelain");
+    const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+    assert.ok(wt);
+    assert.equal(git(wt, "status", "--porcelain").trim(), "");
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), git(work, "rev-parse", "main").trim());
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv);
+  }
+
+  // 7. Oversized text (> 4000 chars) -> 400, never silently truncated
+  {
+    const baseDir = path.join(tmp, "atom-big-base");
+    const liveDir = path.join(tmp, "atom-big-live");
+    const home = path.join(tmp, "atom-big-home");
+    const { work } = makeStubGameRepo(path.join(tmp, "atom-big-repo"));
+    writeVault(baseDir, FIXTURE_FILES);
+    writeVault(liveDir, {
+      ...FIXTURE_FILES,
+      "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+        .replace("Bring thirty coils of dry salt rope to the slipway.", "x".repeat(4005)),
+    });
+    seedVaultBaseline("harbor", baseDir, { home });
+    const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status === 400 && /too long/i.test(err.message) && /Nothing was recorded/i.test(err.message),
+    );
+    assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "");
+  }
+});
+
+test("two pages at once with CRLF and curly quotes commit cleanly in one apply commit, reject repeat, and undo cleanly", async () => {
+  const baseDir = path.join(tmp, "multi-crlf-base");
+  const liveDir = path.join(tmp, "multi-crlf-live");
+  const home = path.join(tmp, "multi-crlf-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "multi-crlf-repo"));
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Locations/Slipway.md"] = FIXTURE_FILES["Locations/Slipway.md"]
+    .replace("A timber barge drifted onto the slipway. The crew secured the hatch.", "The barge\u2019s hull rests beside \u201cnew\u201d pilings.")
+    .replace(/\n/g, "\r\n");
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring ten coils before the tide turns.")
+    .replace("'Saw you hauling lamp oil for the clerk.'", "She set the brass lantern by the gate.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+  const st = await getVaultStatus("harbor", o);
+  assert.deepEqual(st.ready.map((r) => r.id).sort(), ["bram.wary", "bram_1", "locations.json:slipway.text"]);
+  assert.equal(st.seen.length, 0);
+
+  const payload = {
+    ids: st.ready.map((r) => r.id),
+    expected: Object.fromEntries(st.ready.map((r) => [r.id, { beforeHash: r.beforeHash, afterHash: r.afterHash }])),
+  };
+  const applied = await applyVaultChanges("harbor", payload, o);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.appliedCount, 3);
+  assert.equal(applied.beforeHead, git(work, "rev-parse", "main").trim(), "single apply commit sits directly on base");
+
+  const loc = JSON.parse(git(work, "show", `${applied.branch}:data/locations.json`));
+  assert.equal(loc[0].long_haul.text, "The barge\u2019s hull rests beside \u201cnew\u201d pilings.");
+  assert.ok(!loc[0].long_haul.text.includes("\r"));
+
+  // Repeat Apply rejected cleanly
+  await assert.rejects(
+    () => applyVaultChanges("harbor", payload, o),
+    (err) => err.status === 409 && err.code === "vault_mismatch",
+  );
+
+  // Undo restores all three files cleanly
+  const undone = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp] });
+  assert.equal(undone.ok, true);
+  const locAfter = JSON.parse(git(work, "show", `${applied.branch}:data/locations.json`));
+  assert.match(locAfter[0].long_haul.text, /A timber barge drifted/);
+  const qlAfter = JSON.parse(git(work, "show", `${applied.branch}:data/questlines.json`));
+  assert.match(qlAfter.questlines.bram.steps[0].story, /thirty coils/);
+  const relAfter = JSON.parse(git(work, "show", `${applied.branch}:data/trader_relations.json`));
+  assert.match(relAfter.traders.bram.lines.wary, /hauling lamp oil/);
+});
+
+test("M1/L2: staged, untracked, and uncommitted-mark files survive failed Apply and commit failure (staged stays staged)", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const payloadFor = (st, ids) => ({
+    ids,
+    expected: Object.fromEntries(ids.map((id) => {
+      const r = st.ready.find((x) => x.id === id);
+      return [id, { beforeHash: r.beforeHash, afterHash: r.afterHash }];
+    })),
+  });
+
+  // 1. Failing git commit rolls back Apply while preserving staged (still staged!), untracked, and uncommitted marks.
+  // Note: runGit forces core.hooksPath=/dev/null for security, so repo pre-commit hooks never run;
+  // simulate a failing commit directly via a test-local git shim on PATH that rejects `commit`.
+  const baseDir = path.join(tmp, "m1-hook-base");
+  const liveDir = path.join(tmp, "m1-hook-live");
+  const home = path.join(tmp, "m1-hook-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "m1-hook-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Edit blocked by commit failure."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" } };
+
+  // Create today's review worktree with pre-existing staged file, untracked file, and uncommitted mark on bram.wary.
+  const marks = (await import("../server/storybook/marks.mjs")).marksFor(work, { autoCommitMs: 0, allowedGitRoots: [tmp] });
+  const waryTarget = {
+    file: "data/trader_relations.json",
+    data_path: JSON.stringify(["traders", "bram", "lines", "wary"]),
+    where_seen: "",
+    line: "4",
+    seen: "'Saw you hauling lamp oil for the clerk.'",
+  };
+  await marks.set([{ target: waryTarget, action: "redo", note: "uncommitted mark" }]);
+  const wtList = git(work, "worktree", "list", "--porcelain");
+  const wt = wtList.split("\n\n").find((b) => b.includes("storybook/review-"))?.match(/^worktree (.+)$/m)?.[1];
+  assert.ok(wt);
+  const headBefore = git(wt, "rev-parse", "HEAD").trim();
+  const origQl = fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8");
+  fs.writeFileSync(path.join(wt, "staged-note.txt"), "keep staged\n");
+  git(wt, "add", "staged-note.txt");
+  fs.writeFileSync(path.join(wt, "untracked-note.txt"), "keep untracked\n");
+  const origCsv = fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8");
+
+  // Trigger a genuine `git commit` failure inside applyIn (without touching PATH or hooks):
+  // runGit intentionally sets core.hooksPath=/dev/null so repo pre-commit hooks never run;
+  // clearing user.name/user.email + env author identity makes `git commit` fail right after `git add`.
+  const origEnv = {
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME,
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL,
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME,
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL,
+    USER: process.env.USER,
+    LOGNAME: process.env.LOGNAME,
+  };
+  const tryGit = (cwd, ...args) => {
+    try { return git(cwd, ...args).trim(); } catch { return null; }
+  };
+  const savedName = tryGit(wt, "config", "--local", "user.name");
+  const savedEmail = tryGit(wt, "config", "--local", "user.email");
+  tryGit(wt, "config", "--local", "--unset-all", "user.name");
+  tryGit(wt, "config", "--local", "--unset-all", "user.email");
+  // Set GIT_AUTHOR_NAME="" / GIT_COMMITTER_NAME="" via empty string and HOME to empty dir so global config cannot supply identity.
+  const emptyHome = path.join(tmp, "m1-empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const savedHome = process.env.HOME;
+
+  try {
+    process.env.HOME = emptyHome;
+    process.env.GIT_AUTHOR_NAME = "";
+    process.env.GIT_AUTHOR_EMAIL = "";
+    process.env.GIT_COMMITTER_NAME = "";
+    process.env.GIT_COMMITTER_EMAIL = "";
+    process.env.USER = "";
+    process.env.LOGNAME = "";
+    const st = await getVaultStatus("harbor", o);
+    await assert.rejects(
+      () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
+      (err) => err.status >= 400
+        && /Could not save this change\. Nothing was recorded\./i.test(err.message)
+        && !/empty ident|Author identity unknown/i.test(err.message)
+        && /empty ident|Author identity unknown/i.test(String(err.details ?? "")),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), headBefore, "HEAD unchanged after commit failure");
+    assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), origQl, "game data rolled back");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/text_review.csv"), "utf8"), origCsv, "uncommitted mark kept");
+    assert.equal(fs.readFileSync(path.join(wt, "untracked-note.txt"), "utf8"), "keep untracked\n", "untracked file kept");
+    assert.equal(git(wt, "show", ":staged-note.txt").trim(), "keep staged", "staged file stays staged after rollback (L2)");
+    assert.equal(fs.readFileSync(path.join(wt, "staged-note.txt"), "utf8"), "keep staged\n", "staged file content intact");
+  } finally {
+    process.env.HOME = savedHome;
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (savedName !== null) git(wt, "config", "--local", "user.name", savedName);
+    if (savedEmail !== null) git(wt, "config", "--local", "user.email", savedEmail);
+  }
+});
+
+test("M1: Undo works for an Apply saved by the older two-commit version", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m1-old-undo-base");
+  const home = path.join(tmp, "m1-old-undo-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "m1-old-undo-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const now = new Date("2026-12-26T12:00:00Z");
+  const branch = "storybook/review-2026-12-26";
+  const wtRoot = path.join(tmp, "m1-old-undo-wt");
+  const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  git(work, "worktree", "add", "-b", branch, wt, "origin/main");
+
+  // Simulate older two-commit Apply: commit 1 = mark sheet, commit 2 = applied JSON edit.
+  const beforeHead = git(wt, "rev-parse", "HEAD").trim();
+  const csvPath = path.join(wt, "docs/review/text_review.csv");
+  const origCsv = fs.readFileSync(csvPath, "utf8");
+  fs.writeFileSync(csvPath, origCsv.replace(",DRAFT,Bram,,", ",OWNER-OK,Bram,,"));
+  git(wt, "add", "docs/review/text_review.csv");
+  git(wt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old commit 1: mark");
+
+  const qlPath = path.join(wt, "data/questlines.json");
+  const origQl = fs.readFileSync(qlPath, "utf8");
+  fs.writeFileSync(qlPath, origQl.replace("Bring thirty coils of dry salt rope to the slipway.", "Old two-commit apply."));
+  git(wt, "add", "data/questlines.json");
+  git(wt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old commit 2: apply");
+  const afterHead = git(wt, "rev-parse", "HEAD").trim();
+
+  // Save legacy vault-state.json lastApply pointing across both commits.
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  state.lastApply = {
+    branch, beforeHead, afterHead, committed: afterHead, appliedCount: 1,
+    files: ["data/questlines.json"], appliedIds: ["bram_1"], at: now.toISOString(), undoneAt: null,
+  };
+  fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+
+  const undone = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now });
+  assert.equal(undone.ok, true);
+  assert.equal(fs.readFileSync(qlPath, "utf8"), origQl, "two-commit apply game file restored");
+  assert.equal(fs.readFileSync(csvPath, "utf8"), origCsv, "two-commit apply sheet restored");
+});
+
+test("vault-fresh-base: finished old review branch produces no false three_way warnings; Apply, Undo, and Apply again land on fresh main", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "vfb-base");
+  const liveDir = path.join(tmp, "vfb-live");
+  const home = path.join(tmp, "vfb-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "vfb-repo"));
+
+  // Create old finished review branch with stale text (mark added then cleared).
+  const oldBranch = "storybook/review-2026-11-27";
+  const oldWt = path.join(tmp, "vfb-old-wt");
+  git(work, "worktree", "add", "-b", oldBranch, oldWt, "origin/main");
+  const oldCsvPath = path.join(oldWt, "docs/review/text_review.csv");
+  const oldOrigCsv = fs.readFileSync(oldCsvPath, "utf8");
+  fs.writeFileSync(oldCsvPath, oldOrigCsv.replace("Bring thirty coils of dry salt rope to the slipway.", "Month-old line."));
+  git(oldWt, "add", "docs/review/text_review.csv");
+  git(oldWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old stale baseline");
+  const oldHead = git(oldWt, "rev-parse", "HEAD").trim();
+
+  // Move origin/main ahead on an unrelated file.
+  fs.writeFileSync(path.join(work, "README.md"), "fresh main\n");
+  git(work, "add", "README.md");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fresh main");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh vault edit."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" }, now: new Date("2026-12-26T12:00:00Z") };
+
+  // No false three_way conflict! Compares with origin/main.
+  const st0 = await getVaultStatus("harbor", o);
+  assert.equal(st0.conflicts.length, 0, "no false both-sides-changed warning from stale finished branch");
+  assert.equal(st0.ready.length, 1);
+  assert.equal(st0.gameRef, "origin/main");
+  assert.match(st0.compareSummary, /Latest game/);
+
+  const payload = (st) => ({
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  });
+
+  // Apply -> Undo -> Apply again.
+  const app1 = await applyVaultChanges("harbor", payload(st0), o);
+  assert.equal(app1.ok, true);
+  assert.equal(app1.branch, "storybook/review-2026-12-26");
+  assert.equal(git(work, "rev-parse", oldBranch).trim(), oldHead, "old review branch untouched");
+
+  const undo1 = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: o.now });
+  assert.equal(undo1.ok, true);
+
+  const st1 = await getVaultStatus("harbor", o);
+  assert.equal(st1.conflicts.length, 0);
+  assert.equal(st1.ready.length, 1);
+  const app2 = await applyVaultChanges("harbor", payload(st1), o);
+  assert.equal(app2.ok, true);
+  const finalQl = JSON.parse(git(work, "show", `${app2.branch}:data/questlines.json`));
+  assert.equal(finalQl.questlines.bram.steps[0].story, "Fresh vault edit.");
+});
+
+test("M1/M2/L5: vault keeps stale marks after Apply/Undo, skips squash-merged branch, and excludes unrelated staged files", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m125-base");
+  const liveDir = path.join(tmp, "m125-live");
+  const home = path.join(tmp, "m125-home");
+  const wtRoot = path.join(tmp, "m125-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m125-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  // Old 11-27 branch was squash-merged into main, then main edited the same file later.
+  const bOld = "storybook/review-2026-11-27";
+  const oldWt = path.join(wtRoot, "old-11-27");
+  git(work, "worktree", "add", "-b", bOld, oldWt, "origin/main");
+  fs.writeFileSync(path.join(oldWt, "README.md"), "old edit\n");
+  git(oldWt, "add", "README.md");
+  git(oldWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old branch readme edit");
+  git(work, "merge", "--squash", bOld);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash old branch");
+  fs.writeFileSync(path.join(work, "README.md"), "later main readme edit\n");
+  git(work, "add", "README.md");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "later main edit");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  // 12-20 branch has a stale mark on bram.wary (row text will change on main).
+  const bPrev = "storybook/review-2026-12-20";
+  const prevWt = path.join(wtRoot, "old-12-20");
+  git(work, "worktree", "add", "-b", bPrev, prevWt, "origin/main");
+  const prevCsv = fs.readFileSync(path.join(prevWt, "docs/review/text_review.csv"), "utf8");
+  fs.writeFileSync(
+    path.join(prevWt, "docs/review/text_review.csv"),
+    prevCsv.replace(",STORY-TODO,,,\n", ",NEEDS-REWRITE,old note,,\n"),
+  );
+  // Make sure the marked row is bram_1's sibling or wary row by marking the exact row via applyMarks.
+  const M = await import("../server/storybook/marks.mjs");
+  const { header, records } = M.splitRecords(prevCsv);
+  const waryRow = records.map((r) => M.toObj(header, r.cells)).find((r) => r.id === "traders.bram.lines.wary");
+  assert.ok(waryRow, "wary row found");
+  const marked = M.applyMarks(prevCsv, [{
+    target: { file: waryRow.file, data_path: waryRow.data_path, where_seen: waryRow.where_seen, line: waryRow.line, seen: M.csvUnsafe(waryRow.current_text) },
+    action: "redo",
+    note: "check tone",
+  }]);
+  fs.writeFileSync(path.join(prevWt, "docs/review/text_review.csv"), marked.text);
+  git(prevWt, "add", "docs/review/text_review.csv");
+  git(prevWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "12-20 mark");
+
+  // Advance main on bram.wary so the 12-20 mark becomes stale.
+  const mainCsv = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8");
+  fs.writeFileSync(path.join(work, "docs/review/text_review.csv"), mainCsv.replace(M.csvUnsafe(waryRow.current_text), "Newer wary line."));
+  git(work, "add", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main edits wary");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Twenty coils at dawn."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" }, now: new Date("2026-12-26T12:00:00Z"), marksOpts: { managedPath: mp } };
+
+  const st0 = await getVaultStatus("harbor", o);
+  assert.equal(st0.staleMarks.length, 1);
+  assert.equal(st0.staleMarks[0].note, "check tone");
+  assert.equal(st0.gameRef, "origin/main", "squash-merged 11-27 skipped, comparing with origin/main");
+
+  const payload = (st) => ({
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  });
+  const app1 = await applyVaultChanges("harbor", payload(st0), o);
+  assert.equal(app1.ok, true);
+
+  // M1: stale mark stays visible after Apply!
+  const st1 = await getVaultStatus("harbor", o);
+  assert.equal(st1.staleMarks.length, 1, "stale mark remains visible after Apply");
+  assert.equal(st1.staleMarks[0].note, "check tone");
+
+  // L5: Undo, stage an unrelated file on the review worktree, Apply again -> unrelated file stays out of commit!
+  await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: o.now });
+  const st2 = await getVaultStatus("harbor", o);
+  assert.equal(st2.staleMarks.length, 1, "stale mark remains visible after Undo");
+  const todayWt = mp(work, app1.branch);
+  fs.writeFileSync(path.join(todayWt, "unrelated-staged.txt"), "keep out\n");
+  git(todayWt, "add", "unrelated-staged.txt");
+  const app2 = await applyVaultChanges("harbor", payload(st2), o);
+  const committed = git(todayWt, "diff-tree", "--no-commit-id", "--name-only", "-r", app2.committed).split("\n").filter(Boolean);
+  assert.equal(committed.includes("unrelated-staged.txt"), false, "unrelated staged file excluded from Apply commit");
+  assert.equal(git(todayWt, "show", ":unrelated-staged.txt").trim(), "keep out", "unrelated staged file stays staged");
+});

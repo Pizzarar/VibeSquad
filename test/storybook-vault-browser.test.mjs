@@ -518,3 +518,120 @@ test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and 
   );
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);
 });
+
+test("L2: vault Comparing with line and Older marks needing a look group, plus Review page stale marks (desktop & phone)", { skip }, async (t) => {
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const errors = [];
+  const staleMarks = [
+    {
+      key: "d\u0000data/questlines.json\u0000[\"questlines\",\"bram\",\"steps\",0,\"story\"]",
+      id: "bram_1",
+      file: "data/questlines.json",
+      line: "15",
+      data_path: "[\"questlines\",\"bram\",\"steps\",0,\"story\"]",
+      where_seen: "",
+      status: "NEEDS-REWRITE",
+      note: "Shorten the opening clause",
+      contracts: {},
+      rewrite: "",
+      oldText: "Bring thirty coils of dry salt rope to the slipway.",
+      newText: "Bring thirty dry coils to the slipway before dusk.",
+      reason: "text-changed",
+      sourceBranch: "storybook/review-2026-12-20",
+    },
+    {
+      key: "applied\u0000storybook/review-2026-12-20\u0000data/trader_relations.json",
+      id: "trader_relations.json",
+      file: "data/trader_relations.json",
+      line: "",
+      data_path: "",
+      where_seen: "",
+      status: "APPLIED",
+      note: "Check whether this edit from the older review is already in the latest game.",
+      contracts: {},
+      rewrite: "",
+      oldText: null,
+      newText: null,
+      reason: "edit-needs-look",
+      sourceBranch: "storybook/review-2026-12-20",
+    },
+  ];
+  const stateRef = {
+    current: {
+      ...CHANGES_PAYLOAD,
+      gameRef: "origin/main",
+      compareKind: "main-plus-carry",
+      compareSummary: "Latest game (carrying 1 open mark, 2 needing a look from an older review)",
+      behindMain: 12,
+      staleMarks,
+      sourceReviewBranch: "storybook/review-2026-12-20",
+    },
+  };
+  let marksStale = [...staleMarks];
+  const json = (route, body, status = 200) =>
+    route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        url: `${baseUrl}/?sb=harbor`,
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark", reducedMotion: "reduce" },
+        initScript: makeInitScript("dark"),
+        routeHandlers: [
+          ...makeRouteHandlers(stateRef),
+          ["**/api/storybook/harbor/marks", (route) => json(route, {
+            branch: "storybook/review-2026-12-26",
+            exists: true,
+            head: "abc1234",
+            pending: 0,
+            marks: [],
+            hasApplyTool: true,
+            applyableCount: 0,
+            staleMarks: marksStale,
+            behindMain: 0,
+            compareKind: "open-review",
+          })],
+          ["**/api/storybook/harbor/marks/dismiss-stale", (route) => {
+            const body = JSON.parse(route.request().postData() || "{}");
+            marksStale = marksStale.filter((m) => !(m.sourceBranch === body.sourceBranch && m.key === body.key));
+            stateRef.current = { ...stateRef.current, staleMarks: marksStale };
+            return json(route, { ok: true, staleMarks: marksStale });
+          }],
+        ],
+        defaultTimeout: 10_000,
+      });
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error" && !/favicon|404/i.test(m.text())) errors.push(`console.error: ${m.text()}`); });
+
+      // Vault page: Comparing with line + Older marks needing a look group
+      await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
+      const subtitleText = await page.getByTestId("sb-vault-subtitle").innerText();
+      assert.match(subtitleText, /Comparing with:\s*Latest game/i);
+      await page.getByTestId("sb-vault-group-stale-marks").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("sb-vault-stale-mark-row").count(), 2);
+      assert.match(await page.getByTestId("sb-vault-group-stale-marks").innerText(), /Older marks needing a look/i);
+      assert.match(await page.getByTestId("sb-vault-group-stale-marks").innerText(), /also changed in the latest game/i);
+
+      // Navigate to Review page -> verify Older marks needing a look shows there too
+      await page.getByTestId("sb-vault-browse").click();
+      await page.getByTestId("sb-tab-review").click();
+      await page.getByTestId("sb-stale-marks").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("sb-stale-mark-row").count(), 2);
+      assert.match(await page.getByTestId("sb-stale-marks").innerText(), /Older marks needing a look/i);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, "no overflow desktop review page");
+      await page.screenshot({ path: path.join(SHOTS, "review-stale-marks-desktop.png") });
+
+      // Phone screenshot
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(150);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, "no overflow phone review page");
+      await page.screenshot({ path: path.join(SHOTS, "review-stale-marks-phone.png") });
+
+      // Dismiss one mark -> count drops to 1
+      await page.getByTestId("sb-stale-mark-dismiss").first().click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="sb-stale-mark-row"]').length === 1);
+    },
+  );
+  assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);
+});

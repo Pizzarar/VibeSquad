@@ -90,6 +90,23 @@ export type VaultLastApply = {
   undoUnavailableReason?: string | null;
 };
 
+export type VaultStaleMark = {
+  key: string;
+  id: string;
+  file: string;
+  line: string;
+  data_path: string;
+  where_seen: string;
+  status: string;
+  note: string;
+  contracts: Record<string, string>;
+  rewrite: string;
+  oldText: string | null;
+  newText: string | null;
+  reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
+  sourceBranch?: string;
+};
+
 export type VaultStatus = {
   configured: boolean;
   project: string;
@@ -109,6 +126,14 @@ export type VaultStatus = {
   seen?: VaultSeenItem[];
   branch?: string | null;
   gameRef?: string | null;
+  gameSha?: string | null;
+  compareKind?: "main" | "main-plus-carry" | "open-review" | "open-review-behind";
+  compareSummary?: string | null;
+  behindMain?: number;
+  hasAppliedEdits?: boolean;
+  staleMarks?: VaultStaleMark[];
+  carryMarkCount?: number;
+  sourceReviewBranch?: string | null;
   inMainGame?: boolean;
   lastApply?: VaultLastApply | null;
 };
@@ -470,8 +495,10 @@ export function StorybookVault({
   const [status, setStatus] = useState<VaultStatus | null>(initialStatus);
   const [loading, setLoading] = useState(!initialStatus);
   const [busy, setBusy] = useState<"refresh" | "apply" | "undo" | null>(null);
-  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; branch?: string | null } | null>(null);
+  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; details?: string | null; branch?: string | null } | null>(null);
   const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [showMsgDetails, setShowMsgDetails] = useState(false);
+  const [dismissingKey, setDismissingKey] = useState<string | null>(null);
   const [localUi, setLocalUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   const rootRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
@@ -571,6 +598,7 @@ export function StorybookVault({
   const ready = useMemo(() => status?.ready ?? [], [status]);
   const conflicts = useMemo(() => status?.conflicts ?? [], [status]);
   const seen = useMemo(() => status?.seen ?? [], [status]);
+  const staleMarks = useMemo(() => status?.staleMarks ?? [], [status]);
 
   const selectedReadyIds = useMemo(
     () => ready.filter((item) => !unchecked.has(item.id)).map((item) => item.id),
@@ -595,7 +623,7 @@ export function StorybookVault({
 
   const totalToApply = selectedReadyIds.length + pickedApplyCount;
   const totalAvailable = ready.length + pickedApplyCount;
-  const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0;
+  const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0 || staleMarks.length > 0;
 
   const toggleReady = (id: string) => {
     updateUi((prev) => {
@@ -676,7 +704,12 @@ export function StorybookVault({
         return;
       }
       if (r.status >= 400) {
-        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not apply changes.") });
+        setShowMsgDetails(false);
+        setMessage({
+          kind: "err",
+          text: String(r.body?.error ?? "Could not apply changes."),
+          details: typeof r.body?.details === "string" && r.body.details ? r.body.details : null,
+        });
         return;
       }
       updateUi((prev) => ({
@@ -737,6 +770,35 @@ export function StorybookVault({
     }
   };
 
+  const dismissStaleMark = async (m: VaultStaleMark) => {
+    const sb = m.sourceBranch ?? status?.sourceReviewBranch ?? "";
+    if (!sb || dismissingKey) return;
+    const rowKey = `${sb}:${m.key}`;
+    setDismissingKey(rowKey);
+    try {
+      const r = await fetchJson(
+        `/api/storybook/${encodeURIComponent(projectId)}/marks/dismiss-stale`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sourceBranch: sb, key: m.key }),
+        },
+        VAULT_WRITE_TIMEOUT_MS,
+      );
+      if (r.status >= 400) {
+        setShowMsgDetails(false);
+        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not dismiss that mark.") });
+        return;
+      }
+      await load(false, { keepMessage: true });
+    } catch (e) {
+      setShowMsgDetails(false);
+      setMessage({ kind: "err", text: errorMessage(e, "Could not dismiss that mark.") });
+    } finally {
+      setDismissingKey(null);
+    }
+  };
+
   const subtitle = (() => {
     if (loading && !status) return "Checking your vault…";
     if (!status) return "";
@@ -746,9 +808,10 @@ export function StorybookVault({
     }
     if (!status.reachable) return "Could not reach your vault right now.";
     const t = formatTime(status.lastReadAt);
-    if (t) return `Last read ${t}`;
-    return "Vault up to date";
+    const readPart = t ? `Last read ${t}` : "Vault up to date";
+    return status.compareSummary ? `${readPart} · Comparing with: ${status.compareSummary}` : readPart;
   })();
+  const subtitleTitle = status?.gameRef ? `Comparing with ${status.gameRef}` : undefined;
 
   const reviewBranch = status?.lastApply?.branch ?? status?.branch ?? null;
   const showUndo = Boolean(status?.lastApply?.canUndo);
@@ -773,7 +836,7 @@ export function StorybookVault({
         <header className="sb-vault-head">
           <div className="sb-vault-title-wrap">
             <h1 className="sb-vault-title">{name}</h1>
-            <p className="sb-vault-sub" data-testid="sb-vault-subtitle">{subtitle}</p>
+            <p className="sb-vault-sub" data-testid="sb-vault-subtitle" title={subtitleTitle}>{subtitle}</p>
           </div>
           <div className="sb-vault-head-actions">
             <button
@@ -845,7 +908,25 @@ export function StorybookVault({
             data-testid="sb-vault-message"
             title={message.branch ? `Review branch: ${message.branch}` : undefined}
           >
-            <span className="sb-vault-banner-text">{message.text}</span>
+            <div className="sb-vault-banner-text">
+              <div>{message.text}</div>
+              {showMsgDetails && message.details && (
+                <div className="sb-vault-error-detail" data-testid="sb-vault-message-detail-text">
+                  {message.details}
+                </div>
+              )}
+            </div>
+            {message.kind === "err" && message.details && (
+              <button
+                type="button"
+                className="sb-vault-link-btn"
+                data-testid="sb-vault-message-details"
+                aria-expanded={showMsgDetails}
+                onClick={() => setShowMsgDetails((v) => !v)}
+              >
+                {showMsgDetails ? "Hide details" : "Details"}
+              </button>
+            )}
             {message.kind === "ok" && showUndo && (
               <button
                 type="button"
@@ -1144,6 +1225,72 @@ export function StorybookVault({
                 })}
               </ul>
             )}
+          </section>
+        )}
+
+        {staleMarks.length > 0 && (
+          <section className="sb-vault-card" data-testid="sb-vault-group-stale-marks">
+            <div className="sb-vault-group-head-row">
+              <div className="sb-vault-group-head">
+                <span>Older marks needing a look</span>
+                <span className="sb-vault-group-meta">{staleMarks.length}</span>
+              </div>
+            </div>
+            <ul className="sb-vault-list">
+              {staleMarks.map((m) => {
+                const reasonLabel = m.reason === "text-changed"
+                  ? "line changed in the latest game"
+                  : m.reason === "ambiguous"
+                    ? "matches more than one line now"
+                    : m.reason === "edit-needs-look"
+                      ? "also changed in the latest game"
+                      : "line no longer in the latest game";
+                const statusLabel = m.status === "OWNER-OK"
+                  ? "OK"
+                  : m.status === "NEEDS-REWRITE"
+                    ? "Redo"
+                    : m.status === "APPLIED"
+                      ? "Edit"
+                      : m.status;
+                const contractNotes = Object.entries(m.contracts ?? {}).map(([k, v]) => `${k}: ${v}`).join("; ");
+                const rowKey = `${m.sourceBranch ?? "old"}:${m.key}`;
+                return (
+                  <li key={rowKey} className="sb-vault-row" data-testid="sb-vault-stale-mark-row">
+                    <div className="sb-vault-row-label">
+                      <span>{m.id || m.file}</span>
+                      <span className="sb-vault-row-tag">{statusLabel}</span>
+                      <span className="sb-vault-row-tag sb-vault-row-tag-warn">{reasonLabel}</span>
+                      {m.sourceBranch && (
+                        <button
+                          type="button"
+                          className="sb-vault-link-btn"
+                          data-testid="sb-vault-stale-mark-dismiss"
+                          disabled={dismissingKey === rowKey}
+                          onClick={() => void dismissStaleMark(m)}
+                        >
+                          {dismissingKey === rowKey ? "Dismissing…" : "Dismiss"}
+                        </button>
+                      )}
+                    </div>
+                    {m.oldText && m.newText ? (
+                      <VaultTextDiff oldText={m.oldText} newText={m.newText} />
+                    ) : (
+                      <>
+                        {m.oldText && <div className="sb-vault-old">{m.oldText}</div>}
+                        {m.newText && <div className="sb-vault-new">{m.newText}</div>}
+                      </>
+                    )}
+                    {m.rewrite && <div className="sb-vault-file">Saved rewrite: {m.rewrite}</div>}
+                    {(m.note || contractNotes) && (
+                      <div className="sb-vault-file">Note: {[m.note, contractNotes].filter(Boolean).join(" · ")}</div>
+                    )}
+                    <div className="sb-vault-file" title={m.sourceBranch ? `From ${m.sourceBranch}` : undefined}>
+                      {m.file}{m.line ? `:${m.line}` : ""}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
 

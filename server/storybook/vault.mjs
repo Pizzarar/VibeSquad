@@ -7,19 +7,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { dataHome, defaultBranch, resolveRef, readFile as gitReadFile, runGit } from "./git-read.mjs";
 import {
+  MAX_TEXT,
   MarkError,
   SHEET,
   assertNoGitRedirections,
   assertSafeRepo,
+  assertSafeWorktreeFile,
   assertSupportedRefFormat,
   buildStagedTx,
   clearStagedTx,
   csvUnsafe,
   ensureSession,
+  getAtPath,
   git,
+  hasReviewTool,
   locked,
   marksFor,
   pendingRows,
+  readRegularFd,
   resolveInsideWorktree,
   rollbackWorktree,
   snapshotWorktreeFiles,
@@ -385,39 +390,114 @@ export function seedVaultBaseline(projectKey, sourceDir, { home, formatId = "exp
   };
 }
 
+function buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount }) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  if (compareKind === "open-review-behind") {
+    return `Unmerged review copy with applied edits (${plural(behindMain, "commit")} behind latest game)`;
+  }
+  if (compareKind === "open-review") {
+    return hasAppliedEdits ? "Latest game plus your review edits" : "Your current review copy";
+  }
+  if (compareKind === "main-plus-carry") {
+    const parts = [];
+    if (carryMarkCount > 0) parts.push(`carrying ${plural(carryMarkCount, "open mark")}`);
+    if (staleCount > 0) parts.push(`${staleCount} needing a look`);
+    return parts.length ? `Latest game (${parts.join(", ")} from an older review)` : "Latest game";
+  }
+  return "Latest game";
+}
+
 /**
- * Load the game's `docs/review/text_review.csv` from the active `storybook/review-*` branch
- * if one exists, otherwise from `origin/<default>`. Read-only.
+ * Load the game's `docs/review/text_review.csv` from `origin/<default>` (plus open carry-over info),
+ * or from the active `storybook/review-*` branch when it is up to date or holds unmerged applied edits. Read-only.
  */
 async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date() } = {}) {
-  if (!repoPath) return { branch: null, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false };
+  const empty = {
+    branch: null, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false,
+    fromWorktree: false, worktreePath: null, compareKind: "main", compareSummary: "Latest game",
+    behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarkCount: 0,
+    sourceReviewBranch: null,
+  };
+  if (!repoPath) return empty;
   const ses = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
-  if (ses.path) {
+  const staleMarks = Array.isArray(ses.staleMarks) ? ses.staleMarks : [];
+  const carryMarkCount = Number(ses.carryMarkCount ?? 0);
+  const behindMain = Number(ses.behindMain ?? 0);
+  const hasAppliedEdits = Boolean(ses.hasAppliedEdits);
+  const appliedFiles = Array.isArray(ses.appliedFiles) ? ses.appliedFiles : [];
+  const sourceReviewBranch = ses.sourceReviewBranch ?? null;
+  const useReviewBranch = ses.baseKind === "open-review" || ses.baseKind === "open-review-behind";
+
+  if (useReviewBranch && ses.path) {
     const sheetPath = path.join(ses.path, SHEET);
     if (fs.existsSync(sheetPath)) {
       const sheetText = fs.readFileSync(sheetPath, "utf8");
       const head = await git(ses.path, ["rev-parse", "HEAD"]);
-      return { branch: ses.branch, ref: ses.branch, sha: head, rowsById: indexSheetById(sheetText), sheetText, reviewExists: true };
+      const compareKind = ses.baseKind === "open-review-behind" ? "open-review-behind" : "open-review";
+      return {
+        branch: ses.branch, ref: ses.branch, sha: head, rowsById: indexSheetById(sheetText), sheetText,
+        reviewExists: true, fromWorktree: true, worktreePath: ses.path, compareKind,
+        compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
+        behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+      };
     }
   }
+  if (useReviewBranch && hasAppliedEdits && sourceReviewBranch) {
+    let sha = null;
+    try { sha = await resolveRef(repoPath, sourceReviewBranch); } catch { sha = null; }
+    if (sha) {
+      const sheetText = await gitReadFile(repoPath, sha, SHEET);
+      if (sheetText != null) {
+        const compareKind = ses.baseKind === "open-review-behind" ? "open-review-behind" : "open-review";
+        return {
+          branch: sourceReviewBranch, ref: sourceReviewBranch, sha, rowsById: indexSheetById(sheetText), sheetText,
+          reviewExists: true, fromWorktree: false, worktreePath: null, compareKind,
+          compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
+          behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+        };
+      }
+    }
+  }
+
   const def = await defaultBranch(repoPath);
   const ref = `origin/${def}`;
   let sha = null;
+  let actualRef = ref;
   try {
     sha = await resolveRef(repoPath, ref);
   } catch {
     // Fallback to local branch if there is no origin remote (e.g. standalone temp repo)
-    try { sha = await resolveRef(repoPath, def); } catch { sha = null; }
+    try { sha = await resolveRef(repoPath, def); actualRef = def; } catch { sha = null; }
   }
-  if (!sha) return { branch: ses.branch, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false };
+  const compareKind = ses.baseKind === "main-plus-carry" && (carryMarkCount > 0 || staleMarks.length > 0)
+    ? "main-plus-carry"
+    : "main";
+  if (!sha) {
+    return {
+      ...empty,
+      branch: ses.branch, compareKind,
+      compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits: false, carryMarkCount, staleCount: staleMarks.length }),
+      behindMain, staleMarks, carryMarkCount, sourceReviewBranch,
+    };
+  }
   const sheetText = await gitReadFile(repoPath, sha, SHEET);
   return {
     branch: ses.branch,
-    ref: sheetText != null ? ref : null,
+    ref: sheetText != null ? actualRef : null,
     sha,
     rowsById: sheetText != null ? indexSheetById(sheetText) : new Map(),
     sheetText,
     reviewExists: false,
+    fromWorktree: false,
+    worktreePath: null,
+    compareKind,
+    compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits: false, carryMarkCount, staleCount: staleMarks.length }),
+    behindMain,
+    hasAppliedEdits: false,
+    appliedFiles: [],
+    staleMarks,
+    carryMarkCount,
+    sourceReviewBranch,
   };
 }
 
@@ -937,6 +1017,13 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
       seen: [],
       branch: sheetInfo.branch,
       gameRef: sheetInfo.ref,
+      compareKind: sheetInfo.compareKind,
+      compareSummary: sheetInfo.compareSummary,
+      behindMain: sheetInfo.behindMain,
+      hasAppliedEdits: sheetInfo.hasAppliedEdits,
+      staleMarks: sheetInfo.staleMarks,
+      carryMarkCount: sheetInfo.carryMarkCount,
+      sourceReviewBranch: sheetInfo.sourceReviewBranch,
       inMainGame: false,
       lastApply: null,
     };
@@ -1006,6 +1093,13 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     branch: sheetInfo.branch,
     gameRef: sheetInfo.ref,
     gameSha: sheetInfo.sha,
+    compareKind: sheetInfo.compareKind,
+    compareSummary: sheetInfo.compareSummary,
+    behindMain: sheetInfo.behindMain,
+    hasAppliedEdits: sheetInfo.hasAppliedEdits,
+    staleMarks: sheetInfo.staleMarks,
+    carryMarkCount: sheetInfo.carryMarkCount,
+    sourceReviewBranch: sheetInfo.sourceReviewBranch,
     inMainGame: false,
     lastApply,
   };
@@ -1114,27 +1208,91 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     throw new MarkError("Nothing selected to apply.", 400);
   }
 
-  // Record beforeHead on the review branch (or base sha if the branch does not exist yet — ensureSession creates it).
-  const preSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
+  // Preflight every selected row BEFORE creating a review worktree or writing text_review.csv,
+  // so deterministic refusals leave the review branch untouched and say plainly what stopped Apply.
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
-  let beforeHead = null;
-  if (preSes.path) {
-    beforeHead = await git(preSes.path, ["rev-parse", "HEAD"]);
-  } else if (sheetInfo.sha) {
-    beforeHead = sheetInfo.sha;
+  const toolAtSha = !sheetInfo.fromWorktree && sheetInfo.sha
+    ? (await runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${sheetInfo.sha}:tools/review_pack.py`])).ok
+    : false;
+  const hasTool = sheetInfo.fromWorktree && sheetInfo.worktreePath
+    ? hasReviewTool(sheetInfo.worktreePath)
+    : (toolAtSha || hasReviewTool(repoPath));
+  if (!hasTool) {
+    throw new MarkError("This project does not have tools/review_pack.py. Nothing was recorded.", 409);
   }
 
+  const jsonCache = new Map();
   const marksToWrite = [];
   for (const item of toApply) {
+    if (item.text.length > MAX_TEXT) {
+      throw new MarkError(`"${item.label}" is too long to apply (${item.text.length} characters; max ${MAX_TEXT}). Nothing was recorded.`, 400);
+    }
     const row = sheetInfo.rowsById.get(item.targetId);
-    if (!row) throw new MarkError(`Could not find game row for "${item.label}".`, 409);
+    if (!row) throw new MarkError(`Could not find game row for "${item.label}". Nothing was recorded.`, 409);
+    if (row.source !== "data") {
+      throw new MarkError(`Could not apply "${item.label}" because it lives in a code file, not JSON data. Nothing was recorded.`, 409);
+    }
+    let segs;
+    try {
+      segs = JSON.parse(row.data_path);
+      if (!Array.isArray(segs)) throw new Error("not array");
+    } catch {
+      throw new MarkError(`Could not apply "${item.label}" because its data path is invalid. Nothing was recorded.`, 409);
+    }
+    let parsedJson = jsonCache.get(row.file);
+    if (!parsedJson) {
+      if (sheetInfo.fromWorktree && sheetInfo.worktreePath) {
+        let safe;
+        try {
+          safe = assertSafeWorktreeFile(sheetInfo.worktreePath, row.file);
+        } catch (err) {
+          if (err instanceof MarkError) parsedJson = { ok: false, reason: "target file is a symlink or escapes the review worktree" };
+          else throw err;
+        }
+        if (!parsedJson) {
+          if (!safe?.st) parsedJson = { ok: false, reason: "target file not found in the review worktree" };
+          else {
+            try {
+              parsedJson = { ok: true, value: JSON.parse(readRegularFd(safe.full, row.file).buf.toString("utf8")) };
+            } catch (err) {
+              if (err instanceof MarkError) parsedJson = { ok: false, reason: "target file is a symlink or escapes the review worktree" };
+              else parsedJson = { ok: false, reason: "target file is not valid JSON" };
+            }
+          }
+        }
+      } else if (sheetInfo.sha) {
+        const rawJson = await gitReadFile(repoPath, sheetInfo.sha, row.file);
+        if (rawJson == null) parsedJson = { ok: false, reason: "target file not found in the game repo" };
+        else {
+          try {
+            parsedJson = { ok: true, value: JSON.parse(rawJson) };
+          } catch {
+            parsedJson = { ok: false, reason: "target file is not valid JSON" };
+          }
+        }
+      } else {
+        parsedJson = { ok: false, reason: "game revision could not be read" };
+      }
+      jsonCache.set(row.file, parsedJson);
+    }
+    if (!parsedJson.ok) {
+      throw new MarkError(`Could not apply "${item.label}" (${parsedJson.reason}). Nothing was recorded.`, 409);
+    }
+    const found = getAtPath(parsedJson.value, segs);
+    if (!found.ok) {
+      throw new MarkError(`Could not apply "${item.label}" because its path was not found in ${row.file}. Nothing was recorded.`, 409);
+    }
+    const sheetText = csvUnsafe(row.current_text);
+    if (found.value !== sheetText) {
+      throw new MarkError(`Could not apply "${item.label}" because ${row.file} changed since the review sheet was exported. Nothing was recorded.`, 409);
+    }
     marksToWrite.push({
       target: {
         file: row.file,
         data_path: row.data_path,
         where_seen: row.where_seen ?? "",
         line: row.line ?? "",
-        seen: csvUnsafe(row.current_text),
+        seen: sheetText,
       },
       action: "edit",
       text: item.text,
@@ -1142,24 +1300,8 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
   }
 
   const api = marksFor(repoPath, { allowedGitRoots, now: () => now, autoCommitMs: 0, ...marksOpts });
-  const setRes = await api.set(marksToWrite);
-  if (setRes.baseline?.committed) {
-    // A fresh session committed a baseline review_pack --write before our marks; undo back to that baseline so we only revert our edits.
-    beforeHead = setRes.baseline.committed;
-  }
-  const failed = (setRes.results ?? []).filter((r) => !r.ok);
-  if (failed.length) {
-    throw new MarkError(failed[0]?.error || "Could not stage vault edit.", 409);
-  }
-  await api.commit();
-  const preview = await api.previewApply();
-  if (!preview.hasTool) {
-    throw new MarkError(preview.reason || "This project does not have tools/review_pack.py.", 409);
-  }
-  if (!preview.changes.length) {
-    throw new MarkError("No changes were ready to apply to the game files.", 409);
-  }
-  const applied = await api.apply(preview.digest);
+  const applied = await api.applyAtomic(marksToWrite);
+  const beforeHead = applied.beforeHead;
 
   const postSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
   const afterHead = applied.committed ?? (postSes.path ? await git(postSes.path, ["rev-parse", "HEAD"]) : null);
@@ -1169,7 +1311,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     branch: applied.branch,
     beforeHead: (typeof beforeHead === "string" && /^[0-9a-f]{7,40}$/i.test(beforeHead))
       ? beforeHead
-      : (afterHead && postSes.path ? await git(postSes.path, ["rev-parse", `${afterHead}~2`]).catch(() => null) : null),
+      : (afterHead && postSes.path ? await git(postSes.path, ["rev-parse", `${afterHead}~1`]).catch(() => null) : null),
     afterHead,
     committed: applied.committed,
     appliedCount: applied.appliedCount,
