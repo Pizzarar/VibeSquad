@@ -17,7 +17,6 @@ import { LadderEditorSection, RoleEditorSection } from "./RoleEditors";
 import { getCurrentSquadId } from "./currentSquad";
 import { useSkin } from "./useSkin";
 import {
-  AGENT_TYPE_NAME,
   BRAINSTORM_RESTART_DEFAULT,
   BRAINSTORM_WARN_DEFAULT,
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -27,11 +26,20 @@ import {
   resetTeamsToDisk,
   saveTeams,
   snapshotTeams,
+  teamsSettledNow,
+  useTeams,
   type AgentType,
   type SaveTeamsResult,
   type TeamDef,
 } from "./teams";
-import { Avatar } from "./pixel";
+import {
+  createProjectDef,
+  prepareTeamsForSave,
+  revealProjectSettingTarget,
+  shiftIndexSetOnInsert,
+  shiftIndexSetOnRemove,
+} from "./projectsSettings";
+import { flashSettingTarget } from "./prefs";
 import { Field, Modal } from "./TeamActions";
 import {
   SHARED_NOTE_PREFIX,
@@ -58,12 +66,6 @@ import {
   useChatScaleLinked,
   useUiScale,
 } from "./uiScale";
-
-const slug = (s: string) =>
-  s
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
 
 export const ARCHETYPES: { type: AgentType; desc: string; role: string }[] = [
   { type: "lead", desc: "Big round grinning head, goofy mismatched eyes", role: "lead" },
@@ -238,7 +240,6 @@ export type TeamSettingsPart = "account" | "remote" | "update" | "scale" | "runn
 function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": settingId }: {
   projectId: string; name: string; enabled: boolean; onChange: (enabled: boolean) => void; "data-setting-id"?: string;
 }) {
-  const plain = useSkin();
   const [detected, setDetected] = useState<string | null>(null);
   useEffect(() => {
     if (!projectId) return;
@@ -250,15 +251,18 @@ function StudioSetting({ projectId, name, enabled, onChange, "data-setting-id": 
     return () => controller.abort();
   }, [projectId]);
   return (
-    <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={settingId}>
+    <label className="muted small ts-project-check" data-setting-id={settingId}>
       <input type="checkbox" checked={enabled} aria-label={`Enable Storybook Studio for ${name}`} data-setting-focus={settingId ? "" : undefined}
         onChange={event => onChange(event.target.checked)} />{" "}
-      {plain ? "Enable Storybook Studio: this project's Storybook page opens the Studio. Turn it off to go back to the older Storybook page."
-        : "Enable Storybook Studio: this Squad's Storybook opens Studio instead of the EFI view. Turn it off to get the EFI view back."}
-      {!enabled && detected === projectId && <span> · Recommended because this {plain ? "project" : "Squad"} has a studio/ folder.</span>}
+      <span>
+        Enable Storybook Studio: this project&apos;s Storybook opens Studio. Turn it off to go back to the older Storybook view.
+        {!enabled && detected === projectId && <span> · Recommended because this project has a studio/ folder.</span>}
+      </span>
     </label>
   );
 }
+
+export type RevealSettingRequest = { id: string; seq: number };
 
 export type TeamEditorHandle = {
   isDirty: () => boolean;
@@ -299,6 +303,8 @@ export function TeamSettingsModal({
   parts,
   onJumpToProfiles,
   editorRef,
+  revealSetting,
+  onRevealSettingDone,
 }: {
   onClose: () => void;
   /** Render inline (inside the Settings home) instead of as its own modal. */
@@ -306,13 +312,22 @@ export function TeamSettingsModal({
   parts?: TeamSettingsPart[];
   onJumpToProfiles?: () => void;
   editorRef?: RefObject<TeamEditorHandle | null>;
+  revealSetting?: RevealSettingRequest | null;
+  onRevealSettingDone?: (seq: number) => void;
 }) {
   const plain = useSkin();
+  const teamsVersion = useTeams();
   const show = (p: TeamSettingsPart) => !parts || parts.includes(p);
+  const rootRef = useRef<HTMLDivElement>(null);
   // The registry this editor started from (and its file revision). Saving merges against it, so a lane the
   // CLI added while the modal was open isn't mistaken for one the user deleted.
   const [base, setBase] = useState(snapshotTeams);
   const [teams, setTeams] = useState<TeamDef[]>(() => JSON.parse(JSON.stringify(base.teams)));
+  const [openProjects, setOpenProjects] = useState<Set<number>>(() => new Set());
+  const [openAdvanced, setOpenAdvanced] = useState<Set<number>>(() => new Set());
+  const [addingProject, setAddingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectFolder, setNewProjectFolder] = useState("");
   const [removedUndo, setRemovedUndo] = useState<{ team: TeamDef; index: number } | null>(null);
   const [saveError, setSaveError] = useState<{ short: string; full: string; seq: number } | null>(null);
   const saveErrorRef = useRef<HTMLDivElement>(null);
@@ -464,24 +479,52 @@ export function TeamSettingsModal({
     patch(i, { lanes: teams[i].lanes.map((x, j) => (j === k ? { ...x, ...p } : x)) });
 
   const discardTeamEdits = () => {
-    setTeams(JSON.parse(JSON.stringify(base.teams)));
+    const nextTeams = JSON.parse(JSON.stringify(base.teams)) as TeamDef[];
+    setTeams(nextTeams);
+    setOpenProjects((prev) => new Set([...prev].filter((idx) => idx < nextTeams.length)));
+    setOpenAdvanced((prev) => new Set([...prev].filter((idx) => idx < nextTeams.length)));
+    setAddingProject(false);
+    setNewProjectName("");
+    setNewProjectFolder("");
     setRemovedUndo(null);
     setSaveError(null);
     setMsg("");
   };
 
+  const toggleProjectOpen = (idx: number) => {
+    setOpenProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const setProjectAdvancedOpen = (idx: number, isOpen: boolean) => {
+    setOpenAdvanced((prev) => {
+      if (prev.has(idx) === isOpen) return prev;
+      const next = new Set(prev);
+      if (isOpen) next.add(idx);
+      else next.delete(idx);
+      return next;
+    });
+  };
+
+  const submitNewProject = () => {
+    if (!newProjectName.trim()) return;
+    const created = createProjectDef(newProjectName, newProjectFolder, teams);
+    const nextIndex = teams.length;
+    editTeams([...teams, created]);
+    setOpenProjects((prev) => new Set(prev).add(nextIndex));
+    setAddingProject(false);
+    setNewProjectName("");
+    setNewProjectFolder("");
+  };
+
   const save = async (): Promise<boolean> => {
     setMsg("Saving…"); // a repeat save must not leave the previous Saved notice standing while in flight
     setSaveError(null);
-    const clean = teams.filter((t) => t.id.trim()).map((t) => ({
-      ...t,
-      id: slug(t.id),
-      brainstormWarnTokens: Number(t.brainstormWarnTokens) || BRAINSTORM_WARN_DEFAULT,
-      brainstormRestartTokens: Number(t.brainstormRestartTokens) || BRAINSTORM_RESTART_DEFAULT,
-      leadFlagTokens: Number(t.leadFlagTokens) || LEAD_FLAG_DEFAULT,
-      leadAutoHandoffTokens: Number(t.leadAutoHandoffTokens) || LEAD_AUTO_HANDOFF_DEFAULT,
-      leadHardCapTokens: Number(t.leadHardCapTokens) || LEAD_HARD_CAP_DEFAULT,
-    }));
+    const clean = prepareTeamsForSave(teams, base.teams);
     const r = await saveTeams(clean, { base, optimistic: false });
     if (!r.disk) {
       saveErrorSeqRef.current += 1;
@@ -499,13 +542,53 @@ export function TeamSettingsModal({
     setTeams(JSON.parse(JSON.stringify(saved.teams)));
     setRemovedUndo(null);
     setSaveError(null);
-    setMsg(plain ? "Saved" : "Saved to browser and teams.json");
+    setMsg("Saved");
     return true;
   };
 
   const scrollToError = () => {
     saveErrorRef.current?.scrollIntoView({ block: "nearest" });
   };
+
+  const onRevealSettingDoneRef = useRef(onRevealSettingDone);
+  onRevealSettingDoneRef.current = onRevealSettingDone;
+
+  // Hydrate teams if the Projects page mounted before GET /api/teams settled.
+  useEffect(() => {
+    if (!show("teams") || teamDirty) return;
+    if (base.teams.length > 0 && base.revision !== "unknown") return;
+    const snap = snapshotTeams();
+    if (!snap.teams.length) return;
+    if (base.teams.length === 0 || (base.revision === "unknown" && snap.revision !== "unknown")) {
+      setBase(snap);
+      setTeams(JSON.parse(JSON.stringify(snap.teams)));
+    }
+  }, [teamsVersion, teamDirty, base.teams.length, base.revision]);
+
+  // Deep-link jump: open the target row (and Advanced when needed), wait for commit, then scroll/flash/focus.
+  useEffect(() => {
+    if (!show("teams") || !revealSetting) return;
+    if (!teams.length) {
+      if (teamsSettledNow()) onRevealSettingDoneRef.current?.(revealSetting.seq);
+      return;
+    }
+    const target = revealProjectSettingTarget(revealSetting.id, teams, crunchTargetId);
+    if (target) {
+      const needOpen = !openProjects.has(target.index);
+      const needAdv = target.openAdvanced && !openAdvanced.has(target.index);
+      if (needOpen || needAdv) {
+        if (needOpen) setOpenProjects((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
+        if (needAdv) setOpenAdvanced((prev) => (prev.has(target.index) ? prev : new Set(prev).add(target.index)));
+        return;
+      }
+    }
+    const root = rootRef.current;
+    if (root && flashSettingTarget(root, revealSetting.id)) {
+      onRevealSettingDoneRef.current?.(revealSetting.seq);
+    } else if (!target && teamsSettledNow()) {
+      onRevealSettingDoneRef.current?.(revealSetting.seq);
+    }
+  }, [revealSetting, teams, crunchTargetId, openProjects, openAdvanced, teamsVersion]);
 
   useEffect(() => {
     if (!saveError) return;
@@ -547,20 +630,26 @@ export function TeamSettingsModal({
             className="btn ghost"
             onClick={() => {
               resetTeamsToDisk();
+              const disk = getDiskTeams();
               setBase(snapshotTeams());
-              setTeams(getDiskTeams());
+              setTeams(disk);
+              setOpenProjects((prev) => new Set([...prev].filter((idx) => idx < disk.length)));
+              setOpenAdvanced((prev) => new Set([...prev].filter((idx) => idx < disk.length)));
+              setAddingProject(false);
+              setNewProjectName("");
+              setNewProjectFolder("");
               setRemovedUndo(null);
               setSaveError(null);
-              setMsg(plain ? "Back to the last saved settings" : "Reset to teams.json");
+              setMsg("Back to the last saved settings");
             }}
           >
-            {plain ? "Go back to saved settings" : "Reset to disk"}
+            Go back to saved settings
           </button>
           <button
             className="btn ghost"
-            onClick={() => navigator.clipboard?.writeText(JSON.stringify({ teams }, null, 2)).then(() => setMsg(plain ? "Settings copied" : "JSON copied"))}
+            onClick={() => navigator.clipboard?.writeText(JSON.stringify({ teams }, null, 2)).then(() => setMsg("Settings copied"))}
           >
-            {plain ? "Copy settings as text" : "Copy JSON"}
+            Copy settings as text
           </button>
           <button className="btn ok" data-testid="team-save-btn" onClick={() => void save()}>
             Save
@@ -582,7 +671,7 @@ export function TeamSettingsModal({
       )}
       {show("account") && <section className="ts-team" data-testid="user-name-section" data-setting-id="user-name">
         <div className="field-label">YOUR NAME</div>
-        <div className="muted small">{plain ? "Shown on items that need you, in the feed, and in alerts." : "Shown on NEEDS badges, the owner feed entries and push notifications."}</div>
+        <div className="muted small">Shown on items that need you, in the feed, and in alerts.</div>
         <input
           data-testid="settings-user-name-input"
           value={nameDraft}
@@ -593,37 +682,6 @@ export function TeamSettingsModal({
             saveUserName(e.target.value);
           }}
         />
-      </section>}
-      {show("account") && <section className="ts-team" data-testid="lan-access-section" data-setting-id="lan">
-        <div className="ts-scale-head">
-          <div>
-            <div className="field-label">ALLOW OTHER DEVICES (HOME LAN / MESHNET)</div>
-            <div className="muted small">
-              {plain ? "Saved so restarts keep your choice. Pairing with a 6-digit code is still required." : <>Saved in <code>~/.vibesquad/settings.json</code> so restarts keep your choice. Pairing with a 6-digit code is still required.</>}
-              {lanEnabled && exposedIps.length > 0 ? ` Active on: ${exposedIps.join(", ")}.` : ""}
-            </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 700 }}>
-              <input
-                type="checkbox"
-                data-testid="settings-lan-enabled-toggle"
-                checked={lanEnabled}
-                onChange={(e) => {
-                  void saveLanEnabled(e.target.checked);
-                }}
-              />
-              <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
-            </label>
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => setShowPairModal(true)}
-            >
-              📱 Link / Pair a Device
-            </button>
-          </div>
-        </div>
       </section>}
       {show("remote") && (
         <>
@@ -650,25 +708,25 @@ export function TeamSettingsModal({
               </label>
             </div>
           </section>
-          <section className="ts-team" data-testid="remote-lan-section">
+          <section className="ts-team" data-testid="lan-access-section" data-setting-id="lan">
             <div className="ts-scale-head">
               <div>
-                <div className="field-label">DIRECT HOME LAN / NORDVPN MESHNET</div>
+                <div className="field-label">ALLOW OTHER DEVICES (HOME LAN / MESHNET)</div>
                 <div className="muted small">
-                  Expose HTTPS on port <code>4180</code> over your Home Wi-Fi / LAN or NordVPN Meshnet.
+                  Expose HTTPS on port <code>4180</code> over your Home Wi-Fi / LAN or NordVPN Meshnet. Saved so restarts keep your choice. Pairing with a 6-digit code is still required.
                   {lanEnabled && exposedIps.length > 0 ? ` Active on: ${exposedIps.join(", ")}.` : ""}
                 </div>
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 700 }}>
                 <input
                   type="checkbox"
-                  data-testid="settings-remote-lan-toggle"
+                  data-testid="settings-lan-enabled-toggle"
                   checked={lanEnabled}
                   onChange={(e) => {
                     void saveLanEnabled(e.target.checked);
                   }}
                 />
-                <span>{lanEnabled ? "Enabled" : plain ? "Off (this computer only)" : "Off (loopback only)"}</span>
+                <span>{lanEnabled ? "Enabled" : "Off (this computer only)"}</span>
               </label>
             </div>
           </section>
@@ -1053,149 +1111,287 @@ export function TeamSettingsModal({
           {saveError.full}
         </div>
       )}
-      {teams.map((t, i) => (
-        // Settings-home jump anchors go on the first team only, so each id stays unique.
-        <section key={i} className="ts-team" style={{ borderLeftColor: t.color }} data-setting-id={i === 0 ? "teams" : undefined}>
-          <div className="row2">
-            <Field label={plain ? "SHORT ID" : "ID"}>
-              <input value={t.id} onChange={(e) => patch(i, { id: e.target.value })} />
-            </Field>
-            <Field label="NAME">
-              <input value={t.name} onChange={(e) => patch(i, { name: e.target.value })} />
-            </Field>
-            <Field label="COLOR">
-              <span className="color-row">
-                <input type="color" value={/^#[0-9a-f]{6}$/i.test(t.color) ? t.color : "#777777"} onChange={(e) => patch(i, { color: e.target.value })} />
-                <input value={t.color} onChange={(e) => patch(i, { color: e.target.value })} />
-              </span>
-            </Field>
+      {teams.map((t, i) => {
+        const isOpen = openProjects.has(i);
+        const swatchColor = /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : "#777777";
+        const displayName = t.name || t.id || "Untitled project";
+        // Settings-home jump anchors go on the first project (or crunchTargetId) so each id stays unique.
+        return (
+          <section
+            key={i}
+            className={`ts-project${isOpen ? " is-open" : ""}`}
+            style={{ borderLeftColor: t.color }}
+            data-testid={`project-row-${i}`}
+            data-setting-id={i === 0 ? "teams" : undefined}
+          >
             <button
-              className="btn ghost small bad-btn"
+              type="button"
+              className="ts-project-head"
+              aria-expanded={isOpen}
+              data-testid={`project-toggle-${i}`}
+              data-setting-focus={i === 0 ? "" : undefined}
+              onClick={() => toggleProjectOpen(i)}
+            >
+              <span className="ts-project-swatch" style={{ background: swatchColor }} aria-hidden="true" />
+              <span className="ts-project-name">{displayName}</span>
+              <span className="ts-project-chevron" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
+            </button>
+            {isOpen && (
+              <div className="ts-project-body" data-testid={`project-body-${i}`}>
+                <div className="ts-project-fields">
+                  <Field label="NAME">
+                    <input
+                      aria-label="Project name"
+                      value={t.name}
+                      onChange={(e) => patch(i, { name: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="COLOR">
+                    <span className="color-row">
+                      <input
+                        type="color"
+                        aria-label="Project color picker"
+                        value={swatchColor}
+                        onChange={(e) => patch(i, { color: e.target.value })}
+                      />
+                      <input
+                        aria-label="Project color"
+                        value={t.color}
+                        onChange={(e) => patch(i, { color: e.target.value })}
+                      />
+                    </span>
+                  </Field>
+                </div>
+                <div className="ts-project-subsection" data-setting-id={i === 0 ? "path-matchers" : undefined}>
+                  <div className="field-label">FOLDERS</div>
+                  <div className="muted small">
+                    A folder with this name belongs to this project. End it with - to match every name that starts that way.
+                  </div>
+                  {t.paths.map((p, k) => (
+                    <div key={k} className="row-lane paths">
+                      <input
+                        aria-label={`Folder ${k + 1}`}
+                        data-setting-focus={i === 0 && k === 0 ? "" : undefined}
+                        value={p}
+                        onChange={(e) => patch(i, { paths: t.paths.map((x, j) => (j === k ? e.target.value : x)) })}
+                      />
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        aria-label="Remove folder"
+                        onClick={() => patch(i, { paths: t.paths.filter((_, j) => j !== k) })}
+                      >
+                        −
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    data-setting-focus={i === 0 && t.paths.length === 0 ? "" : undefined}
+                    onClick={() => patch(i, { paths: [...t.paths, ""] })}
+                  >
+                    Add a folder
+                  </button>
+                </div>
+                <label className="muted small ts-project-check" data-setting-id={t.id === crunchTargetId ? "crunch-mode" : undefined}>
+                  <input
+                    type="checkbox"
+                    data-setting-focus={t.id === crunchTargetId ? "" : undefined}
+                    aria-label="Crunch mode"
+                    checked={t.vibeMode === true}
+                    onChange={(e) => patch(i, { vibeMode: e.target.checked })}
+                  />{" "}
+                  <span>
+                    Crunch mode: agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside.
+                  </span>
+                </label>
+                <StudioSetting
+                  projectId={base.teams.find((team) => team.id === t.id)?.id ?? ""}
+                  name={displayName}
+                  enabled={t.studioEnabled === true}
+                  onChange={(studioEnabled) => patch(i, { studioEnabled })}
+                  data-setting-id={t.id === crunchTargetId ? "storybook-studio" : undefined}
+                />
+                <div className="ts-project-actions">
+                  <button
+                    type="button"
+                    className="btn ghost small bad-btn"
+                    onClick={() => {
+                      setRemovedUndo({ team: teams[i], index: i });
+                      setOpenProjects((prev) => shiftIndexSetOnRemove(prev, i));
+                      setOpenAdvanced((prev) => shiftIndexSetOnRemove(prev, i));
+                      editTeams((ts) => ts.filter((_, j) => j !== i));
+                    }}
+                  >
+                    Remove project
+                  </button>
+                </div>
+                <details
+                  className="ts-project-advanced"
+                  open={openAdvanced.has(i)}
+                  onToggle={(e) => setProjectAdvancedOpen(i, e.currentTarget.open)}
+                  data-testid={`project-advanced-${i}`}
+                >
+                  <summary className="ts-project-advanced-toggle">Advanced</summary>
+                  <div className="ts-project-advanced-body">
+                    <p className="muted small ts-project-advanced-note">
+                      VibeSquad looks after these by itself.
+                    </p>
+                    <div className="ts-token-grid" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
+                      <Field label="Buddy: warn when its chat reaches (tokens)">
+                        <input
+                          type="number"
+                          aria-label="Buddy: warn when its chat reaches (tokens)"
+                          data-setting-focus={i === 0 ? "" : undefined}
+                          value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
+                          onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
+                        />
+                      </Field>
+                      <Field label="Buddy: restart it when its chat reaches (tokens)">
+                        <input
+                          type="number"
+                          aria-label="Buddy: restart it when its chat reaches (tokens)"
+                          value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
+                          onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
+                        />
+                      </Field>
+                      <Field label="Lead: shorten its chat when it reaches (tokens)">
+                        <input
+                          type="number"
+                          aria-label="Lead: shorten its chat when it reaches (tokens)"
+                          data-testid="lead-flag-tokens"
+                          value={t.leadFlagTokens ?? LEAD_FLAG_DEFAULT}
+                          onChange={(e) => patch(i, { leadFlagTokens: Number(e.target.value) || LEAD_FLAG_DEFAULT })}
+                        />
+                      </Field>
+                      <Field label="Lead: hand over to a fresh agent when its chat reaches (tokens)">
+                        <input
+                          type="number"
+                          aria-label="Lead: hand over to a fresh agent when its chat reaches (tokens)"
+                          data-testid="lead-auto-handoff-tokens"
+                          value={t.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT}
+                          onChange={(e) => patch(i, { leadAutoHandoffTokens: Number(e.target.value) || LEAD_AUTO_HANDOFF_DEFAULT })}
+                        />
+                      </Field>
+                      <Field label="Lead: force the hand-over when its chat reaches (tokens)">
+                        <input
+                          type="number"
+                          aria-label="Lead: force the hand-over when its chat reaches (tokens)"
+                          data-testid="lead-hard-cap-tokens"
+                          value={t.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT}
+                          onChange={(e) => patch(i, { leadHardCapTokens: Number(e.target.value) || LEAD_HARD_CAP_DEFAULT })}
+                        />
+                      </Field>
+                    </div>
+                    <div className="ts-project-subsection">
+                      <div className="field-label">AREAS OF WORK (short id, name, other names)</div>
+                      {t.lanes.map((l, k) => (
+                        <div key={k} className="row-lane">
+                          <input
+                            value={l.id}
+                            placeholder="short id"
+                            onChange={(e) => patchLane(i, k, { id: e.target.value })}
+                          />
+                          <input
+                            value={l.name}
+                            placeholder="name"
+                            onChange={(e) => patchLane(i, k, { name: e.target.value })}
+                          />
+                          <input
+                            value={(l.aliases ?? []).join(", ")}
+                            placeholder="other names, with commas between"
+                            onChange={(e) => patchLane(i, k, { aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })}
+                          />
+                          <button
+                            type="button"
+                            className="btn ghost small"
+                            aria-label="Remove area"
+                            onClick={() => patch(i, { lanes: t.lanes.filter((_, j) => j !== k) })}
+                          >
+                            −
+                          </button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        onClick={() => patch(i, { lanes: [...t.lanes, { id: "", name: "" }] })}
+                      >
+                        Add an area
+                      </button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            )}
+          </section>
+        );
+      })}
+      {addingProject ? (
+        <form
+          className="ts-project-add-form"
+          data-testid="add-project-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitNewProject();
+          }}
+        >
+          <div className="field-label">ADD A PROJECT</div>
+          <div className="ts-project-fields">
+            <Field label="NAME">
+              <input
+                autoFocus
+                data-testid="add-project-name"
+                aria-label="New project name"
+                placeholder="My project"
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+              />
+            </Field>
+            <Field label="FOLDER">
+              <input
+                data-testid="add-project-folder"
+                aria-label="New project folder"
+                placeholder="my-project"
+                value={newProjectFolder}
+                onChange={(e) => setNewProjectFolder(e.target.value)}
+              />
+            </Field>
+          </div>
+          <div className="ts-add-project-actions">
+            <button
+              type="submit"
+              className="btn ok small"
+              data-testid="add-project-submit"
+              disabled={!newProjectName.trim()}
+            >
+              Add
+            </button>
+            <button
+              type="button"
+              className="btn ghost small"
+              data-testid="add-project-cancel"
               onClick={() => {
-                setRemovedUndo({ team: teams[i], index: i });
-                editTeams((ts) => ts.filter((_, j) => j !== i));
+                setAddingProject(false);
+                setNewProjectName("");
+                setNewProjectFolder("");
               }}
             >
-              {plain ? "Remove project" : "Delete team"}
+              Cancel
             </button>
           </div>
-          <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={t.id === crunchTargetId ? "crunch-mode" : undefined}>
-            <input
-              type="checkbox"
-              data-setting-focus={t.id === crunchTargetId ? "" : undefined}
-              aria-label={plain ? "Crunch mode" : "Crunch all lanes"}
-              checked={t.vibeMode === true}
-              onChange={(e) => patch(i, { vibeMode: e.target.checked })}
-            />{" "}
-            {plain
-              ? "Crunch mode: agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside. An area of work with its own Crunch setting keeps it."
-              : "Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions. Lanes with their own Crunch setting keep it (see the lane ⋯ menu)."}
-          </label>
-          <StudioSetting projectId={base.teams.find(team => team.id === t.id)?.id ?? ""}
-            name={t.name || t.id} enabled={t.studioEnabled === true}
-            onChange={studioEnabled => patch(i, { studioEnabled })}
-            data-setting-id={t.id === crunchTargetId ? "storybook-studio" : undefined} />
-          <div className="row2" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
-            <Field label={plain ? "Buddy: warn when its chat reaches (tokens)" : "Brainstorm warn tokens (amber)"}>
-              <input
-                type="number"
-                aria-label={plain ? "Buddy: warn when its chat reaches (tokens)" : "Brainstorm warn tokens (amber)"}
-                value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
-                onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
-              />
-            </Field>
-            <Field label={plain ? "Buddy: restart it when its chat reaches (tokens)" : "Brainstorm auto-restart tokens (red)"}>
-              <input
-                type="number"
-                aria-label={plain ? "Buddy: restart it when its chat reaches (tokens)" : "Brainstorm auto-restart tokens (red)"}
-                value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
-                onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
-              />
-            </Field>
-          </div>
-          <div className="row2">
-            <Field label={plain ? "Lead: shorten its chat when it reaches (tokens)" : "Lead flag tokens (amber · compact first; wrap-up only if that fails)"}>
-              <input
-                type="number"
-                aria-label={plain ? "Lead: shorten its chat when it reaches (tokens)" : "Lead flag tokens (amber · compact first; wrap-up only if that fails)"}
-                data-testid="lead-flag-tokens"
-                value={t.leadFlagTokens ?? LEAD_FLAG_DEFAULT}
-                onChange={(e) => patch(i, { leadFlagTokens: Number(e.target.value) || LEAD_FLAG_DEFAULT })}
-              />
-            </Field>
-            <Field label={plain ? "Lead: hand over to a fresh agent when its chat reaches (tokens)" : "Lead auto-handoff tokens (red · VS auto)"}>
-              <input
-                type="number"
-                aria-label={plain ? "Lead: hand over to a fresh agent when its chat reaches (tokens)" : "Lead auto-handoff tokens (red · VS auto)"}
-                data-testid="lead-auto-handoff-tokens"
-                value={t.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT}
-                onChange={(e) => patch(i, { leadAutoHandoffTokens: Number(e.target.value) || LEAD_AUTO_HANDOFF_DEFAULT })}
-              />
-            </Field>
-            <Field label={plain ? "Lead: force the hand-over when its chat reaches (tokens)" : "Lead hard ceiling tokens (forced)"}>
-              <input
-                type="number"
-                aria-label={plain ? "Lead: force the hand-over when its chat reaches (tokens)" : "Lead hard ceiling tokens (forced)"}
-                data-testid="lead-hard-cap-tokens"
-                value={t.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT}
-                onChange={(e) => patch(i, { leadHardCapTokens: Number(e.target.value) || LEAD_HARD_CAP_DEFAULT })}
-              />
-            </Field>
-          </div>
-          <div className="field-label">{plain ? "AREAS OF WORK (short id, name, other names)" : "TEAMS (id · name · aliases)"}</div>
-          {t.lanes.map((l, k) => (
-            <div key={k} className="row-lane">
-              <input value={l.id} placeholder={plain ? "short id" : "id"} onChange={(e) => patchLane(i, k, { id: e.target.value })} />
-              <input value={l.name} placeholder="name" onChange={(e) => patchLane(i, k, { name: e.target.value })} />
-              <input
-                value={(l.aliases ?? []).join(", ")}
-                placeholder={plain ? "other names, with commas between" : "aliases, comma separated"}
-                onChange={(e) => patchLane(i, k, { aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })}
-              />
-              <button className="btn ghost small" onClick={() => patch(i, { lanes: t.lanes.filter((_, j) => j !== k) })}>
-                −
-              </button>
-            </div>
-          ))}
-          <button className="btn ghost small" onClick={() => patch(i, { lanes: [...t.lanes, { id: "", name: "" }] })}>
-            {plain ? "Add an area" : "+ lane"}
-          </button>
-          <div className="field-label" data-setting-id={i === 0 ? "path-matchers" : undefined}>{plain ? "FOLDERS (a folder with this name belongs to this project; end it with - to match every name that starts that way)" : "PATH MATCHERS (folder segment; trailing - = prefix)"}</div>
-          {t.paths.map((p, k) => (
-            <div key={k} className="row-lane paths">
-              <input value={p} onChange={(e) => patch(i, { paths: t.paths.map((x, j) => (j === k ? e.target.value : x)) })} />
-              <button className="btn ghost small" onClick={() => patch(i, { paths: t.paths.filter((_, j) => j !== k) })}>
-                −
-              </button>
-            </div>
-          ))}
-          <button className="btn ghost small" onClick={() => patch(i, { paths: [...t.paths, ""] })}>
-            {plain ? "Add a folder" : "+ path"}
-          </button>
-        </section>
-      ))}
-      <button
-        className="btn"
-        onClick={() =>
-          editTeams([
-            ...teams,
-            {
-              id: `team-${teams.length + 1}`,
-              name: plain ? "New project" : "New Team",
-              color: "#00f0ff",
-              brainstormWarnTokens: BRAINSTORM_WARN_DEFAULT,
-              brainstormRestartTokens: BRAINSTORM_RESTART_DEFAULT,
-              leadFlagTokens: LEAD_FLAG_DEFAULT,
-              leadAutoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
-              leadHardCapTokens: LEAD_HARD_CAP_DEFAULT,
-              lanes: [],
-              paths: [],
-            },
-          ])
-        }
-      >
-        {plain ? "Add a project" : "+ Add team"}
-      </button>
+        </form>
+      ) : (
+        <button
+          type="button"
+          className="btn"
+          data-testid="add-project-btn"
+          onClick={() => setAddingProject(true)}
+        >
+          Add a project
+        </button>
+      )}
       {removedUndo && (
         <div className="team-removed-undo small" role="status" data-testid="team-removed-undo">
           <span>
@@ -1208,6 +1404,9 @@ export function TeamSettingsModal({
             onClick={() => {
               const { team, index } = removedUndo;
               setRemovedUndo(null);
+              const insertAt = Math.min(index, teams.length);
+              setOpenProjects((prev) => shiftIndexSetOnInsert(prev, insertAt));
+              setOpenAdvanced((prev) => shiftIndexSetOnInsert(prev, insertAt));
               editTeams((ts) => {
                 const next = [...ts];
                 next.splice(Math.min(index, next.length), 0, team);
@@ -1219,27 +1418,13 @@ export function TeamSettingsModal({
           </button>
         </div>
       )}
-      <details className="cast-panel">
-        <summary className="cast-toggle">Cast reference (10 classes)</summary>
-        <div className="cast-grid">
-          {ARCHETYPES.map((a) => (
-            <div key={a.type} className="cast-item">
-              <Avatar id={`cast-${a.type}`} provider={settingsProviderFor(profileState, a.role)?.id ?? ""} agentType={a.type} size={32} />
-              <div className="cast-meta">
-                <div className="cast-name">{AGENT_TYPE_NAME[a.type]}</div>
-                <div className="muted small">{a.desc}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </details>
       </>}
     </>
   );
 
   if (embedded) {
     return (
-      <div className="settings-embedded">
+      <div className="settings-embedded" ref={rootRef}>
         {body}
         {show("teams") ? <div className="modal-foot">{footer}</div> : msg && <div className="muted small">{msg}</div>}
       </div>

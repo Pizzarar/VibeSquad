@@ -25,6 +25,7 @@ import {
   flashSettingTarget,
   getPref,
   importPrefs,
+  normalizeHomeSection,
   PREF_DEFAULTS,
   PREF_DEFS,
   prefDef,
@@ -35,6 +36,7 @@ import {
   usePrefsVersion,
   visiblePrefDefs,
   type HomeSection,
+  type HomeSectionInput,
   type PrefKey,
   type PrefSection,
   type SettingHit,
@@ -46,15 +48,15 @@ const NAV: { id: HomeSection; label: string }[] = [
   { id: "notifications", label: "Notifications" },
   { id: "newAgent", label: "New Agent defaults" },
   { id: "keys", label: "Keybindings" },
-  { id: "team", label: "Team" },
+  { id: "projects", label: "Projects" },
   { id: "remote", label: "Remote Control" },
   { id: "runner", label: "Models & Providers" },
-  { id: "profiles", label: "Profiles" },
+  { id: "profiles", label: "Specialists" },
   { id: "about", label: "About" },
 ];
 const navLabel = (s: HomeSection) => NAV.find((n) => n.id === s)!.label;
 const PREF_SECTIONS = new Set<HomeSection>(["app", "chat", "notifications", "newAgent"]);
-const REHOUSED: Partial<Record<HomeSection, TeamSettingsPart[]>> = { team: ["account", "teams"], runner: ["runner"], profiles: ["profiles"], remote: ["remote"] };
+const REHOUSED: Partial<Record<HomeSection, TeamSettingsPart[]>> = { projects: ["teams"], runner: ["runner"], profiles: ["profiles"], remote: ["remote"] };
 
 // The palette ("Settings: <name>") asks for a setting before the home mounts; the home picks it up on open.
 let pendingTarget: string | null = null;
@@ -63,12 +65,13 @@ export function requestSettingsTarget(id: string): void {
   window.dispatchEvent(new CustomEvent("vs:settings-target", { detail: id }));
 }
 
-export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSection; autoFocusSearch?: boolean }) {
+export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSectionInput; autoFocusSearch?: boolean }) {
   const isPhone = useIsPhone();
-  const initialSection = props.initialSection ?? "app";
+  const initialSection = normalizeHomeSection(props.initialSection);
   const [section, setSection] = useState<HomeSection>(initialSection);
   const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
   const [q, setQ] = useState("");
+  const searching = q.trim().length > 0;
   const [msg, setMsg] = useState("");
   const [askClose, setAskClose] = useState(false);
   const [savingClose, setSavingClose] = useState(false);
@@ -83,8 +86,14 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   const doneRef = useRef<HTMLButtonElement>(null);
   const teamEditorRef = useRef<TeamEditorHandle | null>(null);
   const jumpingRef = useRef(false);
+  const jumpSeqRef = useRef(0);
+  const [jumpTarget, setJumpTarget] = useState<{ id: string; section: HomeSection; seq: number } | null>(null);
 
-  const go = (s: HomeSection) => {
+  const go = (s: HomeSection, fromJump = false) => {
+    if (!fromJump) {
+      jumpingRef.current = false;
+      setJumpTarget(null);
+    }
     setSection(s);
     setVisited((v) => (v.has(s) ? v : new Set(v).add(s)));
     if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
@@ -123,7 +132,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
       setAskClose(false);
       if (ok) props.onClose();
       else {
-        go("team");
+        go("projects");
         requestAnimationFrame(() => editor.scrollToError());
       }
     } finally {
@@ -136,13 +145,23 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     if (!hit) return;
     jumpingRef.current = true;
     setQ("");
-    go(hit.section);
-    // After the section renders: scroll to the setting's own row (rehoused ones too) and flash it.
-    setTimeout(() => {
-      if (paneRef.current) flashSettingTarget(paneRef.current, id);
-      jumpingRef.current = false;
-    }, 30);
+    go(hit.section, true);
+    jumpSeqRef.current += 1;
+    setJumpTarget({ id, section: hit.section, seq: jumpSeqRef.current });
   };
+
+  const finishJump = (seq: number) => {
+    jumpingRef.current = false;
+    setJumpTarget((cur) => (cur?.seq === seq ? null : cur));
+  };
+
+  useEffect(() => {
+    if (!jumpTarget || searching || section !== jumpTarget.section) return;
+    if (jumpTarget.section === "projects") return; // Handled by TeamSettingsModal once mounted and loaded.
+    if (paneRef.current && flashSettingTarget(paneRef.current, jumpTarget.id)) {
+      finishJump(jumpTarget.seq);
+    }
+  }, [jumpTarget, searching, section, visited]);
 
   useEffect(() => {
     if (pendingTarget) jumpTo(pendingTarget);
@@ -173,7 +192,6 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   };
 
   const hits = searchSettings(q);
-  const searching = q.trim().length > 0;
 
   return (
     <Modal
@@ -186,7 +204,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
         <>
           {askClose && (
             <InPageConfirm
-              title="You have unsaved Team changes."
+              title="You have unsaved project changes."
               yes={savingClose ? "Saving…" : "Save and close"}
               trigger={doneRef}
               className="settings-unsaved-confirm"
@@ -251,6 +269,11 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             {n.id === "app" && isPhone && <LookToggle />}
             {PREF_SECTIONS.has(n.id) && visiblePrefDefs().filter((d) => d.section === n.id).map((d) => <PrefRow key={d.key} k={d.key} />)}
             {n.id === "notifications" && <SoundTest />}
+            {n.id === "profiles" && (
+              <p className="muted small settings-section-lead" data-testid="specialists-lead">
+                Who does what, and which model does it.
+              </p>
+            )}
             {n.id === "app" && (
               <>
                 {!isPhone && <LookToggle />}
@@ -260,6 +283,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
                 <div data-setting-id="ui-scale">
                   <TeamSettingsModal embedded parts={["scale"]} onClose={props.onClose} />
                 </div>
+                <TeamSettingsModal embedded parts={["account"]} onClose={props.onClose} />
               </>
             )}
             {REHOUSED[n.id] && (
@@ -268,7 +292,9 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
                 parts={REHOUSED[n.id]}
                 onClose={requestClose}
                 onJumpToProfiles={() => go("profiles")}
-                editorRef={n.id === "team" ? teamEditorRef : undefined}
+                editorRef={n.id === "projects" ? teamEditorRef : undefined}
+                revealSetting={n.id === "projects" && !searching && jumpTarget?.section === "projects" ? jumpTarget : null}
+                onRevealSettingDone={n.id === "projects" ? finishJump : undefined}
               />
             )}
             {n.id === "keys" && (

@@ -124,9 +124,9 @@ async function openPairModal(page) {
   await page.getByTestId("command-palette").locator("input").fill("settings:");
   await page.getByTestId("command-palette").getByText("Settings:").first().click();
   await page.locator(".settings-home").waitFor();
-  await page.getByTestId("settings-nav-team").click();
-  await page.getByTestId("settings-section-team").waitFor();
-  await page.locator('[data-testid="lan-access-section"]').getByRole("button", { name: /Link \/ Pair a Device/i }).click();
+  await page.getByTestId("settings-nav-remote").click();
+  await page.getByTestId("settings-section-remote").waitFor();
+  await page.getByTestId("settings-open-pair-device-btn").click();
   await page.locator(".pair-modal-dialog").waitFor();
 }
 
