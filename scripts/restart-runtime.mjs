@@ -672,7 +672,7 @@ async function finishDetect({ opts, d, env, home, port, configDir, runner, spid 
 
 async function runnerCall(det, d, method, route, timeoutMs = 10000, body = null) {
   const { runner } = det;
-  if (!runner.port || !runner.token) throw new Error('no runner discovery');
+  if (!runner.port || !runner.token) throw Object.assign(new Error('no runner discovery'), { code: 'RUNNER_DOWN', transport: true });
   return d.httpCall(`http://127.0.0.1:${runner.port}${route}`, { method, headers: { authorization: `Bearer ${runner.token}` }, timeoutMs, ...(body ? { body } : {}) });
 }
 const agentList = (body) => (Array.isArray(body) ? body : Array.isArray(body?.agents) ? body.agents : []);
@@ -1009,11 +1009,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   };
   let drainOn = null; // { runner: { port, token } }: the runner this restart set a drain on (cleared in the finally)
   // S1 (RC3): shared 409 -> 503/transport rediscovery handler (server/restart-coord.mjs admitRunnerDrain).
-  const setRunnerDrain = async (ttlMs, reason) => {
-    let admit = null;
-    try { admit = (await d.coord())?.admitRunnerDrain ?? null; } catch {}
-    if (!admit) admit = (await loadCoord()).admitRunnerDrain;
-    return admit({
+  const getCoordHelpers = async () => {
+    let mod = null;
+    try { mod = await d.coord(); } catch {}
+    if (!mod?.admitRunnerDrain || !mod?.handleDrainAdmission) {
+      const fallback = await loadCoord();
+      mod = { admitRunnerDrain: mod?.admitRunnerDrain ?? fallback.admitRunnerDrain, handleDrainAdmission: mod?.handleDrainAdmission ?? fallback.handleDrainAdmission };
+    }
+    return mod;
+  };
+  const setRunnerDrain = async (ttlMs, reason, handlers = {}) => {
+    const { admitRunnerDrain: admit, handleDrainAdmission: dispatch } = await getCoordHelpers();
+    const adm = await admit({
       attempt: () => runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason }),
       rediscover: async () => { det.runner = await detectRunner(det.home, d); },
       sleep: d.sleep,
@@ -1021,6 +1028,13 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       ...(opts.drainAdmitTimeoutMs !== undefined ? { timeoutMs: opts.drainAdmitTimeoutMs } : {}),
       ...(opts.drainAdmitIntervalMs !== undefined ? { intervalMs: opts.drainAdmitIntervalMs } : {}),
     });
+    if (handlers && Object.keys(handlers).length) {
+      dispatch(adm, {
+        onDeferred: deferForRestartGate,
+        ...handlers,
+      });
+    }
+    return adm;
   };
   const deferForRestartGate = (adm) => {
     result.deferred = { reason: 'restart-gate', gateClosed: true, lastStatus: adm.lastStatus ?? 409, error: adm.error ?? 'restart gate is closed' };
@@ -1033,10 +1047,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   // leaving it to its TTL. No drain was set (no /drain, --no-wait): nothing to move.
   const moveDrain = async (fromPid) => {
     if (!drainOn) return;
-    const adm = await setRunnerDrain(drainTtlMs(opts), `vs restart pid ${process.pid} (adopted from pid ${fromPid})`);
-    if (adm.status === 'accepted') { drainOn = { runner: { port: det.runner.port, token: det.runner.token } }; step('drain moved to adopted runner', { pid: det.runner.pid }); }
-    else if (adm.status === 'deferred') deferForRestartGate(adm);
-    else step('drain not moved to adopted runner', { pid: det.runner.pid, ...(adm.httpStatus ? { status: adm.httpStatus } : {}), error: adm.error });
+    await setRunnerDrain(drainTtlMs(opts), `vs restart pid ${process.pid} (adopted from pid ${fromPid})`, {
+      onAccepted: () => { drainOn = { runner: { port: det.runner.port, token: det.runner.token } }; step('drain moved to adopted runner', { pid: det.runner.pid }); },
+      onFailed: (adm) => step('drain not moved to adopted runner', { pid: det.runner.pid, ...(adm.httpStatus ? { status: adm.httpStatus } : {}), ...(adm.lastStatus ? { lastStatus: adm.lastStatus } : {}), error: adm.error }),
+    });
   };
   const fail = (what, e) => { result.errors.push(`${what}: ${e?.message ?? e}`); step('error', { what, error: String(e?.message ?? e) }); };
   // forge-host R: a degraded-but-up outcome (systemd relaunch fell back, unit not adopted, odd unit config): never an error.
@@ -1122,10 +1136,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         setDeadline(to);
         if (drainOn) {
           const ttlMs = Math.min(DRAIN_TTL_MAX_MS, Math.max(1000, getDeadline() - d.now() + ((Number(opts.stopTimeoutSec) || 0) + DRAIN_MARGIN_SEC) * 1000));
-          const extAdm = await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`);
-          if (extAdm.status === 'accepted') drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
-          else if (extAdm.status === 'deferred') deferForRestartGate(extAdm);
-          else result.errors.push(`extend: drain refresh failed (${extAdm.error}); the drain may lapse before the new deadline`);
+          await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`, {
+            onAccepted: () => { drainOn = { runner: { port: det.runner.port, token: det.runner.token } }; },
+            onFailed: (extAdm) => result.errors.push(`extend: drain refresh failed (${extAdm.error}); the drain may lapse before the new deadline`),
+          });
         }
       }
       lastControl = { nonce: c.nonce ?? null, kind: 'extend', by, at: new Date(d.now()).toISOString(), waitDeadline: new Date(getDeadline()).toISOString() };
@@ -1138,20 +1152,20 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     if (det.runner.health && opts.wait) {
       // Drain first (ideas 198 + 186): from now on the runner refuses new background work machine-wide, so held work only
       // drains while we wait. S1: a 409 (closed restart gate) waits/rediscovers through 503/transport errors and defers
-      // instead of proceeding without drain; a legacy 404 runner or non-gate error waits as before.
+      // while the gate is actively closed or within the rediscovery window; once the gate TTL / rediscovery window expires
+      // while the runner is down/errored (status 'gate-expired'), fall back to base behavior (carry on without a drain and
+      // re-detect/relaunch) instead of aborting. A legacy 404 runner or non-gate error waits as before.
       const ttlMs = drainTtlMs(opts);
-      const adm = await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`);
-      if (adm.status === 'accepted') {
-        drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
-        if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
-        step('drain set', { ttlSec: Math.round(ttlMs / 1000), until: adm.body?.drain?.until ? new Date(adm.body.drain.until).toISOString() : null, ...(adm.attempts > 1 ? { attempts: adm.attempts, pid: det.runner.pid } : {}) });
-      } else if (adm.status === 'deferred') {
-        deferForRestartGate(adm);
-      } else if (adm.status === 'unsupported') {
-        step('drain not set', { status: 404, error: 'runner predates /drain' });
-      } else {
-        step('drain not set', { ...(adm.httpStatus ? { status: adm.httpStatus } : {}), error: adm.error });
-      }
+      await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`, {
+        onAccepted: (adm) => {
+          drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
+          if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
+          step('drain set', { ttlSec: Math.round(ttlMs / 1000), until: adm.body?.drain?.until ? new Date(adm.body.drain.until).toISOString() : null, ...(adm.attempts > 1 ? { attempts: adm.attempts, pid: det.runner.pid } : {}) });
+        },
+        onUnsupported: () => step('drain not set', { status: 404, error: 'runner predates /drain' }),
+        onGateExpired: (adm) => step('drain not set', { ...(adm.lastStatus !== null ? { status: adm.lastStatus } : {}), error: `restart gate rediscovery expired (${adm.error}); carrying on without drain` }),
+        onFailed: (adm) => step('drain not set', { ...(adm.httpStatus ? { status: adm.httpStatus } : {}), error: adm.error }),
+      });
       let deadline = d.now() + opts.waitTimeoutSec * 1000; // idea-673: vs restart extend pushes it out
       // idea-695: the requester's own held work is recorded, never waited on or deferred for.
       const mine = (h) => {
@@ -1159,7 +1173,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         if (excluded) result.requesterExcluded = { id: excluded.id, work: excluded.work, at: new Date(d.now()).toISOString() };
         return health;
       };
-      const health0 = mine(det.runner.health);
+      const health0 = mine(det.runner.health ?? { running: 0, held: 0, heldAgents: [] });
       let running = health0.running;
       let heldAgents = health0.heldAgents ?? [];
       let held = health0.held ?? heldAgents.length;
@@ -1176,7 +1190,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, ...(suite ? { suite } : {}), ...(conferences.length ? { conferences } : {}), heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
       const applyControl = makeApplyControl({ getDeadline: () => deadline, setDeadline: (to) => { deadline = to; } });
       waitProgress();
-      let waitErr = null; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
+      let waitErr = det.runner.health ? null : 'runner discovery missing after drain rediscovery'; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
       const fetchHealth = async () => mine((await runnerCall(det, d, 'GET', '/health', 5000)).body ?? {});
       const RUNNING_STATUSES = new Set(['running', 'initializing', 'starting', 'working', 'queued']);
       // Prefer /health liveAgents (which already counts inflight>0 even if status still lags at 'idle'),

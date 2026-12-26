@@ -15,7 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Runner } from "../runner/runner.mjs";
 import { createServer, hashRunnerFiles } from "../runner/server.mjs";
-import { admitRunnerDrain } from "../server/restart-coord.mjs";
+import { admitRunnerDrain, handleDrainAdmission, RESTART_GATE_MAX_TTL_MS } from "../server/restart-coord.mjs";
 import { closeRestartGate, restartIfStillIdle, superviseRunner } from "../server/runner-supervisor.mjs";
 import * as rr from "../server/restart-request.mjs";
 import { restartRuntime } from "../scripts/restart-runtime.mjs";
@@ -579,4 +579,287 @@ test("S1 (RC3): restart-runtime handles 409 -> 503/transport rediscovery (defers
       await Promise.all([new Promise((res) => oldR.srv.close(res)), new Promise((res) => newR.srv.close(res))]);
     }
   }
+});
+
+// ---- 4. Solid377 review fixes (H1, M1, L1, L2, L5) ----
+
+test("S1 H1: admitRunnerDrain bounds 409 gate TTL (<=120s), rejects 500/403 immediately, and returns gate-expired on downtime", async () => {
+  // Oversized `until` is clamped to RESTART_GATE_MAX_TTL_MS (120s) and repeated 409s expire past 120s.
+  let t = 1_000_000;
+  const rCap = await admitRunnerDrain({
+    attempt: () => ({ status: 409, body: { error: "restart gate is closed", until: t + 999_999_999 } }),
+    sleep: (ms) => { t += ms; },
+    now: () => t,
+    timeoutMs: 180_000,
+    intervalMs: 10_000,
+  });
+  assert.equal(rCap.status, "gate-expired");
+  assert.equal(rCap.gateMaxUntil, 1_000_000 + RESTART_GATE_MAX_TTL_MS);
+  assert.equal(rCap.gateUntil, 1_000_000 + RESTART_GATE_MAX_TTL_MS);
+  assert.equal(t, 1_000_000 + RESTART_GATE_MAX_TTL_MS, "must not wait beyond 120s max gate TTL");
+
+  // 409 followed by 500 or 403 returns `failed` immediately (not stuck as rediscovery).
+  for (const code of [500, 403]) {
+    t = 0;
+    let n = 0;
+    const r = await admitRunnerDrain({
+      attempt: () => (++n === 1 ? { status: 409, body: { error: "gate closed", until: 30_000 } } : { status: code, body: { error: `HTTP ${code}` } }),
+      sleep: (ms) => { t += ms; },
+      now: () => t,
+      timeoutMs: 15_000,
+      intervalMs: 100,
+    });
+    assert.equal(r.status, "failed", `status ${code} after 409 must not stay in rediscovery`);
+    assert.equal(r.httpStatus, code);
+    assert.equal(r.attempts, 2);
+  }
+
+  // 409 followed by >15s of 503 returns `gate-expired` (not `deferred`).
+  t = 0;
+  let calls = 0;
+  const rExp = await admitRunnerDrain({
+    attempt: () => (++calls === 1 ? { status: 409, body: { error: "gate closed", until: 60_000 } } : { status: 503, body: { error: "runner down" } }),
+    sleep: (ms) => { t += ms; },
+    now: () => t,
+    timeoutMs: 15_000,
+    intervalMs: 1000,
+  });
+  assert.equal(rExp.status, "gate-expired");
+  assert.equal(rExp.reason, "restart-gate-expired");
+  assert.equal(rExp.lastStatus, 503);
+  assert.equal(t, 15_000);
+
+  // handleDrainAdmission dispatches all outcomes cleanly and falls back to onFailed when specific handlers omitted.
+  const seen = [];
+  handleDrainAdmission({ status: "accepted" }, { onAccepted: () => seen.push("a") });
+  handleDrainAdmission({ status: "deferred" }, { onDeferred: () => seen.push("d") });
+  handleDrainAdmission({ status: "gate-expired" }, { onGateExpired: () => seen.push("g"), onFailed: () => seen.push("f") });
+  handleDrainAdmission({ status: "gate-expired" }, { onFailed: () => seen.push("gf") });
+  handleDrainAdmission({ status: "unsupported" }, { onUnsupported: () => seen.push("u") });
+  handleDrainAdmission({ status: "failed" }, { onFailed: () => seen.push("f") });
+  assert.deepEqual(seen, ["a", "d", "g", "gf", "u", "f"]);
+});
+
+test("S1 H1: restart-request after 409 + repeated 503/500/403 past deadline still fires instead of sticking at ready", async () => {
+  const teams = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }] }];
+  const agents = [
+    { id: "rn-hub", title: "Hub", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" }, createdAt: "2026-12-26T00:00:00Z" },
+  ];
+
+  // Subcase A: 409 (until +20s) followed by repeated 503 past deadline (2 min) -> expires and fires.
+  {
+    const home = tmp("vs-s1-h1-503-");
+    const T0 = Date.parse("2026-12-26T10:00:00.000Z");
+    let now = T0;
+    let calls = 0;
+    let fires = 0;
+    rr.createRestartRequest(home, { tip: "abc1234", requestedBy: "rn-hub", team: "vibesquad", lane: "vibesquad", urgent: true, deadlineMin: 1, now: T0 });
+    const loop = rr.createRestartRequestLoop({
+      home,
+      env: { ...process.env, VIBESQUAD_TEST_LOCK_DIR: path.join(home, "test-locks") },
+      teams: () => teams,
+      now: () => now,
+      sleep: async () => {},
+      drainAdmitTimeoutMs: 0,
+      log: () => {},
+      listAgents: async () => agents,
+      heldList: async () => ({ ids: [], work: {} }),
+      runVs: async () => ({ ok: true }),
+      fire: async () => { fires += 1; return { ok: true }; },
+      drain: {
+        set: async () => {
+          calls += 1;
+          if (calls === 1) throw Object.assign(new RunnerHttpError(409, "restart gate is closed"), { until: T0 + 20_000 });
+          throw new RunnerDownError("RUNNER_DOWN");
+        },
+        clear: async () => {},
+      },
+    });
+    const t1 = await loop.tick();
+    assert.equal(t1.deferred, "restart-gate");
+    assert.equal(fires, 0);
+
+    now = T0 + 10_000;
+    const t2 = await loop.tick();
+    assert.equal(t2.deferred, "restart-gate");
+    assert.equal(fires, 0);
+
+    // Past the 409's `until` (and later past the request's 1-min deadline): must expire and fire, never stick at ready.
+    now = T0 + 90_000;
+    const t3 = await loop.tick();
+    assert.equal(t3.state, "firing");
+    assert.equal(fires, 1, "must fire once 409 gate TTL expires during repeated 503s");
+  }
+
+  // Subcase B: 409 followed by repeated 500 or 403 -> falls back immediately and fires.
+  for (const errStatus of [500, 403]) {
+    const home = tmp(`vs-s1-h1-${errStatus}-`);
+    const T0 = Date.parse("2026-12-26T10:00:00.000Z");
+    let now = T0;
+    let calls = 0;
+    let fires = 0;
+    rr.createRestartRequest(home, { tip: "abc1234", requestedBy: "rn-hub", team: "vibesquad", lane: "vibesquad", urgent: true, deadlineMin: 1, now: T0 });
+    const loop = rr.createRestartRequestLoop({
+      home,
+      env: { ...process.env, VIBESQUAD_TEST_LOCK_DIR: path.join(home, "test-locks") },
+      teams: () => teams,
+      now: () => now,
+      sleep: async () => {},
+      drainAdmitTimeoutMs: 0,
+      log: () => {},
+      listAgents: async () => agents,
+      heldList: async () => ({ ids: [], work: {} }),
+      runVs: async () => ({ ok: true }),
+      fire: async () => { fires += 1; return { ok: true }; },
+      drain: {
+        set: async () => {
+          calls += 1;
+          if (calls === 1) throw Object.assign(new RunnerHttpError(409, "restart gate is closed"), { until: T0 + 60_000 });
+          throw new RunnerHttpError(errStatus, `HTTP ${errStatus}`);
+        },
+        clear: async () => {},
+      },
+    });
+    const t1 = await loop.tick();
+    assert.equal(t1.deferred, "restart-gate");
+    assert.equal(fires, 0);
+
+    now = T0 + 65_000;
+    const t2 = await loop.tick();
+    assert.equal(t2.state, "firing", `must advance/fire on ${errStatus} after 409`);
+    assert.equal(fires, 1);
+  }
+});
+
+test("S1 M1: vs restart after 409 + >15s runner downtime falls back to base repair instead of aborting, and abort wording is distinct", async () => {
+  // Distinct wording in deferredAbortReason (no misleading "on background work").
+  const msg = rr.deferredAbortReason({
+    deferred: { reason: "restart-gate", gateClosed: true, lastStatus: 409, error: "restart gate is closed" },
+    errors: ["deferred: runner restart gate closed (restart gate is closed); nothing was stopped"],
+  });
+  assert.match(msg, /runner restart gate is closed/);
+  assert.doesNotMatch(msg, /background work/i);
+  assert.doesNotMatch(msg, /deferred:\s*deferred:/i);
+
+  // 409 followed by >15s of 503 with default 15s drainAdmitTimeoutMs -> falls back (does NOT abort), proceeds to /shutdown.
+  const dir = tmp("vs-s1-m1-repair-");
+  const home = path.join(dir, "runner");
+  const outDir = path.join(dir, "out");
+  const configDir = path.join(dir, "cfg");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  let drainCalls = 0;
+  let shutdownCalls = 0;
+  const fakeRunner = await new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/health") return res.end(JSON.stringify({ ok: true, running: 0, held: 0, heldAgents: [], pid: 3333, hash: "old-h" }));
+      if (req.url === "/drain" && req.method === "POST") {
+        drainCalls += 1;
+        res.statusCode = drainCalls === 1 ? 409 : 503;
+        return res.end(JSON.stringify({ ok: false, error: drainCalls === 1 ? "restart gate is closed" : "runner down", ...(drainCalls === 1 ? { until: 1_000_000 + 60_000 } : {}) }));
+      }
+      if (req.url === "/agents?full=1") return res.end(JSON.stringify({ ids: [], agents: [] }));
+      if (req.url === "/shutdown") { shutdownCalls += 1; res.statusCode = 202; return res.end(JSON.stringify({ ok: true })); }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port }));
+  });
+  writeFileSync(path.join(home, "runner.json"), JSON.stringify({ port: fakeRunner.port, pid: 3333, startedAt: 1_000_000 }));
+  writeFileSync(path.join(home, "token"), "tok-m1");
+  try {
+    let now = 1_000_000;
+    const r = await restartRuntime(
+      { home, outDir, configDir, port: 49997, wait: true, waitTimeoutSec: 5, stopTimeoutSec: 2, drainAdmitIntervalMs: 3000 },
+      {
+        coord: () => import("../server/restart-coord.mjs"),
+        lock: () => import("../runner/lock.mjs"),
+        runVs: () => ({ ok: true }),
+        exists: existsSync,
+        sleep: async (ms) => { now += ms; },
+        now: () => now,
+        pidAlive: (pid) => pid === 3333,
+        procInfo: (pid) => (pid === 3333 ? { cmd: "node runner/server.mjs", ppid: 1 } : null),
+        listenerPid: () => null,
+        termGracefully: () => true,
+        killHard: () => true,
+        spawnDetached: () => 9999,
+        httpCall: async (url, opts = {}) => {
+          const resp = await fetch(url, {
+            method: opts.method ?? "GET",
+            headers: { ...(opts.headers ?? {}), ...(opts.body ? { "content-type": "application/json" } : {}) },
+            body: opts.body ? JSON.stringify(opts.body) : undefined,
+          });
+          let body = null;
+          try { body = await resp.json(); } catch {}
+          return { status: resp.status, body };
+        },
+        serverStopMode: "graceful",
+        platform: "linux",
+        systemd: null,
+      },
+      { ...process.env, VIBESQUAD_HOME: dir, VIBESQUAD_TEST_LOCK_DIR: path.join(dir, "test-locks") },
+    );
+    assert.equal(r.deferred ?? null, null, "must NOT abort with deferred after >15s of 503 following 409");
+    const drainNotSet = r.steps.find((s) => s.step === "drain not set");
+    assert.ok(drainNotSet, "records fallback drain not set step");
+    assert.match(String(drainNotSet.error ?? ""), /rediscovery expired/);
+    assert.ok(drainCalls >= 2, "retried through 409 and 503 before falling back");
+    assert.equal(shutdownCalls, 1, "carried on to stop/relaunch runner instead of aborting");
+  } finally {
+    fakeRunner.srv.closeAllConnections?.();
+    await new Promise((res) => fakeRunner.srv.close(res));
+  }
+});
+
+test("S1 L2 + L5: deferred tick at ready preserves emitted log actions and shares one drain-admit budget per tick", async () => {
+  const home = tmp("vs-s1-l2-l5-");
+  const T0 = Date.parse("2026-12-26T10:00:00.000Z");
+  let now = T0;
+  const teams = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }] }];
+  const agents = [
+    { id: "rn-hub", title: "Hub", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" }, createdAt: "2026-12-26T00:00:00Z" },
+    { id: "rn-a", title: "Lead A", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "alpha", role: "lead" }, createdAt: "2026-12-26T00:00:00Z" },
+  ];
+  rr.createRestartRequest(home, { tip: "abc1234", requestedBy: "rn-hub", team: "vibesquad", lane: "vibesquad", urgent: true, now: T0 });
+  const logged = [];
+  let drainCalls = 0;
+  let fires = 0;
+  const loop = rr.createRestartRequestLoop({
+    home,
+    env: { ...process.env, VIBESQUAD_TEST_LOCK_DIR: path.join(home, "test-locks") },
+    teams: () => teams,
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    drainAdmitTimeoutMs: 500,
+    drainAdmitIntervalMs: 100,
+    log: () => {},
+    listAgents: async () => agents,
+    heldList: async () => ({ ids: [], work: {} }),
+    runVs: async (args) => { if (args[0] === "log") logged.push(args.join(" ")); return { ok: true }; },
+    fire: async () => { fires += 1; return { ok: true }; },
+    drain: {
+      set: async () => {
+        drainCalls += 1;
+        throw Object.assign(new RunnerHttpError(409, "restart gate is closed"), { until: T0 + 30_000 });
+      },
+      clear: async () => {},
+    },
+  });
+  const t1 = await loop.tick();
+  assert.equal(t1.deferred, "restart-gate");
+  assert.equal(t1.state, "ready");
+  assert.equal(fires, 0);
+  assert.ok(t1.actions.some((a) => a.kind === "log"), "L2: log actions from first step are preserved on deferred ready tick");
+  assert.ok(logged.length >= 1, "L2: log actions were actually dispatched via runVs");
+
+  // L5: second tick while drainGatePending is active stalls at most 1x drainAdmitTimeoutMs (500ms) and calls drain via single pre-admit window.
+  const before = now;
+  const t2 = await loop.tick();
+  assert.equal(t2.deferred, "restart-gate");
+  assert.equal(t2.state, "ready");
+  assert.ok(now - before <= 500, `L5: tick stalled ${now - before}ms (> 500ms budget)`);
+  assert.ok(drainCalls > 0);
 });

@@ -716,8 +716,9 @@ export function runnerRestartNeeded(fromSha, toSha, {
 
   const unclassifiedRunner = diffPaths.filter((p) => {
     if (RUNNER_CONFIG_RE.test(p)) return true;
-    // Align with RR1 (`runner/server.mjs` hashRunnerFiles): every `runner/**/*.mjs` is hashed by RR1,
-    // so never suppress a restart for any changed `.mjs` under `runner/` (including `runner/measure.mjs`).
+    // RR1 (`runner/server.mjs` hashRunnerFiles) now hashes the exact `runnerImportClosure`.
+    // Keep `isRunnerHashedMjs` conservatively here so any changed `.mjs` under `runner/` (including
+    // `runner/measure.mjs`) still fails closed to a runner restart (matches existing tests and older runners).
     if (isRunnerHashedMjs(p)) return true;
     if (p.startsWith("runner/") && !isTestOrDoc(p)) return true;
     return false;

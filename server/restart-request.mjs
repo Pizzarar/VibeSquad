@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -194,6 +194,10 @@ export function deferredAbortReason(r) {
   const d = r?.deferred;
   if (d?.suite) return cleanHead(`the restart deferred on ${suiteDescription(d.suite)}`, ABORT_REASON_MAX);
   if (Array.isArray(d?.conferences) && d.conferences.length) return cleanHead(`the restart deferred on ${conferenceDescription(d.conferences)}`, ABORT_REASON_MAX);
+  if (d?.reason === "restart-gate" || d?.gateClosed) {
+    const detail = clean(d.error ?? r?.errors?.[0] ?? "restart gate is closed", 240);
+    return cleanHead(redactHostPathTokens(`the restart deferred because the runner restart gate is closed (${detail}); nothing was stopped`), ABORT_REASON_MAX);
+  }
   const lines = Array.isArray(d?.blocking) && d.blocking.length ? d.blocking
     : (d?.heldAgents ?? []).map((id) => {
       const lead = (d.leads ?? []).find((l) => (l.heldAgents ?? []).includes(id));
@@ -1690,33 +1694,79 @@ export function createRestartRequestLoop({
   // process (a server restart mid-request) may have set one, so the first release clears whatever request drain the runner
   // holds instead of leaving it to its TTL.
   let drainHeld;
-  // S1 (RC3): request id whose drain admission was refused with HTTP 409 (restart gate closed) and has not yet been
-  // accepted by a rediscovered runner. Kept across ticks through 503/transport errors so we never drop pending drain
-  // admission or persist `firing` while RR1 is swapping the runner.
+  // S1 (RC3): bounded gate-closed deferral state for the current request:
+  // { id, firstAt, until, maxUntil, rediscoveryFailures, exhausted } | null.
+  // Bounded by the 409's `until` (<= RESTART_GATE_MAX_TTL_MS = 120s), the rediscovery window, and a failure cap so
+  // one 409 followed by repeated 503/500/403/401/transport errors (or stuck 409s) can never hold a request forever.
   let drainGatePending = null;
 
-  async function holdDrain(req) {
+  function activeGatePending(id, tNow = now()) {
+    const p = drainGatePending;
+    if (!p || p.id !== id || p.exhausted) return null;
+    if (tNow >= p.maxUntil || tNow >= p.until || tNow - p.firstAt >= DRAIN_GATE_REDISCOVERY_MAX_MS || p.rediscoveryFailures >= DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS) {
+      return null;
+    }
+    return p;
+  }
+
+  function expireGatePending(id, reason) {
+    if (!drainGatePending || drainGatePending.id !== id) return;
+    if (!drainGatePending.exhausted) {
+      drainGatePending = { ...drainGatePending, exhausted: true };
+      log(`restart-request ${id}: runner restart gate deferral expired (${reason}); falling back to normal step`);
+    }
+  }
+
+  async function holdDrain(req, { timeoutMs = drainAdmitTimeoutMs } = {}) {
     if (!drain) return { status: "accepted", attempts: 0, gateClosed: false };
+    const tStart = now();
+    const pending = activeGatePending(req.id, tStart);
     const adm = await admitRunnerDrain({
       attempt: () => drain.set(req),
       rediscover: drain.rediscover ?? null,
       sleep,
       now,
-      timeoutMs: drainAdmitTimeoutMs,
+      timeoutMs,
       intervalMs: drainAdmitIntervalMs,
-      gateClosed: drainGatePending === req.id,
+      rediscoveryWindowMs: DRAIN_GATE_REDISCOVERY_MAX_MS,
+      gateClosed: Boolean(pending),
+      gateUntil: pending?.until ?? null,
+      gateMaxUntil: pending?.maxUntil ?? null,
+      gateStartedAt: pending?.firstAt ?? null,
     });
-    if (adm.status === "accepted") {
-      drainHeld = req.id;
-      if (drainGatePending === req.id) drainGatePending = null;
-      return adm;
+    handleDrainAdmission(adm, {
+      onAccepted: () => {
+        drainHeld = req.id;
+        if (drainGatePending?.id === req.id) drainGatePending = null;
+      },
+      onDeferred: () => {
+        const firstAt = pending?.firstAt ?? adm.gateStartedAt ?? tStart;
+        const maxUntil = pending?.maxUntil ?? adm.gateMaxUntil ?? (firstAt + RESTART_GATE_MAX_TTL_MS);
+        const until = Math.min(adm.gateUntil ?? (firstAt + RESTART_GATE_DEFAULT_TTL_MS), maxUntil);
+        const isRediscovery = adm.lastStatus !== 409;
+        const rediscoveryFailures = isRediscovery ? (pending?.rediscoveryFailures ?? 0) + 1 : (pending?.rediscoveryFailures ?? 0);
+        drainGatePending = { id: req.id, firstAt, until, maxUntil, rediscoveryFailures, exhausted: false };
+        if (isRediscovery && rediscoveryFailures >= DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS) {
+          expireGatePending(req.id, `max rediscovery attempts (${rediscoveryFailures})`);
+          return;
+        }
+        log(`restart-request ${req.id}: runner drain deferred (restart gate closed: ${adm.error}); waiting for runner swap before firing`);
+      },
+      onGateExpired: () => {
+        if (drainGatePending?.id === req.id) expireGatePending(req.id, adm.error || adm.reason);
+        else {
+          drainGatePending = { id: req.id, firstAt: tStart, until: tStart, maxUntil: tStart, rediscoveryFailures: DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, exhausted: true };
+          log(`restart-request ${req.id}: runner restart gate deferral expired (${adm.error || adm.reason}); falling back to normal step`);
+        }
+      },
+      onFailed: () => {
+        if (pending) expireGatePending(req.id, `non-rediscovery error: ${adm.error}`);
+        log(`restart-request ${req.id}: runner drain not set (${adm.error}); new background work is not refused`);
+      },
+    });
+    if (adm.status === "deferred" && drainGatePending?.id === req.id && drainGatePending.exhausted) {
+      return { ...adm, status: "gate-expired", reason: "restart-gate-expired" };
     }
-    if (adm.status === "deferred") {
-      drainGatePending = req.id;
-      log(`restart-request ${req.id}: runner drain deferred (restart gate closed: ${adm.error}); waiting for runner swap before firing`);
-      return adm;
-    }
-    log(`restart-request ${req.id}: runner drain not set (${adm.error}); new background work is not refused`);
     return adm;
   }
   async function releaseDrain() {
@@ -1756,17 +1806,24 @@ export function createRestartRequestLoop({
     }
     if (!cur || TERMINAL.has(cur.state)) await releaseDrain();
     if (!cur || (TERMINAL.has(cur.state) && cur.notifiedAt)) return { state: cur?.state ?? null, actions: [] };
-    if (drainGatePending && drainGatePending !== cur.id) drainGatePending = null;
+    if (drainGatePending && drainGatePending.id !== cur.id) drainGatePending = null;
+    if (drainGatePending && drainGatePending.id === cur.id && !drainGatePending.exhausted && !activeGatePending(cur.id, now())) {
+      expireGatePending(cur.id, "gate TTL or rediscovery window elapsed");
+    }
     const open = !TERMINAL.has(cur.state) && cur.state !== "firing";
     // Before the scheduled time the queue needs no agent list, held list or log scan.
     const due = queueDue(cur, now());
-    // S1 (RC3): if a previous tick saw HTTP 409 (restart gate closed) for this request, admit the drain BEFORE stepping
-    // or persisting `firing` so 503/transport errors or concurrent folds never drop the deferral and launch.
-    let preAdmitted = null;
-    if (drain && drainGatePending === cur.id && requestHoldsDrain(cur, now())) {
-      const adm = await holdDrain(cur);
+    // L5: share one drain-admission wait budget across the entire tick (never stall 2x drainAdmitTimeoutMs).
+    const tickDrainDeadline = now() + Math.max(0, Number(drainAdmitTimeoutMs) || 0);
+    const remainingDrainTimeout = () => Math.max(0, tickDrainDeadline - now());
+    // S1 (RC3): if a previous tick saw HTTP 409 (restart gate closed) for this request and the bounded deferral is
+    // still active, admit the drain BEFORE stepping or persisting `firing` so 503/transport errors or concurrent folds
+    // never drop the deferral and launch.
+    let preAttempted = null;
+    if (drain && activeGatePending(cur.id, now()) && requestHoldsDrain(cur, now())) {
+      const adm = await holdDrain(cur, { timeoutMs: remainingDrainTimeout() });
       if (adm.status === "deferred") return { state: cur.state, actions: [], deferred: "restart-gate" };
-      preAdmitted = { id: cur.id, state: cur.state };
+      preAttempted = { id: cur.id, state: cur.state, exhausted: Boolean(drainGatePending?.id === cur.id && drainGatePending.exhausted) };
     }
     let leads = null;
     let held;
@@ -1938,13 +1995,13 @@ export function createRestartRequestLoop({
     const drainTarget = successor ?? req;
     let drainDeferred = false;
     if (requestHoldsDrain(drainTarget, now())) {
-      const unchangedPre = preAdmitted && drainTarget?.id === preAdmitted.id && drainTarget?.state === preAdmitted.state;
-      if (!unchangedPre) {
-        const adm = await holdDrain(drainTarget);
+      const skipPostHold = preAttempted && (preAttempted.exhausted || (drainTarget?.id === preAttempted.id && drainTarget?.state === preAttempted.state));
+      if (!skipPostHold) {
+        const adm = await holdDrain(drainTarget, { timeoutMs: remainingDrainTimeout() });
         if (adm.status === "deferred") drainDeferred = true;
       }
     } else await releaseDrain();
-    if (drain && !drainDeferred && req?.state === "ready" && drainGatePending !== req.id) {
+    if (drain && !drainDeferred && req?.state === "ready" && !activeGatePending(req.id, now())) {
       const fired = await mutateAsync(home, (doc) => {
         if (!doc.current || doc.current.id !== req.id || doc.current.state !== "ready") return { req: doc.current, actions: [] };
         const ms = now();
@@ -1956,13 +2013,13 @@ export function createRestartRequestLoop({
       if (fired.req) req = fired.req;
       actions.push(...fired.actions);
     }
-    if (drainDeferred && req?.state === "ready") {
-      return { state: req.state, actions: [], deferred: "restart-gate" };
-    }
+    const deferredAtReady = drainDeferred && req?.state === "ready";
+    // L2: on a deferred tick at `ready`, never drop non-fire actions (e.g. `log`) emitted by the first step.
+    const effectiveActions = deferredAtReady ? actions.filter((a) => a.kind !== "fire") : actions;
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
     const sentTo = new Set();
-    for (const a of actions) {
+    for (const a of effectiveActions) {
       if (a.kind === "fire") {
         // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build`
         // before firing even if the request was created without `--needs build` (or master moved while queued).
@@ -2100,7 +2157,11 @@ export function createRestartRequestLoop({
         }
       });
     }
-    return { state: successor?.state ?? req?.state ?? null, actions };
+    return {
+      state: successor?.state ?? req?.state ?? null,
+      actions: effectiveActions,
+      ...(deferredAtReady ? { deferred: "restart-gate" } : {}),
+    };
   }
 
   const loop = {
