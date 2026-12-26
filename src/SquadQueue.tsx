@@ -1,8 +1,8 @@
 // Squad floor phase 1: the squad-wide "Needs you" queue on the hub page. Pure UI over agent state:
 // permissions first, then oldest first; one click on a row opens that chat.
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { answerItem, clearItem, formatAge, itemSince, laterItem, squadQueue, type AttentionDeps, type AttentionItem } from "./attentionItems";
-import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
+import { SESSION_ONLY_DISMISS_NOTICE, clearUnreadLocal, dismissLocal, isAttentionStorageUnavailable, snoozeLocal, subscribeAttentionLocal } from "./attentionLocal";
 import { respondToPermission } from "./PermissionCard";
 import { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou } from "./paseo";
 import { openPinMember } from "./pinFocus";
@@ -85,6 +85,7 @@ function Row({ item, member, lane, now, onOpen, onError }: { item: AttentionItem
 /** `strip` = the sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G3): a horizontal row in the clouds above the roof that collapses to a thin line when empty. */
 export function SquadQueue({ view, variant = "panel" }: { view: TeamView; variant?: "panel" | "strip" }) {
   const [err, setErr] = useState<string | null>(null);
+  const storageUnavailable = useSyncExternalStore(subscribeAttentionLocal, isAttentionStorageUnavailable, () => false);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30_000);
@@ -106,6 +107,7 @@ export function SquadQueue({ view, variant = "panel" }: { view: TeamView; varian
         <span className="muted small">{items.length}</span>
       </div>
       {err && <div className="attn-err">{err}</div>}
+      {storageUnavailable && <div className="attn-notice" role="status" data-testid="sq-storage-notice">{SESSION_ONLY_DISMISS_NOTICE}</div>}
       {items.length === 0 ? (
         <div className="sq-empty muted" data-testid="sq-empty">Nobody needs you</div>
       ) : (

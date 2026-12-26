@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { answerItem, attentionItems, clearItem, formatAge, isCountedAttention, itemSince, laterItem, matchesChatDecision, type AttentionDeps, type AttentionItem } from "./attentionItems";
-import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
+import { SESSION_ONLY_DISMISS_NOTICE, clearUnreadLocal, dismissLocal, isAttentionStorageUnavailable, snoozeLocal, subscribeAttentionLocal } from "./attentionLocal";
 import type { FeedEntry } from "./demo";
 import { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou } from "./paseo";
 import { respondToPermission } from "./PermissionCard";
@@ -254,6 +254,7 @@ export function InboxChatDecisions({ member, onChange, onStatus }: {
 export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false, refreshKey = 0 }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; refreshKey?: number; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const storageUnavailable = useSyncExternalStore(subscribeAttentionLocal, isAttentionStorageUnavailable, () => false);
   const [showAll, setShowAll] = useState(false);
   const [doneOpen, setDoneOpen] = useState(false);
   const [fetched, setFetched] = useState<DoneLog[]>([]);
@@ -361,6 +362,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
         <kbd className="boring-kbd" title="Open the top NEEDS YOU agent">Ctrl+J</kbd>
       </div>}
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
+      {storageUnavailable && <div className="boring-needs-notice" role="status" data-testid="boring-needs-storage-notice">{SESSION_ONLY_DISMISS_NOTICE}</div>}
       {doneOnly ? null : count === 0 ? (hideEmpty ? null :
         <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" data-vignette="mall" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
       ) : rows.length > 0 && (

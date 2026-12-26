@@ -893,6 +893,7 @@ html[data-vibe="boring"] .boring-needs-btn.ok { background: var(--accent); borde
 html[data-vibe="boring"] .boring-needs-btn.ok:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
 html[data-vibe="boring"] .boring-needs-btn.bad { border-color: var(--border-strong); color: var(--text-1); }
 html[data-vibe="boring"] .boring-needs-err { padding: 4px 8px; font-size: var(--t-small); color: var(--st-err); }
+html[data-vibe="boring"] .boring-needs-notice { margin: 2px 0; padding: 4px 8px; font-size: var(--t-small); color: var(--text-1); border: 1px solid var(--st-attn); border-radius: 4px; background: var(--st-attn-bg); }
 html[data-vibe="boring"] .boring-recent-done .boring-idle-toggle { min-height: 28px; padding: 4px 8px; font-size: var(--t-small); }
 html[data-vibe="boring"] .boring-done-row { display: grid; grid-template-columns: auto 1fr; column-gap: 6px; padding: 2px 8px; }
 html[data-vibe="boring"] .boring-done-row .boring-needs-where { grid-column: 2; }

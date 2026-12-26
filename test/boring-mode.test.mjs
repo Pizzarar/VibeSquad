@@ -997,7 +997,7 @@ test("R8-6: Overlord/RiffBot needs-you is badged once on its own row; Desk heade
 
 // ---- D2 2.2: NEEDS YOU strip (src/BoringInbox.tsx) with the real attentionItems logic ------------------------
 const tsx = (file) => transformSync(file, readFileSync(resolve(import.meta.dirname, "..", "src", file), "utf8"), { lang: file.endsWith("x") ? "tsx" : "ts", jsx: { runtime: "classic" } }).code;
-writeFileSync(join(dir, "attentionLocal.mjs"), `export const isMarkedUnread = () => false; export const isLocallyHidden = () => false; export const clearUnreadLocal = () => {}; export const dismissLocal = () => {}; export const snoozeLocal = () => {};`);
+writeFileSync(join(dir, "attentionLocal.mjs"), `export const SESSION_ONLY_DISMISS_NOTICE = "Hidden for this session only"; export const isMarkedUnread = () => false; export const isLocallyHidden = () => false; export const clearUnreadLocal = () => {}; export const dismissLocal = () => ({ persisted: true }); export const snoozeLocal = () => ({ persisted: true }); export const isAttentionStorageUnavailable = () => false; export const subscribeAttentionLocal = () => () => {};`);
 writeFileSync(join(dir, "boringHeaderStripStub.mjs"), tsx("boringHeaderStrip.ts"));
 // isHubLane stub: the real one pulls in React via teams.ts (same rule, covered by teams tests).
 writeFileSync(join(dir, "identity.mjs"), tsx("identity.ts").replace("\"../teams.example.json\"", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "teams.example.json")).href)));

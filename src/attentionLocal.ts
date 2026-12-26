@@ -6,10 +6,19 @@ const KEY = "vs.attention-local.v1";
 
 type Snapshot = { snoozed: Record<string, number>; dismissed: Record<string, string>; unread: string[] };
 
+export const SESSION_ONLY_DISMISS_NOTICE =
+  "Hidden for this session only — browser storage is unavailable, so this will reappear after a reload.";
+
+export type PersistResult = { persisted: boolean };
+export type AttentionStorageStatus = "ok" | "unavailable";
+type PersistKind = "hide" | "update";
+
 let snoozed = new Map<string, number>();
 let dismissed = new Map<string, string>();
 let unread = new Set<string>();
+let storageUnavailable = false;
 const listeners = new Set<() => void>();
+const storageFailureListeners = new Set<(kind: PersistKind) => void>();
 
 const store = (): Storage | null => {
   try {
@@ -57,46 +66,68 @@ export function snapshotAttentionLocal(now: number = Date.now()): Snapshot {
   return parse(JSON.stringify({ snoozed: Object.fromEntries(snoozed), dismissed: Object.fromEntries(dismissed), unread: [...unread] }), now);
 }
 
-loadAttentionLocal(store()?.getItem(KEY));
+let initialRaw: string | null = null;
+try {
+  initialRaw = store()?.getItem(KEY) ?? null;
+} catch {
+  storageUnavailable = true;
+}
+loadAttentionLocal(initialRaw);
 
-function save() {
+function save(kind: PersistKind = "update"): boolean {
   const s = snapshotAttentionLocal();
   snoozed = new Map(Object.entries(s.snoozed));
   dismissed = new Map(Object.entries(s.dismissed));
   unread = new Set(s.unread);
+  let persisted = false;
   try {
-    store()?.setItem(KEY, JSON.stringify(s));
+    const target = store();
+    if (target) {
+      target.setItem(KEY, JSON.stringify(s));
+      persisted = true;
+    }
   } catch {
     /* quota or private mode: in-memory only */
   }
+  storageUnavailable = !persisted;
+  if (!persisted) storageFailureListeners.forEach((l) => l(kind));
   listeners.forEach((l) => l());
+  return persisted;
 }
+
+export const isAttentionStorageUnavailable = (): boolean => storageUnavailable;
+export const attentionStorageStatus = (): AttentionStorageStatus => (storageUnavailable ? "unavailable" : "ok");
+
+export const subscribeAttentionStorageFailure = (l: (kind: PersistKind) => void) => {
+  storageFailureListeners.add(l);
+  return () => void storageFailureListeners.delete(l);
+};
 
 export const subscribeAttentionLocal = (l: () => void) => {
   listeners.add(l);
   return () => void listeners.delete(l);
 };
 
-export function snoozeLocal(id: string, untilMs: number) {
+export function snoozeLocal(id: string, untilMs: number): PersistResult {
   snoozed.set(id, untilMs);
-  save();
+  return { persisted: save("hide") };
 }
 
 /** Hide an error/finished item until its signature (error text / attention reason) changes. */
-export function dismissLocal(id: string, signature: string) {
+export function dismissLocal(id: string, signature: string): PersistResult {
   dismissed.set(id, signature);
-  save();
+  return { persisted: save("hide") };
 }
 
 export function markUnreadLocal(id: string) {
   unread.add(id);
   snoozed.delete(id);
   dismissed.delete(id);
-  save();
+  save("update");
 }
 
 export function clearUnreadLocal(id: string) {
-  if (unread.delete(id)) save();
+  if (unread.delete(id)) save("update");
 }
 
 export const isMarkedUnread = (id: string) => unread.has(id);
@@ -115,5 +146,7 @@ export function resetAttentionLocal() {
   snoozed = new Map();
   dismissed = new Map();
   unread = new Set();
+  storageUnavailable = false;
   listeners.clear();
+  storageFailureListeners.clear();
 }

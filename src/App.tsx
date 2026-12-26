@@ -115,6 +115,7 @@ import {
   openAndScrollToInbox,
 } from "./ui";
 import { AttentionBadge } from "./AttentionList";
+import { SESSION_ONLY_DISMISS_NOTICE, subscribeAttentionStorageFailure } from "./attentionLocal";
 import { SquadQueue } from "./SquadQueue";
 import { SquadFloor } from "./SquadFloor";
 import { SkyZones } from "./SkyZones";
@@ -1587,6 +1588,13 @@ export function App() {
   useEffect(() => {
     if (consumeVibeMigratedToast()) showPinToast("Normal is now the default. Psycho lives in Settings › About › Legacy: Psycho mode.");
   }, []);
+  useEffect(
+    () =>
+      subscribeAttentionStorageFailure((kind) => {
+        if (kind === "hide") showPinToast(SESSION_ONLY_DISMISS_NOTICE, { durationMs: 6000 });
+      }),
+    [],
+  );
   const uiScale = useUiScale();
   const uiScaleHud = useUiScaleHud();
   const chatScale = useChatScale();
