@@ -1,14 +1,18 @@
 // Owner-only relay. Guest output is data. Only the finalizer's trailing slate
 // fence has structure, and only its contents carry over to the next round.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
-import { loadTeamsRegistry } from "./identity.mjs";
+import { findTeamInRegistry, isHubLane, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
+import { addInboxCardsAsync } from "./inbox.mjs";
 import * as council from "./council-ask.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
+import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
+
+export { parseSlateItems };
 
 export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
@@ -279,6 +283,14 @@ function edit(room, input, capOpts) {
     checkLength(input.slate, "slate", MAX_SLATE_CHARS);
     room.slate = council.stripFrameTags(input.slate);
     room.slateFlagged = false;
+    const latestRound = room.rounds.at(-1);
+    if (latestRound && room.slate.trim()) {
+      room.slateEditedAt = timestamp();
+      room.slateEditedAfterRound = latestRound.roundId;
+    } else {
+      delete room.slateEditedAt;
+      delete room.slateEditedAfterRound;
+    }
   }
   if (input.draftPitch !== undefined) {
     if (input.draftPitch === null || input.draftPitch === "") {
@@ -391,6 +403,22 @@ export function formatGraduateMessage(room) {
     fence, room.slate, fence,
     "The owner graduated this room's Slate for normal planning and approval. Take no direct action.",
   ].join("\n");
+}
+
+export function slateToInboxRequestId(roomId, slate, part = "") {
+  const hash = createHash("sha256").update(String(slate ?? "").trim()).digest("hex").slice(0, 16);
+  const safeId = String(roomId ?? "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 48) || "room";
+  const suffix = part === "rest" ? ":rest" : "";
+  return `conf:${safeId}:${hash}${suffix}`;
+}
+
+function itemTextFromCard(card, fallback) {
+  if (fallback) return fallback;
+  const lines = String(card?.text ?? "").split(/\r?\n/);
+  if (lines.length > 1 && /^From conference "/.test(lines.at(-1)) && /\[room:[^\]]+\]$/.test(lines.at(-1))) {
+    return lines.slice(0, -1).join("\n").trim();
+  }
+  return card?.title ?? "";
 }
 
 export function createConferenceRoom(opts = {}) {
@@ -541,9 +569,13 @@ export function createConferenceRoom(opts = {}) {
         const images = current.pendingImages;
         current.pendingImages = [];
         delete current.draftPitch;
+        const roundDocIds = current.docs
+          .filter(d => d.enabled && (d.pinned || d.sentInRound == null))
+          .map(d => d.id);
         current.rounds.push({
           roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
-          slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
+          docIds: roundDocIds,
+          slateBefore: current.slate, slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
         dropped = current.rounds.slice(0, -CONFERENCE_ROUNDS_KEEP);
         current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
@@ -565,12 +597,143 @@ export function createConferenceRoom(opts = {}) {
     return done;
   }
 
+  function isLaterOwnerSlate(room, latest) {
+    if (!latest || !room.slate.trim()) return false;
+    if (room.slateEditedAfterRound && room.slateEditedAfterRound === latest.roundId) return true;
+    if (typeof latest.slateAfter === "string" && room.slate !== latest.slateAfter) return true;
+    return false;
+  }
+
+  async function startRetryFinalizer(id) {
+    await council.warmGuestSeats(opts.capOpts);
+    const controller = new AbortController();
+    let seatIndex = -1;
+    let roundId = "";
+    let room;
+    try {
+      room = await write(rooms => {
+        const current = roomById(rooms, id);
+        if (running(current)) throw new RoomError(409, "round in progress");
+        const latest = current.rounds.at(-1);
+        if (!latest) throw new RoomError(400, "no round to retry");
+        if (!current.lineup.length) throw new RoomError(400, "lineup is empty");
+        if (isLaterOwnerSlate(current, latest)) {
+          throw new RoomError(409, "outcome was edited by the owner after this round");
+        }
+        seatIndex = Number.isInteger(current.finalizer) && current.lineup[current.finalizer]
+          ? current.finalizer
+          : current.lineup.length - 1;
+        const prevReply = latest.replies.find(r => r.seatIndex === seatIndex);
+        const needsRetry = Boolean(current.slateFlagged) || !current.slate.trim() || !prevReply || prevReply.status !== "ok" || !latest.slateParseOk;
+        if (!needsRetry) throw new RoomError(400, "last seat already wrote the outcome");
+        const [validatedSeat] = validateLineup([current.lineup[seatIndex]], opts.capOpts, 1);
+        current.lineup[seatIndex] = validatedSeat;
+        latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
+        latest.status = "running";
+        latest.seatStartedAt = timestamp();
+        latest.slateParseOk = false;
+        roundId = latest.roundId;
+        controllers.set(roundId, controller);
+        return current;
+      });
+    } catch (error) {
+      if (roundId) controllers.delete(roundId);
+      throw error;
+    }
+    const done = relayFinalizer(room, seatIndex, controller);
+    done.catch(error => console.warn("conference retry finalizer cleanup failed", error));
+    return { room, round: room.rounds.at(-1), roundId, done };
+  }
+
+  async function retryFinalizer(id) {
+    const { done } = await startRetryFinalizer(id);
+    return done;
+  }
+
+  async function relayFinalizer(room, seatIndex, controller) {
+    const { id } = room;
+    const latestRound = room.rounds.at(-1);
+    const { roundId, owner, images = [] } = latestRound;
+    const expectedSlate = room.slate;
+    const expectedEditedAt = room.slateEditedAt ?? null;
+    try {
+      const priorSlate = latestRound.slateBefore ?? room.slate;
+      const roundDocSet = Array.isArray(latestRound.docIds) ? new Set(latestRound.docIds) : null;
+      const activeDocs = roundDocSet
+        ? room.docs.filter(d => roundDocSet.has(d.id))
+        : room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound === roundId));
+      let payload = null;
+      if (images.length) {
+        try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }
+        catch (e) { console.warn("conference images unreadable", e?.message ?? e); }
+      }
+      if (!controller.signal.aborted) {
+        const onDisk = read().find(r => r.id === id)?.rounds.at(-1);
+        if (onDisk?.roundId === roundId && onDisk.status === "running") {
+          const seat = room.lineup[seatIndex];
+          const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
+          const priorReplies = latestRound.replies.filter(r => r.seatIndex < seatIndex);
+          const prompt = buildRelayPrompt({ docs: activeDocs, slate: priorSlate, owner, replies: priorReplies, isFinalizer: true, images, imageSkip });
+          const result = await runSeat(opts, seat, seatIndex, prompt, controller.signal, true, room.squad, !images.length || imageSkip ? null : payload);
+          if (!controller.signal.aborted) {
+            const { reply } = result;
+            if (imageSkip) reply.images = { sent: 0, skipped: images.length, reason: imageSkip };
+            room = await write(rooms => {
+              const current = roomById(rooms, id);
+              const active = current.rounds.at(-1);
+              if (active.roundId !== roundId || !running(current)) return current;
+              const ownerSavedDuringRetry = isLaterOwnerSlate(current, active)
+                || current.slate !== expectedSlate
+                || (current.slateEditedAt ?? null) !== expectedEditedAt;
+              active.replies = active.replies.filter(r => r.seatIndex !== seatIndex);
+              active.replies.push(reply);
+              active.replies.sort((a, b) => a.seatIndex - b.seatIndex);
+              if (!ownerSavedDuringRetry) {
+                if (result.slate) current.slate = result.slate;
+                current.slateFlagged = !result.slate;
+                active.slateParseOk = Boolean(result.slate);
+                active.slateAfter = current.slate;
+              }
+              active.status = "done";
+              const included = new Set(activeDocs.map(d => d.id));
+              for (const doc of current.docs) {
+                if (included.has(doc.id)) doc.sentInRound ??= roundId;
+              }
+              return current;
+            });
+            const after = room.rounds.at(-1);
+            if (after.roundId === roundId && after.status !== "stopped" && after.status !== "interrupted") {
+              if (reply.status === "ok" && !result.usageRecorded) {
+                try {
+                  council.recordGuestUsage({ askId: `${roundId}-retry-${seatIndex}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
+                } catch (e) { console.warn("conference usage recording failed", e); }
+              }
+              try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
+              catch (e) { console.warn("conference update failed", e); }
+            }
+          }
+        }
+      }
+      if (controller.signal.aborted) room = roomById(read(), id);
+    } catch (error) {
+      console.warn("conference retry finalizer failed", error);
+      room = await stop(id, roundId);
+    } finally {
+      controllers.delete(roundId);
+    }
+    return { room, round: room.rounds.find(r => r.roundId === roundId) };
+  }
+
   async function relay(room, controller) {
     const { id } = room;
-    const { roundId, owner, images = [] } = room.rounds.at(-1);
+    const latestRound = room.rounds.at(-1);
+    const { roundId, owner, images = [] } = latestRound;
     try {
       const slate = room.slate; // fixed for this round even when the finalizer goes first
-      const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
+      const roundDocSet = Array.isArray(latestRound.docIds) ? new Set(latestRound.docIds) : null;
+      const activeDocs = roundDocSet
+        ? room.docs.filter(d => roundDocSet.has(d.id))
+        : room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
       // This round's images are read once, as in-memory bytes through the pinned attachment store (never a path).
       // They are sent only in this round, only to seats the live registry marks available and image-capable (checked per
       // seat before its packet is built, and again in runSeat before the run). Other seats get a marker.
@@ -707,6 +870,69 @@ export function createConferenceRoom(opts = {}) {
     return { agentId: riffBot.id, roomId: room.id, message };
   }
 
+  function resolveSquadHubLane(squad, rootDir) {
+    const teams = opts.teams ?? loadTeamsRegistry(rootDir);
+    if (!Array.isArray(teams) || !teams.length) return squad;
+    const team = findTeamInRegistry(squad, teams);
+    if (!team) return "_unassigned";
+    const hub = (team.lanes ?? []).find(lane => !isRemovedLane(lane) && isHubLane(team, lane));
+    return hub?.id ?? "_unassigned";
+  }
+
+  async function toInbox(id, { rootDir, batch } = {}) {
+    const room = graduationRoom(id);
+    if (batch !== undefined && batch !== "first" && batch !== "rest") {
+      throw new RoomError(400, "invalid batch");
+    }
+    const isRest = batch === "rest";
+    const all = parseSlateItems(room.slate, { maxItems: Number.POSITIVE_INFINITY });
+    if (!all.items.length) throw new RoomError(400, "room slate is empty");
+    const firstItems = all.items.slice(0, SLATE_BATCH_SIZE);
+    const restItems = all.items.slice(SLATE_BATCH_SIZE);
+    if (isRest && !restItems.length) throw new RoomError(400, "no more items to create");
+    const selectedItems = isRest ? restItems : firstItems;
+    // Always derive the idempotency key from the room and Slate (never honor a caller-supplied requestId).
+    const requestId = slateToInboxRequestId(room.id, room.slate, isRest ? "rest" : "");
+    const resolvedRoot = rootDir ?? opts.rootDir;
+    const laneId = resolveSquadHubLane(room.squad, resolvedRoot);
+    const ideas = selectedItems.map(item => formatSlateCardText(item, room.title, room.id));
+    const addCards = opts.addInboxCards ?? addInboxCardsAsync;
+    const result = await addCards({
+      ideas,
+      teamId: room.squad,
+      laneId,
+      source: "conference",
+      splitDump: false,
+      requestId,
+      ...(opts.baseHome ? { baseHome: opts.baseHome } : {}),
+    }, resolvedRoot, {
+      teamId: room.squad,
+      laneId,
+      source: "conference",
+      titleFor: (_ideaText, index) => formatSlateCardTitle(selectedItems[index]?.text ?? ""),
+    });
+    return {
+      roomId: room.id,
+      batch: isRest ? "rest" : "first",
+      requestId: result.requestId,
+      replayed: Boolean(result.replayed),
+      fallback: all.fallback,
+      total: all.items.length,
+      omitted: isRest ? 0 : restItems.length,
+      remaining: isRest ? 0 : restItems.length,
+      cards: (result.added ?? []).map((card, index) => ({
+        id: card.id,
+        title: card.title,
+        itemText: itemTextFromCard(card, selectedItems[index]?.text),
+        text: card.text,
+        teamId: card.teamId,
+        laneId: card.laneId,
+        status: card.status,
+        requestId: card.requestId,
+      })),
+    };
+  }
+
   function list({ squad, includeArchived } = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
       .map(({ rounds, docs = [], ...room }) => ({
@@ -714,7 +940,7 @@ export function createConferenceRoom(opts = {}) {
         roundCount: rounds.length, status: rounds.at(-1)?.status,
       }));
   }
-  return { addImage, changeDoc, create, graduate, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, round, startRound, stop };
+  return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, retryFinalizer, round, startRetryFinalizer, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -726,9 +952,11 @@ export async function handleConference(req, res, ctx) {
   const detail = /^rooms\/([\w-]+)$/.exec(path);
   const docs = /^rooms\/([\w-]+)\/docs(?:\/([\w-]+))?$/.exec(path);
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
+  const toInbox = /^rooms\/([\w-]+)\/to-inbox$/.exec(path);
+  const retryFinalizer = /^rooms\/([\w-]+)\/retry-finalizer$/.exec(path);
   const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop|interrupt)$/.exec(path);
-  if (path !== "rooms" && !detail && !docs && !action && !graduate && !images) return fail(404, "unknown conference route");
+  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !retryFinalizer && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
     if (images) return await handleImages(req, res, ctx, service, images[1], images[2], searchParams);
@@ -750,6 +978,19 @@ export async function handleConference(req, res, ctx) {
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");
     if (graduate) return ok(await service.graduate(graduate[1], ctx));
+    if (retryFinalizer) {
+      const { room, round, roundId } = await service.startRetryFinalizer(retryFinalizer[1]);
+      return ctx.sendJson(res, 202, { ok: true, roundId, room, round });
+    }
+    if (toInbox) {
+      let body;
+      if (ctx.readBody) {
+        try { body = await ctx.readBody(req); }
+        catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
+      }
+      const batch = body && typeof body === "object" && !Array.isArray(body) ? body.batch : undefined;
+      return ok(await service.toInbox(toInbox[1], { rootDir: ctx.rootDir, batch }));
+    }
     let body;
     try { body = await ctx.readBody(req); }
     catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }

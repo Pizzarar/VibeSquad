@@ -272,7 +272,7 @@ test("all conference paths refuse non-owners, including verified agents and both
     for (const [method, path] of [
       ["GET", "rooms"], ["POST", "rooms"], ["PATCH", "rooms/id"], ["GET", "rooms/id"],
       ["POST", "rooms/id/docs"], ["PATCH", "rooms/id/docs/doc"], ["DELETE", "rooms/id/docs/doc"],
-      ["POST", "rooms/id/graduate"], ["POST", "rooms/id/round"], ["POST", "rooms/id/stop"], ["POST", "rooms/id/interrupt"], ["POST", "id/round"], ["POST", "id/stop"], ["POST", "id/interrupt"],
+      ["POST", "rooms/id/graduate"], ["POST", "rooms/id/to-inbox"], ["POST", "rooms/id/retry-finalizer"], ["POST", "rooms/id/round"], ["POST", "rooms/id/stop"], ["POST", "rooms/id/interrupt"], ["POST", "id/round"], ["POST", "id/stop"], ["POST", "id/interrupt"],
     ]) assert.equal((await call(method, path, undefined, headers)).status, 403, path);
   }
   assert.equal(await handleConference({}, {}, { owner: false, sendJson: (_, code) => code }), 403);

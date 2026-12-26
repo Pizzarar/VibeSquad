@@ -1,5 +1,7 @@
 // @ts-expect-error The shared JS module has no declarations.
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { cleanSlateItemText, clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
 import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
@@ -173,6 +175,54 @@ export function roomTranscript(room: Room): string {
   });
   if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";
+}
+
+export type SlateCardPreview = { items: { text: string; section: string }[]; fallback: boolean; omitted: number };
+
+/** Preview the Inbox to-dos that turning this Slate into to-dos will create (matches server parser). */
+export function previewSlateCards(slate: string): SlateCardPreview {
+  return parseSlateItems(slate) as SlateCardPreview;
+}
+
+/** Build the exact title an Inbox to-do will get from one Slate item (shared with server). */
+export function slateCardTitle(text: string, maxChars = 84): string {
+  return formatSlateCardTitle(text, maxChars) as string;
+}
+
+/** Full Slate item text with markdown marks stripped and no truncation (for preview and result lists). */
+export function slateCardFullText(text: string): string {
+  return (cleanSlateItemText(text) as string) || "Conference item";
+}
+
+/** Clip text at a word boundary with "…" when cut (shared with server). */
+export function clipWords(text: string, maxChars: number): string {
+  return clipAtWord(text, maxChars) as string;
+}
+
+/** True when the latest finished round's finalizer timed out, errored, or left an empty/missing Slate (and owner has not saved a later outcome). */
+export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "slate" | "slateFlagged" | "slateEditedAfterRound" | "rounds">): boolean {
+  if (!room.lineup.length || !room.rounds.length) return false;
+  const latest = room.rounds[room.rounds.length - 1];
+  if (!latest || latest.status === "running") return false;
+  if (room.slate.trim()) {
+    if (room.slateEditedAfterRound && room.slateEditedAfterRound === latest.roundId) return false;
+    if (typeof latest.slateAfter === "string" && room.slate !== latest.slateAfter) return false;
+  }
+  const seatIndex = Number.isInteger(room.finalizer) && room.lineup[room.finalizer]
+    ? room.finalizer
+    : room.lineup.length - 1;
+  const reply = latest.replies.find(r => r.seatIndex === seatIndex);
+  return Boolean(room.slateFlagged || !room.slate.trim() || !reply || reply.status !== "ok" || !latest.slateParseOk);
+}
+
+/** Filter rooms by case-insensitive whitespace-separated terms across title and Slate text. */
+export function filterRooms<T extends { title: string; slate?: string }>(rooms: readonly T[], query: string): T[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [...rooms];
+  return rooms.filter(room => {
+    const haystack = `${room.title}\n${room.slate ?? ""}`.toLowerCase();
+    return terms.every(term => haystack.includes(term));
+  });
 }
 
 export const transcriptFileName = (title: string) =>

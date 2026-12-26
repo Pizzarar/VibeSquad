@@ -649,7 +649,8 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
     if (existing) return working;
     const now = new Date().toISOString();
 
-    for (const ideaText of rawIdeas) {
+    for (let i = 0; i < rawIdeas.length; i++) {
+      const ideaText = rawIdeas[i];
       const sorted = sortIdeaCard(ideaText, working, teams);
       let finalLane = explicitLane || (sorted.matchedDomain ? sorted.laneId : defaultLane || sorted.laneId);
       let finalTeam = explicitLane
@@ -664,10 +665,11 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
         finalTeam = scopeTeam;
       }
 
+      const customTitle = typeof scope?.titleFor === "function" ? String(scope.titleFor(ideaText, i) ?? "").trim() : "";
       const card = {
         id: nextCardId(working),
         text: ideaText,
-        title: typeof scope?.exactTitle === "string" && scope.exactTitle ? scope.exactTitle : scope?.title ? buildConciseTitle(scope.title) : sorted.title,
+        title: customTitle || (typeof scope?.exactTitle === "string" && scope.exactTitle ? scope.exactTitle : scope?.title ? buildConciseTitle(scope.title) : sorted.title),
         teamId: finalTeam,
         laneId: finalLane,
         scope: typeof scope?.cardScope === "string" && INBOX_SCOPES.includes(scope.cardScope) ? scope.cardScope : sorted.scope,
