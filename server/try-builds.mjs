@@ -67,8 +67,20 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
   });
   const previews = new Map(listPreviews(project, { home }).map(preview => [preview.ref, preview]));
   // This computer's own main branch can be weeks behind the one finished work goes to, so the newest of them wins.
-  const base = (await rows(MAINLINES))[0];
+  // Only already-fetched refs are read here (never runs git fetch on page load).
+  const mainlines = await rows(MAINLINES);
+  const base = mainlines[0];
   const web = Boolean(base) && await opensInBrowser(project, repoRoot, base.ref);
+  const localMainlines = web ? await rows(["refs/heads/main", "refs/heads/master"]) : [];
+  const staleLocals = (await Promise.all(
+    localMainlines
+      .filter(item => item.ref !== base.ref && item.sha !== base.sha)
+      .map(async item => {
+        const count = Number(await git(repoRoot, ["rev-list", "--count", `${item.sha}..${base.ref}`]).catch(() => 0));
+        return count > 0 ? { ...item, behindBase: count } : null;
+      }),
+  )).filter(Boolean);
+  const staleByRef = new Map(staleLocals.map(item => [item.ref, item.behindBase]));
   const unfinished = web ? await rows([`--no-merged=${base.ref}`, "refs/heads"]) : [];
   const newest = new Map();
   // Several branches often hold the same work. Show the newest of them, and any already started.
@@ -80,11 +92,12 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
     return (!repeat || previews.has(item.ref)) && matches(item);
   }).slice(0, needle ? SEARCH_SHOWN : SHOWN);
   const landed = web && matches(base) ? [{ ...base, landed: true }] : [];
-  const seen = new Set([...open, ...landed].map(item => item.ref));
-  // An older copy of the main branch is worth a row only while it is running.
+  const staleRows = staleLocals.filter(matches);
+  const seen = new Set([...open, ...landed, ...staleRows].map(item => item.ref));
+  // An older copy of the main branch is worth a row when it is behind origin's newest or while it is running.
   const started = [...previews.keys()].filter(ref => !seen.has(ref) && (!isMainline(ref) || previews.get(ref).running));
   const older = (started.length ? await rows(started.flatMap(ref => [`refs/heads/${ref}`, `refs/remotes/${ref}`])) : []).filter(matches);
-  const items = [...landed, ...older, ...open];
+  const items = [...landed, ...staleRows, ...older, ...open];
   // Counted off the server's own thread: the page asks again every few seconds.
   const behindBy = new Map(await Promise.all(items.filter(item => previews.get(item.ref)?.running).map(async ({ ref, sha }) =>
     [ref, Number(await git(repoRoot, ["rev-list", "--count", `${previews.get(ref).pinnedSha}..${sha}`]).catch(() => 0))])));
@@ -93,10 +106,12 @@ export async function listTryOptions({ project, repoRoot, home, query = "" }) {
     const job = jobs.get(`${project}:${item.ref}`);
     const state = job?.state === "building" ? "building" : preview?.running ? "running" : job?.state ?? "ready";
     const behind = behindBy.get(item.ref);
+    const behindBase = item.behindBase ?? staleByRef.get(item.ref);
     return {
       ...item, state, ...(state === "failed" && { error: job.error }),
       ...(state === "building" && job?.startedAt && { startedAt: job.startedAt }),
       ...(preview?.running && { versionId: preview.versionId }),
+      ...(behindBase > 0 && { behindBase }),
       ...(behind > 0 && { behind, nextFixes: fixedCards(project, sha, repoRoot, { home }) }),
     };
   });

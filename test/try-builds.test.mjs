@@ -149,10 +149,11 @@ test("finished work comes from the newest main branch, and the same work is list
   git(repoRoot, "checkout", "-q", "-b", "open-work");
   commit("Merge pull request #7 from Org/open-work");
   git(repoRoot, "branch", "open-work-copy");
-  const titles = (await listTryOptions(scope)).map(({ ref, title, landed }) => [ref, title, landed]);
-  assert.deepEqual(titles[0], ["origin/master", "Second page", true]);
-  assert.equal(titles.length, 2, "two branches on one commit are one row");
-  assert.match(titles[1][1], /^Open work/);
+  const titles = (await listTryOptions(scope)).map(({ ref, title, landed, behindBase }) => [ref, title, landed, behindBase]);
+  assert.deepEqual(titles[0], ["origin/master", "Second page", true, undefined]);
+  assert.deepEqual(titles[1], ["master", "First page", undefined, 1], "stale local mainline is shown with behindBase count");
+  assert.equal(titles.length, 3, "origin/master, stale local master, and one deduplicated open-work row");
+  assert.match(titles[2][1], /^Open work/);
 
   await (await startTryBuild({ ...scope, root, build, ref: "origin/master", refresh: true })).done;
   assert.deepEqual((await listTryOptions(scope)).map(({ ref, state }) => [ref, state])[0], ["origin/master", "running"]);
@@ -485,4 +486,55 @@ setInterval(() => {}, 1000);
   const afterCancel = (await listTryOptions(scope)).find(item => item.ref === "slow-export");
   assert.equal(afterCancel.state, "ready", "GODOT_BUILD_CANCELLED leaves branch ready, not failed");
   assert.equal(afterCancel.error, undefined);
+});
+
+test("behind local main lists origin/main first with behindBase count using existing refs only", async t => {
+  mkdirSync(tmp, { recursive: true });
+  const base = mkdtempSync(join(tmp, "tb-behind-main-"));
+  const repoRoot = join(base, "repo");
+  const home = join(base, "home");
+  const project = "behind-main-demo";
+  for (const dir of [repoRoot, home]) mkdirSync(dir, { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const commitAt = (message, iso) => execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message],
+    { cwd: repoRoot, env: { ...process.env, GIT_COMMITTER_DATE: iso, GIT_AUTHOR_DATE: iso } },
+  );
+
+  git(repoRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(repoRoot, "vite.config.js"), "export default {};\n");
+  git(repoRoot, "add", "vite.config.js");
+  commitAt("feat: old local base", "2026-12-01T12:00:00Z");
+  const localMainSha = git(repoRoot, "rev-parse", "main");
+
+  // Advance origin/main by 3 commits while leaving local main pointing at the old commit.
+  commitAt("feat: upstream one", "2026-12-10T12:00:00Z");
+  commitAt("feat: upstream two", "2026-12-15T12:00:00Z");
+  commitAt("feat: upstream newest", "2026-12-25T07:00:00Z");
+  git(repoRoot, "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(repoRoot, "update-ref", "refs/heads/main", localMainSha);
+
+  // Add a broken remote URL to prove listTryOptions never runs git fetch.
+  git(repoRoot, "remote", "add", "origin", "file:///nonexistent-remote-must-not-fetch");
+
+  const options = await listTryOptions({ project, repoRoot, home });
+  assert.equal(options.length, 2, "origin/main newest + stale local main");
+  assert.equal(options[0].ref, "origin/main");
+  assert.equal(options[0].landed, true);
+  assert.equal(options[0].behindBase, undefined);
+  assert.equal(options[0].updatedAt, "2026-12-25T07:00:00Z");
+
+  assert.equal(options[1].ref, "main");
+  assert.equal(options[1].landed, undefined);
+  assert.equal(options[1].behindBase, 3);
+  assert.equal(options[1].updatedAt, "2026-12-01T12:00:00Z");
+
+  // When local main catches up to origin/main, only one landed row is returned.
+  git(repoRoot, "update-ref", "refs/heads/main", "refs/remotes/origin/main");
+  const caughtUp = await listTryOptions({ project, repoRoot, home });
+  assert.equal(caughtUp.length, 1, "no duplicate row once local main matches origin/main");
+  assert.equal(caughtUp[0].landed, true);
+  assert.equal(caughtUp[0].behindBase, undefined);
 });

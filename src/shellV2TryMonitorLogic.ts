@@ -9,7 +9,7 @@ export type TryPlace = { place: string; scroll: [number, number] };
 /** Something the owner could try: a line of work, started or not. */
 export type TryOption = {
   ref: string; title: string; updatedAt: string; landed?: boolean; state: "ready" | "building" | "running" | "failed";
-  error?: string; versionId?: string; behind?: number; nextFixes?: string[]; startedAt?: string;
+  error?: string; versionId?: string; behind?: number; behindBase?: number; nextFixes?: string[]; startedAt?: string;
 };
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
 

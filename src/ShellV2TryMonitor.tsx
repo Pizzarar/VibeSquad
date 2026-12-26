@@ -350,17 +350,22 @@ function TryPicker({ options, currentId, starting, stopping, error, search, onSe
         const busy = option.state === "building" || starting === option.ref;
         const open = option.state === "running";
         const isStopping = stopping === option.ref;
-        const label = option.landed ? "everything finished so far" : option.title;
+        const age = agoText(option.updatedAt);
+        const isStaleLocal = (option.behindBase ?? 0) > 0;
+        const label = option.landed ? "newest version" : isStaleLocal ? `local ${option.ref}` : option.title;
         return <li key={option.ref}>
           <div>
             <b>
-              {option.landed ? "Everything finished so far" : option.title}
+              {option.landed ? (age ? `Newest version, ${age}` : "Newest version") : isStaleLocal ? `Local ${option.ref}` : option.title}
               {open && <span className="try-mock-pill" data-state="running">Ready to play</span>}
               {busy && <span className="try-mock-pill" data-state="building">Building</span>}
               {option.state === "failed" && <span className="try-mock-pill" data-state="failed">Failed</span>}
             </b>
-            <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></> : option.state === "failed" ? `${option.ref} · ${option.error}`
-              : `${option.landed ? `Newest: ${option.title}, ` : ""}${option.ref} · ${agoText(option.updatedAt)}`}</span>
+            <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></>
+              : option.state === "failed" ? `${option.ref} · ${option.error}`
+              : isStaleLocal ? `${age ? `${age} · ` : ""}${option.behindBase} ${option.behindBase === 1 ? "commit" : "commits"} behind · ${option.ref}`
+              : option.landed ? `${option.title} · ${option.ref}`
+              : `${option.ref} · ${age}`}</span>
           </div>
           {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}
             onClick={() => onStop(option)}>{isStopping ? "Stopping…" : "Stop"}</button>}
@@ -419,8 +424,8 @@ function StageMark({ n, label, mark, size, bucket, ghost, shift }: {
   </div>;
 }
 
-function SessionStrip({ session, marks, draft, onShow }: {
-  session: Session; marks: TryMark[]; draft: { n: number; at: number } | null; onShow: (cardId: string) => void;
+function SessionStrip({ session, marks, draft, badge, trailing, onShow }: {
+  session: Session; marks: TryMark[]; draft: { n: number; at: number } | null; badge?: ReactNode; trailing?: ReactNode; onShow: (cardId: string) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -436,7 +441,9 @@ function SessionStrip({ session, marks, draft, onShow }: {
   return <section className="try-mock-session" aria-label="This session">
     <div className="try-mock-session-head">
       <b>This session</b>
+      {badge}
       <span>{session.startedAt ? `${formatPlayed(played)} since it loaded` : "Loading the build…"}</span>
+      {trailing && <div className="try-mock-session-actions">{trailing}</div>}
     </div>
     <div className="try-mock-track">
       <span className="try-mock-track-fill" style={{ width: left(played) }} />
@@ -617,6 +624,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const [confirmReset, setConfirmReset] = useState(false);
   const [resettingSave, setResettingSave] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [marksExpanded, setMarksExpanded] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
   const compareFrame = useRef<HTMLIFrameElement>(null);
   const getMainWindow = useCallback(() => frame.current?.contentWindow, []);
@@ -898,6 +906,22 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     return { box: { left: x, top: y, width }, line };
   })();
 
+  const hasMarks = (marks?.length ?? 0) > 0 || drafting;
+  const asideCollapsed = !hasMarks && !marksError && !marksExpanded;
+  const statusBadge = !compare && !capturing ? (
+    <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
+      {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? !shown.mark ? `Mark ${shown.n} has no spot` : shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
+    </span>
+  ) : null;
+  const verdictActions = (
+    <div className="try-mock-verdict">
+      {keptRefs.includes(buildKeepRef(build.versionId)) ? <b data-status="Kept">You kept this build</b>
+        : <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(buildKeepRef(build.versionId), "Build kept.")}>Keep it</button>}
+      {previous && <button type="button" className="mock-b2" aria-pressed={compare} disabled={locked}
+        onClick={() => { setTool("play"); setShownCard(null); setCompare(value => !value); }}>{compare ? "Stop comparing" : "Compare with last"}</button>}
+    </div>
+  );
+
   return <div className="try-mock" ref={page} data-testid="shell-v2-try-monitor">
     <StationSubbar ownActions>
       <select className="try-mock-build" aria-label="Build" value={build.versionId} disabled={locked} title={lockTitle}
@@ -1007,18 +1031,33 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               {previousTarget.href && <TrySandboxedFrame frameRef={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} />}
               <span className="try-mock-side">Last build</span>
             </div>}
-            {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
-              {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? !shown.mark ? `Mark ${shown.n} has no spot` : shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
-            </span>}
           </div>
         </div>
       </div>
       {feedback && <p className="try-mock-feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
-      <SessionStrip session={session} marks={sessionMarks} draft={draft && { n: nextNumber, at: draft.at }} onShow={cardId => { const item = marks?.find(other => other.cardId === cardId); if (item && !locked) showMark(item); }} />
+      <SessionStrip
+        session={session}
+        marks={sessionMarks}
+        draft={draft && { n: nextNumber, at: draft.at }}
+        badge={statusBadge}
+        trailing={asideCollapsed ? verdictActions : undefined}
+        onShow={cardId => { const item = marks?.find(other => other.cardId === cardId); if (item && !locked) showMark(item); }}
+      />
     </div>
-    <aside className="try-mock-aside" aria-label="Marks and build">
-      <div className="try-mock-marks">
-        <div className="try-mock-head"><h3 className="mock-px">Marks</h3><div className="mock-rule" aria-hidden="true" /></div>
+    <aside className="try-mock-aside" data-collapsed={asideCollapsed || undefined} aria-label="Marks and build">
+      {asideCollapsed ? (
+        <button type="button" className="try-mock-aside-toggle" aria-expanded={false} title="Show marks panel"
+          onClick={() => setMarksExpanded(true)}>Marks</button>
+      ) : <>
+        <div className="try-mock-marks">
+          <div className="try-mock-head">
+            <h3 className="mock-px">Marks</h3>
+            <div className="mock-rule" aria-hidden="true" />
+            {!hasMarks && !marksError && (
+              <button type="button" className="mock-t try-mock-aside-hide" aria-expanded={true} title="Fold marks panel"
+                onClick={() => setMarksExpanded(false)}>Hide</button>
+            )}
+          </div>
         {marksError && <p className="try-mock-quiet" role="alert">Could not load marks. {marks ? "Showing the last ones." : "Trying again shortly."}</p>}
         {!marks && !marksError && <p className="try-mock-quiet" role="status">Loading marks…</p>}
         {marks?.length === 0 && !drafting && <p className="try-mock-quiet">No marks yet. Pick a tool and draw on the build.</p>}
@@ -1068,10 +1107,6 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
           <div><p>{draft.text && `“${draft.text}” `}<span>{formatPlayed(draft.at)}</span></p><b data-status="draft">Writing it now</b></div>
         </article>}
       </div>
-      <div className="try-mock-tune">
-        <div className="try-mock-head"><h3 className="mock-px">Tune</h3><div className="mock-rule" aria-hidden="true" /></div>
-        <label>Live tuning <span className="try-mock-soon">Coming soon</span><input type="range" disabled /></label>
-      </div>
       {error && <p className="try-mock-quiet" role="alert">Could not check for new builds. <button type="button" className="mock-t" onClick={refresh}>Retry</button></p>}
       {startError && !picking && <p className="try-mock-quiet" role="alert">{startError}</p>}
       {option?.state === "failed" && <p className="try-mock-quiet" role="alert">The newer build failed. {option.error} <button type="button" className="mock-t" onClick={() => void onStart(option)}>Try again</button></p>}
@@ -1081,12 +1116,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         <summary>{landed.length} {landed.length === 1 ? "change" : "changes"} since the last build ▾</summary>
         <ul>{landed.map((text, i) => <li key={i}>{text}</li>)}</ul>
       </details>}
-      <div className="try-mock-verdict">
-        {keptRefs.includes(buildKeepRef(build.versionId)) ? <b data-status="Kept">You kept this build</b>
-          : <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(buildKeepRef(build.versionId), "Build kept.")}>Keep it</button>}
-        {previous && <button type="button" className="mock-b2" aria-pressed={compare} disabled={locked}
-          onClick={() => { setTool("play"); setShownCard(null); setCompare(value => !value); }}>{compare ? "Stop comparing" : "Compare with last"}</button>}
-      </div>
+      {verdictActions}
+      </>}
     </aside>
   </div>;
 }
