@@ -453,3 +453,73 @@ test("idea-3134: old daemon Disk low / Scratch budget needs-you entries never op
   const items = dec.openDecisions({ squads: [{ id: "alpha", entries }], teams: TEAMS, now: NOW });
   assert.deepEqual(items.map((i) => i.ask), ["Merge it?"]);
 });
+
+test("idea-3055: refused restart-request needs-you closes only after a later successful restart-done", () => {
+  const refused = (hoursAgo, id = "rr-1") => ({
+    ts: iso(hoursAgo),
+    agent: "you",
+    lane: "hub",
+    type: "needs-you",
+    text: `restart-request ${id} refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.`,
+    refs: [],
+  });
+  const doneMetric = (hoursAgo, text, who = "you") => ({
+    ts: iso(hoursAgo),
+    agent: who,
+    lane: "hub",
+    type: "metric",
+    text,
+    refs: [],
+  });
+  const otherAsk = ny("rn-lead", "ui", 5, "Should we rename the tab?");
+  const buttonCard = {
+    ts: iso(5),
+    agent: "you",
+    lane: "hub",
+    type: "needs-you",
+    text: "restart-request rr-btn refused before restart (old runtime kept): confirm?",
+    cardType: "owner-confirm",
+    refs: [],
+  };
+
+  // No later restart -> stays open
+  assert.equal(
+    dec.openDecisions({ squads: [{ id: "alpha", entries: [refused(5), otherAsk] }], teams: TEAMS, now: NOW }).length,
+    2,
+  );
+  // Later FAILED restart-done -> stays open
+  assert.equal(
+    dec.openDecisions({
+      squads: [{ id: "alpha", entries: [refused(5), doneMetric(2, "restart-feedback: restart-done FAILED (build-stamp mismatch)")] }],
+      teams: TEAMS,
+      now: NOW,
+    }).length,
+    1,
+  );
+  // Later spoofed agent-written restart-done -> stays open
+  assert.equal(
+    dec.openDecisions({
+      squads: [{ id: "alpha", entries: [refused(5), doneMetric(2, "restart-feedback: restart-done abc1234 (restart-request rr-2)", "rn-spoof")] }],
+      teams: TEAMS,
+      now: NOW,
+    }).length,
+    1,
+  );
+  // Later valid restart-done closes ONLY the older refused-restart card, not other asks, button-only cards, or newer refusals
+  const after = dec.openDecisions({
+    squads: [
+      { id: "alpha", entries: [refused(5, "rr-old"), otherAsk, buttonCard, refused(1, "rr-new")] },
+      { id: "beta", entries: [doneMetric(2, "restart-feedback: restart-done abc1234 (restart-request rr-2) [woken 1, skipped 0]")] },
+    ],
+    teams: TEAMS,
+    now: NOW,
+  });
+  assert.deepEqual(
+    after.map((i) => i.ask),
+    [
+      "Should we rename the tab?",
+      "restart-request rr-btn refused before restart (old runtime kept): confirm?",
+      "restart-request rr-new refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.",
+    ],
+  );
+});
