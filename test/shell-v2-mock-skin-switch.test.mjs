@@ -2,15 +2,17 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 import { applySkin, onSkinStorage, readSkin, readSkinChoice, SKIN_EVENT, SKIN_KEY, SKIN_OFF_VALUE, SKIN_VALUE, writeSkin } from "../src/skin.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const SCRATCH = "/home/brimblebean/.vibesquad/scratch/VibeSquad/mock-b0";
+const SCRATCH = process.env.VS_TEST_MOCK_B0_SHOTS || path.join(os.tmpdir(), "mock-b0");
 
 function makeMemoryStorage() {
   const map = new Map();
@@ -339,16 +341,19 @@ test("B0 mock skin browser verification: fonts, off state, contrast >= 4.5:1, an
     await page.screenshot({ path: path.join(SCRATCH, "b0-plain-1920x1040.png") });
 
     // 4. Side-by-side composite: top half crop of p02-1920.png + bottom half crop of b0-dark-1920x1040.png
-    const mockShot = PNG.sync.read(fs.readFileSync("/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/pdfpages/p02-1920.png"));
-    const b0Shot = PNG.sync.read(fs.readFileSync(path.join(SCRATCH, "b0-dark-1920x1040.png")));
-    const comp = new PNG({ width: 1920, height: 1040 });
-    for (let y = 0; y < 520; y++) {
-      mockShot.data.copy(comp.data, y * 1920 * 4, y * 1920 * 4, (y + 1) * 1920 * 4);
+    const mockShotPath = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "pdfpages", "p02-1920.png");
+    if (fs.existsSync(mockShotPath)) {
+      const mockShot = PNG.sync.read(fs.readFileSync(mockShotPath));
+      const b0Shot = PNG.sync.read(fs.readFileSync(path.join(SCRATCH, "b0-dark-1920x1040.png")));
+      const comp = new PNG({ width: 1920, height: 1040 });
+      for (let y = 0; y < 520; y++) {
+        mockShot.data.copy(comp.data, y * 1920 * 4, y * 1920 * 4, (y + 1) * 1920 * 4);
+      }
+      for (let y = 0; y < 520; y++) {
+        b0Shot.data.copy(comp.data, (y + 520) * 1920 * 4, y * 1920 * 4, (y + 1) * 1920 * 4);
+      }
+      fs.writeFileSync(path.join(SCRATCH, "b0-compare-dark.png"), PNG.sync.write(comp));
     }
-    for (let y = 0; y < 520; y++) {
-      b0Shot.data.copy(comp.data, (y + 520) * 1920 * 4, y * 1920 * 4, (y + 1) * 1920 * 4);
-    }
-    fs.writeFileSync(path.join(SCRATCH, "b0-compare-dark.png"), PNG.sync.write(comp));
 
     console.log("CONTRAST_DARK", JSON.stringify(darkContrast));
     console.log("CONTRAST_LIGHT", JSON.stringify(lightContrast));

@@ -1,12 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-const SHOT_DIR = "/home/brimblebean/.vibesquad/scratch/VibeSquad/hub-newlook-chat";
+const SHOT_DIR = process.env.VS_TEST_CHAT_GAP_SHOTS || path.join(os.tmpdir(), "hub-newlook-chat");
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();

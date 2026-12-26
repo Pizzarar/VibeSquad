@@ -5,13 +5,14 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const SHOTS_DIR = process.env.DECIDE_SHOTS || path.join(process.env.HOME || "", ".cache/vs-test-tmp/hub-mock-decide/shots");
-const MOCK_REF = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/01-decide.png";
+const MOCK_REF = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "01-decide.png");
 
 // Real 16x10 PNG preview image generated purely for the mocked attachment fixture (test data only, never shipped in app).
 function makePreviewDataUrl() {
