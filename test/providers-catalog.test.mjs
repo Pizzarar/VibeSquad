@@ -3225,6 +3225,38 @@ test('usa-24: filtered view never archives partial data to the ledger', () => {
   assert.ok(readUsageLedger(home).some((r) => r.kind === 'unit'));
 });
 
+test('idea-3711: autonomy.bySquad maps backfilled lane merges and canonicalizes squad casing', () => {
+  const { home, laneCodes } = setupAutonomyHome();
+  const atMs = (s) => T0 + s * 1000;
+  // Add a VibeSquad log directory with different casing ("VibeSquad" vs teams.json "vibesquad").
+  const teamsLogDir = path.join(home, 'teams', 'VibeSquad');
+  fs.mkdirSync(teamsLogDir, { recursive: true });
+  fs.writeFileSync(path.join(teamsLogDir, 'log.jsonl'), JSON.stringify({ t: atMs(120), lane: 'usage', type: 'decision', text: 'xsquad input: check' }) + '\n');
+
+  // Replace git so the vibesquad merge has NO (@usa) tag in its subject — only a `unit-usa-*` prefix
+  // (backfilled by backfillLane into merged.perLane, previously missed by autonomyMerged).
+  const noTagGit = (args) => {
+    if (args[0] === 'rev-parse') return 'm3\n';
+    if (args[0] === 'log') return [
+      L('m3', 'm2 b3', sec(atMs(300)), "Merge branch 'unit-usa-3'"),
+      L('b3', 'm2', sec(atMs(290)), 'feat: u3'),
+      L('m2', 'm1 b2', sec(atMs(200)), "Merge branch 'unit-e2' (@gam)"),
+      L('b2', 'm1', sec(atMs(190)), 'feat: e2 (@gam)'),
+      L('m1', 'a1 b1', sec(atMs(100)), "Merge branch 'unit-e1' (@gam)"),
+      L('b1', 'a1', sec(atMs(90)), 'feat: e1 (@gam) review r1'),
+      L('a1', 'root', sec(T0), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+
+  const u = getUsage({ home, git: noTagGit, laneCodes });
+  assert.equal(u.merged.perLane.find((l) => l.lane === 'usage')?.mergedUnits, 1, 'perLane counts backfilled merge');
+  assert.deepEqual(u.autonomy.bySquad.map((r) => r.squad), ['efi', 'vibesquad'], 'no split VibeSquad/vibesquad rows');
+  const vsRow = u.autonomy.bySquad.find((r) => r.squad === 'vibesquad');
+  assert.equal(vsRow.mergedUnits, 1, 'autonomy.bySquad credits backfilled usage merge to vibesquad');
+});
+
 test('usa-24: review prompt carries the Autonomy by squad block', () => {
   const { home, git, laneCodes } = setupAutonomyHome();
   const prompt = buildUsageReviewPrompt(getUsage({ home, git, laneCodes }), { home });

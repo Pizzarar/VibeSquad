@@ -1568,7 +1568,7 @@ function readSquadReposUncached(home) {
  * idea-518: `spawn: false` (the request path, getUsageAsync) never runs git here: it serves what warmPooledMergedUnits()
  * cached (stale-while-revalidate), so a TTL that lapsed during a slow warm no longer falls back to execFileSync (~9 s
  * per hit on the owner's loop). Only the synchronous getUsage() contract (tests, no server caller) keeps spawning. */
-function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = {}) {
+function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, laneTeams = null } = {}) {
   const out = [];
   const excluded = new Map();
   const gitSource = [];
@@ -1589,7 +1589,9 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = 
     if (src) gitSource.push({ repo: r.name, ...src });
     for (const u of hc?.units ?? []) {
       const lane = laneOf(u, r.teams);
-      out.push({ ...u, lane, repo: r.name, squad: (lane && r.laneTeam.get(lane)) || r.teams[0] || null, scopeTeams: r.teams });
+      const fallbackTeam = lane ? laneTeams?.get(lane) : null;
+      const laneTeam = lane ? (r.laneTeam.get(lane) || (fallbackTeam && (!r.teams.length || r.teams.includes(fallbackTeam)) ? fallbackTeam : null)) : null;
+      out.push({ ...u, lane, repo: r.name, squad: laneTeam || r.teams[0] || null, scopeTeams: r.teams });
     }
     for (const [sha, why] of hc?.units?.excluded ?? []) excluded.set(sha, why);
   }
@@ -5864,11 +5866,13 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const mergedSrc = git ? readMergedUnits(git) : null;
   const cachedMerged = git ? mergedCache.get(git) : null;
   const routeChangedAt = git ? readRouteChangedAt(git, { head: cachedMerged?.units === mergedSrc ? cachedMerged?.head : undefined }) : readRouteChangedAtForRepo(now, { spawn: !noSyncGit });
-  const mergedRawAll = mergedSrc ? mergedSrc.map((u) => { const lane = laneOf(u); return { ...u, lane, repo: null, squad: (lane && laneTeams.get(lane)) || null }; }) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit });
+  const mergedRawAll = mergedSrc ? mergedSrc.map((u) => { const lane = laneOf(u); return { ...u, lane, repo: null, squad: (lane && laneTeams.get(lane)) || null }; }) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit, laneTeams });
   const gitSource = mergedSrc ? (mergedSrc.source ? [{ repo: null, ...mergedSrc.source }] : []) : (mergedRawAll.gitSource ?? []);
   const mergedExcluded = (mergedSrc ?? mergedRawAll).excluded ?? new Map(); // usa-54: sha -> reason, for the ledger re-fold
-  const unitSquad = (u) => u.squad ?? laneTeams.get(u.lane) ?? null;
-  const mergedRaw = squad ? mergedRawAll.filter((u) => unitSquad(u) === squad) : mergedRawAll;
+  const squadCanon = new Map(readLaneTeamIds(home).map((id) => [id.toLowerCase(), id]));
+  const canonSquad = (s) => (s ? (squadCanon.get(String(s).toLowerCase()) ?? s) : null);
+  const unitSquad = (u) => canonSquad(u.squad ?? laneTeams.get(u.lane) ?? null);
+  const mergedRaw = squad ? mergedRawAll.filter((u) => unitSquad(u) === canonSquad(squad)) : mergedRawAll;
   const laneCost = new Map(lanes.map((l) => [l.lane, l.costUsd]));
 
   // ---- v2: per-agent summaries, implementer attribution, unit cycles, fix-after-merge (usa-5)
@@ -5986,9 +5990,13 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     const stageFields = buildUnitStageFields({ sha: u.sha, mergedAtMs, squad: u.squad ?? null, lane: u.lane ?? null, implementer: implementer ? { createdAt: implementer.createdAt, lastTs: implementer.workLastTs ?? implementer.lastTs, ended: implementer.ended } : null, verdicts, tip: tipInfo.tip, tipPass: tipInfo.tipPass, reviewerFamilies, reviewerIds: new Set(unitRevRuns.keys()), logIndex: stageSources.logIndex, restarts: stageSources.restarts });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
+    const backfilledSquad = unitLane ? laneTeams.get(unitLane) ?? null : null;
+    const unitSq = (!u.lane && backfilledSquad && (!u.scopeTeams?.length || u.scopeTeams.includes(backfilledSquad)))
+      ? backfilledSquad
+      : (unitRest.squad ?? backfilledSquad);
     return {
       ...unitRest, mergedAtMs,
-      lane: unitLane, laneSource,
+      lane: unitLane, laneSource, squad: unitSq,
       reviewRounds: outRounds,
       reviewVerdicts: verdicts.length,
       firstReviewVerdict: outFirst,
@@ -6341,14 +6349,26 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
 
   // ---- usa-24: Squad filter + autonomy scorecard (bySquad always compares every Squad, unfiltered)
-  const entries = yield* autonomyEntriesSteps(home, laneTeams);
+  const rawEntries = yield* autonomyEntriesSteps(home, laneTeams);
+  const entries = rawEntries.map((e) => ({ ...e, squad: canonSquad(e.squad) }));
   yield;
-  const squads = [...new Set([...laneTeams.values(), ...entries.map((e) => e.squad), ...allAgentSquads.map((a) => a.squad), ...mergedRawAll.map(unitSquad)].filter(Boolean))].sort();
+  const backfilledLaneBySha = new Map();
+  for (const u of merged) if (u.sha && u.lane) backfilledLaneBySha.set(u.sha, { lane: u.lane, squad: u.squad ?? null });
+  const autonomyMerged = yield* mapSteps(mergedRawAll, (u) => {
+    const bf = backfilledLaneBySha.get(u.sha) ?? (u.lane ? null : backfillLane(u, null));
+    const lane = u.lane ?? bf?.lane ?? null;
+    const laneTeam = lane ? laneTeams.get(lane) ?? null : null;
+    const rawSq = (!u.lane && laneTeam && (!u.scopeTeams?.length || u.scopeTeams.includes(laneTeam)))
+      ? laneTeam
+      : (u.squad ?? laneTeam ?? bf?.squad ?? ledgerLaneBySha.get(u.sha)?.squad ?? null);
+    const sq = canonSquad(rawSq);
+    return { squad: sq, lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) };
+  });
+  const autonomyAgents = yield* mapSteps(allAgentSquads, ({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: canonSquad(sq), turns: a.turns, costUsd: a.costUsd }; });
   yield;
-  const autonomyMerged = yield* mapSteps(mergedRawAll, (u) => ({ squad: unitSquad(u), lane: u.lane, mergedAtMs: tsMs(u.mergedAt), ...(({ reviewRounds, reviewSource, firstReviewVerdict }) => ({ reviewRounds, reviewSource, firstReviewVerdict }))(reviewOutcomeOf(u)) }));
-  const autonomyAgents = yield* mapSteps(allAgentSquads, ({ st, squad: sq }) => { const a = agentV2(st, ""); return { squad: sq, turns: a.turns, costUsd: a.costUsd }; });
+  const squads = [...new Set([...laneTeams.values(), ...entries.map((e) => e.squad), ...autonomyAgents.map((a) => a.squad), ...autonomyMerged.map((u) => u.squad)].filter(Boolean))].sort();
   yield;
-  const autonomy = yield* buildAutonomySteps({ entries, squads, squad, merged: autonomyMerged, agents: autonomyAgents });
+  const autonomy = yield* buildAutonomySteps({ entries, squads, squad: canonSquad(squad), merged: autonomyMerged, agents: autonomyAgents });
   yield;
   const { spawnStorms, spawnFanOut } = computeSpawnStorms(agents);
   yield;
