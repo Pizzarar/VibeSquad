@@ -4,7 +4,7 @@
 // with git's reason so the dialog can say why.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
@@ -12,6 +12,7 @@ import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
+import { gitCommonDirOf } from "./stale-runtime.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
@@ -718,6 +719,50 @@ export function detachDependencyLinks(wtPath, { unlinkLink = unlinkLinkOnly, lst
     detached.push(name);
   }
   return detached;
+}
+
+function normWorktreePath(p) {
+  let out = resolve(String(p));
+  try {
+    out = realpathSync(out);
+  } catch {
+    try { out = join(realpathSync(dirname(out)), basename(out)); } catch {}
+  }
+  out = out.replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+/**
+ * Remove ONLY the single git worktree metadata entry under `<commonDir>/worktrees/<id>` whose `gitdir`
+ * points to `wtPath/.git` (and is not locked, and whose working tree `wtPath` no longer exists).
+ * Avoids repo-wide `git worktree prune`, which destroys metadata for other lanes' moved or mid-repair worktrees.
+ */
+export function pruneWorktreeEntry(repoRoot, wtPath) {
+  if (!repoRoot || !wtPath) return false;
+  if (existsSync(wtPath)) return false;
+  const commonDir = gitCommonDirOf(repoRoot);
+  if (!commonDir) return false;
+  const worktreesDir = join(commonDir, "worktrees");
+  let entries;
+  try { entries = readdirSync(worktreesDir, { withFileTypes: true }); } catch { return false; }
+  const target = normWorktreePath(wtPath);
+  let removed = false;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const entryDir = join(worktreesDir, e.name);
+    if (existsSync(join(entryDir, "locked"))) continue;
+    let gitdirRaw;
+    try { gitdirRaw = readFileSync(join(entryDir, "gitdir"), "utf8").trim(); } catch { continue; }
+    if (!gitdirRaw) continue;
+    const registeredWt = dirname(resolve(entryDir, gitdirRaw));
+    if (normWorktreePath(registeredWt) !== target) continue;
+    if (existsSync(registeredWt) || existsSync(wtPath)) continue;
+    try {
+      rmSync(entryDir, { recursive: true, force: true });
+      removed = true;
+    } catch {}
+  }
+  return removed;
 }
 
 /**
@@ -2175,7 +2220,11 @@ export function sweepMergedWorktrees(
     }
   });
 
-  if (apply && removedAny && prune) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
+  if (apply && removedAny && prune) {
+    for (const r of results) {
+      if (r.action === "removed") pruneWorktreeEntry(repoRoot, r.path);
+    }
+  }
   return { repoRoot: repoRootAbs, apply, defaultBranch: def.name, refs: def.refs, results };
 }
 
@@ -2840,7 +2889,7 @@ export function archiveWorktree(
   if (why2) return rollback(why2);
   const res = removeSweptWorktree(repoRoot, base, { git, buildOutput: sc.buildDirs ?? [], force: true });
   if (res.reason?.startsWith("live-cwd")) return rollback(res.reason);
-  if (res.removed) tryGit(git, ["worktree", "prune"], repoRoot);
+  if (res.removed) pruneWorktreeEntry(repoRoot, base);
   return { archived: true, ref, commit, removed: res.removed, ...(res.removed ? {} : { removeReason: res.reason }) };
 }
 

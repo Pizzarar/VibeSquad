@@ -32,6 +32,7 @@ import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
 import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
 import { killTree } from "./proc-tree.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
+import { pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 export const DEPLOY_PHASES = Object.freeze(["queued", "preparing", "building", "installing", "launching", "done", "failed", "cancelled"]);
 export const TERMINAL_PHASES = Object.freeze(new Set(["done", "failed", "cancelled"]));
@@ -347,7 +348,7 @@ function cleanupScratch(repoRoot, scratchPath, scratchRoot) {
     try { rmSync(scratchPath, { recursive: true, force: true }); } catch {}
   }
   if (repoRoot) {
-    try { git(repoRoot, "worktree", "prune"); } catch {}
+    pruneWorktreeEntry(repoRoot, scratchPath);
   }
 }
 
