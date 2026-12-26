@@ -1162,15 +1162,42 @@ export function cheapModelCapKey(value) {
 
 export const isCheapModelCap = value => Boolean(cheapModelCapKey(value));
 
+/**
+ * idea-3161: canonical model-scoped cap key for any registered model id (cheap Gemini/Helium models or any other
+ * model row like `claude-opus-5-6`, `gpt-6.3-astra`), leaving provider/pool/family aliases as whole-family caps.
+ */
+export function modelCapKey(value) {
+  const cheap = cheapModelCapKey(value);
+  if (cheap) return cheap;
+  const id = String(value ?? "").trim().toLowerCase();
+  if (!id || providerModeKey(id)) return "";
+  const exact = rowsById.get(id);
+  if (exact) return exact.id.toLowerCase();
+  const stripped = id.replace(/\[[a-z]+\]$/, "").replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  if (stripped !== id && rowsById.has(stripped)) return id;
+  return "";
+}
+
+export const isModelCap = value => Boolean(modelCapKey(value));
+
 /** Whether a model cap blocks a candidate model id. All Helium efforts share one cap bucket
- *  because agy /usage only reports pool-level quotas (no per-effort evidence). */
+ *  because agy /usage only reports pool-level quotas (no per-effort evidence). Other model caps
+ *  block only that exact model (and its effort variants when the base id is capped). */
 export function capBlocksModel(cap, model) {
-  const c = cheapModelCapKey(cap);
-  const m = cheapModelCapKey(model);
-  if (!c || !m) return false;
+  const cCheap = cheapModelCapKey(cap);
+  const mCheap = cheapModelCapKey(model);
+  if (cCheap && mCheap) {
+    if (cCheap === mCheap) return true;
+    const strip = id => id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+    return Boolean(geminiCheapBase) && strip(cCheap) === geminiCheapBase && strip(mCheap) === geminiCheapBase;
+  }
+  const c = modelCapKey(cap);
+  if (!c) return false;
+  const m = modelCapKey(model);
+  if (!m) return false;
   if (c === m) return true;
-  const strip = id => id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
-  return Boolean(geminiCheapBase) && strip(c) === geminiCheapBase && strip(m) === geminiCheapBase;
+  const strip = id => id.replace(/\[[a-z]+\]$/, "").replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  return strip(c) === strip(m) && (c === strip(c) || m === strip(m));
 }
 
 /** Exact switches only. Model prefixes must never turn a typo into a provider-wide switch. */

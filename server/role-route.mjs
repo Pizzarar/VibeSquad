@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isCheapModelCap, isModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -172,7 +172,7 @@ export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, a
 function cappedSet(list) {
   const out = new Set();
   for (const c of list) {
-    if (isCheapModelCap(c)) continue;
+    if (isModelCap(c)) continue;
     const fam = routeProviderFamily(c);
     if (fam) out.add(fam);
   }

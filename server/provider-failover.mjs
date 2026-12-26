@@ -10,7 +10,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, capBlocksModel } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, modelRowByKey, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest, catalogFallbacks, cheapModelCapKey, isCheapModelCap, modelCapKey, isModelCap, capBlocksModel } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -528,7 +528,7 @@ function quotaPoolOf(id) {
 }
 
 function matchesProvider(entry, targetFamily) {
-  if (!entry || typeof entry !== "object" || !targetFamily || isCheapModelCapUsage(entry)) return false;
+  if (!entry || typeof entry !== "object" || !targetFamily || isModelCapUsage(entry)) return false;
   // A metered xAI report can also be labelled "Grok". Only trust the account key.
   if (targetFamily === GROK_SUB_POOL) return quotaPoolOf(entry.id ?? entry.provider ?? entry.sourceId) === targetFamily;
   const kin = capKin(targetFamily); // shared by every usageProviders caller (agent-duties, spawn-route, brainstorm)
@@ -659,11 +659,15 @@ function isFamilyCapped(caps, targetFamily) {
 }
 
 export function normalizedCapKey(value) {
-  return cheapModelCapKey(value) || normalizeProviderFamily(value);
+  return modelCapKey(value) || normalizeProviderFamily(value);
 }
 
 export function isCheapModelCapUsage(entry) {
   return isCheapModelCap(entry?.id) && usageEntryStatus(entry) === "exhausted";
+}
+
+export function isModelCapUsage(entry) {
+  return isModelCap(entry?.id) && usageEntryStatus(entry) === "exhausted";
 }
 
 function isFamilyCappedExact(caps, targetFamily) {
@@ -1109,8 +1113,13 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const stakesLadder = stakesTier(opts.stakes) ? loadStakesLadder() : null;
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const review = legacyProfileRoleKey === "review" || legacyProfileRoleKey === "ux-review";
+  const modelCaps = [
+    ...extractUsageList(usageProviders).filter(isModelCapUsage).map(entry => entry.id),
+    ...Object.keys(readCappedProviders(checkOpts)).filter(isModelCap),
+  ];
+  const modelCapped = (model) => Boolean(model && modelCaps.some(cap => capBlocksModel(cap, model)));
   const stakesRouteFor = p => stakesLadder
-    ? resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes })
+    ? resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes, caps: modelCaps })
     : null;
   const targetModel = p => migrateProviderModelId(p.provider, stakesRouteFor(p)?.model || p.model);
   // idea-3109 r6 M1: a caller's explicit model pin on the requested profile's own provider is governed by explicit
@@ -1125,19 +1134,22 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     if (sr?.apply && sr.model && model !== p.model) return isModelAutoDisabled(p.provider, model, checkOpts);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
   };
-  const cheapCaps = extractUsageList(usageProviders).filter(isCheapModelCapUsage).map(entry => entry.id);
   const available = (p, model = p.model) => availableCheapModel(p.provider, model, p.thinkingOptionId, {
-    advertisedModels: advertisements, caps: cheapCaps, routingModes: checkOpts.routingModes,
+    advertisedModels: advertisements, caps: modelCaps, routingModes: checkOpts.routingModes,
   }) !== null;
   const primaryModel = opts.requestedModel || explicitModel || targetModel(profile);
   const unavailable = !available(profile, primaryModel);
+  const primaryModelCapped = modelCapped(primaryModel);
   const primary = spawnFamily(profile.provider, primaryModel);
   const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
   const regionBlocked = Boolean(regionBlockedModel);
   let check = regionBlocked
     ? { overQuota: true, reason: `region-blocked: ${regionBlockedModel}` }
     : poolQuota(primary, usageProviders, checkOpts);
-  if (unavailable && !regionBlocked) {
+  if (primaryModelCapped && !regionBlocked && !check.overQuota) {
+    check = { ...check, overQuota: true, reason: `model-capped: ${primaryModel}`, modelCapped: true };
+  }
+  if (unavailable && !regionBlocked && !primaryModelCapped) {
     check = { ...check, overQuota: true, reason: `model-unavailable: ${primaryModel}`, disabled: true };
   }
   if (!check.overQuota && blocked(profile)) {
@@ -1187,7 +1199,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const chain = ROLE_PROVIDER_CHAINS[profile.role];
     for (const provider of chain) {
       // A model-level block can leave the same runner available to another model.
-      if (provider === curFamily && !check.disabled && !regionBlocked) continue;
+      if (provider === curFamily && !check.disabled && !check.modelCapped && !regionBlocked) continue;
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
       if (!candidate) continue;
       const stored = lookup(candidate.name);
@@ -1202,7 +1214,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     pushStored(lookup(counterpartProfileName(profile.name)));
     for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) pushStored(lookup(name));
     for (const p of effectiveProfiles) {
-      if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || regionBlocked || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
+      if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || regionBlocked || check.modelCapped || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
         pushStored(lookup(p.name));
       }
     }
@@ -1235,7 +1247,9 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       return { name: cand.name, exclusion: "inactive-or-role" };
     }
     const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
-    if (!available(target, targetModel(target))) return { name: cand.name, exclusion: "model-unavailable" };
+    const candTargetModel = targetModel(target);
+    if (modelCapped(model) || modelCapped(candTargetModel)) return { name: cand.name, exclusion: "model-capped" };
+    if (!available(target, candTargetModel)) return { name: cand.name, exclusion: "model-unavailable" };
     if (skipCandidate?.(target) || blocked(target)) return { name: cand.name, exclusion: "excluded-or-disabled" };
     const pool = spawnFamily(target.provider, target.model);
     return {

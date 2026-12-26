@@ -25,7 +25,7 @@ export async function assertStudioSpawnLocked(opts) {
   return gate.workId;
 }
 
-import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage } from "./provider-failover.mjs";
+import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage, isModelCapUsage } from "./provider-failover.mjs";
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
@@ -44,7 +44,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isCheapModelCap, isModelCap, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -159,11 +159,14 @@ export function lifecycleRoleOf(key) {
 // participate in hard caps even when they have no automatic rung.
 export function quotaSnapshot(usageList, extra = [], opts = {}) {
   const automatic = new Set(poolIds(extra, "automatic"));
-  const caps = Array.isArray(usageList) ? usageList.filter(isCheapModelCapUsage).map(entry => entry.id) : [];
+  const caps = [
+    ...(Array.isArray(usageList) ? usageList.filter(isModelCapUsage).map(entry => entry.id) : []),
+    ...extra.filter(isModelCap),
+  ];
   const unknown = [], softCaps = {}, quota = {};
   const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
-  for (const pool of poolIds(extra.filter(key => !isCheapModelCap(key)))) {
+  for (const pool of poolIds(extra.filter(key => !isModelCap(key)))) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
     // Unknown usage can block the automatic walk, but cannot establish a hard
@@ -178,7 +181,7 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   return { caps, softCaps, unknown, quota };
 }
 
-export const cappedFamilies = (...args) => quotaSnapshot(...args).caps.filter(key => !isCheapModelCap(key));
+export const cappedFamilies = (...args) => quotaSnapshot(...args).caps.filter(key => !isModelCap(key));
 export const softCappedFamilies = (...args) => quotaSnapshot(...args).softCaps;
 export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
 
@@ -292,7 +295,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const reviewDisabled = availability?.unavailable ?? disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
-  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => !isCheapModelCap(c) && routeProviderFamily(c) === fam)));
+  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => !isModelCap(c) && routeProviderFamily(c) === fam)));
   const preferSoftCapped = Boolean(
     fam && !isInterruptibleWork({ stakes, kind, role: found0.key }) && softList.some((c) => routeProviderFamily(c) === fam),
   );
