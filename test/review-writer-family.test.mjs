@@ -2509,6 +2509,9 @@ test("W3: a post-merge review uses the full fork and rejects a narrowed range", 
     assert.equal(out.labels["vs.review-writers"], "claude+gemini");
     assert.equal(out.labels.reviewRange, undefined);
     await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    // Solid62 M2: the hook-only delta evidence stamp is never Tier A, even with a full-fork base/tip stamp.
+    await assert.rejects(() => verifyReview(repo, tip, { ...out.config, labels: { ...out.labels, "vs.review-evidence": "delta" } },
+      async () => agents), /full-promise review/);
     const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
     await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
     await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);

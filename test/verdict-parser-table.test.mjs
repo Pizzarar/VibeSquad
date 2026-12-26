@@ -50,6 +50,15 @@ const TABLE = [
   ["tipless list FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- FAIL 0/1/0", "none"],
   ["bold-label tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- **Verdict:** FAIL (see H1)", "none"],
   ["list key=value FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- FAIL crit=0 major=1", "none"],
+  // Solid62 M3: a markdown lead before a colon-less `Verdict FAIL` is a FAIL attempt too.
+  ["list colon-less Verdict key=value FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- Verdict FAIL crit=0 major=1", "none"],
+  ["list colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- Verdict FAIL 0/1/0", "none"],
+  ["heading colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n## Verdict FAIL 0/1/0", "none"],
+  ["list bold colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n- **Verdict** FAIL 0/1/0", "none"],
+  ["bold colon-less Verdict tipless FAIL blocks a PASS", "PASS 0/0/0 abc1234\n**Verdict** FAIL 0/1/0", "none"],
+  ["numbered colon-less Verdict FAIL blocks a PASS", "PASS 0/0/0 abc1234\n1. Verdict FAIL 0/1/0", "none"],
+  ["list colon-less Verdict FAIL in prose is prose", "PASS 0/0/0 abc1234\n- Verdict FAIL is not warranted here", "pass"],
+  ["a bulleted fail count in prose is prose", "PASS 0/0/0 abc1234\n- fail 3 times before the retry", "pass"],
   ["a fail-closed findings bullet is prose", "PASS 0/0/0 abc1234\n- fail-closed when the base is missing", "pass"],
   ["a bulleted FAIL word in prose is prose", "PASS 0/0/0 abc1234\n- FAIL paths are covered by the new test", "pass"],
   // 3220: glued to prose.

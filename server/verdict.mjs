@@ -120,7 +120,11 @@ const GLUED_FAIL_RE = /[.!?;:)\]]FAIL[ \t]+\d+\/\d+\/\d+/;
 // number (`minor 1`), a number, a letter severity before a sha, a sha, or nothing at all. The clause may follow bold, a comma,
 // colon, semicolon, en/em dash, ` - ` or `(`. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
 const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*\\d|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b`;
-const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + kvPrefix(EMPH_MARK, "") + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
+// Solid62 M3: the `Verdict` word may close its own emphasis (`**Verdict** FAIL`), and a markdown lead (`- `, `## `, `1. `)
+// counts only with that word, so `- Verdict FAIL 0/1/0` blocks while a bare `- fail 3 times` bullet stays prose.
+const KV_FAIL_VERDICT_SRC = `${ci("verdict")}(?:${EMPH_MARK})?(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${EMPH_MARK}[ \\t]*)?`;
+const KV_FAIL_PREFIX_SRC = `(?:(?=[-*+#\\d])${LEAD_SRC}(?:${EMPH_MARK}[ \\t]*)?${KV_FAIL_VERDICT_SRC}|(?:${EMPH_MARK}[ \\t]*)?(?:${KV_FAIL_VERDICT_SRC})?)`;
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_FAIL_PREFIX_SRC + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
   `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** idea-2838: the head of a numeric PASS (3 or 4 counts), with or without a target, for contradictoryPass. */

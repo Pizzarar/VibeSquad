@@ -20,7 +20,7 @@ export const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 const LOG_DIRS = ["agents", "agents-archive"];
 const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
 const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
-const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+export const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
 const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 const GIT_TIMEOUT_MS = 5000;

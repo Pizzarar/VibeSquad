@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
@@ -87,8 +87,11 @@ export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) =
   const tip = refs.length === 2 ? await resolve(refs[1]) : branchTip;
   if (![base, tip].every(sha => /^[0-9a-f]{40,64}$/.test(sha)) || base === tip || tip !== branchTip) return null;
   if (await git("merge-base", "--is-ancestor", base, tip) !== "") return null;
-  const origin = await resolve("refs/remotes/origin/master");
-  if (origin && await git("merge-base", "--is-ancestor", tip, origin) === "") return null;
+  // Solid62 M1: a tip already on any upstream mainline (origin/HEAD, origin/master, origin/main) keeps the full scope.
+  for (const ref of UPSTREAM_MAINLINES) {
+    const upstream = await resolve(ref);
+    if (upstream && await git("merge-base", "--is-ancestor", tip, upstream) === "") return null;
+  }
   return { base, tip };
 }
 
@@ -432,6 +435,8 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
+  // Solid62 M2: the hook-only, meta-protected delta stamp marks a narrowed (base newer than the fork) review: never Tier A.
+  if (labels["vs.review-evidence"] === "delta") throw new Error("Tier A requires full-promise review of this individual tip");
   if (labels.stakes !== review.stakes) throw new Error(`Review requires stakes=${review.stakes}`);
   let stamped = review;
   if (reviewed !== tip) {
@@ -509,7 +514,8 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
   for (const { agent, reviewed } of entries) {
     const labels = agent?.labels ?? {};
     if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
-        labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) {
+        labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key]) ||
+        labels["vs.review-evidence"] === "delta") {
       throw new Error("pair review requires full-range review of this exact tip by every reviewer");
     }
     if (review.elevated && labels.stakes !== review.stakes) {

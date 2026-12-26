@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { inspectReview, promiseWriters, verifyReview } from "../server/review-risk.mjs";
+import { deltaReviewRange, inspectReview, promiseWriters, verifyReview } from "../server/review-risk.mjs";
 import { branchWriterRuns, resolveWriterFamilies, runBranchNames, widenBranchRuns } from "../server/review-writer.mjs";
 import { loadRunWorktrees, loadWriterEvidence, runLogNamesBranch, spawnBranchLabel } from "../server/review-writer-evidence.mjs";
 
@@ -229,4 +229,24 @@ test("idea-2840: a writer spawn records its worktree's branch; reviewers, main c
   assert.equal(await spawnBranchLabel(writer, { cwd: f.wt("gone") }), "", "missing worktree");
   git(f.wt("w2-a"), ["checkout", "-q", "--detach"]);
   assert.equal(await spawnBranchLabel(writer, { cwd: f.wt("w2-a") }), "", "detached HEAD");
+});
+
+test("Solid62 M1: deltaReviewRange keeps the full scope once the tip is on any upstream mainline", async () => {
+  const base = "a".repeat(40), tip = "b".repeat(40), up = "c".repeat(40);
+  const labels = { reviewRange: `${base}..${tip}` };
+  const fakeGit = (onRef) => async (...args) => {
+    if (args[0] === "rev-parse") {
+      const ref = args[3].replace(/\^\{commit\}$/, "");
+      if (ref === base) return base;
+      if (ref === tip) return tip;
+      return ref === onRef ? up : null;
+    }
+    if (args[0] === "merge-base") return args[3] === up && onRef ? "" : (args[2] === base ? "" : null);
+    return null;
+  };
+  // Not on any mainline: the delta range stands.
+  assert.deepEqual(await deltaReviewRange("/x", labels, tip, fakeGit("")), { base, tip });
+  for (const ref of ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"]) {
+    assert.equal(await deltaReviewRange("/x", labels, tip, fakeGit(ref)), null, ref);
+  }
 });
