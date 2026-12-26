@@ -6059,7 +6059,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         } catch {
           try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume archive failed for ${deadId}: ${e}`); }
         }
-        if (!archived) return await fallbackToLead("archive-failed");
+        if (!archived) {
+          await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "" }).catch((e: unknown) => log(`context-resume auto-archive rollback failed for ${deadId}: ${e}`));
+          return await fallbackToLead("archive-failed");
+        }
 
         const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
         const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;

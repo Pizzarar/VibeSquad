@@ -65,12 +65,24 @@ export function loadWorkerThresholds(agent, rootDir = REPO_ROOT) {
   };
 }
 
+function parseAutoResumeFlag(v) {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    if (s === "false") return false;
+    if (s === "true") return true;
+  }
+  return undefined;
+}
+
 /** Team overrides top level overrides default (true). Set teams.json workerAutoResume: false to turn off. */
 export function isWorkerAutoResumeEnabled(agent, rootDir = REPO_ROOT) {
   const cfg = loadTeamsConfig(rootDir);
   const team = resolveTeamAndLane(agent, rootDir).teamDef;
-  if (typeof team?.workerAutoResume === "boolean") return team.workerAutoResume;
-  if (typeof cfg.workerAutoResume === "boolean") return cfg.workerAutoResume;
+  const teamFlag = parseAutoResumeFlag(team?.workerAutoResume);
+  if (teamFlag !== undefined) return teamFlag;
+  const cfgFlag = parseAutoResumeFlag(cfg.workerAutoResume);
+  if (cfgFlag !== undefined) return cfgFlag;
   return true;
 }
 

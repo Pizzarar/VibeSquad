@@ -669,3 +669,36 @@ test("2067-14: revived worker with respawnedAs but no guard mark still gets its 
     host.dispose();
   }
 });
+
+test("2067-15: archive failure clears vs.auto-archived and string 'false' disables workerAutoResume", async () => {
+  const wCfg = makeWorker("rn-str-false");
+  writeTeams({ workerAutoResume: "false" });
+  assert.equal(isWorkerAutoResumeEnabled(wCfg, VS_ROOT), false, "top-level string 'false' disables auto-resume");
+  writeTeams({ workerAutoResume: true }, { workerAutoResume: "false" });
+  assert.equal(isWorkerAutoResumeEnabled(wCfg, VS_ROOT), false, "team-level string 'false' disables auto-resume");
+  writeTeams({ workerAutoResume: "false" }, { workerAutoResume: "true" });
+  assert.equal(isWorkerAutoResumeEnabled(wCfg, VS_ROOT), true, "team-level string 'true' overrides top-level 'false'");
+  writeTeams();
+
+  const w = makeWorker("rn-archfail", { labels: { job: "unit-2067-demo" } });
+  const lead = makeLead();
+  setGuardMarks({ "rn-archfail": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-archfail": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failArchive: true,
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t-af-1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0);
+    assert.notEqual(backend.agents.get("rn-archfail").labels["vs.auto-archived"], "1", "vs.auto-archived must be cleared after archive failure");
+    const pings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /archive-failed/);
+    const doneEntries = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-archfail");
+    assert.equal(doneEntries.length, 1, "unarchived worker after archive failure still gets [done] digest");
+  } finally {
+    host.dispose();
+  }
+});
