@@ -66,6 +66,7 @@ import { BoringWorkingNow, boringChatVars } from "./BoringWorkingNow";
 import { RightDock } from "./RightDock";
 import { BoringContextPanel, useContextPanel } from "./BoringContextPanel";
 import { usePhoneBackLayer } from "./phoneBack";
+import { commitPendingBuildRequests } from "./wireframeStationLogic";
 
 export { localImageSrc } from "./Timeline";
 export type { Entry } from "./Timeline";
@@ -739,6 +740,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           createdAt: Date.now(),
           ...(queuedImages.length ? { images: queuedImages } : {}),
         });
+        commitPendingBuildRequests(sendTargetId, queuedText);
         if (agentGenRef.current === opGen) {
           clearDraft();
           imgs.clear();
@@ -872,9 +874,12 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 title: agent.title ?? agent.id,
               },
               initialPrompt: recentTurnsAndMessage,
-              labels: providerSwitchLabels(nextLabels, agent.id),
+              labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
               // Keep the staged model/mode/thinking against the plugin's profile enforcement.
-              env: { VS_PROFILE_OVERRIDE: "1" },
+              env: {
+                VS_PROFILE_OVERRIDE: "1",
+                ...(switchTarget.model && !switchTarget.modelPicked ? { VS_PROFILE_DERIVED: "model" } : {}),
+              },
             });
             const newId = spawned.id;
             if (spawned) upsertLocalAgent(spawned);
@@ -898,6 +903,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           pendingBubble = true;
           await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior });
         }
+        commitPendingBuildRequests(sendTargetId, text);
         if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {
           dismissDecision(pinnedDismissKey);
         }

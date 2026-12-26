@@ -13,7 +13,7 @@ import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
-import { acquireWorktreeRunLock, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_BUSY } from './lock.mjs';
+import { acquireWorktreeRunLock, hasWorktreeTrash, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_BUSY } from './lock.mjs';
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
@@ -253,7 +253,7 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
 export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner'];
 const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
-export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence'];
+export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
@@ -1781,9 +1781,10 @@ export class Runner {
         }
       }
     }
+    const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
@@ -3435,12 +3436,11 @@ export class Runner {
 
   kill(id, cause = 'kill') {
     const entry = this.live.get(id);
-    if (entry) {
-      entry.stopCause = cause;
-      entry.stopKilling = true;
-      entry.killSent = true;
-    }
-    entry?.handle?.kill();
+    if (!entry?.handle) return;
+    entry.stopCause = cause;
+    entry.stopKilling = true;
+    entry.killSent = true;
+    entry.handle.kill();
   }
 
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
@@ -3686,7 +3686,10 @@ export class Runner {
       } catch (err) {
         if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
       }
-      if (!isDirectory) throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
+      if (!isDirectory) {
+        if (hasWorktreeTrash(cwd)) throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+        throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
+      }
       const wasAutoArchived = this._fold(id)?.meta?.labels?.['vs.auto-archived'] === '1';
       const live = this.live.get(id);
       this._clearArchive(live);
@@ -3716,6 +3719,15 @@ export class Runner {
       if (typeof cwd === 'string' && cwd) {
         let isDirectory = false;
         try { isDirectory = statSync(cwd).isDirectory(); } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; }
+        if (!isDirectory) {
+          // idea-2785 M1 / idea-3484b: a missing cwd with a sibling `.vs-trash-<unit>-<pid>-<ts>` dir means removal is
+          // in its post-move window and may still restore on failure; return retryable 409 without writing a permanent 410.
+          if (hasWorktreeTrash(cwd)) {
+            throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+          }
+          // Re-check once in case a fallback restore moved the checkout back between statSync and the trash scan.
+          try { isDirectory = statSync(cwd).isDirectory(); } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; }
+        }
         if (!isDirectory) {
           const message = `worktree removed: ${cwd}`;
           try { this.store.append(id, 'error', { message }); } catch { /* log gone */ }

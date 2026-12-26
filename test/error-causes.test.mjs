@@ -583,7 +583,7 @@ test('redactStderr: large KEY/TOKEN/kv inputs finish quickly and secrets straddl
   assert.equal(unbroken, 'Bearer [redacted]', 'overlong Bearer token redacted before clipping');
   assert.ok(!unbroken.includes('zzzz'), 'no partial unbroken secret leaked');
   assert.equal(formatStderrTail(['z'.repeat(10_000)], 600), '[redacted]', 'unbroken overlong token becomes [redacted]');
-  assert.equal(formatStderrTail(['Bearer ' + 'z'.repeat(100_000)], 600), '[redacted]', 'over-cap unbroken Bearer token becomes [redacted]'); // gitleaks:allow fake token
+  assert.equal(formatStderrTail(['Bearer ' + 'z'.repeat(100_000)], 600), 'Bearer [redacted]', 'overlong Bearer token redacted before clipping without 64 KB cap'); // gitleaks:allow fake token
 });
 
 test('claude non-error_* subtype with empty result keeps subtype as message for classification and puts detail separately', async () => {
@@ -950,4 +950,57 @@ test('L1: unarchive after archive kill already fired keeps stoppedBy=archive whe
   const ex = runner.timeline(id).find((e) => e.type === 'exit');
   assert.ok(ex, 'exit logged');
   assert.equal(ex.stoppedBy, 'archive', 'exit caused by already-fired archive kill keeps stoppedBy=archive');
+});
+
+test('w26-redaction-lows item 6: long chain of repeated key words past 64 KB does not leak trailing secret and stays linear', () => {
+  const SEC = 'Zq7SECRETVALUE';
+  for (const [label, unit, count] of [
+    ['A_TOKEN: chain', 'A_TOKEN: ', 9001],
+    ['Bearer chain', 'Bearer ', 12001],
+    ['A_KEY= chain', 'A_KEY= ', 12001],
+  ]) {
+    const input = 'x '.repeat(30_000) + unit.repeat(count) + SEC;
+    const outTail = redactStderr(input, { keep: 'tail', maxChars: 600 });
+    const outFmt = formatStderrTail([input], 600);
+    assert.ok(!outTail.includes(SEC), `${label} leaked in redactStderr: ${outTail.slice(-80)}`);
+    assert.ok(!outFmt.includes(SEC), `${label} leaked in formatStderrTail: ${outFmt.slice(-80)}`);
+  }
+
+  // Linear growth check on repeated key-word chain at two sizes (200 KB vs 800 KB).
+  const small = 'A_TOKEN: '.repeat(22_000) + SEC;
+  const large = 'A_TOKEN: '.repeat(88_000) + SEC;
+  const t0 = performance.now();
+  const o1 = redactStderr(small, { keep: 'tail', maxChars: 600 });
+  const msSmall = performance.now() - t0;
+  const t1 = performance.now();
+  const o2 = redactStderr(large, { keep: 'tail', maxChars: 600 });
+  const msLarge = performance.now() - t1;
+  assert.ok(!o1.includes(SEC) && !o2.includes(SEC));
+  assert.ok(msLarge < 500, `800 KB chain took ${msLarge.toFixed(1)}ms (200 KB took ${msSmall.toFixed(1)}ms)`);
+});
+
+test('w26-redaction-lows item 7: runner.kill() does not stamp stopCause when entry has no process handle', async () => {
+  const dir = tmp();
+  const adapter = {
+    name: 'fake',
+    canPark: false,
+    start({ emit }) {
+      emit('status', { status: 'running' });
+      return { pid: 88891, send() { return true; }, cancel() {}, kill() {} };
+    },
+  };
+  const runner = new Runner({ dir, adapters: { fake: adapter } });
+  const id = runner.create({ provider: 'fake', model: 'm1', cwd: dir, prompt: 'work', meta: { role: 'worker' } });
+  await tick();
+  const entry = runner.live.get(id);
+  assert.ok(entry, 'live entry exists');
+  entry.handle = null;
+  entry.stopCause = null;
+  entry.stopKilling = false;
+  entry.killSent = false;
+
+  runner.kill(id, 'kill');
+  assert.equal(entry.stopCause, null, 'kill() without handle must not stamp stopCause');
+  assert.equal(entry.stopKilling, false, 'kill() without handle must not set stopKilling');
+  assert.equal(entry.killSent, false, 'kill() without handle must not set killSent');
 });

@@ -99,6 +99,9 @@ test("view mode storage defaults to map and remembers explicit choices", () => {
   assert.equal(store.raw.get(PROMISE_VIEW_KEY), "donut");
   writePromiseViewMode(store, "timeline");
   assert.equal(readPromiseViewMode(store), "timeline");
+  writePromiseViewMode(store, "floor");
+  assert.equal(readPromiseViewMode(store), "floor");
+  assert.equal(store.raw.get(PROMISE_VIEW_KEY), "floor");
   store.setItem(PROMISE_VIEW_KEY, "bogus");
   assert.equal(readPromiseViewMode(store), "map");
   assert.equal(readPromiseViewMode(null), "map");

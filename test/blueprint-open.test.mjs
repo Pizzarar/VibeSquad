@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  clearBlueprintBackPending,
+  isBlueprintBackPending,
   loadBlueprintSelection,
+  markBlueprintBackNavigation,
   mergeWireframeScreens,
   openScreenTitle,
   resetBlueprintSelectionsForTest,
@@ -233,4 +236,54 @@ test("selection persistence saves, restores, and clears per project", () => {
   assert.equal(loadBlueprintSelection("vibesquad"), null);
   assert.equal(loadBlueprintSelection("other"), "shop");
   resetBlueprintSelectionsForTest();
+});
+
+test("two Wireframe screens with the same short name resolve by exact screenId first", () => {
+  const wf = mergeWireframeScreens([
+    { screenId: "main-menu", name: "Menu" },
+    { screenId: "pause-menu", name: "Menu" },
+  ]);
+  assert.equal(wf.length, 2, "mergeWireframeScreens keeps both distinct screenIds sharing a short name");
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-game",
+      node: screen("pause-menu", "PauseMenu", { meta: { title: "Menu" } }),
+      stations,
+      wireframeScreens: wf,
+    }),
+    { ok: true, target: { kind: "wireframe", screenId: "pause-menu", label: "Menu" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({
+      projectId: "my-game",
+      node: screen("main-menu", "MainMenu", { meta: { title: "Menu" } }),
+      stations,
+      wireframeScreens: wf,
+    }),
+    { ok: true, target: { kind: "wireframe", screenId: "main-menu", label: "Menu" } },
+  );
+});
+
+test("blueprint Back pending flag only matches the Back target URL and clears cleanly", () => {
+  const prevWindow = globalThis.window;
+  const href = "http://localhost/?team=vibesquad&agent=station%3Ablueprint";
+  const listeners = new Map();
+  globalThis.window = {
+    location: { href },
+    addEventListener(name, fn) { listeners.set(name, fn); },
+  };
+  try {
+    resetBlueprintSelectionsForTest();
+    assert.equal(isBlueprintBackPending(), false);
+    markBlueprintBackNavigation(href);
+    assert.equal(isBlueprintBackPending(), true);
+    globalThis.window.location.href = "http://localhost/?view=home";
+    assert.equal(isBlueprintBackPending(), false);
+    globalThis.window.location.href = href;
+    assert.equal(isBlueprintBackPending(), true);
+    clearBlueprintBackPending();
+    assert.equal(isBlueprintBackPending(), false);
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

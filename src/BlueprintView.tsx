@@ -15,7 +15,8 @@ import {
 } from "./blueprintRewire";
 import { nameList, nameScreens, nodeName, readableLabel, screenLinks, type ScreenLink } from "./blueprintScreens";
 import {
-  loadBlueprintSelection, mergeWireframeScreens, openScreenTitle, resolveOpenScreen, saveBlueprintSelection,
+  clearBlueprintBackPending, isBlueprintBackPending, loadBlueprintSelection, mergeWireframeScreens, openScreenTitle,
+  resolveOpenScreen, saveBlueprintSelection,
   type BlueprintOpenResolution, type BlueprintOpenTarget, type BlueprintStationRef, type WireframeScreenRef,
 } from "./blueprintOpen";
 import { openDecideAt } from "./decideLink";
@@ -561,6 +562,11 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const autoSelectedFor = useRef<string | undefined>(undefined);
   const loadedScopeRef = useRef<string | undefined>(undefined);
   const pendingFrameFor = useRef<string | undefined>(undefined);
+  const restoreOnBackRef = useRef<boolean | null>(null);
+  if (restoreOnBackRef.current === null) restoreOnBackRef.current = isBlueprintBackPending();
+  useEffect(() => {
+    clearBlueprintBackPending();
+  }, []);
   const [rewire, changeRewire] = useReducer(transitionRewire, { step: "off" });
   const [note, setNote] = useState("");
   const [targetSearch, setTargetSearch] = useState("");
@@ -961,13 +967,15 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       autoSelectedFor.current = folderScopeKey;
       return;
     }
-    const savedId = loadBlueprintSelection(projectId);
+    const savedId = restoreOnBackRef.current ? loadBlueprintSelection(projectId) : null;
     if (savedId && layout.placements.has(savedId)) {
+      restoreOnBackRef.current = false;
       autoSelectedFor.current = folderScopeKey;
       pendingFrameFor.current = savedId;
       setSelected({ kind: "node", id: savedId });
       return;
     }
+    restoreOnBackRef.current = false;
     const screens = [...layout.placements.values()].map((p) => p.node);
     const firstIssue = screens.find((node) => nodeBadges(node, index.issues.get(node.id) ?? []).length > 0)
       ?? screens.find((node) => index.controls.get(node.id)?.some((control) => nodeBadges(control, index.issues.get(control.id) ?? []).length > 0))
@@ -1050,9 +1058,13 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   };
   const select = (selection: Selection, frame = true) => {
     setSelected(selection);
-    if (skinOn && selection.kind === "node") {
-      saveBlueprintSelection(projectId, selection.id);
-      if (frame) frameSelection(selection.id);
+    if (skinOn) {
+      if (selection.kind === "node") {
+        saveBlueprintSelection(projectId, selection.id);
+        if (frame) frameSelection(selection.id);
+      } else {
+        saveBlueprintSelection(projectId, null);
+      }
     }
     setInspector(true);
   };
@@ -1715,12 +1727,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                     }
                   }}
                   onDoubleClick={() => {
-                    if (!skinOn || rewire.step !== "off" || node.kind !== "screen") return;
+                    if (!skinOn || rewire.step !== "off" || composing || node.kind !== "screen") return;
                     const resolved = resolveNodeOpen(node);
                     if (resolved.ok) openScreenTarget(node, resolved.target);
                   }}
                   onKeyDown={(event) => {
-                    if (!skinOn || event.key !== "Enter" || rewire.step !== "off" || node.kind !== "screen") return;
+                    if (!skinOn || event.key !== "Enter" || event.nativeEvent.isComposing || rewire.step !== "off" || composing || node.kind !== "screen") return;
                     event.preventDefault();
                     select({ kind: "node", id: node.id });
                     const resolved = resolveNodeOpen(node);
@@ -1776,8 +1788,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                       moveCamera(centerViewport(view, { x: point.x, y: point.y, width: 0, height: 0 }, stage));
                     }
                   }}
-                  onClick={() => activate({ kind: "edge", id: edge.id }, false, undefined, edge)}
+                  onClick={() => {
+                    if (composing) return;
+                    activate({ kind: "edge", id: edge.id }, false, undefined, edge);
+                  }}
                   onKeyDown={(event) => {
+                    if (composing || event.nativeEvent.isComposing) return;
                     if (event.key !== "Enter" && event.key !== " ") return;
                     event.preventDefault();
                     activate({ kind: "edge", id: edge.id }, true, undefined, edge);

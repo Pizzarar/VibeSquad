@@ -14,6 +14,8 @@ export interface InboxCard {
   mergedFromIds?: string[];
   status: InboxStatus;
   parkedAt?: string;
+  parkUntil?: string;
+  ownerPrinciple?: boolean;
   topicAgentId?: string | null;
   deliveredTo?: string | null;
   deliveredLane?: string | null;
@@ -61,6 +63,10 @@ export function sortIdeaCard(
 export function splitIdeaDump(input: string | string[], splitDump?: boolean): string[];
 export function matchesTeamFilter(card: InboxCard, teamFilter: string, teams?: any[]): boolean;
 export function parkedByTriage(card: { status?: string; parkedAt?: string }): boolean;
+export function parkUntilMs(raw: unknown): number;
+export function parseParkUntil(raw: unknown, nowMs?: number): { value: string; ms: number };
+export function reopenParkedCard(card: { status?: string; parkedAt?: string; parkUntil?: string; text?: string }, opts: { date: string; reason: string }): boolean;
+export function reopenDueParkedCards(opts?: { baseHome?: string; nowMs?: number }): Promise<{ reopenedIds: string[] }>;
 export function listInboxCards(
   filter?: { teamId?: string; team?: string; laneId?: string; lane?: string; status?: string; cardType?: string; requestId?: string; baseHome?: string },
   rootDir?: string,
@@ -76,6 +82,7 @@ export function addInboxCards(
     splitDump?: boolean;
     cardType?: InboxCardType | string;
     payload?: Record<string, unknown>;
+    ownerPrinciple?: boolean;
     baseHome?: string;
   },
   rootDir?: string,

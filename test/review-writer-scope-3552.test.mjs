@@ -704,3 +704,107 @@ test("L3: cross-line scope maps range-failed as scope=range-failed, not scope=ra
     stop?.();
   }
 }));
+
+test("idea-3554: runBranchLabel strips control characters from contributor branch labels", withTempRepo(async ({ runnerHome, repo }) => {
+  commitWithTime(repo, "auth.ts", "export const a = 1;\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-ctrl-1", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN]);
+  const dirtyBranch = `${UNIT}\nFAKE: injected\r\x1b[31m`;
+  const run = makeRun("rn-ctrl-1", "claude", "claude-opus-5-5", repo, { labels: { branch: dirtyBranch } });
+  const review = await inspectReview(repo, { branch: UNIT, stakes: "tierA-security" });
+  const ev = await promiseWriterEvidence(repo, { branch: UNIT, stakes: "tierA-security" }, review, [run]);
+  assert.equal(ev.contributors.length, 1);
+  assert.equal(ev.contributors[0].branch, `${UNIT}FAKE: injected[31m`);
+  assert.doesNotMatch(ev.contributors[0].branch, /[\x00-\x1f\x7f]/);
+}));
+
+test("idea-3554: agent-duties logs both per-branch range-failed and range+range-failed summary metric", withTempRepo(async ({ dir, vsHome, runnerHome, repo }) => {
+  const baseSha = commitWithTime(repo, "base-on-unit.txt", "0\n", T0 + 1 * MIN);
+  commitWithTime(repo, "a.txt", "1\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-gemini-ok", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN]);
+  // Second branch forks from master (not baseSha), so review-base=baseSha succeeds on UNIT and fails with base-not-ancestor on other-b.
+  const otherWt = join(dir, "worktrees", "other-b");
+  git(repo, ["worktree", "add", "-q", "-b", "other-b", otherWt, "master"]);
+  commitWithTime(otherWt, "o.txt", "other\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-gemini-other", otherWt, T0, T0 + 5 * MIN, [T0 + 1 * MIN]);
+  const agents = [
+    makeRun("rn-gemini-ok", "antigravity-cli", "gemini-helium-high", repo, { labels: { branch: UNIT } }),
+    makeRun("rn-gemini-other", "antigravity-cli", "gemini-helium-high", otherWt, { labels: { branch: "other-b" } }),
+  ];
+
+  const before = new Map();
+  const on = new Map();
+  const server = {
+    before: (name, fn) => { before.set(name, fn); return () => before.delete(name); },
+    on: (name, fn) => { on.set(name, fn); return () => on.delete(name); },
+  };
+  const stop = createPlugin({
+    usageProviders: () => [
+      { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "exhausted", usedPct: 100 },
+      { id: "grok-sub", status: "exhausted", usedPct: 100 },
+    ],
+    cappedProviders: {
+      [OPENCODE_GO_POOL]: { capped: true, reason: "cli cap" },
+      codex: { capped: true, reason: "cli cap", resetsAt: "2026-12-26T21:57:00.000Z" },
+      "grok-sub": { capped: true, reason: "cli cap" },
+    },
+    log: () => {},
+  })(server);
+  try {
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: () => ({ send: async () => {}, setLabels: async () => {}, archive: async () => {} }),
+        get: async () => null,
+        setLabels: async () => {},
+      },
+    };
+    try {
+      await on.get("agent.created")?.({ agent: { id: "rn-attach", labels: {}, cwd: "/tmp/none" } }, { paseo });
+    } catch {}
+    const req = {
+      config: { title: "Rev", cwd: repo, provider: "claude" },
+      prompt: "review",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review", branch: UNIT, unit: "other-b", "review-base": baseSha },
+    };
+    await inspectSpawn(routingFixture(before.get("agent.create")), req);
+    const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
+    const metrics = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).text);
+    assert.ok(
+      metrics.some((m) => m.startsWith("review-writer-scope: range-failed branch=other-b ")),
+      `expected per-branch range-failed metric in:\n${metrics.join("\n")}`,
+    );
+    assert.ok(
+      metrics.some((m) => m.startsWith(`review-writer-scope: range+range-failed branch=${UNIT} `)),
+      `expected range+range-failed summary metric in:\n${metrics.join("\n")}`,
+    );
+  } finally {
+    stop?.();
+  }
+}));
+
+test("idea-3554: rejecting loadPromiseContext is caught gracefully and does not mask mixed-writer refusal", withTempRepo(async ({ runnerHome, repo }) => {
+  commitWithTime(repo, "auth.ts", "export const a = 1;\n", T0 + 2 * MIN);
+  writeLog(runnerHome, "rn-cl-1", repo, T0, T0 + 3 * MIN, [T0 + 1 * MIN]);
+  commitWithTime(repo, "auth.ts", "export const a = 2;\n", T0 + 10 * MIN);
+  writeLog(runnerHome, "rn-gm-1", repo, T0 + 8 * MIN, T0 + 12 * MIN, [T0 + 9 * MIN]);
+  const agents = [
+    makeRun("rn-cl-1", "claude", "claude-opus-5-5", repo),
+    makeRun("rn-gm-1", "antigravity-cli", "gemini-4-neon", repo),
+  ];
+  const review = await inspectReview(repo, { branch: UNIT, stakes: "tierA-security" });
+  const ev = await promiseWriterEvidence(repo, { branch: UNIT, stakes: "tierA-security" }, review, agents);
+  const ctx = await ev.loadPromiseContext();
+  assert.equal(ctx.scanBaseRef, "master");
+
+  // Verify resolveWriterFamilies forwards a rejecting loadPromiseContext and callers catching it degrade cleanly.
+  const resolved = await resolveWriterFamilies({
+    labels: { branch: UNIT }, cwd: repo, perFamily: true,
+    promise: { families: ev.families, branch: review.branch, tip: review.tip, loadPromiseContext: async () => { throw new Error("git failed"); } },
+  });
+  assert.equal(typeof resolved.loadPromiseContext, "function");
+  const degraded = await resolved.loadPromiseContext().catch(() => null);
+  assert.equal(degraded, null);
+  const msg = formatReviewWaits({ writer: resolved.families, independent: true, waitingOn: ["codex"], promiseContext: degraded });
+  assert.match(msg, /review waits:/);
+}));

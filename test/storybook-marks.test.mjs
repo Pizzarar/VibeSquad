@@ -7,7 +7,7 @@ import path from "node:path";
 import {
   pyRow, csvSafe, csvUnsafe, textHash, splitRecords, toObj, findRecord, parseNote, joinNote, markRow, applyMarks,
   listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, reviewPack, buildSafePythonEnv,
-  rollbackWorktree, assertNoGitRedirections, assertSupportedRefFormat,
+  rollbackWorktree, assertNoGitRedirections, assertSupportedRefFormat, readSheet,
   parseNulPaths, pendingRows, snapshotWorktreeFiles, statusEntries,
   writeStagedTx, recoverStagedTx, STAGED_TX_FILE,
 } from "../server/storybook/marks.mjs";
@@ -1511,5 +1511,217 @@ test("sb-author-lows 3: parseNulPaths and commitIn rollback handle spaces, quote
     assert.equal(fs.readFileSync(path.join(wt, SHEET), "utf8"), sheetMarked, "owner marks sheet preserved");
   } finally {
     fake.cleanup();
+  }
+}));
+
+const assertNoAbsPath = (msg, baseDirs = []) => {
+  for (const d of baseDirs) assert.equal(msg.includes(d), false, `error must not leak path: ${msg}`);
+  assert.equal(/(?:^|[\s'"(])\/[\w.-]+(?:\/[\w.-]+)*|[A-Za-z]:\\/.test(msg), false, `error must not contain absolute path: ${msg}`);
+};
+
+const setupSheetTmp = (setupFn) => {
+  const baseTmp = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || process.env.TMPDIR || "/tmp", "marks-sym-"));
+  const outside = path.join(baseTmp, "outside");
+  const root = path.join(baseTmp, "repo");
+  const outsideFile = path.join(outside, "secret.csv");
+  const outsideDangling = path.join(outside, "never-created.csv");
+  const outsideReviewDir = path.join(outside, "review");
+  const outsideReviewSheet = path.join(outsideReviewDir, "text_review.csv");
+  fs.mkdirSync(outsideReviewDir, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(outsideFile, SHEET_TEXT, "utf8");
+  fs.writeFileSync(outsideReviewSheet, SHEET_TEXT, "utf8");
+  setupFn({ root, outside, outsideFile, outsideDangling, outsideReviewDir, outsideReviewSheet });
+  return {
+    root,
+    outside,
+    outsideFile,
+    outsideDangling,
+    outsideReviewDir,
+    outsideReviewSheet,
+    checkDirs: [baseTmp, outside, root],
+    cleanup: () => fs.rmSync(baseTmp, { recursive: true, force: true }),
+  };
+};
+
+test("idea-3802: readSheet normal case and missing file still work", () => {
+  const normal = setupSheetTmp(({ root }) => {
+    fs.mkdirSync(path.join(root, "docs", "review"), { recursive: true });
+    fs.writeFileSync(path.join(root, SHEET), SHEET_TEXT, "utf8");
+  });
+  const missing = setupSheetTmp(({ root }) => {
+    fs.mkdirSync(path.join(root, "docs", "review"), { recursive: true });
+  });
+  try {
+    assert.equal(readSheet(normal.root), SHEET_TEXT);
+    assert.throws(() => readSheet(missing.root), (e) => e.code === "ENOENT" && !e.message.includes(missing.root));
+  } finally {
+    normal.cleanup();
+    missing.cleanup();
+  }
+});
+
+test("idea-3802: readSheet refuses file symlink (outside and in-root)", () => {
+  for (const kind of ["outside", "in-root"]) {
+    const t = setupSheetTmp(({ root, outsideFile }) => {
+      fs.mkdirSync(path.join(root, "docs", "review"), { recursive: true });
+      const target = kind === "outside" ? outsideFile : path.join(root, "other.csv");
+      if (kind === "in-root") fs.writeFileSync(target, SHEET_TEXT, "utf8");
+      fs.symlinkSync(target, path.join(root, SHEET));
+    });
+    try {
+      assert.throws(() => readSheet(t.root), (e) => { assertNoAbsPath(e.message, t.checkDirs); return e.status === 403; }, kind);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+test("idea-3802: readSheet refuses parent-folder symlink (docs/review and docs)", () => {
+  for (const kind of ["review", "docs"]) {
+    const t = setupSheetTmp(({ root, outside, outsideReviewDir }) => {
+      if (kind === "review") {
+        fs.mkdirSync(path.join(root, "docs"), { recursive: true });
+        fs.symlinkSync(outsideReviewDir, path.join(root, "docs", "review"));
+      } else {
+        fs.symlinkSync(outside, path.join(root, "docs"));
+      }
+    });
+    try {
+      assert.throws(() => readSheet(t.root), (e) => { assertNoAbsPath(e.message, t.checkDirs); return e.status === 403; }, kind);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+test("idea-3802: readSheet refuses dangling file and parent-folder symlinks", () => {
+  for (const kind of ["file", "parent"]) {
+    const t = setupSheetTmp(({ root, outside, outsideDangling }) => {
+      if (kind === "file") {
+        fs.mkdirSync(path.join(root, "docs", "review"), { recursive: true });
+        fs.symlinkSync(outsideDangling, path.join(root, SHEET));
+      } else {
+        fs.mkdirSync(path.join(root, "docs"), { recursive: true });
+        fs.symlinkSync(path.join(outside, "no-such-dir"), path.join(root, "docs", "review"));
+      }
+    });
+    try {
+      assert.throws(() => readSheet(t.root), (e) => { assertNoAbsPath(e.message, t.checkDirs); return e.status === 403; }, kind);
+    } finally {
+      t.cleanup();
+    }
+  }
+});
+
+const withMarksSymlinkCase = async (fn, files = { ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK }) => withGitEnv(async () => {
+  const fake = makeFakeRepo(files);
+  const wtRoot = path.join(fake.root, "wt");
+  const outsideDir = path.join(fake.root, "outside");
+  const outsideSheet = path.join(outsideDir, "victim.csv");
+  const outsideReviewDir = path.join(outsideDir, "review");
+  const outsideReviewSheet = path.join(outsideReviewDir, "text_review.csv");
+  const outsideDangling = path.join(outsideDir, "dangling.csv");
+  fs.mkdirSync(outsideReviewDir, { recursive: true });
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    const normalSet = await api.set([{ target: WARY, action: "ok" }]);
+    assert.equal(normalSet.changed, 1);
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const sheetPath = path.join(wt, SHEET);
+    const origSheet = fs.readFileSync(sheetPath, "utf8");
+    fs.writeFileSync(outsideSheet, origSheet, "utf8");
+    fs.writeFileSync(outsideReviewSheet, origSheet, "utf8");
+    await fn({ api, fake, wt, sheetPath, origSheet, outsideDir, outsideSheet, outsideReviewDir, outsideReviewSheet, outsideDangling, checkDirs: [fake.root, outsideDir, wt] });
+  } finally {
+    fake.cleanup();
+  }
+});
+
+test("idea-3802: marksFor get/previewApply/set work normally and refuse file symlink", async () => withMarksSymlinkCase(async ({ api, sheetPath, origSheet, outsideSheet, checkDirs }) => {
+  assert.equal((await api.get()).marks.length, 1);
+  fs.unlinkSync(sheetPath);
+  fs.symlinkSync(outsideSheet, sheetPath);
+  await assert.rejects(() => api.get(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.previewApply(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.set([{ target: WARY, action: "redo", note: "should fail" }]), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  assert.equal(fs.readFileSync(outsideSheet, "utf8"), origSheet, "outside file untouched");
+}));
+
+test("idea-3802: marksFor get/previewApply/set refuse parent-folder symlink", async () => withMarksSymlinkCase(async ({ api, wt, origSheet, outsideReviewDir, outsideReviewSheet, checkDirs }) => {
+  fs.rmSync(path.join(wt, "docs", "review"), { recursive: true, force: true });
+  fs.symlinkSync(outsideReviewDir, path.join(wt, "docs", "review"));
+  await assert.rejects(() => api.get(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.previewApply(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.set([{ target: WARY, action: "redo", note: "should fail" }]), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  assert.equal(fs.readFileSync(outsideReviewSheet, "utf8"), origSheet, "outside review dir file untouched");
+}));
+
+test("idea-3802: marksFor get/previewApply/set refuse dangling symlink without creating target", async () => withMarksSymlinkCase(async ({ api, sheetPath, outsideDangling, checkDirs }) => {
+  fs.unlinkSync(sheetPath);
+  fs.symlinkSync(outsideDangling, sheetPath);
+  await assert.rejects(() => api.get(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.previewApply(), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  await assert.rejects(() => api.set([{ target: WARY, action: "redo", note: "should fail" }]), (e) => { assertNoAbsPath(e.message, checkDirs); return e.status === 403; });
+  assert.equal(fs.existsSync(outsideDangling), false, "dangling target not created");
+}));
+
+test("idea-3802: previewApply skips symlinked data file (in-root and outside)", { skip: !hasPython && "python3 missing" }, async () => withMarksSymlinkCase(async ({ api, wt, outsideDir }) => {
+  await api.set([{ target: DOCK_TITLE, action: "edit", text: "Harbor Runs" }]);
+  const dataPath = path.join(wt, "data", "questlines.json");
+  const origData = fs.readFileSync(dataPath, "utf8");
+  const inRootCopy = path.join(wt, "questlines-copy.json");
+  fs.writeFileSync(inRootCopy, origData, "utf8");
+  for (const target of [inRootCopy, path.join(outsideDir, "questlines-out.json")]) {
+    if (target !== inRootCopy) fs.writeFileSync(target, origData, "utf8");
+    fs.unlinkSync(dataPath);
+    fs.symlinkSync(target, dataPath);
+    const prev = await api.previewApply();
+    assert.equal(prev.changes.some((c) => c.file === "data/questlines.json"), false, `must not follow symlink to ${path.basename(target)}`);
+  }
+  fs.unlinkSync(dataPath);
+  fs.writeFileSync(dataPath, origData, "utf8");
+}));
+
+test("idea-3802: commitIn rollback refuses to write or chmod through a live or dangling symlink planted by review_pack", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const outsideBase = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || process.env.TMPDIR || "/tmp", "marks-rb-"));
+  const victim = path.join(outsideBase, "victim.csv");
+  const victimDangling = path.join(outsideBase, "never.csv");
+  fs.writeFileSync(victim, "ORIGINAL_VICTIM\n", { encoding: "utf8", mode: 0o600 });
+  const fake = makeFakeRepo({
+    ...FILES,
+    "tools/review_pack.py": "import sys\nsys.exit(0)\n",
+  });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await api.set([{ target: WARY, action: "ok" }]);
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const sheetPath = path.join(wt, SHEET);
+    const saved = fs.readFileSync(sheetPath, "utf8");
+    const toolPath = path.join(wt, "tools", "review_pack.py");
+    for (const [label, target] of [["live", victim], ["dangling", victimDangling]]) {
+      fs.writeFileSync(toolPath, [
+        "import os, sys",
+        "if '--check' in sys.argv: sys.exit(0)",
+        "if '--write' in sys.argv:",
+        "    os.unlink('docs/review/text_review.csv')",
+        `    os.symlink(${JSON.stringify(target)}, 'docs/review/text_review.csv')`,
+        "    sys.stderr.write('boom\\n')",
+        "    sys.exit(2)",
+      ].join("\n") + "\n", "utf8");
+      await assert.rejects(() => api.commit(), (e) => { assertNoAbsPath(e.message, [outsideBase, fake.root, wt]); return e.status === 403; }, `${label}: commit rollback refused`);
+      if (label === "live") {
+        assert.equal(fs.readFileSync(victim, "utf8"), "ORIGINAL_VICTIM\n", "victim not overwritten or truncated");
+        assert.equal(fs.statSync(victim).mode & 0o777, 0o600, "victim mode untouched");
+      } else {
+        assert.equal(fs.existsSync(victimDangling), false, "dangling target not created");
+      }
+      fs.unlinkSync(sheetPath);
+      fs.writeFileSync(sheetPath, saved, "utf8");
+    }
+  } finally {
+    fake.cleanup();
+    fs.rmSync(outsideBase, { recursive: true, force: true });
   }
 }));

@@ -1,13 +1,12 @@
 /* Timeline board (idea-3147 T2b). Uses the --tl-* tokens of .shell-v2-timeline, dark and light. Body text is 13px or more. */
-.tb { --tb-teal: #3fd4b4; --tb-teal-bg: #0f2f33; --tb-teal-line: #2fb59a; --tb-name: 170px; display: flex; flex-direction: column; flex: 1 1 0; gap: 4px; min-width: 0; min-height: 0; overflow: hidden; padding: 2px 2px; font-size: 13px; }
-html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9f3ee; --tb-teal-line: #0a7a6c; }
+.tb { --tb-name: 170px; display: flex; flex-direction: column; flex: 1 1 0; gap: 4px; min-width: 0; min-height: 0; overflow: hidden; padding: 2px 2px; font-size: 13px; }
 .tb button { min-height: 32px; }
 .tb button.tb-it { min-height: 24px; }
 .tb-counts { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 2px 4px 0; }
 .tb-asof { flex: none; color: var(--text-2); font-size: 13px; }
 .tb-spring { flex: 1 1 0; }
 .tb-tile {
-  --c: var(--tb-teal); --bg: var(--tb-teal-bg);
+  --c: var(--tl-teal); --bg: var(--tl-teal-bg);
   display: inline-grid; flex: none; grid-template-columns: auto auto auto; grid-auto-rows: auto; align-items: center; column-gap: 6px; row-gap: 0; text-align: left; max-width: 100%;
   padding: 3px 12px 3px 10px; border: 1px solid color-mix(in srgb, var(--c) 55%, transparent); border-radius: 16px; background: var(--bg); color: var(--c); white-space: nowrap;
 }
@@ -23,7 +22,7 @@ html[data-theme="light"] .tb, .light .tb { --tb-teal: #0a6458; --tb-teal-bg: #d9
 .tb-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; flex: 1 1 auto; margin: 0; padding: 0 2px; list-style: none; color: var(--text-2); font-size: 12.5px; line-height: 1.2; }
 .tb-legend li::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 5px; border-radius: 2px; border: 1.5px solid; vertical-align: -1px; }
 .tb-legend [data-k="fin"]::before { border-color: var(--tl-mint); background: var(--tl-mint-bg); }
-.tb-legend [data-k="run"]::before { border-color: var(--tb-teal-line); background: var(--tb-teal); }
+.tb-legend [data-k="run"]::before { border-color: var(--tl-teal-line); background: var(--tl-teal); }
 .tb-legend [data-k="rev"]::before { border-color: var(--tl-lilac); background: repeating-linear-gradient(135deg, var(--tl-lilac-bg) 0 3px, transparent 3px 6px); }
 .tb-legend [data-k="blk"]::before { border-color: var(--tl-coral); background: var(--tl-coral); }
 .tb-legend [data-k="com"]::before { border-style: dashed; border-color: var(--text-3); }
@@ -69,8 +68,8 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-it[data-kind="fin"] b { color: var(--text-1); }
 .tb-it[data-kind="fin"] small { flex: none; max-width: none; color: var(--text-2); }
 .tb-it[data-kind="run"], .tb-it[data-kind="rev"], .tb-it[data-kind="noagent"], .tb-it[data-kind="stale"] { border-radius: 14px; padding-inline: 10px; }
-.tb-it[data-kind="run"] { border: 1.5px solid var(--tb-teal-line); background: var(--tb-teal-bg); color: var(--text-1); }
-.tb-it[data-kind="run"] em { background: var(--tb-teal); color: var(--tl-on-accent); border-radius: 8px; padding: 0 7px; }
+.tb-it[data-kind="run"] { border: 1.5px solid var(--tl-teal-line); background: var(--tl-teal-bg); color: var(--text-1); }
+.tb-it[data-kind="run"] em { background: var(--tl-teal); color: var(--tl-on-accent); border-radius: 8px; padding: 0 7px; }
 .tb-dot { margin-inline-end: 2px; }
 .tb-dot > i { border-radius: 50% !important; }
 .tb-dot > i::after { border-radius: 50% !important; }

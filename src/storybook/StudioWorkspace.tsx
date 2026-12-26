@@ -131,7 +131,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [brokenOnly, setBrokenOnly] = useState(false);
   const [facets, setFacets] = useState<Record<Facet, string>>({ act: "", faction: "", area: "", speaker: "" });
   const [scene, setScene] = useState<StudioGraphScene>({ kind: "quests" });
-  const [filtersOpen, setFiltersOpen] = useState(() => !isPhone());
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [graphRequest, setGraphRequest] = useState<StudioGraphRequest | null>(null);
   const [graphEnabled, setGraphEnabled] = useState(() => typeof window !== "undefined" &&
     studioGraphAllowed(window.innerWidth, window.navigator.userAgent));

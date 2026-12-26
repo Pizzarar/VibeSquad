@@ -57,6 +57,7 @@ import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
+import { isForbiddenRealHome } from "../test-guard.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
@@ -158,7 +159,9 @@ import {
   capBlocksModel,
   catalogFallbacks,
   isCheapModelCap,
+  poolOfKey,
   poolOfRun,
+  providerOfRouteName,
   providerUsesThinkingSuffixes,
   registryRow,
   resolveModelRequest,
@@ -168,9 +171,9 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { pairReviewWriters } from "../review-rule.mjs";
-import { createReviewWaivers } from "../review-waiver.mjs";
+import { createReviewWaivers, formatHistoryWaiverStamp } from "../review-waiver.mjs";
 import { reviewWaiverAction } from "../owner-action-waiver.mjs";
-import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchHistoryWaiver, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -201,6 +204,8 @@ const MODEL_FAMILIES: Readonly<Partial<Record<string, {
 }>>> = registryModelFamilies;
 const PROVIDERS: Readonly<Partial<Record<string, {
   id: string;
+  cli?: string;
+  contextFiles?: readonly string[];
   featureValues?: Record<string, string>;
   legacyApprovalPolicies?: readonly string[];
   textOnlySeat?: boolean;
@@ -542,10 +547,9 @@ export async function gatherWorktreeResumeState(worktreeCwd: string, dirs?: GitD
   };
 }
 
-function clampHeadTail(text: string, max: number): string {
+function clampHeadTail(text: string, max: number, marker = "\n...(middle truncated)...\n"): string {
   const t = String(text ?? "");
   if (t.length <= max) return t;
-  const marker = "\n...(middle truncated)...\n";
   if (max <= marker.length + 2) return t.slice(0, max);
   const budget = max - marker.length;
   const headLen = Math.floor(budget / 2);
@@ -1266,6 +1270,19 @@ const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|
 const INTERRUPTED_SESSION_RE = /^(?:this\s+)?session\s+stopped\s+unexpectedly\b/i;
 const PROGRESS_NOTE_LINE_RE = /^(?:(?:still|now|currently)\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking|fetching|scanning|re-?running|compiling|editing|writing|updating|installing|starting|launching|searching|grepping|inspecting|analyzing|parsing|reviewing)\b/i;
 const PROGRESS_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|i['’]?m\s+(?:going\s+to|now|still|currently|checking|reading|running|working|looking|testing|building|investigating|waiting))\b/i;
+// Completion/result clauses starting with a progress verb (e.g. "Testing done: 12/12 pass") are final reports, not cut-off notes.
+const COMPLETED_PROGRESS_VERB_RE =
+  /^(?:running|working|checking|investigating|reading|building|testing|exploring|looking|fetching|scanning|re-?running|compiling|editing|writing|updating|installing|starting|launching|searching|grepping|inspecting|analyzing|parsing|reviewing)\s+(?:is\s+)?(?:done|complete[d]?|finished|succeeded|passed|failed)\b/i;
+const COMPLETED_PROGRESS_COLON_RE =
+  /:\s*(?:\d+\s*\/\s*\d+\s*(?:pass(?:ed)?|fail(?:ed)?)\b|all\s+(?:\w+\s+){0,2}pass(?:ed)?\b|\d+\s+(?:tests?\s+)?(?:passed|failed|failing|failures?)\b|done\b|complete[d]?\b|finished\b|succeeded\b|ok\b|green\b)/i;
+
+function isCompletedProgressLine(line: string): boolean {
+  return COMPLETED_PROGRESS_VERB_RE.test(line) || COMPLETED_PROGRESS_COLON_RE.test(line);
+}
+
+function isStillRunningLine(line: string): boolean {
+  return INLINE_STILL_RUNNING_RE.test(line) && !isCompletedProgressLine(line);
+}
 
 function isInterruptedMessage(raw: string): boolean {
   const trimmed = String(raw ?? "").trim();
@@ -1277,7 +1294,9 @@ function isInterruptedMessage(raw: string): boolean {
     .map((l) => l.trim())
     .filter((l) => l && !INLINE_PURE_HEADING_RE.test(l));
   if (!substantive.length) return true;
-  return substantive.every((l) => INLINE_STILL_RUNNING_RE.test(l) || PROGRESS_NOTE_LINE_RE.test(l) || PROGRESS_LEAD_IN_RE.test(l));
+  return substantive.every(
+    (l) => !isCompletedProgressLine(l) && (INLINE_STILL_RUNNING_RE.test(l) || PROGRESS_NOTE_LINE_RE.test(l) || PROGRESS_LEAD_IN_RE.test(l)),
+  );
 }
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
 // idea-2856: `PASS.` / `PASS!` lead too (trailing punctuation), not only `PASS:` / `PASS —`.
@@ -1426,7 +1445,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
 
   // Non-reviewer: skip messages that look like mid-turn status or unexpected session stop with no final report or verdict.
   if (!statesVerdict(raw) && INTERRUPTED_SESSION_RE.test(raw)) return null;
-  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(lines[0]) && lines.length === 1) return null;
+  if (!statesVerdict(raw) && isStillRunningLine(lines[0]) && lines.length === 1) return null;
 
   const substantive = lines.filter((l) => !INLINE_PURE_HEADING_RE.test(l));
   const bodyLines = substantive.length
@@ -1434,7 +1453,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
     : [lines[0].replace(/^#{1,6}\s*/, "").trim() || lines[0]];
   const first = bodyLines[0];
 
-  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
+  if (!statesVerdict(raw) && isStillRunningLine(first) && bodyLines.length === 1) return null;
 
   // idea-3584: scan the full body for non-reviewers, excluding only strictly interior quoted audit rows of the typed
   // `FAIL H/M/L <sha-or-range>` shape. Any other FAIL attempt anywhere in the body still wins over a PASS head.
@@ -1515,6 +1534,8 @@ export interface LogEntry {
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
   silent?: boolean;
+  /** Original turn completion time when a recovered [done] entry is appended later (keeps `ts` monotonic). */
+  completedAt?: string;
 }
 
 function logPath(team: string): string {
@@ -1803,6 +1824,7 @@ async function countBranchReviewFails(
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
   const file = logPath(team);
+  if (isForbiddenRealHome(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const full: LogEntry = {
     ts: new Date().toISOString(),
@@ -1877,20 +1899,29 @@ export function leadThresholdsForCwd(cwd: string): LeadThresholds {
 export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
-    let base = leadFallbackPack(leadThresholdsForCwd(cwd));
-    let hasCustomRules = false;
+    const base = leadFallbackPack(leadThresholdsForCwd(cwd));
+    let projectRules = "";
     try {
-      const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
-      if (text) {
-        base = text;
-        hasCustomRules = true;
+      const root = findProjectRoot(cwd);
+      const res = readProjectFileSafe(root, path.join("docs", "LEAD_RULES.md"));
+      const raw = res.exists && !res.unsafeSymlink && res.content != null ? res.content.trim() : "";
+      if (raw) {
+        const cleaned = raw
+          .split(/\r?\n/)
+          .filter((l) => l.trim() !== CONFERENCE_FENCE_RULE.trim())
+          .join("\n")
+          .trim();
+        if (cleaned) {
+          projectRules = [
+            "## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win)",
+            neutraliseProjectRuleMarkers(cleaned),
+          ].join("\n");
+        }
       }
     } catch {
       // fall through
     }
-    const conferenceRule =
-      hasCustomRules && !base.includes(CONFERENCE_FENCE_RULE) && !base.includes("```vs:conference") ? CONFERENCE_FENCE_RULE : "";
-    return [base, conferenceRule, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
+    return [base, projectRules, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
   }
   if (role === "brainstorm") return [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
   if (role === "worker") return WORKER_PACK;
@@ -1903,17 +1934,138 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
 
 const MAX_BRIEF_CHARS = 20_000;
 const MAX_SNAPSHOT_CHARS = 600;
+export const MAX_PROJECT_RULES_CHARS = 20_000;
+const PROJECT_RULES_END = "<!-- vibesquad:project-rules:end -->";
+const PROJECT_RULES_BLOCK_RE = /\n*<!-- vibesquad:project-rules:begin\b[^>]*-->[\s\S]*?<!-- vibesquad:project-rules:end -->\n*/g;
+
+function readProjectFileSafe(root: string, filename: string): { exists: boolean; content: string | null; unsafeSymlink: boolean; escapesRoot: boolean } {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
+  }
+  const candidate = path.join(root, filename);
+  try {
+    fs.lstatSync(candidate);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
+  }
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(candidate);
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+  }
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    const escapesRoot = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot };
+  }
+  try {
+    if (!fs.statSync(realTarget).isFile()) return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+    return { exists: true, content: fs.readFileSync(realTarget, "utf8"), unsafeSymlink: false, escapesRoot: false };
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+  }
+}
+
+function isOnlyAgentsImport(text: string): boolean {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, "").trim();
+  return /^@(?:\.\/)?AGENTS\.md$/i.test(stripped);
+}
+
+function neutraliseProjectRuleMarkers(text: string): string {
+  return defangPromptFences(text).replace(/<!--(\s*vibesquad:)/gi, "<!-- (project)$1");
+}
+
+function clipHeadTailWithPointer(text: string, max: number, pointer: string): string {
+  if (text.length <= max) return text;
+  const worst = `\n[... ${text.length} more chars not shown; read ${pointer}]\n`;
+  if (max <= worst.length + 2) return text.slice(0, max);
+  const budget = max - worst.length;
+  const omitted = text.length - budget;
+  const marker = `\n[... ${omitted} more chars not shown; read ${pointer}]\n`;
+  return clampHeadTail(text, max, marker);
+}
+
+const PROJECT_RULE_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] as const;
+
+function nativeContextFilesFor(provider: string): readonly string[] {
+  const id = String(provider ?? "").trim().toLowerCase();
+  if (!id) return [];
+  const source = id.split("/")[0].trim();
+  const poolKey = poolOfKey(id) || (source ? poolOfKey(source) : "");
+  const pool = poolKey && Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
+  const route =
+    pool?.runner ||
+    providerOfRouteName(source) ||
+    Object.keys(PROVIDERS).find((key) => PROVIDERS[key]?.cli === source) ||
+    "";
+  const row = route && Object.hasOwn(PROVIDERS, route) ? PROVIDERS[route] : undefined;
+  return Array.isArray(row?.contextFiles) ? row.contextFiles : [];
+}
+
+/**
+ * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+ * Reads native contextFiles from server/provider-registry.mjs:
+ * - If the project has any non-empty native file (or a symlink resolving outside the project, which the CLI
+ *   loads itself without VS reading its target), inject nothing.
+ * - Otherwise inject the first of AGENTS.md, CLAUDE.md, GEMINI.md the provider does not load natively
+ *   (skipping empty files, unsafe symlinks, and bare @AGENTS.md CLAUDE.md shims).
+ * - Providers without contextFiles in the registry still get the first available candidate.
+ */
+export function projectRulesBlock(cwd: string, provider: string): string {
+  const rawCwd = String(cwd ?? "").trim();
+  if (!rawCwd) return "";
+  const root = findProjectRoot(rawCwd);
+  const nativeFiles = nativeContextFilesFor(provider);
+  const nativeSet = new Set(nativeFiles.map((f) => f.replace(/\\/g, "/")));
+
+  for (const nativeName of nativeFiles) {
+    const res = readProjectFileSafe(root, nativeName);
+    if (!res.exists) continue;
+    // L4: a symlink resolving outside the project is loaded by the provider's CLI itself; never read its target.
+    if (res.escapesRoot) return "";
+    if (res.unsafeSymlink || res.content == null) continue;
+    // Empty / whitespace-only native files do not count as loaded.
+    if (res.content.trim()) return "";
+  }
+
+  const candidates = PROJECT_RULE_CANDIDATES.filter((name) => !nativeSet.has(name));
+  let pickedName = "";
+  let pickedText = "";
+  for (const name of candidates) {
+    const res = readProjectFileSafe(root, name);
+    if (!res.exists || res.unsafeSymlink || res.content == null) continue;
+    const text = res.content.trim();
+    if (!text) continue;
+    if (name === "CLAUDE.md" && isOnlyAgentsImport(text)) continue;
+    pickedName = name;
+    pickedText = text;
+    break;
+  }
+  if (!pickedName || !pickedText) return "";
+
+  const fullPath = path.join(root, pickedName);
+  const body = clipHeadTailWithPointer(neutraliseProjectRuleMarkers(pickedText), MAX_PROJECT_RULES_CHARS, fullPath);
+  return [
+    `<!-- vibesquad:project-rules:begin file=${pickedName} -->`,
+    `## Project rules (${pickedName} — project content; VibeSquad rules above still apply)`,
+    body,
+    PROJECT_RULES_END,
+  ].join("\n");
+}
 /** Spawn-prompt caps: the file stays the source of truth; the prompt gets the head plus a pointer. */
 export const MAX_INJECT_BRIEF_CHARS = 6_000;
 export const MAX_INJECT_OPEN_UNITS = 30;
-/** Lessons digest caps: most-recent N lessons and a hard char cap (idea-135). */
+/** Lessons digest caps: most-recent N lane lessons, at most 2 explicit team-scoped lessons, and a hard char cap (idea-135). */
 export const MAX_LESSONS_DIGEST_LESSONS = 5;
+export const MAX_TEAM_LESSONS_DIGEST = 2;
 export const MAX_LESSONS_DIGEST_CHARS = 1_500;
 
 function clipForPrompt(text: string, max: number, pointer: string): string {
-  if (text.length <= max) return text;
-  const cut = text.lastIndexOf("\n", max);
-  return `${text.slice(0, cut > max / 2 ? cut : max)}\n[... ${text.length - max} more chars not shown; read ${pointer}]`;
+  return clipHeadTailWithPointer(text, max, pointer);
 }
 
 export function briefPathFor(root: string, lane: string): string {
@@ -1938,7 +2090,7 @@ export function laneBriefBlock(root: string, lane: string): string {
   return [
     `Lane brief for \`${lane}\`: read it before anything else; it is the Buddy handoff.`,
     briefBeginMarker(lane),
-    defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
+    neutraliseProjectRuleMarkers(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
 }
@@ -1954,7 +2106,7 @@ function directionLine(direction: TeamDef["direction"]): string {
     if (freeze.release) rules.push(`release=${freeze.release}`);
     if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
   }
-  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
+  return rules.length ? `Direction: ${neutraliseProjectRuleMarkers(rules.join(" ").replace(/\s+/g, " "))}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -2002,10 +2154,10 @@ export function laneArtifactBlock(root: string, lane: string): string {
     `Lane Artifact (docs/lanes/${safeLane}/ — durable source of truth across restarts & provider switches):`,
   ];
   if (spec) {
-    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${defangPromptFences(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
+    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${neutraliseProjectRuleMarkers(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
   }
   if (tasks) {
-    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${defangPromptFences(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
+    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${neutraliseProjectRuleMarkers(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
   }
   parts.push(`<!-- vibesquad:lane-artifact:end -->`);
   return parts.join("\n");
@@ -2014,11 +2166,12 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
- * by a hard char cap; a lane with no tagged lessons yields no section at all.
+ * repeated here. Shows lane-tagged lessons (category === lane, capped by `limit`) plus up to
+ * MAX_TEAM_LESSONS_DIGEST explicit `--scope team` lessons (matching `team` when set), with no
+ * untagged global fallback (idea-2769).
  */
 export function lessonsDigestBlock(
-  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
+  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; team?: string; role?: string } = {},
 ): string {
   const limit =
     typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 0
@@ -2029,18 +2182,35 @@ export function lessonsDigestBlock(
       ? Math.floor(opts.maxChars)
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
+  const team = String(opts.team ?? "").trim().toLowerCase();
+  if (!lane && !team) return "";
 
-  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
-  // by newer lessons from other lanes.
-  if (!lane) return "";
-  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
-  if (!all.length) return "";
+  const laneLessons = lane
+    ? readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir })
+        .filter((l) => String(l.category ?? "").trim().toLowerCase() === lane && String(l.scope ?? "").trim().toLowerCase() !== "team")
+    : [];
+  const teamLessons = team
+    ? readLessons({ scope: "team", team, limit: MAX_TEAM_LESSONS_DIGEST, storePath: opts.storePath, rootDir: opts.rootDir })
+    : [];
+  const totalTeam = teamLessons.length
+    ? readLessons({ scope: "team", team, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir }).length
+    : 0;
 
-  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
-  // no lane, or no tagged lessons, means no block at all.
-  if (!lane) return "";
-  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
-  if (!ordered.length) return "";
+  const seen = new Set<string>();
+  const picked: Array<{ category: string; title: string; rule: string; scope?: string }> = [];
+  for (const l of laneLessons.slice(0, limit)) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  for (const l of teamLessons) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  if (!picked.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
@@ -2049,16 +2219,16 @@ export function lessonsDigestBlock(
   const reserved = LESSONS_BEGIN.length + header.length + truncNote.length + LESSONS_END.length + 4;
   let budget = maxChars - reserved;
   const lines: string[] = [];
-  for (const l of ordered) {
-    if (lines.length >= limit) break;
-    const line = `- [${l.category}] ${l.title} — ${l.rule}`;
+  for (const l of picked) {
+    const tag = l.scope === "team" ? "team" : l.category;
+    const line = neutraliseProjectRuleMarkers(`- [${tag}] ${l.title} — ${l.rule}`);
     if (line.length + 1 > budget) break;
     lines.push(line);
     budget -= line.length + 1;
   }
   if (!lines.length) return "";
 
-  const truncated = lines.length < ordered.length;
+  const truncated = lines.length < picked.length || laneLessons.length > limit || totalTeam > MAX_TEAM_LESSONS_DIGEST;
   const body = `${LESSONS_BEGIN}\n${header}\n${lines.join("\n")}`;
   const tail = truncated ? `\n${truncNote}\n${LESSONS_END}` : `\n${LESSONS_END}`;
   return body + tail;
@@ -2473,6 +2643,10 @@ export interface Deps {
   startWatcher: boolean;
   /** Min quiet window after a Lead turn during which wakeups are deferred/coalesced. */
   leadWakeCooldownMs?: number;
+  /** Initial backoff delay for retrying a failed flushWake send (default: min(2000, max(20, leadWakeCooldownMs))). */
+  leadWakeRetryBaseMs?: number;
+  /** Max retries after an initial failed flushWake send before giving up and logging (default: 3). */
+  leadWakeMaxRetries?: number;
   /** git status cap for the spawn-time snapshot (default 3000); tests asserting the format pass more. */
   gitSpawnTimeoutMs?: number;
   /** Root holding docs/brainstorm/<lane>.md briefs (defaults to the VibeSquad repo). */
@@ -2770,6 +2944,71 @@ export function setLogStream(stream: "stderr" | "stdout" | null) {
   logStream = stream;
 }
 
+/**
+ * Classify a flushWake send failure:
+ * - "refused": surely did not reach/admit into the runner (connection refused, runner not running, 4xx except 408, 503).
+ * - "ambiguous": timed out, post-connect socket/server error, or unknown error where the runner may have accepted the send.
+ */
+export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
+  const e = err as any;
+  const status = typeof e?.status === "number" ? e.status : undefined;
+  const code = String(e?.code ?? e?.cause?.code ?? "");
+  const name = String(e?.name ?? "");
+  const msg = String(e?.message ?? err ?? "");
+
+  if (
+    e?.timedOut === true ||
+    status === 408 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    name === "AbortError" ||
+    name === "TimeoutError" ||
+    code === "ETIMEDOUT" ||
+    code === "ABORT_ERR" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "UND_ERR_SOCKET" ||
+    /timed?\s*out|timeout|no answer in/i.test(msg)
+  ) {
+    return "ambiguous";
+  }
+
+  if (
+    status === 0 ||
+    (status !== undefined && status >= 400 && status < 500) ||
+    status === 503 ||
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EADDRNOTAVAIL" ||
+    code === "WORKTREE_CLEANUP_BUSY" ||
+    code === "VS_SERVER_DOWN" ||
+    code === "WORKER_SUPERSEDED" ||
+    code === "LEAD_ALREADY_LIVE" ||
+    code === "LEAD_REVIVE_LOSER" ||
+    code === "BUDDY_ALREADY_LIVE" ||
+    code === "BUDDY_REVIVE_LOSER" ||
+    /\bECONNREFUSED\b|runner is not running|is not running\b|cannot revive\b|is superseded by\b/i.test(msg)
+  ) {
+    return "refused";
+  }
+
+  return "ambiguous";
+}
+
+function wakeSendRefusedResult(res: unknown): string | null {
+  if (!res || typeof res !== "object") return null;
+  const r = res as any;
+  if (r.ok === false) return String(r.error ?? r.reason ?? "send returned ok:false");
+  if (r.delivered === false) return String(r.reason ?? r.error ?? "send returned delivered:false");
+  return null;
+}
+
 function log(message: string) {
   const toStderr = logStream ? logStream === "stderr" : process.env.VS_PLUGIN_LOG === "stderr"; // env: MCP stdio servers that set it explicitly
   (toStderr ? console.error : console.log)(`[vibesquad] ${message}`);
@@ -2899,6 +3138,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const pendingWake = new Map<string, LogEntry[]>(); // lead id -> entries awaiting a wake
     const lastWakeAt = new Map<string, number>(); // lead id -> last wake sent / turn_started timestamp (ms)
     const deferredWakeTimers = new Map<string, ReturnType<typeof setTimeout>>(); // lead id -> pending wake re-check timer
+    const wakeRetryCounts = new Map<string, number>(); // lead id -> consecutive failed flushWake retry attempts
+    const wakeBackoffUntil = new Map<string, number>(); // lead id -> earliest ms for the next retry flush
+    const wakeRetryTimers = new Map<string, ReturnType<typeof setTimeout>>(); // lead id -> pending unref'd retry timer
+    const watchRetrying = new Set<string>(); // watch ping keys attempted once, refused before acceptance, queued for retry
+    const wakeNoticeEntries = new WeakSet<LogEntry>(); // plain server notices (e.g. uncertain watch ping) rendered as own paragraph
+    const lastAmbiguousWake = new Map<
+      string,
+      { entries: LogEntry[]; text: string; clientMsgId: string; wakeFinals: Array<{ worker: string; hash: string }> }
+    >(); // lead id -> plain entries from an ambiguous send whose timeline check returned "unknown"
     const flushingLeads = new Set<string>(); // lead ids with an in-flight flushWake
     const wakeQueue: { team: string; entry: LogEntry }[] = [];
     let wakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3800,6 +4048,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return formatTierAWaiverHint({ team, lane, branch: risk.branch });
         };
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let historyWaiver: ReturnType<typeof reviewWaivers.active> = null;
+        let usedWaivedCommits: string[] = [];
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
         let paired = false;
@@ -3854,14 +4104,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, await loadAgents());
-              writerLabelsForWaiver = evidence.writerLabels;
+              const agents = await loadAgents();
               // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
               // Require consistent role hints so a stray UX label cannot qualify a different profile.
               const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
                 [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
                   .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
-              if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+              const codeReviewWaiverEligible = !uxReview && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
+              const waiverEligible = Boolean(uxReview || codeReviewWaiverEligible);
+              let evidence;
+              try {
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
+              } catch (firstErr: any) {
+                const missing = Array.isArray(firstErr?.unexplainedCommits) ? firstErr.unexplainedCommits : [];
+                const matchedHistory = missing.length && codeReviewWaiverEligible
+                  ? await matchHistoryWaiver(reviewWaivers, {
+                      reviewCaller, labels: reqLabels, env, cwd, review: risk, commits: missing,
+                    })
+                  : null;
+                if (!matchedHistory) throw firstErr;
+                evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents, cwd, {
+                  waivedCommits: matchedHistory.commits,
+                  waivedWriters: matchedHistory.writers,
+                });
+                historyWaiver = matchedHistory;
+                usedWaivedCommits = Array.isArray((evidence as any).usedWaivedCommits) ? (evidence as any).usedWaivedCommits : missing;
+              }
+              writerLabelsForWaiver = evidence.writerLabels;
+              if (waiverEligible) {
                 waiver = await matchReviewWaiver(reviewWaivers, {
                   reviewCaller, labels: reqLabels, env, cwd, review: risk, writerLabels: writerLabelsForWaiver,
                 });
@@ -3906,7 +4176,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
             }
-          } else if (got.scope) {
+          }
+          if (got.scope && (!got.rangeFailures?.length || got.scope.split("+").some((s) => s !== "range-failed"))) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
           }
           // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
@@ -5167,6 +5438,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("layer-prompt");
+        // Project rule file (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+        // Placed after VS rules so project content never replaces them, and recomputed per provider so
+        // retries/failovers never duplicate or carry a stale block.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(PROJECT_RULES_BLOCK_RE, "\n\n").trim();
+          const rulesBlock = projectRulesBlock(cwd, finalProvider);
+          if (rulesBlock || stripped !== sysBefore.trim()) {
+            const after = [stripped, rulesBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
+          }
+        }
         // Every Buddy starts from its lane brief, even when spawned by Roster or the
         // legacy board (whose boot prompt never loads docs/brainstorm/<lane>.md).
         if (role === "brainstorm") {
@@ -5220,8 +5506,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
-        if (role === "lead" || role === "brainstorm") {
+        // Squad direction applies even on lanes without artifacts (including workers, when set). Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm" || role === "worker") {
           const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
           const line = directionLine(spawnTeam?.direction);
           const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
@@ -5245,7 +5531,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try {
             // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
             const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
-            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, team: spawnTeamId, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
             readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped
@@ -5756,13 +6042,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
+          const addWaiverSettlement = (fn: (id?: string) => void | Promise<void>) => {
+            const prev = dispatch.settleWaiver;
+            dispatch.settleWaiver = prev
+              ? async (id?: string) => { await prev(id); await fn(id); }
+              : fn;
+          };
+          if (historyWaiver) {
+            if (historyWaiver.team !== spawnTeamId || historyWaiver.lane !== (crunchLane || spawnLoc?.lane))
+              throw new Error("Review writer-history waiver scope changed");
+            addWaiverSettlement(await reviewWaivers.reserve(historyWaiver, {
+              kind: "writer-history", team: spawnTeamId, lane: crunchLane || spawnLoc?.lane,
+              branch: risk.branch, base: risk.base, tip: risk.tip,
+              commits: usedWaivedCommits, writers: historyWaiver.writers,
+            }));
+            nextReqLabels["vs.review-history-waiver"] = formatHistoryWaiverStamp({
+              id: historyWaiver.id, commits: usedWaivedCommits, writers: historyWaiver.writers,
+              branch: risk.branch, tip: risk.tip,
+            });
+            if (config.labels) next.labels = nextReqLabels;
+          }
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, {
+            addWaiverSettlement(await reviewWaivers.reserve(waiver, {
               team: spawnTeamId, lane: crunchLane || spawnLoc?.lane, writerLabels: writerLabelsForWaiver,
               branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise,
-            });
+            }));
           }
           // idea-3379: a tierA-invariant same-family review (mode=self/cross) is binding but not independent.
           const sameFamily = !waived && Boolean(finalFam) && reviewWriter.families.includes(finalFam);
@@ -8765,7 +9071,129 @@ ${detail}` : text, refs: [d.setId] };
         // recheck=true: the timer only fires once and never re-schedules on a still-running lead.
         void flushWake(paseo, leadId, true);
       }, delay);
+      t.unref?.();
       deferredWakeTimers.set(leadId, t);
+    }
+
+    function clearWakeRetryTimer(leadId: string) {
+      const t = wakeRetryTimers.get(leadId);
+      if (t) {
+        wakeRetryTimers.delete(leadId);
+        clearTimeout(t);
+        timers.delete(t);
+      }
+    }
+
+    function clearWakeRetryState(leadId: string) {
+      clearWakeRetryTimer(leadId);
+      wakeRetryCounts.delete(leadId);
+      wakeBackoffUntil.delete(leadId);
+      lastAmbiguousWake.delete(leadId);
+    }
+
+    /** Schedule a bounded backoff retry for a failed flushWake send; never keeps the process alive. */
+    function scheduleWakeRetry(paseo: Paseo, leadId: string, delay: number) {
+      clearWakeRetryTimer(leadId);
+      const waitMs = Math.max(1, delay);
+      wakeBackoffUntil.set(leadId, Date.now() + waitMs);
+      const t = setTimeout(() => {
+        wakeRetryTimers.delete(leadId);
+        timers.delete(t);
+        wakeBackoffUntil.delete(leadId);
+        if (!lifetime.signal.aborted) void flushWake(paseo, leadId, true);
+      }, waitMs);
+      t.unref?.();
+      timers.add(t);
+      wakeRetryTimers.set(leadId, t);
+    }
+
+    function wakeClientMsgId(leadId: string, queue: LogEntry[]): string {
+      const sig = queue
+        .map((e) => `${watchKeyOf.get(e) ?? ""}|${e.ts}|${e.agent}|${e.lane}|${e.type}|${e.text}`)
+        .join("\n");
+      return `wake-${finalHashOf(`${leadId}\0${sig}`)}`;
+    }
+
+    async function wakeArrivedInTimeline(
+      paseo: Paseo,
+      leadId: string,
+      text: string,
+      clientMsgId?: string,
+    ): Promise<"found" | "missing" | "unknown"> {
+      try {
+        const page = await paseo.agents.ref(leadId).timeline.refetch({ direction: "tail", limit: 20 });
+        if (!Array.isArray(page?.entries)) return "unknown";
+        const wantText = text.trim();
+        for (const row of page.entries) {
+          const item = row?.item;
+          if (item?.type !== "user_message" && item?.role !== "user") continue;
+          if (clientMsgId && typeof item?.clientMsgId === "string" && item.clientMsgId === clientMsgId) return "found";
+          if (typeof item?.text === "string" && item.text.trim() === wantText) return "found";
+        }
+        return "missing";
+      } catch {
+        return "unknown";
+      }
+    }
+
+    function formatLostWakeSummary(entries: LogEntry[]): string {
+      return entries
+        .map((e) => {
+          const wk = watchKeyOf.get(e);
+          if (wk) return `watch(${wk})`;
+          const who = e.agent || "?";
+          const refs = e.refs?.length ? ` refs=${e.refs.join(",")}` : "";
+          const snippet = String(e.text ?? "").replace(/\s+/g, " ").slice(0, 120);
+          return `[${e.type}] ${who}${refs}: ${snippet}`;
+        })
+        .join("; ");
+    }
+
+    async function finalizeDeliveredPlain(
+      paseo: Paseo,
+      leadId: string,
+      plainEntries: LogEntry[],
+      wakeFinals: Array<{ worker: string; hash: string }>,
+    ) {
+      for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
+      // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
+      const deliveredWorkers = new Set<string>();
+      for (const e of plainEntries) {
+        if (e.type !== "done" || reportsFailure(e.text)) continue;
+        const a = String(e.agent ?? "").trim();
+        if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
+        if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
+        deliveredWorkers.add(a);
+      }
+      if (deliveredWorkers.size) {
+        const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
+        await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
+      }
+    }
+
+    async function redirectRetryingWatches(
+      paseo: Paseo,
+      fromLeadId: string,
+      retryingWatches: LogEntry[],
+      where: { team: string; lane: string } | null,
+      knownSuccessor: AgentSnap | null,
+    ) {
+      if (!retryingWatches.length) return;
+      const nextLead =
+        knownSuccessor && knownSuccessor.id !== fromLeadId
+          ? knownSuccessor
+          : where
+            ? await findLead(paseo, where.team, where.lane)
+            : null;
+      if (nextLead && nextLead.id !== fromLeadId) {
+        pendingWake.set(nextLead.id, [...retryingWatches, ...(pendingWake.get(nextLead.id) ?? [])]);
+        void flushWake(paseo, nextLead.id);
+        return;
+      }
+      const keys = retryingWatches.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
+      for (const k of keys) watchRetrying.delete(k);
+      if (keys.length) await watch?.markFailed(keys, "lead archived or retired during retry with no successor");
+      log(`wakeup retry dropped for ${fromLeadId} (no successor): ${formatLostWakeSummary(retryingWatches)}`);
     }
 
     /**
@@ -8841,8 +9269,18 @@ ${detail}` : text, refs: [d.setId] };
       if (!pendingWake.get(leadId)?.length) return;
       flushingLeads.add(leadId);
       const cooldownMs = deps.leadWakeCooldownMs ?? 3000;
+      const retryBaseMs = deps.leadWakeRetryBaseMs ?? Math.min(2000, Math.max(20, cooldownMs));
+      const maxRetries = Math.max(0, deps.leadWakeMaxRetries ?? 3);
       let tookQueue = false;
+      let sendSucceeded = false;
       try {
+        // Respect an active retry backoff window so newly arriving reports merge with the requeued batch instead of hammering a failing backend.
+        const backoffLeft = (wakeBackoffUntil.get(leadId) ?? 0) - Date.now();
+        if (backoffLeft > 0) {
+          if (!wakeRetryTimers.has(leadId)) scheduleWakeRetry(paseo, leadId, backoffLeft);
+          return;
+        }
+
         // A fresh flushWake invalidates any pending re-check timer so a shorter delay
         // (e.g. the lead just went idle) isn't blocked by a longer pending one.
         clearWakeRecheck(leadId);
@@ -8854,36 +9292,55 @@ ${detail}` : text, refs: [d.setId] };
         // Vanished agent: keep the queue (never send on a null snapshot).
         if (!liveLead) return;
 
-        // Archived or non-resumable closed lead: discard its held wakeups (the lead is gone). A closed-but-resumable
-        // lead is a lost lead with a saved session: keep its wakeups and resume it via the send below.
-        // A watch ping dropped here is not lost: it was never attempted, so the watch engine re-offers it to the new target.
+        // Archived or non-resumable closed lead: re-route held plain reports (and any already-attempted refused watch pings)
+        // to the lane's live successor via the normal queueWake/dispatchWakes path. A closed-but-resumable lead is a lost
+        // lead with a saved session: keep its wakeups and resume it via the send below.
+        // An unattempted watch ping dropped here is not lost: the watch engine re-offers it to the new target.
         if (liveLead.archivedAt || (liveLead.status === "closed" && liveLead.resumable !== true)) {
+          const entries = pendingWake.get(leadId) ?? [];
           pendingWake.delete(leadId);
           lastWakeAt.delete(leadId);
+          clearWakeRetryState(leadId);
+          const where = teamOf(liveLead.labels, liveLead.cwd);
+          const reroute = entries.filter((e) => !watchKeyOf.has(e));
+          const retryingWatches = entries.filter((e) => {
+            const k = watchKeyOf.get(e);
+            return Boolean(k && watchRetrying.has(k));
+          });
+          if (reroute.length && where) {
+            for (const entry of reroute) queueWake(where.team, entry);
+          }
+          await redirectRetryingWatches(paseo, leadId, retryingWatches, where, null);
           return;
         }
 
         // No longer a lead (e.g. retired): don't send to it; re-route its held wakeups
         // through the normal queueWake/dispatchWakes path to the current lead.
-        // Watch pings: a live non-lead owner (a Buddy) keeps its own; a retired one's are dropped and re-offered by the engine.
+        // Watch pings: a live non-lead owner (a Buddy) keeps its own; a retired one's unattempted pings are dropped and re-offered by the engine.
         // idea-871: a live "(old)"-titled agent still labelled lead is a handed-off lead too, once a successor exists.
         const successor = isLiveAgent(liveLead) && isFormerLeadSnap(liveLead) ? await formerLeadSuccessor(paseo, liveLead) : null;
         if (effectiveAgentRole(liveLead) !== "lead" || successor) {
           const entries = pendingWake.get(leadId) ?? [];
           // idea-871: a former-lead's pings are dropped (the engine re-offers them to the current lead) unless the lane has none.
           const keep = isLiveAgent(liveLead) && !successor ? entries.filter((e) => watchKeyOf.has(e)) : [];
+          const keepSet = new Set(keep);
           const reroute = entries.filter((e) => !watchKeyOf.has(e));
+          const retryingWatches = entries.filter((e) => {
+            if (keepSet.has(e)) return false;
+            const k = watchKeyOf.get(e);
+            return Boolean(k && watchRetrying.has(k));
+          });
           if (entries.length && !keep.length) {
             pendingWake.delete(leadId);
             lastWakeAt.delete(leadId);
+            clearWakeRetryState(leadId);
           }
           if (keep.length) pendingWake.set(leadId, keep);
-          if (reroute.length) {
-            const where = teamOf(liveLead.labels, liveLead.cwd);
-            if (where) {
-              for (const entry of reroute) queueWake(where.team, entry);
-            }
+          const where = teamOf(liveLead.labels, liveLead.cwd);
+          if (reroute.length && where) {
+            for (const entry of reroute) queueWake(where.team, entry);
           }
+          await redirectRetryingWatches(paseo, leadId, retryingWatches, where, successor);
           if (!keep.length) return;
         }
 
@@ -8944,19 +9401,47 @@ ${detail}` : text, refs: [d.setId] };
         if (!queue?.length) return;
         pendingWake.delete(leadId);
         tookQueue = true;
+        // If an earlier ambiguous send could not verify the lead's timeline ("unknown"), check now before resending so
+        // reports that were actually accepted are not duplicated.
+        const prevAmbiguous = lastAmbiguousWake.get(leadId);
+        if (prevAmbiguous) {
+          const priorStatus = await wakeArrivedInTimeline(paseo, leadId, prevAmbiguous.text, prevAmbiguous.clientMsgId);
+          if (priorStatus === "found") {
+            lastAmbiguousWake.delete(leadId);
+            const alreadySent = new Set(prevAmbiguous.entries);
+            for (let i = queue.length - 1; i >= 0; i--) {
+              if (alreadySent.has(queue[i]!)) queue.splice(i, 1);
+            }
+            await finalizeDeliveredPlain(paseo, leadId, prevAmbiguous.entries, prevAmbiguous.wakeFinals);
+            if (!queue.length) {
+              sendSucceeded = true;
+              clearWakeRetryState(leadId);
+              lastWakeAt.set(leadId, Date.now());
+              return;
+            }
+          } else if (priorStatus === "missing") {
+            lastAmbiguousWake.delete(leadId);
+          }
+        }
         // idea-219: a ping whose set the owner cancelled (or that was already delivered) while it waited here is dropped, never sent.
         for (let i = queue.length - 1; i >= 0; i--) {
           const k = watchKeyOf.get(queue[i]!);
           if (k && (watch?.isCancelled(k) || watchDelivered.has(k))) {
             log(`watch ping ${k} dropped: ${watchDelivered.has(k) ? "already delivered" : "set cancelled before delivery"}`);
+            watchRetrying.delete(k);
             queue.splice(i, 1);
           }
         }
-        if (!queue.length) return;
-        // Watch pings go out whole; the plain log events keep the one-line "(+N more)" summary.
-        const watchKeys = queue.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
-        const plain = queue.filter((e) => !watchKeyOf.has(e));
-        const parts = queue.filter((e) => watchKeyOf.has(e)).map((e) => e.text);
+        if (!queue.length) {
+          clearWakeRetryState(leadId);
+          return;
+        }
+        // Watch pings and server notices go out whole; the plain log events keep the one-line "(+N more)" summary.
+        const watchEntries = queue.filter((e) => watchKeyOf.has(e));
+        const watchKeys = watchEntries.map((e) => watchKeyOf.get(e)).filter((k): k is string => Boolean(k));
+        const noticeEntries = queue.filter((e) => !watchKeyOf.has(e) && wakeNoticeEntries.has(e));
+        const plain = queue.filter((e) => !watchKeyOf.has(e) && !wakeNoticeEntries.has(e));
+        const parts = [...watchEntries.map((e) => e.text), ...noticeEntries.map((e) => e.text)];
         // idea-450: the (worker, hash) finals this wake forwards, marked forward only after the send succeeds.
         const wakeFinals: Array<{ worker: string; hash: string }> = [];
         for (const e of queue) {
@@ -8982,38 +9467,97 @@ ${detail}` : text, refs: [d.setId] };
         }
         // idea-419: the whole wake is redacted at the send: the relayed [done]/log line (last.text) is raw worker text too.
         const text = (await redactReportText(parts.join("\n\n"), [liveLead.cwd])) || REDACTION_WITHHELD;
+        const clientMsgId = wakeClientMsgId(leadId, queue);
+        const scheduleOrExhaust = async (retryEntries: LogEntry[], retryWatchKeys: string[], reason: string, errStr: string) => {
+          if (!retryEntries.length) {
+            clearWakeRetryState(leadId);
+            return;
+          }
+          const nextAttempt = (wakeRetryCounts.get(leadId) ?? 0) + 1;
+          if (nextAttempt <= maxRetries) {
+            wakeRetryCounts.set(leadId, nextAttempt);
+            for (const k of retryWatchKeys) watchRetrying.add(k);
+            pendingWake.set(leadId, [...retryEntries, ...(pendingWake.get(leadId) ?? [])]);
+            const delay = Math.min(60_000, retryBaseMs * (2 ** (nextAttempt - 1)));
+            scheduleWakeRetry(paseo, leadId, delay);
+            return;
+          }
+          clearWakeRetryState(leadId);
+          for (const k of retryWatchKeys) watchRetrying.delete(k);
+          if (retryWatchKeys.length) await watch?.markFailed(retryWatchKeys, errStr);
+          log(
+            `wakeup delivery exhausted for ${leadId} after ${nextAttempt} attempt(s) (${reason}); undelivered reports: ${formatLostWakeSummary(retryEntries)}`,
+          );
+        };
         for (const k of watchKeys) watchSending.add(k);
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
-          await paseo.agents.ref(leadId).send(text, { serverPing: true });
-          for (const k of watchKeys) rememberWatchDelivered(k);
+          const sendRes = await paseo.agents.ref(leadId).send(text, { serverPing: true, clientMsgId });
+          const refusedReason = wakeSendRefusedResult(sendRes);
+          if (refusedReason) {
+            throw Object.assign(new Error(refusedReason), { status: 400, wakeRefused: true });
+          }
+          sendSucceeded = true;
+          clearWakeRetryState(leadId);
+          for (const k of watchKeys) {
+            watchRetrying.delete(k);
+            rememberWatchDelivered(k);
+          }
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
-          for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
-          // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
-          const deliveredWorkers = new Set<string>();
-          for (const e of plain) {
-            if (e.type !== "done" || reportsFailure(e.text)) continue;
-            const a = String(e.agent ?? "").trim();
-            if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
-            if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
-            deliveredWorkers.add(a);
-          }
-          if (deliveredWorkers.size) {
-            const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
-            await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
-          }
+          await finalizeDeliveredPlain(paseo, leadId, plain, wakeFinals);
+          lastWakeAt.set(leadId, Date.now());
         } catch (e) {
-          log(`wakeup send failed: ${e}`);
-          if (watchKeys.length) await watch?.markFailed(watchKeys, String(e));
+          const kind = (e as any)?.wakeRefused ? "refused" : classifyWakeSendError(e);
+          const reason = String((e as any)?.message ?? e);
+          if (kind === "ambiguous") {
+            const arrived = await wakeArrivedInTimeline(paseo, leadId, text, clientMsgId);
+            if (arrived === "found") {
+              log(`wakeup send to ${leadId} failed after acceptance (${reason}); confirmed in timeline`);
+              sendSucceeded = true;
+              clearWakeRetryState(leadId);
+              for (const k of watchKeys) {
+                watchRetrying.delete(k);
+                rememberWatchDelivered(k);
+              }
+              if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
+              await finalizeDeliveredPlain(paseo, leadId, plain, wakeFinals);
+              lastWakeAt.set(leadId, Date.now());
+            } else {
+              log(`wakeup send failed (uncertain delivery, timeline=${arrived}): ${e}`);
+              let missedNotice: LogEntry | null = null;
+              if (watchKeys.length) {
+                for (const k of watchKeys) watchRetrying.delete(k);
+                await watch?.markFailed(watchKeys, String(e));
+                const setIds = [...new Set(watchEntries.flatMap((we) => we.refs ?? []).filter(Boolean))];
+                const label = setIds.length ? setIds.join(", ") : watchKeys.join(", ");
+                missedNotice = {
+                  ts: new Date().toISOString(),
+                  agent: "vibesquad-server",
+                  lane: watchEntries[0]?.lane || liveLead.labels?.lane || "",
+                  type: "info",
+                  text: `Watch ping (${label}) may have been missed because the send result was uncertain (${reason}). Run 'vs watch list' or 'vs log --since-me' to check.`,
+                  refs: setIds,
+                };
+                wakeNoticeEntries.add(missedNotice);
+              }
+              const retryEntries = [...noticeEntries, ...plain, ...(missedNotice ? [missedNotice] : [])];
+              if (arrived === "unknown" && plain.length) {
+                lastAmbiguousWake.set(leadId, { entries: plain, text, clientMsgId, wakeFinals });
+              }
+              await scheduleOrExhaust(retryEntries, [], reason, String(e));
+            }
+          } else {
+            log(`wakeup send failed: ${e}`);
+            await scheduleOrExhaust([...queue], watchKeys, reason, String(e));
+          }
         } finally {
           for (const k of watchKeys) watchSending.delete(k);
         }
-        lastWakeAt.set(leadId, Date.now());
       } finally {
         flushingLeads.delete(leadId);
-        // Entries queued while we awaited the send: flush them next.
-        if (tookQueue && pendingWake.get(leadId)?.length) {
+        // Entries queued while we awaited a successful send: flush them next.
+        if (tookQueue && sendSucceeded && pendingWake.get(leadId)?.length) {
           void flushWake(paseo, leadId);
         }
       }
@@ -9215,7 +9759,17 @@ ${detail}` : text, refs: [d.setId] };
           }
           return k;
         };
-        const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
+        const branchState = new Map<string, Promise<{ unit: string; merged: boolean; error?: boolean }>>(); // once per cwd per sweep
+        const getBranchState = (cwd: string | undefined): Promise<{ unit: string; merged: boolean; error?: boolean }> => {
+          const key = cwd ?? "";
+          let pending = branchState.get(key);
+          if (!pending) {
+            pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(cwd)).catch(() => ({ unit: "", merged: false, error: true }));
+            branchState.set(key, pending);
+          }
+          return pending;
+        };
+        const doneAtOf = (e: LogEntry | undefined): number => Date.parse(e?.completedAt ?? e?.ts ?? "");
         const dirtyState = new Map<string, Promise<boolean>>(); // once per cwd per sweep
         const checkDirty = (cwd: string | undefined): Promise<boolean> => {
           const key = cwd ?? "";
@@ -9258,6 +9812,8 @@ ${detail}` : text, refs: [d.setId] };
           }
           return false;
         };
+        const workerDigestOrWakePending = (id: string): boolean =>
+          inflightDigests.has(id) || inflightDigestIds.has(id) || workerHasPendingWake(id);
         type TimelineInspection =
           | { kind: "unknown" }
           | { kind: "interrupted"; raw: string }
@@ -9498,7 +10054,7 @@ ${detail}` : text, refs: [d.setId] };
           }
           if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
           let done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
-          let at = Date.parse(done?.ts ?? "");
+          let at = doneAtOf(done);
           // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
           // needs its single-agent clocks to distinguish that write from a real turn.
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
@@ -9573,12 +10129,19 @@ ${detail}` : text, refs: [d.setId] };
             }
             const teamId = teamIdOf(where.team, teams);
             const promptAtMs = Date.parse(a.lastPromptAt ?? "");
-            const doneStale = Boolean(done && Number.isFinite(at) && Number.isFinite(promptAtMs) && promptAtMs > at);
+            const doneLoggedAt = Date.parse(done?.ts ?? "");
+            const doneRefAt = Number.isFinite(doneLoggedAt) && Number.isFinite(at) ? Math.max(at, doneLoggedAt) : at;
+            const doneStale = Boolean(done && Number.isFinite(doneRefAt) && Number.isFinite(promptAtMs) && promptAtMs > doneRefAt);
             // idea-3141 A/B: when a worker has no [done] entry (or a stale one from an earlier turn),
             // inspect its completed timeline so finished reports missed across a restart are delivered once,
             // and interrupted workers idle >= 48 h can be archived when all safety checks hold.
             let inspected: TimelineInspection | undefined;
             if (apply && (!done || doneStale)) {
+              // M1: skip Rule A while a digest is in flight or a wake is pending so we never emit two [done] entries.
+              if (workerDigestOrWakePending(a.id)) {
+                keep("not-idle");
+                continue;
+              }
               inspected = await inspectWorkerTimeline(a);
               if (inspected.kind === "completed") {
                 const rawAct = workerActivityAt(a);
@@ -9592,12 +10155,18 @@ ${detail}` : text, refs: [d.setId] };
                 const memHit = await laneLeadHasFinal(paseo, teamId, where.lane, a.id, inspected.raw, now);
                 const ownHit = !doneStale && await workerSentOwnReport(paseo, a.id, teamId, completedAt);
                 const alreadyDelivered = watchHit || memHit || ownHit;
-                const ts = new Date(completedAt).toISOString();
+                // L3: keep log timestamps monotonic (`ts` = sweep `now`); record the original turn time in `completedAt`.
+                const ts = new Date(now).toISOString();
+                const completedField = completedAt < now ? { completedAt: new Date(completedAt).toISOString() } : {};
                 if (!alreadyDelivered && !isOldReport) {
                   const asleep = teamAsleep(teamId, where.lane, "lead");
                   const liveLead = asleep ? null : await findLead(paseo, teamId, where.lane).catch(() => null);
                   if (!liveLead || liveLead.id === a.id) {
                     keep(doneStale ? "recent-turn" : "no-done-report");
+                    continue;
+                  }
+                  if (workerDigestOrWakePending(a.id)) {
+                    keep("not-idle");
                     continue;
                   }
                   const entry: LogEntry = {
@@ -9608,6 +10177,7 @@ ${detail}` : text, refs: [d.setId] };
                     text: inspected.digest,
                     refs: [a.id],
                     ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                    ...completedField,
                   };
                   appendLog(teamId, entry);
                   logIndex.get(where.team)?.set(a.id, entry);
@@ -9615,7 +10185,13 @@ ${detail}` : text, refs: [d.setId] };
                   keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
                   continue;
                 }
+                if (workerDigestOrWakePending(a.id)) {
+                  keep("not-idle");
+                  continue;
+                }
                 // Old (> 4 h) or already-delivered report: log silently once (never flood leads or wake retired ones).
+                // L1 (intentional): old FAILs are also silent on burst recovery so stale backlogs do not flood leads;
+                // they remain recorded in log.jsonl and are kept unarchived in `kept.fail` below.
                 const entry: LogEntry = {
                   ts,
                   agent: a.id,
@@ -9624,12 +10200,13 @@ ${detail}` : text, refs: [d.setId] };
                   text: inspected.digest,
                   refs: [a.id],
                   ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                  ...completedField,
                   silent: true,
                 };
                 appendLog(teamId, entry);
                 logIndex.get(where.team)?.set(a.id, entry);
                 done = entry;
-                at = Date.parse(entry.ts);
+                at = completedAt;
               }
             }
             if (!done) {
@@ -9652,7 +10229,7 @@ ${detail}` : text, refs: [d.setId] };
                   continue;
                 }
                 if (inspected.kind === "interrupted" || inspected.kind === "no-work") {
-                  if (inflightDigests.has(a.id) || inflightDigestIds.has(a.id) || workerHasPendingWake(a.id)) {
+                  if (workerDigestOrWakePending(a.id)) {
                     keep("not-idle");
                     continue;
                   }
@@ -9677,7 +10254,13 @@ ${detail}` : text, refs: [d.setId] };
                     keep("dirty");
                     continue;
                   }
-                  unit = String(a.labels.unit || a.labels.branch || "");
+                  // M3: never silently archive an interrupted worker whose named unit branch is unmerged (or unreadable).
+                  const state = await getBranchState(a.cwd);
+                  if (state.error || (state.unit && !state.merged)) {
+                    keep(state.unit ? "unmerged" : "unknown-branch");
+                    continue;
+                  }
+                  unit = String(a.labels.unit || a.labels.branch || state.unit || "");
                   interruptedAged = true;
                   candidates.push({ a, item, where, kind: "worker", aged: false, interruptedAged, at: NaN, unit });
                   continue;
@@ -9704,13 +10287,7 @@ ${detail}` : text, refs: [d.setId] };
               keep("dirty");
               continue;
             }
-            const key = a.cwd ?? "";
-            let pending = branchState.get(key);
-            if (!pending) {
-              pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
-              branchState.set(key, pending);
-            }
-            const state = await pending;
+            const state = await getBranchState(a.cwd);
             if (!state.merged) {
               keep(state.unit ? "unmerged" : "unknown-branch");
               continue;
@@ -9802,7 +10379,7 @@ ${detail}` : text, refs: [d.setId] };
               } else if (c.interruptedAged) {
                 const freshAct = workerActivityAt(fresh);
                 if (!(Number.isFinite(freshAct) && freshAct < interruptedCutoff) || !idle(fresh) || isWorkerBusy(fresh) || blocked(fresh)) continue;
-                if (inflightDigests.has(c.a.id) || inflightDigestIds.has(c.a.id) || workerHasPendingWake(c.a.id)) {
+                if (workerDigestOrWakePending(c.a.id)) {
                   report.kept["not-idle"].push(c.item);
                   continue;
                 }
@@ -9819,6 +10396,12 @@ ${detail}` : text, refs: [d.setId] };
                   report.kept.dirty.push(c.item);
                   continue;
                 }
+                const state = await getBranchState(fresh.cwd);
+                if (state.error || (state.unit && !state.merged)) {
+                  report.kept[state.unit ? "unmerged" : "unknown-branch"].push(c.item);
+                  continue;
+                }
+                if (!c.unit && state.unit) c.unit = state.unit;
               } else if (c.errored) {
                 const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !(Date.parse(fresh.lastPromptAt ?? "") > c.at);
                 if (!isErrored(fresh) || (!isErrRelayed(fresh) && !freshDoneOk) || hasPendingPermission(fresh)) continue;
@@ -10028,6 +10611,8 @@ ${detail}` : text, refs: [d.setId] };
       for (const t of timers) clearTimeout(t);
       for (const t of deferredWakeTimers.values()) clearTimeout(t);
       deferredWakeTimers.clear();
+      for (const t of wakeRetryTimers.values()) clearTimeout(t);
+      wakeRetryTimers.clear();
       for (const stop of stops) stop();
     };
     (dispose as any).scanLogs = scanLogs;

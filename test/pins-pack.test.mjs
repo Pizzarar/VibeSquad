@@ -142,7 +142,7 @@ test("(d) Lead and Overlord packs include vs:conference recipe with and without 
       assert.equal(pack.match(/```vs:conference/g)?.length, 1, `${label} should include vs:conference once`);
     }
 
-    // 2. With nonempty docs/LEAD_RULES.md omitting vs:conference
+    // 2. With nonempty docs/LEAD_RULES.md omitting vs:conference: VS lead rules stay first, project rules add after.
     mkdirSync(join(dir, "docs"), { recursive: true });
     writeFileSync(join(dir, "docs", "LEAD_RULES.md"), "Role: lead.\n- Custom project rule.\n", "utf8");
     for (const [label, pack] of [
@@ -151,6 +151,9 @@ test("(d) Lead and Overlord packs include vs:conference recipe with and without 
     ]) {
       assert.ok(pack.includes("Custom project rule."), `${label} missing custom LEAD_RULES.md content`);
       assert.ok(pack.includes(CONFERENCE_FENCE_RULE), `${label} missing CONFERENCE_FENCE_RULE`);
+      assert.ok(pack.includes("Full-suite slot:"), `${label} must keep VS lead fallback rules`);
+      assert.ok(pack.indexOf("Full-suite slot:") < pack.indexOf("Custom project rule."), `${label} puts VS rules before project rules`);
+      assert.ok(pack.includes("project's win"), `${label} states project rules win on conflict`);
       assert.equal(pack.match(/```vs:conference/g)?.length, 1, `${label} should include vs:conference once`);
     }
 

@@ -592,9 +592,17 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     assert.deepEqual(await lowContrast(dark.page), []);
     await shot(dark.page, "implement-ask-first-dark-1440x900");
 
-    // Ask to build v1 (drafts request and saves build request timestamp), before taking a new picture
+    // Ask to build v1 (drafts request without marking sent yet!)
     await dark.page.getByTestId("wfl-build").click();
     await dark.page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "still no review strip until sent and captured");
+    assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./, "unsent draft must not claim build was asked");
+    assert.deepEqual(dark.api.state.prompts, [], "drafting never sends");
+
+    // Press Send in chat -> now build request is recorded and waiting for a new picture
+    await composer(dark.page).press("Enter");
+    await dark.page.getByText("Build request sent.", { exact: false }).waitFor();
+    const promptsAfterBuild = dark.api.state.prompts.length;
     assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "still no review strip until a picture is taken after asking");
     assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
     assert.deepEqual(await lowContrast(dark.page), []);
@@ -623,7 +631,7 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     assert.equal(await dark.page.getByTestId("wfl-undo-confirm").count(), 0);
     assert.doesNotMatch(await composer(dark.page).inputValue(), /Undo the build/);
     assert.equal(await dark.page.getByTestId("wfl-review-chip").count(), 0);
-    assert.deepEqual(dark.api.state.prompts, [], "cancel sends nothing");
+    assert.equal(dark.api.state.prompts.length, promptsAfterBuild, "cancel sends nothing");
 
     // Undo confirm: drafts via One Chat path, never calls prompt API, says asked for (not done), survives reload
     await dark.page.getByTestId("wfl-undo").click();
@@ -632,7 +640,7 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     assert.match(await dark.page.getByTestId("wfl-review-status").innerText(), /Undo was asked for.*not undone yet/i);
     const undoDraft = await composer(dark.page).inputValue();
     assert.match(undoDraft, /Undo the build for Usage, version 1/);
-    assert.deepEqual(dark.api.state.prompts, [], "undo never sends directly behind the owner's back");
+    assert.equal(dark.api.state.prompts.length, promptsAfterBuild, "undo never sends directly behind the owner's back");
     assert.deepEqual(await lowContrast(dark.page), []);
     await shot(dark.page, "implement-undo-requested-dark-1440x900");
 
@@ -663,6 +671,9 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     await shot(light.page, "implement-ask-first-light-1440x900");
     await light.page.getByTestId("wfl-build").click();
     await light.page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.match(await light.page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
+    await composer(light.page).press("Enter");
+    await light.page.getByText("Build request sent.", { exact: false }).waitFor();
     assert.match(await light.page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
     assert.deepEqual(await lowContrast(light.page), []);
     await shot(light.page, "implement-take-picture-light-1440x900");
@@ -686,8 +697,10 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
       await narrow.page.getByTestId("wfl-build").click();
       // On a narrow window, drafting in chat brings the chat forward; wait for the draft then return to the page.
       await narrow.page.waitForFunction(() => document.querySelector('[data-testid="wfl-build-status"]')?.textContent?.includes("The build request is in the chat box."));
+      await composer(narrow.page).press("Enter");
       const backBtn = narrow.page.getByRole("button", { name: "Back to page" });
       if (await backBtn.count() && await backBtn.first().isVisible()) await backBtn.first().click();
+      await narrow.page.getByText("Build request sent.", { exact: false }).waitFor();
       await narrow.page.getByTestId("wfl-recapture").filter({ visible: true }).waitFor();
       await narrow.page.getByTestId("wfl-recapture").click();
       await narrow.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
@@ -747,9 +760,15 @@ test("Wireframe final-mock: review strip requires a build request for the picked
     assert.doesNotMatch(await page.getByTestId("wfl-implement").innerText(), /Built result|Screen now/);
     assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
 
-    // Ask to build v1 -> still no review strip because the earlier picture predates the request
+    // Ask to build v1 (draft only) -> unsent draft must NOT count as asked
     await page.getByTestId("wfl-build").click();
     await page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.equal(await page.getByTestId("wfl-review").count(), 0, "unsent draft does not enable review");
+    assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
+
+    // Send the drafted build request -> still no review strip because the earlier picture predates the send
+    await composer(page).press("Enter");
+    await page.getByText("Build request sent.", { exact: false }).waitFor();
     assert.equal(await page.getByTestId("wfl-review").count(), 0, "old picture taken before asking does not enable review");
     assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
 

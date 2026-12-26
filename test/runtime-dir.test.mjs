@@ -120,7 +120,7 @@ test("forge 11-23: test env drops inherited live/identity vars, keeps test knobs
   assert.equal(tmpdirOf({ SystemRoot: String.raw`C:\Win` }, "win32"), String.raw`C:\Win\temp`);
   const inPlace = { TMPDIR: "x", VS_ROLE: "worker" };
   assert.equal(hermeticizeEnv(inPlace, { platform: "linux", home, current: "/home/someone/.vibesquad/tmp" }), inPlace);
-  assert.deepEqual(inPlace, { TMPDIR: "/tmp" });
+  assert.deepEqual(inPlace, { TMPDIR: "/tmp", NODE_COMPILE_CACHE: "/tmp/node-compile-cache" });
   // The preload applies it in-process, so a direct `node --test --import` run is covered too.
   const out = execFileSync(process.execPath, ["--import", "./test/setup/hermetic.mjs", "-e", "console.log(JSON.stringify([process.env.VIBESQUAD_MESHNET_HOST ?? null, process.env.VS_LANE ?? null]))"],
     { cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", env: { ...process.env, VIBESQUAD_MESHNET_HOST: "live.example", VS_LANE: "x" } }).trim();

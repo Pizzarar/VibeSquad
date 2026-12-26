@@ -79,7 +79,7 @@ function authorization(w, opts, cfg) {
     if (w.authRevision != null && w.authRevision !== revision && !drained) return stale;
     const promise = { spendingLimit, deadlineAt };
     validateWorkLimits(promise);
-    return { promise, revision, kind, maintenance: result.maintenance === true || result.promise?.maintenance === true };
+    return { promise, revision, kind };
   } catch (e) {
     return e.code === stale.code ? stale : denied;
   }
@@ -103,7 +103,7 @@ function autonomyRefusal({ team, autonomy }, w, auth) {
     const registered = !team.lanes?.length || team.lanes.some(l => same(l.id, w.lane));
     const maintenanceLane = same(findBugLane(team)?.id, w.lane) ||
       (registered && ["bug", "health", "maintenance"].some(id => same(id, w.lane)));
-    if (!maintenanceLane && w.maintenance !== true && !auth.maintenance)
+    if (!maintenanceLane && w.maintenance !== true)
       return "AUTONOMY_HEALTH_ONLY";
   }
 }
@@ -575,6 +575,11 @@ export function requiresSeparateAuthority({ action, kind, targetBranch }) {
   });
 }
 
+function hasPendingRelease(state, w) {
+  const job = state.pending[w.project.toLowerCase()];
+  return Boolean(job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId));
+}
+
 export function checkStudioSpawnGate(opts = {}) {
   const { lane, role } = opts;
   try {
@@ -656,7 +661,13 @@ export function checkStudioSpawnGate(opts = {}) {
       // evidence-ready). A plain dispatch into that lane still refuses SPEND_CAP, as it did before r1.
       if (all.some(w => !w.promiseRef && w.state !== "done" && matches(w) && overBudget(state, config, team, w)))
         return refuse("SPEND_CAP");
-      return grant(own[0]);
+      if (own[0]) {
+        if (hasPendingRelease(state, own[0])) return refuse("RELEASE_PENDING");
+        const decision = eligible(state, own[0], cfg, config, opts, { readOnly });
+        if (decision.code) return refuse(decision.code);
+        return grant(own[0], decision.promise);
+      }
+      return grant(undefined);
     }
     // Recheck the outstanding reservation in the final runner
     // hook too, after route selection, against the live controller and grant.
@@ -738,8 +749,7 @@ export function checkStudioSpawnGate(opts = {}) {
       if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) {
         return refuseNoStudioSlot({ active: active.filter(a => a !== w), blocked: w.state !== "active" ? w : null, team, lane, kind: w.kind, config, workId: w.workId });
       }
-      const job = state.pending[w.project.toLowerCase()];
-      if (job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId)) return refuse("RELEASE_PENDING");
+      if (hasPendingRelease(state, w)) return refuse("RELEASE_PENDING");
       const decision = eligible(state, w, cfg, config, opts, { readOnly });
       if (!decision.code) return grant(w, decision.promise);
       code = decision.code;

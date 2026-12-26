@@ -40,7 +40,7 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
-import { waiverAudited } from "../server/review-waiver.mjs";
+import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
@@ -391,7 +391,8 @@ export function parseArgs(argv) {
     "title",
     "note",
     "since",
-    "source", "requestId", "cardType", "payload",
+    "source", "requestId", "expectedCommit", "cardType", "payload",
+    "until",
     "revision",
     "stall",
     "owner",
@@ -428,6 +429,7 @@ export function parseArgs(argv) {
     "part",
     "done",
     "clearBrief",
+    "ownerPrinciple",
     "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
@@ -454,6 +456,7 @@ export function parseArgs(argv) {
     "background",
     "serverPing",
     "full",
+    "orphan",
     "force",
     "print",
     "stdin",
@@ -499,6 +502,7 @@ export function parseArgs(argv) {
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "commitment" && commitmentFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
+      || (flags._[0] === "review-waiver" && (key === "commit" || key === "writer"))
       || (pref && (key === "value" || key === "mode"));
     // Only consume the literal opt-out. A following runner id is still a positional watch target.
     if (key === "suite" && (inline !== undefined || argv[i + 1] === "any")) {
@@ -528,6 +532,8 @@ export function parseArgs(argv) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "commit") (flags.commits ??= []).push(value);
+    else if (flags._[0] === "review-waiver" && key === "writer") (flags.writers ??= []).push(...value.split("+").filter(Boolean));
     else if (flags._[0] === "commitment" && flags._[1] === "split" && key === "kind") {
       (flags.splitKinds ??= []).push(value);
       flags.kind = value;
@@ -739,15 +745,15 @@ Usage:
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
-  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
+  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>] [--owner-principle]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
   vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
-  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
-    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
+  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...> [--until <YYYY-MM-DD|ISO>] [--owner-principle]
+    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again. Owner-principle cards require --until.
     Triage is available to the card's Squad leads/Buddies and the owner.
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
@@ -838,7 +844,7 @@ Usage:
   vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider> | refresh [<pool>]]
-  vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
+  vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--team <team>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   --category defaults to caller's VS_LANE; --scope team requires --team or VS_TEAM and shows up to 2 recent team lessons on matching team spawns; retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
@@ -878,12 +884,15 @@ Usage:
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
     If an interrupted dispatch leaves a reserved grant while the server is running, check the runner, revoke the grant by ID, then grant again if needed (restarting the server also clears pending and reserved grants).
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-    Owner shell only. One same-family Tier A Review dispatch per branch grant, three per promise grant. Held in server memory (cleared on server restart) and expires after 7 days.
+  vs review-waiver --team <id> --lane <id> --branch <name> --commit <sha> [--commit <sha>...] --writer <family> [--writer <family>...] --reason "<why>"
+    Owner shell only. Branch/promise grants allow same-family Tier A Review dispatch (1 per branch, 3 per promise).
+    With --commit, grants a per-commit writer-history waiver for unexplained/cherry-picked commits while preserving Tier A reviewer independence (--writer names the waived commit's writer family/families to exclude from reviewers).
+    Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
-  vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -1404,6 +1413,7 @@ async function commandInbox(flags) {
       requestId: flags.requestId ? String(flags.requestId) : undefined,
       cardType: flags.cardType ? String(flags.cardType) : undefined,
       payload: flags.payload ? JSON.parse(String(flags.payload)) : undefined,
+      ownerPrinciple: flags.ownerPrinciple ? true : undefined,
       baseHome,
     });
     process.stdout.write(`${res.replayed ? "replayed" : "added"} ${res.added.length} untriaged ideas → Inbox (request ${res.requestId})\n`);
@@ -1507,7 +1517,10 @@ async function commandInbox(flags) {
         throw new Error(`inbox triage status must be one of: ${INBOX_STATUSES.join(", ")}`);
       }
       const ownerGo = status === "accepted" ? flags.ownerGo?.trim() : undefined;
-      const res = await viaServer({ action: "update", cardId, patch: { status }, ownerGo });
+      const patch = { status };
+      if (flags.until !== undefined) patch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) patch.ownerPrinciple = true;
+      const res = await viaServer({ action: "update", cardId, patch, ownerGo });
       process.stdout.write(`${res.card.id} → ${res.card.status}
 `);
       return 0;
@@ -1515,10 +1528,13 @@ async function commandInbox(flags) {
     if (flags.archive || flags.park) {
       const verb = flags.archive ? "archive" : "park";
       const cardIds = [String(flags.archive || flags.park), ...flags._].map((s) => String(s).trim()).filter(Boolean);
+      const parkPatch = { status: "parked" };
+      if (flags.until !== undefined) parkPatch.parkUntil = String(flags.until);
+      if (flags.ownerPrinciple) parkPatch.ownerPrinciple = true;
       for (const cardId of cardIds) {
         const res = verb === "archive"
           ? await viaServer({ action: "archive", cardId })
-          : await viaServer({ action: "update", cardId, patch: { status: "parked" } });
+          : await viaServer({ action: "update", cardId, patch: parkPatch });
         process.stdout.write(`${verb === "archive" ? "archived" : "parked"} ${res.card.id}
 `);
       }
@@ -2983,11 +2999,21 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
       throw new Error("Use vs review-waiver revoke <grant-id> or vs review-waiver revoke --all [--lane <id>]");
     payload = single ? { id: flags._[1] } : { all: true, lane: flags.lane };
   } else {
-    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
-    if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
-        (!flags.promise && flags.branches.length !== 1))
-      throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
-    payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "commits", "writers", "promise", "reason"]);
+    const isHistory = Boolean(flags.commits?.length || flags.writers?.length);
+    if (isHistory) {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || flags.branches?.length !== 1 || !flags.commits?.length || !flags.writers?.length || flags.promise)
+        throw new Error("Use --team --lane --branch <name> --commit <sha>... --writer <family>... --reason \"<why>\"");
+      payload = {
+        kind: "writer-history", team: flags.team, lane: flags.lane, branch: flags.branches[0],
+        commits: flags.commits, writers: flags.writers, reason: flags.reason,
+      };
+    } else {
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+          (!flags.promise && flags.branches.length !== 1))
+        throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+      payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
+    }
   }
   const data = JSON.stringify(payload);
   const resolvePort = makeServerPortResolver({ home: BASE_DIR });
@@ -3272,7 +3298,13 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }), (waiverId, review, family) => waiverAudited(readLog(identity), {
           id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
-        }), { reviewed }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
+        }), {
+          reviewed,
+          historyWaiverAudit: (hw, review) => historyWaiverAudited(readLog(identity), {
+            id: hw.id, reviewerId: readId, review, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
+            commits: hw.commits, writers: hw.writers,
+          }),
+        }); // idea-2834 L1: a covered tip's stamp names the reviewed commit; writers are still checked on tip
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
     }
@@ -4505,6 +4537,10 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.requester !== undefined && !/^[A-Za-z0-9][\w.-]{0,63}$/.test(String(flags.requester))) throw new Error("vs restart: --requester must be an agent id");
   if (caller?.owner === false && flags.requester !== undefined && flags.requester !== caller.id) throw new Error(`vs restart: --requester is your own id (${caller.id}) when an agent runs it`);
   const requester = caller?.owner === false ? caller.id : flags.requester !== undefined ? String(flags.requester) : null;
+  if (flags.requestId !== undefined && !/^[A-Za-z0-9][\w.-]{0,127}$/.test(String(flags.requestId))) throw new Error("vs restart: --request-id must be a request id");
+  const requestId = flags.requestId !== undefined ? String(flags.requestId) : null;
+  if (flags.expectedCommit !== undefined && !/^[0-9a-f]{7,40}$/i.test(String(flags.expectedCommit))) throw new Error("vs restart: --expected-commit must be a commit sha (7-40 hex chars)");
+  const expectedCommit = flags.expectedCommit !== undefined ? String(flags.expectedCommit).trim().toLowerCase() : null;
   const script = path.resolve(import.meta.dirname, "..", "scripts", "restart-runtime.mjs");
   if (!fs.existsSync(script)) throw new Error(`restart script not found: ${script}`);
   // idea-355: a detached launch (e.g. PowerShell Start-Process) may come without a usable cwd or home: say so, never vanish.
@@ -4553,6 +4589,8 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (flags.killBackground) args.push("--kill-background");
   if (flags.timeout) args.push("--wait-timeout", String(flags.timeout));
   if (requester) args.push("--requester", requester);
+  if (requestId) args.push("--request-id", requestId);
+  if (expectedCommit) args.push("--expected-commit", expectedCommit);
   for (const a of [process.execPath, ...args]) assertSafeLaunchArg(a);
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   if (flags.dryRun) {
@@ -4565,7 +4603,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   // restart-<ts>.json (stderr is invisible when `vs restart` itself was started detached).
   const launchFail = (why) => {
     try { fs.appendFileSync(logFile, `[${new Date().toISOString()}] vs restart: ${why}\n`); } catch { /* the log may be what failed */ }
-    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile });
+    const file = writeRestartLaunchFailure(vsHome, why, { log: logFile, ...(requestId ? { requestId } : {}) });
     return new Error(`vs restart: ${why}\nlog: ${logFile}${file ? `\nresult: ${file}` : ""}`);
   };
   // A real launch heads the log (tests inject spawnFn and must not write into the owner's ~/.vibesquad/logs).
@@ -5065,7 +5103,7 @@ function commandWorktree(flags) {
   if (sub === "help" || sub === "-h") {
     process.stdout.write(
       "Usage:\n" +
-      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]\n" +
+      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]\n" +
       "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
@@ -5076,11 +5114,11 @@ function commandWorktree(flags) {
   }
 
   if (sub === "create" || sub === "add") {
-    const allowedCreateFlags = new Set(["_", "base", "branch", "full", "json", "ref", "alt"]);
+    const allowedCreateFlags = new Set(["_", "base", "branch", "full", "json", "orphan", "ref", "alt"]);
     for (const [k, v] of Object.entries(flags)) {
       if (!allowedCreateFlags.has(k) || ((k === "ref" || k === "alt") && Array.isArray(v) && v.length > 0)) {
         const cliFlag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
-        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
       }
     }
     const posBranch = flags._[1];
@@ -5094,21 +5132,21 @@ function commandWorktree(flags) {
     }
     const branch = String(posBranch ?? flagBranch).trim();
     if (!branch) {
-      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]");
+      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]");
     }
     if (branch.startsWith("-")) {
-      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
     }
     const posBase = flags._[2] !== undefined ? String(flags._[2]).trim() : "";
     if (flags._[2] !== undefined && !posBase) {
       throw new Error("worktree create: base ref cannot be empty");
     }
     if (posBase.startsWith("-")) {
-      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`);
+      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
     }
     if (flags._.length > 3) {
       throw new Error(
-        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--full] [--json]`,
+        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`,
       );
     }
     const hasFlagBase = Object.hasOwn(flags, "base");
@@ -5121,9 +5159,14 @@ function commandWorktree(flags) {
     }
     // idea-1376 + idea-3000: base new units on origin/<default> after a bounded fetch, or an explicit <base-ref> / --base <ref>.
     // idea-3483 + idea-3526: omit heavy root review/media dirs by default via per-worktree sparse checkout; --full opts out.
+    // idea-561: --orphan creates an unborn branch (also auto-selected when the repo has no commits yet).
     const explicitBase = flagBase || posBase;
+    if (flags.orphan && explicitBase) {
+      throw new Error("worktree create: cannot pass both --orphan and a base ref");
+    }
     const res = createManagedWorktree(repoRoot, branch, {
       ...(explicitBase ? { baseRef: explicitBase } : {}),
+      ...(flags.orphan ? { orphan: true } : {}),
       ...(flags.full ? { full: true } : {}),
       warn: (line) => process.stderr.write(`${String(line).replace(/[\r\n]+/g, " ").trim()}\n`),
     });
@@ -5375,12 +5418,29 @@ function commandLesson(flags) {
   if (sub === "add") {
     const title = String(flags._[1] ?? flags.title ?? "").trim();
     const rule = String(flags._[2] ?? flags.rule ?? "").trim();
-    const category = String(flags.category ?? "general").trim();
+    const scope = flags.scope === undefined ? "" : String(flags.scope).trim().toLowerCase();
+    if (scope && scope !== "team" && scope !== "lane") {
+      throw new Error('lesson add --scope must be "lane" or "team"');
+    }
+    const rawCat = flags.category === undefined ? "" : String(flags.category).trim();
+    const category = rawCat || String(process.env.VS_LANE ?? "").trim() || "general";
+    const rawTeam = flags.team === true ? "" : (flags.team ?? process.env.VS_TEAM ?? "");
+    const team = scope === "team" ? String(rawTeam).trim() : "";
+    if (scope === "team" && !team) {
+      throw new Error('lesson add --scope team requires --team <team> or VS_TEAM');
+    }
     const cause = String(flags.cause ?? title).trim();
     if (!title || !rule) {
-      throw new Error('lesson add needs title and rule: vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <cause>]');
+      throw new Error('lesson add needs title and rule: vs lesson add "<title>" "<rule>" [--category <cat>] [--scope <lane|team>] [--cause <cause>]');
     }
-    const saved = appendLesson({ category, title, cause, rule });
+    const saved = appendLesson({
+      category,
+      title,
+      cause,
+      rule,
+      ...(scope ? { scope } : {}),
+      ...(team ? { team } : {}),
+    });
     if (flags.json) {
       process.stdout.write(JSON.stringify(saved, null, 2) + "\n");
     } else {

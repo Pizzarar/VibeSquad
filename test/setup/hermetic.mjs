@@ -13,10 +13,13 @@ import "../helpers/default-test-isolation.mjs";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
+import { TEST_SCRATCH_PREFIX, sharedCompileCacheDir } from "../../scripts/test-child-env.mjs";
 
 // idea-2153: the overnight quiet-hours spawn gate is clock-driven; the suite runs it off (test/quiet-hours.test.mjs turns it back on).
 process.env.VS_QUIET_HOURS = "off";
+// idea-3478: point NODE_COMPILE_CACHE at one shared dir before switching TMPDIR to per-run vs-t-* scratch.
+const sharedCache = sharedCompileCacheDir(process.env);
+if (sharedCache) process.env.NODE_COMPILE_CACHE = sharedCache;
 // idea-977: one scratch dir per test run (under `node --test --import` the parent runner creates it and every file inherits it, so it
 // lives until the whole run exits; a direct `node --test <file>` run creates its own); every mkdtemp(os.tmpdir()) in a test (and in its children) lands inside it and the
 // exit hook below removes the lot. Killed processes leave theirs for scripts/run-tests.mjs (sweepTestScratch) to age out.
@@ -36,11 +39,16 @@ if (scratch) {
 }
 const home = mkdtempSync(join(tmpdir(), "vs-test-home-"));
 writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [] }));
-process.env.VIBESQUAD_HOME = home;
-// Restart checks in a test must never see the parent npm test process holding the real slot.
-process.env.VIBESQUAD_TEST_LOCK_DIR = join(home, "test-locks");
+const testLockDir = join(home, "test-locks");
 const runtimeDirTmp = mkdtempSync(join(tmpdir(), "vs-test-runtime-"));
-process.env.VIBESQUAD_RUNTIME_DIR = runtimeDirTmp;
+export const HERMETIC_ENV = Object.freeze({
+  VIBESQUAD_HOME: home,
+  // Restart checks in a test must never see the parent npm test process holding the real slot.
+  VIBESQUAD_TEST_LOCK_DIR: testLockDir,
+  VIBESQUAD_RUNTIME_DIR: runtimeDirTmp,
+  VS_QUIET_HOURS: "off",
+});
+Object.assign(process.env, HERMETIC_ENV);
 process.on("exit", () => {
   try {
     if (scratch) rmSync(scratch, { recursive: true, force: true });

@@ -464,3 +464,136 @@ test("idea-1431 L2: reapCmdText and planDetached mask secrets BEFORE 160-char tr
   assert.equal(planned.length, 1);
   assert.ok(!planned[0].cmd.includes(secret), `planDetached leaked straddling secret: ${planned[0].cmd}`);
 });
+
+test("w35 mask-cmd gap: secret env vars and flags after quotes, brackets, or docker login -p are hidden without losing ordinary args", () => {
+  const gaps = [
+    ['sh -c "API_KEY=FakeQuotedEnv01 ./run.sh"', "FakeQuotedEnv01"],
+    ["bash -c 'GH_TOKEN=FakeSingleEnv02 gh issue list'", "FakeSingleEnv02"],
+    ["[API_SECRET=FakeBracketEnv03]", "FakeBracketEnv03"],
+    ["cmd,DB_PASSWORD=FakeCommaEnv04", "FakeCommaEnv04"],
+    ['sh -c "--token=FakeQuotedFlag05"', "FakeQuotedFlag05"],
+    ["sh -c '--password FakeQuotedSp06 db'", "FakeQuotedSp06"],
+    ["[--api-key=FakeBracketFlag07]", "FakeBracketFlag07"],
+    ['spawn(["cli","--token","FakeArrTok08"])', "FakeArrTok08"],
+    ['spawn(["cli","--secret=FakeArrSec09"])', "FakeArrSec09"],
+    ["docker login -u myuser -p FakeDockerPw10 ghcr.io", "FakeDockerPw10"],
+    ['docker login -u myuser -p "Fake Docker Pw 11" registry.example.com', "Fake Docker Pw 11"],
+    ["docker login -u myuser -p=FakeDockerPw12 ghcr.io", "FakeDockerPw12"],
+    ["podman login -u myuser -p FakePodmanPw13 quay.io", "FakePodmanPw13"],
+  ];
+  for (const [cmd, secret] of gaps) {
+    const out = maskCommandSecrets(cmd);
+    assert.ok(!out.includes(secret), `maskCommandSecrets leaked ${secret} in ${cmd} -> ${out}`);
+    assert.equal(maskCommandSecrets(out), out, `maskCommandSecrets not idempotent on ${cmd} -> ${out}`);
+  }
+  // Ordinary commands with -p or similar must stay byte-identical.
+  for (const safe of [
+    "docker run -p 8080:80 -d nginx:latest",
+    "docker compose -p myproj up -d",
+    "docker login --password-stdin ghcr.io",
+    "mkdir -p /tmp/build && ssh -p 2222 user@host",
+    "psql -h localhost -p 5432 -U postgres -d appdb",
+    "ls /path/to/my_key=1",
+  ]) {
+    assert.equal(maskCommandSecrets(safe), safe, `ordinary command altered: ${safe}`);
+  }
+
+  // Linear-time check on 200k repeated docker login input.
+  const hugeLogin = `${"docker login ".repeat(15_000)}-p FakeLinearDockerPw`;
+  const t0 = performance.now();
+  const outLogin = maskCommandSecrets(hugeLogin);
+  const msLogin = performance.now() - t0;
+  assert.ok(msLogin < 200, `huge docker login took ${msLogin.toFixed(1)} ms`);
+  assert.ok(!outLogin.includes("FakeLinearDockerPw"));
+  assert.ok(outLogin.endsWith("-p ***"));
+
+  // Critical drain command matching is preserved after masking.
+  const tok = (...parts) => parts.join("");
+  const ghpCrit1 = tok("ghp", "_FakeCrit1");
+  const ghpCrit2 = tok("ghp", "_FakeCrit2");
+  const patCrit3 = tok("github_pat", "_11FAKECRIT3_abcdefgh");
+  for (const crit of [
+    `git push ${tok("https", "://x-access-token:", ghpCrit1, "@github.com/org/repo.git")} main`,
+    `GH_TOKEN=${ghpCrit2} MY_SECRET="s 1" gh pr merge 42`,
+    `GITHUB_TOKEN=${patCrit3} gh pr create --title 'Fix'`,
+    "git merge --no-ff origin/main",
+  ]) {
+    assert.equal(
+      criticalToolCommand({ kind: "execute", name: maskCommandSecrets(crit) }),
+      maskCommandSecrets(crit),
+      `criticalToolCommand must still match after masking: ${crit}`,
+    );
+  }
+});
+
+test("w36 M1/L1/L3/L5: quoted headers and cookies keep closing quotes, stay critical, are idempotent, hide escaped cookies, and stay linear", () => {
+  // M1: all three git -c shapes keep their closing quote, hide the secret, stay critical, and are idempotent.
+  const authBasic = ["AUTHORIZATION", ": basic "].join("");
+  const authBearer = ["Authorization", ": Bearer "].join("");
+  const quotedCrit = [
+    [
+      `git -c "http.https://github.com/.extraheader=${authBasic}FakeBasicTok01" push origin HEAD`,
+      `git -c "http.https://github.com/.extraheader=${authBasic}***" push origin HEAD`,
+      "FakeBasicTok01",
+    ],
+    [
+      `git -c 'http.extraHeader=${authBearer}FakeBearerTok02' push`,
+      `git -c 'http.extraHeader=${authBearer}***' push`,
+      "FakeBearerTok02",
+    ],
+    [
+      'git -c credential.helper= -c "http.extraHeader=Cookie: sid=FakeCookieTok03" push',
+      'git -c credential.helper= -c "http.extraHeader=Cookie: ***" push',
+      "FakeCookieTok03",
+    ],
+    [
+      'git -c "TOKEN=FakeEnvTok04" push',
+      'git -c "TOKEN=***" push',
+      "FakeEnvTok04",
+    ],
+  ];
+  for (const [raw, expected, secret] of quotedCrit) {
+    const out = maskCommandSecrets(raw);
+    assert.equal(out, expected, `unexpected mask output for ${raw}`);
+    assert.ok(!out.includes(secret), `leaked ${secret} in ${out}`);
+    assert.equal(maskCommandSecrets(out), out, `not idempotent: ${out}`);
+    assert.equal(criticalToolCommand({ kind: "execute", name: out }), out, `lost critical match: ${out}`);
+  }
+
+  // L1 & L5 (cookie quote bound): single-quoted cookie preserves closing quote, && git push, and idempotency;
+  // double-quoted cookie with escaped inner quote hides both values.
+  const cookieSingle = "curl -H 'Cookie: sid=FakeCookie05' https://a && git push";
+  const cookieSingleOut = maskCommandSecrets(cookieSingle);
+  assert.equal(cookieSingleOut, "curl -H 'Cookie: ***' https://a && git push");
+  assert.equal(maskCommandSecrets(cookieSingleOut), cookieSingleOut, "cookie double-mask must be idempotent");
+  assert.equal(criticalToolCommand({ kind: "execute", name: cookieSingleOut }), cookieSingleOut);
+
+  const cookieEscaped = 'curl -H "Cookie: sid=FakeCookie06\\"w; tok=FakeCookie07" https://api';
+  const cookieEscapedOut = maskCommandSecrets(cookieEscaped);
+  assert.equal(cookieEscapedOut, 'curl -H "Cookie: ***" https://api');
+  assert.ok(!cookieEscapedOut.includes("FakeCookie06") && !cookieEscapedOut.includes("FakeCookie07"));
+  assert.equal(maskCommandSecrets(cookieEscapedOut), cookieEscapedOut);
+
+  // Quoted key=value keeps closing quote when followed by whitespace/EOF/delim, but masks glued tail.
+  assert.equal(maskCommandSecrets('npm run test -- --grep "token=abc"'), 'npm run test -- --grep "token=***"');
+  assert.equal(maskCommandSecrets('sh -c "TOKEN=FakeKv08" && git push'), 'sh -c "TOKEN=***" && git push');
+  assert.ok(!maskCommandSecrets('echo "foo"TOKEN=FakeKv09"FakeTail10').includes("FakeTail10"));
+  assert.ok(!maskCommandSecrets('sh -c "TOKEN=FakeKv11"FakeTail12').includes("FakeTail12"));
+  assert.equal(maskCommandSecrets('echo a\\"AUTHORIZATION: basic FakeEsc13\\"'), 'echo a\\"AUTHORIZATION: basic ***\\"');
+  assert.equal(maskCommandSecrets(maskCommandSecrets('echo a\\"AUTHORIZATION: basic FakeEsc13\\"')), 'echo a\\"AUTHORIZATION: basic ***\\"');
+
+  // L3: many quoted values on one long line and many Cookie lines stay linear (1 MB well under 500 ms).
+  const hugeKv = 'TOKEN="a" '.repeat(105_000);
+  maskCommandSecrets(hugeKv.slice(0, 2000));
+  const tKv = performance.now();
+  maskCommandSecrets(hugeKv);
+  const msKv = performance.now() - tKv;
+  assert.ok(msKv < 500, `1 MB TOKEN="a" took ${msKv.toFixed(1)} ms (expected < 500 ms)`);
+
+  const hugeCookie = '"Cookie: a\n'.repeat(96_000);
+  maskCommandSecrets(hugeCookie.slice(0, 2000));
+  const tCk = performance.now();
+  maskCommandSecrets(hugeCookie);
+  const msCk = performance.now() - tCk;
+  assert.ok(msCk < 500, `1 MB Cookie lines took ${msCk.toFixed(1)} ms (expected < 500 ms)`);
+});

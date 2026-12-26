@@ -9,6 +9,7 @@ import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
 import { FeatureGantt, type PickedPart, type TimelineDecideTarget } from "./FeatureGantt";
+import { FloorView } from "./FloorView";
 import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } from "./TimelinePromiseViews";
 import {
   parseTimelinePromisesResponse,
@@ -944,12 +945,13 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const finalMock = useSkin();
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
-  const scheduler = useTimelineScheduler(project, finalMock);
+  const [promiseViewMode, setPromiseViewMode] = useState<TimelinePromiseViewMode>(() => readPromiseViewMode(localStorageOrNull()));
+  const floorActive = promiseViewMode === "floor";
+  const scheduler = useTimelineScheduler(project, finalMock || floorActive);
   const promisesFeed = useTimelinePromises(project);
   const pending = usePendingPromises(project ? [project] : []);
   const openDecisions = useOpenDecisions();
   const previewHits = useTimelineHits(project);
-  const [promiseViewMode, setPromiseViewMode] = useState<TimelinePromiseViewMode>(() => readPromiseViewMode(localStorageOrNull()));
   const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));
   const overridesRef = useRef(overrides);
   const [lens, setLens] = useState<TimelineLens>("all");
@@ -992,7 +994,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
     [scheduler.status, project, pending.rows, view]);
   const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt && ideaInProject(c, project)).length, [inboxCards, project]);
-  const timing = useMemo(() => finalMock ? buildFeatureTimelineTiming({
+  const timing = useMemo(() => (finalMock || floorActive) ? buildFeatureTimelineTiming({
     status: scheduler.status,
     projectId: project,
     pending: pending.rows,
@@ -1001,7 +1003,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     hits: previewHits.hits,
     unplacedIdeas,
     history: scheduler.status?.history ?? null,
-  }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
+  }) : null, [finalMock, floorActive, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
   const features = useMemo(
     () => timing ? timing.timeline : buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
     [timing, scheduler.status, project, pending.rows, view, now],
@@ -1165,10 +1167,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
     : promisesFeed.state.kind === "ok"
       ? promisesFeed.state.refreshError
       : null;
-  const showPromiseSwitch = hasPromises || promisesFeed.state.kind === "error";
-  const promiseSwitchNode = showPromiseSwitch
-    ? <PromiseViewSwitch mode={promiseViewMode} onChange={choosePromiseView} />
-    : null;
+  const hasPromiseViews = hasPromises || promisesFeed.state.kind === "error";
+  const promiseSwitchModes: readonly TimelinePromiseViewMode[] = hasPromiseViews
+    ? ["map", "donut", "timeline", "floor"]
+    : ["timeline", "floor"];
+  const activeSwitchMode: TimelinePromiseViewMode = !hasPromiseViews && promiseViewMode !== "floor"
+    ? "timeline"
+    : promiseViewMode;
+  const promiseSwitchNode = <PromiseViewSwitch mode={activeSwitchMode} onChange={choosePromiseView} modes={promiseSwitchModes} />;
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
     {promiseSwitchNode}
     <button type="button" aria-pressed={viewMode === "features"} onClick={() => chooseView("features")}>Features</button>
@@ -1190,7 +1196,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         {space.needsCount > 0 && <span className="tl-needs-count" title={space.needsYou.join("; ")}>{space.needsCount}</span>}</span>
       <span className="tl-space-meta">
         <span className="tl-space-activity" data-activity={activity.state}><i aria-hidden="true" />{activity.label}</span>
-        <WorkingSignal running={(space.buildingAgents?.length ?? 0) + (space.workingAgents?.length ?? 0)} testId="row-working-signal" />
+        <WorkingSignal running={(space.buildingAgents?.length ?? 0) + (space.workingAgents?.length ?? 0)} announce={false} testId="row-working-signal" />
         {!compact && <><span className="tl-health">{space.cards.map(card => <i key={card.id} data-status={card.blocked ? "blocked" : card.status} />)}</span>
           <small>{gate.known ? `${space.cards.filter(card => card.wave === "shipped").length}/${space.cards.length}` : "—"}</small></>}
       </span>
@@ -1274,8 +1280,32 @@ export function ShellV2Timeline({ project }: { project: string }) {
     else openDecideAt();
   };
 
+  if (floorActive && timing) {
+    return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view={finalMock ? "final-mock" : undefined} data-floor-active="true">
+      <FloorView
+        timing={timing}
+        groupsExtra={groupsExtra}
+        status={scheduler.status}
+        projectId={project}
+        projectName={view?.team.name ?? ""}
+        views={view ? [view] : []}
+        promises={promiseList}
+        disconnected={!gate.known || scheduler.error}
+        lastSyncedMs={scheduler.loadedAt}
+        canEdit={canEdit}
+        promiseSwitch={promiseSwitchNode}
+        onRetry={retryAll}
+        onOpenFeature={key => openAgent(featureTabId(key))}
+        onOpenAgent={id => openAgent(id)}
+        onOpenDecide={openDecide}
+        onAskOverlord={overlord ? askOverlordDirect : undefined}
+      />
+      {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+    </section>;
+  }
+
   // L2: During the initial load, show a quiet placeholder (no Timeline flash and no Map flash) while keeping the view switch reachable (H1).
-  if (promiseViewMode !== "timeline" && promisesFeed.state.kind === "loading") {
+  if (promiseViewMode !== "timeline" && promiseViewMode !== "floor" && promisesFeed.state.kind === "loading") {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view={finalMock ? "final-mock" : undefined}>
       <TimelinePromisePlaceholder
         projectName={view?.team.name ?? ""}
@@ -1289,6 +1319,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
   const showPromiseCanvas =
     promiseViewMode !== "timeline" &&
+    promiseViewMode !== "floor" &&
     (hasPromises || promisesFeed.state.kind === "error");
 
   if (showPromiseCanvas) {
@@ -1436,7 +1467,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
             <RelatedCards title="Unblocks" cards={cardOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "Nothing is waiting on this." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : selectedSpace ? <>
             <FactTiles facts={[["Cards", gate.known ? spaceCards.length : "—"], ["Shipped", gate.known ? spaceCards.filter(card => card.wave === "shipped").length : "—"],
-              ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Needs you", gate.known ? selectedSpace.needsCount : "—"]]} />
+              ["In flight", gate.known ? spaceCards.filter(card => ["building", "review"].includes(card.status)).length : "—"], ["Agents needing you", gate.known ? selectedSpace.needsCount : "—"]]} />
             <RelatedCards title="Waits on other spaces" cards={spaceWaits} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No cross-space prerequisites." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
             <RelatedCards title="Unblocks other spaces" cards={spaceOuts} onSelect={id => setSelection({ kind: "card", id })} known={gate.known} empty={gate.known ? "No other space is waiting on this one." : <UnknownNote text="Status unknown: cannot tell what this involves" />} />
           </> : <>

@@ -556,7 +556,7 @@ test("vs lead retire [--lane <code>]: retires stale and lost leads in usage, per
         ...opts,
         ...(opts.identity?.agentId ? verifiedIdentity(opts.identity, { backend, teams }) : {}),
       });
-      c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, baseHome: vsHome, profilesPath }, dir, { agentsForTest: [...agents.values()] });
+      c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, profilesPath }, dir, { agentsForTest: [...agents.values()], baseHome: vsHome });
       return c;
     };
 
@@ -663,9 +663,9 @@ test("R2 [H]: retireStaleLeads / performLeadHandoffHttp refuses to retire while 
 
     // Fresh coordinator per HTTP call (pendingTakeover Map is empty): must detect pending takeover from durable labels/res.pending
     const res = await performLeadHandoffHttp(
-      { action: "retire", teamId: "vibesquad", laneId: "usage", agentClient: backend, baseHome: vsHome, profilesPath },
+      { action: "retire", teamId: "vibesquad", laneId: "usage", agentClient: backend, profilesPath },
       dir,
-      { agentsForTest: [...agents.values()] },
+      { agentsForTest: [...agents.values()], baseHome: vsHome },
     );
     assert.equal(res.ok, false, "must refuse retire while a takeover is pending in the lane");
     assert.match(res.error, /takeover is pending.*rn-usa6/);
@@ -841,7 +841,7 @@ test("R2 [L]: cross-lane retire refuses a stale (lower-ord) or lost (closed+resu
         identity,
         ...verifiedIdentity(identity, { backend, teams }),
       });
-      c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, baseHome: vsHome, profilesPath }, dir, { agentsForTest: [...agents.values()] });
+      c.performHandoff = (body) => performLeadHandoffHttp({ ...body, agentClient: backend, profilesPath }, dir, { agentsForTest: [...agents.values()], baseHome: vsHome });
       return c;
     };
 
@@ -849,7 +849,7 @@ test("R2 [L]: cross-lane retire refuses a stale (lower-ord) or lost (closed+resu
     const staleOverlordCtx = makeCtx({ agentId: "rn-overlord-stale", team: "vibesquad", lane: "vibesquad", role: "lead" });
     await assert.rejects(callTool(staleOverlordCtx, "handoff_lead", { action: "retire", lane: "usage" }), /not the active hub lead/);
     await assert.rejects(
-      performLeadHandoffHttp({ action: "retire", lane: "usage", callerId: "rn-overlord-stale", agentClient: backend, baseHome: vsHome, profilesPath }, dir, { agentsForTest: [...agents.values()] }),
+      performLeadHandoffHttp({ action: "retire", lane: "usage", callerId: "rn-overlord-stale", agentClient: backend, profilesPath }, dir, { agentsForTest: [...agents.values()], baseHome: vsHome }),
       /not the active hub lead/,
     );
 
@@ -857,7 +857,7 @@ test("R2 [L]: cross-lane retire refuses a stale (lower-ord) or lost (closed+resu
     const lostOverlordCtx = makeCtx({ agentId: "rn-overlord-lost", team: "vibesquad", lane: "vibesquad", role: "lead" });
     await assert.rejects(callTool(lostOverlordCtx, "handoff_lead", { action: "retire", lane: "usage" }), /lost\/closed/);
     await assert.rejects(
-      performLeadHandoffHttp({ action: "retire", lane: "usage", callerId: "rn-overlord-lost", agentClient: backend, baseHome: vsHome, profilesPath }, dir, { agentsForTest: [...agents.values()] }),
+      performLeadHandoffHttp({ action: "retire", lane: "usage", callerId: "rn-overlord-lost", agentClient: backend, profilesPath }, dir, { agentsForTest: [...agents.values()], baseHome: vsHome }),
       /lost\/closed/,
     );
     assert.equal(agents.get("rn-usa2").labels.role, "lead", "stale/lost Overlords must not mutate target lane");

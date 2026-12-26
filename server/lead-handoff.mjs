@@ -44,7 +44,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -72,6 +72,9 @@ export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
 // idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
 // Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
 export const LEAD_COMPACT_LIFE_CAP = Infinity;
+// bug-3849b: longest Stage 4 (hard-300) waits when a compaction (explicit /compact or provider auto-compact) is already running.
+// Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs so a hung compaction still ends in a forced handoff.
+export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
 export { COMPACT_OUTCOME_LABEL };
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
@@ -536,7 +539,6 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   }
   const vsAsked =
     lead.labels["handoff-nudged"] === "1" ||
-    lead.labels["handoff-flagged"] === "1" ||
     lead.labels["handoff-write-prompted"] === "1" ||
     lead.labels["handoff-auto-250"] === "1" ||
     lead.labels["handoff-hard-300"] === "1" ||
@@ -2075,6 +2077,7 @@ export function resetLeadHandoffState() {
   sharedCompactNoteInFlight.clear();
   sharedCompactNoteLatestCount.clear();
   sharedCompactNoteHashCache.clear();
+  autoCompactPending.clear();
 }
 
 export function createLeadHandoffCoordinator(deps = {}) {
@@ -2175,6 +2178,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // K2a: ids with a compaction in flight (compact-step run), shared with token-watch's compactor: this coordinator (also the
   // HTTP route's, which has no compactStep) defers its soft stages while one runs.
   const compactInFlight = deps.compactPending ?? compactPending;
+  // bug-3849b: ids with a provider-native auto-compaction in flight (Claude CLI system/status status="compacting"), plus a
+  // bounded wait map so Stage 4 (hard-300) does not spawn a successor while a compaction is actively running.
+  const autoCompactInFlight = deps.autoCompactPending ?? autoCompactPending;
+  const hardCapCompactWaitMs = Number.isFinite(deps.hardCapCompactWaitMs) && deps.hardCapCompactWaitMs >= 0
+    ? deps.hardCapCompactWaitMs
+    : HARD_CAP_COMPACT_WAIT_MS;
+  const hardCapWaitSince = new Map();
+  const recordedAutoCompactSeq = new Map();
   const pendingTakeover = new Map(); // successorId -> takeover record
   const confirmedTakeovers = new Set();
   const deletedHeartbeats = [];
@@ -3357,9 +3368,52 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // whether leadTurnHandoff is unset, 0 or positive.
     const turnRotationDue = !pilotLane && turnHandoff > 0 && turns >= turnHandoff;
 
-    // A compaction in flight (token-watch's evaluation holds it): no nudge / packet / handoff on top of it. The hard cap excepted.
-    if (compactInFlight.has(lead.id) && rawUsed < hardCapTokens) {
-      return { stage: "compact-deferred", triggered: false, usedTokens: used };
+    // A compaction in flight (explicit compact-step run OR provider-native mid-turn auto-compaction):
+    // Only Claude currently supports mid-turn auto-compaction (--autocompact); other providers are idea-3865.
+    // under the hard cap, always defer. At or over the hard cap, do NOT also spawn a successor while a
+    // compaction is actively running; bound that wait by hardCapCompactWaitMs so a hung compaction still
+    // falls through to Stage 4 (hard-300) and hands off.
+    const activeCompact = compactInFlight.has(lead.id) || autoCompactInFlight.has(lead.id);
+    if (activeCompact) {
+      if (rawUsed < hardCapTokens) {
+        hardCapWaitSince.delete(lead.id);
+        return { stage: "compact-deferred", triggered: false, usedTokens: used };
+      }
+      if (!isDeadForCompact(lead) && !forced300.has(lead.id) && labels["handoff-hard-300"] !== "1") {
+        const now = nowMs();
+        const started = autoCompactInFlight.get(lead.id);
+        let since = hardCapWaitSince.get(lead.id);
+        if (since === undefined) {
+          since = Number.isFinite(started) ? Math.min(started, now) : now;
+          hardCapWaitSince.set(lead.id, since);
+        }
+        const elapsed = now - since;
+        if (elapsed < hardCapCompactWaitMs) {
+          return {
+            stage: "compact-deferred",
+            triggered: false,
+            usedTokens: rawUsed,
+            hardCapWaiting: true,
+            recheckInMs: Math.min(hardCapCompactWaitMs, hardCapCompactWaitMs - elapsed) + 50,
+          };
+        }
+        // Wait bound expired (hung compaction): clear wait, record timeout outcome, and fall through to Stage 4 (hard-300).
+        hardCapWaitSince.delete(lead.id);
+        autoCompactInFlight.delete(lead.id);
+        labels = { ...labels, [COMPACT_OUTCOME_LABEL]: "timeout" };
+        await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: "timeout" }, { what: "compact hard-cap wait timeout" })
+          .catch((e) => console.warn(`[vibesquad] compact hard-cap wait timeout ${lead.id}: ${e?.message ?? e}`));
+        try {
+          appendLog(teamId, {
+            lane: laneId,
+            agent: lead.id,
+            type: "metric",
+            text: `compact-step lead agent=${lead.id} outcome=timeout before=${rawUsed} after=? cap=${hardCapTokens} ms=${elapsed} reason=hard-cap-wait attempts=1 -> falling through to handoff`,
+          });
+        } catch { /* logging never blocks the handoff */ }
+      }
+    } else {
+      hardCapWaitSince.delete(lead.id);
     }
 
     // K2c / idea-2880 / idea-3849: compaction is the default path for all leads with no life cap. Before each soft stage (flag
@@ -4189,8 +4243,94 @@ export function createLeadHandoffCoordinator(deps = {}) {
     return { stage: "none", triggered: false, usedTokens: used };
   }
 
+  /**
+   * bug-3849b: record a provider-native mid-turn auto-compaction (or its failure) in the same crossing state, labels,
+   * and `compact-step lead ...` metric log used by explicit `/compact` runs.
+   */
+  async function recordAutoCompact(lead, { before, after, trigger = "auto", durationMs, seq, failed = false, error = "" } = {}) {
+    if (!lead?.id || isRetiredAgent(lead)) return { recorded: false, reason: "retired" };
+    if (Number.isInteger(seq)) {
+      const prev = recordedAutoCompactSeq.get(lead.id);
+      if (prev !== undefined && seq <= prev) return { recorded: false, reason: "duplicate" };
+      recordedAutoCompactSeq.set(lead.id, seq);
+    }
+    autoCompactInFlight.delete(lead.id);
+    hardCapWaitSince.delete(lead.id);
+
+    const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
+    const thresholds =
+      typeof deps.getThresholds === "function"
+        ? deps.getThresholds(teamDef || teamId, rootDir)
+        : loadLeadThresholds(teamDef || teamId, rootDir);
+    const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
+    const stages = [flagTokens, autoHandoffTokens];
+    let labels = lead.labels ?? {};
+    const beforeTokens = Number.isFinite(before) ? before : leadUsedTokens(lead);
+    const cap = beforeTokens >= hardCapTokens ? hardCapTokens : beforeTokens >= autoHandoffTokens ? autoHandoffTokens : flagTokens;
+    const ms = Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : 0;
+
+    if (failed) {
+      const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
+      const patch = { [COMPACT_OUTCOME_LABEL]: "failed" };
+      labels = { ...labels, ...patch };
+      await patchLeadLabels(lead, patch, { what: "auto-compact failed outcome" })
+        .catch((e) => console.warn(`[vibesquad] auto-compact failed outcome ${lead.id}: ${e?.message ?? e}`));
+      try {
+        appendLog(teamId, {
+          lane: laneId,
+          agent: lead.id,
+          type: "metric",
+          text: `compact-step lead agent=${lead.id} outcome=failed before=${beforeTokens || "?"} after=? cap=${cap} ms=${ms} reason=${reason} attempts=1 -> falling through to handoff`,
+        });
+      } catch { /* logging never blocks */ }
+      return { recorded: true, outcome: "failed", reason, labels };
+    }
+
+    const afterTokens = Number.isFinite(after) ? after : undefined;
+    const outcome = afterTokens === undefined ? "unknown" : (afterTokens >= cap ? "still-over" : "ok");
+    const st = compactCrossing.state(lead, stages);
+    const nextCount = st.count + 1;
+    compactCrossing.record(lead.id, cap, nextCount);
+    const nowIso = new Date(nowMs()).toISOString();
+    const patch = {
+      [COMPACTED_AT]: nowIso,
+      [COMPACT_STAGE_LABEL]: String(cap),
+      [COMPACT_COUNT_LABEL]: String(nextCount),
+      [COMPACT_OUTCOME_LABEL]: outcome,
+    };
+    if (outcome === "ok") {
+      flagged150.delete(lead.id);
+      if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
+      if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
+      if (tokenFlagClearOps(labels).length) {
+        labels = { ...labels, ...(await clearTokenFlag(lead.id, labels, { what: "auto-compact soft-flag clear" })) };
+      }
+    }
+    labels = { ...labels, ...patch };
+    await patchLeadLabels(lead, patch, { what: "auto-compact record" })
+      .catch((e) => console.warn(`[vibesquad] auto-compact record ${lead.id}: ${e?.message ?? e}`));
+    try {
+      const trig = String(trigger || "auto").replace(/\s+/g, "_").slice(0, 32);
+      appendLog(teamId, {
+        lane: laneId,
+        agent: lead.id,
+        type: "metric",
+        text: `compact-step lead agent=${lead.id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${cap} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
+      });
+    } catch { /* logging never blocks */ }
+    return { recorded: true, outcome, count: nextCount, cap, before: beforeTokens, after: afterTokens, labels };
+  }
+
+  function clearLeadAutoCompactState(leadId) {
+    if (!leadId) return;
+    hardCapWaitSince.delete(leadId);
+    recordedAutoCompactSeq.delete(leadId);
+  }
+
   return {
     evaluateLead,
+    recordAutoCompact,
+    clearLeadAutoCompactState,
     triggerSelfHandoff,
     confirmTakeover,
     spawnSuccessor,
@@ -4207,13 +4347,33 @@ export function createLeadHandoffCoordinator(deps = {}) {
       selfHandedOff,
       pendingTakeover,
       confirmedTakeovers,
+      hardCapWaitSince,
+      recordedAutoCompactSeq,
     },
   };
 }
 
-/** opts.agentsForTest: DI-only roster for the callerId re-check (never read from an HTTP body; X1c). */
-export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest } = {}) {
-  const trigger = String(body.trigger || "self").trim();
+/** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3870). */
+export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
+
+/** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3870). */
+export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
+  const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+  const hasCallerId = body.callerId !== undefined && body.callerId !== null && String(body.callerId).trim() !== "";
+  const isConfirm = body.action === "confirm" || Boolean(body.confirmSuccessorId);
+  const isRetire = body.action === "retire";
+  const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
+  // idea-3870: refuse any non-manual or missing trigger from an agent caller before reading or changing any lead state.
+  if (hasCallerId && !isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+    throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+  }
+  if (hasCallerId && isConfirm) {
+    const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
+    if (succ !== String(body.callerId)) {
+      throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${body.callerId}`);
+    }
+  }
+  const trigger = rawTrigger || "self";
   const injectedClient = body.agentClient || null;
   const client = injectedClient || (body.skipBackend ? null : createAgentClient(rootDir));
   const backend = getBackend(client);
@@ -4232,7 +4392,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     const deps = {
       connectMs,
       rootDir,
-      baseHome: body.baseHome,
+      baseHome,
       profilesPath: body.profilesPath,
       sharedSlots: body.sharedSlots ?? true,
       async listAgents() {
@@ -4403,7 +4563,6 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     }
     // Defence in depth: the handoff_lead tool sends callerId, so re-check it from the caller's own record. Local-token holders
     // are the owner by design and stay trusted; legacy calls without callerId (auto/soft triggers) are unchanged.
-    const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
     if (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string") {
       throw Object.assign(new Error("lead-handoff: reason must be a string"), { status: 400 });
     }
@@ -4420,8 +4579,8 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
           reason: body.reason,
           force: body.force === true,
           rootDir,
-          baseHome: body.baseHome,
-          readCompactOutcome: body.readCompactOutcome,
+          baseHome,
+          readCompactOutcome,
         });
         if (selfVerdict.refuse) throw Object.assign(new Error(`lead-handoff: ${selfVerdict.message}`), { status: 409 });
         if (selfVerdict.allowReason === "state-unreadable") {
@@ -4508,7 +4667,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
             return r;
           })
         : coordinator.evaluateLead(lead, {
-            usedTokens: body.usedTokens,
+            usedTokens: hasCallerId ? undefined : body.usedTokens,
             forceSynthesize: Boolean(body.forceSynthesize),
           });
 

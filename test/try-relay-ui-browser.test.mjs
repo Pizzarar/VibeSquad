@@ -286,8 +286,18 @@ createRoot(document.getElementById("root")!).render(<Harness />);
 }
 
 test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save isolation, size prompt, cancel, lost, 404/503", { skip: browserSkip, timeout: 180_000 }, async () => {
+  const staticDir = join(tmpRoot, "dist-remote");
   const remoteDist = join(ROOT, "dist-remote");
-  assert.ok(existsSync(join(remoteDist, "try-sandbox.html")), "dist-remote/try-sandbox.html must exist (run npm run build:remote)");
+  if (existsSync(join(remoteDist, "try-sandbox.html"))) {
+    cpSync(remoteDist, staticDir, { recursive: true });
+  } else {
+    execFileSync(
+      process.execPath,
+      [join(ROOT, "node_modules", "vite", "bin", "vite.js"), "build", "--mode", "remote", "--outDir", staticDir],
+      { cwd: ROOT, stdio: "pipe" },
+    );
+  }
+  assert.ok(existsSync(join(staticDir, "try-sandbox.html")), "try-sandbox.html must exist in remote build");
 
   const viteDist = join(tmpRoot, "vite-demo");
   createViteDemoDist(viteDist);
@@ -327,8 +337,6 @@ Promise.all([p1, p2]).finally(() => { window.__viteReady = true; window.__viteCo
   );
   const godotBuild = createAndExportGodotDemo(join(tmpRoot, "godot-demo"));
 
-  const staticDir = join(tmpRoot, "dist-remote");
-  cpSync(remoteDist, staticDir, { recursive: true });
   await buildRelayHarness(staticDir);
 
   if (SAVE_SHOTS) mkdirSync(SHOTS_DIR, { recursive: true });

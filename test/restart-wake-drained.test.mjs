@@ -379,14 +379,14 @@ test("idea-1407 x idea-1856: old-format on-disk request docs (firing with quiet:
   assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request rr-20261201100000-old1) [woken 1, skipped 2: 2 not asked]`), w.logs().join("\n"));
 });
 
-test("idea-2632: restart-done wakes active leads auto-drained by this request once; skips already-idle, paused/asleep, archived, and already-told leads", async () => {
+test("idea-2632: restart-done wakes active leads once (both prompted-then-drained and quiet wasActive auto-drained); skips already-idle, paused/asleep, archived, and already-told leads", async () => {
   const home = tmp();
-  const BUG_RUN = { ...BUG, status: "running" }; // active lead auto-drained
+  const BUG_RUN = { ...BUG, status: "running" }; // active lead mid-turn -> held until idle
   const UI_IDLE = { ...UI, status: "idle" }; // idle lead, but its lane has a running worker -> active lane
   const W_UI_RUN = { ...W_UI, status: "running" };
-  const ADE_IDLE = { ...ADE, status: "idle" }; // already idle before restart -> not woken
-  const OPS_RUN = { ...OPS, status: "running" }; // active auto-drained, archived after restart -> not woken
-  const OTH_RUN = { ...OTH, status: "running" }; // asleep Squad -> not woken
+  const ADE_IDLE = { ...ADE, status: "idle" }; // already idle before restart -> auto-drained quietly, not woken
+  const OPS_RUN = { ...OPS, status: "running" }; // active, archived after restart -> not woken
+  const OTH_RUN = { ...OTH, status: "running" }; // asleep Squad with running lead -> held until idle, not woken once asleep
 
   const w = world(home, {
     agents: [OVE, BUG_RUN, UI_IDLE, W_UI_RUN, ADE_IDLE, OPS_RUN, OTH_RUN],
@@ -405,8 +405,15 @@ test("idea-2632: restart-done wakes active leads auto-drained by this request on
   });
 
   const { id } = request(home);
-  assert.equal((await loop.tick()).state, "firing", "all live leads auto-drained with no held shells");
-  assert.equal(w.sends().length, 0, "no drain ask sent");
+  // Active running lanes are NOT silently auto-drained; only genuinely idle ADE auto-drains quietly.
+  assert.equal((await loop.tick()).state, "draining", "active running lanes block auto-drain");
+  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ops", "rn-oth", "rn-ui"], "only active lanes asked; idle ADE auto-drained");
+  const asksCount = w.sends().length;
+
+  // Running turns finish -> all prompted leads auto-drain and restart fires.
+  w.agents = [OVE, BUG, UI, ADE, OPS, OTH];
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "firing", "fires once active turns finish");
 
   // After restart: BUG and UI are alive (idle after restart), ADE is alive, OPS is archived, OTH is asleep.
   w.agents = [OVE, BUG, UI, ADE, OTH];
@@ -414,11 +421,11 @@ test("idea-2632: restart-done wakes active leads auto-drained by this request on
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
 
-  const wakes = w.sends().filter((c) => c[1] !== "rn-ove");
+  const wakes = w.sends().slice(asksCount).filter((c) => c[1] !== "rn-ove");
   assert.deepEqual(
     wakes.map((c) => c[1]).sort(),
     ["rn-bug", "rn-ui"],
-    "active auto-drained leads woken; already-idle ADE, archived OPS, and asleep OTH skipped",
+    "active leads woken; already-idle ADE, archived OPS, and asleep OTH skipped",
   );
   assert.ok(wakes.every((c) => /^restart-done:/.test(c[2]) && c[3] === "--server-ping"));
   const req = readRestartRequest(home);
@@ -427,12 +434,12 @@ test("idea-2632: restart-done wakes active leads auto-drained by this request on
     req.wake.skipped,
     [
       { leadId: "rn-ade", reason: "not asked" },
-      { leadId: "rn-oth", reason: "asleep" },
+      { leadId: "rn-oth", reason: "gone" },
       { leadId: "rn-ops", reason: "archived" },
     ],
   );
   assert.ok(
-    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 3: 1 not asked, 1 asleep, 1 archived]`),
+    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 3: 1 not asked, 1 gone, 1 archived]`),
     w.logs().join("\n"),
   );
 
@@ -442,17 +449,50 @@ test("idea-2632: restart-done wakes active leads auto-drained by this request on
   await loop.tick();
   assert.equal(w.calls.length, callsBefore, "no double wake on subsequent ticks");
 
-  // Deduplication with doneBroadcast: an active auto-drained lead already told by vs restart is not woken twice.
+  // Direct quiet+auto+wasActive wake path (e.g. deferred active lane that drained before ask, or legacy on-disk request):
+  const at = new Date(T0).toISOString();
+  const quietActiveReq = {
+    id: "rr-2632-quiet",
+    tip: TIP,
+    requestedBy: "owner",
+    createdAt: at,
+    deadline: new Date(T0 + 30 * MIN).toISOString(),
+    state: "done",
+    firedAt: at,
+    asked: {
+      "rn-bug": { team: "vibesquad", lane: "bug-chaser", askedAt: at, quiet: true, auto: at, wasActive: true },
+      "rn-ade": { team: "vibesquad", lane: "ade", askedAt: at, quiet: true, auto: at },
+      "rn-ops": { team: "vibesquad", lane: "ops", askedAt: at, quiet: true, auto: at, wasActive: true },
+      "rn-oth": { team: "other", lane: "other", askedAt: at, quiet: true, auto: at, wasActive: true },
+    },
+    drained: { "rn-bug": at, "rn-ade": at, "rn-ops": at, "rn-oth": at },
+    gone: {},
+  };
+  const qActs = stepRequest(quietActiveReq, {
+    now: T0 + MIN,
+    asleep: new Set(["other"]),
+    leads: [
+      { leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" },
+      { leadId: "rn-ade", team: "vibesquad", lane: "ade" },
+      { leadId: "rn-oth", team: "other", lane: "other" },
+    ],
+  });
+  assert.deepEqual(qActs.filter((a) => a.kind === "send").map((a) => a.leadId), ["rn-bug"], "quiet+auto+wasActive live lead woken; idle/archived/asleep skipped");
+
+  // Deduplication with doneBroadcast: an active lead already told by vs restart is not woken twice.
   const home2 = tmp();
   const w2 = world(home2, { agents: [OVE, BUG_RUN], held: NO_HELD() });
   request(home2);
   const loop2 = w2.loop();
-  assert.equal((await loop2.tick()).state, "firing");
+  assert.equal((await loop2.tick()).state, "draining");
+  const asks2 = w2.sends().length;
   w2.agents = [OVE, BUG];
+  w2.now += MIN;
+  assert.equal((await loop2.tick()).state, "firing");
   writeResult(home2, w2.now, { ok: true, doneBroadcast: { sent: [{ leadId: "rn-bug", ok: true }] } });
   w2.now += MIN;
   assert.equal((await loop2.tick()).state, "done");
-  assert.deepEqual(w2.sends().filter((c) => c[1] !== "rn-ove"), [], "already told by doneBroadcast -> not woken twice");
+  assert.deepEqual(w2.sends().slice(asks2).filter((c) => c[1] !== "rn-ove"), [], "already told by doneBroadcast -> not woken twice");
 });
 
 test("u11-followups L1: liveLeads marks lanes active for inflight raw records, queued, bgHeld, and case-insensitive lane keys", () => {

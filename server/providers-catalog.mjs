@@ -39,7 +39,7 @@ import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { readEarnedTrust } from "./earned-trust.mjs";
-import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
+import { addInboxCardsAsync, parkedByTriage, parkUntilMs, readInboxCards, REOPEN_LINE_RE, reopenParkedCard, significantTokenOverlap, updateInboxCards } from "./inbox.mjs";
 import { BUG_LANE_FALLBACK_IDS } from "./lane-pure.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { MISSING, parsePackedRefs, safeRefName } from "./git-refs-fs.mjs";
@@ -4933,10 +4933,10 @@ const handedOffExpired = (c, nowMs) => {
 };
 /**
  * A card's whole text plus each of its lines, so a merged multi-bullet card does not dilute the overlap. Appended
- * re-seen lines are left out, so a card never drifts toward the findings folded into it.
+ * re-seen / reopen lines are left out, so a card never drifts toward the findings folded into it.
  */
 const cardTexts = (c) => {
-  const lines = String(c.text || "").split("\n").filter((l) => !REVIEW_RESEEN_LINE_RE.test(l));
+  const lines = String(c.text || "").split("\n").filter((l) => !REVIEW_RESEEN_LINE_RE.test(l) && !REOPEN_LINE_RE.test(l));
   return [`${c.title || ""} ${lines.join(" ")}`.trim(), ...lines].filter(Boolean);
 };
 const matchesAny = (bullet, texts, rule) => texts.some((t) => rule(significantTokenOverlap(bullet, t)));
@@ -4959,45 +4959,74 @@ function findReviewMatch(bullet, targetLane, cards, nowMs) {
     ?? null;
 }
 
-const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/;
+export const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/;
 
 /**
  * Keep the repeated bullet's wording on the matched card (text, so the owning lane sees it), count the sighting and
  * emit the `usage-review-dedupe` metric (best-effort). A sighting is one per card per UTC day, whatever the source: a same-day rerun adds
- * nothing. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is appended.
+ * nothing. A held card (status "parked" with parkedAt) without a future parkUntil re-seen on a later UTC day than it
+ * was parked is reopened atomically under the inbox lock (parkedAt cleared, one plain reason line appended); same-day
+ * repeats and cards with a future parkUntil stay held (still counting the sighting), and rejected/archived/handed-off
+ * cards never reopen. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is
+ * appended.
  */
 async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun }) {
   try {
-    const current = readInboxCards(dir).find((c) => c.id === card.id);
-    if (!current) return;
     const date = new Date(nowMs).toISOString().slice(0, 10);
-    const text = String(current.text || "");
-    const note = String(current.summaryNote || "");
+    const nowIso = new Date(nowMs).toISOString();
     const clipped = clip(bullet);
-    const lines = text.split("\n");
-    const known = lines.map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
-    // One sighting per card per UTC day, whatever the source: the day lives in summaryNote, not in a text line.
-    const sighted = !sameRun && (note.includes(`last ${date} (`) || text.includes(`re-seen by usage review ${date} (`)
-      || (String(current.source || "").startsWith("usage-review:") && String(current.createdAt).slice(0, 10) === date));
-    if (!sighted) {
-      const patch = {};
-      const novel = !matchesAny(bullet, known, isNearDuplicate);
-      if (novel && lines.filter((l) => REVIEW_RESEEN_LINE_RE.test(l)).length < REVIEW_RESEEN_MAX_LINES) {
-        patch.text = `${text}\n+ re-seen by usage review ${date} (${source}): ${clipped}`;
+    let found = false;
+    let reopened = false;
+    let skippedClosed = false;
+    await updateInboxCards(dir, (cards) => {
+      const current = cards.find((c) => c.id === card.id);
+      if (!current) return;
+      if (current.status === "archived" || current.status === "rejected") {
+        skippedClosed = true;
+        return;
       }
-      if (!sameRun) {
-        const count = Number(note.match(REVIEW_RESEEN_RE)?.[1] ?? 0) + 1;
-        const line = `re-seen by usage review x${count}, last ${date} (${source})`;
-        const kept = note.replace(REVIEW_RESEEN_RE, "").trim();
-        patch.summaryNote = kept ? `${kept}\n${line}` : line;
+      found = true;
+      const text = String(current.text || "");
+      const note = String(current.summaryNote || "");
+      const lines = text.split("\n");
+      const known = lines.filter((l) => !REOPEN_LINE_RE.test(l)).map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
+      // One sighting per card per UTC day, whatever the source: the day lives in summaryNote, not in a text line.
+      const sighted = !sameRun && (note.includes(`last ${date} (`) || text.includes(`re-seen by usage review ${date} (`)
+        || (String(current.source || "").startsWith("usage-review:") && String(current.createdAt).slice(0, 10) === date));
+      let changed = false;
+      if (!sighted) {
+        const novel = !matchesAny(bullet, known, isNearDuplicate);
+        if (novel && lines.filter((l) => REVIEW_RESEEN_LINE_RE.test(l)).length < REVIEW_RESEEN_MAX_LINES) {
+          current.text = `${current.text ?? ""}\n+ re-seen by usage review ${date} (${source}): ${clipped}`;
+          changed = true;
+        }
+        if (!sameRun) {
+          const count = Number(note.match(REVIEW_RESEEN_RE)?.[1] ?? 0) + 1;
+          const line = `re-seen by usage review x${count}, last ${date} (${source})`;
+          const kept = note.replace(REVIEW_RESEEN_RE, "").trim();
+          current.summaryNote = kept ? `${kept}\n${line}` : line;
+          changed = true;
+        }
       }
-      if (Object.keys(patch).length) {
+      const parkedMs = parkedByTriage(current) ? Date.parse(current.parkedAt) : NaN;
+      const untilMs = parkUntilMs(current.parkUntil);
+      const holdUntilFuture = Number.isFinite(untilMs) && untilMs > nowMs;
+      if (!holdUntilFuture && Number.isFinite(parkedMs) && date > new Date(parkedMs).toISOString().slice(0, 10)) {
+        if (reopenParkedCard(current, { date, reason: `seen again by usage review (${source}).` })) {
+          reopened = true;
+          changed = true;
+        }
+      }
+      if (changed) {
         // This write bumps updatedAt: pin the hand-off time first so the 14-day window does not restart.
-        if (current.status === "handed-off") patch.handedOffAt = handedOffSince(current);
-        await triageInboxCardsAsync({ action: "update", cardId: card.id, patch, baseHome: dir });
+        if (current.status === "handed-off" && !current.handedOffAt) {
+          current.handedOffAt = handedOffSince(current);
+        }
+        current.updatedAt = nowIso;
       }
-    }
-    const metric = `usage-review-dedupe: matched=${card.id} lane=${card.laneId}`;
+    });
+    if (!found || skippedClosed) return;
+    const metric = `usage-review-dedupe: matched=${card.id} lane=${card.laneId}${reopened ? " reopened=1" : ""}`;
     console.log(metric);
     if (resolve(dir) === resolve(vibesquadHome())) {
       const { appendVsLogEntry } = await import("./brainstorm.mjs");

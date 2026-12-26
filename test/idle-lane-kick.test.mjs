@@ -7,6 +7,7 @@ import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
 import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
 const MIN = 60_000;
@@ -514,4 +515,63 @@ test("laneOpenWork (bug-2328 L1/L2): default readers use baseHome: fresh agy 100
   const manual = mk([]);
   fs.writeFileSync(path.join(manual, "capped-providers.json"), JSON.stringify({ capped: { gemini: { updatedAt: new Date().toISOString() } } }));
   assert.deepEqual(await run(manual), []);
+});
+
+test("idea-2609: idle-lane-kick reads scheduler state once per tick across multiple gate checks and preserves corrupt-state refusal", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-2609-")); dirs.push(home);
+  const reg = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "art" }, { id: "bug" }] }];
+  fs.writeFileSync(path.join(home, "teams.json"), JSON.stringify({
+    teams: [{ ...reg[0], direction: { autonomy: "health" } }],
+  }));
+  const stateDir = path.join(home, "studio-scheduler");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const statePath = path.join(stateDir, "state.json");
+  fs.writeFileSync(statePath, JSON.stringify({
+    projects: { vs: { posture: "maintain" } },
+    work: {
+      w1: { workId: "w1", project: "vs", lane: "art", kind: "deliver", state: "queued", dependencies: [] },
+      w2: { workId: "w2", project: "vs", lane: "art", kind: "deliver", state: "queued", dependencies: [] },
+      w3: { workId: "w3", project: "vs", lane: "art", kind: "deliver", maintenance: true, state: "active", dependencies: [] },
+    },
+    slots: ["w3"],
+    events: [], opLog: {}, opOrder: [], pending: {}, waves: {},
+  }));
+  let reads = 0;
+  let t = 1_000_000;
+  const sent = [];
+  const kick = createIdleLaneKick({
+    rootDir: home,
+    baseHome: home,
+    teams: () => reg,
+    listAgents: async () => [ag("LA", "lead", "art"), ag("LB", "lead", "bug")],
+    armedOwners: async () => new Set(),
+    openNeedsYou: () => false,
+    openWork: (_team, laneId) => laneId === "art"
+      ? [
+          { text: "deliver-1", workId: "w1", kind: "deliver" },
+          { text: "deliver-2", workId: "w2", kind: "deliver" },
+          { text: "maint-ok", workId: "w3", kind: "deliver" },
+        ]
+      : [
+          { text: "deliver-b1", workId: "w1", kind: "deliver" },
+          { text: "deliver-b2", workId: "w2", kind: "deliver" },
+        ],
+    readState: (opts) => { reads += 1; return readSchedulerState(opts); },
+    send: async (id, text) => sent.push({ id, text }),
+    log: () => {},
+    now: () => t,
+  });
+  await kick.tick();
+  assert.equal(reads, 0, "no gate check runs while leads are not yet idle long enough");
+  t += 11 * MIN;
+  const r = await kick.tick();
+  assert.deepEqual(r, [{ lane: "art", action: "kick", item: "maint-ok" }]);
+  assert.equal(reads, 1, "expected exactly 1 scheduler state read across 5 gate checks in one tick");
+  assert.equal(sent[0].id, "LA");
+
+  // Corrupt state.json on the next tick: re-read once for the new tick and fail closed without per-item re-reads.
+  fs.writeFileSync(statePath, "{corrupt");
+  t += 11 * MIN;
+  assert.deepEqual(await kick.tick(), []);
+  assert.equal(reads, 2, "expected 1 fresh read on the next tick even when state.json is corrupt");
 });

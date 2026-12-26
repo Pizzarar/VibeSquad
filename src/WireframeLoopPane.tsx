@@ -11,7 +11,7 @@ import { openOneChat } from "./openOneChat";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import type { LoopStep } from "./stations/wireframeRoute";
 import { APP_PROJECT, captureLiveScreen, liveScreens, type LiveScreen } from "./wireframeLiveCapture";
-import { buildRequestText, captureAfterBuildRequest, loadBuildRequests, loadBuildReviews, loadChosenVersions, loadLiveCaptures, saveBuildRequest, saveBuildReview, saveChosenVersion, shortNote, undoRequestText } from "./wireframeStationLogic";
+import { BUILD_REQUEST_SENT_EVENT, buildRequestText, captureAfterBuildRequest, loadBuildRequests, loadBuildReviews, loadChosenVersions, loadLiveCaptures, saveBuildReview, saveChosenVersion, shortNote, stagePendingBuildRequest, undoRequestText } from "./wireframeStationLogic";
 
 export type WireframeLoopPaneProps = MockArtifactPaneProps & {
   project: string;
@@ -163,6 +163,24 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   }, [busy, current?.version, at, active]);
   useEffect(() => { setLocalError(null); setDrafted(null); setUndoDrafted(null); setConfirmingUndo(false); }, [at, currentArtifactId]);
   useEffect(() => { setReviewMap(loadBuildReviews(project)); setRequestMap(loadBuildRequests(project)); setChosenMap(loadChosenVersions(project)); }, [project]);
+  useEffect(() => {
+    const onSent = (e: Event) => {
+      const detail = (e as CustomEvent<{ project?: string; artifactId?: string; saved?: boolean }>).detail;
+      if (detail?.project !== project) return;
+      setRequestMap(loadBuildRequests(project));
+      if (detail.artifactId && detail.artifactId === currentArtifactId) {
+        if (detail.saved === false) {
+          setDrafted("Build request sent.");
+          setLocalError("The build request was sent, but it could not be remembered in this browser.");
+        } else {
+          setDrafted("Build request sent.");
+          setLocalError(null);
+        }
+      }
+    };
+    window.addEventListener(BUILD_REQUEST_SENT_EVENT, onSent);
+    return () => window.removeEventListener(BUILD_REQUEST_SENT_EVENT, onSent);
+  }, [project, currentArtifactId]);
   // A new step starts at its top, not at the last step's scroll position.
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -196,15 +214,15 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     setChosenMap(loadChosenVersions(project));
   };
 
-  const draftInChat = async (text: string): Promise<boolean> => {
+  const draftInChat = async (text: string): Promise<string | null> => {
     setAsking(true); setLocalError(null);
     try {
       const target = await openOneChat();
-      if (!target) { setLocalError("The chat did not open, so nothing was sent. Open the chat on the right and try again."); return false; }
+      if (!target) { setLocalError("The chat did not open, so nothing was sent. Open the chat on the right and try again."); return null; }
       setOneChatChip(null); // any armed chip would take this Send for itself
       if (getDraft(`${target}:draft`).includes(text)) focusOneChat(target, { atEnd: true, flash: true });
       else prefillOverlordChat(target, text);
-      return true;
+      return target;
     } finally {
       setAsking(false);
     }
@@ -214,13 +232,15 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     if (!chosen || !currentArtifactId || asking) return;
     setDrafted(null);
     const text = buildRequestText({ screenName: name, screenId, version: chosen.version, note: chosen.note, file: chosen.file, artifactId: currentArtifactId });
-    if (!(await draftInChat(text))) return;
-    if (!saveBuildRequest(project, currentArtifactId, { version: chosen.version, at: new Date().toISOString() })) {
-      setDrafted("The build request is in the chat box. Read it, then press Send.");
-      setLocalError("The build request is in the chat box, but it could not be remembered in this browser.");
-      return;
-    }
-    setRequestMap(loadBuildRequests(project));
+    const target = await draftInChat(text);
+    if (!target) return;
+    stagePendingBuildRequest({
+      project,
+      artifactId: currentArtifactId,
+      version: chosen.version,
+      targetId: target,
+      match: text.split("\n")[0] ?? text,
+    });
     setDrafted("The build request is in the chat box. Read it, then press Send.");
   };
 

@@ -194,8 +194,8 @@ html[data-theme="light"] .pv-win {
   align-items: center;
   gap: 1px;
   padding: 2px;
-  border: 1px solid var(--pv-line);
-  background: var(--pv-well);
+  border: 1px solid var(--pv-line, var(--line, var(--border, #54428a)));
+  background: var(--pv-well, var(--well, var(--surface-sunken, #07040f)));
 }
 
 .pv-switch-btn {
@@ -203,7 +203,7 @@ html[data-theme="light"] .pv-win {
   padding: 0 9px;
   border: 0;
   background: transparent;
-  color: var(--pv-muted);
+  color: var(--pv-muted, var(--muted, var(--text-2, #b5a5d8)));
   font-size: 11.5px;
   font-weight: 600;
   line-height: 1;
@@ -212,15 +212,15 @@ html[data-theme="light"] .pv-win {
 }
 
 .pv-switch-btn:hover {
-  color: var(--pv-text);
-  background: color-mix(in srgb, var(--pv-panel-hi) 65%, transparent);
+  color: var(--pv-text, var(--text, var(--text-1, #f7f0ff)));
+  background: color-mix(in srgb, var(--pv-panel-hi, var(--panel-hi, var(--surface-2, #33255c))) 65%, transparent);
 }
 
 .pv-switch-btn[aria-pressed="true"],
 .pv-win .pv-switch .pv-switch-btn[aria-pressed="true"] {
-  background: var(--pv-panel-hi);
-  color: var(--pv-text);
-  box-shadow: inset 0 -2px 0 var(--pv-ready);
+  background: var(--pv-panel-hi, var(--panel-hi, var(--surface-2, #33255c)));
+  color: var(--pv-text, var(--text, var(--text-1, #f7f0ff)));
+  box-shadow: inset 0 -2px 0 var(--pv-ready, var(--emerald, var(--tl-mint, #79dfa8)));
 }
 
 /* Loading & error states */
@@ -513,6 +513,19 @@ html[data-theme="light"] .pv-lightbox-close:hover {
   object-position: center;
   border: 0;
   background: transparent;
+  cursor: default;
+}
+
+.pv-lightbox-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 28px;
+  border: 1px solid var(--pv-line, rgba(255, 255, 255, 0.16));
+  border-radius: 6px;
+  background: var(--pv-panel, rgba(16, 18, 28, 0.92));
+  color: var(--pv-ink-dim, rgba(235, 238, 248, 0.85));
+  font-size: 14px;
   cursor: default;
 }
 

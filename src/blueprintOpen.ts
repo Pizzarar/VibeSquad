@@ -84,17 +84,26 @@ function findWireframeScreen(
   if (!wireframeScreens.length) return undefined;
   const candidates = wireframeCandidates(node);
   if (!candidates.size) return undefined;
-  // Prefer exact normalized match on screenId or name before suffix-stripped match.
-  const exact = wireframeScreens.find((wf) => {
+  // Prefer exact normalized match on screenId, then name, before suffix-stripped matches.
+  // When two Wireframe screens share a short name, an exact screenId match always wins.
+  const exactById = wireframeScreens.find((wf) => {
     const idKey = normalizeKey(wf.screenId);
-    const nameKey = wf.name ? normalizeKey(wf.name) : "";
-    return (idKey && candidates.has(idKey)) || (nameKey && candidates.has(nameKey));
+    return Boolean(idKey && candidates.has(idKey));
   });
-  if (exact) return exact;
-  return wireframeScreens.find((wf) => {
+  if (exactById) return exactById;
+  const exactByName = wireframeScreens.find((wf) => {
+    const nameKey = wf.name ? normalizeKey(wf.name) : "";
+    return Boolean(nameKey && candidates.has(nameKey));
+  });
+  if (exactByName) return exactByName;
+  const strippedById = wireframeScreens.find((wf) => {
     const idKey = stripSuffix(normalizeKey(wf.screenId));
+    return Boolean(idKey && candidates.has(idKey));
+  });
+  if (strippedById) return strippedById;
+  return wireframeScreens.find((wf) => {
     const nameKey = wf.name ? stripSuffix(normalizeKey(wf.name)) : "";
-    return (idKey && candidates.has(idKey)) || (nameKey && candidates.has(nameKey));
+    return Boolean(nameKey && candidates.has(nameKey));
   });
 }
 
@@ -186,7 +195,47 @@ export function mergeWireframeScreens(...lists: (readonly WireframeScreenRef[])[
 }
 
 const SELECTION_KEY_PREFIX = "vs.blueprint.selected.v1:";
+const BACK_WINDOW_MS = 5000;
 const lastSelection = new Map<string, string>();
+let backPendingUrl: string | null = null;
+let backPendingAt = 0;
+let popstateBound = false;
+
+function ensureBackListener() {
+  if (popstateBound || typeof window === "undefined") return;
+  popstateBound = true;
+  window.addEventListener("popstate", () => {
+    backPendingUrl = window.location.href;
+    backPendingAt = Date.now();
+  });
+}
+ensureBackListener();
+
+/** Record that the current URL was reached via browser Back/Forward navigation. */
+export function markBlueprintBackNavigation(url?: string) {
+  backPendingUrl = url ?? (typeof window !== "undefined" ? window.location.href : null);
+  backPendingAt = Date.now();
+}
+
+/** True when Blueprint is mounting right after a Back/Forward navigation to the current URL. */
+export function isBlueprintBackPending(): boolean {
+  if (typeof window === "undefined") return false;
+  ensureBackListener();
+  if (backPendingUrl && backPendingUrl === window.location.href && Date.now() - backPendingAt < BACK_WINDOW_MS) {
+    return true;
+  }
+  try {
+    const nav = performance?.getEntriesByType?.("navigation")?.[0] as PerformanceNavigationTiming | undefined;
+    return nav?.type === "back_forward";
+  } catch {
+    return false;
+  }
+}
+
+export function clearBlueprintBackPending() {
+  backPendingUrl = null;
+  backPendingAt = 0;
+}
 
 /** Remember the selected Blueprint node so pressing Back from an opened screen restores it even across remounts. */
 export function saveBlueprintSelection(projectId: string, nodeId: string | null) {
@@ -215,6 +264,7 @@ export function loadBlueprintSelection(projectId: string): string | null {
 
 export function resetBlueprintSelectionsForTest() {
   lastSelection.clear();
+  clearBlueprintBackPending();
   try {
     if (typeof sessionStorage === "undefined") return;
     for (let i = sessionStorage.length - 1; i >= 0; i--) {

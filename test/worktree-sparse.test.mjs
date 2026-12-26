@@ -225,7 +225,7 @@ test("CLI `vs worktree create` uses sparse by default and opts out with --full",
 
     const rHelp = runVs(["worktree", "help"], { cwd: repo, env });
     assert.equal(rHelp.status, 0);
-    assert.match(rHelp.stdout, /vs worktree create <unit> \[<base-ref> \| --base <ref>\] \[--full\] \[--json\]/);
+    assert.match(rHelp.stdout, /vs worktree create <unit> \[<base-ref> \| --base <ref>\] \[--orphan\] \[--full\] \[--json\]/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

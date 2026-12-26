@@ -3,7 +3,19 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
-import { LOG_STREAM_MAX_FAILURES, logStreamRetryNote, logStreamStoppedNote, RESUME_BACKOFF_MS, resumableLogStream, resumableTerminalStream } from "../src/terminalStream.ts";
+import {
+  LOG_STREAM_MAX_FAILURES,
+  logStreamRetryNote,
+  logStreamStoppedNote,
+  RESUME_BACKOFF_MS,
+  resumableLogStream,
+  resumableTerminalStream,
+  TERMINAL_AUTH_MAX_FAILURES,
+  TERMINAL_RECONNECTED_NOTICE,
+  TERMINAL_RETRY_NOTICE_AFTER,
+  terminalGiveUpNotice,
+  terminalRetryNotice,
+} from "../src/terminalStream.ts";
 import { LOST_NOTICE, RESUME_GAP_NOTICE } from "../src/terminalIo.ts";
 
 const BASE = "/__vibesquad/terminals/tm-0123456789ab/stream";
@@ -193,4 +205,115 @@ test("2406: an empty 2xx (no body) retries as a drop, and the log note never rea
   assert.equal(logStreamStoppedNote("refused", null), "Log stream stopped after repeated drops. Close and reopen Logs to try again.");
   assert.equal(logStreamStoppedNote("refused", 403), "Log stream stopped after repeated refusals (HTTP 403). Close and reopen Logs to try again.");
   assert.match(panel, /note: logStreamStoppedNote\(why, status\)/, "ScriptsPanel passes the stop status (idea-2460)");
+});
+
+// ---- idea-2379 L1: visible retry notice after repeated failures; stop on repeated HTTP 401 ----------------------------
+
+test("2379: onRetryNotice fires once per outage after TERMINAL_RETRY_NOTICE_AFTER failures and resets only on healthy data/ping", async () => {
+  const ev = [];
+  let calls = 0;
+  let idle;
+  const done = new Promise((r) => { idle = r; });
+  const script = [
+    // Outage 1: 4 failures stay silent, 5th notifies once, 6th and 7th (incl. empty 200) do not spam.
+    status(403), status(403), status(403), status(403), status(403), status(403), openClose(),
+    // Healthy data resets the outage flag and fires onRetryRecovered before onData.
+    ok(data("$ ", 2)),
+    // Outage 2: 4 drops stay silent, 5th notifies once for null (network drop), then a ping recovers it.
+    new TypeError("offline"), status(502), openClose(), new TypeError("offline"), new TypeError("offline"),
+    ok(": ping\n\n"),
+    // A brief 4-failure blip after recovery stays quiet.
+    status(503), status(503), status(503), status(503),
+  ];
+  const stop = resumableTerminalStream(BASE, {
+    onData: (d) => ev.push(`data:${d}`),
+    onExit: () => assert.fail("no exit"),
+    onGone: () => assert.fail("no gone"),
+    onGap: () => {},
+    onRetryNotice: (s) => ev.push(`notice:${s}`),
+    onRetryRecovered: () => ev.push("recovered"),
+    onGiveUp: () => assert.fail("403/5xx/drops never give up on terminals"),
+  }, {
+    fetchImpl: async () => {
+      calls++;
+      const next = script.shift();
+      if (!next) { idle(); return new Promise(() => {}); }
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    sleep: async () => {},
+  });
+  await Promise.race([done, new Promise((r) => setTimeout(r, 1000))]);
+  stop();
+  assert.equal(TERMINAL_RETRY_NOTICE_AFTER, 5);
+  assert.deepEqual(ev, ["notice:403", "recovered", "data:$ ", "notice:null", "recovered"]);
+  assert.equal(calls, 19);
+  assert.match(terminalRetryNotice(null), /connection lost.*retrying/);
+  assert.match(terminalRetryNotice(401), /HTTP 401.*sign in or re-pair/);
+  assert.match(terminalRetryNotice(403), /HTTP 403.*retrying/);
+  assert.equal(TERMINAL_RECONNECTED_NOTICE, "\r\n[reconnected]\r\n");
+});
+
+test("2379: repeated HTTP 401 notifies once after 5 failures and stops after TERMINAL_AUTH_MAX_FAILURES", async () => {
+  const ev = [];
+  let calls = 0;
+  let stopped;
+  const done = new Promise((r) => { stopped = r; });
+  resumableTerminalStream(BASE, {
+    onData: () => assert.fail("no data"),
+    onExit: () => assert.fail("no exit"),
+    onGone: () => assert.fail("no gone"),
+    onGap: () => {},
+    onRetryNotice: (s) => ev.push(`notice:${s}`),
+    onGiveUp: (s) => { ev.push(`giveup:${s}`); stopped(); },
+  }, {
+    fetchImpl: async () => { calls++; return status(401); },
+    sleep: async () => {},
+  });
+  await Promise.race([done, new Promise((r) => setTimeout(r, 1000))]);
+  assert.equal(TERMINAL_AUTH_MAX_FAILURES, 12);
+  assert.equal(calls, TERMINAL_AUTH_MAX_FAILURES);
+  assert.deepEqual(ev, ["notice:401", "giveup:401"]);
+  assert.match(terminalGiveUpNotice(401), /HTTP 401.*reopen this terminal/);
+});
+
+test("2379: a non-401 refusal resets the consecutive 401 counter (never stops on intermittent auth)", async () => {
+  let calls = 0;
+  const ev = [];
+  let idle;
+  const done = new Promise((r) => { idle = r; });
+  const script = [
+    ...Array.from({ length: TERMINAL_AUTH_MAX_FAILURES - 1 }, () => status(401)),
+    status(503), // breaks the 401 streak
+    ...Array.from({ length: TERMINAL_AUTH_MAX_FAILURES - 1 }, () => status(401)),
+    ok(data("ok", 2)),
+  ];
+  const stop = resumableTerminalStream(BASE, {
+    onData: (d) => ev.push(`data:${d}`),
+    onExit: () => assert.fail("no exit"),
+    onGone: () => assert.fail("no gone"),
+    onGap: () => {},
+    onRetryNotice: (s) => ev.push(`notice:${s}`),
+    onRetryRecovered: () => ev.push("recovered"),
+    onGiveUp: () => assert.fail("streak was broken before TERMINAL_AUTH_MAX_FAILURES"),
+  }, {
+    fetchImpl: async () => {
+      calls++;
+      const next = script.shift();
+      if (!next) { idle(); return new Promise(() => {}); }
+      return next;
+    },
+    sleep: async () => {},
+  });
+  await Promise.race([done, new Promise((r) => setTimeout(r, 1000))]);
+  stop();
+  assert.deepEqual(ev, ["notice:401", "recovered", "data:ok"]);
+  assert.equal(calls, (TERMINAL_AUTH_MAX_FAILURES - 1) * 2 + 3);
+});
+
+test("2379: TerminalPanel wires retry notice, recovery notice and give-up notice", () => {
+  const panel = readFileSync(new URL("../src/TerminalPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /onRetryNotice: \(status\) => writeToTerm\(id, terminalRetryNotice\(status\)\)/);
+  assert.match(panel, /onRetryRecovered: \(\) => writeToTerm\(id, TERMINAL_RECONNECTED_NOTICE\)/);
+  assert.match(panel, /onGiveUp: \(status\) => writeToTerm\(id, terminalGiveUpNotice\(status\)\)/);
 });

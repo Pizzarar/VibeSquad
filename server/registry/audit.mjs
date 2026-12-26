@@ -34,9 +34,9 @@ const SIGNAL_ORDER = new Map(SIGNALS.map((s, i) => [s, i]));
 /** Storybook check id -> signal (the first consumer's mapping). */
 export const CHECK_SIGNALS = Object.freeze({
   "#1": "integrity", "#2": "integrity", "#5": "integrity", "#7": "integrity", "#13": "integrity", "#14": "integrity",
-  "#3": "cohesion", "#4": "cohesion", "#6": "cohesion", "#9": "cohesion", "#10": "cohesion", "#11": "cohesion", "#12": "cohesion", "#16": "cohesion", "#17": "cohesion", "#18": "cohesion", "#19": "cohesion",
+  "#3": "cohesion", "#4": "cohesion", "#6": "cohesion", "#9": "cohesion", "#10": "cohesion", "#11": "cohesion", "#12": "cohesion", "#16": "cohesion", "#17": "cohesion", "#18": "cohesion", "#19": "cohesion", "#20": "cohesion", "#21": "cohesion",
   "#8": "signoff",
-  "#15": "coverage",
+  "#15": "coverage", "#22": "coverage",
 });
 
 /** Slots that carry text/lore content (vs art/audio/icon assets). */
@@ -101,7 +101,7 @@ export function validateAuditFinding(f) {
   return { ok: errors.length === 0, errors };
 }
 
-const HEURISTIC_CHECKS = new Set(["#3", "#4", "#6", "#9", "#11", "#12", "#16", "#17", "#19"]);
+const HEURISTIC_CHECKS = new Set(["#3", "#4", "#6", "#9", "#11", "#12", "#16", "#17", "#19", "#21"]);
 
 /** Map one storybook check finding to an audit finding. Throws when the check id has no signal mapping. */
 export function auditFromFinding(finding, { project, lane = null } = {}) {

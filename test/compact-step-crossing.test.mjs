@@ -553,12 +553,14 @@ test("lead: re-arm clears the soft flag too, but never an owner-facing needs-you
   w.stop();
 });
 
-test("lead: a compaction in flight (shared pending) defers another coordinator's soft stages; the hard cap still acts", async () => {
+test("lead: a compaction in flight (shared pending) defers another coordinator's soft stages and bounds the hard-cap wait", async () => {
   const { r, w } = setup("ok");
   r.agents.set("rn-l", lead("rn-l"));
   const pending = new Set(["rn-l"]);
+  let clock = 1_000_000;
   const http = createLeadHandoffCoordinator({
     rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME, compactPending: pending,
+    hardCapCompactWaitMs: 1_000, now: () => clock,
     usageProviders: () => [],
     setLabels: (id, labels) => r.updateAgent(id, { labels }), sendMessage: (id, text) => r.sendAgentPrompt(id, text),
     createAgent: (p) => r.createAgent(p), listAgents: async () => [...r.agents.values()], getAgent: async (id) => r.agents.get(id) ?? null,
@@ -567,6 +569,13 @@ test("lead: a compaction in flight (shared pending) defers another coordinator's
   const res = await http.evaluateLead({ ...r.agents.get("rn-l"), lastUsage: { contextWindowUsedTokens: FLAG + 5 } });
   assert.equal(res.stage, "compact-deferred");
   assert.equal(r.sent.length, 0);
+  // bug-3849b: hard cap defers while a compaction is actively running, bounded by hardCapCompactWaitMs.
+  const waiting = await http.evaluateLead({ ...r.agents.get("rn-l"), lastUsage: { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1 } });
+  assert.equal(waiting.stage, "compact-deferred");
+  assert.equal(waiting.hardCapWaiting, true);
+  assert.equal(r.created.length, 0);
+  // Once the wait bound expires (hung compaction), Stage 4 (hard-300) acts.
+  clock += 1_500;
   const hard = await http.evaluateLead({ ...r.agents.get("rn-l"), lastUsage: { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1 } });
   assert.equal(hard.stage, "hard-300");
   assert.equal(r.created.length, 1);

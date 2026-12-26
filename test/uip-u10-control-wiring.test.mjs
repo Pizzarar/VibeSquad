@@ -249,19 +249,79 @@ test("DrawerHeader modeSelect/thinkingSelect update stagedSwitch in place withou
   // and the staged branch calls stageSwitch(...) + return before any setModeHelper.
   assert.match(drawerSrc, /const stagedModeId = staged \? staged\.modeId \?\? agent\.currentModeId \?\? "" : agent\.currentModeId \?\? "";/);
   assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, modeId: e\.target\.value \}\);\s*return;\s*\}/);
-  // Thinking dropdown: staged value reflects stagedSwitch.thinkingOptionId (for both suffixed and non-suffixed providers),
-  // and the staged branches early-return via stageSwitch without touching the old daemon session.
+  // Thinking dropdown: scope assertions specifically to thinkingSelect (before modelControl) so identical
+  // staged guards inside modelControl cannot mask a deleted Think guard.
+  const thinkingStart = drawerSrc.indexOf("const thinkingSelect =");
+  const modelStart = drawerSrc.indexOf("const modelControl =", thinkingStart);
+  assert.ok(thinkingStart >= 0 && modelStart > thinkingStart, "could not locate thinkingSelect block");
+  const thinkingBlock = drawerSrc.slice(thinkingStart, modelStart);
   assert.match(
     drawerSrc,
     /const stagedThinking = usesThinkingSuffixes\s*\?\s*\(staged\s*\?\s*\(staged\.thinkingOptionId \?\? parsedModel\.effort \?\? defaultThinking\)\s*:\s*\(parsedModel\.effort \?\? agent\.thinkingOptionId \?\? defaultThinking\)\)\s*:\s*\(staged \? staged\.thinkingOptionId \?\? agent\.thinkingOptionId \?\? "" : agent\.thinkingOptionId \?\? ""\);/,
   );
-  assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true \}\);\s*return;\s*\}/);
-  assert.match(drawerSrc, /if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, thinkingOptionId: e\.target\.value \|\| null \}\);\s*return;\s*\}/);
+  const suffixedStaged = thinkingBlock.match(/if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true \}\);\s*return;\s*\}/);
+  const suffixedLive = thinkingBlock.match(/submitModel\(resolved\)/);
+  assert.ok(suffixedStaged && suffixedLive && suffixedStaged.index < suffixedLive.index, "suffixed Think staged branch must early-return before submitModel(resolved)");
+  const plainStaged = thinkingBlock.match(/if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, thinkingOptionId: e\.target\.value \|\| null \}\);\s*return;\s*\}/);
+  const plainLive = thinkingBlock.match(/setThinkingHelper\(agent, e\.target\.value \|\| null\)/);
+  assert.ok(plainStaged && plainLive && plainStaged.index < plainLive.index, "non-suffixed Think staged branch must early-return before setThinkingHelper");
   // The non-staged fallback still exists for a live agent (helpers are reached only after the staged early-return).
   assert.match(drawerSrc, /setModeHelper\(agent, e\.target\.value\)/);
-  assert.match(drawerSrc, /setThinkingHelper\(agent, e\.target\.value \|\| null\)/);
   // Shift+Tab mode-cycle also routes through stageSwitch (never setModeHelper) while a switch is staged.
   assert.match(drawerSrc, /stageSwitch\(\{ \.\.\.staged, modeId: next \}\);/);
+});
+
+test("thinkingSelect onChange while staged makes zero live model or thinking calls", async (t) => {
+  const stripTypeScriptTypes = await strip(t);
+  if (!stripTypeScriptTypes) return;
+  const thinkingStart = drawerSrc.indexOf("const thinkingSelect =");
+  const modelStart = drawerSrc.indexOf("const modelControl =", thinkingStart);
+  const thinkingBlock = drawerSrc.slice(thinkingStart, modelStart);
+  const onChangeMatch = thinkingBlock.match(/onChange=\{\(e\) => \{([\s\S]*?)\n              \}\}/);
+  assert.ok(onChangeMatch, "could not extract thinkingSelect onChange handler");
+  const js = stripTypeScriptTypes(`
+    export function runThinkChange(e, deps) {
+      const {
+        usesThinkingSuffixes, selectedModelValue, modelOptions, resolveSuffixedModelId,
+        rawAvailableModels, splitThinkingSuffix, setModelValue, staged, stageSwitch,
+        agent, modelSubmittedRef, submitModel, setThinkingBusy, setThinkingHelper,
+        setReloadError, configNote,
+      } = deps;
+      ${onChangeMatch[1]}
+    }
+  `);
+  const { runThinkChange } = await import("data:text/javascript," + encodeURIComponent(js));
+
+  for (const usesThinkingSuffixes of [true, false]) {
+    const calls = { stage: [], submitModel: [], setThinking: [], setModelValue: [] };
+    const staged = { provider: usesThinkingSuffixes ? "antigravity-cli" : "claude", model: usesThinkingSuffixes ? "gemini-4-carbon" : "claude-opus-5-5", thinkingOptionId: "medium" };
+    runThinkChange({ target: { value: "high" } }, {
+      usesThinkingSuffixes,
+      selectedModelValue: "gemini-4-carbon",
+      modelOptions: ["gemini-4-carbon"],
+      resolveSuffixedModelId: (base, effort) => `${base}-${effort}`,
+      rawAvailableModels: [],
+      splitThinkingSuffix: (id) => ({ base: id.replace(/-high$/, ""), effort: id.endsWith("-high") ? "high" : null }),
+      setModelValue: (v) => calls.setModelValue.push(v),
+      staged,
+      stageSwitch: (next) => calls.stage.push(next),
+      agent: { model: "claude-opus-5-5" },
+      modelSubmittedRef: { current: null },
+      submitModel: (v) => calls.submitModel.push(v),
+      setThinkingBusy: () => {},
+      setThinkingHelper: async (...args) => calls.setThinking.push(args),
+      setReloadError: () => {},
+      configNote: () => "",
+    });
+    assert.equal(calls.submitModel.length, 0, `usesThinkingSuffixes=${usesThinkingSuffixes}: staged Think must not call submitModel`);
+    assert.equal(calls.setThinking.length, 0, `usesThinkingSuffixes=${usesThinkingSuffixes}: staged Think must not call setThinkingHelper`);
+    assert.equal(calls.stage.length, 1);
+    assert.equal(calls.stage[0].thinkingOptionId, "high");
+    if (usesThinkingSuffixes) {
+      assert.equal(calls.stage[0].model, "gemini-4-carbon-high");
+      assert.equal(calls.stage[0].modelPicked, true);
+    }
+  }
 });
 
 test("AgentDrawer forwards stagedSwitch.model/modeId/thinkingOptionId through doRestart → triggerBrainstormRestart", () => {
@@ -281,8 +341,8 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
   const source = stripTypeScriptTypes(`
     import { providerSwitchLabels } from ${handoffUrl};
     ${helper}
-    export async function switchWorker(switchTarget, runnerSpawn) {
-      const agent = { id: "old" }, nextLabels = {}, recentTurnsAndMessage = "resume";
+    export async function switchWorker(switchTarget, runnerSpawn, nextLabels = {}) {
+      const agent = { id: "old" }, recentTurnsAndMessage = "resume";
       ${spawn}
     }
   `);
@@ -294,7 +354,43 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
   assert.equal(request.labels["profile-override"], "1");
   assert.equal(request.labels["vs.restart-reason"], "provider-switch");
   assert.equal(request.labels["vs.restarted-from"], "old");
+  assert.equal(request.labels["vs.profile-derived"], "model");
   assert.equal(request.env.VS_PROFILE_OVERRIDE, "1");
+  assert.equal(request.env.VS_PROFILE_DERIVED, "model");
+
+  let pickedRequest;
+  await switchWorker({ ...staged, modelPicked: true }, async (opts) => { pickedRequest = opts; }, { "vs.profile-derived": "model" });
+  assert.equal(pickedRequest.labels["vs.profile-derived"], undefined);
+  assert.equal(pickedRequest.env.VS_PROFILE_DERIVED, undefined);
+});
+
+test("profile-derived UI launchers stamp vs.profile-derived=model (TeamActions + useAgentConfig)", async () => {
+  const { spawnLabelsWithRoute } = await import("../src/roleSpawn.ts");
+  const base = { team: "vibesquad", lane: "solid", role: "worker", profile: "Implement - Sonnet" };
+  assert.equal(spawnLabelsWithRoute(base, null, "claude-sonnet-5-5")["vs.profile-derived"], "model");
+  assert.equal(spawnLabelsWithRoute(base, null, "")["vs.profile-derived"], undefined);
+  assert.equal(spawnLabelsWithRoute(base, { labels: { stakes: "normal" } }, "claude-sonnet-5-5")["vs.profile-derived"], undefined);
+  assert.equal(
+    spawnLabelsWithRoute(base, { labels: { stakes: "normal", "vs.profile-derived": "provider" } }, "claude-sonnet-5-5")["vs.profile-derived"],
+    "provider",
+  );
+
+  const teamSrc = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
+  assert.match(
+    teamSrc,
+    /spawnLabelsWithRoute\(\s*baseLabels\s*,\s*roleSpawn\s*,\s*profile\.model\s*\)/,
+    "NewAgentModal must route spawn labels through spawnLabelsWithRoute",
+  );
+  assert.match(
+    teamSrc,
+    /spawnLabelsWithRoute\([\s\S]*?role:\s*"brainstorm"[\s\S]*?,\s*roleSpawn\s*,\s*profile\.model\s*,?\s*\)/,
+    "AddBuddyModal must route spawn labels through spawnLabelsWithRoute",
+  );
+  assert.match(
+    drawerSrc,
+    /const derivedModel = Boolean\(target\.model && !target\.modelPicked\);[\s\S]*?"vs\.profile-derived": "model"[\s\S]*?VS_PROFILE_DERIVED: "model"/,
+    "useAgentConfig switchToProvider must mark target.model as vs.profile-derived=model when not explicitly picked",
+  );
 });
 
 // ─── 3. Right-Rail Active Buddy Card controls vs the remote proxy policy ───
