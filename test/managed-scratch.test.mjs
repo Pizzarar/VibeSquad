@@ -4,7 +4,7 @@
 import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1006,4 +1006,161 @@ test("idea-2791: legacy review sources require an existing creator or suffix-der
     assert.equal(rows["missing-review"].action, "kept");
     assert.equal(rows["missing-review"].reason, "review-source-unknown");
     assert.equal(listed["missing-review"].mergedNote, "review-source-unknown");
+  }));
+
+test("idea-2758: skipping reportTtl preserves the exact deletion/keep candidate list", () =>
+  withTmp((tmp) => {
+    const setupCase = (name) => {
+      const base = join(tmp, name);
+      const repo = join(base, "repo");
+      const root = join(base, "scratch");
+      const worktreeRoot = join(base, "wts");
+      const now = ttlFixtureNow();
+      mkdirSync(worktreeRoot, { recursive: true });
+      initRepo(repo);
+      // Merged, own commit, worktree gone -> eligible for removal
+      unitBranch(repo, worktreeRoot, "merged-gone", { merge: true, keepWt: false });
+      createLocalScratch({ root, project: "P", unit: "merged-gone", branch: "merged-gone", repoRoot: repo, now: OLD });
+      // Merged, worktree present -> kept
+      unitBranch(repo, worktreeRoot, "merged-wt", { merge: true, keepWt: true });
+      createLocalScratch({ root, project: "P", unit: "merged-wt", branch: "merged-wt", repoRoot: repo, now: OLD });
+      // Unmerged -> kept
+      unitBranch(repo, worktreeRoot, "open", { merge: false, keepWt: false });
+      createLocalScratch({ root, project: "P", unit: "open", branch: "open", repoRoot: repo, now: OLD });
+      // Pinned -> kept
+      unitBranch(repo, worktreeRoot, "pinned", { merge: true, keepWt: false });
+      const pinDir = createLocalScratch({ root, project: "P", unit: "pinned", branch: "pinned", repoRoot: repo, now: OLD }).path;
+      writeFileSync(join(pinDir, SCRATCH_KEEP_MARKER), "");
+      // Gone (dir removed by hand, record remains)
+      unitBranch(repo, worktreeRoot, "gone-dir", { merge: true, keepWt: false });
+      const goneDir = createLocalScratch({ root, project: "P", unit: "gone-dir", branch: "gone-dir", repoRoot: repo, now: OLD }).path;
+      rmSync(goneDir, { recursive: true, force: true });
+      // Remote record (pending remote check)
+      unitBranch(repo, worktreeRoot, "rem-merged", { merge: true, keepWt: false });
+      recordScratch(root, { host: "mediapp", project: "P", unit: "rem-merged", branch: "rem-merged", repoRoot: repo, now: OLD });
+      // TTL-eligible registered unit (branch-missing, >48h old)
+      const ttlOld = createLocalScratch({ root, project: "P", unit: "ttl-old", branch: "deleted-branch", repoRoot: repo, now: OLD }).path;
+      const ttlFile = join(ttlOld, "out.txt");
+      writeFileSync(ttlFile, "output");
+      setAge(ttlFile, 49, now);
+      setAge(ttlOld, 49, now);
+      // TTL-eligible unregistered dir in marked project (>48h old)
+      const unreg = join(root, "P", "unreg-old");
+      mkdirSync(unreg, { recursive: true });
+      const unregFile = join(unreg, "out.txt");
+      writeFileSync(unregFile, "stray");
+      setAge(unregFile, 49, now);
+      setAge(unreg, 49, now);
+      // Review scratch (>48h old, source merged)
+      const revDir = createLocalScratch({ root, project: "P", unit: "merged-gone-review", branch: "merged-gone", repoRoot: repo, now: OLD }).path;
+      setAge(revDir, 49, now);
+      return { base, repo, root, worktreeRoot, now, ttlOld, unreg };
+    };
+
+    const normalize = (res, base) => ({
+      trashPurged: res.trashPurged,
+      remote: res.remote.map((x) => `${x.host}/${x.project}/${x.unit}`).sort(),
+      candidates: res.results
+        .filter((r) => ["would-remove", "removed", "trashed", "gone", "remote-check", "pruned", "would-prune"].includes(r.action))
+        .map((r) => [r.host, r.project, r.unit, r.action, r.reason ?? null, r.merged ?? null, r.mergedBy ?? null])
+        .sort(),
+      keptNonTtl: res.results
+        .filter((r) => r.action === "kept" && r.unit !== "ttl-old" && r.unit !== "merged-gone-review")
+        .map((r) => [r.host, r.project, r.unit, r.action, r.reason ?? null])
+        .sort(),
+      dirExists: (rel) => existsSync(join(base, rel)),
+    });
+
+    for (const apply of [false, true]) {
+      const a = setupCase(`with-ttl-${apply}`);
+      const b = setupCase(`no-ttl-${apply}`);
+      const resWith = sweepScratch({ root: a.root, worktreeRoot: a.worktreeRoot, apply, liveCwds: [], holdersOf: () => [], now: a.now, reportTtl: true });
+      const resWithout = sweepScratch({ root: b.root, worktreeRoot: b.worktreeRoot, apply, liveCwds: [], holdersOf: () => [], now: b.now, reportTtl: false });
+
+      assert.deepEqual(normalize(resWithout, b.base).candidates, normalize(resWith, a.base).candidates, `apply=${apply} deletion candidates match`);
+      assert.deepEqual(normalize(resWithout, b.base).keptNonTtl, normalize(resWith, a.base).keptNonTtl, `apply=${apply} non-TTL kept entries match`);
+      assert.deepEqual(normalize(resWithout, b.base).remote, normalize(resWith, a.base).remote, `apply=${apply} remote candidates match`);
+      assert.equal(resWithout.trashPurged, resWith.trashPurged, `apply=${apply} trashPurged matches`);
+      assert.ok(resWith.results.some((r) => r.action === "ttl-eligible"), `apply=${apply} fixture actually had TTL entries`);
+      assert.equal(resWithout.results.some((r) => r.action === "ttl-eligible"), false, `apply=${apply} reportTtl:false skips TTL entries`);
+      assert.equal(existsSync(join(a.root, "P", "merged-gone")), !apply);
+      assert.equal(existsSync(join(b.root, "P", "merged-gone")), !apply);
+      assert.ok(existsSync(a.ttlOld) && existsSync(b.ttlOld));
+      assert.ok(existsSync(a.unreg) && existsSync(b.unreg));
+    }
+  }));
+
+test("idea-2758: CLI vs worktree sweep --apply skips the read-only TTL inventory while dry run still reports it", () =>
+  withTmp((tmp) => {
+    const vs = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    const home = join(tmp, "home");
+    const agentsDir = join(home, "runner", "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    mkdirSync(sanct, { recursive: true });
+    initRepo(repo);
+
+    // One merged unit whose worktree is already gone (apply removes this)
+    unitBranch(repo, join(sanct, "repo"), "merged-gone", { merge: true, keepWt: false });
+    const mergedDir = createLocalScratch({ root, project: "repo", unit: "merged-gone", branch: "merged-gone", repoRoot: repo, now: OLD }).path;
+
+    // One >48h branch-missing registered unit (TTL-eligible in dry run only).
+    // Shift Date.now() in the child process by +72h because POSIX cannot backdate ctimeMs.
+    const ttlShiftMs = 72 * HOUR_MS;
+    const ttlNow = ttlFixtureNow();
+    const ttlOld = createLocalScratch({ root, project: "repo", unit: "ttl-old", branch: "missing-branch", repoRoot: repo, now: OLD }).path;
+    const ttlFile = join(ttlOld, "out.txt");
+    writeFileSync(ttlFile, "output");
+    setAge(ttlFile, 49, ttlNow);
+    setAge(ttlOld, 49, ttlNow);
+
+    // One >48h unregistered dir in marked project (TTL-eligible in dry run only)
+    const unreg = join(root, "repo", "unreg-old");
+    mkdirSync(unreg, { recursive: true });
+    setAge(unreg, 49, ttlNow);
+
+    const clockPreload = join(tmp, "shift-clock.mjs");
+    writeFileSync(clockPreload, `const realNow = Date.now.bind(Date);\nDate.now = () => realNow() + ${ttlShiftMs};\n`);
+
+    // Valid runner roster with one live agent elsewhere so --apply passes the live-cwd guard
+    const elsewhere = join(tmp, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    const ts = Date.now();
+    writeFileSync(
+      join(agentsDir, "rn-sweep-test-1.jsonl"),
+      [
+        { seq: 0, ts, type: "created", provider: "claude", model: null, cwd: elsewhere, meta: { role: "worker", labels: { role: "worker", lane: "solid" } } },
+        { seq: 1, ts, type: "status", status: "running" },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: sanct, VIBESQUAD_SCRATCH_DIR: root, VIBESQUAD_HOME: home };
+    for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VIBESQUAD_AGENT_ID", "VIBESQUAD_AGENT_TOKEN"]) delete env[k];
+    const run = (args) => spawnSync(process.execPath, ["--import", clockPreload, vs, "worktree", "sweep", "--quiet", ...args], { cwd: tmp, env, encoding: "utf8", timeout: 120_000 });
+
+    const dry = run([]);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryJson = JSON.parse(dry.stdout);
+    const dryUnits = Object.fromEntries(dryJson.scratch.results.map((r) => [r.unit, r]));
+    assert.equal(dryUnits["merged-gone"].action, "would-remove");
+    assert.equal(dryUnits["ttl-old"].action, "ttl-eligible");
+    assert.equal(dryUnits["unreg-old"].action, "ttl-eligible");
+    assert.equal(dryJson.summary.scratch.ttlEligible, 2);
+
+    const applied = run(["--apply"]);
+    assert.equal(applied.status, 0, applied.stderr);
+    const appliedJson = JSON.parse(applied.stdout);
+    const appliedUnits = Object.fromEntries(appliedJson.scratch.results.map((r) => [r.unit, r]));
+    assert.equal(appliedUnits["merged-gone"].action, "removed");
+    assert.equal(existsSync(mergedDir), false);
+    assert.equal(appliedJson.scratch.results.some((r) => r.action === "ttl-eligible"), false, JSON.stringify(appliedJson.scratch.results));
+    assert.equal(appliedUnits["ttl-old"].action, "kept");
+    assert.equal(appliedUnits["ttl-old"].reason, "branch-missing");
+    assert.equal(appliedUnits["unreg-old"], undefined, "unregistered TTL dir is not inventoried under the sweep lock");
+    assert.equal(appliedJson.summary.scratch.ttlEligible, 0);
+    assert.ok(existsSync(ttlOld) && existsSync(unreg));
   }));

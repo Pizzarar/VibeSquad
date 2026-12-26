@@ -5167,6 +5167,8 @@ function commandWorktree(flags) {
               liveCwds,
               liveAgentIds: liveIds,
               creatorCwds,
+              // idea-2758: skip the read-only TTL inventory while --apply holds the sanctuary sweep lock.
+              reportTtl: !apply,
               refreshLiveCwds: refreshScratchCwds,
               refreshLiveAgentIds: refreshScratchIds,
               heartbeat,
