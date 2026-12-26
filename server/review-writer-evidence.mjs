@@ -227,6 +227,9 @@ function logMayHaveCommitted(text, times) {
  * idea-2841 M1: with `times` (the in-scope own commit times inside the run's lifetime), a log that never names the branch
  * is false only when it also shows no call that may have made one of those commits (logMayHaveCommitted); else null, so
  * the run stays an extra writer: a candidate's overlapping lifetime must never hide an untraced committer.
+ * @param {string} id
+ * @param {string[]} names
+ * @param {{ home?: string, maxBytes?: number, times?: number[] | null }} [opts]
  */
 export async function runLogNamesBranch(id, names, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES, times = null } = {}) {
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
