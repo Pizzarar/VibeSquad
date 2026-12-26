@@ -3485,8 +3485,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // VibeSquad's own spawn paths also pass env VS_PROFILE. Label-only spawns are
         // corrected in agent.created instead.
         const profileHint = config.profile || reqLabels.profile || env?.VS_PROFILE;
+        // idea-3109 r16 H1 / r18 H1: request-supplied Lead routing intent is an owner pin only on the owner path (no agent
+        // caller) or from the Squad's Overlord. Resolved once, shared by profile matching, pre-failover pin check and final guard.
+        let leadPinTrustedMemo: Promise<boolean> | null = null;
+        const leadPinTrustedNow = () => (leadPinTrustedMemo ??= (async () => {
+          const c: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
+          return Boolean(c) && (c.kind !== "agent" || c.overlord === true);
+        })());
+        const leadRequest = (explicitRole || titleRole) === "lead";
+        // w22-lead-pin-gate L3: an untrusted Lead request (including title-only or unknown-profile) cannot steer
+        // fuzzy role matching with its own config.provider.
+        const untrustedLeadRequest = leadRequest && !isReviewRole(String(profileHint ?? "")) && !await leadPinTrustedNow();
         let routeLane = callerLane || env?.VS_LANE || "";
-        let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
+        let profileMatch = matchStoredProfile(profileHint, untrustedLeadRequest ? "" : provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
         /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
         const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
@@ -3526,19 +3537,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
-        // idea-3109 r16 H1 / r18 H1: request-supplied Lead routing intent is an owner pin only on the owner path (no agent
-        // caller) or from the Squad's Overlord. Resolved once, shared by the pre-failover pin check and the final guard.
-        let leadPinTrustedMemo: Promise<boolean> | null = null;
-        const leadPinTrustedNow = () => (leadPinTrustedMemo ??= (async () => {
-          const c: any = reviewCaller ? await reviewCaller().catch(() => null) : { kind: "owner" };
-          return Boolean(c) && (c.kind !== "agent" || c.overlord === true);
-        })());
         // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): a Lead REQUEST (role=lead, or a ★ title with no role)
         // on the stock Lead - Claude row (pack or saved, Opus 5.5) runs Opus 5.6 while 5.6 is active and advertised, decided here
         // at profile selection so failover / stakes judge the model that launches. Any caller (owner, Overlord, Buddy, Lead
         // handoff) gets the default; only an owner marker (vs.profile-owner) or a TRUSTED pin (route override / caller model,
         // owner or Overlord caller) keeps the saved model. A worker / Buddy request naming the row resolves exactly as before.
-        const leadRequest = (explicitRole || titleRole) === "lead";
         const leadDefaultOn = leadRequest && reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" &&
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
         if (leadDefaultOn && matchedProfile) {
@@ -3550,9 +3553,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const bareLeadAlias = /^lead$/i.test(requestedProfileName);
         const bareBrainstormAlias = requestedProfileName.toLowerCase() === "brainstorm";
-        // idea-3109 r16 H1: only trusted callers (owner or Overlord) may pin a bare Lead alias via route override.
+        const leadSpawnBeforeRoleRoute = [explicitRole, titleRole, matchedProfile?.role, legacyProfileRole(requestedProfileName)?.role]
+          .includes("lead");
+        // idea-3109 r16 H1 / w22-lead-pin-gate M1: only trusted callers (owner or Overlord) may pin any spawn that becomes a Lead.
         const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model) && (
-          bareBrainstormAlias || (bareLeadAlias && await leadPinTrustedNow())
+          bareLeadAlias
+            ? await leadPinTrustedNow()
+            : bareBrainstormAlias && (!leadSpawnBeforeRoleRoute || await leadPinTrustedNow())
         );
         const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
@@ -3980,10 +3987,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
-          const effectiveRoleOverride = bareLeadAlias && !await leadPinTrustedNow() ? null : routeOverride;
+          const leadGuardEarly = (leadSpawnBeforeRoleRoute || bareLeadAlias) && !reviewSpawn;
+          const effectiveRoleOverride = leadGuardEarly && !await leadPinTrustedNow() ? null : routeOverride;
           const found = roleNameHit(requestedProfileName, roles, { override: effectiveRoleOverride });
           if (found) {
-            const leadRolePinAllowed = found.key !== "lead" || await leadPinTrustedNow();
+            const leadGuardHere = (leadGuardEarly || found.key === "lead") && !reviewSpawn;
+            const leadRolePinAllowed = !leadGuardHere || await leadPinTrustedNow();
             const args = {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
@@ -4010,7 +4019,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
-            roleRoute = pinDirectRoute(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            const rawRoleRoute = roleSpawnProfile(requestedProfileName, args);
+            roleRoute = leadRolePinAllowed ? pinDirectRoute(rawRoleRoute, requestedProfileName, args) : rawRoleRoute;
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
               if (needsIndependent) for (const family of waits.writer) logReviewerIneligible(family, "refused");
@@ -4199,7 +4209,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 { spawnRefused: true, code: legacyContextPinned ? "CONTEXT_RESUME_PROVIDER_CAPPED" : "PINNED_REVIEW_CAPPED" },
               );
             }
-          } else if (wasExplicit || fuzzyOnCallerProvider) {
+          } else if (wasExplicit || fuzzyOnCallerProvider || untrustedLeadRequest) {
             // idea-1517 M3: an old review name never fails over (soft or hard) into the writer's family. Past only the soft
             // line it stays on its own non-writer family (soft line = no wait); hard-capped with no other family = waits below.
             const writerFams = reviewSpawn && isReviewRole(matchedProfile.name) ? (reviewWriter?.families ?? []) : [];
@@ -4525,7 +4535,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("resolve-identity-labels");
-        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver) && !keepCaller) {
+        const untrustedLeadSpawn = (leadSpawnBeforeRoleRoute || roleRoute?.route?.role === "lead") && !reviewSpawn && !await leadPinTrustedNow();
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || untrustedLeadSpawn)) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);
@@ -4657,7 +4668,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
           // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
           const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute || (leadGuardOn && !leadPinTrusted) ? "" : ownerCallerModel;
-          const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
+          const callerEffort = derivedFields.includes("thinking") || (leadGuardOn && !leadPinTrusted) ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
           // equal to the route's own pick (brainstorm/lead-handoff respawns pass the role route's model + effort, and their

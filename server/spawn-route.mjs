@@ -75,7 +75,7 @@ import { writerReviewAdmission } from "./review-eligibility.mjs";
 import { formatReviewWaits, REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, pairReviewVerdict, reservedPeerCountsAsUnavailable, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
 import { pairReviewWriters, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
-import { isForeignModel } from "./route-override.mjs";
+import { isForeignModel, stripProviderModelPrefix } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
 export {
   ALLOW_MAIN_CHECKOUT_ENV,
@@ -352,7 +352,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   }
   const found = roleNameHit(hint, table, { override });
   const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, advertisedModels, callerModel: override ? undefined : callerModel, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
-  const ovModelRaw = String(override?.model ?? "").trim();
+  const strippedOv = stripProviderModelPrefix(override?.provider, override?.model);
+  const ovModelRaw = strippedOv.model;
   const pinCovered = (model) => reviewPinCovers(authorizedReviewPins, model);
   const tierAPin = isReviewRole(found.key) &&
     [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes) && !pinCovered(model));
@@ -363,7 +364,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   if (tierAPin) return tierAWait(tierAPin);
   // R10: an override of antigravity-cli + a Claude id is the agy-claude family (own cap/pool), so the cap check and
   // failover hop judge agy-claude, never Gemini.
-  const ovProviderRaw = String(override?.provider ?? "").trim();
+  const ovProviderRaw = strippedOv.provider;
   const ovProvider = ovProviderRaw && spawnFamily(ovProviderRaw, ovModelRaw) === AGY_CLAUDE_FAMILY ? AGY_CLAUDE_FAMILY : ovProviderRaw;
   const modelDropped = Boolean(ovProvider && isForeignModel(ovProvider, ovModelRaw));
   const ovModel = modelDropped ? "" : ovModelRaw;

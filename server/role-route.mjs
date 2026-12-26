@@ -1,4 +1,5 @@
 import { cachedModelLists } from "./model-advertisements.mjs";
+import { stripProviderModelPrefix } from "./route-override.mjs";
 import { WRITER_ROLES } from "./review-rule.mjs";
 import { isRegistryOrder, isTemporaryExclusion, rankRoleWalk, rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
@@ -324,8 +325,9 @@ export function resolveRoute(input = {}, opts = {}) {
 function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, explicit, callerModel, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
   routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
-  const exProvider = nonEmpty(ex.provider);
-  const requestedModel = nonEmpty(ex.model);
+  const strippedEx = stripProviderModelPrefix(nonEmpty(ex.provider), nonEmpty(ex.model));
+  const exProvider = nonEmpty(strippedEx.provider);
+  const requestedModel = nonEmpty(strippedEx.model);
   const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
   const select = (pool, model, effort) => availableSpawnModel(pool, model, effort, advertisedModels);
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter(k => caps[k]);
