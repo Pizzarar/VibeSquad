@@ -8,6 +8,9 @@
 // - Off by default via server/push-flag.mjs (VS_NATIVE_PUSH === '1'); returns 404 { error: "NATIVE_PUSH_OFF" } when off.
 // - Owner/paired-device auth only (gated in vibesquad-api.mjs via isGatedRead + non-GET write gate, re-checked here).
 // - Rate-limited per calling device on GET /__vibesquad/push/pending (forged ntfy pings only trigger a bounded fetch).
+// - GET /__vibesquad/push/pending requires the non-simple header `X-VS-Push: 1` so cross-site cookie GETs cannot burn the
+//   rate limit or mint nonces (403 without it).
+// - Always answers only the exact raw card via an identity assistant override (never Decision Assistant grouping/superseding).
 // - One live 128-bit CSPRNG nonce per (cardId, deviceId); GET reuses the live nonce for the same revision (no mint-per-GET).
 // - Nonce lock binds deviceId + cardId + revision + action on the FIRST POST only (L-b: tapping a notification without
 //   POSTing leaves the nonce live).
@@ -38,6 +41,9 @@ export const PUSH_BODY_MAX = 140;
 export const PUSH_REPLY_MAX = 500;
 export const PUSH_NONCE_RE = /^[0-9a-f]{32}$/;
 export const PUSH_ACTIONS = Object.freeze(new Set(["approve", "not_now", "reply"]));
+export const PUSH_PENDING_HEADER = "x-vs-push";
+export const PUSH_PENDING_HEADER_VALUE = "1";
+const RAW_ONLY_ASSISTANT = Object.freeze({ applyCached: (items) => items });
 
 /** Explicit server-side allowlist for quick-approve buttons (fail-closed: anything else is false + 403). */
 export const QUICK_APPROVE_ALLOWED_KINDS = Object.freeze(new Set([
@@ -79,6 +85,7 @@ const DIFF_LINE_RE = /^(?:diff --git |@@ [+-]\d|index [0-9a-f]{7,}\.\.[0-9a-f]{7
 
 const sha256 = (s) => createHash("sha256").update(String(s ?? ""), "utf8").digest("hex");
 const isJsonRequest = (req) => /^application\/json\b/i.test(String(req?.headers?.["content-type"] ?? ""));
+const hasPushPendingHeader = (req) => String(req?.headers?.[PUSH_PENDING_HEADER] ?? "").trim() === PUSH_PENDING_HEADER_VALUE;
 const cleanOneLine = (s) => String(s ?? "")
   .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, " ")
   .replace(/\s+/g, " ")
@@ -574,11 +581,14 @@ function checkActionAllowed(action, classification) {
  */
 export async function handlePushPending(req, res, ctx) {
   const { owner, sendJson, backend, rootDir } = ctx;
-  if (!owner) return sendJson(res, 403, { error: "forbidden: owner or paired device required" });
   if (!nativePushEnabled(ctx.env)) return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
+  if (!owner) return sendJson(res, 403, { error: "forbidden: owner or paired device required" });
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
   const deviceId = ctx.deviceId ?? resolvePushDeviceId(req);
   if (!deviceId) return sendJson(res, 403, { error: "forbidden: owner or paired device required" });
+  if (!hasPushPendingHeader(req)) {
+    return sendJson(res, 403, { error: "missing or invalid X-VS-Push header" });
+  }
   const store = ctx.store ?? defaultStore;
   if (!store.takePendingRate(deviceId)) {
     return sendJson(res, 429, { error: `too many pending push fetches: ${PUSH_PENDING_PER_MIN} per minute` });
@@ -628,8 +638,8 @@ export async function handlePushPending(req, res, ctx) {
  */
 export async function handlePushAct(req, res, ctx) {
   const { owner, sendJson, readBody, backend, rootDir } = ctx;
-  if (!owner) return sendJson(res, 403, { error: "forbidden: owner or paired device required" });
   if (!nativePushEnabled(ctx.env)) return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
+  if (!owner) return sendJson(res, 403, { error: "forbidden: owner or paired device required" });
   if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
   if (!isJsonRequest(req)) return sendJson(res, 415, { error: "content-type must be application/json" });
   const deviceId = ctx.deviceId ?? resolvePushDeviceId(req);
@@ -787,7 +797,9 @@ export async function handlePushAct(req, res, ctx) {
       pickLiveAgent: ctx.pickLiveAgent,
       ownerName: String(loadUserSettings(ctx.homeDir).userName || "you"),
       now,
-      ...(ctx.assistant ? { assistant: ctx.assistant } : {}),
+      // H1: answer only the exact raw card that push classified and nonce-bound.
+      // Never apply Decision Assistant grouping/superseding (prevents fan-out to protected siblings).
+      assistant: RAW_ONLY_ASSISTANT,
     });
     if (outcome?.status === "delivered" || outcome?.status === "dismissed") {
       const result = {
