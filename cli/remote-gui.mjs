@@ -109,6 +109,7 @@ export const guiScripts = {
       "$ProgressPreference='SilentlyContinue'",
       runDirExpr(rel),
       "$df=[IO.Path]::GetFullPath($d);$rt=Split-Path -Parent (Split-Path -Parent $df);$rp=[IO.FileAttributes]::ReparsePoint",
+      "function nr($p){while(($p=[IO.Path]::GetDirectoryName($p))){if([IO.File]::GetAttributes($p) -band $rp){throw 1};if($p -ieq $rt){break}}}",
       "try{",
       "if([IO.Directory]::Exists($rt) -and -not ([IO.File]::GetAttributes($rt) -band $rp)){",
       `$now=(Get-Date).ToUniversalTime();$sc=$now.AddMinutes(-${sMin});$dc=$now.AddMinutes(-${dMin})`,
@@ -118,7 +119,7 @@ export const guiScripts = {
       "foreach($x in @(Get-ChildItem -LiteralPath $ag.FullName -Directory -Force -EA SilentlyContinue)){",
       "try{",
       "$xf=$x.FullName;if($xf -ieq $df -or $x.Name -notmatch '^gui-[0-9a-f]{16}$' -or ($x.Attributes -band $rp)){continue}",
-      `if(-not [IO.File]::Exists((Join-Path $xf '${GUI_STAGE_MARKER}')) -or (Test-Path -LiteralPath (Join-Path $xf '.vs-keep'))){continue}`,
+      `$mk=Join-Path $xf '${GUI_STAGE_MARKER}';if(-not [IO.File]::Exists($mk) -or (Test-Path -LiteralPath (Join-Path $xf '.vs-keep'))){continue}`,
       "$live=$false;$pf=Join-Path $xf 'pids.txt'",
       "if([IO.File]::Exists($pf)){",
       "foreach($l in (Get-Content -LiteralPath $pf -EA Stop)){",
@@ -136,16 +137,18 @@ export const guiScripts = {
       "$c=$qu.Dequeue();$ds.Add($c)",
       "foreach($f in [IO.Directory]::GetFiles($c)){",
       "if(-not ([IO.File]::GetAttributes($f) -band $rp) -and [IO.File]::GetLastWriteTimeUtc($f) -ge $cut){$rec=$true;break}",
-      "$fs.Add($f)}",
+      "if($f -ine $mk){$fs.Add($f)}}",
       "if($rec){break}",
       "foreach($s in [IO.Directory]::GetDirectories($c)){",
       "if([IO.File]::GetAttributes($s) -band $rp){$ls.Add($s)}",
       "else{if([IO.Directory]::GetLastWriteTimeUtc($s) -ge $cut){$rec=$true;break};$qu.Enqueue($s)}",
       "}}",
       "if($rec){continue}",
-      "foreach($f in $fs){Remove-Item -LiteralPath $f -Force -EA Stop}",
-      "foreach($l in $ls){[IO.Directory]::Delete($l,$false)}",
-      "for($i=$ds.Count-1;$i -ge 0;$i--){[IO.Directory]::Delete($ds[$i],$false)}",
+      "foreach($f in $fs){nr $f;Remove-Item -LiteralPath $f -Force -EA Stop}",
+      "foreach($l in $ls){nr $l;[IO.Directory]::Delete($l,$false)}",
+      "for($i=$ds.Count-1;$i -ge 1;$i--){nr $ds[$i];[IO.Directory]::Delete($ds[$i],$false)}",
+      "nr $mk;Remove-Item -LiteralPath $mk -Force -EA Stop",
+      "nr $xf;[IO.Directory]::Delete($xf,$false)",
       "}catch{}}",
       "}catch{}}",
       "}}catch{}",
@@ -429,7 +432,13 @@ export async function runRemoteGui(
       }),
     ]);
     clearTimeout(timer);
-    if (outcome === "timeout") launchWaitTimedOut = true;
+    if (outcome === "timeout" && !launchWaitTimedOut) {
+      launchWaitTimedOut = true;
+      const waitLabel = launchWaitMs >= 1000 ? `${Math.round(launchWaitMs / 1000)}s` : `${launchWaitMs}ms`;
+      say(
+        `WARNING: launch did not settle within ${waitLabel} on ${hostCfg.name}; left staged folder %USERPROFILE%\\${stageRel} in place and the task may still be created — clean up with: vs remote ${hostCfg.name} -- 'schtasks /delete /tn ${task()} /f'`,
+      );
+    }
   };
   let unstagePromise = null;
   const removeStagedDir = () => {
