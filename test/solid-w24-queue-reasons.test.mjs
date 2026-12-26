@@ -8,7 +8,7 @@ import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrows
 const pw = resolvePlaywright({ npx: true });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
-const SHOTS_DIR = process.env.W24_SHOTS_DIR || "/home/brimblebean/.vibesquad/scratch/VibeSquad/w24-queue-reasons";
+const SHOTS_DIR = process.env.W24_SHOTS_DIR || "";
 
 const now = new Date().toISOString();
 const mkAgent = (id, title, team, lane, role, extra = {}) => ({
@@ -77,7 +77,7 @@ test("idea-3291: CommandPalette Jump to project leaves open lane chat and shows 
     mkAgent("rn-orchard-ovl", "Orchard Overlord", "orchard", "orchard", "lead"),
     mkAgent("rn-pears-buddy", "Pears Buddy", "orchard", "pears", "brainstorm"),
   ];
-  mkdirSync(SHOTS_DIR, { recursive: true });
+  if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
   await withBrowserSession(
     { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
     async ({ openPage, baseUrl }) => {
@@ -114,7 +114,7 @@ test("idea-3291: CommandPalette Jump to project leaves open lane chat and shows 
           return p.get("team") === "orchard" && !p.get("agent");
         }, { timeout: 5000 });
         await page.locator(".shell-v2-center footer.composer textarea").waitFor({ state: "hidden", timeout: 5000 });
-        if (process.env.W24_SAVE_SHOTS === "1") {
+        if (SHOTS_DIR) {
           await page.screenshot({ path: join(SHOTS_DIR, `palette-jump-project-1440-${theme}.png`), animations: "disabled" });
         }
         await context.close();
@@ -125,7 +125,7 @@ test("idea-3291: CommandPalette Jump to project leaves open lane chat and shows 
 
 test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch targets, live region, unknown fallback, restart disabled)", async (t) => {
   assert.ok(!skip, skip);
-  mkdirSync(SHOTS_DIR, { recursive: true });
+  if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
   const viewports = [
     { width: 1440, height: 900 },
     { width: 1024, height: 768 },
@@ -205,7 +205,7 @@ test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch 
             assert.ok(metrics.sendBtn.height >= 44, `Send this now height ${metrics.sendBtn.height} < 44px at 390 ${theme}`);
             assert.ok(metrics.cancelBtn.height >= 44 && metrics.cancelBtn.width >= 44, `Cancel ${metrics.cancelBtn.width}x${metrics.cancelBtn.height} < 44px at 390 ${theme}`);
           }
-          if (process.env.W24_SAVE_SHOTS === "1") {
+          if (SHOTS_DIR) {
             await page.screenshot({ path: join(SHOTS_DIR, `queue-wait-${vp.width}-${theme}.png`), animations: "disabled" });
           }
           await context.close();
@@ -288,7 +288,7 @@ test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch 
           assert.ok(styleCheck.contrast >= 4.5, `disabled button contrast ${styleCheck.contrast}:1 < 4.5:1 at ${vp.width} ${theme}`);
           assert.equal(styleCheck.descMatchesSteer, true, `restarting aria-describedby must resolve to steer span at ${vp.width} ${theme}`);
 
-          if (process.env.W24_SAVE_SHOTS === "1") {
+          if (SHOTS_DIR) {
             await page.screenshot({ path: join(SHOTS_DIR, `queue-restarting-${vp.width}-${theme}.png`), animations: "disabled" });
           }
           await context.close();
