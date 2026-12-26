@@ -822,7 +822,8 @@ export async function admitRunnerDrain({
   let gateStartedAt = Number.isFinite(initialGateStartedAt) ? initialGateStartedAt : null;
   let gateMaxUntil = Number.isFinite(initialGateMaxUntil) ? initialGateMaxUntil : null;
   let gateUntil = Number.isFinite(initialGateUntil) ? initialGateUntil : null;
-  const deadline = now() + Math.max(0, Number(timeoutMs) || 0);
+  const start = now();
+  const deadline = start + Math.max(0, Number(timeoutMs) || 0);
   const stepMs = Math.max(1, Number(intervalMs) || DRAIN_ADMIT_INTERVAL_MS);
   const rediscovMax = Math.max(0, Number(rediscoveryWindowMs) || 0);
   let attempts = 0;
@@ -855,7 +856,9 @@ export async function admitRunnerDrain({
     const tNow = now();
     const msg = String(body?.error ?? err?.message ?? (status ? `HTTP ${status}` : "drain failed"));
     if (status === 409) {
-      if (!gateClosed || gateStartedAt === null) gateStartedAt = tNow;
+      // Anchor gateStartedAt to `start` (same origin as `deadline`) so attempt latency
+      // cannot let `left <= 0` fire before `rediscoveryWindowMs` when both match.
+      if (!gateClosed || gateStartedAt === null) gateStartedAt = start;
       if (gateMaxUntil === null) gateMaxUntil = gateStartedAt + RESTART_GATE_MAX_TTL_MS;
       gateClosed = true;
       gateUntil = clampRestartGateUntil(body?.until ?? err?.until, tNow, gateMaxUntil);
@@ -864,7 +867,7 @@ export async function admitRunnerDrain({
     } else if (gateClosed && isDrainRediscoveryFailure(status, err)) {
       // Once 409 was seen (RR1 swap in progress), 503 / transport errors / stale-token 401 are part of
       // runner rediscovery within the bounded gate TTL and rediscovery window.
-      if (gateStartedAt === null) gateStartedAt = tNow;
+      if (gateStartedAt === null) gateStartedAt = start;
       if (gateMaxUntil === null) gateMaxUntil = gateStartedAt + RESTART_GATE_MAX_TTL_MS;
       if (gateUntil === null) gateUntil = Math.min(gateStartedAt + RESTART_GATE_DEFAULT_TTL_MS, gateMaxUntil);
       lastStatus = status ?? 0;

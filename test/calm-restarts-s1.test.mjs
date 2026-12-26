@@ -863,3 +863,142 @@ test("S1 L2 + L5: deferred tick at ready preserves emitted log actions and share
   assert.ok(now - before <= 500, `L5: tick stalled ${now - before}ms (> 500ms budget)`);
   assert.ok(drainCalls > 0);
 });
+
+test("S1 M1 (Solid382): real-clock attempt latency aligns rediscovery window with deadline and returns gate-expired (not deferred)", async () => {
+  // (a) Simulated real clock: 5 ms per attempt, 409 on attempt 1 then ECONNREFUSED until 150 ms timeout.
+  let t = 1_000;
+  let calls = 0;
+  const rExp = await admitRunnerDrain({
+    attempt: () => {
+      t += 5;
+      calls += 1;
+      if (calls === 1) return { status: 409, body: { error: "restart gate is closed", until: t + 60_000 } };
+      const e = new Error("connect ECONNREFUSED");
+      e.code = "ECONNREFUSED";
+      throw e;
+    },
+    sleep: (ms) => { t += ms; },
+    now: () => t,
+    timeoutMs: 150,
+    rediscoveryWindowMs: 150,
+    intervalMs: 25,
+  });
+  assert.equal(rExp.status, "gate-expired", "must expire rediscovery instead of returning deferred when attempt latency consumes >=1 ms");
+  assert.equal(rExp.reason, "restart-gate-expired");
+  assert.equal(rExp.lastStatus, 0);
+  assert.ok(calls >= 2);
+
+  // (b) Same latency pattern, but 409 persists on every attempt with gate TTL still open -> stays deferred.
+  t = 1_000;
+  const rActive = await admitRunnerDrain({
+    attempt: () => {
+      t += 5;
+      return { status: 409, body: { error: "restart gate is closed", until: t + 60_000 } };
+    },
+    sleep: (ms) => { t += ms; },
+    now: () => t,
+    timeoutMs: 150,
+    rediscoveryWindowMs: 150,
+    intervalMs: 25,
+  });
+  assert.equal(rActive.status, "deferred", "active 409 within gate TTL must still defer");
+  assert.equal(rActive.reason, "restart-gate");
+  assert.equal(rActive.lastStatus, 409);
+
+  // (c) Real wall-clock window (150 ms) with ~5 ms per attempt: 409 -> ECONNREFUSED returns gate-expired.
+  let wallCalls = 0;
+  const rWall = await admitRunnerDrain({
+    attempt: async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      wallCalls += 1;
+      if (wallCalls === 1) return { status: 409, body: { error: "restart gate is closed", until: Date.now() + 60_000 } };
+      const e = new Error("connect ECONNREFUSED");
+      e.code = "ECONNREFUSED";
+      throw e;
+    },
+    timeoutMs: 150,
+    rediscoveryWindowMs: 150,
+    intervalMs: 20,
+  });
+  assert.equal(rWall.status, "gate-expired", "real-clock 409 -> ECONNREFUSED must return gate-expired");
+  assert.equal(rWall.reason, "restart-gate-expired");
+  assert.ok(wallCalls >= 2);
+
+  // (d) vs restart (default 15 s timeoutMs & rediscoveryWindowMs) with 5 ms per attempt:
+  //     409 on call 1 then ECONNREFUSED -> falls back to base repair (/shutdown), never aborts with deferred.
+  const dir = tmp("vs-s1-m1-clock-");
+  const home = path.join(dir, "runner");
+  const outDir = path.join(dir, "out");
+  const configDir = path.join(dir, "cfg");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  let rtDrainCalls = 0;
+  let shutdownCalls = 0;
+  const fakeRunner = await new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/health") return res.end(JSON.stringify({ ok: true, running: 0, held: 0, heldAgents: [], pid: 4444, hash: "old-h" }));
+      if (req.url === "/agents?full=1") return res.end(JSON.stringify({ ids: [], agents: [] }));
+      if (req.url === "/shutdown") { shutdownCalls += 1; res.statusCode = 202; return res.end(JSON.stringify({ ok: true })); }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port }));
+  });
+  writeFileSync(path.join(home, "runner.json"), JSON.stringify({ port: fakeRunner.port, pid: 4444, startedAt: 1_000_000 }));
+  writeFileSync(path.join(home, "token"), "tok-m1-clock");
+  try {
+    let now = 1_000_000;
+    const r = await restartRuntime(
+      { home, outDir, configDir, port: 49996, wait: true, waitTimeoutSec: 5, stopTimeoutSec: 2, drainAdmitIntervalMs: 3000 },
+      {
+        coord: () => import("../server/restart-coord.mjs"),
+        lock: () => import("../runner/lock.mjs"),
+        runVs: () => ({ ok: true }),
+        exists: existsSync,
+        sleep: async (ms) => { now += ms; },
+        now: () => now,
+        pidAlive: (pid) => pid === 4444,
+        procInfo: (pid) => (pid === 4444 ? { cmd: "node runner/server.mjs", ppid: 1 } : null),
+        listenerPid: () => null,
+        termGracefully: () => true,
+        killHard: () => true,
+        spawnDetached: () => 9999,
+        httpCall: async (url, opts = {}) => {
+          if (String(url).endsWith("/drain") && (opts.method ?? "GET") === "POST") {
+            now += 5; // simulate real HTTP attempt latency
+            rtDrainCalls += 1;
+            if (rtDrainCalls === 1) {
+              return { status: 409, body: { ok: false, error: "restart gate is closed", until: now + 60_000 } };
+            }
+            const e = new Error("connect ECONNREFUSED");
+            e.code = "ECONNREFUSED";
+            throw e;
+          }
+          const resp = await fetch(url, {
+            method: opts.method ?? "GET",
+            headers: { ...(opts.headers ?? {}), ...(opts.body ? { "content-type": "application/json" } : {}) },
+            body: opts.body ? JSON.stringify(opts.body) : undefined,
+          });
+          let body = null;
+          try { body = await resp.json(); } catch {}
+          return { status: resp.status, body };
+        },
+        serverStopMode: "graceful",
+        platform: "linux",
+        systemd: null,
+      },
+      { ...process.env, VIBESQUAD_HOME: dir, VIBESQUAD_TEST_LOCK_DIR: path.join(dir, "test-locks") },
+    );
+    assert.equal(r.deferred ?? null, null, "vs restart must repair instead of aborting with deferred after 409 + ECONNREFUSED timeout");
+    const drainNotSet = r.steps.find((s) => s.step === "drain not set");
+    assert.ok(drainNotSet, "records fallback drain not set step");
+    assert.match(String(drainNotSet.error ?? ""), /rediscovery expired/);
+    assert.ok(rtDrainCalls >= 2);
+    assert.equal(shutdownCalls, 1, "proceeded to /shutdown instead of aborting");
+  } finally {
+    fakeRunner.srv.closeAllConnections?.();
+    await new Promise((res) => fakeRunner.srv.close(res));
+  }
+});
