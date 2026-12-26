@@ -248,17 +248,18 @@ test("usa-119: assessLedgerCoverage distinguishes confirmed zero, complete, LOC-
   assert.equal(staleCount.hasUnitGap, true);
   assert.deepEqual(staleCount.gapDays[0].reasons, ["stale-day-count"]);
 
-  const explicitGap = assessLedgerCoverage([
-    mkDay("2026-12-11", { unitsMerged: 0, locChanged: 0, extra: { coverageGap: true } }),
+  const ignoredDeadFlags = assessLedgerCoverage([
+    mkDay("2026-12-11", { unitsMerged: 0, locChanged: 0, extra: { unitsIncomplete: true, coverageGap: true } }),
   ]);
-  assert.equal(explicitGap.hasUnitGap, true);
-  assert.deepEqual(explicitGap.gapDays[0].reasons, ["day-units-incomplete"]);
+  assert.equal(ignoredDeadFlags.status, "complete");
+  assert.equal(ignoredDeadFlags.hasUnitGap, false);
+  assert.deepEqual(ignoredDeadFlags.gapDays, []);
 });
 
 test("usa-119: export JSON & markdown carry gap markers and guard savings + cohort comparisons on unit coverage gaps", async () => {
   const home = tmp("export-gap");
   clearUsageCache();
-  // 20 units across Dec 13-15, with Dec 15 explicitly marked coverageGap (no repair possible) and Dec 13 locIncomplete.
+  // 20 units across Dec 13-15, with Dec 15 having a stale archived day count (0 vs 10 units) and Dec 13 locIncomplete.
   const units = [
     ...mkDayUnits("2026-12-13", 10, 2000, 2),
     ...mkDayUnits("2026-12-15", 10, 2000, 0),
@@ -266,7 +267,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
   writeLedger(home, [
     ...units,
     mkDay("2026-12-13", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { locIncomplete: true, locIncompleteUnits: 2 } }),
-    mkDay("2026-12-15", { unitsMerged: 10, locChanged: 2000, costUsd: 50, extra: { coverageGap: true } }),
+    mkDay("2026-12-15", { unitsMerged: 0, locChanged: 0, costUsd: 50 }),
   ]);
 
   const noGit = () => "";
@@ -293,7 +294,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
   const md = usageToMarkdown(report);
   assert.match(md, /## Coverage gaps/);
   assert.match(md, /2026-12-13: loc-incomplete/);
-  assert.match(md, /2026-12-15: day-units-incomplete/);
+  assert.match(md, /2026-12-15: stale-day-count/);
 
   // Cohort comparison is held when a unit gap overlaps the cohort date span.
   // Use a git stub that returns 1 merge commit so foldedUnits folds all 20 ledger units into merged.
@@ -307,7 +308,7 @@ test("usa-119: export JSON & markdown carry gap markers and guard savings + coho
     return `${sha}\u001f${p1} ${p2}\u001f${ct}\u001fMerge branch 'unit-extra' (@usage)\n`;
   };
   clearUsageCache();
-  const u = getUsage({ home, now, git: oneGit });
+  const u = getUsage({ home, now, git: oneGit, forExport: true });
   assert.equal(u.cohorts.recent.units, 10);
   assert.equal(u.cohorts.prior.units, 10);
   assert.equal(u.cohorts.comparisonHeld, true);
@@ -357,4 +358,143 @@ test("usa-119: buildLedgerSnapshot records locIncomplete and locIncompleteUnits 
   const incompleteDay = buildLedgerSnapshot([{ sha: "2".repeat(40), mergedAt: "2026-12-13T10:00:00Z", locAdded: 0, locDeleted: 0, locIncomplete: true }], rows).find((r) => r.kind === "day");
   assert.equal(incompleteDay.locIncomplete, true);
   assert.equal(incompleteDay.locIncompleteUnits, 1);
+});
+
+test("idea-2645: syncUsageLedger recovers incomplete unit LOC on later complete numstat without double counting or clobbering cost", () => {
+  const home = tmp("loc-recovery");
+  const shaCosted = "1".repeat(40);
+  const shaZero = "2".repeat(40);
+  const shaExcluded = "3".repeat(40);
+  const oldCosted = mkUnit("2026-12-13", 1, { sha: shaCosted, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 4.25 });
+  const oldZero = mkUnit("2026-12-13", 2, { sha: shaZero, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 1.75 });
+  const oldExcluded = mkUnit("2026-12-13", 3, { sha: shaExcluded, locAdded: 0, locDeleted: 0, locIncomplete: true, excluded: "back-merge", costUsd: 0.5 });
+  const oldComplete = mkUnit("2026-12-13", 4, { locAdded: 80, locDeleted: 20, costUsd: 2.0 });
+  const oldDay = mkDay("2026-12-13", {
+    unitsMerged: 3,
+    locChanged: 100,
+    costUsd: 8.0,
+    totalTokens: 3000,
+    turns: 12,
+    extra: { locIncomplete: true, locIncompleteUnits: 2 },
+  });
+  writeLedger(home, [oldCosted, oldZero, oldExcluded, oldComplete, oldDay]);
+  const prefixBytes = fs.readFileSync(ledgerFile(home));
+  const now = () => Date.parse("2026-12-14T12:00:00Z");
+
+  // Later numstat succeeds: costed unit gets 40+10 LOC (different cost/tokens must NOT overwrite),
+  // zero-line merge gets 0+0 complete LOC, excluded row must stay untouched.
+  const snap = [
+    mkUnit("2026-12-13", 1, { sha: shaCosted, locAdded: 40, locDeleted: 10, costUsd: 99.99 }),
+    mkUnit("2026-12-13", 2, { sha: shaZero, locAdded: 0, locDeleted: 0, costUsd: 88.88 }),
+    mkUnit("2026-12-13", 3, { sha: shaExcluded, locAdded: 500, locDeleted: 500, costUsd: 77.77 }),
+  ];
+  const appended = syncUsageLedger(home, snap, now);
+  assert.equal(appended, 3, "appends repaired costed unit, repaired zero-line unit, and updated day row");
+
+  const afterBytes = fs.readFileSync(ledgerFile(home));
+  assert.ok(afterBytes.subarray(0, prefixBytes.length).equals(prefixBytes), "append-only prefix preserved");
+
+  const eff = readUsageLedger(home);
+  const units = eff.filter((r) => r.kind === "unit");
+  assert.equal(units.length, 4, "no duplicate unit rows");
+
+  const uCosted = units.find((u) => u.sha === shaCosted);
+  assert.equal(uCosted.locAdded, 40);
+  assert.equal(uCosted.locDeleted, 10);
+  assert.equal(uCosted.locIncomplete, undefined);
+  assert.equal(uCosted.costUsd, 4.25, "existing cost preserved on costed row");
+
+  const uZero = units.find((u) => u.sha === shaZero);
+  assert.equal(uZero.locAdded, 0);
+  assert.equal(uZero.locDeleted, 0);
+  assert.equal(uZero.locIncomplete, undefined);
+  assert.equal(uZero.costUsd, 1.75, "existing cost preserved on zero-line row");
+
+  const uExcl = units.find((u) => u.sha === shaExcluded);
+  assert.equal(uExcl.excluded, "back-merge");
+  assert.equal(uExcl.locIncomplete, true, "excluded row not rewritten");
+
+  const d13 = eff.find((r) => r.kind === "day" && r.day === "2026-12-13");
+  assert.equal(d13.unitsMerged, 3, "no double-counted units");
+  assert.equal(d13.locChanged, 150, "100 existing + 50 recovered = 150");
+  assert.equal(d13.locIncomplete, undefined, "day locIncomplete cleared once all units complete");
+  assert.equal(d13.locIncompleteUnits, undefined);
+  assert.equal(d13.costUsd, 8.0, "day cost preserved");
+
+  // Repeat sync is a strict no-op.
+  assert.equal(syncUsageLedger(home, snap, now), 0);
+
+  // Pure zero-line recovery (eff.units === oldUnits && eff.loc === oldLoc) still clears day locIncomplete.
+  const homeZero = tmp("loc-recovery-zero");
+  const zSha = "4".repeat(40);
+  writeLedger(homeZero, [
+    mkUnit("2026-12-13", 1, { sha: zSha, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 2.5 }),
+    mkDay("2026-12-13", { unitsMerged: 1, locChanged: 0, costUsd: 2.5, extra: { locIncomplete: true, locIncompleteUnits: 1 } }),
+  ]);
+  const zSnap = [mkUnit("2026-12-13", 1, { sha: zSha, locAdded: 0, locDeleted: 0, costUsd: 9.9 })];
+  assert.equal(syncUsageLedger(homeZero, zSnap, now), 2);
+  const zEff = readUsageLedger(homeZero);
+  assert.equal(zEff.find((r) => r.kind === "unit").locIncomplete, undefined);
+  assert.equal(zEff.find((r) => r.kind === "unit").costUsd, 2.5);
+  assert.equal(zEff.find((r) => r.kind === "day").locIncomplete, undefined);
+  assert.equal(zEff.find((r) => r.kind === "day").locIncompleteUnits, undefined);
+  assert.equal(syncUsageLedger(homeZero, zSnap, now), 0);
+});
+
+test("L1: syncUsageLedger keeps complete LOC counts when a costed or named snapshot row has incomplete LOC", () => {
+  const home = tmp("loc-keep-complete");
+  const shaCost = "a".repeat(40);
+  const shaNamed = "b".repeat(40);
+  writeLedger(home, [
+    mkUnit("2026-12-13", 1, { sha: shaCost, locAdded: 40, locDeleted: 10, costUsd: 0 }),
+    { ...mkUnit("2026-12-13", 2, { sha: shaNamed, locAdded: 12, locDeleted: 8, costUsd: 0 }), unit: null },
+  ]);
+  const now = () => Date.parse("2026-12-14T12:00:00Z");
+  const snap = [
+    mkUnit("2026-12-13", 1, { sha: shaCost, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 3.5 }),
+    mkUnit("2026-12-13", 2, { sha: shaNamed, locAdded: 0, locDeleted: 0, locIncomplete: true, costUsd: 0 }),
+  ];
+  assert.equal(syncUsageLedger(home, snap, now), 2);
+  const eff = readUsageLedger(home).filter((r) => r.kind === "unit");
+  const uCost = eff.find((u) => u.sha === shaCost);
+  assert.equal(uCost.costUsd, 3.5, "takes new cost");
+  assert.equal(uCost.locAdded, 40, "keeps old complete locAdded");
+  assert.equal(uCost.locDeleted, 10, "keeps old complete locDeleted");
+  assert.equal(uCost.filesChanged, 2, "keeps old filesChanged");
+  assert.equal(uCost.locIncomplete, undefined, "does not become locIncomplete");
+  const uNamed = eff.find((u) => u.sha === shaNamed);
+  assert.equal(uNamed.unit, "unit-2026-12-13-2", "takes new unit name");
+  assert.equal(uNamed.locAdded, 12, "keeps old complete locAdded on unit backfill");
+  assert.equal(uNamed.locDeleted, 8, "keeps old complete locDeleted on unit backfill");
+  assert.equal(uNamed.locIncomplete, undefined);
+});
+
+test("idea-3531 L4: buildCohorts holds comparison when a gap overlaps the cohort span outside [since, until]", () => {
+  const home = tmp("cohort-out-of-window");
+  const units = [
+    ...mkDayUnits("2026-12-13", 10, 2000, 0),
+    ...mkDayUnits("2026-12-16", 10, 2000, 0),
+  ];
+  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's stale-day-count gap).
+  writeLedger(home, [
+    ...units,
+    mkDay("2026-12-13", { unitsMerged: 0, locChanged: 0, costUsd: 50 }),
+    mkDay("2026-12-16", { unitsMerged: 11, locChanged: 2060, costUsd: 50 }),
+  ]);
+  const sha = "a".repeat(40);
+  const p1 = "b".repeat(40);
+  const p2 = "c".repeat(40);
+  const ct = Math.floor(Date.parse("2026-12-16T23:00:00Z") / 1000);
+  const oneGit = (args) => {
+    if (args[0] === "rev-parse") return sha;
+    if (args.includes("--numstat")) return `${sha}\n50\t10\ta.mjs\n`;
+    return `${sha}\u001f${p1} ${p2}\u001f${ct}\u001fMerge branch 'unit-extra' (@usage)\n`;
+  };
+  clearUsageCache();
+  // Window covers only Dec 16 (clean), but cohorts span all history (including Dec 13's stale-day-count gap).
+  const u = getUsage({ home, since: "2026-12-16", until: "2026-12-16", now: () => Date.parse("2026-12-17T12:00:00Z"), git: oneGit, forExport: true });
+  assert.equal(u.ledgerCoverage.hasUnitGap, false, "scoped ledgerCoverage stays clean for Dec 16");
+  assert.equal(u.cohorts.comparisonHeld, true, "cohort comparison must hold on out-of-window Dec 13 gap");
+  assert.deepEqual(u.cohorts.gapDays, ["2026-12-13"]);
+  for (const v of Object.values(u.cohorts.delta)) assert.equal(v, null);
 });

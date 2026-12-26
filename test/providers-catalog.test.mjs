@@ -2034,7 +2034,8 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   check(await getUsageExport({ ...opts, since: '2026-11-30' }), start - 86400_000, now + 1, 4);
   const through = await getUsageExport({ ...opts, until: '2026-12-01' });
   check(through, start, end, 2);
-  checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  const throughMd = checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  assert.match(throughMd, /Totals count usage by activity date[^\n]*\n\nFor until dates before the scorecard baseline/);
   const from = await getUsageExport({ ...opts, since: '2026-12-02' });
   check(from, end, now + 1, 1);
   checkScope(from, 'all Squads · since 2026-12-02 (UTC, inclusive)', '2026-11-26 through 2026-12-02');
@@ -2046,7 +2047,7 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   assert.match(md, /## Workflow #1 scorecard \(all Squads\)/);
   assert.match(md, /Parallel speedup uses all history/);
   assert.match(md, /Totals count usage by activity date/);
-  assert.match(md, /2026-12-01.*explicit since/);
+  assert.doesNotMatch(md, /2026-12-01.*explicit since/, 'idea-2646: omit historical hint in markdown when since is provided');
   assert.match(scoped.note, /Totals and Savings cover Squad other · 2026-11-30 \(UTC\)/);
   assert.match(scoped.note, /2026-12-01.*explicit since/);
   assert.match(scoped.note, /paidWeek and actualCostByPool cover all Squads even with a Squad filter/);
@@ -2174,6 +2175,31 @@ test('usa-112: zero LOC, out-of-window missing LOC and empty windows have distin
   assert.equal(empty.savings.costPerMergedUnit, null);
   assert.equal(empty.savings.costPer100Loc, null);
   assert.match(usageToMarkdown(empty), /no units merged in the window/);
+});
+
+test('idea-2649: usageToMarkdown formats Savings dollar values consistently with Totals while JSON keeps precision', () => {
+  const payload = {
+    totals: { turns: 10, costUsd: 12.3456789, inputTokens: 1000, outputTokens: 200 },
+    savings: {
+      actualCostUsd: 12.3456789,
+      routingSavingsUsd: 4.5678912,
+      soloOpusBaselineUsd: 16.9135701,
+      routingSavingsPct: 0.27007,
+      contextSavingsTokens: 5000,
+      monolithicBaselineTokens: 6000,
+      parallelSpeedup: 1.5,
+      costPerMergedUnit: 3.3333333,
+      costPer100Loc: 7.7777777,
+    },
+  };
+  assert.equal(payload.savings.routingSavingsUsd, 4.5678912);
+  assert.equal(payload.savings.costPerMergedUnit, 3.3333333);
+  assert.equal(payload.savings.costPer100Loc, 7.7777777);
+  const md = usageToMarkdown(payload);
+  assert.match(md, /- API-equivalent cost: \$12\.35\n/);
+  assert.match(md, /- routed usage \(API-equivalent\): \$12\.35\n/);
+  assert.match(md, /- routing saved: \$4\.57 vs all-Opus \$16\.91 \(27%\)\n/);
+  assert.match(md, /- \$\/unit: \$3\.33 \| \$\/100 LOC: \$7\.78\n/);
 });
 
 test('usage export returns 400 for bad windows and 503 for worker timeout', async (t) => {

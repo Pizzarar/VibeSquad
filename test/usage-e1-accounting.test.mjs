@@ -270,3 +270,33 @@ test('usa-128 r4 M1: same squad + exactly one merge in 12h = lane-proximity clai
   const other = usage(squadHome({ 'o-rev': reviewer({ ts: T0, cwd: MAIN, labels: { team: 'zz' }, usage: [70, 0, 0, 7] }) }), [{ m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN }], T0 + 86400_000).acceptedUnitAccounting;
   assert.ok(!other.unitRows.find((r) => r.unit === 'unit-p').claimBasis['lane-proximity']);
 });
+
+test('idea-2899: ledger acct snapshot persists reviewShared without double counting and folded units expose it', () => {
+  const h = home(logs);
+  usage(h, merges, NOW);
+  const ledgerFile = path.join(h, 'runner', 'usage-ledger.jsonl');
+  const rows = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.kind === 'unit');
+  const ls = rows.find((r) => r.unit === 'unit-s');
+  const lt = rows.find((r) => r.unit === 'unit-t');
+  assert.equal(ls.acct.reviewShared + lt.acct.reviewShared, 1, 'reviewShared persisted across shared pair');
+  assert.equal(ls.acct.roles.review.runs + lt.acct.roles.review.runs, 1, 'review run still counted once (no double count)');
+  assert.equal(ls.acct.roles.review.inputTokens + lt.acct.roles.review.inputTokens, 10, 'review tokens still counted once');
+
+  // Legacy ledger row without reviewShared still loads and folds cleanly.
+  const legacySha = '9'.repeat(40);
+  fs.appendFileSync(ledgerFile, JSON.stringify({
+    kind: 'unit', unit: 'unit-legacy', sha: legacySha, ts: new Date(T0).toISOString(),
+    acct: { v: 1, status: 'accepted', roles: { implement: { runs: 1, turns: 1, inputTokens: 10, outputTokens: 2, freshInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, unknownRuns: 0 }, fix: { runs: 0, turns: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unknownRuns: 0 }, review: { runs: 0, turns: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unknownRuns: 0 }, digest: { runs: 0, turns: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unknownRuns: 0 } } },
+  }) + '\n');
+
+  // Fold archived units when git only returns a newer merge.
+  const folded = usage(h, [{ m: 'f', b: 'e', unit: 'unit-newer', ms: T0 + 2 * 86400_000 }], NOW + 3 * 86400_000);
+  const fsRow = folded.merged.units.find((x) => x.unit === 'unit-s');
+  const ftRow = folded.merged.units.find((x) => x.unit === 'unit-t');
+  assert.equal(fsRow.fromLedger, true);
+  assert.equal(fsRow.acct.reviewShared + ftRow.acct.reviewShared, 1, 'folded units expose shared reviewer coverage');
+  assert.equal(fsRow.acct.roles.review.runs + ftRow.acct.roles.review.runs, 1, 'folded review run not double counted');
+  const leg = folded.merged.units.find((x) => x.unit === 'unit-legacy');
+  assert.equal(leg.fromLedger, true);
+  assert.equal(leg.acct.reviewShared, undefined, 'legacy row without reviewShared loads intact');
+});

@@ -9,8 +9,8 @@
 // review_done      time of the tip-PASS verdict (the one that opened the merge gate) no PASS on the merged tip
 // tests_done       none: the suite slot keeps only the LAST run (vibesquad-npm-test-last.json), no per-unit history   always null
 // tryable          none: nothing records when a unit became tryable                  always null
-// live             restart-request.json history: first `done` restart whose `tips`   no done restart names the merge sha
-//                  name the merge sha (7+ hex prefix); its doneAt
+// live             restart-request.json history: first completed restart containing the merge sha (via commitParents);
+//                  its doneAt. null when no completed restart for the repo finished at or before mergedAtMs (history aged out).
 // verdictFormatFails: team-log `done` entries `NO-VERDICT: ...` (digestVerdictText, reviewer final with no verdict line) whose
 //                  refs name one of the unit's reviewer runs. null when no reviewer run is attributed or the team logs were unreadable.
 
@@ -43,19 +43,64 @@ export function indexStageLogEntries(entries) {
   return { handoffs, noVerdict, lanes };
 }
 
-/** Done restart requests (restart-request.json `history` + `current`) -> [{ tips: string[], doneAtMs }]. */
+const RESTART_MIN_DONE_AT = Symbol("restartMinDoneAt");
+
+/** Done restart requests (restart-request.json `history` + `current`) -> [{ tips: string[], doneAtMs, repo? }].
+ * Excludes aborted, failed (result.ok === false), and deferred restarts. */
 export function restartDoneList(doc) {
   const all = [...(Array.isArray(doc?.history) ? doc.history : []), ...(doc?.current ? [doc.current] : [])];
-  return all.filter((r) => r && r.state === "done" && Number.isFinite(Date.parse(r.doneAt))).map((r) => ({
-    tips: [...(Array.isArray(r.tips) ? r.tips : []), r.tip].filter((t) => typeof t === "string" && /^[0-9a-f]{7,40}$/i.test(t)).map((t) => t.toLowerCase()),
-    doneAtMs: Date.parse(r.doneAt),
-  })).sort((a, b) => a.doneAtMs - b.doneAtMs);
+  return all.filter((r) => r && r.state === "done" && r.result?.ok !== false && !r.deferred && Number.isFinite(Date.parse(r.doneAt))).map((r) => {
+    const repo = typeof r.repo === "string" && r.repo.trim() ? r.repo.trim() : null;
+    return {
+      tips: [...(Array.isArray(r.tips) ? r.tips : []), r.tip].filter((t) => typeof t === "string" && /^[0-9a-f]{7,40}$/i.test(t)).map((t) => t.toLowerCase()),
+      doneAtMs: Date.parse(r.doneAt),
+      ...(repo ? { repo } : {}),
+    };
+  }).sort((a, b) => a.doneAtMs - b.doneAtMs);
+}
+
+/** Expand each done restart's tip prefix(es) through the in-memory commitParents DAG (Map<sha, parents[]>).
+ * Returns Map<sha, doneAtMs[]> (sorted ascending) with zero git spawns per unit. Only restarts whose tip
+ * resolves in this repo's DAG (and whose `repo`, if tagged, matches) count toward history coverage. */
+export function buildRestartAncestorMap(restarts, commitParents, { repo = null } = {}) {
+  const out = new Map();
+  out[RESTART_MIN_DONE_AT] = null;
+  if (!Array.isArray(restarts) || !restarts.length || !(commitParents instanceof Map) || !commitParents.size) return out;
+  const tipMatches = new Map(); // tip prefix -> matching full shas
+  const keys = [...commitParents.keys()];
+  const resolveTip = (t) => {
+    if (tipMatches.has(t)) return tipMatches.get(t);
+    const hits = commitParents.has(t) ? [t] : keys.filter((k) => k.startsWith(t));
+    tipMatches.set(t, hits);
+    return hits;
+  };
+  let minDoneAtMs = Infinity;
+  for (const r of restarts) {
+    if (!r || !Number.isFinite(r.doneAtMs) || !Array.isArray(r.tips) || !r.tips.length) continue;
+    if (r.repo && repo && r.repo !== repo) continue;
+    const seen = new Set();
+    const stack = [];
+    for (const t of r.tips) for (const full of resolveTip(String(t).toLowerCase())) if (!seen.has(full)) { seen.add(full); stack.push(full); }
+    if (!stack.length) continue;
+    if (r.doneAtMs < minDoneAtMs) minDoneAtMs = r.doneAtMs;
+    while (stack.length) {
+      const cur = stack.pop();
+      let list = out.get(cur);
+      if (!list) { list = []; out.set(cur, list); }
+      if (!list.length || list[list.length - 1] !== r.doneAtMs) list.push(r.doneAtMs);
+      for (const p of commitParents.get(cur) ?? []) if (!seen.has(p) && commitParents.has(p)) { seen.add(p); stack.push(p); }
+    }
+  }
+  for (const list of out.values()) list.sort((a, b) => a - b);
+  out[RESTART_MIN_DONE_AT] = Number.isFinite(minDoneAtMs) ? minDoneAtMs : null;
+  return out;
 }
 
 /**
  * @param {object} p
  * @param {string|null} p.sha merge sha
  * @param {number|null} p.mergedAtMs
+ * @param {string|null} [p.repo] unit's repo name (used to exclude restarts tagged for a different repo)
  * @param {string|null} p.squad  @param {string|null} p.lane
  * @param {object|null} p.implementer { createdAt, lastTs, ended }
  * @param {Array} p.verdicts unit verdicts { verdict, hash, tsMs, atMs, reviewer }
@@ -64,8 +109,9 @@ export function restartDoneList(doc) {
  * @param {Set<string>} p.reviewerIds all reviewer runs attributed to the unit
  * @param {{handoffs:Map,noVerdict:Map}|null} p.logIndex null = team logs unreadable
  * @param {Array} p.restarts restartDoneList()
+ * @param {Map<string,number[]>|null} [p.restartAncestors] buildRestartAncestorMap(restarts, commitParents)
  */
-export function buildUnitStageFields({ sha = null, mergedAtMs = null, squad = null, lane = null, implementer = null, verdicts = [], tip = null, tipPass = null, reviewerFamilies = new Map(), reviewerIds = new Set(), logIndex = null, restarts = [] } = {}) {
+export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = null, squad = null, lane = null, implementer = null, verdicts = [], tip = null, tipPass = null, reviewerFamilies = new Map(), reviewerIds = new Set(), logIndex = null, restarts = [], restartAncestors = null } = {}) {
   const startMs = num(implementer?.createdAt);
   let plan = null;
   if (startMs !== null && lane && logIndex) {
@@ -86,9 +132,28 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, squad = nu
   if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = review !== null ? Math.min(implementer.lastTs, review) : implementer.lastTs;
   let live = null;
   const s = typeof sha === "string" ? sha.toLowerCase() : "";
-  if (s) {
-    const hit = restarts.find((r) => r.tips.some((t) => s.startsWith(t)) && (mergedAtMs === null || r.doneAtMs >= mergedAtMs));
-    if (hit) live = hit.doneAtMs;
+  const okTime = (ms) => Number.isFinite(ms) && ms >= mergedAtMs;
+  if (s && Number.isFinite(mergedAtMs)) {
+    const repoMatches = (r) => {
+      if (!r || !Number.isFinite(r.doneAtMs)) return false;
+      if (repo) return r.repo === repo;
+      return true;
+    };
+    const hasAnc = restartAncestors instanceof Map && RESTART_MIN_DONE_AT in restartAncestors;
+    const hasPriorRestart = hasAnc
+      ? (restartAncestors[RESTART_MIN_DONE_AT] !== null && restartAncestors[RESTART_MIN_DONE_AT] <= mergedAtMs)
+      : restarts.some((r) => repoMatches(r) && r.doneAtMs <= mergedAtMs);
+    if (hasPriorRestart) {
+      if (hasAnc) {
+        for (const ms of restartAncestors.get(s) ?? []) if (okTime(ms) && (live === null || ms < live)) live = ms;
+      } else {
+        const ancHits = restartAncestors?.get(s) ?? [];
+        for (const ms of ancHits) if (okTime(ms) && (live === null || ms < live)) live = ms;
+        for (const r of restarts) {
+          if (repoMatches(r) && okTime(r.doneAtMs) && (live === null || r.doneAtMs < live) && r.tips.some((t) => s.startsWith(t))) live = r.doneAtMs;
+        }
+      }
+    }
   }
   const stageTimes = { plan_done: iso(plan), impl_done: iso(impl), review_done: iso(review), tests_done: null, tryable: null, live: iso(live) };
 

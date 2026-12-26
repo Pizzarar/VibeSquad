@@ -967,3 +967,94 @@ test("Usage for a view-only visitor: spending says it is the owner's, never toke
     await page.screenshot({ path: join(shotsDir, "usage-view-only.png"), animations: "disabled" });
   });
 });
+
+test("idea-2651: Savings cards keep subgrid value alignment and keep '100 LOC' together across themes and 150px/240px tracks", { skip }, async t => {
+  await ensureDist();
+  const usage = {
+    ...makeUsageFixture(Date.now()),
+    savings: {
+      routingSavingsUsd: 12.34,
+      soloOpusBaselineUsd: 40.5,
+      actualCostUsd: 28.16,
+      routingSavingsPct: 0.305,
+      contextSavingsTokens: 120_000,
+      monolithicBaselineTokens: 300_000,
+      parallelSpeedup: 2.4,
+      totalLocChanged: 4200,
+      costPer100Loc: 0.67,
+      costPerMergedUnit: 3.12,
+    },
+    merged: { units: [], perLane: [], totalUnits: 9, fixedAfterMerge: 1, firstTryPassRate: 0.78, knownReviewUnits: 9 },
+  };
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const cases = [
+      { label: "boring-dark-240", vibe: "boring", theme: "dark", width: 1440, force150: false },
+      { label: "boring-dark-150", vibe: "boring", theme: "dark", width: 1440, force150: true },
+      { label: "boring-light-240", vibe: "boring", theme: "light", width: 1440, force150: false },
+      { label: "classic-light-150", vibe: "", theme: "light", width: 900, force150: false },
+    ];
+    const { page } = await openPage({
+      routeHandlers: makeRoutes(usage, makeSchedulerFixture(), []),
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      defaultTimeout: 10_000,
+    });
+    await page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("shell-v2-station-strip").waitFor({ timeout: 20_000 });
+    await page.getByTestId("shell-v2-station-strip").locator('[data-station-id="usage"]').click();
+    await page.getByTestId("usage-tab-cost").click();
+    const collapse = page.getByTestId("usage-workflows-collapse");
+    await collapse.waitFor({ timeout: 15_000 });
+    const isOpen = await collapse.evaluate(el => el.tagName !== "DETAILS" || el.open);
+    if (!isOpen) await collapse.locator("summary").first().click();
+    const grid = page.locator(".usage-saving-cards");
+    await grid.waitFor({ timeout: 10_000 });
+    for (const c of cases) {
+      await page.setViewportSize({ width: c.width, height: 900 });
+      await page.evaluate(({ vibe, theme, force150 }) => {
+        if (vibe) document.documentElement.dataset.vibe = vibe;
+        else delete document.documentElement.dataset.vibe;
+        document.documentElement.dataset.theme = theme;
+        const el = document.querySelector(".usage-saving-cards");
+        if (el) el.style.gridTemplateColumns = force150 ? "repeat(auto-fit, minmax(150px, 1fr))" : "";
+      }, c);
+      await page.waitForTimeout(50);
+      const metrics = await grid.evaluate(el => {
+        const cards = [...el.querySelectorAll(".usage-saving-card")];
+        const rows = new Map();
+        for (const card of cards) {
+          const rect = card.getBoundingClientRect();
+          const valRect = card.querySelector(".usage-cohort-value").getBoundingClientRect();
+          const rowKey = Math.round(rect.top);
+          if (!rows.has(rowKey)) rows.set(rowKey, []);
+          rows.get(rowKey).push({ testid: card.dataset.testid, top: Math.round(rect.top), valTop: Math.round(valRect.top), width: Math.round(rect.width) });
+        }
+        const locLabel = el.querySelector('[data-testid="usage-saving-loc"] .usage-cohort-label');
+        const txt = locLabel.textContent || "";
+        const idx = txt.indexOf("100");
+        const range = document.createRange();
+        let lineCount = 0;
+        let sameLine = false;
+        if (idx >= 0 && locLabel.firstChild) {
+          range.setStart(locLabel.firstChild, idx);
+          range.setEnd(locLabel.firstChild, idx + 7); // "100\u00a0LOC"
+          const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+          lineCount = rects.length;
+          sameLine = rects.length === 1 || rects.every(r => Math.abs(r.top - rects[0].top) <= 2);
+        }
+        const templateRows = getComputedStyle(cards[0]).gridTemplateRows;
+        return { rows: [...rows.values()], lineCount, sameLine, templateRows, count: cards.length };
+      });
+      assert.equal(metrics.count, 5, `${c.label}: expected 5 savings cards`);
+      assert.equal(metrics.sameLine, true, `${c.label}: "100 LOC" split across lines (${metrics.lineCount} rects)`);
+      for (const row of metrics.rows) {
+        if (row.length < 2) continue;
+        const tops = row.map(r => r.valTop);
+        const spread = Math.max(...tops) - Math.min(...tops);
+        assert.ok(spread <= 1, `${c.label}: subgrid value top misalignment ${spread}px: ${JSON.stringify(row)}`);
+      }
+    }
+    await page.close();
+  });
+});
