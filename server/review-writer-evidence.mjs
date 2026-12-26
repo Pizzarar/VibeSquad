@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
-import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
+import { resolveManagedWorktreePath, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
 import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
 
@@ -85,7 +85,7 @@ export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit
 }
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
-export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES, redirectRoots = null } = {}) {
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
   for (const dir of LOG_DIRS) {
     const file = path.join(home, dir, `${id}.jsonl`);
@@ -98,9 +98,31 @@ export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_
     } catch {
       continue;
     }
-    return runActivityFromLog(text);
+    return runActivityFromLog(text, redirectRoots ? { redirectRoots } : null);
   }
   return null;
+}
+
+/**
+ * idea-3677 / Solid223 H2: the roots a shell output redirect must NEVER land under (repo common dir, managed worktree
+ * sanctuary root, and every path from `git worktree list --porcelain`). Returns null on any failure (fail closed: no
+ * external redirect is allowed).
+ */
+export async function loadRepoRedirectRoots(cwd, git = defaultGit, env = process.env) {
+  const raw = typeof cwd === "string" ? cwd.trim() : "";
+  if (!raw || !path.isAbsolute(raw)) return null;
+  const commonDir = await gitCommonDir(raw, git);
+  if (!commonDir) return null;
+  const wtList = await git(raw, ["worktree", "list", "--porcelain"]);
+  if (wtList === null) return null;
+  const roots = [commonDir, path.resolve(resolveManagedWorktreeRoot(env))];
+  for (const line of wtList.split("\n")) {
+    if (!line.startsWith("worktree ")) continue;
+    const p = line.slice("worktree ".length).trim();
+    if (!p || !path.isAbsolute(p)) return null;
+    roots.push(path.resolve(p));
+  }
+  return [...new Set(roots)];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -566,10 +588,11 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   // counted. Give those commits back from the reflogs, ONLY as own-commit times (inScope:false + cwds): never in scope, never
   // unexplained, never a change to `range`. A missing / unreadable reflog adds nothing (the pre-fix result).
   if (commits.length) commits.push(...(await reflogOwnCommits({ cwd, branch: b, tip, runs, loaded: new Set(commits.map((c) => c.sha)), git })));
+  const redirectRoots = await loadRepoRedirectRoots(cwd, git);
   const activity = {};
   for (const a of runs) {
     const id = String(a?.id ?? "");
-    if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
+    if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome(), redirectRoots });
   }
   const observed = observe === true ? await observeRunWorktrees(runs, activity, { git, branch: b }) : {};
   return { commits, activity, observed, range, tip, ...(rangeError ? { rangeError } : {}) };

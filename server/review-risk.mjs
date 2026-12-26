@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
+import { defaultGit, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
@@ -304,6 +304,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
+  const redirectRoots = await loadRepoRedirectRoots(cwd, defaultGit);
   const result = await cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
     namesBranch: (run, names, opts) => runLogNamesBranch(run.id, names, opts),
     partitionRuns: async runs => {
@@ -313,7 +314,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
     },
     activityFor: async runs => {
       const activity = {};
-      for (const run of runs) activity[run.id] = await readRunActivity(run.id);
+      for (const run of runs) activity[run.id] = await readRunActivity(run.id, { redirectRoots });
       return activity;
     }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
   // idea-3552 (L4): build promiseContext lazily only when a mixed-writer refusal is formatted,

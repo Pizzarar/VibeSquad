@@ -14,6 +14,7 @@
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
+import fs from "node:fs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, isModelCap, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
@@ -647,20 +648,128 @@ function vsMayWrite(args) {
   return false;
 }
 
+/**
+ * idea-3677 / Solid223 H2: resolve symlinks on the nearest existing parent of `target`.
+ * Fails closed (null) on dangling symlinks or any non-ENOENT/ENOTDIR stat error.
+ */
+function resolveRealTargetPath(target, fsOps = fs) {
+  let cur = path.resolve(target);
+  const tail = [];
+  while (true) {
+    try {
+      const real = fsOps.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+      try {
+        if (fsOps.lstatSync(cur)?.isSymbolicLink?.()) return null;
+      } catch (lstatErr) {
+        if (lstatErr?.code !== "ENOENT" && lstatErr?.code !== "ENOTDIR") return null;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isUnderRoot(targetReal, rootReal) {
+  if (!targetReal || !rootReal) return true;
+  const rel = path.relative(rootReal, targetReal);
+  return !(rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
+}
+
+/** True when any segment in `toks` runs `cd`, `pushd`, or `env -C` / `env --chdir`. */
+function commandChangesDir(toks) {
+  const checkSeg = (words) => {
+    let i = 0;
+    while (i < words.length && SHELL_LEAD_KEYWORDS.has(words[i])) i++;
+    while (words[i] === "timeout") {
+      if (!DURATION_RE.test(words[i + 1] ?? "")) return true;
+      i += 2;
+    }
+    while (words[i] === "builtin" || words[i] === "command") {
+      i++;
+      while (i < words.length && words[i].startsWith("-") && words[i] !== "--") i++;
+      if (words[i] === "--") i++;
+    }
+    if (i >= words.length) return false;
+    const base = path.posix.basename(words[i]);
+    if (base === "cd" || base === "pushd") return true;
+    if (base === "env") {
+      for (const a of words.slice(i + 1)) {
+        if (a === "--") break;
+        if (a === "-C" || a.startsWith("-C") || a === "--chdir" || a.startsWith("--chdir=") || /^-[^-]*C/.test(a)) return true;
+      }
+    }
+    return false;
+  };
+  let words = [];
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.redir || t.op === "<") { k++; continue; }
+    if (t.op) {
+      if (checkSeg(words)) return true;
+      words = [];
+      continue;
+    }
+    words.push(t.w);
+  }
+  return checkSeg(words);
+}
+
+/**
+ * idea-3677 / Solid223 H2: a shell redirect target counts as outside ONLY when it is absolute with no `..`, not under
+ * scratch (/tmp, .cache), and its real path (symlinks resolved on nearest existing parent) is not under `cwd`, the
+ * managed worktree folder, any `git worktree list` path, or the repo's common dir. Anything else counts as a write.
+ */
+function isSafeExternalRedirect(target, redirectOpts) {
+  if (!redirectOpts || typeof redirectOpts !== "object") return false;
+  const t = clean(target);
+  const c = clean(redirectOpts.cwd);
+  const roots = Array.isArray(redirectOpts.forbiddenRoots) ? redirectOpts.forbiddenRoots.filter(Boolean) : [];
+  if (!t || !c || !path.isAbsolute(c) || !roots.length) return false;
+  if (!path.isAbsolute(t)) return false;
+  if (t.split(/[\\/]/).includes("..")) return false;
+  if (path.sep === "\\") {
+    if (win32Unclassifiable(t) || win32Unclassifiable(c)) return false;
+    if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(t))) return false;
+  } else if (SCRATCH_PATH_RE.test(t)) {
+    return false;
+  }
+  const fsOps = redirectOpts.fsOps ?? fs;
+  const realTarget = resolveRealTargetPath(t, fsOps);
+  if (!realTarget) return false;
+  if (path.sep === "\\" ? WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(realTarget)) : SCRATCH_PATH_RE.test(realTarget)) {
+    return false;
+  }
+  const realCwd = resolveRealTargetPath(c, fsOps);
+  if (!realCwd || isUnderRoot(realTarget, realCwd)) return false;
+  for (const r of roots) {
+    if (typeof r !== "string" || !path.isAbsolute(r)) return false;
+    const realRoot = resolveRealTargetPath(r, fsOps);
+    if (!realRoot || isUnderRoot(realTarget, realRoot)) return false;
+  }
+  return true;
+}
+
 /** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
-export function shellMayWrite(command) {
+export function shellMayWrite(command, redirectOpts = null) {
   // rn-80f82116e662 M3: a missing or blank command is a shell call whose text was lost: cannot tell.
   if (typeof command !== "string" || !command.trim()) return true;
   if (SHELL_UNSAFE_INPUT_RE.test(command)) return true;
   const toks = shellWords(command);
   if (!toks) return true;
+  const allowExternalRedirect = Boolean(redirectOpts) && !commandChangesDir(toks);
   let words = [];
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.redir) {
-      // rn-8226a3cc77fe M1: no scratch path (/tmp, ~/.cache): one may be a symlink into the worktree, and resolving it at
-      // judge time races its deletion.
-      if (!SAFE_REDIRECT_RE.test(toks[k + 1]?.w ?? "")) return true;
+      // rn-8226a3cc77fe M1 + idea-3677: allow /dev/{null,stdout,stderr}, or a provably external absolute redirect
+      // verified against symlinks and every repo/worktree/common-dir root when the command has no cd/pushd/env -C.
+      const target = toks[k + 1]?.w ?? "";
+      if (!SAFE_REDIRECT_RE.test(target) && !(allowExternalRedirect && isSafeExternalRedirect(target, redirectOpts))) return true;
       k++;
       continue;
     }
@@ -812,8 +921,8 @@ export function pathOutsideCwd(target, cwd, pathApi = path) {
  * True when one runner-log tool call (phase "call") may have changed files in `cwd` (the run's worktree, from its
  * `created` event). Unknown tools may write; a file-edit tool aimed outside the cwd does not.
  */
-export function toolCallMayWrite(e, cwd = "") {
-  return toolCallWriteEffect(e, cwd) !== "none";
+export function toolCallMayWrite(e, cwd = "", opts = null) {
+  return toolCallWriteEffect(e, cwd, opts) !== "none";
 }
 
 /** ACP kinds that are a structured file change (the agent's own edit tool), not a command that might write. */
@@ -829,16 +938,19 @@ const PATCH_TOOL_RE = /^(?:apply_patch|applypatch|patch)$/i;
  *           tool or ACP kind, a subagent, a non-object entry): a write unless the host observed no change after it;
  *   "none"  provably read-only, or a file edit aimed outside the cwd.
  */
-export function toolCallWriteEffect(e, cwd = "") {
+export function toolCallWriteEffect(e, cwd = "", opts = null) {
   if (!e || typeof e !== "object") return "maybe";
   const name = clean(e.name);
   const kind = clean(e.kind);
   const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
+  const redirectOpts = Array.isArray(opts?.redirectRoots) && opts.redirectRoots.length
+    ? { cwd, forbiddenRoots: opts.redirectRoots }
+    : null;
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
     if (ACP_READ_ONLY_KINDS.has(kind)) return "none";
     // rn-80f82116e662 M3: the title is not the command; no command, or one at the adapter's cap (its tail cut), may write.
-    if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command));
+    if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command, redirectOpts));
     if (kind === "other") return maybe(!ACP_READ_ONLY_OTHER_RE.test(name));
     // agy titles a file edit "File <path>" (relative to the run's cwd).
     if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return "none";
@@ -847,7 +959,7 @@ export function toolCallWriteEffect(e, cwd = "") {
   if (CLAUDE_READ_ONLY_TOOLS.has(name)) return "none";
   if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd) ? "none" : "write";
   if (PATCH_TOOL_RE.test(name)) return "write";
-  if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command)); // missing/blank: maybe
+  if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command, redirectOpts)); // missing/blank: maybe
   if (name.startsWith("mcp__vibesquad__")) return "none";
   if (name.startsWith("mcp__playwright__")) return maybe(PLAYWRIGHT_WRITE_RE.test(name));
   return "maybe"; // Agent/Task (subagents), anything unknown
@@ -863,7 +975,7 @@ const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session
  * null when the text has no `created` event (not a runner log, or truncated), a non-empty line is not a JSON object, or a
  * may-write tool call has no valid time: cannot tell.
  */
-export function runActivityFromLog(text) {
+export function runActivityFromLog(text, opts = null) {
   let startMs = null;
   let endMs = null;
   let cwd = "";
@@ -877,7 +989,7 @@ export function runActivityFromLog(text) {
     if (!e || typeof e !== "object") return null;
     const ts = Number(e.ts);
     if (!Number.isFinite(ts)) {
-      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) return null; // a write with no time
+      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd, opts)) return null; // a write with no time
       continue;
     }
     if (e.type === "created") {
@@ -887,7 +999,7 @@ export function runActivityFromLog(text) {
     const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
     if (progress && (endMs === null || ts > endMs)) endMs = ts;
     if (e.type === "tool" && e.phase === "call") {
-      const effect = toolCallWriteEffect(e, cwd);
+      const effect = toolCallWriteEffect(e, cwd, opts);
       if (effect !== "none") writeMs.push(ts);
       if (effect === "write") effectMs.push(ts);
     }
