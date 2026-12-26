@@ -181,6 +181,8 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     const stripRuleLines = (notes) =>
       String(notes)
         .split(` ${GATE_JUSTIFICATION_NOTE}`).join("") // the gate-justification note is newer than the snapshot
+        .split(`\n${CONTENT_GUARD_NOTE}`).join("") // B4 content-guard rule is newer than the snapshot
+        .split(` ${CONTENT_GUARD_NOTE}`).join("")
         .split("\n")
         .filter((line) => !/^- (R\d+|Process:)/.test(line) && !line.startsWith("To find your current lead:"))
         .join("\n");
@@ -566,6 +568,28 @@ test("7c. every reviewer/checker profile note carries the cause-vs-symptom gate,
   }
 });
 
+test("B4: CONTENT_GUARD_NOTE is on Implement, Review, Audit, Check and Pre-check profiles only, and documented in WORKFLOWS.md", () => {
+  const included = [
+    "Implement - Sonnet",
+    "Implement - Opus",
+    "Review - Sonnet",
+    "Review - Gemini",
+    "Audit - DSF",
+    "Check - Haiku",
+    "Pre-check - Flash",
+  ];
+  for (const name of included) {
+    const p = DEFAULT_PACK_PROFILES.find((x) => x.name === name);
+    assert.ok(p?.notes.includes(CONTENT_GUARD_NOTE), `${name} includes CONTENT_GUARD_NOTE`);
+  }
+  for (const p of DEFAULT_PACK_PROFILES.filter((x) => !included.includes(x.name))) {
+    assert.ok(!p.notes.includes(CONTENT_GUARD_NOTE), `${p.name} omits CONTENT_GUARD_NOTE`);
+  }
+  const wf = readFileSync(resolve(import.meta.dirname, "..", "docs", "WORKFLOWS.md"), "utf8");
+  assert.ok(wf.includes("Cross-lane structural/data clash") && wf.includes("vs inbox add --lane <lane>"));
+  assert.ok(wf.includes("STORY-TODO") && wf.includes("BALANCE-TODO") && wf.includes("OWNER-OK"));
+});
+
 test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles matching DEFAULT_PACK_PROFILES and TeamSettingsModal renders visible profile roster", async () => {
   const { stripTypeScriptTypes } = await import("node:module");
   const tsPath = resolve(import.meta.dirname, "..", "src", "profiles.ts");
@@ -632,21 +656,28 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("End the message with one typed line on its own: `PASS|FAIL H/M/L <full tip sha>`, counting critical as high."));
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("n counts per lane") && UX_REVIEWER_NOTE_BODY.includes("two lanes never pick the same file")); // idea-984
   assert.equal(new Set(DEFAULT_PACK_PROFILES.map((p) => p.id)).size, DEFAULT_PACK_PROFILES.length, "profile ids unique");
-  assert.ok(LEAD_NOTE_BODY.includes("Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases"));
-  // R1 fu: the lead note names the UX Review role, never the legacy model-named profile.
-  assert.ok(LEAD_NOTE_BODY.includes("also go to UX Review at phase end"));
+  assert.ok(LEAD_NOTE_BODY.includes("Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties."));
+  // VS-only Normal-mode UI / UX Review specifics live in agent-duties.ts (team.id === "vibesquad"), never global notes.
+  assert.ok(!LEAD_NOTE_BODY.includes("src/Boring"));
   assert.ok(!LEAD_NOTE_BODY.includes("UX Reviewer - Opus"));
   const uiSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "profiles.ts"), "utf8");
-  assert.ok(uiSrc.includes("also go to UX Review at phase end") && !uiSrc.includes("also go to UX Reviewer - Opus"), "src/profiles.ts lead note mirrors it");
-  // The UX Review role carries the UX brief and Playwright, so a role spawn behaves like the old profile did.
+  assert.ok(!uiSrc.includes("src/Boring*.tsx") && !uiSrc.includes("also go to UX Reviewer - Opus"), "src/profiles.ts lead note stays project-agnostic");
+  // The UX Review role carries the generic UX brief and Playwright; VS-only browser/job details are injected only for VibeSquad.
   const { buildRolesFromProfiles } = await import("../server/profiles-v2.mjs");
+  const { VS_UI_UX_PHASE_RULE, VS_UX_REVIEW_RULES, injectedPrefix } = await import("../server/hooks/agent-duties.ts");
   const role = buildRolesFromProfiles([]).roles["ux-review"];
   assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["antigravity-cli", "claude", "codex"]]);
   assert.equal(role.prompt, ux.notes);
+  assert.ok(VS_UI_UX_PHASE_RULE.includes("also go to UX Review at phase end") && !VS_UI_UX_PHASE_RULE.includes("UX Reviewer - Opus"));
   for (const instruction of ["scripts/ui-overlap/env.mjs", "withBrowserSession"]) {
-    assert.ok(role.prompt.includes(instruction), `UX Review role includes ${instruction}`);
-    assert.ok(uiSrc.includes(instruction), `frontend profile default includes ${instruction}`);
+    assert.ok(!role.prompt.includes(instruction), `global UX Review role omits VS-only ${instruction}`);
+    assert.ok(!uiSrc.includes(instruction), `frontend profile default omits VS-only ${instruction}`);
+    assert.ok(VS_UX_REVIEW_RULES.includes(instruction), `VS_UX_REVIEW_RULES includes ${instruction}`);
   }
+  const vsUx = injectedPrefix("worker", "", false, false, false, false, "", { teamId: "vibesquad", roleKey: "ux-review" });
+  const efiUx = injectedPrefix("worker", "", false, false, false, false, "", { teamId: "efi", roleKey: "ux-review" });
+  assert.ok(vsUx.includes("scripts/ui-overlap/env.mjs") && vsUx.includes("docs/UX_REVIEW.md"));
+  assert.ok(!efiUx.includes("scripts/ui-overlap/env.mjs") && !efiUx.includes("docs/UX_REVIEW.md"));
   assert.deepEqual(role.mcpExtras, ["playwright"]);
   assert.equal(role.modes["antigravity-cli"].prompt, undefined, "Gemini hop keeps the UX brief");
   assert.ok(ART_DIRECTOR_NOTE_BODY.startsWith("Art Director in the standard Painter + Director artwork loop"));
@@ -673,7 +704,7 @@ test("defaultBriefFor gives UX Reviewer the review brief, so hydration keeps it 
 });
 
 // Root cause: stored built-in notes that still equal an older default must follow default changes.
-import { DEFAULT_PACK_PROFILES as PACK, isKnownDefaultNote, loadProfiles as loadProfilesDirect } from "../server/profiles.mjs";
+import { CONTENT_GUARD_NOTE, DEFAULT_PACK_PROFILES as PACK, isKnownDefaultNote, loadProfiles as loadProfilesDirect } from "../server/profiles.mjs";
 
 const STALE_NOTE = readFileSync(resolve(import.meta.dirname, "fixtures", "stale-review-gemini-note.txt"), "utf8");
 

@@ -107,7 +107,11 @@ export function foldEvent(st, e) {
   else if (e.type === 'inputs-consumed') st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
   // idea-869: untagged inputs (an older runner's coalesced queue) re-admitted as a later turn of their own: owed until consumed.
   else if (e.type === 'inputs-held') { const seqs = new Set(Array.isArray(e.seqs) ? e.seqs : []); st.pending = st.pending.map((p) => (seqs.has(p.seq) ? { ...p, own: true } : p)); }
-  else if (e.type === 'parked') st.park = { seq: e.seq, ts: e.ts, sessionId: e.sessionId, prompt: e.systemPrompt != null };
+  else if (e.type === 'parked') st.park = {
+    seq: e.seq, ts: e.ts, sessionId: e.sessionId, prompt: e.systemPrompt != null,
+    ...(typeof e.resendRules === 'boolean' ? { resendRules: e.resendRules } : {}),
+    ...(e.resendPrimer === true ? { resendPrimer: true } : {}),
+  };
   else if (e.type === 'park-drain-refused') st.refused = { drain: e.drain, work: e.work };
   else if (e.type === 'bg-stopped') st.stopped = { work: e.work };
   else if (e.type === 'input') {
@@ -182,7 +186,7 @@ export function loadFold(o) {
   if (typeof o.seqMono !== 'boolean' || typeof o.archived !== 'boolean') throw new Error('bad spec fold');
   if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true))) throw new Error('bad spec fold');
   for (const k of ['park', 'refused', 'stopped', 'lastStatus']) if (o[k] !== null && !isObj(o[k])) throw new Error('bad spec fold');
-  if (o.park !== null && typeof o.park.prompt !== 'boolean') throw new Error('bad spec fold');
+  if (o.park !== null && (typeof o.park.prompt !== 'boolean' || (o.park.resendRules !== undefined && typeof o.park.resendRules !== 'boolean') || (o.park.resendPrimer !== undefined && o.park.resendPrimer !== true))) throw new Error('bad spec fold');
   if (o.lastState !== null && typeof o.lastState !== 'string') throw new Error('bad spec fold'); // a non-string status already fails o.status
   st.seqMono = o.seqMono;
   st.archived = o.archived;

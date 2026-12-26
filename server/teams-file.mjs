@@ -305,6 +305,9 @@ export function validateTeamsBody(teams) {
     if (t.studioEnabled !== undefined && typeof t.studioEnabled !== "boolean") {
       throw new Error(`team ${t.id}: bad studioEnabled`);
     }
+    if (t.gameProject !== undefined && typeof t.gameProject !== "boolean") {
+      throw new Error(`team ${t.id}: bad gameProject`);
+    }
     validateLeadTurnHandoff(t.leadTurnHandoff, `team ${t.id}`);
     if (t.quickLanes !== undefined) {
       if (!t.quickLanes || typeof t.quickLanes !== "object" || Array.isArray(t.quickLanes)) {

@@ -21,7 +21,7 @@ export interface AgentBackend {
   waitForFinish?(...args: any[]): Promise<any>;
 }
 export class RunnerBackend implements AgentBackend {
-  constructor(opts?: { client?: any; buildPrefix?: (role: string, cwd: string) => Promise<string> });
+  constructor(opts?: { client?: any; buildPrefix?: (role: string, cwd: string, opts?: { teamId?: string; gameProject?: boolean; roleKey?: string }) => Promise<string> });
 }
 export function sharedRunnerBackend(): RunnerBackend;
 export function isRunnerId(id: unknown): boolean;

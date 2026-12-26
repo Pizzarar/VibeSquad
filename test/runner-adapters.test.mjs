@@ -1469,6 +1469,48 @@ test('idea-3850 + rules-reach: post-compact stale usage is held back AND rules a
   ]);
 });
 
+test('idea-3850 agy: resume fallback to a new session clears postCompact so first usage_update is emitted', async () => {
+  const RULES = 'TEAM_RULES_FALLBACK';
+  const PRIMER = 'HISTORY_PRIMER';
+  const events = [];
+  const prompts = [];
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S-fresh', models: { currentModelId: 'gemini-4-neon-low', availableModels: [{ modelId: 'gemini-4-neon-low' }] } } });
+    if (m.method === 'session/prompt') {
+      prompts.push(m.params.prompt.map((p) => p.text ?? '').join(''));
+      upd(child, { sessionUpdate: 'usage_update', used: 90000, size: 1048576 });
+      upd(child, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } });
+      child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+  const adapter = acpAdapter(spawnImpl, 'antigravity-cli');
+  const handle = adapter.start({
+    id: 'rn-fallback-postcompact',
+    cwd: '.',
+    model: 'gemini-4-neon-low',
+    resume: 'S-old',
+    afterCompact: true,
+    history: async () => PRIMER,
+    systemPrompt: RULES,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit() {},
+  });
+  await handle.ready;
+  handle.send('go');
+  await settle();
+  handle.kill();
+
+  assert.equal(prompts[0], `${RULES}\n\n${PRIMER}\n\ngo`);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'usage').map((e) => e.contextTokens),
+    [90000],
+    'new session has no stale pre-compaction count, so its first usage_update must be emitted',
+  );
+  assert.ok(events.some((e) => e.type === 'resume_fallback'));
+});
+
 // --- usa-71: dated pricing tiers + gemini-4-carbon ---
 test('usa-71: gemini-4-carbon dated tiers before and after 2026-12-01, variant/prefix resolution, flat entries unchanged', () => {
   const before = Date.parse('2026-11-30T23:59:59.999Z');

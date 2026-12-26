@@ -48,9 +48,26 @@ test("HUB_BUDDY_RULES lets RiffBot wake or spawn the Overlord", () => {
   assert.match(HUB_BUDDY_RULES, /never spawn a feature-lane Lead/);
 });
 
-test("Hypnospace surrealism line is in the Buddy, Lead and art review packs", async () => {
-  const { BRAINSTORM_PACK, LEAD_FALLBACK_PACK } = await import("../server/hooks/agent-duties.ts");
+test("Hypnospace surrealism line is VibeSquad-only and absent from global packs", async () => {
+  const { BRAINSTORM_PACK, LEAD_FALLBACK_PACK, VS_ART_STYLE_RULE, injectedPrefix } = await import("../server/hooks/agent-duties.ts");
   const { ART_PAINTER_NOTE_BODY, ART_DIRECTOR_NOTE_BODY } = await import("../server/profiles.mjs");
   const re = /light surrealism in the Hypnospace vibe.*chrome readability is still the gate/;
-  for (const p of [BRAINSTORM_PACK, LEAD_FALLBACK_PACK, ART_PAINTER_NOTE_BODY, ART_DIRECTOR_NOTE_BODY]) assert.match(p, re);
+  for (const p of [BRAINSTORM_PACK, LEAD_FALLBACK_PACK, ART_PAINTER_NOTE_BODY, ART_DIRECTOR_NOTE_BODY]) assert.doesNotMatch(p, re);
+  assert.match(VS_ART_STYLE_RULE, re);
+  for (const [role, roleKey] of [["lead", "lead"], ["brainstorm", "brainstorm"], ["worker", "art-director"], ["worker", "art-painter"]]) {
+    assert.match(injectedPrefix(role, "", false, false, false, false, "", { teamId: "vibesquad", roleKey }), re);
+    assert.doesNotMatch(injectedPrefix(role, "", false, false, false, false, "", { teamId: "efi", roleKey }), re);
+  }
+  assert.doesNotMatch(injectedPrefix("worker", "", false, false, false, false, "", { teamId: "vibesquad", roleKey: "implement" }), re);
+});
+
+test("GAME_BALANCE_RULE is injected only when gameProject is true", async () => {
+  const { GAME_BALANCE_RULE, injectedPrefix } = await import("../server/hooks/agent-duties.ts");
+  assert.match(GAME_BALANCE_RULE, /Games always have a meta/);
+  assert.match(GAME_BALANCE_RULE, /Ask: is the best route also fun to play\? If it is boring, fix that, even when the numbers are fair\./);
+  for (const role of ["lead", "brainstorm", "worker"]) {
+    assert.ok(injectedPrefix(role, "", false, false, false, false, "", { teamId: "efi", gameProject: true }).includes(GAME_BALANCE_RULE), role);
+    assert.ok(!injectedPrefix(role, "", false, false, false, false, "", { teamId: "efi", gameProject: false }).includes(GAME_BALANCE_RULE), role);
+    assert.ok(!injectedPrefix(role, "", false, false, false, false, "", { teamId: "vibesquad" }).includes(GAME_BALANCE_RULE), role);
+  }
 });

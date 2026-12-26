@@ -4,19 +4,19 @@
   "profiles": {
     "Spec - Opus": "a8727058ad66ae65",
     "Planner - Sonnet": "17808b09faad74b7",
-    "Implement - Sonnet": "29b39c622ad41aa5",
-    "Implement - Opus": "01ee269080c96093",
+    "Implement - Sonnet": "6652a79996977608",
+    "Implement - Opus": "8ce78579ad848bf6",
     "Work Order - DSP": "738ce130a89dec5b",
     "Mechanical - DSF": "b7749f045c128aa3",
-    "Audit - DSF": "6c5da0d0d606a861",
-    "Review - Sonnet": "04edb9aaf2ebd22f",
-    "Review - Gemini": "bc1a7f4606d935aa",
-    "Check - Haiku": "b57306748fd0928e",
-    "Pre-check - Flash": "b70d0c0f52e1b118",
+    "Audit - DSF": "cb24f18184153e8e",
+    "Review - Sonnet": "c5685bdbe5b35ae7",
+    "Review - Gemini": "ccf48a25596d770e",
+    "Check - Haiku": "7e65ab93c89d7960",
+    "Pre-check - Flash": "9cff4e803fba32c0",
     "Scout - Flash": "a184fb1bf7099ef5",
-    "Art Director - Gemini": "fd65677cde2ea795",
-    "Art Painter - Opus": "8e52b0f91bfe1fc3",
+    "Art Director - Gemini": "2bb3082963fb1f6a",
+    "Art Painter - Opus": "193e7cee79263560",
     "Senior Reasoning - DSP": "8377d0d2a7606c89",
-    "UX Reviewer - Opus": "320709a21f088e81"
+    "UX Reviewer - Opus": "bbd86d2bdad463a6"
   }
 }
