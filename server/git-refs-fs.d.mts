@@ -6,7 +6,7 @@ export type GitCheckoutKindResult =
   | { kind: "main-checkout"; repoRoot: string; gitDir: string; commonDir: string }
   | { kind: "worktree"; repoRoot: string; worktreeRoot: string; gitDir: string; commonDir: string }
   | { kind: "non-git" };
-export function gitDirsFs(cwd: string | undefined | null): Promise<GitDirs | null>;
+export function gitDirsFs(cwd: string | undefined | null, opts?: { env?: NodeJS.ProcessEnv }): Promise<GitDirs | null>;
 export function gitCheckoutKind(
   cwd: string | undefined | null,
   opts?: { git?: (dir: string, args: string[]) => Promise<string | null> },

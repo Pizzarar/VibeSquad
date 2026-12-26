@@ -414,3 +414,119 @@ for (const [cmd, ...args] of [['git', 'status', '--short'], ['git', 'diff', '--s
     assert.equal(run(cmd === 'git' ? ['restore', '--help'] : ['-i', 's/a/b/']).status, 77);
   });
 }
+
+test('idea-2997: git --output and format-patch -o/--output-directory refuse writes into main source dirs', () => {
+  const refusedInMain = [
+    ['diff', '--output=src/x.mjs'],
+    ['diff', '--output', 'src/x.mjs'],
+    ['log', '--output=server/x.mjs'],
+    ['log', '--output', 'server/x.mjs'],
+    ['format-patch', '-o', 'runner', '-1'],
+    ['format-patch', '-orunner', '-1'],
+    ['format-patch', '--output-directory=src', '-1'],
+    ['format-patch', '--output-directory', 'server', '-1'],
+    ['archive', '-o', 'src/a.tar', 'HEAD'],
+    ['archive', '--output=server/a.tar', 'HEAD'],
+  ];
+  for (const args of refusedInMain) {
+    assert.match(sourceArgvRefusal('git', args, { cwd: main }) ?? '', /R17/, `argv main: git ${args.join(' ')}`);
+    assert.match(sourceCommandRefusal(`git ${args.join(' ')}`, { cwd: main }) ?? '', /R17/, `cmd main: git ${args.join(' ')}`);
+    assert.equal(sourceArgvRefusal('git', args, { cwd: linked }), null, `argv linked: git ${args.join(' ')}`);
+    assert.equal(sourceCommandRefusal(`git ${args.join(' ')}`, { cwd: linked }), null, `cmd linked: git ${args.join(' ')}`);
+  }
+  const refusedFromLinked = [
+    ['diff', `--output=${join(main, 'src', 'x.mjs')}`],
+    ['log', '--output', join(main, 'server', 'x.mjs')],
+    ['format-patch', '-o', join(main, 'runner'), '-1'],
+    ['format-patch', `-o${join(main, 'runner')}`, '-1'],
+    ['format-patch', `--output-directory=${join(main, 'src')}`, '-1'],
+    ['format-patch', '--output-directory', join(main, 'server'), '-1'],
+  ];
+  for (const args of refusedFromLinked) {
+    assert.match(sourceArgvRefusal('git', args, { cwd: linked }) ?? '', /R17/, `argv linked->main: git ${args.join(' ')}`);
+    const quoted = args.map(a => (a.includes(' ') ? `"${a}"` : a)).join(' ');
+    assert.match(sourceCommandRefusal(`git ${quoted}`, { cwd: linked }) ?? '', /R17/, `cmd linked->main: git ${quoted}`);
+  }
+  const allowed = [
+    ['diff', '--output=docs/out.diff'],
+    ['log', '--output', join(root, 'log.txt')],
+    ['format-patch', '-o', 'docs', '-1'],
+    ['format-patch', '-o', join(root, 'patches'), '-1'],
+    ['format-patch', `--output-directory=${join(root, 'patches')}`, '-1'],
+    ['diff', '--', '--output=src/x.mjs'],
+  ];
+  for (const args of allowed) {
+    assert.equal(sourceArgvRefusal('git', args, { cwd: main }), null, `allowed main: git ${args.join(' ')}`);
+  }
+});
+
+test('idea-3011: worker guard refuses pkill, killall, wrapped forms and kill $(pgrep), allows kill <pid>', { skip: !posix }, () => {
+  const runWorker = command => workerToolRefusal({ tool_name: 'Bash', tool_input: { command } }, linked, { ...base, VS_ROLE: 'worker' });
+  const refused = [
+    "pkill -f 'node --test test/'",
+    'pkill node',
+    'pkill -9 -f server',
+    'killall node',
+    'killall -9 chromium',
+    '/usr/bin/pkill -f node',
+    '/usr/bin/killall node',
+    "sh -c \"pkill -f 'node --test'\"",
+    "bash -lc 'killall node'",
+    "eval 'pkill -f test'",
+    'env pkill -f node',
+    'env -i command pkill node',
+    'timeout 5 pkill node',
+    'echo node | xargs pkill',
+    'echo node | xargs -r killall -9',
+    "kill $(pgrep -f 'node --test')",
+    'kill -9 $(pidof node)',
+    'kill `pgrep node`',
+    "pgrep -f 'node --test' | xargs kill",
+    'pgrep node | grep -v 1 | xargs -r kill -9',
+    'pidof node | xargs kill',
+    'true && pkill node',
+    '(killall node)',
+  ];
+  for (const command of refused) {
+    const why = runWorker(command);
+    assert.match(why ?? '', /kill <pid>/i, `should refuse: ${command}`);
+  }
+  const allowed = [
+    'kill 12345',
+    'kill -9 12345',
+    'kill -TERM 12345 67890',
+    'kill -0 12345',
+    'kill "$PID"',
+    'kill $(cat server.pid)',
+    'pgrep -f node',
+    'echo "pkill -f node"',
+    'git commit -m "refuse pkill and killall"',
+    'echo 12345 | xargs kill',
+    'pkill --help',
+    'pkill --version',
+    'killall --version',
+  ];
+  for (const command of allowed) {
+    assert.equal(runWorker(command), null, `should allow: ${command}`);
+  }
+  // PATH shim with stub binaries (never executes real pkill/killall).
+  const stubDir = join(root, 'kill-stubs');
+  const marker = join(root, 'kill-stub-called');
+  mkdirSync(stubDir, { recursive: true });
+  for (const bin of ['pkill', 'killall']) {
+    const stub = join(stubDir, bin);
+    writeFileSync(stub, `#!/bin/sh\necho "$0 $*" >> "${marker}"\n`, { mode: 0o755 });
+  }
+  const workerEnv = agentEnv('fixture-3011', { role: 'worker' }, { ...base, PATH: `${stubDir}:${base.PATH}` });
+  for (const [cmd, args] of [['pkill', ['-f', 'node --test test/']], ['killall', ['node']]]) {
+    const res = spawnSync(cmd, args, { cwd: linked, env: workerEnv, encoding: 'utf8' });
+    assert.equal(res.status, 77, `${cmd} ${args.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, /kill <pid>/i);
+  }
+  assert.equal(existsSync(marker), false, 'stub pkill/killall must not run on refused invocations');
+  for (const cmd of ['pkill', 'killall']) {
+    const res = spawnSync(cmd, ['--version'], { cwd: linked, env: workerEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, `${cmd} --version: ${res.stderr}`);
+  }
+  assert.equal(existsSync(marker), true, 'stub pkill/killall should run for --version');
+});

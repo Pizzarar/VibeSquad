@@ -3,7 +3,7 @@ import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { DRAIN_HOOK_SCRIPT, drainHookSettings } from '../runner/adapters/claude.mjs';
+import { createClaudeAdapter, DRAIN_HOOK_SCRIPT, drainHookSettings } from '../runner/adapters/claude.mjs';
 import { suiteBgRefusal, isFullSuiteCommand } from '../runner/drain-hook.mjs';
 
 const bg = (command, extra = {}) => ({ tool_name: 'Bash', tool_input: { command, run_in_background: true, ...extra } });
@@ -16,6 +16,10 @@ test('background suite shapes without a 2h timeout are refused (raw text, no par
     // Bug128 shapes
     'cd /x\nnpm test -- --queue', 'TMPDIR="/a" npm test -- --queue', 'npm test -- "--queue"', 'if true; then npm test -- --queue; fi',
     'timeout 7200 npm test -- --queue', 'sudo npm test -- --queue', 'echo "npm test -- --queue"',
+    // idea-3522 M1 + L2: /test/ path segments must not exempt a full suite, --queue is never exempted, pnpm/yarn run test included
+    'cd /work/test/sub && npm test', 'npm test > /tmp/test/out.log 2>&1', 'npm test | tee /path/test/run.log',
+    'npm test -- --queue test/a.test.ts', 'node scripts/run-tests.mjs --queue test/a.test.mjs',
+    'pnpm run test', 'yarn run test',
   ]) {
     assert.match(suiteBgRefusal(bg(c)), /timeout: 7200000/, c);
     assert.match(suiteBgRefusal(bg(c, { timeout: 1800000 })), /7200000/, c);
@@ -24,7 +28,7 @@ test('background suite shapes without a 2h timeout are refused (raw text, no par
   assert.match(suiteBgRefusal(ps('$env:TMPDIR="C:\\t"; npm test -- --queue')), /7200000/);
 });
 test('targeted runs naming a test file pass', () => {
-  for (const c of ['npm test -- test/a.test.mjs', 'npm test -- "test/with space/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1', 'node --test test/a.test.mjs', 'npm test -- --queue test/a.test.ts']) {
+  for (const c of ['npm test -- test/a.test.mjs', 'npm test -- "test/with space/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1', 'node --test test/a.test.mjs', 'pnpm run test -- test/a.test.mjs', 'yarn run test -- test/a.test.ts']) {
     assert.equal(suiteBgRefusal(bg(c)), null, c);
   }
   assert.equal(suiteBgRefusal({ tool_name: 'PowerShell', tool_input: { command: 'npm test -- "test/a.test.mjs"', run_in_background: true } }), null);
@@ -54,4 +58,15 @@ test('no --suite-guard flag: hook stays inert (fast path)', () => {
 });
 test('adapter settings carry --suite-guard', () => {
   assert.match(drainHookSettings(null, DRAIN_HOOK_SCRIPT, { suiteGuard: true }).PreToolUse[0].hooks[0].command, /drain-hook\.mjs --suite-guard -$/);
+});
+test('idea-3522 L1: textOnly claude agent installs no PreToolUse hooks', () => {
+  const calls = [];
+  const spawnImpl = (_cmd, args) => {
+    calls.push(args);
+    return { stdin: { on() {}, write() {}, end() {} }, stdout: { on() {} }, stderr: { on() {} }, on() {}, pid: 1 };
+  };
+  const a = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false, drainFile: '/tmp/drain.json' });
+  a.start({ id: 'rn-text', cwd: process.cwd(), meta: { labels: { 'vs.tools': 'none' } }, env: {}, emit() {}, onExit() {} });
+  const settings = JSON.parse(calls[0][calls[0].indexOf('--settings') + 1]);
+  assert.equal(settings.hooks, undefined);
 });

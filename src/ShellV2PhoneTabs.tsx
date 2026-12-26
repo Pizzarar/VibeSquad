@@ -3,6 +3,7 @@ import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
 import { prepareMessage } from "./paseo";
 import { inkFor } from "./pixel";
+import { isPhoneBackPop } from "./phoneBack";
 import { fetchReturnDigest, type ReturnDigest, type ReturnPlayable, type ReturnProject } from "./returnDigest";
 import { railInitials } from "./shellV2RailInitials";
 import { buildKeepRef, keepTry, opensHere } from "./shellV2TryMonitorLogic";
@@ -11,13 +12,14 @@ import type { TeamView } from "./teams";
 import { UnknownNote, useLiveness } from "./WorkingSignal";
 import "./shellV2Cockpit.css";
 
-const PHONE_TABS = ["Home", "Chat", "Try", "Needs"] as const;
+const PHONE_TABS = ["Home", "Chat", "Timeline", "Try", "Needs"] as const;
 export type ShellV2PhoneTab = typeof PHONE_TABS[number];
+export type TryBadgeCount = number | string | null;
 // Owner 12-22 rule: asks have one entry point, "Needs you". No Decide or Direction tab on the phone.
-// Timeline is developed on another branch; CSS flex layout leaves room for a 5th tab at 360px.
 const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = {
   Home: "Home",
   Chat: "Chat",
+  Timeline: "Timeline",
   Try: "Try",
   Needs: "Needs you",
   Direction: "Needs you",
@@ -27,7 +29,7 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
   needsCount: number | null;
-  tryCount?: number | null;
+  tryCount?: TryBadgeCount;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     const index = Math.max(0, PHONE_TABS.indexOf(active));
@@ -45,7 +47,7 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
       onClick={() => onPick(tab)}>
       {TAB_LABEL[tab]}
-      {tab === "Try" && typeof tryCount === "number" && tryCount > 0 && <span className="shell-v2-decide-count">{tryCount}</span>}
+      {tab === "Try" && ((typeof tryCount === "number" && tryCount > 0) || (typeof tryCount === "string" && tryCount.length > 0)) && <span className="shell-v2-decide-count">{tryCount}</span>}
       {tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
     </button>)}
   </nav>;
@@ -148,7 +150,12 @@ function formatFeedbackText(action: "good" | "back", item: ReturnPlayable, label
   return `Try feedback — Send it back: ${label}${suffix}${cleanNote ? `\nNote: ${cleanNote}` : ""}`;
 }
 
-export function countToTry(digest: ReturnDigest | null | undefined): number | null {
+function isPartialDigest(digest: ReturnDigest | null | undefined): boolean {
+  if (!digest || !Array.isArray(digest.projects)) return false;
+  return Boolean(digest.registryFault) || digest.projects.some(proj => !Array.isArray(proj.playable));
+}
+
+export function countToTry(digest: ReturnDigest | null | undefined): TryBadgeCount {
   if (!digest || !Array.isArray(digest.projects)) return null;
   let count = 0;
   for (const proj of digest.projects) {
@@ -158,6 +165,7 @@ export function countToTry(digest: ReturnDigest | null | undefined): number | nu
       if (!isItemKept(item, keptForProj)) count++;
     }
   }
+  if (isPartialDigest(digest)) return count > 0 ? `${count}+` : null;
   return count;
 }
 
@@ -178,7 +186,7 @@ export function ShellV2PhoneHome({
   onOpenNeeds: (projectId?: string) => void;
   onOpenTryItem: (projectId: string, itemKey: string) => void;
   onOpenTryTab: () => void;
-  onTryCountChange?: (count: number | null) => void;
+  onTryCountChange?: (count: TryBadgeCount) => void;
   now?: number;
 }) {
   const live = useLiveness(schedulerFresh);
@@ -222,12 +230,12 @@ export function ShellV2PhoneHome({
     return rows;
   }, [digest]);
 
-  const partialFailure = Boolean(digest?.registryFault)
-    || Boolean(digest && digest.projects.some(proj => !Array.isArray(proj.playable)));
+  const partialFailure = isPartialDigest(digest);
   const toTryCount = tryRows.filter(row => !row.kept).length;
+  const tryBadge: TryBadgeCount = !digest ? null : partialFailure ? (toTryCount > 0 ? `${toTryCount}+` : null) : toTryCount;
   useEffect(() => {
-    if (digest) onTryCountChange?.(toTryCount);
-  }, [digest, toTryCount, onTryCountChange]);
+    if (digest) onTryCountChange?.(tryBadge);
+  }, [digest, tryBadge, onTryCountChange]);
   const tryKpiNum = !digest ? "—" : partialFailure ? (toTryCount > 0 ? `${toTryCount}+` : "—") : String(toTryCount);
   const tryKpiLabel = !digest ? (error ? "couldn't load" : "waiting for you to try") : partialFailure ? "waiting for you to try (partial)" : "waiting for you to try";
   const tryHeaderCount = partialFailure ? (tryRows.length > 0 ? `${tryRows.length}+` : "—") : String(tryRows.length);
@@ -410,7 +418,7 @@ export function ShellV2PhoneTry({
   initialItemKey?: string | null;
   initialItemProject?: string | null;
   onConsumeInitialItem?: (project: string, key: string) => void;
-  onTryCountChange?: (count: number | null) => void;
+  onTryCountChange?: (count: TryBadgeCount) => void;
 }) {
   const [result, setResult] = useState<{ project: string; value: ReturnProject | null; fault?: string; error?: boolean }>();
   const [attempt, setAttempt] = useState(0);
@@ -420,6 +428,8 @@ export function ShellV2PhoneTry({
   const [note, setNote] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [keptKeys, setKeptKeys] = useState<Set<string>>(() => (project ? readKeptTryKeys(project) : new Set()));
+  const keptKeysRef = useRef(keptKeys);
+  keptKeysRef.current = keptKeys;
   const [feedback, setFeedback] = useState<Record<string, ItemFeedback>>({});
   const inFlight = useRef(false);
   const closingViewer = useRef(false);
@@ -433,7 +443,9 @@ export function ShellV2PhoneTry({
   const shown = result?.project === project ? result : undefined;
 
   useEffect(() => {
-    setKeptKeys(project ? readKeptTryKeys(project) : new Set());
+    const loaded = project ? readKeptTryKeys(project) : new Set<string>();
+    keptKeysRef.current = loaded;
+    setKeptKeys(loaded);
   }, [project]);
 
   useEffect(() => {
@@ -490,7 +502,8 @@ export function ShellV2PhoneTry({
   }, [viewerOpen]);
 
   useEffect(() => {
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      if (isPhoneBackPop(e)) return;
       closingViewer.current = false;
       const viewerKey = typeof history !== "undefined" ? history.state?.phoneTryViewer : null;
       if (!inFlight.current) {
@@ -595,12 +608,11 @@ export function ShellV2PhoneTry({
         await send();
         preparedSends.current.delete(sendKey);
       }
-      setKeptKeys(prev => {
-        const next = new Set(prev);
-        next.add(key);
-        writeKeptTryKeys(project, next);
-        return next;
-      });
+      const nextKept = new Set(keptKeysRef.current);
+      nextKept.add(key);
+      keptKeysRef.current = nextKept;
+      writeKeptTryKeys(project, nextKept);
+      setKeptKeys(nextKept);
       if (lastDigestRef.current) onTryCountChange?.(countToTry(lastDigestRef.current));
       setPending(null);
       setFeedback(prev => ({

@@ -3,3 +3,6 @@
 // ?demo swaps the daemon for a fixed cast so the art can be reviewed without live agents.
 // typeof guard: node tests import this leaf without a browser `location`.
 export const DEMO = typeof location !== "undefined" && new URLSearchParams(location.search).has("demo");
+// ?demo&demoFailSend exercises the failed-send Retry/Dismiss bubble in demo mode without hitting a runner.
+export const isDemoFailSend = (): boolean =>
+  DEMO && typeof location !== "undefined" && new URLSearchParams(location.search).has("demoFailSend");

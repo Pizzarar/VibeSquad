@@ -511,3 +511,34 @@ test("Desk197 minor 1: tile labels fit their tiles at 390 and 320 px panels and 
     assert.deepEqual(await clippedTiles(page), [], "1440 unknown");
   });
 });
+
+test("idea-3563 & idea-3657: open Features detail pane at 1440x900 clears the view switch, and Board renders Part landed", { skip, timeout: 90_000 }, async t => {
+  const promises = [{ project: "vibesquad", lane: "desk", proposalId: "half", title: "Half-landed promise", revision: 1, kind: "deliver", state: "part-landed", landing: "part-landed", landedSha: "a".repeat(40), landedAt: "2026-12-20T12:00:00Z", workIds: [] }];
+  await visit(t, { width: 1440, height: 900, theme: "dark", promises }, async page => {
+    const fx = page.getByTestId("feature-timeline");
+    await fx.locator(".fx-name", { hasText: "Quiet fold rule" }).click();
+    await fx.getByTestId("fx-detail").waitFor();
+    const res = await page.evaluate(() => {
+      const detail = document.querySelector(".fx-detail");
+      const toggle = document.querySelector(".tb-viewtoggle");
+      const boardBtn = [...document.querySelectorAll(".tb-viewtoggle button")].find(b => b.textContent?.trim() === "Board");
+      const dr = detail.getBoundingClientRect();
+      const tr = toggle.getBoundingClientRect();
+      const br = boardBtn.getBoundingClientRect();
+      const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+      return {
+        overlap: dr.left < tr.right - 0.5 && dr.right > tr.left + 0.5 && dr.top < tr.bottom - 0.5 && dr.bottom > tr.top + 0.5,
+        boardBtnClickable: Boolean(hit && (hit === boardBtn || boardBtn.contains(hit))),
+      };
+    });
+    assert.equal(res.overlap, false, "detail pane must not overlap the Features/Board/Waves switch");
+    assert.equal(res.boardBtnClickable, true, "Board switch button must remain clickable while detail pane is open");
+    await fx.getByRole("button", { name: "Board", exact: true }).click();
+    const board = page.getByTestId("timeline-board");
+    await board.waitFor();
+    const card = board.locator('.tb-it[data-item*="half"]');
+    await card.waitFor();
+    assert.match(await card.innerText(), /Part landed/);
+    assert.doesNotMatch(await card.innerText(), /\bPROMISE\b/);
+  });
+});

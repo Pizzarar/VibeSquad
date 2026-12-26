@@ -152,6 +152,9 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir, { cr
   const safeLane = safeLaneId(laneId);
   const id = String(unitPatch?.id ?? "").trim();
   if (!id) throw new Error("task set needs a unit id");
+  if (id.startsWith("@")) {
+    throw new Error(`unit id "${id}" cannot start with "@" (pass a lane with --lane <lane> or vs task @<lane> set <unit-id>)`);
+  }
 
   const dir = artifactWriteDir(teamId, laneId, rootDir, baseDir);
   mkdirSync(dir, { recursive: true });

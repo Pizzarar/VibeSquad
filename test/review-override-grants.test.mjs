@@ -178,3 +178,22 @@ test("Sol r3 M1 (a): an undelivered grant never redeems and is not burned; deliv
   assert.equal(consumeGrant({ team, ref, caller: "rn-a", lane, now }).ok, true);
   assert.match(consumeGrant({ team, ref, caller: "rn-a", lane, now }).reason, /already used/);
 });
+
+test("idea-3666: mintGrant canonicalizes lane at issue and rejects unresolved handles", () => {
+  const now = Date.now();
+  const { grant } = mintGrant({
+    team,
+    lane: "@bug",
+    caller: "rn-a",
+    cardId: nextCard(),
+    now,
+    canonicalizeLane: (raw) => (raw === "@bug" ? "bug-chaser" : ""),
+  });
+  assert.equal(grant.lane, "bug-chaser");
+  assert.equal(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane: "@bug", now }).ok, false);
+  assert.equal(consumeGrant({ team, ref: `grant:${grant.id}`, caller: "rn-a", lane: "bug-chaser", now }).ok, true);
+  assert.throws(
+    () => mintGrant({ team, lane: "@missing", caller: "rn-a", cardId: nextCard(), now, canonicalizeLane: () => "" }),
+    /could not be resolved/,
+  );
+});

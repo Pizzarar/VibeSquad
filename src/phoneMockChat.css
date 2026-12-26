@@ -117,7 +117,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin: 0 0 3px;
+  min-height: 28px;
+  margin: 0 0 4px;
   font-family: "DotGothic16", monospace;
   letter-spacing: 0.08em;
   font-size: 15px;
@@ -127,7 +128,16 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   line-height: 1.25;
   white-space: normal;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta > time {
+  flex: none;
+  white-space: nowrap;
   letter-spacing: normal;
   font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-size: 12px;
@@ -390,6 +400,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn {
   order: 5;
+  margin-inline-start: 6px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row:has(> .composer-interrupt-btn) > .btn.shell-v2-chat-send {
+  margin-inline-start: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row :is(.composer-stop-label, .composer-interrupt-label) {
   display: inline;
@@ -484,12 +498,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   min-width: 44px;
   height: 44px;
   min-height: 44px;
-  padding: 0 13px 2px 11px;
+  padding: 0 12px;
   border: 0;
   border-radius: 0;
   border-image: none;
   background: none;
-  color: var(--mock-ink-btn);
+  color: var(--on-cyan-fill);
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -499,11 +513,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   content: "";
   position: absolute;
   inset: 6px 0;
-  border-style: solid;
-  border-width: 0;
+  border: 0;
   border-radius: 0;
-  border-image: var(--mock-b1-img) 8 fill / 8px repeat;
-  image-rendering: pixelated;
+  border-image: none;
+  background: var(--cyan-fill);
   z-index: -1;
   pointer-events: none;
 }
@@ -511,20 +524,24 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   opacity: 1;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:hover:not(:disabled)::before {
-  border-image-source: var(--mock-b1-hover-img);
+  filter: brightness(1.08);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:focus-visible::before {
+  outline: 2px solid var(--violet);
+  outline-offset: 0;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled) {
   transform: translate(1px, 1px);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled)::before {
-  border-image-source: var(--mock-b1-active-img);
+  filter: brightness(0.94);
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
   color: var(--on-cyan-fill);
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send::before {
   border-image: none;
-  border: 1px solid var(--cyan-fill);
+  border: 0;
   background: var(--cyan-fill);
 }
 
@@ -534,7 +551,7 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit 
     padding-inline: 8px;
   }
   html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
-    padding-inline: 10px 12px;
+    padding-inline: 8px;
   }
 }
 
@@ -602,9 +619,15 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   gap: 4px 8px;
   margin-top: 6px;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button {
-  min-height: 36px;
-  padding: 0 10px;
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat :is(.send-error, .late-send-notice) > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--bg);

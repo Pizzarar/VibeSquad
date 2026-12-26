@@ -73,7 +73,7 @@ test("320px Android Shell v2 approval slides, survives real tab switch to Try, u
     assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 32));
     // proposals/find returns 503 above while proposalsUnavailable=true, so Needs you shows the unknown marker "—".
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
-    assert.deepEqual(tabLabels, ["Home", "Chat", "Try", "Needs you—"]);
+    assert.deepEqual(tabLabels, ["Home", "Chat", "Timeline", "Try", "Needs you—"]);
     assert.equal(await tabs.evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), true);
     await pickAndVerify(tabs, "Try");
     await page.getByTestId("phone-try-card").getByText("Test preview").waitFor();

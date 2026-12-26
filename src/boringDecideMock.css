@@ -837,6 +837,17 @@ html[data-skin="final-mock"] .bdd-mock-lean-actions {
   flex-wrap: wrap;
 }
 
+html[data-skin="final-mock"] .bdd-mock-lean-actions .mock-b1 {
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 6px 16px 9px 14px;
+  line-height: 1.25;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
 html[data-skin="final-mock"] .bdd-mock-alts {
   display: flex;
   flex-direction: column;

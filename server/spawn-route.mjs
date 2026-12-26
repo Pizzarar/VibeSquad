@@ -251,9 +251,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{action?: string, targetBranch?: string, advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, uiPhase?: boolean, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean, allowSameFamily?: boolean, allowPair?: boolean, authorizedReviewPins?: string[]}} [opts]
+ * @param {{action?: string, targetBranch?: string, advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, uiPhase?: boolean, override?: {provider?: string, model?: string} | null, disallowOverrideHop?: boolean, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean, allowSameFamily?: boolean, allowPair?: boolean, authorizedReviewPins?: string[]}} [opts]
  */
-export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, uiPhase = false, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowSameFamily = false, allowPair = false, authorizedReviewPins = [], profilesPath, now, lookup, advertisedModels } = {}) {
+export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, uiPhase = false, override, disallowOverrideHop = false, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowSameFamily = false, allowPair = false, authorizedReviewPins = [], profilesPath, now, lookup, advertisedModels } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   // Check owner limits before any provider walk, including a capped override.
@@ -358,7 +358,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   let route = resolveRoute(explicit ? { ...base, explicit } : base, routeOptions);
   const unavailableOverride = route.reason === "model-unavailable";
   if (unavailableOverride) {
-    if (isReviewRole(found.key)) {
+    if (isReviewRole(found.key) || disallowOverrideHop) {
       return { profile: null, route, explicitCapped: false, override: null,
         refusal: spillRefusal(found.key, route.spill.exclusions, route.reason) };
     }
@@ -433,11 +433,16 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   if (explicit) {
     applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
     if (route.disabledOverride) {
-      applied.hopped = true;
-      explicit = null; // apply ordinary writer-family waits to the replacement review
+      if (disallowOverrideHop) {
+        applied.refused = true;
+      } else {
+        applied.hopped = true;
+        explicit = null; // apply ordinary writer-family waits to the replacement review
+      }
     } else if (route.reasons.includes("explicit-capped")) {
-      if (isReviewRole(found.key)) {
+      if (isReviewRole(found.key) || disallowOverrideHop) {
         // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider families;
+        // idea-2067: context-resume spawns (disallowOverrideHop) also refuse a family hop so the fallback runs instead.
         // keep route.capped = true and signal refusal so the caller returns a clear error.
         explicitCapped = true;
         applied.refused = true;

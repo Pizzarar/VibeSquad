@@ -135,8 +135,8 @@ describe("host map", () => {
   test("H1: no built-in hosts; no config and no VS_REMOTE_HOSTS = empty map, every host is unknown", () => {
     assert.deepEqual(DEFAULT_HOSTS, {});
     const none = path.join(tmpRoot, "missing.json");
-    assert.deepEqual(loadHostMap({ env: {}, configPath: none }), {});
-    assert.deepEqual(loadHostMap({ env: { VIBESQUAD_HOME: path.join(tmpRoot, "empty-home") } }), {});
+    assert.deepEqual(loadHostMap({ env: {}, configPath: none }), Object.create(null));
+    assert.deepEqual(loadHostMap({ env: { VIBESQUAD_HOME: path.join(tmpRoot, "empty-home") } }), Object.create(null));
     assert.throws(() => resolveHost("winbox", { env: {}, configPath: none }), /unknown remote host "winbox" \(configured: \(none\)\)/);
   });
 
@@ -176,6 +176,19 @@ describe("host map", () => {
     writeFileSync(badCfg, JSON.stringify({ winbox: "-oProxyCommand=evil" }));
     assert.throws(() => loadHostMap({ env: {}, configPath: badCfg }), /invalid sshHost/);
     assert.throws(() => loadHostMap({ env: { VS_REMOTE_HOSTS: "winbox=-oBad=1" }, configPath: HOSTS_CFG }), /invalid sshHost/);
+  });
+
+  test("idea-2453: host map uses null prototype so Object.prototype keys never resolve as hosts", () => {
+    const none = path.join(tmpRoot, "missing-proto.json");
+    const m = loadHostMap({ env: {}, configPath: none });
+    assert.equal(Object.getPrototypeOf(m), null);
+    for (const k of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+      assert.equal(m[k], undefined, `loadHostMap()[${k}] must be undefined`);
+    }
+    for (const k of ["constructor", "toString", "valueOf", "hasOwnProperty"]) {
+      assert.throws(() => resolveHost(k, { env: {}, configPath: none }), /unknown remote host/);
+    }
+    assert.throws(() => resolveHost("__proto__", { env: {}, configPath: none }), /invalid remote host/);
   });
 });
 

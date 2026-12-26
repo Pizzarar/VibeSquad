@@ -85,11 +85,12 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
 };
 
 export const isAutoArchivedWorker = (agent) =>
-  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
+  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1" && !String(agent.labels?.respawnedAs ?? "").trim());
 
 /** Workers, retired roles (e.g. former-lead), and auto-archived leads/Buddies carry vs.auto-archived=1 and revive on send. */
 export const isAutoArchivedAgent = (agent) => {
   if (!agent?.archivedAt || agent.labels?.["vs.auto-archived"] !== "1") return false;
+  if (String(agent.labels?.respawnedAs ?? "").trim()) return false;
   const role = String(agent.labels?.role ?? "").trim().toLowerCase();
   return role === "worker" || role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
 };
@@ -1837,10 +1838,26 @@ export class RunnerBackend {
     };
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
+      const supersededBy = String(a?.labels?.respawnedAs ?? "").trim();
+      if (supersededBy) {
+        const err = new Error(`cannot revive ${id}: superseded by ${supersededBy}; message ${supersededBy} instead`);
+        err.code = "WORKER_SUPERSEDED";
+        err.successorId = supersededBy;
+        throw err;
+      }
       if (!isAutoArchivedAgent(a)) return false;
       const holderRole = holderRoleOf(a);
       if (holderRole) {
         return await reviveHolderGuard(a, holderRole);
+      }
+      // Guard against a crash/race where a successor already exists (respawnOf === id) before respawnedAs was stamped.
+      const all = await this.listAgents({ filter: { includeArchived: true } }).catch(() => []);
+      const prior = all.find((x) => x?.labels?.respawnOf === id);
+      if (prior?.id) {
+        const err = new Error(`cannot revive ${id}: superseded by ${prior.id}; message ${prior.id} instead`);
+        err.code = "WORKER_SUPERSEDED";
+        err.successorId = prior.id;
+        throw err;
       }
       await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});

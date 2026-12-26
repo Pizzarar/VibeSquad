@@ -1,7 +1,7 @@
 import { useCockpitAttention } from "./ShellV2DirectionQueue";
 import { CardResumeControl, useSchedulerStatus } from "./BoringShellV2";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
-import { filterAwakeViews } from "./boringFolders";
+import { filterAwakeViews, folderSlug, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { BoringInbox, needsYouRows } from "./BoringInbox";
 import { isCountedAttention } from "./attentionItems";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
@@ -23,6 +23,7 @@ import { setPref, usePref } from "./prefs";
 import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
 import { resolveTabKind } from "./panes";
 import { isAndroidUserAgent } from "./remoteSession";
+import { usePhoneQuotaWarnings } from "./phoneQuotaStore";
 import {
   defaultSurface,
   effectiveSurface,
@@ -44,19 +45,33 @@ import type { Pin } from "./pins";
 import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
-import { armPhoneLayerReplace, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
+import { armPhoneLayerReplace, isPhoneBackPop, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
-import { orderViews } from "./projectOrder";
+import { canMove, orderViews } from "./projectOrder";
+import { knownFolderNames, projectOrder } from "./projectOrderActions";
+import {
+  decisionCountsByProject,
+  groupPhoneViews,
+  latestDecisionTsByProject,
+  PHONE_PROJECT_SORT_OPTIONS,
+  phoneProjectNeedsCount,
+  phoneSleepTargetFolder,
+  readPhoneProjectSort,
+  writePhoneProjectSort,
+  type PhoneProjectSort,
+} from "./phoneProjectSort";
 import { DeskControllerFlip } from "./DeskControllerFlip";
-import { UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamView } from "./teams";
+import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamDef, type TeamView } from "./teams";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
-import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab, type TryBadgeCount } from "./ShellV2PhoneTabs";
+import { PhoneTimeline } from "./ShellV2Timeline";
 import { fetchReturnDigest } from "./returnDigest";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
@@ -267,7 +282,7 @@ const PHONE_TAB_SESSION_KEY = "vs.phone.shellTab";
 function readSavedPhoneTab(): ShellV2PhoneTab | null {
   try {
     const value = sessionStorage.getItem(PHONE_TAB_SESSION_KEY);
-    return value === "Home" || value === "Chat" || value === "Try" || value === "Needs" ? value : null;
+    return value === "Home" || value === "Chat" || value === "Timeline" || value === "Try" || value === "Needs" ? value : null;
   } catch {
     return null;
   }
@@ -277,7 +292,7 @@ function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
   try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
 }
 
-function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | null; decide: boolean } {
+function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" | "Try" | null; decide: boolean } {
   if (!shellV2) return { utility: null, decide: false };
   if (typeof location !== "undefined") {
     const params = new URLSearchParams(location.search);
@@ -288,6 +303,7 @@ function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | nul
   const saved = readSavedPhoneTab();
   if (saved === "Needs") return { utility: null, decide: true };
   if (saved === "Chat") return { utility: null, decide: false };
+  if (saved === "Timeline") return { utility: "Timeline", decide: false };
   if (saved === "Try") return { utility: "Try", decide: false };
   return { utility: "Home", decide: false };
 }
@@ -305,7 +321,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [vibe] = usePref("app.vibe");
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Home" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const [utilityTab, setUtilityTab] = useState<"Home" | "Timeline" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
   const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
@@ -325,18 +341,31 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [shellV2]);
   useEffect(() => {
     const onOpenDecide = () => {
-      if (typeof history !== "undefined" && typeof location !== "undefined") {
-        const params = new URLSearchParams(location.search);
-        if (params.has("agent")) {
-          params.delete("team");
-          params.delete("agent");
-          params.set("view", "decisions");
-          const qs = params.toString();
-          history.pushState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      const go = () => {
+        if (typeof history !== "undefined" && typeof location !== "undefined") {
+          const params = new URLSearchParams(location.search);
+          if (params.has("agent")) {
+            params.delete("team");
+            params.delete("agent");
+            params.set("view", "decisions");
+            const qs = params.toString();
+            const base = withoutPhoneLayers(history.state);
+            history.pushState(base, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+          }
         }
+        setAttentionAgentId(undefined);
+        pick("decide");
+      };
+      // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
+      if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
+        window.addEventListener("popstate", () => {
+          if (history.state?.__vsPvPartSheet) return;
+          go();
+        }, { once: true });
+        history.back();
+        return;
       }
-      setAttentionAgentId(undefined);
-      pick("decide");
+      go();
     };
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
@@ -389,6 +418,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
+  const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   usePhoneBackLayer(menu, () => {
     setMenu(false);
@@ -410,19 +440,143 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const cockpitRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLElement>(null);
   // idea-2801: the squad menu and ⋯ drawer anchor to the real bottom edge of the bar, whatever its height (safe-area, wrapped bug pill).
+  // Also measure the bottom tab bar height so the scrollable project menu never covers it.
   useLayoutEffect(() => {
     const bar = barRef.current;
     const root = cockpitRef.current;
     if (!bar || !root) return;
-    const sync = () => root.style.setProperty("--phone-bar-bottom", `${bar.offsetTop + bar.offsetHeight}px`);
+    const tabs = root.querySelector<HTMLElement>(".shell-v2-phone-tabs, .phone-tabs");
+    const sync = () => {
+      root.style.setProperty("--phone-bar-bottom", `${bar.offsetTop + bar.offsetHeight}px`);
+      const tabsEl = root.querySelector<HTMLElement>(".shell-v2-phone-tabs, .phone-tabs");
+      if (tabsEl) root.style.setProperty("--phone-tabs-height", `${tabsEl.offsetHeight}px`);
+    };
     sync();
     if (typeof ResizeObserver !== "function") return;
     const ro = new ResizeObserver(sync);
     ro.observe(bar, { box: "border-box" }); // sync() reads offsetHeight (border box)
+    if (tabs) ro.observe(tabs, { box: "border-box" });
     return () => ro.disconnect();
-  }, []);
+  }, [shellV2]);
   const [squadMenu, setSquadMenu] = useState(false);
-  usePhoneBackLayer(squadMenu, () => setSquadMenu(false));
+  const [projectSort, setProjectSort] = useState<PhoneProjectSort>(readPhoneProjectSort);
+  const [openSquadFolders, setOpenSquadFolders] = useState<Record<string, boolean>>({});
+  const [moveTarget, setMoveTarget] = useState<string | null>(null);
+  const [folderPending, setFolderPending] = useState(false);
+  const [folderError, setFolderError] = useState("");
+  const [folderStatus, setFolderStatus] = useState("");
+  const folderSaving = useRef(false);
+  const deviceRole = useDeviceRole();
+  const localReadOnly = useLocalReadOnly();
+  const canEditFolders = deviceRole === "owner" && !localReadOnly;
+  const moveTargetTeam = moveTarget ? (views.find((v) => v.team.id === moveTarget)?.team ?? null) : null;
+  usePhoneBackLayer(squadMenu, () => {
+    if (folderSaving.current) return false;
+    setSquadMenu(false);
+  });
+  usePhoneBackLayer(squadMenu && moveTargetTeam !== null, () => {
+    if (folderSaving.current) return false;
+    setMoveTarget(null);
+    setFolderError("");
+  });
+  useEffect(() => {
+    if (!squadMenu) {
+      setMoveTarget(null);
+      setFolderError("");
+      setFolderStatus("");
+    }
+  }, [squadMenu]);
+  const saveFolderOp = async (op: FolderOp, after?: () => void): Promise<boolean> => {
+    if (!canEditFolders || folderSaving.current) return false;
+    folderSaving.current = true;
+    setFolderPending(true);
+    setFolderError("");
+    setFolderStatus("");
+    try {
+      // Same save path and revision guard as ShellV2ProjectRail.tsx.
+      const { revision } = snapshotTeams();
+      if (revision === "unknown") {
+        await refreshTeams();
+        setFolderError("Project settings were refreshed. Try again.");
+        return false;
+      }
+      const result = await patchTeamsFolder(op, revision);
+      if (!result.ok) {
+        await refreshTeams();
+        setFolderError(result.error || "Could not update project folders.");
+        return false;
+      }
+      after?.();
+      return true;
+    } finally {
+      folderSaving.current = false;
+      setFolderPending(false);
+    }
+  };
+  const moveProjectToFolder = async (team: TeamDef, folder: string | null): Promise<boolean> => {
+    if (folderSaving.current) return false;
+    if ((team.folder ?? null) === folder) {
+      setMoveTarget(null);
+      setFolderError("");
+      return false;
+    }
+    const ok = await saveFolderOp(
+      { op: "setTeamFolder", teamId: team.id, folder },
+      () => setLastFolder(team.id, team.folder ?? null),
+    );
+    if (ok) setMoveTarget(null);
+    return ok;
+  };
+  const sleepProject = async (team: TeamDef) => {
+    if (!canEditFolders || folderSaving.current) return;
+    let target = phoneSleepTargetFolder(folders);
+    if (!target) {
+      folderSaving.current = true;
+      setFolderPending(true);
+      setFolderError("");
+      setFolderStatus("");
+      try {
+        const { revision } = snapshotTeams();
+        if (revision === "unknown") {
+          await refreshTeams();
+          setFolderError("Project settings were refreshed. Try again.");
+          return;
+        }
+        target = SLEEP_FOLDER_NAME;
+        for (let n = 2; folders.some((f) => f.name === target); n++) target = `${SLEEP_FOLDER_NAME} ${n}`;
+        const created = await patchTeamsFolder({ op: "createFolder", name: target, asleep: true }, revision);
+        if (!created.ok) {
+          await refreshTeams();
+          setFolderError(created.error || "Could not update project folders.");
+          return;
+        }
+        const moveRes = await patchTeamsFolder(
+          { op: "setTeamFolder", teamId: team.id, folder: target },
+          snapshotTeams().revision,
+        );
+        if (!moveRes.ok) {
+          await refreshTeams();
+          setFolderError(moveRes.error || "Could not update project folders.");
+          return;
+        }
+        setLastFolder(team.id, team.folder ?? null);
+        setFolderStatus(`${team.name} moved to ${target}`);
+        return;
+      } finally {
+        folderSaving.current = false;
+        setFolderPending(false);
+      }
+    }
+    const ok = await moveProjectToFolder(team, target);
+    if (ok) setFolderStatus(`${team.name} moved to ${target}`);
+  };
+  const wakeProject = async (team: TeamDef) => {
+    await moveProjectToFolder(team, null);
+  };
+  const chooseProjectSort = (next: PhoneProjectSort) => {
+    setProjectSort(next);
+    writePhoneProjectSort(next);
+  };
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
   const [stagedDefault, setStagedDefault] = useState<string | null>(null);
@@ -491,7 +645,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Keep phone worker chat in sync with browser Back/Forward.
   useEffect(() => {
     if (!shellV2) return;
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      if (isPhoneBackPop(e)) return;
       const params = new URLSearchParams(location.search);
       const nextAgent = params.get("agent")?.trim() || null;
       const nextTeam = params.get("team")?.trim() || null;
@@ -649,24 +804,37 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [workerMatch, view?.team.id, onSquad]);
 
   const openWorker = (agentId: string, teamId: string, fromDecide = false) => {
-    setUtilityTab(null);
-    setMenu(false);
-    setSquadMenu(false);
-    setFinishedWorkerNote(null);
-    setWorkerFromDecide(fromDecide);
-    setWorkerAgentId(agentId);
-    setWorkerTeamParam(teamId);
-    setBoringShownAgent(agentId);
-    if (typeof history !== "undefined" && typeof location !== "undefined") {
-      const params = new URLSearchParams(location.search);
-      params.set("team", teamId);
-      params.set("agent", agentId);
-      params.delete("view");
-      const next = `${location.pathname}?${params.toString()}${location.hash}`;
-      history.pushState({ phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+    const go = () => {
+      setUtilityTab(null);
+      setMenu(false);
+      setSquadMenu(false);
+      setFinishedWorkerNote(null);
+      setWorkerFromDecide(fromDecide);
+      setWorkerAgentId(agentId);
+      setWorkerTeamParam(teamId);
+      setBoringShownAgent(agentId);
+      if (typeof history !== "undefined" && typeof location !== "undefined") {
+        const params = new URLSearchParams(location.search);
+        params.set("team", teamId);
+        params.set("agent", agentId);
+        params.delete("view");
+        const next = `${location.pathname}?${params.toString()}${location.hash}`;
+        const base = withoutPhoneLayers(history.state) ?? {};
+        history.pushState({ ...base, phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+      }
+      if (view?.team.id !== teamId) onSquad(teamId);
+      setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+    };
+    // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
+    if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
+      window.addEventListener("popstate", () => {
+        if (history.state?.__vsPvPartSheet) return;
+        go();
+      }, { once: true });
+      history.back();
+      return;
     }
-    if (view?.team.id !== teamId) onSquad(teamId);
-    setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+    go();
   };
 
   const closingWorker = useRef(false);
@@ -735,7 +903,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
-  const [tryCount, setTryCount] = useState<number | null>(null);
+  const [tryCount, setTryCount] = useState<TryBadgeCount>(null);
   useEffect(() => {
     if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
     const controller = new AbortController();
@@ -825,6 +993,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [doneLogRev, setDoneLogRev] = useState(0);
   const awakeViews = useMemo(() => filterAwakeViews(views, folders), [views, folders]);
   const allOpenDecisions = useOpenDecisions();
+  const orderedTeams = useMemo(() => views.map((v) => v.team), [views]);
+  const knownFolders = useMemo(() => knownFolderNames(folders), [folders]);
+  const decisionLatestTs = useMemo(() => latestDecisionTsByProject(allOpenDecisions), [allOpenDecisions]);
+  const decisionCounts = useMemo(() => decisionCountsByProject(allOpenDecisions), [allOpenDecisions]);
+  const groupedSquadViews = useMemo(
+    () => groupPhoneViews(views, folders, projectSort, attention.counts, decisionLatestTs, decisionCounts),
+    [views, folders, projectSort, attention.counts, decisionLatestTs, decisionCounts],
+  );
   const phoneAllAttentionRows = useMemo(
     () => (needsTabActive ? needsYouRows(views, attention.now) : []),
     [needsTabActive, views, attention.now],
@@ -994,6 +1170,57 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     );
   }
 
+  const isChatVisible = shellV2 ? activeTab === "Chat" : shown !== "decide";
+  // Keep in-app toasts strictly above the active Chat composer on phones; other tabs fall back to clearing the tab bar.
+  useLayoutEffect(() => {
+    const root = cockpitRef.current;
+    const docEl = document.documentElement;
+    const clear = () => docEl.style.removeProperty("--phone-toast-bottom");
+    if (!root || !isChatVisible) {
+      clear();
+      return;
+    }
+    let observedComposer: HTMLElement | null = null;
+    const phoneBody = root.querySelector<HTMLElement>(".phone-body");
+    const sync = () => {
+      const composer = root.querySelector<HTMLElement>(
+        shellV2 ? ".shell-v2-phone-chat-content .composer" : ".phone-body > .drawer > .composer, .composer",
+      );
+      if (composer !== observedComposer) {
+        if (observedComposer && ro) ro.unobserve(observedComposer);
+        observedComposer = composer;
+        if (composer && ro) ro.observe(composer, { box: "border-box" });
+      }
+      if (!composer) {
+        clear();
+        return;
+      }
+      const rect = composer.getBoundingClientRect();
+      if (rect.height <= 0 || rect.width <= 0) {
+        clear();
+        return;
+      }
+      const appRoot = document.getElementById("root");
+      const bottomEdge = appRoot?.dataset.vvOpen === "true" ? appRoot.getBoundingClientRect().bottom : window.innerHeight;
+      const bottom = Math.max(64, Math.ceil(bottomEdge - rect.top + 8));
+      docEl.style.setProperty("--phone-toast-bottom", `${bottom}px`);
+    };
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : null;
+    if (ro && phoneBody) ro.observe(phoneBody, { box: "border-box" });
+    sync();
+    window.addEventListener("resize", sync);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", sync);
+    vv?.addEventListener("scroll", sync);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", sync);
+      vv?.removeEventListener("resize", sync);
+      vv?.removeEventListener("scroll", sync);
+      clear();
+    };
+  }, [shellV2, isChatVisible, bodyAgentId]);
+
   const tab = (s: PhoneSurface, label: string, badge?: number) => (
     <button
       key={s}
@@ -1034,48 +1261,257 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           setSquadMenu(false);
           onSettings();
         }}>Settings</button>}
-        <button ref={moreBtnRef} type="button" className={`phone-more${menu ? " is-open" : ""}`} data-testid="phone-more" aria-label="More" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
+        <button
+          ref={moreBtnRef}
+          type="button"
+          className={`phone-more${menu ? " is-open" : ""}${quotaWarningCount > 0 ? " has-quota-warn" : ""}`}
+          data-testid="phone-more"
+          aria-label={quotaWarningCount > 0 ? `More (${quotaWarningCount} usage warning${quotaWarningCount === 1 ? "" : "s"})` : "More"}
+          aria-expanded={menu}
+          onClick={() => setMenu((v) => !v)}
+        >
           ⋯
+          {quotaWarningCount > 0 && (
+            <span className="phone-more-warn-badge" data-testid="phone-more-warn-badge" aria-hidden="true">
+              ⚠{quotaWarningCount}
+            </span>
+          )}
         </button>
       </header>
-      {squadMenu && (
-        <div className="phone-squad-menu" role="listbox" data-testid="phone-squad-menu">
-          {orderViews(views).map((v) => ( // Main first, then teams.json order (PLAN_PROJECT_ORDER); no reorder UI on the phone
-            <button
-              key={v.team.id}
-              type="button"
-              role="option"
-              aria-selected={v.team.id === view?.team.id}
-              className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
-              onClick={() => {
-                const switching = v.team.id !== view?.team.id;
-                if (!switching) {
-                  setSquadMenu(false);
-                  return;
-                }
-                navigateFromPhoneLayers((replace) => {
-                  setFinishedWorkerNote(null);
-                  if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
-                  if (replace) {
-                    const nextState = withoutPhoneLayers(history.state);
-                    if (nextState && workerAgentId) {
-                      delete nextState.phoneWorkerPushed;
-                      delete nextState.phoneWorkerFromDecide;
+      {squadMenu && (() => {
+        const asleepFolderNames = new Set(folders.filter((f) => f.asleep).map((f) => f.name));
+        const renderSquadRow = (v: TeamView, isAsleep = false) => {
+          const badgeCount = phoneProjectNeedsCount(v, attention.counts, isAsleep ? decisionCounts : undefined);
+          const moveUpDisabled = !canMove(orderedTeams, v.team.id, "up", knownFolders);
+          const moveDownDisabled = !canMove(orderedTeams, v.team.id, "down", knownFolders);
+          return (
+            <div key={v.team.id} className="phone-squad-item" data-team-id={v.team.id}>
+              <div className="phone-squad-row" data-team-id={v.team.id} data-testid={`phone-squad-row-${v.team.id}`}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={v.team.id === view?.team.id}
+                  className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
+                  onClick={() => {
+                    const switching = v.team.id !== view?.team.id;
+                    if (!switching) {
+                      setSquadMenu(false);
+                      return;
                     }
-                    history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
-                    armPhoneLayerReplace();
-                  }
-                  onSquad(v.team.id);
-                  setSquadMenu(false);
-                });
-              }}
-            >
-              {v.team.name}
-              {v.needsYou > 0 && <span className="phone-badge">{v.needsYou}</span>}
-            </button>
-          ))}
-        </div>
-      )}
+                    navigateFromPhoneLayers((replace) => {
+                      setFinishedWorkerNote(null);
+                      if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                      if (replace) {
+                        const nextState = withoutPhoneLayers(history.state);
+                        if (nextState && workerAgentId) {
+                          delete nextState.phoneWorkerPushed;
+                          delete nextState.phoneWorkerFromDecide;
+                        }
+                        history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
+                        armPhoneLayerReplace();
+                      }
+                      onSquad(v.team.id);
+                      setSquadMenu(false);
+                    });
+                  }}
+                >
+                  <span className="phone-squad-opt-name">{v.team.name}</span>
+                  {badgeCount > 0 && <span className="phone-badge">{badgeCount}</span>}
+                </button>
+                {projectSort === "order" && (
+                  <>
+                    <button
+                      type="button"
+                      className="phone-squad-move"
+                      data-testid={`phone-squad-move-up-${v.team.id}`}
+                      aria-label={`Move ${v.team.name} up`}
+                      title="Move up"
+                      disabled={moveUpDisabled}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void projectOrder.move(v.team.id, "up", knownFolders);
+                      }}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="phone-squad-move"
+                      data-testid={`phone-squad-move-down-${v.team.id}`}
+                      aria-label={`Move ${v.team.name} down`}
+                      title="Move down"
+                      disabled={moveDownDisabled}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void projectOrder.move(v.team.id, "down", knownFolders);
+                      }}
+                    >
+                      ↓
+                    </button>
+                  </>
+                )}
+              </div>
+              {canEditFolders && (
+                <div className="phone-squad-actions" role="group" aria-label={`Actions for ${v.team.name}`}>
+                  <button
+                    type="button"
+                    className="phone-squad-action-btn"
+                    data-testid={`phone-squad-move-folder-${v.team.id}`}
+                    aria-label={`Move ${v.team.name} to folder…`}
+                    title="Move to folder…"
+                    disabled={folderPending}
+                    onClick={() => {
+                      setFolderError("");
+                      setMoveTarget(v.team.id);
+                    }}
+                  >
+                    Move…
+                  </button>
+                  <button
+                    type="button"
+                    className="phone-squad-action-btn"
+                    data-testid={`phone-squad-sleep-toggle-${v.team.id}`}
+                    data-action={isAsleep ? "wake" : "sleep"}
+                    disabled={folderPending}
+                    onClick={() => void (isAsleep ? wakeProject(v.team) : sleepProject(v.team))}
+                  >
+                    {isAsleep ? "Wake" : "Sleep"}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        };
+        if (moveTargetTeam) {
+          const currentKnown = folders.some((f) => f.name === moveTargetTeam.folder) ? moveTargetTeam.folder : null;
+          return (
+            <div className="phone-squad-menu" data-testid="phone-squad-menu">
+              <div className="phone-squad-picker" data-testid="phone-squad-move-picker" role="region" aria-label={`Move ${moveTargetTeam.name} to folder`}>
+                <div className="phone-squad-picker-head">
+                  <button
+                    type="button"
+                    className="phone-squad-picker-back"
+                    data-testid="phone-squad-move-cancel"
+                    disabled={folderPending}
+                    onClick={() => {
+                      if (folderSaving.current) return;
+                      setMoveTarget(null);
+                      setFolderError("");
+                    }}
+                  >
+                    ← Back
+                  </button>
+                  <div className="phone-squad-picker-title">
+                    <span className="phone-squad-picker-label">Move to folder</span>
+                    <span className="phone-squad-picker-project">{moveTargetTeam.name}</span>
+                  </div>
+                </div>
+                {folderError && <p className="phone-squad-folder-error" role="alert" data-testid="phone-squad-folder-error">{folderError}</p>}
+                <div className="phone-squad-picker-list" role="listbox" aria-label="Destination folder" data-testid="phone-squad-move-options">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!currentKnown}
+                    className={`phone-squad-picker-opt ${!currentKnown ? "on" : ""}`}
+                    data-testid="phone-squad-move-dest-top-level"
+                    disabled={folderPending}
+                    onClick={() => void moveProjectToFolder(moveTargetTeam, null)}
+                  >
+                    <span className="phone-squad-picker-opt-name">Top level</span>
+                    {!currentKnown && <span className="phone-squad-picker-current">Current</span>}
+                  </button>
+                  {folders.map((folder) => {
+                    const slug = folderSlug(folder.name);
+                    const isCurrent = currentKnown === folder.name;
+                    return (
+                      <button
+                        key={folder.name}
+                        type="button"
+                        role="option"
+                        aria-selected={isCurrent}
+                        className={`phone-squad-picker-opt ${isCurrent ? "on" : ""}`}
+                        data-testid={`phone-squad-move-dest-${slug}`}
+                        data-folder-name={folder.name}
+                        data-asleep={folder.asleep || undefined}
+                        disabled={folderPending}
+                        onClick={() => void moveProjectToFolder(moveTargetTeam, folder.name)}
+                      >
+                        <span className="phone-squad-picker-opt-name">{folder.name}</span>
+                        <span className="phone-squad-picker-opt-meta">
+                          {folder.asleep && <span className="phone-squad-folder-tag" data-state="asleep">Asleep</span>}
+                          {isCurrent && <span className="phone-squad-picker-current">Current</span>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div className="phone-squad-menu" data-testid="phone-squad-menu">
+            <div className="phone-squad-sort" role="group" aria-label="Sort projects" data-testid="phone-squad-sort">
+              {PHONE_PROJECT_SORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className="phone-squad-sort-btn"
+                  data-testid={`phone-squad-sort-${opt.value}`}
+                  aria-pressed={projectSort === opt.value}
+                  onClick={() => chooseProjectSort(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {folderError && <p className="phone-squad-folder-error" role="alert" data-testid="phone-squad-folder-error">{folderError}</p>}
+            {folderStatus && <p className="phone-squad-folder-status" role="status" data-testid="phone-squad-folder-status">{folderStatus}</p>}
+            <div className="phone-squad-list" role="listbox" aria-label="Projects" data-testid="phone-squad-list">
+              {groupedSquadViews.activeViews.length > 0 && (
+                <div className="phone-squad-active-group" data-testid="phone-squad-group-active">
+                  {groupedSquadViews.activeViews.map((v) => renderSquadRow(v, !!v.team.folder && asleepFolderNames.has(v.team.folder)))}
+                </div>
+              )}
+              {groupedSquadViews.folderGroups.map((group) => {
+                const slug = folderSlug(group.folder.name);
+                const isOpen = openSquadFolders[group.folder.name] ?? !group.folder.asleep;
+                return (
+                  <section
+                    key={group.folder.name}
+                    className="phone-squad-folder"
+                    data-asleep={group.folder.asleep || undefined}
+                    data-folder-name={group.folder.name}
+                    data-testid={`phone-squad-folder-${slug}`}
+                    aria-label={group.folder.name}
+                  >
+                    <button
+                      type="button"
+                      className="phone-squad-folder-toggle"
+                      data-testid={`phone-squad-folder-toggle-${slug}`}
+                      aria-expanded={isOpen}
+                      onClick={() => setOpenSquadFolders((cur) => ({ ...cur, [group.folder.name]: !isOpen }))}
+                    >
+                      <span className="phone-squad-folder-caret" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
+                      <span className="phone-squad-folder-name">{group.folder.name}</span>
+                      <span className="phone-squad-folder-count" data-testid={`phone-squad-folder-count-${slug}`}>{group.count}</span>
+                      {group.folder.asleep && <span className="phone-squad-folder-tag" data-state="asleep">Asleep</span>}
+                      {group.needsYou > 0 && <span className="phone-badge" data-testid={`phone-squad-folder-needs-${slug}`}>{group.needsYou}</span>}
+                    </button>
+                    {isOpen && (
+                      <div className="phone-squad-folder-items" data-testid={`phone-squad-folder-items-${slug}`}>
+                        {group.views.length > 0 ? group.views.map((v) => renderSquadRow(v, group.folder.asleep)) : (
+                          <p className="phone-squad-folder-empty">No projects</p>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
       {menu && (
         <div
           className="phone-drawer-backdrop"
@@ -1124,7 +1560,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="phone" />}
           <button
             type="button"
-            className="btn ghost phone-usage-btn"
+            className={`btn ghost phone-usage-btn${quotaWarningCount > 0 ? " has-quota-warn" : ""}`}
             data-testid="phone-usage-btn"
             onClick={() => {
               navigateFromPhoneLayers((replace) => {
@@ -1133,7 +1569,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               });
             }}
           >
-            Usage · quota &amp; stats
+            <span>Usage · quota &amp; stats</span>
+            {quotaWarningCount > 0 && (
+              <span className="phone-usage-warn-badge" data-testid="phone-usage-warn-badge">
+                ⚠ {quotaWarningCount}
+              </span>
+            )}
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
           {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
@@ -1353,6 +1794,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
+          {shellV2 && activeTab === "Timeline" && (
+            <div className="shell-v2-phone-timeline-content" data-testid="phone-timeline-panel">
+              <PhoneTimeline
+                project={view?.team.id}
+                projectName={view?.team.name || view?.team.id || ""}
+                onAskOverlord={() => pick("overlord")}
+              />
+            </div>
+          )}
           {shellV2 && activeTab === "Try" && (
             <ShellV2PhoneTry
               key={view?.team.id}

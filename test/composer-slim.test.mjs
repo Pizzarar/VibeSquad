@@ -26,7 +26,7 @@ test("composer-slim: attach, secret and park-inbox live in the menu, not the row
   assert.match(menu, /\.\.\.\(compactOverlordChat \? \[\] : \[\{ key: "attach"/);
   assert.match(comp, /\{compactOverlordChat && \(\s*<button type="button"[^\n]*data-testid="boring-composer-attach-btn"[^\n]*aria-label="Attach file or image"/);
   assert.match(menu, /isBs/);
-  assert.match(comp, /<button className=\{compactOverlordChat \? "btn shell-v2-chat-send" : "btn"\} disabled=\{busy/);
+  assert.match(comp, /<button\s+className=\{compactOverlordChat \? "btn shell-v2-chat-send" : "btn"\}\s+disabled=\{busy/);
 });
 
 test("composer-slim: menu is a keyboard-reachable portaled popover", () => {

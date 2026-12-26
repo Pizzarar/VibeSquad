@@ -268,19 +268,29 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   }, [setHiddenByDecide]);
   // In the new look, every station goes into the URL via the existing pane route so reload, Back/Forward and pasted addresses work.
   const timelineInUrl = isMock && cockpit;
+  const [overviewStation, setOverviewStation] = useState(false);
+  const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
+  if (!overview && overviewStation) setOverviewStation(false);
+  if (overviewRequest !== seenOverviewRequest) {
+    setSeenOverviewRequest(overviewRequest);
+    if (overviewStation) setOverviewStation(false);
+  }
+  const hiddenByOverview = !!overview && !overviewStation;
+  const activeRouteStation = !selection || selection.routeId !== routeId ? (route?.stationId ?? route?.kind ?? null) : null;
   const showStation = useCallback((stationId: string) => {
     const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
     openProject?.();
+    const sameOverviewRoute = hiddenByOverview && !openProject && activeRouteStation === stationId;
     if (isMock || (openProject && stationId === "timeline")) {
       commitSelection(undefined);
-      openAgent(`station:${stationId}`);
+      if (!sameOverviewRoute) openAgent(`station:${stationId}`);
       if (isMock && (project || openProject)) onStationOpen?.(stationId);
     } else {
       commitSelection({ id: stationId, routeId });
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [isMock, project, onNeedsProject, onStationOpen, routeId, commitSelection, setHiddenByDecide]);
+  }, [isMock, project, onNeedsProject, onStationOpen, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
@@ -331,14 +341,6 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stations = getStations();
   const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
   const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
-  const [overviewStation, setOverviewStation] = useState(false);
-  const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
-  if (!overview && overviewStation) setOverviewStation(false);
-  if (overviewRequest !== seenOverviewRequest) {
-    setSeenOverviewRequest(overviewRequest);
-    if (overviewStation) setOverviewStation(false);
-  }
-  const hiddenByOverview = !!overview && !overviewStation;
   const panelHidden = open && (hiddenByOverview || (!cockpit && hiddenByDecide));
 
   // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.

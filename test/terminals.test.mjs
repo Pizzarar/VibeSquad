@@ -552,3 +552,44 @@ test("api: /stream?since= resumes without duplicates and sends event: gap for a 
     assert.ok(gapped.indexOf("event: gap") < gapped.indexOf("got:two"), "the gap comes before the replay");
   });
 });
+
+test("api: malformed since (abc, -1, 1e400, empty) on /stream and /poll replays retained scrollback without spurious gap", async () => {
+  await withApi(async ({ base, post, root, terminals }) => {
+    const { terminal } = await (await post("/terminals", { cwd: root, name: "t" })).json();
+    assert.equal((await post(`/terminals/${terminal.id}/input`, { data: "hello\r" })).status, 200);
+    assert.ok(await until(() => terminals.output(terminal.id).includes("got:hello")));
+    // Simulate trimmed scrollback (base > 0) so since=0 would falsely trigger a gap/dropped response.
+    const inner = terminals.get(terminal.id);
+    inner.buf = inner.buf.slice(4);
+    const expected = inner.buf;
+    const expectedNext = inner.total;
+
+    const readOnce = async (url) => {
+      const res = await fetch(url);
+      assert.equal(res.status, 200);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let text = "";
+      while (!text.includes("got:hello")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+      }
+      await reader.cancel().catch(() => {});
+      return text;
+    };
+
+    for (const bad of ["abc", "-1", "1e400", ""]) {
+      const sse = await readOnce(`${base}/terminals/${terminal.id}/stream?since=${encodeURIComponent(bad)}`);
+      assert.ok(!/^event: gap/m.test(sse), `/stream?since=${JSON.stringify(bad)} must not emit gap: ${sse}`);
+      assert.ok(sse.includes("got:hello"), `/stream?since=${JSON.stringify(bad)} replays retained output`);
+
+      const pollRes = await fetch(`${base}/terminals/${terminal.id}/poll?since=${encodeURIComponent(bad)}`);
+      assert.equal(pollRes.status, 200);
+      const polled = await pollRes.json();
+      assert.equal(polled.dropped, false, `/poll?since=${JSON.stringify(bad)} must not report dropped`);
+      assert.equal(polled.text, expected, `/poll?since=${JSON.stringify(bad)} replays retained output`);
+      assert.equal(polled.next, expectedNext);
+    }
+  });
+});

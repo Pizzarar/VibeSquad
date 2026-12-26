@@ -48,7 +48,7 @@ function makeLayout(name) {
 }
 
 test('parseDepsArgv handles subcommands, directory flags, global, dry-run, and bare yarn', () => {
-  assert.deepEqual(parseDepsArgv('npm', ['ci']), { sub: 'ci', dir: null, global: false, dryRun: false, fix: false, helpOrVersion: false });
+  assert.deepEqual(parseDepsArgv('npm', ['ci']), { sub: 'ci', dir: null, global: false, dryRun: false, packageLockOnly: false, fix: false, helpOrVersion: false });
   assert.equal(parseDepsArgv('npm', ['--prefix', 'wt', 'ci']).dir, 'wt');
   assert.equal(parseDepsArgv('npm', ['ci', '--prefix=wt']).dir, 'wt');
   assert.equal(parseDepsArgv('npm', ['-C', 'wt', 'install']).dir, 'wt');
@@ -381,4 +381,66 @@ test('L1: npm honours npm_config_global and npm_config_location, while npm_confi
   // pnpm and yarn ignore npm_config_global.
   assert.ok(depsArgvRefusal('pnpm', ['install'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
   assert.ok(depsArgvRefusal('yarn', ['install'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
+});
+
+test('idea-3762: --package-lock-only, npm -- ci, abbreviations, rebuild/link, --prefix no walk-up, npm_config_global=1', { skip: !posix }, () => {
+  const f = makeLayout('unit-3762');
+  // L5: --package-lock-only does not mutate node_modules (unless overridden with --no-package-lock-only, or npm ci).
+  for (const args of [
+    ['install', '--package-lock-only'],
+    ['i', '--package-lock-only'],
+    ['install', '--package-lock-only=true'],
+    ['update', '--package-lock-only'],
+    ['audit', '--fix', '--package-lock-only'],
+  ]) {
+    assert.equal(depsArgvRefusal('npm', args, { cwd: f.linked, env: {} }), null, `should allow: npm ${args.join(' ')}`);
+  }
+  assert.equal(depsArgvRefusal('npm', ['install'], { cwd: f.linked, env: { npm_config_package_lock_only: 'true' } }), null);
+  assert.equal(depsArgvRefusal('npm', ['install'], { cwd: f.linked, env: { npm_config_package_lock_only: '1' } }), null);
+  assert.ok(depsArgvRefusal('npm', ['install', '--no-package-lock-only'], { cwd: f.linked, env: { npm_config_package_lock_only: 'true' } }));
+  assert.ok(depsArgvRefusal('npm', ['ci', '--package-lock-only'], { cwd: f.linked, env: {} }));
+
+  // L1: `npm -- ci` and `npm -- install` must still be refused; `npm run test -- ci` stays allowed.
+  assert.ok(depsArgvRefusal('npm', ['--', 'ci'], { cwd: f.linked, env: {} }), 'npm -- ci');
+  assert.ok(depsArgvRefusal('npm', ['--', 'install'], { cwd: f.linked, env: {} }), 'npm -- install');
+  assert.equal(depsArgvRefusal('npm', ['run', 'test', '--', 'ci'], { cwd: f.linked, env: {} }), null, 'npm run test -- ci');
+
+  // L2 + rebuild/link: npm abbreviations and rebuild/link mutating commands are refused.
+  for (const [cmd, args] of [
+    ['npm', ['upd']],
+    ['npm', ['upda']],
+    ['npm', ['pru']],
+    ['npm', ['prun']],
+    ['npm', ['ded']],
+    ['npm', ['dedu']],
+    ['npm', ['uni', 'foo']],
+    ['npm', ['unin', 'foo']],
+    ['npm', ['rebuild']],
+    ['npm', ['rb']],
+    ['npm', ['reb']],
+    ['npm', ['link']],
+    ['npm', ['ln']],
+    ['npm', ['lin']],
+    ['pnpm', ['rebuild']],
+    ['pnpm', ['link']],
+    ['yarn', ['link']],
+  ]) {
+    assert.ok(depsArgvRefusal(cmd, args, { cwd: f.linked, env: {} }), `should refuse: ${cmd} ${args.join(' ')}`);
+  }
+  // Nearby read-only commands stay allowed.
+  for (const [cmd, args] of [['npm', ['prefix']], ['npm', ['profile', 'get']], ['npm', ['list']], ['npm', ['ls']], ['npm', ['repo']]]) {
+    assert.equal(depsArgvRefusal(cmd, args, { cwd: f.linked, env: {} }), null, `should allow: ${cmd} ${args.join(' ')}`);
+  }
+
+  // L3: `npm --prefix newdir i` does no walk-up from newdir to the linked worktree root.
+  const newdir = path.join(f.linked, 'newdir');
+  mkdirSync(newdir, { recursive: true });
+  assert.equal(depsArgvRefusal('npm', ['--prefix', 'newdir', 'i'], { cwd: f.linked, env: {} }), null, 'npm --prefix newdir i');
+  assert.equal(depsArgvRefusal('npm', ['--prefix', 'missing-dir', 'i'], { cwd: f.linked, env: {} }), null, 'npm --prefix missing-dir i');
+  assert.ok(depsArgvRefusal('npm', ['--prefix', f.linked, 'i'], { cwd: f.base, env: {} }), 'npm --prefix <linked> i still refused');
+
+  // L4: npm_config_global=1 is treated as global (not local).
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { npm_config_global: '1' } }), null);
+  assert.equal(depsArgvRefusal('npm', ['install', 'pkg'], { cwd: f.linked, env: { NPM_CONFIG_GLOBAL: '1' } }), null);
+  assert.ok(depsArgvRefusal('npm', ['--no-global', 'ci'], { cwd: f.linked, env: { npm_config_global: '1' } }));
 });

@@ -529,7 +529,7 @@ test("4180 guard rejects port 4180 and missing VIBESQUAD_PORT before any request
     /TEST_GUARD_BLOCKED_4180/,
   );
   await assert.rejects(
-    commandScheduler(flags, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }),
+    commandScheduler({ _: ["hold", "site"] }, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }),
     /owner verb/,
   );
 });

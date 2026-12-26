@@ -172,7 +172,7 @@ test(".claude/rules accepts nested subfolders like .cursor/rules", () => {
 test("composer: pills-only send enabled, chat scoped by team, stale results guarded", () => {
   const c = src("Composer.tsx");
   assert.match(c, /const draftEmpty = !draft\.trim\(\) && !imgs\.images\.length && !atts\.items\.length && !ctx\.items\.length;/);
-  assert.match(c, /<button className=\{compactOverlordChat[^\n]+disabled=\{busy \|\| draftEmpty \|\| sendOff\} onClick=\{send\}/);
+  assert.match(c, /<button\s+className=\{compactOverlordChat[^>]*\bdisabled=\{busy \|\| draftEmpty \|\| sendOff\}[^>]*\bonClick=\{send\}/);
   assert.match(c, /className="btn warn composer-interrupt-btn"\s+disabled=\{busy \|\| draftEmpty \|\| \(compactOverlordChat && sendOff\)\}/);
   for (const control of ["sendDisabled", "interruptDisabled"]) {
     assert.ok(c.includes(control + "={busy || [draft.trim(), imgs.images.length, atts.items.length, ctx.items.length].every((v) => !v)}"), control);

@@ -14,9 +14,10 @@ import { canDismissPinnedAnswer, chatAskDismissKey, scopedChatAskId } from "./de
 import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
+import { getPending } from "./pendingSend";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
-import { DEMO } from "./demoFlag";
+import { DEMO, isDemoFailSend } from "./demoFlag";
 import { getDraft, setDraft as setDraftByKey, useDraft } from "./drafts";
 import { isRemote } from "./remoteSession";
 import { createSendLock, guardedSend, restoredDraft } from "./sendGuard";
@@ -735,7 +736,14 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
 
     const switching = stagedSwitch && normalizeProviderId(stagedSwitch.provider) !== normalizeProviderId(agent.provider);
     const openHandoff = switching && !isBs && kindOf(agent) === "lead" ? onSuccessor : undefined;
+    const phoneBubbleOwner = Boolean(phoneChat && compactOverlordChat && (!DEMO || isDemoFailSend()));
+    const existingPendingIds = phoneBubbleOwner ? new Set(getPending().map((p) => p.id)) : null;
     let pendingBubble = false;
+    const hasFailedBubble = () => Boolean(
+      pendingBubble && existingPendingIds && getPending().some(
+        (p) => p.agentId === sendTargetId && p.state === "failed" && !existingPendingIds.has(p.id),
+      ),
+    );
     await guardedSend({
       lock: sendLock.current,
       clear: () => {
@@ -747,6 +755,16 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       },
       restore: () => {
         if (openHandoff) return;
+        // On phone chat, a failed send stays in its inline Retry bubble (bound to the original clientMsgId).
+        // Do not restore the draft or keep attachments ready to send, so Retry + Send cannot double-send.
+        if (hasFailedBubble()) {
+          if (agentGenRef.current === opGen && mountedRef.current) {
+            imgs.clear();
+            atts.clear();
+            ctxSrc.clear();
+          }
+          return;
+        }
         if (agentGenRef.current === opGen && mountedRef.current) {
           setDraft(restoredDraft(typed, draftRef.current));
           return;
@@ -758,7 +776,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       onError: (e) => {
         if (agentGenRef.current === opGen && mountedRef.current) {
           // On the new-look phone chat, sendMessage already shows the failed bubble inline with Retry & Dismiss.
-          if (phoneChat && compactOverlordChat && pendingBubble) return;
+          if (hasFailedBubble()) return;
           setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
           return;
         }
@@ -982,6 +1000,7 @@ ${draft}`);
         conversationKey={conversationKey}
         backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
         compactOverlordChat={compactOverlordChat}
+        phoneChat={phoneChat}
         assistantSpeaker={compactTarget}
         agentStatus={agent.status}
         queuedAhead={(agent as { queued?: { ahead: number } }).queued?.ahead}

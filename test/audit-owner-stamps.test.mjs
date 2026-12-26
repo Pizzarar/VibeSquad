@@ -471,3 +471,55 @@ test('undated outputs do not hijack partialEdgeDays or lowDays (L2, idea-2312)',
   assert.deepEqual(partialEdgeDays(pd), ['2026-12-06', '2026-12-10']);
   assert.deepEqual(lowDays(pd), []);
 });
+
+import { execFileSync } from 'node:child_process';
+import { gitMerges, parseMergeBranch } from '../scripts/audit-owner-stamps.mjs';
+
+test('idea-3717: gitMerges reads origin/master ahead of stale local master and matches current merge subjects', () => {
+  assert.equal(parseMergeBranch("Merge branch 'unit-a' (@vibesquad)"), 'unit-a');
+  assert.equal(parseMergeBranch("Merge remote-tracking branch 'origin/unit-b'"), 'unit-b');
+  assert.equal(parseMergeBranch('Merge unit-and-phone-seven-fixes: phone Timeline tab (@vibesquad)'), 'unit-and-phone-seven-fixes');
+  assert.equal(parseMergeBranch('Merge bug-solid-4-task-set: vs task accepts @lane (@vibesquad @bug)'), 'bug-solid-4-task-set');
+  assert.equal(parseMergeBranch('Merge pull request #42 from org/feat-xyz'), 'feat-xyz');
+  assert.equal(parseMergeBranch("Merge remote-tracking branch 'origin/master'"), null);
+  assert.equal(parseMergeBranch("Merge branch 'master' into unit-a"), null);
+  assert.equal(parseMergeBranch('Merge origin/master into unit-a'), null);
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-3717-'));
+  dirs.push(repo);
+  const g = (...args) => execFileSync('git', ['-C', repo, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+  }).trim();
+  const commit = (file, msg) => {
+    fs.writeFileSync(path.join(repo, file), msg + '\n');
+    g('add', file);
+    g('commit', '-q', '-m', msg);
+  };
+  g('init', '-q', '-b', 'master');
+  commit('a.txt', 'init');
+  const stale = g('rev-parse', 'HEAD');
+
+  // Feature branch 1 with a side back-merge that must NOT count as a mainline unit merge.
+  g('checkout', '-q', '-b', 'unit-side-a');
+  commit('b.txt', 'side a');
+  g('checkout', '-q', 'master');
+  commit('m.txt', 'mainline advance');
+  g('checkout', '-q', 'unit-side-a');
+  g('merge', '--no-ff', '-q', 'master', '-m', "Merge branch 'master' into unit-side-a");
+  g('checkout', '-q', 'master');
+  g('merge', '--no-ff', '-q', 'unit-side-a', '-m', 'Merge unit-side-a: test merge (@vibesquad)');
+
+  // Feature branch 2 with slug subject.
+  g('checkout', '-q', '-b', 'bug-slug-fix');
+  commit('c.txt', 'slug fix');
+  g('checkout', '-q', 'master');
+  g('merge', '--no-ff', '-q', 'bug-slug-fix', '-m', 'Merge bug-slug-fix: fix bug (@bug)');
+
+  // Move origin/master to tip and leave local master behind at stale.
+  g('update-ref', 'refs/remotes/origin/master', 'HEAD');
+  g('reset', '-q', '--hard', stale);
+
+  const merges = gitMerges(repo);
+  assert.deepEqual(merges.map((m) => m.branch), ['bug-slug-fix', 'unit-side-a']);
+});

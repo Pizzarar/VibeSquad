@@ -121,7 +121,7 @@ export async function finishLeadSuccessor({ plan, lead, title, packet, successor
 }): Promise<void> {
   const { teamId, laneId, ord, oldTitle, workers } = plan;
   onStep?.("Retiring old lead…");
-  await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
+  await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord), "handoff-successor": successorId } });
   // A worker that joined while the packet loaded or the successor spawned is not in the plan's list: re-read the live agents.
   const known = new Set(workers.map((w) => w.agent.id));
   const late = [...getPaseoState().agents.values()]
