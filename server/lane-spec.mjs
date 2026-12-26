@@ -189,11 +189,18 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir, { cr
         const text = opt === "feature" && v !== undefined ? String(v ?? "").trim() : v; // "" clears it
         if (text !== undefined && text !== "") merged[opt] = String(text);
       }
-      // --reason: kept only while status is "blocked" and non-empty; leaving blocked or passing "" clears it.
+      // --reason, blockedReason, blocker, needsOwner: kept only while status is "blocked"; leaving blocked clears them.
       if (merged.status === "blocked") {
         const r = val("reason", existing?.reason);
         const text = r !== undefined ? String(r ?? "").trim() : "";
         if (text) merged.reason = text;
+        for (const bf of ["blockedReason", "blocker"]) {
+          const bv = val(bf, existing?.[bf]);
+          const btext = bv !== undefined ? String(bv ?? "").trim() : "";
+          if (btext) merged[bf] = btext;
+        }
+        const no = val("needsOwner", existing?.needsOwner);
+        if (no === true) merged.needsOwner = true;
       }
 
       if (idx >= 0) units[idx] = merged;

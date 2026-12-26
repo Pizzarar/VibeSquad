@@ -106,3 +106,36 @@ test("Desk189 minor 2: the Now list header says what it counts, matching the Now
   assert.match(text(html), /4 running · 11 errored/);
   assert.doesNotMatch(text(html), /Shown · 15/);
 });
+
+test("w26 holds UX major: plain Features view surfaces real failures above the fold and never says 'nothing needs you' when something failed or needs you", () => {
+  const withFailAndNeeds = tl({
+    shown: [row("n1", "needs-owner", { ask: { id: null, text: "Approve release notes" } })],
+    quiet: [
+      row("f1", "errored", { name: "Phone app build fails", reasonCode: "BUILD_FAILED", reason: "BUILD_FAILED" }),
+      row("f2", "errored", { name: "Fix pass for review gate", reasonCode: "OPEN_FINDINGS", reason: "OPEN_FINDINGS" }),
+      row("h1", "idle", { name: "Solid on hold", hold: true, reason: "Wait for 0.5" }),
+    ],
+    counts: { now: 0, needsYou: 1, coming: 0, done: null },
+    waitingTotal: 1,
+  });
+  const html = render(withFailAndNeeds);
+  // Real failures appear above the fold without expanding Quiet.
+  assert.match(html, /data-testid="fx-quiet-failures"/, "failures box renders above the fold");
+  assert.match(text(html), /Phone app build fails/);
+  assert.match(text(html), /Fix pass for review gate/);
+  // Quiet header counts failures and uses 'on hold', never 'waiting' and never 'nothing needs you'.
+  const whyMatch = html.match(/data-testid="fx-quiet-why"[^>]*>([\s\S]*?)<\/span>/);
+  assert.ok(whyMatch, "quiet why rendered");
+  const whyText = text(whyMatch[1]);
+  assert.match(whyText, /2 failed/);
+  assert.match(whyText, /1 on hold/);
+  assert.doesNotMatch(whyText, /\bwaiting\b/i);
+  assert.doesNotMatch(whyText, /nothing needs you/i);
+  // Also when nothing is shown except quiet failures, never claim "nothing needs you".
+  const onlyFail = tl({
+    shown: [],
+    quiet: [row("f1", "errored", { name: "Build broke", reasonCode: "BUILD_FAILED" })],
+    counts: { now: 0, needsYou: 0, coming: 0, done: null },
+  });
+  assert.doesNotMatch(text(render(onlyFail)), /nothing needs you/i);
+});

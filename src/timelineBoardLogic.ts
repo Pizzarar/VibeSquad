@@ -1,7 +1,8 @@
 // Timeline board data model (idea-3147): a project's real work sorted into Active / Blocked / Coming per lane.
 // Pure. No UI, no fetch. Same inputs as buildTimelineModel (scheduler status, TeamView roster, pending proposals);
 // status.promises and status.laneNext are optional and the model works without them.
-import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import { cockpitTrack, LANE_BLOCKED_CAP, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+export { LANE_BLOCKED_CAP };
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type LaneDef, type Member, type TeamView } from "./teams.ts";
 
@@ -83,7 +84,7 @@ export type BoardTotals = { active: number; blocked: number; coming: number };
  * total = building + review + working; visibleLanes / hiddenLanes = agents whose lane is visible / hidden (an agent with no lane counts as visible); they add up to total.
  */
 export type BoardAgents = { total: number; building: number; review: number; working: number; visibleLanes: number; hiddenLanes: number };
-export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; agents: BoardAgents; agentRoles: Record<string, BoardRole> };
+export type TimelineBoard = { lanes: BoardLane[]; totals: BoardTotals; agents: BoardAgents; agentRoles: Record<string, BoardRole>; /** Real non-hold blockers dropped because their lane is hidden. */ hiddenBlocked?: number };
 
 const same = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const clean = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
@@ -111,9 +112,8 @@ const reasonOf = (raw: unknown) => {
 /** Bare status words the roster uses when no text was recorded: they say nothing, so the agent's last message is better. */
 const GENERIC_REASON = /^(error|attention|finished|permission|failed)$/i;
 export const REASON_CLIP = 110;
-export const LANE_BLOCKED_CAP = 10;
 /** Plain fallback label for a hold unit with no recorded feature title (never raw goal text). */
-export const waitingLabel = (laneName: string) => `${clean(laneName) || "Lane"} waiting`;
+export const waitingLabel = (laneName: string) => `${clean(laneName) || "Lane"} on hold`;
 /** A lane unit with status=blocked and neither a recorded error reason nor needsOwner is a planned hold, not an error. */
 export function isBlockedUnitHold(unit: { reason?: string | null; needsOwner?: boolean }): boolean {
   return !clean(unit.reason) && unit.needsOwner !== true;
@@ -387,9 +387,13 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   // An errored or idle agent, a stale blocked row, finished rows and roster-only running agents are dropped. Items with no lane go to a "No lane" group.
   const keepInHidden = keepsHiddenLane;
   const seen = new Set<string>();
+  let hiddenBlocked = 0;
   for (const item of items) {
     if (seen.has(item.key)) continue;
-    if (item.lane && !visible(item.lane) && !keepInHidden(item)) continue;
+    if (item.lane && !visible(item.lane) && !keepInHidden(item)) {
+      if (item.bucket === "blocked" && !item.hold) hiddenBlocked += 1;
+      continue;
+    }
     seen.add(item.key);
     if (item.lane) lane(item.lane)[item.bucket].push(item);
     else lane(NO_LANE_ID, "No lane")[item.bucket].push({ ...item, lane: NO_LANE_ID });
@@ -427,7 +431,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
   const hiddenLanes = Object.keys(agentRoles).filter(id => { const l = agentItems.get(id)?.lane; return !!l && !visible(l); }).length;
   const agents: BoardAgents = { total, building: roles.filter(r => r === "building").length, review: roles.filter(r => r === "review").length,
     working: roles.filter(r => r === "lead" || r === "buddy").length, visibleLanes: total - hiddenLanes, hiddenLanes };
-  return { lanes: list, agents, agentRoles, totals: {
+  return { lanes: list, agents, agentRoles, ...(hiddenBlocked > 0 ? { hiddenBlocked } : {}), totals: {
     // Confirmed agents (project total) plus started rows that no running agent confirms.
     active: total + list.reduce((n, l) => n + l.active.filter(i => i.noConfirmedAgent).length, 0),
     blocked: list.reduce((n, l) => n + l.blocked.filter(i => !i.hold).length + l.blockedMore, 0),

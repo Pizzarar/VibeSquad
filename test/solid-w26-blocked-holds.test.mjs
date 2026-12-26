@@ -7,13 +7,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-import { schedulerStatus, createWork, retireWork } from "../server/studio-scheduler.mjs";
+import { schedulerStatus, createWork, retireWork, LANE_BLOCKED_CAP as SERVER_LANE_BLOCKED_CAP } from "../server/studio-scheduler.mjs";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
-import { buildTimelineBoard, codeReason, NO_REASON_RECORDED } from "../src/timelineBoardLogic.ts";
-import { countNotes, laneUrgency, layoutBoard, sortBlocked, waitingGroups } from "../src/timelineBoardLayout.ts";
+import { buildTimelineBoard, codeReason, LANE_BLOCKED_CAP as CLIENT_LANE_BLOCKED_CAP, NO_REASON_RECORDED, waitingLabel } from "../src/timelineBoardLogic.ts";
+import { countNotes, itemContext, laneUrgency, layoutBoard, sortBlocked, waitingGroups } from "../src/timelineBoardLayout.ts";
 import { buildFeatureTimeline } from "../src/featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
-import { groupFeatures, groupCategory } from "../src/featureGroups.ts";
+import { groupFeatures, groupCategory, groupStatusLine } from "../src/featureGroups.ts";
 import { buildCalmTimeline } from "../src/featureTimelineCalm.ts";
 import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
 
@@ -321,7 +321,7 @@ test("holds fix pass: feature titles emitted, duplicate ids deduped, no raw goal
     assert.ok(h.fullGoal && h.fullGoal.length > 0);
   }
   for (const h of artLane.blocked.filter(i => i.hold)) {
-    assert.equal(h.title, "Art direction waiting");
+    assert.equal(h.title, "Art direction on hold");
     assert.ok(!/idea-2704|8f73f095|Duplicate hold/.test(h.title));
   }
 
@@ -390,4 +390,57 @@ test("featureDetailLogic: retired.reason with 'CODE: text' decodes the code like
   assert.ok(custom.found);
   const customText = custom.events.map(e => e.text).join(" | ");
   assert.match(customText, /Stopped: Waiting for linux runner/);
+});
+
+test("recheck fixes: shared LANE_BLOCKED_CAP, 'on hold' wording everywhere, hidden-lane real blockers counted", () => {
+  assert.equal(SERVER_LANE_BLOCKED_CAP, CLIENT_LANE_BLOCKED_CAP, "server and client share the same laneBlocked cap");
+  assert.equal(waitingLabel("Art direction"), "Art direction on hold");
+
+  // parseSchedulerStatus respects the shared cap
+  const many = Array.from({ length: SERVER_LANE_BLOCKED_CAP + 4 }, (_, i) => ({
+    id: `h-${i}`, goal: `Hold ${i}`, reason: null,
+  }));
+  const parsed = parseSchedulerStatus({
+    projects: { [P]: { project: P } },
+    work: [],
+    laneBlocked: { [`${P}/solid`]: many },
+    laneBlockedTotal: { [`${P}/solid`]: many.length },
+  });
+  assert.equal(parsed.laneBlocked[`${P}/solid`].length, SERVER_LANE_BLOCKED_CAP);
+
+  // itemContext uses "On hold" rather than "Waiting"
+  const holdItem = { key: "blocked:solid:h1", bucket: "blocked", source: "laneBlocked", lane: "solid", title: "Solid on hold", hold: true, fullGoal: "Wait for 0.5", waitsOn: "other" };
+  assert.match(itemContext(holdItem, "Solid", P, NOW, true), /On hold/);
+  assert.doesNotMatch(itemContext(holdItem, "Solid", P, NOW, true), /\bWaiting\b/);
+
+  // Hidden-lane real blockers are counted in hiddenBlocked (holds are excluded)
+  const board = buildTimelineBoard({
+    status: {
+      projects: { [P]: { project: P } },
+      work: [],
+      laneBlocked: {
+        [`${P}/secret-lane`]: [
+          { id: "hb-1", goal: "Hidden real failure", reason: "BUILD_FAILED: exit 1" },
+          { id: "hh-1", goal: "Hidden planned hold", reason: null },
+        ],
+      },
+      laneBlockedTotal: { [`${P}/secret-lane`]: 2 },
+    },
+    projectId: P,
+    pending: [],
+    views: [{
+      team: { id: P, name: "VibeSquad", lanes: [{ id: "solid", name: "Solid" }, { id: "secret-lane", name: "Secret", hidden: true }] },
+      lanes: [{ lane: { id: "solid", name: "Solid" }, members: [] }],
+      members: [],
+    }],
+  });
+  assert.equal(board.hiddenBlocked, 1, "counts the real blocker in the hidden lane, not the hold");
+  assert.equal(countNotes(board).hiddenBlocked, 1);
+
+  // New-look groupStatusLine labels hold pieces as 'on hold', not 'idle'
+  assert.equal(groupStatusLine([
+    { key: "p1", title: "A", state: "idle", hold: true, rowKey: null, agentIds: [], actionableItems: [] },
+    { key: "p2", title: "B", state: "idle", hold: true, rowKey: null, agentIds: [], actionableItems: [] },
+    { key: "p3", title: "C", state: "idle", rowKey: null, agentIds: [], actionableItems: [] },
+  ]), "1 idle, 2 on hold");
 });

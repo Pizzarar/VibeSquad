@@ -20,7 +20,7 @@ import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature
 
 export type PieceState = "built" | "checking" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "doneNoCode" | "live";
 /** `actionableItems`: what this piece itself needs from the owner. Its row's list can also name its sisters'. */
-export type FeaturePiece = { key: string; title: string; state: PieceState; rowKey: string | null; agentIds: string[]; actionableItems: ActionableItem[] };
+export type FeaturePiece = { key: string; title: string; state: PieceState; rowKey: string | null; agentIds: string[]; actionableItems: ActionableItem[]; /** Planned hold (blocked unit with no error reason and not needsOwner). */ hold?: true };
 export type ComingState = "blocked" | "needsOwnerOk" | "needsYou" | "checking" | "building" | "notStarted";
 export type FeatureHomeState = "blocked" | "needs your ok" | "needs you" | "checking" | "building" | "ready to start";
 export type FeatureGroup = {
@@ -94,8 +94,19 @@ const WORDS: [PieceState, string][] = [
 export function groupStatusLine(pieces: readonly FeaturePiece[]): string {
   if (pieces.length && pieces.every(p => p.state === "live")) return "Live";
   if (pieces.length && pieces.every(p => p.state === "built" || p.state === "live")) return "All built, not live yet";
-  return WORDS.map(([s, word]) => [pieces.filter(p => p.state === s).length, word] as const)
-    .filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(", ");
+  const parts: string[] = [];
+  for (const [s, word] of WORDS) {
+    if (s === "idle") {
+      const holds = pieces.filter(p => p.state === "idle" && p.hold).length;
+      const idle = pieces.filter(p => p.state === "idle" && !p.hold).length;
+      if (idle > 0) parts.push(`${idle} idle`);
+      if (holds > 0) parts.push(`${holds} on hold`);
+    } else {
+      const n = pieces.filter(p => p.state === s).length;
+      if (n > 0) parts.push(`${n} ${word}`);
+    }
+  }
+  return parts.join(", ");
 }
 
 /** A feature's one state, the most urgent first. Idle or partly built work with nothing moving has no header word of its own: planned. */
@@ -256,7 +267,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
         const uid = low(u?.id);
         if (!uid || planned.has(uid)) continue;
         if (src === status?.laneBlocked && isBlockedUnitHold(u as SchedulerLaneBlockedUnit)) {
-          planned.set(uid, featTitle((u as SchedulerLaneBlockedUnit).feature) || `${laneLabel(laneId)} waiting`);
+          planned.set(uid, featTitle((u as SchedulerLaneBlockedUnit).feature) || `${laneLabel(laneId)} on hold`);
         } else {
           planned.set(uid, featureName(u.goal));
         }
@@ -520,6 +531,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
         key: k, title, state: st, rowKey: key, agentIds: ids, actionableItems: mine, unit, promise: prom,
         feature: feat, featureTitle: fTitle,
         openPromise: !!prom && openPromises.has(prom),
+        ...(row?.hold && st === "idle" ? { hold: true as const } : {}),
         summary: !ids.length && !ownUnit && !mine.length && st !== "waiting" && st !== "frozen" && (!!own || !!keyPromise),
       };
     };
@@ -643,8 +655,9 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     }
     const prom = (promiseOfWork.get(p.id) ?? "") || l.promise;
     const laneId = low(p.key.split(":")[1]);
-    const pieceTitle = hold ? (p.featureTitle || `${laneLabel(laneId)} waiting`) : (p.goal || featureName(p.id) || p.id);
+    const pieceTitle = hold ? (p.featureTitle || `${laneLabel(laneId)} on hold`) : (p.goal || featureName(p.id) || p.id);
     put({ key: p.key, title: pieceTitle, state, rowKey: null, agentIds: [], actionableItems: [], unit: p.id, summary: false,
+      ...(hold ? { hold: true as const } : {}),
       promise: prom, openPromise: !!prom && openPromises.has(prom), feature: p.feature, featureTitle: p.featureTitle });
   };
   const featured = plan.filter(p => p.feature);
@@ -923,7 +936,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
             })()]
           : d.feature ? [`feature:${d.feature}`, "feature", d.featureTitle]
           : d.unit && blockedHoldIds.has(d.unit) && !blockedHoldIds.get(d.unit)!.feature
-            ? [`hold-lane:${blockedHoldIds.get(d.unit)!.lane}`, "single", `${laneLabel(blockedHoldIds.get(d.unit)!.lane)} waiting`]
+            ? [`hold-lane:${blockedHoldIds.get(d.unit)!.lane}`, "single", `${laneLabel(blockedHoldIds.get(d.unit)!.lane)} on hold`]
           : d.unit && planned.has(d.unit) ? [`plan:${d.unit}`, "plan", planned.get(d.unit)!]
           : [`single:${d.key}`, "single", ""];
     const b = buckets.get(key) ?? { by, title: title || d.title, pieces: [] };
@@ -938,7 +951,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const keepSummary = !parts.length || (parts.every(p => p.state === "live") && openSummary);
     const summary = b.pieces.find(p => p.summary);
     const pieces = (keepSummary ? b.pieces : parts)
-      .map(({ key: k, title, state, rowKey, agentIds, actionableItems }): FeaturePiece => ({ key: k, title, state, rowKey: rowKey ?? summary?.rowKey ?? null, agentIds, actionableItems }))
+      .map(({ key: k, title, state, rowKey, agentIds, actionableItems, hold }): FeaturePiece => ({ key: k, title, state, rowKey: rowKey ?? summary?.rowKey ?? null, agentIds, actionableItems, ...(hold ? { hold: true as const } : {}) }))
       .sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
     return {
       key, title: b.title, pieces, builtCount: pieces.filter(p => p.state === "built" || p.state === "live").length,

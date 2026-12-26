@@ -3648,6 +3648,9 @@ function commandTask(flags) {
     const rootDir = LANE_SPEC_ROOT;
     const baseDir = laneArtifactBase(identity, rootDir);
     const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
+    if (status === "blocked" && !flags.reason && !res.unit.reason && !res.unit.blockedReason && !res.unit.blocker && res.unit.needsOwner !== true) {
+      process.stderr.write(`note: "${id}" has no --reason, so it will show as on hold; use --reason "<CODE: why>" if something is wrong.\n`);
+    }
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
       return 0;

@@ -739,7 +739,7 @@ function listPromises(cfg, work, opts) {
 // read them: a missing one would make its Timeline bar wrong.
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
-const LANE_BLOCKED_CAP = 10;
+export const LANE_BLOCKED_CAP = 10;
 const BLOCKED_GOAL_MAX = 1000;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");

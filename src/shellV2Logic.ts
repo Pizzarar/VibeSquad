@@ -145,7 +145,8 @@ export type SchedulerLaneNextUnit = {
   /** Whether the unit's recorded merge commit is contained in the server's running version. */
   inRunningVersion?: boolean | "unknown";
 };
-/** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
+/** Optional read model: blocked units per lane, keyed like laneNext, capped at LANE_BLOCKED_CAP; laneBlockedTotal holds the uncapped count per key. */
+export const LANE_BLOCKED_CAP = 10;
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; feature?: string; needsOwner?: boolean };
 /** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
 export type TimelineHistoryUnit = {
@@ -269,7 +270,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawBlocked && typeof rawBlocked === "object" && !Array.isArray(rawBlocked)) {
     for (const [lane, units] of Object.entries(rawBlocked)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneBlockedUnit => !!u && typeof u.id === "string" && !!u.id
-        && typeof u.goal === "string").slice(0, 10).map(u => {
+        && typeof u.goal === "string").slice(0, LANE_BLOCKED_CAP).map(u => {
           const feature = typeof u.feature === "string" ? u.feature.trim() : "";
           return {
             id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",

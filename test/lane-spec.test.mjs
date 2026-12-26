@@ -760,3 +760,59 @@ test("vs task add|set --reason: stores on blocked, clears on leaving blocked or 
     env.cleanup();
   }
 });
+
+test("M1: upsertLaneTask preserves needsOwner, blockedReason, blocker while blocked and clears them on leaving blocked", () => {
+  const { root } = setupLib();
+  const file = join(root, "docs", "lanes", "feat-x", "TASKS.json");
+  mkdirSync(join(root, "docs", "lanes", "feat-x"), { recursive: true });
+  writeFileSync(file, JSON.stringify({
+    laneId: "feat-x",
+    units: [{
+      id: "u-real",
+      goal: "Fix release gate",
+      files: [],
+      doneCheck: "",
+      status: "blocked",
+      blockedReason: "BUILD_FAILED: exit 2",
+      blocker: "upstream-sdk",
+      needsOwner: true,
+    }],
+  }), "utf8");
+
+  // Unrelated field edit while staying blocked preserves all three fields.
+  const kept = upsertLaneTask("squad", "feat-x", { id: "u-real", goal: "Fix release gate (v2)" }, root);
+  assert.equal(kept.unit.blockedReason, "BUILD_FAILED: exit 2");
+  assert.equal(kept.unit.blocker, "upstream-sdk");
+  assert.equal(kept.unit.needsOwner, true);
+  assert.equal(kept.unit.goal, "Fix release gate (v2)");
+
+  // Leaving blocked clears all three fields (and reason).
+  const cleared = upsertLaneTask("squad", "feat-x", { id: "u-real", status: "running" }, root);
+  assert.equal(cleared.unit.status, "running");
+  assert.equal(cleared.unit.blockedReason, undefined);
+  assert.equal(cleared.unit.blocker, undefined);
+  assert.equal(cleared.unit.needsOwner, undefined);
+});
+
+test("M2: vs task add|set --status blocked without --reason prints one short on-hold note and never refuses", () => {
+  const env = makeCliEnv();
+  try {
+    const added = env.run(["task", "add", "@feat-x", "u-hold-1", "--goal", "Wait for 0.5", "--status", "blocked"]);
+    assert.equal(added.status, 0, added.stderr);
+    assert.match(added.stderr, /on hold/i);
+    assert.match(added.stderr, /--reason "<CODE: why>"/);
+
+    const setJson = env.run(["task", "set", "@feat-x", "u-hold-1", "--status", "blocked", "--json"]);
+    assert.equal(setJson.status, 0, setJson.stderr);
+    assert.equal(JSON.parse(setJson.stdout).status, "blocked");
+    assert.match(setJson.stderr, /on hold/i);
+    assert.match(setJson.stderr, /--reason "<CODE: why>"/);
+
+    // With --reason, no hold note is printed.
+    const withReason = env.run(["task", "add", "@feat-x", "u-real-2", "--goal", "Fix CI", "--status", "blocked", "--reason", "CI_RED: lint"]);
+    assert.equal(withReason.status, 0, withReason.stderr);
+    assert.doesNotMatch(withReason.stderr, /will show as on hold/i);
+  } finally {
+    env.cleanup();
+  }
+});

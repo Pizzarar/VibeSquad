@@ -15,7 +15,7 @@ import type { TimelineHistory } from "./featureTimelineTiming.ts";
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
-import { buildTimelineBoard, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
+import { buildTimelineBoard, LANE_BLOCKED_CAP, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
@@ -94,6 +94,8 @@ export type FeatureTimeline = {
   waitingTotal?: number;
   /** Unlisted overflow holds per visible lane past the 10-item feed cap. */
   waitingOverflow?: { laneId: string; name: string; count: number }[];
+  /** Shared per-lane cap for laneBlocked entries. */
+  laneBlockedCap?: number;
 };
 export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[]; /** A unit landed through a join branch and has no SHA of its own, so `shas` is not the whole row. */ shasPartial?: boolean };
 export type FeatureTimelineInput = {
@@ -670,7 +672,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       a.ids.add(low(id));
       if (item.hold) {
         const plainLane = clean(laneName.get(low(item.lane))) || item.lane;
-        const holdLabel = clean(item.feature) || `${plainLane} waiting`;
+        const holdLabel = clean(item.feature) || `${plainLane} on hold`;
         pushCand(a, "unit", holdLabel);
         a.states.push({ state: "idle", hold: true });
         a.reason = a.reason ?? (clean(item.fullGoal) || holdLabel); a.reasonCode = null;
@@ -1520,6 +1522,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW,
     ...(waitingTotal > 0 ? { waitingTotal } : {}),
     ...(waitingOverflow.length ? { waitingOverflow } : {}),
+    laneBlockedCap: LANE_BLOCKED_CAP,
     ...(known && landedRows.length ? { landed: landedRows } : {}),
     ...(partlyLanded.size ? { partlyLanded: [...partlyLanded] } : {}),
   };

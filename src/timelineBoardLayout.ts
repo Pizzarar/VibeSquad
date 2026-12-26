@@ -46,7 +46,7 @@ export function agoText(ts: string | undefined | null, now: number): string | nu
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-/** Grouped waiting holds for a lane: same feature title shares one entry with a count; unfeatured holds use "<Lane> waiting". */
+/** Grouped on-hold items for a lane: same feature title shares one entry with a count; unfeatured holds use "<Lane> on hold". */
 export type WaitingGroup = { key: string; label: string; count: number; items: BoardItem[] };
 export function waitingGroups(lane: Pick<BoardLane, "name" | "blocked" | "holdsMore" | "waitingCount">): { groups: WaitingGroup[]; more: number } {
   const byKey = new Map<string, WaitingGroup>();
@@ -185,13 +185,13 @@ export function countNotes(board: TimelineBoard) {
     awaitingOk += l.coming.filter(i => i.awaitingOwnerOk).length;
   }
   const { building, review, working, total, visibleLanes, hiddenLanes } = board.agents;
-  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more, waiting };
+  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more, waiting, hiddenBlocked: board.hiddenBlocked ?? 0 };
 }
 
 /** Plain-language context for the "Ask about this" prefill. */
 export function itemContext(item: BoardItem, laneName: string, project: string, now: number, live = true): string {
   const kind = item.bucket === "active" ? (item.noConfirmedAgent && live ? "Active, no agent confirmed running" : live ? "Active" : "Active (last known)")
-    : item.bucket === "blocked" ? (item.hold ? (live ? "Waiting" : "Waiting (last known)") : live ? "Blocked" : "Blocked (last known)")
+    : item.bucket === "blocked" ? (item.hold ? (live ? "On hold" : "On hold (last known)") : live ? "Blocked" : "Blocked (last known)")
     : live ? "Coming" : "Coming (last known)";
   const parts = [`${item.title} (lane ${laneName}, project ${project})`, kind];
   if (item.bucket === "blocked" && (item.fullGoal || item.reason)) parts.push(`reason: ${item.fullGoal || item.reason}`);
