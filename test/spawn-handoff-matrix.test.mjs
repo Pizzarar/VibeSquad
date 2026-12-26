@@ -13,6 +13,8 @@ import { performBrainstormRestart, resetBrainstormRestartState } from "../server
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { resolveLeadWinner, whoCandidate } from "../server/identity.mjs";
 import { commandAgentVerb, resolveIdentity } from "../cli/vs.mjs";
+import { protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
 import { tokenFor, verifiedIdentity } from "./helpers/agent-token.mjs";
 import { LEAD_FLAG_DEFAULT } from "../server/lead-thresholds.mjs";
 
@@ -436,6 +438,73 @@ test("spawn_worker strips handoff labels; confirmTakeover refuses a non-lead, so
     const r = await coordinator(w).confirmTakeover("rn-forged");
     assert.equal(r.confirmed, false);
     assert.equal(oneLive(w, "lead", "after forged confirm"), "rn-lead1");
+  } finally { w.cleanup(); }
+});
+
+test("Solid249 (source strip): spawn_worker, create_agent, runner spawn/meta, and agent POST /spawn strip or refuse restart labels", async () => {
+  const w = setup();
+  try {
+    buddy(w);
+    lead(w);
+    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
+    const badLabels = {
+      "vs.restarted-from": "rn-lead1",
+      "vs.restarted-into": "rn-x",
+      "vs.restart-reason": "provider-switch",
+      "vs.restart-tokens": "999",
+      "vs.restart-cause": "manual",
+      "VS.RESTARTED-FROM": "rn-lead1",
+      job: "j",
+    };
+    for (const tool of ["spawn_worker", "create_agent"]) {
+      await callTool(ctx, tool, { title: `W-${tool}`, profile: "Implement - Sonnet", prompt: "x", labels: badLabels });
+      const spawned = [...w.agents.values()].at(-1);
+      for (const k of Object.keys(badLabels)) {
+        if (k === "job") assert.equal(spawned.labels.job, "j", `${tool} keeps normal label`);
+        else assert.equal(spawned.labels[k], undefined, `${tool} strips ${k}`);
+      }
+    }
+
+    // Runner direct spawnMetaForAgent strips restart labels; protectedMetaIn refuses meta patches.
+    const meta = spawnMetaForAgent(
+      { id: "rn-w", team: "mx", lane: "feat", role: "worker" },
+      { role: "worker", labels: badLabels },
+    );
+    for (const k of Object.keys(badLabels)) {
+      if (k === "job") assert.equal(meta.labels.job, "j");
+      else assert.equal(meta.labels[k], undefined, `spawnMetaForAgent strips ${k}`);
+    }
+    const refused = protectedMetaIn({ labels: { "vs.restarted-from": "rn-lead1" } });
+    assert.deepEqual(refused, ["labels.vs.restarted-from"]);
+    assert.deepEqual(protectedMetaIn({ labels: { "vs.restart-reason": "manual" } }), ["labels.vs.restart-reason"]);
+    assert.deepEqual(protectedMetaIn({ labels: { "vs.restarted-into": "rn-other" } }), ["labels.vs.restarted-into"]);
+
+    // server/runner-api POST /__vibesquad/runner/spawn strips restart labels for verified agent callers, keeps owner callers intact.
+    const seen = [];
+    const fakeBackend = { createAgent: async (req) => { seen.push(req); return { id: "rn-api" }; } };
+    const invokeSpawn = async (caller, body) => {
+      let status = 0;
+      const res = { statusCode: 0, setHeader() {}, writeHead(c) { status = c; }, end() {} };
+      await handleRunnerApi(
+        { method: "POST", url: "/__vibesquad/runner/spawn" },
+        res,
+        { caller, backend: fakeBackend, readBody: async () => body, sendJson: (_r, c) => { status = c; } },
+      );
+      return status;
+    };
+    assert.equal(await invokeSpawn({ kind: "agent", id: "rn-w", token: "tok" }, { config: { labels: badLabels }, labels: badLabels, prompt: "x" }), 201);
+    for (const k of Object.keys(badLabels)) {
+      if (k === "job") {
+        assert.equal(seen[0].labels.job, "j");
+        assert.equal(seen[0].config.labels.job, "j");
+      } else {
+        assert.equal(seen[0].labels[k], undefined, `runner-api agent spawn strips labels.${k}`);
+        assert.equal(seen[0].config.labels[k], undefined, `runner-api agent spawn strips config.labels.${k}`);
+      }
+    }
+    assert.equal(await invokeSpawn({ kind: "owner" }, { config: { labels: { "vs.restarted-from": "rn-lead1" } }, labels: { "vs.restarted-from": "rn-lead1" }, prompt: "x" }), 201);
+    assert.equal(seen[1].labels["vs.restarted-from"], "rn-lead1", "owner spawn keeps vs.restarted-from");
+    assert.equal(seen[1].config.labels["vs.restarted-from"], "rn-lead1", "owner spawn keeps config.labels.vs.restarted-from");
   } finally { w.cleanup(); }
 });
 

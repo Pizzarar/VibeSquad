@@ -23,6 +23,7 @@ import {
   decodeChatTransfer as srvDecodeTransfer,
   parseChatDecisionFence,
   parseScopedChatAskId as srvParseScoped,
+  replacedChatAgentIds,
   scopedChatAskId as srvScopedId,
 } from "../server/chat-asks.mjs";
 import { handleDecisionsList, resetDecisionStateForTest } from "../server/decisions.mjs";
@@ -232,7 +233,7 @@ test("archived, closed, retired, digest, replaced, orphan, and mock-seat chats a
   const closedDead = makeAgent("rn-closed", "alpha", "feat", "worker", { status: "closed", resumable: false });
   const formerLead = makeAgent("rn-old-lead", "alpha", "feat", "former-lead");
   const digest = makeAgent("rn-digest", "alpha", "feat", "worker", { labels: { digestFor: "rn-live" } });
-  const replaced = makeAgent("rn-replaced", "alpha", "feat", "brainstorm");
+  const replaced = makeAgent("rn-replaced", "alpha", "feat", "brainstorm", { archivedAt: "2026-12-26T08:15:00.000Z" });
   const replacement = makeAgent("rn-replacement", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-replaced" } });
   const respawned = makeAgent("rn-respawned", "alpha", "feat", "worker", { labels: { respawnedAs: "rn-live" } });
   const orphan = { id: "rn-orphan", title: "Orphan", status: "idle", cwd: "/elsewhere", labels: { role: "worker", backend: "runner" } };
@@ -456,24 +457,24 @@ test("M2: open ask survives restart chain (vs.restarted-from), shows once under 
   const home = makeHome(t);
   const t0 = Date.parse("2026-12-26T08:00:00.000Z");
 
-  // 3-link restart chain: a -> b -> c (c is live; a & b replaced)
-  const a = makeAgent("rn-chain-a", "alpha", "feat", "lead", { title: "Lead A" });
-  const b = makeAgent("rn-chain-b", "alpha", "feat", "lead", { title: "Lead B", labels: { "vs.restarted-from": "rn-chain-a" } });
+  // 3-link restart chain: a -> b -> c (c is live; a & b archived/retired)
+  const a = makeAgent("rn-chain-a", "alpha", "feat", "former-lead", { title: "Lead A", archivedAt: "2026-12-26T08:00:30.000Z" });
+  const b = makeAgent("rn-chain-b", "alpha", "feat", "former-lead", { title: "Lead B", archivedAt: "2026-12-26T08:02:00.000Z", labels: { "vs.restarted-from": "rn-chain-a" } });
   const c = makeAgent("rn-chain-c", "alpha", "feat", "lead", { title: "Lead C", labels: { "vs.restarted-from": "rn-chain-b" } });
 
   // Also test a handed-over lead stays excluded (existing behavior)
-  const handoffOld = makeAgent("rn-handoff-old", "alpha", "feat", "brainstorm");
+  const handoffOld = makeAgent("rn-handoff-old", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:01:00.000Z" });
   const handoffNew = makeAgent("rn-handoff-new", "alpha", "feat", "brainstorm", { labels: { "vs.handoff-from": "rn-handoff-old" } });
 
   // Also test a cross-Squad or mock-seat predecessor is never read
-  const seatPred = makeAgent("rn-seat-pred", "alpha", "feat", "brainstorm", { labels: { mockSeat: "1" } });
+  const seatPred = makeAgent("rn-seat-pred", "alpha", "feat", "brainstorm", { archivedAt: "2026-12-26T08:01:00.000Z", labels: { mockSeat: "1" } });
   const afterSeat = makeAgent("rn-after-seat", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-seat-pred" } });
-  const otherSquadPred = makeAgent("rn-beta-pred", "beta", "ui", "brainstorm");
+  const otherSquadPred = makeAgent("rn-beta-pred", "beta", "ui", "brainstorm", { archivedAt: "2026-12-26T08:01:00.000Z" });
   const afterOtherSquad = makeAgent("rn-alpha-after-beta", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-beta-pred" } });
 
-  // Loop guard: d restarted from e, e restarted from d (plus f restarted from d so f is live)
-  const loopD = makeAgent("rn-loop-d", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-e" } });
-  const loopE = makeAgent("rn-loop-e", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-d" } });
+  // Loop guard: d restarted from e, e restarted from d (both archived), plus live f restarted from d
+  const loopD = makeAgent("rn-loop-d", "alpha", "feat", "worker", { status: "closed", resumable: false, labels: { "vs.restarted-from": "rn-loop-e" } });
+  const loopE = makeAgent("rn-loop-e", "alpha", "feat", "worker", { archivedAt: "2026-12-26T08:01:00.000Z", labels: { "vs.restarted-from": "rn-loop-d" } });
   const loopF = makeAgent("rn-loop-f", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-d" } });
 
   const askA1 = fence({ summary: "Chain choice from A?", action: "Run A" });
@@ -736,4 +737,161 @@ test("L2: status: closed/resolved never turns a real question into a withdrawal,
   ];
   assert.equal(uiChatDecisionStates("rn-l2", closedOnlyEntries).length, 1, "status: closed does not withdraw chat card");
   assert.equal(uiDecisionFromEntries("rn-l2", closedOnlyEntries)?.summary, "Keep open?");
+});
+
+test("Solid249 P1 (M1): forged cross-Squad vs.restarted-from or vs.handoff-from on a live victim does not hide its ask", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const victim = makeAgent("rn-victim-b", "beta", "ui", "lead");
+  const fakerRestart = makeAgent("rn-faker-a", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-victim-b" } });
+  const fakerHandoff = makeAgent("rn-faker-h", "alpha", "feat", "worker", { labels: { "vs.handoff-from": "rn-victim-b" } });
+
+  writeAgentLog(home, victim.id, [
+    { type: "output", text: fence({ summary: "Beta owner question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, fakerRestart.id, []);
+  writeAgentLog(home, fakerHandoff.id, []);
+
+  assert.equal(replacedChatAgentIds([victim, fakerRestart, fakerHandoff], TEAMS).has(victim.id), false);
+
+  const idx = createChatAskIndex();
+  const res = await idx.collect({ teams: TEAMS, agents: [victim, fakerRestart, fakerHandoff], homeDir: home, now: t0 + 1000 });
+  assert.equal(res.asks.length, 1);
+  assert.equal(res.asks[0].projectId, "beta");
+  assert.equal(res.asks[0].agentId, victim.id);
+  assert.equal(res.asks[0].offer.summary, "Beta owner question?");
+});
+
+test("Solid249 P2 (M2): forged same-Squad vs.restarted-from on a live victim does not move or close its ask; unknown Squad fails closed", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const victim = makeAgent("rn-victim-a", "alpha", "feat", "lead");
+  const faker = makeAgent("rn-faker2-a", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-victim-a" } });
+
+  writeAgentLog(home, victim.id, [
+    { type: "output", text: fence({ summary: "Alpha lead question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, faker.id, []);
+
+  const idx = createChatAskIndex();
+  const before = await idx.collect({ teams: TEAMS, agents: [victim, faker], homeDir: home, now: t0 + 1000 });
+  assert.equal(before.asks.length, 1);
+  assert.equal(before.asks[0].agentId, victim.id);
+
+  // Sending a Decide answer carrying the victim's sourceRef to the faker must NOT close the victim's ask.
+  appendAgentLog(home, faker.id, [
+    { type: "input", text: encodeChatTransfer("Yes go", before.asks[0].offer.sourceRef, "x"), ts: t0 + 500, seq: 1 },
+  ]);
+  const after = await idx.collect({ teams: TEAMS, agents: [victim, faker], homeDir: home, now: t0 + 1000 });
+  assert.equal(after.asks.length, 1);
+  assert.equal(after.asks[0].agentId, victim.id);
+  assert.equal(after.asks[0].offer.answered, false);
+
+  // Also check unknown Squad on either side fails closed in replacedChatAgentIds (even when predecessor is archived).
+  const archAlpha = makeAgent("rn-arch-a", "alpha", "feat", "brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const unknownSucc = { id: "rn-unk-succ", title: "Unknown", status: "idle", cwd: "/elsewhere", labels: { role: "brainstorm", backend: "runner", "vs.restarted-from": "rn-arch-a" } };
+  const unknownPred = { id: "rn-unk-pred", title: "Unknown", status: "idle", archivedAt: "2026-12-26T08:00:05.000Z", cwd: "/elsewhere", labels: { role: "brainstorm", backend: "runner" } };
+  const alphaSucc = makeAgent("rn-alpha-succ", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-unk-pred" } });
+  const replaced = replacedChatAgentIds([archAlpha, unknownSucc, unknownPred, alphaSucc], TEAMS);
+  assert.equal(replaced.has(archAlpha.id), false, "unknown successor Squad must not replace predecessor");
+  assert.equal(replaced.has(unknownPred.id), false, "unknown predecessor Squad must not be replaced");
+});
+
+test("Solid249 P3 (M3): two live successors claiming one archived predecessor pick newest createdAt (stable id tie-break), and answering closes it for good", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const pred = makeAgent("rn-pred3", "alpha", "feat", "brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const s1 = { ...makeAgent("rn-succ3-1", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-pred3" } }), createdAt: "2026-12-26T08:00:10.000Z" };
+  const s2 = { ...makeAgent("rn-succ3-2", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-pred3" } }), createdAt: "2026-12-26T08:00:20.000Z" };
+
+  writeAgentLog(home, pred.id, [
+    { type: "output", text: fence({ summary: "Shared pred question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, s1.id, []);
+  writeAgentLog(home, s2.id, []);
+
+  // Regardless of roster ordering, newer createdAt (s2) owns the ask.
+  const idx = createChatAskIndex();
+  const r1 = await idx.collect({ teams: TEAMS, agents: [pred, s1, s2], homeDir: home, now: t0 + 1000 });
+  const r2 = await idx.collect({ teams: TEAMS, agents: [pred, s2, s1], homeDir: home, now: t0 + 1000 });
+  assert.equal(r1.asks.length, 1);
+  assert.equal(r1.asks[0].agentId, s2.id);
+  assert.equal(r2.asks.length, 1);
+  assert.equal(r2.asks[0].agentId, s2.id);
+
+  // Answer through owner (s2): must stay closed and NOT reappear under s1.
+  appendAgentLog(home, s2.id, [
+    { type: "input", text: encodeChatTransfer("Yes go", r1.asks[0].offer.sourceRef, "x"), ts: t0 + 500, seq: 1 },
+  ]);
+  const after = await idx.collect({ teams: TEAMS, agents: [pred, s1, s2], homeDir: home, now: t0 + 1000 });
+  assert.deepEqual(after.asks, [], "answered question must not resurrect under the other successor");
+
+  // Same createdAt (or undated): tie-break on id is stable regardless of array order.
+  const t1 = { ...makeAgent("rn-tie-a", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-pred-tie" } }) };
+  const t2 = { ...makeAgent("rn-tie-b", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-pred-tie" } }) };
+  const predTie = makeAgent("rn-pred-tie", "alpha", "feat", "brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  writeAgentLog(home, predTie.id, [
+    { type: "output", text: fence({ summary: "Tie question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, t1.id, []);
+  writeAgentLog(home, t2.id, []);
+  const idxTie = createChatAskIndex();
+  const rt1 = await idxTie.collect({ teams: TEAMS, agents: [predTie, t1, t2], homeDir: home, now: t0 + 1000 });
+  const rt2 = await idxTie.collect({ teams: TEAMS, agents: [predTie, t2, t1], homeDir: home, now: t0 + 1000 });
+  assert.equal(rt1.asks[0].agentId, rt2.asks[0].agentId, "tie-break must not depend on array order");
+  assert.equal(rt1.asks[0].agentId, t2.id);
+});
+
+test("Solid249 P6 (L1): predecessor missing from the agent list fails closed", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const s = makeAgent("rn-succ6", "alpha", "feat", "lead", { labels: { "vs.restarted-from": "rn-pred6" } });
+  writeAgentLog(home, "rn-pred6", [
+    { type: "output", text: fence({ summary: "Evicted pred question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, s.id, []);
+  const idx = createChatAskIndex();
+  const res = await idx.collect({ teams: TEAMS, agents: [s], homeDir: home, now: t0 + 1000 });
+  assert.deepEqual(res.asks, []);
+});
+
+test("Solid249 real restart: archived same-Squad predecessor carries open ask over to live successor", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const pred = makeAgent("rn-real-old", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const succ = makeAgent("rn-real-new", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-real-old" } });
+  writeAgentLog(home, pred.id, [
+    { type: "output", text: fence({ summary: "Carried question?", action: "Ship it" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, succ.id, []);
+  assert.equal(replacedChatAgentIds([pred, succ], TEAMS).has(pred.id), true);
+  const idx = createChatAskIndex();
+  const res = await idx.collect({ teams: TEAMS, agents: [pred, succ], homeDir: home, now: t0 + 1000 });
+  assert.equal(res.asks.length, 1);
+  assert.equal(res.asks[0].agentId, succ.id);
+  assert.equal(res.asks[0].offer.summary, "Carried question?");
+});
+
+test("Solid249 L2: undated asks persist and the 500-per-agent cap evicts oldest offers", async (t) => {
+  const home = makeHome(t);
+  const w = makeAgent("rn-cap-500", "alpha", "feat", "worker");
+  const events = [];
+  for (let i = 1; i <= 550; i++) {
+    events.push({ type: "output", text: fence({ summary: `Undated ask #${i}?`, action: `Action ${i}` }), seq: i * 2 - 1 });
+    events.push({ type: "turn_done", seq: i * 2 });
+  }
+  writeAgentLog(home, w.id, events);
+  const idx = createChatAskIndex();
+  const res = await idx.collect({ teams: TEAMS, agents: [w], homeDir: home, now: Date.parse("2027-12-26T08:00:00.000Z") });
+  assert.equal(res.asks.length, 500, "at most 500 offers retained per agent");
+  assert.ok(!res.asks.some((a) => a.offer.summary === "Undated ask #1?"), "oldest ask evicted");
+  assert.ok(!res.asks.some((a) => a.offer.summary === "Undated ask #50?"), "50th ask evicted");
+  assert.ok(res.asks.some((a) => a.offer.summary === "Undated ask #51?"), "51st ask retained");
+  assert.ok(res.asks.some((a) => a.offer.summary === "Undated ask #550?"), "newest ask retained");
 });

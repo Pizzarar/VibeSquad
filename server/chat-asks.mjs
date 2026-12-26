@@ -263,18 +263,80 @@ function cleanAgentTitle(raw, fallback) {
   return s || fallback;
 }
 
+const REPLACEMENT_LABEL_KEYS = ["vs.restarted-from", "vs.handoff-from"];
+
+function resolveAgentSquadId(agent, teams) {
+  if (!agent) return null;
+  const who = resolveAgentIdentity(agent, { teams, cwd: agent.cwd });
+  if (who.isOrphan || who.teamMismatch || !who.teamId) return null;
+  const teamId = String(who.teamId).trim().toLowerCase();
+  return teamId || null;
+}
+
 /**
- * Returns the set of agent ids that have been replaced by a live successor via
- * `vs.restarted-from` or `vs.handoff-from`.
+ * Shared guard for M1 (`replacedChatAgentIds`) and M2 (`restartChainIds`).
+ * Honours `vs.restarted-from` / `vs.handoff-from` only when:
+ * - the target id is a valid runner id, not self, and not `"start-brainstorm"`,
+ * - the target exists in `agentById` and is no longer live (`!isLiveAgent`),
+ * - the target is not a digest, mock-seat, or unknown-label agent, and
+ * - both successor and target resolve to the same known Squad.
  */
-export function replacedChatAgentIds(agents) {
+function resolveValidReplacementTarget(successor, key, agentById, teams, knownSuccSquadId = undefined) {
+  if (!successor?.id) return null;
+  const raw = successor.labels?.[key];
+  const prevId = typeof raw === "string" ? raw.trim() : "";
+  if (!prevId || prevId === "start-brainstorm" || prevId === successor.id || !RUNNER_ID_RE.test(prevId)) {
+    return null;
+  }
+  const pred = agentById.get(prevId);
+  // L1: when a predecessor is missing from the agent list, we cannot prove its Squad,
+  // non-live status, or non-seat labels without opening an unverified JSONL transcript first.
+  // Fail closed and leave the link dropped rather than weakening M1/M2.
+  if (!pred) return null;
+  if (isLiveAgent(pred)) return null;
+  if (isDigestAgent(pred) || isSeatTranscript(pred) || !seatLabelsKnown(pred)) return null;
+  const succSquad = knownSuccSquadId !== undefined
+    ? String(knownSuccSquadId ?? "").trim().toLowerCase() || null
+    : resolveAgentSquadId(successor, teams);
+  const predSquad = resolveAgentSquadId(pred, teams);
+  if (!succSquad || !predSquad || succSquad !== predSquad) return null;
+  return { prevId, pred };
+}
+
+function createdAtMs(agent) {
+  const raw = agent?.createdAt;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return -Infinity;
+}
+
+function compareSuccessorPriority(a, b) {
+  // Newest creation time first; stable code-unit tie-break on id (descending).
+  const ta = createdAtMs(a);
+  const tb = createdAtMs(b);
+  if (ta !== tb) return tb - ta;
+  const aid = String(a?.id ?? "");
+  const bid = String(b?.id ?? "");
+  if (aid !== bid) return bid > aid ? 1 : -1;
+  return 0;
+}
+
+/**
+ * Returns the set of agent ids that have been legitimately replaced by a live
+ * same-Squad successor via `vs.restarted-from` or `vs.handoff-from`.
+ */
+export function replacedChatAgentIds(agents, teams = []) {
+  const list = agents ?? [];
+  const agentById = new Map(list.filter((a) => a?.id).map((a) => [a.id, a]));
   const replaced = new Set();
-  for (const a of agents ?? []) {
+  for (const a of list) {
     if (!a?.id || !isLiveAgent(a)) continue;
-    const labels = a.labels ?? {};
-    for (const key of ["vs.restarted-from", "vs.handoff-from"]) {
-      const prev = typeof labels[key] === "string" ? labels[key].trim() : "";
-      if (prev && prev !== "start-brainstorm" && prev !== a.id) replaced.add(prev);
+    for (const key of REPLACEMENT_LABEL_KEYS) {
+      const hit = resolveValidReplacementTarget(a, key, agentById, teams);
+      if (hit) replaced.add(hit.prevId);
     }
   }
   return replaced;
@@ -562,23 +624,18 @@ function buildAmbiguousBaseIds(entries) {
   return out;
 }
 
-function restartChainIds(agent, projectId, agentById, teams) {
+function restartChainIds(agent, projectId, agentById, teams, claimedPredIds = null) {
   const chain = [agent.id]; // newest -> oldest
   const visited = new Set([agent.id]);
   let cur = agent;
   while (cur) {
-    const prev = typeof cur.labels?.["vs.restarted-from"] === "string"
-      ? cur.labels["vs.restarted-from"].trim()
-      : "";
-    if (!prev || prev === "start-brainstorm" || !RUNNER_ID_RE.test(prev) || visited.has(prev)) break;
-    const pred = agentById.get(prev);
-    if (!pred) break;
-    if (isDigestAgent(pred) || isSeatTranscript(pred) || !seatLabelsKnown(pred)) break;
-    const predWho = resolveAgentIdentity(pred, { teams, cwd: pred.cwd });
-    if (predWho.isOrphan || !predWho.teamId || predWho.teamId.toLowerCase() !== projectId.toLowerCase()) break;
-    visited.add(prev);
-    chain.push(prev);
-    cur = pred;
+    const hit = resolveValidReplacementTarget(cur, "vs.restarted-from", agentById, teams, projectId);
+    if (!hit) break;
+    if (visited.has(hit.prevId) || claimedPredIds?.has(hit.prevId)) break;
+    visited.add(hit.prevId);
+    claimedPredIds?.add(hit.prevId);
+    chain.push(hit.prevId);
+    cur = hit.pred;
   }
   return chain.reverse(); // oldest -> newest
 }
@@ -792,20 +849,28 @@ export function createChatAskIndex({
     dismissedCards = [],
     openDecisions = [],
   } = {}) {
-    const replacedIds = replacedChatAgentIds(agents);
+    const replacedIds = replacedChatAgentIds(agents, teams);
     const agentById = new Map((agents ?? []).filter((a) => a?.id).map((a) => [a.id, a]));
-    const eligible = [];
-    const keepIds = new Set();
+    const candidates = [];
     for (const agent of agents ?? []) {
       if (!isEligibleChatAskAgent(agent, replacedIds)) continue;
       const who = resolveAgentIdentity(agent, { teams, cwd: agent.cwd });
-      if (who.isOrphan || !who.teamId) continue;
+      if (who.isOrphan || who.teamMismatch || !who.teamId) continue;
       const team = (teams ?? []).find((t) => String(t?.id ?? "").toLowerCase() === String(who.teamId).toLowerCase());
       const projectId = team?.id ? String(team.id) : String(who.teamId);
       const projectName = team?.name ? String(team.name) : projectId;
-      const chainIds = restartChainIds(agent, projectId, agentById, teams);
+      candidates.push({ agent, who, projectId, projectName });
+    }
+    // M3: assign predecessor ownership deterministically to the newest live successor (stable id tie-break)
+    // so two live agents claiming the same predecessor never duplicate or resurrect an answered ask.
+    candidates.sort((a, b) => compareSuccessorPriority(a.agent, b.agent));
+    const claimedPredIds = new Set();
+    const eligible = [];
+    const keepIds = new Set();
+    for (const entry of candidates) {
+      const chainIds = restartChainIds(entry.agent, entry.projectId, agentById, teams, claimedPredIds);
       for (const cid of chainIds) keepIds.add(cid);
-      eligible.push({ agent, who, projectId, projectName, chainIds });
+      eligible.push({ ...entry, chainIds });
     }
 
     // Evict archived, closed, retired, replaced (unreferenced), or mock-seat entries immediately so they never linger.
