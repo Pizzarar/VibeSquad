@@ -57,6 +57,7 @@ import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
+import { isForbiddenRealHome } from "../test-guard.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
@@ -1820,6 +1821,7 @@ async function countBranchReviewFails(
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
   const file = logPath(team);
+  if (isForbiddenRealHome(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const full: LogEntry = {
     ts: new Date().toISOString(),
