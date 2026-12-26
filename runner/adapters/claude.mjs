@@ -109,6 +109,25 @@ export const CLAUDE_READY_SETTLE_MS = 1000;
 // Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs (keep in sync; runner/ stays independent of server/).
 // Bounds how long a /compact turn stays open waiting for compact_boundary after a leftover result or silent swallow.
 export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
+// bug-3849b: Claude CLI auto-compaction window for coordinators (leads & Buddies). 1M-context models (e.g. opus-5-6)
+// never auto-compact below VS's 300k hard cap under default `--autocompact auto`. Setting `--autocompact 250000` for
+// leads (150000 for Buddies) lets Claude CLI compact mid-turn and continue automatically before hitting the hard cap,
+// while normal turns under that window still get VS's focused between-turn /compact at 150k. Workers and text-only
+// seats are untouched (null).
+export const CLAUDE_AUTOCOMPACT_MIN_TOKENS = 100_000;
+export const CLAUDE_LEAD_AUTOCOMPACT_TOKENS = 250_000;
+export const CLAUDE_BUDDY_AUTOCOMPACT_TOKENS = 150_000;
+export function claudeAutoCompactTokens(meta = {}) {
+  if (isTextOnlyAgent(meta)) return null;
+  const explicit = Number(meta.autoCompactTokens);
+  if (Number.isFinite(explicit) && explicit >= CLAUDE_AUTOCOMPACT_MIN_TOKENS) {
+    return Math.floor(explicit);
+  }
+  const role = String(meta.role ?? meta.labels?.role ?? '').trim().toLowerCase();
+  if (role === 'lead') return CLAUDE_LEAD_AUTOCOMPACT_TOKENS;
+  if (role === 'brainstorm') return CLAUDE_BUDDY_AUTOCOMPACT_TOKENS;
+  return null;
+}
 const COMPACT_CMD_RE = /^\s*\/compact(?=\s|$)/i;
 
 // idea-3124: Claude Code stream-json task-notification parser (fail-open: unparsable/ambiguous -> { malformed: true }).
@@ -221,6 +240,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       if (textOnly) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
       const claudeEffort = canonicalClaudeEffort(meta.thinkingOptionId);
       if (claudeEffort) args.push('--effort', claudeEffort);
+      const autoCompact = claudeAutoCompactTokens(meta);
+      if (autoCompact) args.push('--autocompact', String(autoCompact));
       const gitGuard = isWorkerAgent(meta, env);
       const sourceGuard = usesSourceGuard(meta, env);
       if (sourceGuard && !env?.VS_ROLE && (meta.role || meta.labels?.role)) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
@@ -261,6 +282,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let interrupted = false; // an interrupt was issued: the next send opens its own turn (it does not merge)
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
       let compact = null; // null | { sawBoundary: boolean, timer: Timeout } while an explicit /compact awaits its boundary + result
+      let autoCompacting = false; // true while Claude CLI reports system/status status="compacting" mid-turn
       const stderrTail = []; // last stderr lines for error_during_execution and unexpected exit diagnostics (redacted + bounded)
       const clearCompact = () => {
         if (!compact) return;
@@ -297,10 +319,24 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           emit('status', { status: 'running' });
         }
         if (m.type === 'system' && m.subtype === 'init') emit('session', { sessionId: m.session_id, model: m.model });
+        else if (m.type === 'system' && m.subtype === 'status') {
+          if (m.status === 'compacting') {
+            autoCompacting = true;
+            emit('compacting', { active: true });
+          } else if (m.status === null && (autoCompacting || m.compact_result)) {
+            autoCompacting = false;
+            emit('compacting', {
+              active: false,
+              ...(typeof m.compact_result === 'string' && m.compact_result ? { result: m.compact_result } : {}),
+              ...(typeof m.compact_error === 'string' && m.compact_error ? { error: m.compact_error } : {}),
+            });
+          }
+        }
         else if (m.type === 'system' && m.subtype === 'compact_boundary') {
           // K0 probe 11-08: a `/compact <focus>` user turn emits this with compact_metadata {trigger, pre_tokens, post_tokens, ...}.
           // No assistant usage follows until the next real turn, so post_tokens is the "after" and also resets the context meter now.
           if (compact) compact.sawBoundary = true;
+          autoCompacting = false;
           const c = m.compact_metadata ?? {};
           const num = (v) => (Number.isFinite(v) ? v : undefined);
           emit('compacted', { before: num(c.pre_tokens), after: num(c.post_tokens), trigger: c.trigger, durationMs: num(c.duration_ms) });
@@ -346,6 +382,10 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             return;
           }
           if (compact && (pending === 1 || interrupted)) clearCompact();
+          if (autoCompacting) {
+            autoCompacting = false;
+            emit('compacting', { active: false });
+          }
           pending = Math.max(0, pending - 1);
           interrupted = false; // an interrupt flag lasts only until the turn it interrupts produces its result
           // A failed turn must read as an error (push "Agent Error", UI status), not a normal completion.
@@ -396,8 +436,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         if (stderrTail.length > 5) stderrTail.shift();
         emit('stderr', { line });
       });
-      child.on('error', (err) => { clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
+      child.on('error', (err) => { autoCompacting = false; clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
       child.on('exit', (code, signal) => {
+        autoCompacting = false;
         clearCompact();
         // Keep `error` unset so stderr text can never alter providerFaultOf / providerLimitKind classification.
         const stderr = !stopped && stderrTail.length && ((code !== 0 && code !== null) || Boolean(signal))
@@ -444,7 +485,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             stdin({ type: 'control_request', request_id: `int-${Date.now()}`, request: { subtype: 'interrupt' } });
           }
         },
-        kill() { stopped = true; clearCompact(); killTree(child); },
+        kill() { stopped = true; autoCompacting = false; clearCompact(); killTree(child); },
       };
     },
   };
