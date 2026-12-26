@@ -3,6 +3,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
@@ -36,7 +38,7 @@ test("Phone One Chat at 390x844 and 360x800 has visible >=44x44 attach button, P
       title: "★ OVERLORD · VibeSquad hub",
       status: "running",
       openToolName: "Bash",
-      cwd: "/home/brimblebean/.vibesquad/worktrees/VibeSquad/desk-phone-pwa-fixes-very-long-workspace-path",
+      cwd: join(homedir(), ".vibesquad", "worktrees", "VibeSquad", "desk-phone-pwa-fixes-very-long-workspace-path"),
       provider: "claude",
       model: "claude-opus-4-5",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
@@ -176,7 +178,7 @@ test("Phone One Chat Shift+Tab sends only one mode-change request", { skip: unav
       id: "rn-overlord",
       title: "★ OVERLORD · VibeSquad hub",
       status: "idle",
-      cwd: "/home/brimblebean/.vibesquad/worktrees/VibeSquad/desk-phone-pwa-fixes",
+      cwd: join(homedir(), ".vibesquad", "worktrees", "VibeSquad", "desk-phone-pwa-fixes"),
       provider: "claude",
       model: "claude-opus-4-5",
       currentModeId: "default",

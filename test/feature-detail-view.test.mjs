@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 import { featureTabId, resolveTabKind } from "../src/panes.ts";
 import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
 import { parkControl, planFromProposal, sendParkRequests } from "../src/featurePageActions.ts";
@@ -16,7 +17,7 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const SHOTS = process.env.FD_SHOTS || "";
-const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/03-feature.png";
+const REF_IMG = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "03-feature.png");
 const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
 
 const DEMO_NOW = etWallTimeToUtcMs(2026, 12, 22, 20, 36, 0);

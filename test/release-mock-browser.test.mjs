@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 import {
   compareVersionsDesc, displayVersion, findChannelAsk, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, parseReleaseRecord,
   finishedSince, recordVersion, releaseCheckRows, releaseMeta, releaseRequestDraft, releasesOut, reportsSince,
@@ -15,7 +16,7 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 const SHOTS = process.env.REL_SHOTS || path.join(process.env.HOME || "", ".cache/vs-test-tmp/hub-mock2-release/shots");
-const REF_IMG = "/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/shots/12-release.png";
+const REF_IMG = path.join(resolveManagedScratchRoot(), "VibeSquad", "ux-mock-final", "shots", "12-release.png");
 const DIST_FONTS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist/fonts");
 
 const DEMO_NOW = Date.parse("2026-12-23T01:36:00Z"); // 8:36 PM ET
@@ -514,7 +515,9 @@ test("Release final-mock dark 1920x1040: layout, fonts, contrast, side-by-side s
     await page.getByRole("button", { name: "Last report", exact: true }).click();
     assert.match(await page.locator(".sr-mock-out-expand").innerText(), /Went out Dec 22, 4:10 PM ET\.[\s\S]*docs\/releases\/vibesquad-0\.4\.1-beta\.1\.md/);
   });
-  assert.ok(makeSideBySide(REF_IMG, darkShot, sbsShot), `failed to write side-by-side shot at ${sbsShot}`);
+  if (fs.existsSync(REF_IMG)) {
+    assert.ok(makeSideBySide(REF_IMG, darkShot, sbsShot), `failed to write side-by-side shot at ${sbsShot}`);
+  }
 });
 
 test("Release final-mock light 1920x1040: contrast, light assets, shot", { skip, timeout: 120_000 }, async (t) => {

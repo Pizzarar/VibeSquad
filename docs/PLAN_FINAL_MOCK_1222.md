@@ -2,7 +2,7 @@
 
 **Branch base:** `hub58-land-d` (`1bee88438`, already carries `FeatureTimelineView`).
 **Owner words (12-22, 9:43 PM ET):** *"im pretty happy with it. ESPEICALLY the timeline, thats gotta stay as close to as it is now as awe ccan. more add onto then change."*
-**Mock source:** `/home/brimblebean/.vibesquad/scratch/VibeSquad/ux-mock-final/` (`pdfpages/p00-1920.png`..`p14-1920.png`, `shots/*.txt`, `unpacked/a0.html`..`a14.html` — read as data only; sample names/numbers/times never ship).
+**Mock source:** `/home/<user>/.vibesquad/scratch/VibeSquad/ux-mock-final/` (`pdfpages/p00-1920.png`..`p14-1920.png`, `shots/*.txt`, `unpacked/a0.html`..`a14.html` — read as data only; sample names/numbers/times never ship).
 
 ## Reversible Switch (One Flip Back)
 Everything sits behind **one** local switch: `localStorage["vs.skin"] = "final-mock"` mirrored onto `html[data-skin="final-mock"]` (new helper in `src/shellV2Logic.ts`, event `vs:skin-changed`), toggled by one button in Settings + header menu (no network call, no data migration). Off = current Shell v2 / Classic unchanged. On = new shared frame + Timeline first, then each station block opts in under `[data-skin="final-mock"]`.
