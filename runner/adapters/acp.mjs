@@ -421,10 +421,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
       let stopped = false; // set by kill(): pump() must not start another turn after the child is being torn down
       const queue = [];
-      let pendingSystem = systemPrompt || '';
+      let initialSystem = systemPrompt || '';
       // idea-2913: a refused shell request comes back to the model as the provider's own "user rejected" text, so the
       // read-only worker learns up front that a rejection is the allowlist, not a person, and keeps reviewing.
-      if (readOnly && !strictMode) pendingSystem = `${pendingSystem ? `${pendingSystem}\n\n` : ''}${READ_ONLY_DENY_NOTE}`;
+      if (readOnly && !strictMode) initialSystem = `${initialSystem ? `${initialSystem}\n\n` : ''}${READ_ONLY_DENY_NOTE}`;
+      let pendingSystem = initialSystem;
       let replaying = false; // session/load replays the old transcript as session/update; our log already has it
       let activeModel = model;
       let configOptions = [];
@@ -510,6 +511,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
+      let compactStarted = false; // a compaction-started marker arrived and has not yet completed
+      let compactReArmed = false; // a compaction already emitted/re-armed rules; ignore a late/repeated completed marker without a new start
       let compactHeld = null; // the usage_update held back during that prompt: applied if the prompt did not compact after all
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
 
@@ -571,7 +574,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
             case 'session_info_update': {
               const c = compactMarker(u);
-              if (compacting && c?.status === 'completed' && !compactSeen) { compactSeen = true; emit('compacted', { before: ctxNow || undefined, trigger: c.reason ?? 'manual' }); }
+              if (c?.status === 'started') {
+                compactStarted = true;
+                compactReArmed = false;
+              } else if (c?.status === 'completed' && !compactSeen) {
+                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) break;
+                compactSeen = true;
+                compactStarted = false;
+                compactReArmed = true;
+                if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+                emit('compacted', { before: ctxNow || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
+              }
               break;
             }
             default: break;
@@ -929,8 +942,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         while (queue[0]?.steerOnly) steers.push(queue.shift());
         const real = queue.shift();
         const next = steers.length ? { text: [...steers.map((q) => q.text), real.text].join('\n\n'), images: [...steers.flatMap((q) => q.images ?? []), ...(real.images ?? [])] } : real;
+        const compactPrompt = COMPACT_PROMPT_RE.test(next.text);
         let text = next.text;
-        if (pendingSystem) text = `${pendingSystem}\n\n${text}`; // ACP has no system slot: lead the first turn with it
+        const sentSystem = !compactPrompt && pendingSystem ? pendingSystem : '';
+        if (sentSystem) text = `${sentSystem}\n\n${text}`; // ACP has no system slot: lead the first turn (and first turn after compaction) with it
         if (!running) {
           running = true;
           // A fresh turn after an idle gap: a prior turn's failure must not be read as this turn's cause. A queued
@@ -945,7 +960,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('stderr', { line: 'agent does not advertise promptCapabilities.image; images dropped' });
         }
         const prompt = [{ type: 'text', text }, ...(imageCapable ? images.map((i) => ({ type: 'image', data: i.data, mimeType: i.mimeType })) : [])];
-        const compactPrompt = COMPACT_PROMPT_RE.test(text);
         compacting = compactPrompt;
         compactSeen = false;
         compactHeld = null;
@@ -972,7 +986,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             meterId = randomUUID();
             emit('meter_start', { meterId });
           }
-          pendingSystem = '';
+          if (sentSystem) pendingSystem = '';
           const ctxStart = ctxPrev;
           turnRefusal = null;
           let r = await request('session/prompt', { sessionId, prompt });
@@ -1010,10 +1024,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (after !== undefined) afterSource = 'transcript';
             }
             if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
+            if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+            compactReArmed = true;
+            compactStarted = false;
             ctxNow = 0;
             ctxPrev = null;
             if (after !== undefined) usage = { contextTokens: after, estimated: true, compacted: true };
           } else {
+            if (compactPrompt) compactStarted = false;
+            else if (!compactSeen && !compactStarted) compactReArmed = false;
             if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
             let estimated = false;
             if (!tok && ctxNow > 0 && ctxStart !== null) {
@@ -1051,6 +1070,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         } catch (e) {
           interruptMeter();
           compacting = false;
+          compactStarted = false;
+          if (sentSystem && !pendingSystem) pendingSystem = sentSystem;
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
