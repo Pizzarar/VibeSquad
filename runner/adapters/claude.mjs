@@ -11,6 +11,7 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
+import { formatStderrTail, redactStderr } from '../provider-errors.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
@@ -173,6 +174,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let interrupted = false; // an interrupt was issued: the next send opens its own turn (it does not merge)
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
       let compact = null; // null | { sawBoundary: boolean, timer: Timeout } while an explicit /compact awaits its boundary + result
+      const stderrTail = []; // last stderr lines for error_during_execution and unexpected exit diagnostics (redacted + bounded)
       const clearCompact = () => {
         if (!compact) return;
         clearTimeout(compact.timer);
@@ -254,16 +256,53 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           interrupted = false; // an interrupt flag lasts only until the turn it interrupts produces its result
           // A failed turn must read as an error (push "Agent Error", UI status), not a normal completion.
           if (isError) {
-            emit('error', { message: (typeof m.result === 'string' && m.result) || m.subtype || 'turn failed', ...(m.subtype ? { subtype: String(m.subtype) } : {}) }); // subtype: server providerFaultOf tells a task failure from a provider one
+            const subtype = m.subtype ? String(m.subtype) : '';
+            const isTaskSubtype = /^error_/i.test(subtype);
+            const resultText = typeof m.result === 'string' && m.result.trim() ? m.result.trim() : '';
+            const errorList = Array.isArray(m.errors)
+              ? m.errors.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean).map(redactStderr).join(' | ').slice(-600)
+              : '';
+            const errStr = typeof m.error === 'string' && m.error.trim() ? redactStderr(m.error.trim()).slice(-600) : '';
+            const detail = resultText || errorList || errStr;
+            const stderr = formatStderrTail(stderrTail);
+            let message;
+            if (resultText) message = resultText;
+            else if (detail) message = isTaskSubtype ? `${subtype}: ${detail}` : detail;
+            else {
+              const base = subtype || 'turn failed';
+              if (isTaskSubtype) {
+                const notes = [];
+                if (typeof m.stop_reason === 'string' && m.stop_reason.trim() && m.stop_reason.trim() !== subtype) {
+                  notes.push(`stop_reason=${redactStderr(m.stop_reason.trim()).slice(0, 64)}`);
+                }
+                if (stderr) notes.push(`stderr: ${stderr}`);
+                message = notes.length ? `${base} (${notes.join('; ')})` : base;
+              } else {
+                // Preserve non-error_* message text so providerFaultOf / providerLimitKind classification is unchanged.
+                message = base;
+              }
+            }
+            emit('error', {
+              message,
+              ...(subtype ? { subtype } : {}),
+              ...(!detail && stderr ? { stderr } : {}),
+            }); // subtype: server providerFaultOf tells a task failure from a provider one
           }
           emit('turn_done', { stopReason: m.stop_reason ?? m.subtype, costUsd: m.total_cost_usd });
           emit('status', { status: 'idle' });
           if (pending > 0 && !stopped) emit('status', { status: 'running' }); // a follow-up turn (steer/interrupt) now runs
         }
       });
-      lineReader(child.stderr, (line) => emit('stderr', { line }));
+      lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
       child.on('error', (err) => { clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
-      child.on('exit', (code, signal) => { clearCompact(); onExit({ code, signal }); });
+      child.on('exit', (code, signal) => {
+        clearCompact();
+        // Keep `error` unset so stderr text can never alter providerFaultOf / providerLimitKind classification.
+        const stderr = !stopped && stderrTail.length && ((code !== 0 && code !== null) || Boolean(signal))
+          ? formatStderrTail(stderrTail)
+          : '';
+        onExit({ code, signal, ...(stderr ? { stderr } : {}) });
+      });
       let settled = false;
       const ready = new Promise((resolve, reject) => {
         const timer = setTimeout(() => { settled = true; resolve(); }, readySettleMs);

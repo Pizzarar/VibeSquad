@@ -7,7 +7,8 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
-import { REGION_BLOCKED_RE } from '../provider-errors.mjs';
+import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-errors.mjs';
+export { redactStderr };
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
@@ -144,20 +145,6 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
 }
-// A pure-number value of a count/limit field (max_tokens: 4096, input_tokens=120) is not a secret; password/secret/key/token VALUES still are.
-const NUMERIC_FIELD_RE = /tokens$|(?:^|_)(?:max|min|num|count|limit|size|length|total)(?:_|$)/i;
-// Token-like strings out of agent stderr before it is quoted in an error (Bearer, sk-, *_TOKEN/KEY/SECRET= values, JWTs, long base64).
-export function redactStderr(line) {
-  return String(line)
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    // NAME=value, NAME: value and quoted JSON ("access_token":"abc"). A bare `:` followed by a plain word is ordinary error text
-    // ("invalid api_key: missing"): only a value with a digit, 20+ chars, or in quotes is redacted there; `=` always is.
-    .replace(/["']?\b([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Za-z0-9_]*)(["']?)\s*([=:])\s*(["']?)([^\s"',}]+)["']?/gi,
-      (all, name, nq, sep, vq, val) => (NUMERIC_FIELD_RE.test(name) && /^\d+$/.test(val) ? all : sep === '=' || nq || vq || /\d/.test(val) || val.length >= 20 ? `${name}=[redacted]` : all))
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[redacted]')
-    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]');
-}
 // An ACP error response as text: message plus its data (string or {message|details|error}) and, when that adds nothing, the stderr tail.
 export function rpcErrorText(err, stderrTail = []) {
   const base = String(err?.message ?? 'error');
@@ -165,7 +152,10 @@ export function rpcErrorText(err, stderrTail = []) {
   const detail = typeof d === 'string' ? d : (d && (d.message ?? d.details ?? d.error)) ? String(d.message ?? d.details ?? d.error) : '';
   const parts = [base];
   if (detail && detail !== base) parts.push(detail);
-  else if (!detail && stderrTail.length) parts.push(`stderr: ${stderrTail.map(redactStderr).join(' | ').slice(-600)}`);
+  else if (!detail && stderrTail.length) {
+    const tail = formatStderrTail(stderrTail);
+    if (tail) parts.push(`stderr: ${tail}`);
+  }
   return parts.join(': ');
 }
 // The one line (stderr event, session error, exit reason) for a profile model the session does not advertise. Names provider, requested id and
@@ -645,11 +635,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (modelUnavailable) lastError = modelUnavailable;
         }
         const why = !stopped && !cancelling && lastError && ((code !== 0 && code !== null) || modelUnavailable);
+        // Keep `error` and `failureFlags` unchanged when there was no RPC error so stderr text can never alter fault classification.
+        const stderr = !stopped && !cancelling && !why && stderrTail.length && ((code !== 0 && code !== null) || Boolean(signal))
+          ? formatStderrTail(stderrTail)
+          : '';
         // A model-unavailable start is this spawn's problem, not the provider's: `modelUnavailable` (never `upstream`) makes the backend fail this one spawn over without a provider cap.
         const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')
           ? { regionBlocked: true, upstream: false }
           : modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) };
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}) });
+        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
       });
 
       const ready = (async () => {
