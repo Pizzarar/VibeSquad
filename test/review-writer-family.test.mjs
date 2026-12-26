@@ -1528,6 +1528,34 @@ test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other C
   assert.equal(roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: CLAUDE_REVIEW_CAPS }).reviewWaits?.kind, "capped");
 });
 
+test("idea-3382 roleSpawnProfile: only a pin in authorizedReviewPins lifts the Opus tierA-only rule; automatic routes and independence unchanged", () => {
+  const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, records: [models], modelsKnown: true }, caps: CLAUDE_REVIEW_CAPS, ...opts });
+  const OPUS = { provider: "claude", model: "claude-opus-5-5" };
+  const shape = (r) => ({ model: r.profile?.model, cc: r.route?.claudeCross, waits: r.reviewWaits && [r.reviewWaits.kind, r.reviewWaits.crossReason] });
+  // No list (every caller but the hook's own grant), an empty list, or a list naming another model: the pin waits.
+  for (const authorizedReviewPins of [undefined, [], ["claude-fable-5-2"], ["claude-sonnet-5-5"]]) {
+    const r = route(["sonnet"], { override: OPUS, ...(authorizedReviewPins ? { authorizedReviewPins } : {}) });
+    assert.deepEqual(shape(r).waits, ["tierA-only", "opus-review-tierA-only"], JSON.stringify(authorizedReviewPins));
+    assert.equal(route(["sonnet"], { explicitModel: "claude-opus-5-5", ...(authorizedReviewPins ? { authorizedReviewPins } : {}) }).reviewWaits?.kind, "tierA-only");
+  }
+  // Covered (exact id, or the same model line): the pin runs as a cross review on Sonnet-written work.
+  for (const authorizedReviewPins of [["claude-opus-5-5"], ["opus"], ["anthropic/claude-opus-5-5"]]) {
+    assert.deepEqual(shape(route(["sonnet"], { override: OPUS, authorizedReviewPins })), {
+      model: "claude-opus-5-5", cc: { reviewer: "opus", mode: "cross", model: "claude-opus-5-5", writers: ["sonnet"] }, waits: undefined,
+    }, JSON.stringify(authorizedReviewPins));
+  }
+  // A covered pin on the writer's own line still waits on the line rule.
+  assert.deepEqual(shape(route(["opus"], { override: OPUS, authorizedReviewPins: ["claude-opus-5-5"] })).waits, ["pinned", "same-model:opus free=sonnet+haiku"]);
+  // Automatic routes never take the pin list: Sonnet+Haiku wrote, Opus is free, the route is the same with or without it.
+  assert.deepEqual(shape(route(["sonnet", "haiku"], { authorizedReviewPins: ["claude-opus-5-5"] })), shape(route(["sonnet", "haiku"])));
+  assert.notEqual(route(["sonnet", "haiku"], { authorizedReviewPins: ["claude-opus-5-5"] }).profile?.model, "claude-opus-5-5");
+  // tierA stakes: the list changes nothing (tierA-security independence is the hook's requiresIndependent gate,
+  // asserted in "1798 hook refusals": a Claude Opus pin on Claude work at tierA-security is refused).
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    assert.deepEqual(shape(route(["sonnet"], { override: OPUS, stakes, authorizedReviewPins: ["claude-opus-5-5"] })), shape(route(["sonnet"], { override: OPUS, stakes })), stakes);
+  }
+});
+
 // ---- idea-2217 (owner rule 12-11 via Rif3/EFI: "models can self review when caps are met").
 test("2217 roleSpawnProfile: all capped + a non-writer line free -> that line (cross); tierA prefers Opus; Haiku before self", () => {
   const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, records: [models], modelsKnown: opts.known ?? true }, caps: opts.caps ?? CLAUDE_REVIEW_CAPS, ...(opts.override ? { override: opts.override } : {}), ...(opts.stakes ? { stakes: opts.stakes } : {}) });
