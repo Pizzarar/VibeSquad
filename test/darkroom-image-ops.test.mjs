@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { deflateSync } from "node:zlib";
 import pngjs from "pngjs";
 import {
   MAX_DIMENSION,
+  MAX_PIXEL_BUDGET_BYTES,
   cropPng,
   cutoutBackgroundPng,
   inspectPngHeader,
@@ -450,4 +452,115 @@ test("sliceSpriteSheetPng refuses invalid grid specs and uneven dimensions", () 
   assert.throws(() => sliceSpriteSheetPng(sheet, { cellWidth: 0, cellHeight: 2 }), RangeError);
   assert.throws(() => sliceSpriteSheetPng(sheet, { cols: 8193, rows: 1 }), RangeError);
   assert.throws(() => sliceSpriteSheetPng(sheet, { cellWidth: 2, cellHeight: 2, skipEmpty: 1 }), TypeError);
+});
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function buildRawPng({ width, height, bitDepth = 8, colorType = 6, interlace = 0, rawData }) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bitDepth;
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = interlace;
+  const idat = deflateSync(rawData);
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("H1: refuses CRC-valid small-IHDR interlaced (Adam7) IDAT bomb across all ops with bounded memory and time", () => {
+  // 1x1 Adam7 RGBA PNG should inflate to exactly 5 bytes (1 filter + 4 RGBA).
+  // Pack 64 MiB of zeros into a tiny CRC-valid IDAT (~65 KiB compressed).
+  const bomb = buildRawPng({
+    width: 1,
+    height: 1,
+    bitDepth: 8,
+    colorType: 6,
+    interlace: 1,
+    rawData: Buffer.alloc(64 * 1024 * 1024, 0),
+  });
+  assert.ok(bomb.length < 256 * 1024, `expected compact bomb, got ${bomb.length} bytes`);
+
+  const heapBefore = process.memoryUsage().heapUsed;
+  const rssBefore = process.memoryUsage().rss;
+  const t0 = performance.now();
+
+  assert.throws(() => cropPng(bomb, { x: 0, y: 0, width: 1, height: 1 }), /expands past the expected 5 bytes/i);
+  assert.throws(() => resizePng(bomb, { scale: 2 }), /expands past the expected 5 bytes/i);
+  assert.throws(() => cutoutBackgroundPng(bomb), /expands past the expected 5 bytes/i);
+  assert.throws(() => sliceSpriteSheetPng(bomb, { cols: 1, rows: 1 }), /expands past the expected 5 bytes/i);
+
+  const elapsedMs = performance.now() - t0;
+  const heapDelta = process.memoryUsage().heapUsed - heapBefore;
+  const rssDelta = process.memoryUsage().rss - rssBefore;
+  assert.ok(elapsedMs < 500, `bomb refusal took too long: ${elapsedMs.toFixed(1)} ms`);
+  assert.ok(heapDelta < 16 * 1024 * 1024, `heap grew too much: ${heapDelta} bytes`);
+  assert.ok(rssDelta < 32 * 1024 * 1024, `rss grew too much: ${rssDelta} bytes`);
+
+  // A valid 1x1 Adam7 interlaced PNG still decodes cleanly.
+  const validInterlaced = buildRawPng({
+    width: 1,
+    height: 1,
+    bitDepth: 8,
+    colorType: 6,
+    interlace: 1,
+    rawData: Buffer.from([0, 10, 20, 30, 255]),
+  });
+  assert.deepEqual(readPixels(cropPng(validInterlaced, { x: 0, y: 0, width: 1, height: 1 })), {
+    width: 1,
+    height: 1,
+    rows: [[[10, 20, 30, 255]]],
+  });
+});
+
+test("L3: legitimate 16-bit PNGs decode across ops while oversized 16-bit headers fail pixel budget before allocation", () => {
+  // Valid 2x2 16-bit RGBA PNG: 2 rows * (1 filter + 2 * 8 bytes) = 34 bytes
+  const raw = Buffer.alloc(34, 0);
+  // Row 0: (0,0) = red, (1,0) = green
+  raw[1] = 0xff; raw[2] = 0xff; raw[7] = 0xff; raw[8] = 0xff;
+  raw[11] = 0xff; raw[12] = 0xff; raw[15] = 0xff; raw[16] = 0xff;
+  // Row 1: (0,1) = blue, (1,1) = magenta
+  raw[22] = 0xff; raw[23] = 0xff; raw[24] = 0xff; raw[25] = 0xff;
+  raw[26] = 0xff; raw[27] = 0xff; raw[30] = 0xff; raw[31] = 0xff; raw[32] = 0xff; raw[33] = 0xff;
+
+  const png16 = buildRawPng({ width: 2, height: 2, bitDepth: 16, colorType: 6, rawData: raw });
+  assert.deepEqual(inspectPngHeader(png16), { width: 2, height: 2, bitDepth: 16, colorType: 6 });
+  assert.deepEqual(readPixels(cropPng(png16, { x: 0, y: 0, width: 2, height: 1 })), {
+    width: 2,
+    height: 1,
+    rows: [[R, G]],
+  });
+  assert.equal(sliceSpriteSheetPng(png16, { cols: 2, rows: 2 }).length, 4);
+
+  // 8192x8192 16-bit needs 512 MiB > MAX_PIXEL_BUDGET_BYTES (256 MiB): refused at header check before decode.
+  const huge16 = makeFakeIhdrPng(8192, 8192);
+  huge16[24] = 16; // 16-bit
+  huge16[25] = 6;  // RGBA
+  assert.ok(8192 * 8192 * 8 > MAX_PIXEL_BUDGET_BYTES);
+  assert.throws(() => inspectPngHeader(huge16), /16-bit.*pixel memory budget/i);
+  assert.throws(() => cropPng(huge16, { x: 0, y: 0, width: 1, height: 1 }), /pixel memory budget/i);
+  assert.throws(() => sliceSpriteSheetPng(huge16, { cols: 1, rows: 1 }), /pixel memory budget/i);
 });

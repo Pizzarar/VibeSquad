@@ -1,13 +1,47 @@
+import { inflateSync } from "node:zlib";
 import pngjs from "pngjs";
 
 const { PNG } = pngjs;
 
 export const MAX_DIMENSION = 8192;
+export const MAX_PIXEL_BUDGET_BYTES = 256 * 1024 * 1024;
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MIN_IHDR_BYTES = 33; // 8 signature + 4 length + 4 "IHDR" + 13 data + 4 CRC
 const IHDR_DATA_LENGTH = 13;
 const SCALE_EPSILON = 1e-9;
+
+const COLOR_TYPE_SPEC = {
+  0: { channels: 1, depths: new Set([1, 2, 4, 8, 16]) }, // Grayscale
+  2: { channels: 3, depths: new Set([8, 16]) },          // RGB
+  3: { channels: 1, depths: new Set([1, 2, 4, 8]) },     // Palette
+  4: { channels: 2, depths: new Set([8, 16]) },          // Grayscale + Alpha
+  6: { channels: 4, depths: new Set([8, 16]) },          // RGBA
+};
+
+const ADAM7_PASSES = [
+  [0, 8, 0, 8],
+  [4, 8, 0, 8],
+  [0, 4, 4, 8],
+  [2, 4, 0, 4],
+  [0, 2, 2, 4],
+  [1, 2, 0, 2],
+  [0, 1, 1, 2],
+];
+
+function expectedInflatedBytes(width, height, bitDepth, channels, interlaceMethod) {
+  if (interlaceMethod === 0) {
+    return (1 + Math.ceil((width * channels * bitDepth) / 8)) * height;
+  }
+  let total = 0;
+  for (const [xStart, xStep, yStart, yStep] of ADAM7_PASSES) {
+    if (width <= xStart || height <= yStart) continue;
+    const passW = Math.ceil((width - xStart) / xStep);
+    const passH = Math.ceil((height - yStart) / yStep);
+    total += (1 + Math.ceil((passW * channels * bitDepth) / 8)) * passH;
+  }
+  return total;
+}
 
 function toBuffer(input) {
   if (Buffer.isBuffer(input)) return input;
@@ -31,15 +65,7 @@ function assertNonNegativeInt(value, label) {
   return value;
 }
 
-/**
- * Validate a PNG's signature and IHDR header before decoding/allocating pixel buffers.
- * Refuses malformed headers and any width or height above MAX_DIMENSION (8192 px).
- *
- * @param {Buffer | Uint8Array} input
- * @returns {{ width: number, height: number, bitDepth: number, colorType: number }}
- */
-export function inspectPngHeader(input) {
-  const buf = toBuffer(input);
+function parsePngHeader(buf) {
   if (buf.length < MIN_IHDR_BYTES) {
     throw new RangeError(`Invalid PNG: buffer too short (${buf.length} bytes).`);
   }
@@ -53,17 +79,109 @@ export function inspectPngHeader(input) {
   }
   const width = assertDimension(buf.readUInt32BE(16), "PNG width");
   const height = assertDimension(buf.readUInt32BE(20), "PNG height");
+  const bitDepth = buf[24];
+  const colorType = buf[25];
+  const compressionMethod = buf[26];
+  const filterMethod = buf[27];
+  const interlaceMethod = buf[28];
+
+  const spec = COLOR_TYPE_SPEC[colorType];
+  if (!spec || !spec.depths.has(bitDepth)) {
+    throw new RangeError(`Invalid PNG: unsupported color type (${colorType}) or bit depth (${bitDepth}).`);
+  }
+  if (compressionMethod !== 0 || filterMethod !== 0) {
+    throw new RangeError("Invalid PNG: unsupported compression or filter method.");
+  }
+  if (interlaceMethod !== 0 && interlaceMethod !== 1) {
+    throw new RangeError(`Invalid PNG: unsupported interlace method (${interlaceMethod}).`);
+  }
+
+  const bytesPerPixel = bitDepth > 8 ? 8 : 4;
+  if (width * height * bytesPerPixel > MAX_PIXEL_BUDGET_BYTES) {
+    throw new RangeError(
+      `PNG image (${width}x${height}, ${bitDepth}-bit) exceeds the ${Math.round(MAX_PIXEL_BUDGET_BYTES / (1024 * 1024))} MiB pixel memory budget.`,
+    );
+  }
+
+  const expectedRawBytes = expectedInflatedBytes(width, height, bitDepth, spec.channels, interlaceMethod);
   return {
     width,
     height,
-    bitDepth: buf[24],
-    colorType: buf[25],
+    bitDepth,
+    colorType,
+    interlaceMethod,
+    channels: spec.channels,
+    expectedRawBytes,
   };
+}
+
+/**
+ * Validate a PNG's signature and IHDR header before decoding/allocating pixel buffers.
+ * Refuses malformed headers, any width or height above MAX_DIMENSION (8192 px),
+ * and images that exceed the bit-depth-aware pixel memory budget.
+ *
+ * @param {Buffer | Uint8Array} input
+ * @returns {{ width: number, height: number, bitDepth: number, colorType: number }}
+ */
+export function inspectPngHeader(input) {
+  const { width, height, bitDepth, colorType } = parsePngHeader(toBuffer(input));
+  return { width, height, bitDepth, colorType };
+}
+
+function assertBoundedIdatInflate(buf, header) {
+  const idatChunks = [];
+  let offset = 8;
+  let seenIhdr = false;
+  let seenIend = false;
+
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      throw new RangeError("Invalid PNG: truncated chunk header.");
+    }
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const nextOffset = dataEnd + 4;
+    if (nextOffset > buf.length) {
+      throw new RangeError(`Invalid PNG: truncated ${type} chunk.`);
+    }
+    if (type === "IHDR") {
+      if (seenIhdr) throw new RangeError("Invalid PNG: duplicate IHDR chunk.");
+      seenIhdr = true;
+    } else if (type === "IDAT") {
+      idatChunks.push(buf.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      seenIend = true;
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  if (!seenIend) {
+    throw new RangeError("Invalid PNG: missing IEND chunk.");
+  }
+  if (idatChunks.length === 0) {
+    throw new RangeError("Invalid PNG: missing IDAT image data.");
+  }
+
+  const idat = idatChunks.length === 1 ? idatChunks[0] : Buffer.concat(idatChunks);
+  try {
+    inflateSync(idat, { maxOutputLength: header.expectedRawBytes });
+  } catch (error) {
+    if (error?.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new RangeError(
+        `Invalid PNG: compressed image data expands past the expected ${header.expectedRawBytes} bytes.`,
+      );
+    }
+    throw new RangeError(`Invalid PNG: corrupted image data (${error?.message || "inflate failed"}).`);
+  }
 }
 
 function decodePng(input) {
   const buf = toBuffer(input);
-  inspectPngHeader(buf);
+  const header = parsePngHeader(buf);
+  assertBoundedIdatInflate(buf, header);
   const png = PNG.sync.read(buf);
   assertDimension(png.width, "PNG width");
   assertDimension(png.height, "PNG height");
