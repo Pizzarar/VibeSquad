@@ -365,7 +365,8 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       if (args.some(a => a === '-delete' || a.startsWith('-fprint') || a.startsWith('-fls'))) return check(cwd, [DYNAMIC_TARGET]);
       for (const [i, arg] of args.entries()) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(arg)) continue;
-        const end = args.findIndex((a, j) => j > i && (a === ';' || (a === '+' && args[j - 1] === '{}')));
+        const allowsPlus = arg === '-exec' || arg === '-execdir';
+        const end = args.findIndex((a, j) => j > i && (a === ';' || (allowsPlus && a === '+' && args[j - 1] === '{}')));
         const word = args[i + 1] ?? '';
         // 1219C-G grok r6 H1: only a read command may run on the matches (a `{}` in the command word is computed too).
         const subArgs = args.slice(i + 2, end < 0 ? undefined : end);

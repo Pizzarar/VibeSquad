@@ -1288,6 +1288,8 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   }
   assert.match(refuse(`find . -exec diff + --output=out.txt {} \\;`) ?? '', /vs review read-only: diff under xargs or find -exec/);
   assert.match(refuse(`find . -execdir diff + --output=out.txt {} \\;`) ?? '', /vs review read-only: diff under xargs or find -exec/);
+  assert.match(refuse(`echo y | find . -okdir diff {} + --output=out.txt \\;`) ?? '', /vs review read-only: diff under xargs or find -exec/);
+  assert.match(refuse(`echo y | find . -ok diff {} + --output=out.txt \\;`) ?? '', /vs review read-only: diff under xargs or find -exec/);
   // Reads through the same forms still run.
   for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l',
     `echo ${shim} | xargs -I{} head -n 5 {}`, `find ${out} -type f -exec sha256sum {} \\;`, `echo ${shim} | xargs /usr/bin/stat`,
