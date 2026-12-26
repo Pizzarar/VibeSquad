@@ -617,6 +617,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [projectOverview, setProjectOverview] = useState(false);
   const [overviewRequest, setOverviewRequest] = useState(0);
   const overviewHeadingRef = useRef<HTMLHeadingElement>(null);
+  const restoreFocusAfterOverviewCloseRef = useRef(false);
+  const navFocusInitRef = useRef(navGen);
   // Keep reload consistent with initial projectOverview=false by clearing any persisted vsOverview flag on load (idea-3560).
   useEffect(() => { clearOverviewHistoryFlag(); }, []);
   const exitOverviewInPlace = () => {
@@ -639,6 +641,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     setOverviewRequest(n => n + 1);
   };
   const closeProjectOverview = () => {
+    restoreFocusAfterOverviewCloseRef.current = true;
     setOverviewTab("overview");
     setProjectOverview(false);
     if (overviewBackInFlight()) cancelOverviewReopen();
@@ -1818,6 +1821,43 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     });
     return () => cancelAnimationFrame(raf);
   }, [overviewRequest, overviewOpen]);
+  const restoreLostFocus = (preferOverview: boolean) => {
+    if (typeof requestAnimationFrame !== "function" || typeof document === "undefined") return;
+    const raf = requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement && active.isConnected) return;
+      if (preferOverview && overviewHeadingRef.current?.isConnected) {
+        overviewHeadingRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const activeTab = [...document.querySelectorAll<HTMLButtonElement>('button[id^="station-tab-"][aria-pressed="true"]')]
+        .find(el => el.getClientRects().length > 0);
+      if (activeTab) {
+        activeTab.focus({ preventScroll: true });
+        return;
+      }
+      const navSummary = document.querySelector<HTMLElement>(".shell-v2-cockpit-menu > summary");
+      if (navSummary && navSummary.getClientRects().length > 0) {
+        navSummary.focus({ preventScroll: true });
+        return;
+      }
+      mainRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  };
+  // Restore keyboard focus when Back to Cockpit unmounts the overview and its close button (idea-3672).
+  useEffect(() => {
+    if (overviewOpen || !restoreFocusAfterOverviewCloseRef.current) return;
+    restoreFocusAfterOverviewCloseRef.current = false;
+    return restoreLostFocus(false);
+  }, [overviewOpen]);
+  // Restore keyboard focus if Back/Forward unmounts the focused element (idea-3672).
+  useEffect(() => {
+    if (!landedGen || landedGen === navFocusInitRef.current) return;
+    navFocusInitRef.current = landedGen;
+    if (mode === "decisions" || (mode === "chat" && pendingChatFocusRef.current)) return;
+    return restoreLostFocus(overviewOpen);
+  }, [landedGen, mode, overviewOpen]);
   const showProjectView = !opening && (overviewOpen || (!cockpit && (mode === "project" || ((mode === "return" || mode === "home") && !owner))));
   const overviewBody = showProjectView ? (
     <>
@@ -1929,7 +1969,15 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   ) : null;
   const projectView = showProjectView ? (
     <div className="boring-dashboard-wrap" data-testid="boring-project-view">
-      {overviewOpen && !mockSingleBar && <div className="boring-project-heading"><h2 ref={overviewHeadingRef} tabIndex={-1} data-testid="boring-overview-title">Project overview</h2></div>}
+      {overviewOpen && !mockSingleBar && (
+        <div className="boring-project-heading">
+          <h2 ref={overviewHeadingRef} tabIndex={-1} data-testid="boring-overview-title">Project overview</h2>
+          <button type="button" className="boring-overview-back-cockpit" data-testid="boring-overview-back-cockpit"
+            onClick={closeProjectOverview}>
+            Back to Cockpit
+          </button>
+        </div>
+      )}
       {mockSingleBar ? (
         <MockWindowFrame
           title={view ? `Project: ${view.team.name}` : "Project"}
@@ -2021,7 +2069,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         overview={overviewOpen}
         overviewRequest={overviewRequest}
         navGen={navGen}
-        onCockpit={overviewOpen ? closeProjectOverview : undefined}
         onClassic={() => {
           setShellCardId(undefined);
           focusClassic.current = true;

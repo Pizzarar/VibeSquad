@@ -174,7 +174,7 @@ const TEAMS = [
   },
 ];
 
-async function withApp(t, { skin = "off", agents, scheduler, decisions = [], url = "/?team=vibesquad&focus=1", viewport = { width: 1440, height: 900 } }, body) {
+async function withApp(t, { skin = "off", agents, scheduler, decisions = [], answerHandler = null, url = "/?team=vibesquad&focus=1", viewport = { width: 1440, height: 900 } }, body) {
   const skinInit = skin === "off" ? `localStorage.setItem("vs.skin","off");` : `localStorage.setItem("vs.skin","final-mock");`;
   const schedJson = JSON.stringify(scheduler ?? { projects: { vibesquad: { waveNumber: 1 } }, work: [], laneNext: {}, promises: [] });
   let decisionItems = [...decisions];
@@ -197,6 +197,7 @@ async function withApp(t, { skin = "off", agents, scheduler, decisions = [], url
         [/\/__vibesquad\/return(?:\?|$)/, r => r.fulfill({ json: { projects: [] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisionItems } })],
+        ...(answerHandler ? [["**/__vibesquad/decisions/answer", r => answerHandler(r, next => { decisionItems = next; })]] : []),
         [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
         [/\/__vibesquad\/proposals(?:\/|\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [], stages: {} } })],
       ],
@@ -822,4 +823,118 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
     await page.waitForFunction(() => location.search.includes("team=other") && location.search.includes("agent=station%3Atimeline"));
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case C: Forward leaves overview back to other station");
   });
+});
+
+test("idea-3660: send settling while a station covers mounted Decide (skin off) shows notice in visible AnswerNoticeDock", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  const initial = [
+    {
+      id: "d-cover",
+      ask: "Ship while covered?",
+      kind: "answer",
+      decides: "Release gate",
+      squad: "vibesquad",
+      lane: "hub",
+      ts: Date.now() - 1000,
+      source: "log",
+      structured: true,
+      lean: "Yes",
+      alts: [],
+    },
+  ];
+  let releaseAnswer;
+  const answerGate = new Promise(resolve => { releaseAnswer = resolve; });
+  await withApp(t, {
+    skin: "off",
+    agents,
+    decisions: initial,
+    url: "/?team=vibesquad&view=decisions",
+    answerHandler: async (r, setItems) => {
+      const req = r.request().postDataJSON();
+      await answerGate;
+      setItems([]);
+      return r.fulfill({ json: { ok: true, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "delivered" })) } });
+    },
+  }, async page => {
+    await page.getByTestId("boring-decisions-view").waitFor();
+    const input = page.locator('[data-testid="boring-decision-input-d-cover"]:visible').first();
+    await input.waitFor({ timeout: 5000 });
+    await input.fill("Yes, ship it");
+    await page.getByTestId("boring-decision-send-btn").click();
+    await page.getByTestId("boring-decision-send-now-btn").click();
+
+    // Cover the mounted Decide page with Timeline before the answer request settles.
+    await page.locator("#station-tab-timeline").click();
+    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 5000 });
+    releaseAnswer();
+
+    const dock = page.getByTestId("answer-notice-dock");
+    await dock.waitFor({ state: "visible", timeout: 8000 });
+    const notice = dock.getByTestId("answer-notice-sent:d-cover");
+    await notice.waitFor({ state: "visible", timeout: 5000 });
+    const box = await notice.boundingBox();
+    assert.ok(box && box.height > 0, "sent notice must be visible in AnswerNoticeDock while Timeline covers Decide");
+
+    // Closing Timeline restores focus to Decide and moves the notice back into Decide.
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="answer-notice-dock"]'), null, { timeout: 5000 });
+    assert.equal(await page.getByTestId("answer-notice-sent:d-cover").isVisible(), true, "sent notice visible back in Decide");
+  });
+});
+
+test("idea-3672: old look restores keyboard focus after Back/Forward and Back to Cockpit", { skip, timeout: 90_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  const checkNotBody = async (page, label) => {
+    await page.waitForTimeout(150);
+    const active = await page.evaluate(() => ({
+      tag: document.activeElement?.tagName ?? null,
+      id: document.activeElement?.id ?? null,
+      testId: document.activeElement?.getAttribute("data-testid") ?? null,
+    }));
+    assert.notEqual(active.tag, "BODY", `${label}: focus dropped to BODY (${JSON.stringify(active)})`);
+    assert.notEqual(active.tag, "HTML", `${label}: focus dropped to HTML (${JSON.stringify(active)})`);
+  };
+  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1" }, async page => {
+    await page.locator("#station-tab-try").waitFor();
+    // Open Project overview -> Idea Inbox -> Standup Feed.
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    await checkNotBody(page, "after opening overview");
+
+    // Click Back to Cockpit (double-click pattern): button unmounts, focus must NOT drop to BODY.
+    await page.getByRole("button", { name: "Back to Cockpit", exact: true }).dblclick();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+    await checkNotBody(page, "after double-clicking Back to Cockpit");
+
+    // Reopen overview, switch sub-tabs, then exercise browser Back and Forward.
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    await page.getByTestId("boring-tab-inbox").click();
+    await page.waitForFunction(() => location.search.includes("tab=inbox"));
+
+    await page.goBack();
+    await page.waitForFunction(() => !location.search.includes("tab=inbox"));
+    await checkNotBody(page, "after Back from Idea Inbox to Overview");
+
+    await page.goBack();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'));
+    await checkNotBody(page, "after Back from Overview to Build flow");
+
+    await page.goForward();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    await checkNotBody(page, "after Forward to Overview");
+  });
+});
+
+test("idea-3568: dead .shell-v2-track CSS and exploring-lane cleanup are removed", () => {
+  const boringCss = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
+  const shellV2 = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(boringCss, /\.shell-v2-track\b/, "no dead .shell-v2-track CSS in src/boring.css");
+  assert.doesNotMatch(shellV2, /parseExploringLaneKey|laneRowGone/, "no unused exploring-lane selection code in src/BoringShellV2.tsx");
 });

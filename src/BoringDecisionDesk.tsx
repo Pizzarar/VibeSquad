@@ -3389,7 +3389,7 @@ export function BoringDecisionDesk({
   const mountedRef = useRef(true);
   const parkedRef = useRef(parked);
   parkedRef.current = parked;
-  const surfaceGone = () => !mountedRef.current || parkedRef.current;
+  const surfaceGone = () => !mountedRef.current || parkedRef.current || (!cardsOnly && getStationCoversDecide());
   const executeRef = useRef<(toSend: AnswerPayloadItem[], note?: string) => Promise<unknown>>(async () => {});
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
