@@ -7,6 +7,8 @@ export function normalizeLesson(entry: unknown): LessonEntry;
 export function appendLesson(entry: unknown, opts?: { storePath?: string; rootDir?: string }): LessonEntry;
 export function readLessons(opts?: {
   category?: string;
+  scope?: string;
+  team?: string;
   query?: string;
   limit?: number;
   storePath?: string;
@@ -27,5 +29,7 @@ export interface LessonEntry {
   rule: string;
   refs?: string[];
   tags?: string[];
+  scope?: string;
+  team?: string;
   createdAt: string;
 }

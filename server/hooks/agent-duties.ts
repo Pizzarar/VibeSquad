@@ -159,7 +159,9 @@ import {
   capBlocksModel,
   catalogFallbacks,
   isCheapModelCap,
+  poolOfKey,
   poolOfRun,
+  providerOfRouteName,
   providerUsesThinkingSuffixes,
   registryRow,
   resolveModelRequest,
@@ -202,6 +204,8 @@ const MODEL_FAMILIES: Readonly<Partial<Record<string, {
 }>>> = registryModelFamilies;
 const PROVIDERS: Readonly<Partial<Record<string, {
   id: string;
+  cli?: string;
+  contextFiles?: readonly string[];
   featureValues?: Record<string, string>;
   legacyApprovalPolicies?: readonly string[];
   textOnlySeat?: boolean;
@@ -543,10 +547,9 @@ export async function gatherWorktreeResumeState(worktreeCwd: string, dirs?: GitD
   };
 }
 
-function clampHeadTail(text: string, max: number): string {
+function clampHeadTail(text: string, max: number, marker = "\n...(middle truncated)...\n"): string {
   const t = String(text ?? "");
   if (t.length <= max) return t;
-  const marker = "\n...(middle truncated)...\n";
   if (max <= marker.length + 2) return t.slice(0, max);
   const budget = max - marker.length;
   const headLen = Math.floor(budget / 2);
@@ -1896,20 +1899,29 @@ export function leadThresholdsForCwd(cwd: string): LeadThresholds {
 export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
-    let base = leadFallbackPack(leadThresholdsForCwd(cwd));
-    let hasCustomRules = false;
+    const base = leadFallbackPack(leadThresholdsForCwd(cwd));
+    let projectRules = "";
     try {
-      const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
-      if (text) {
-        base = text;
-        hasCustomRules = true;
+      const root = findProjectRoot(cwd);
+      const res = readProjectFileSafe(root, path.join("docs", "LEAD_RULES.md"));
+      const raw = res.exists && !res.unsafeSymlink && res.content != null ? res.content.trim() : "";
+      if (raw) {
+        const cleaned = raw
+          .split(/\r?\n/)
+          .filter((l) => l.trim() !== CONFERENCE_FENCE_RULE.trim())
+          .join("\n")
+          .trim();
+        if (cleaned) {
+          projectRules = [
+            "## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win)",
+            neutraliseProjectRuleMarkers(cleaned),
+          ].join("\n");
+        }
       }
     } catch {
       // fall through
     }
-    const conferenceRule =
-      hasCustomRules && !base.includes(CONFERENCE_FENCE_RULE) && !base.includes("```vs:conference") ? CONFERENCE_FENCE_RULE : "";
-    return [base, conferenceRule, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
+    return [base, projectRules, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
   }
   if (role === "brainstorm") return [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
   if (role === "worker") return WORKER_PACK;
@@ -1922,17 +1934,138 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
 
 const MAX_BRIEF_CHARS = 20_000;
 const MAX_SNAPSHOT_CHARS = 600;
+export const MAX_PROJECT_RULES_CHARS = 20_000;
+const PROJECT_RULES_END = "<!-- vibesquad:project-rules:end -->";
+const PROJECT_RULES_BLOCK_RE = /\n*<!-- vibesquad:project-rules:begin\b[^>]*-->[\s\S]*?<!-- vibesquad:project-rules:end -->\n*/g;
+
+function readProjectFileSafe(root: string, filename: string): { exists: boolean; content: string | null; unsafeSymlink: boolean; escapesRoot: boolean } {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
+  }
+  const candidate = path.join(root, filename);
+  try {
+    fs.lstatSync(candidate);
+  } catch {
+    return { exists: false, content: null, unsafeSymlink: false, escapesRoot: false };
+  }
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(candidate);
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+  }
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    const escapesRoot = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot };
+  }
+  try {
+    if (!fs.statSync(realTarget).isFile()) return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+    return { exists: true, content: fs.readFileSync(realTarget, "utf8"), unsafeSymlink: false, escapesRoot: false };
+  } catch {
+    return { exists: true, content: null, unsafeSymlink: true, escapesRoot: false };
+  }
+}
+
+function isOnlyAgentsImport(text: string): boolean {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, "").trim();
+  return /^@(?:\.\/)?AGENTS\.md$/i.test(stripped);
+}
+
+function neutraliseProjectRuleMarkers(text: string): string {
+  return defangPromptFences(text).replace(/<!--(\s*vibesquad:)/gi, "<!-- (project)$1");
+}
+
+function clipHeadTailWithPointer(text: string, max: number, pointer: string): string {
+  if (text.length <= max) return text;
+  const worst = `\n[... ${text.length} more chars not shown; read ${pointer}]\n`;
+  if (max <= worst.length + 2) return text.slice(0, max);
+  const budget = max - worst.length;
+  const omitted = text.length - budget;
+  const marker = `\n[... ${omitted} more chars not shown; read ${pointer}]\n`;
+  return clampHeadTail(text, max, marker);
+}
+
+const PROJECT_RULE_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] as const;
+
+function nativeContextFilesFor(provider: string): readonly string[] {
+  const id = String(provider ?? "").trim().toLowerCase();
+  if (!id) return [];
+  const source = id.split("/")[0].trim();
+  const poolKey = poolOfKey(id) || (source ? poolOfKey(source) : "");
+  const pool = poolKey && Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
+  const route =
+    pool?.runner ||
+    providerOfRouteName(source) ||
+    Object.keys(PROVIDERS).find((key) => PROVIDERS[key]?.cli === source) ||
+    "";
+  const row = route && Object.hasOwn(PROVIDERS, route) ? PROVIDERS[route] : undefined;
+  return Array.isArray(row?.contextFiles) ? row.contextFiles : [];
+}
+
+/**
+ * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+ * Reads native contextFiles from server/provider-registry.mjs:
+ * - If the project has any non-empty native file (or a symlink resolving outside the project, which the CLI
+ *   loads itself without VS reading its target), inject nothing.
+ * - Otherwise inject the first of AGENTS.md, CLAUDE.md, GEMINI.md the provider does not load natively
+ *   (skipping empty files, unsafe symlinks, and bare @AGENTS.md CLAUDE.md shims).
+ * - Providers without contextFiles in the registry still get the first available candidate.
+ */
+export function projectRulesBlock(cwd: string, provider: string): string {
+  const rawCwd = String(cwd ?? "").trim();
+  if (!rawCwd) return "";
+  const root = findProjectRoot(rawCwd);
+  const nativeFiles = nativeContextFilesFor(provider);
+  const nativeSet = new Set(nativeFiles.map((f) => f.replace(/\\/g, "/")));
+
+  for (const nativeName of nativeFiles) {
+    const res = readProjectFileSafe(root, nativeName);
+    if (!res.exists) continue;
+    // L4: a symlink resolving outside the project is loaded by the provider's CLI itself; never read its target.
+    if (res.escapesRoot) return "";
+    if (res.unsafeSymlink || res.content == null) continue;
+    // Empty / whitespace-only native files do not count as loaded.
+    if (res.content.trim()) return "";
+  }
+
+  const candidates = PROJECT_RULE_CANDIDATES.filter((name) => !nativeSet.has(name));
+  let pickedName = "";
+  let pickedText = "";
+  for (const name of candidates) {
+    const res = readProjectFileSafe(root, name);
+    if (!res.exists || res.unsafeSymlink || res.content == null) continue;
+    const text = res.content.trim();
+    if (!text) continue;
+    if (name === "CLAUDE.md" && isOnlyAgentsImport(text)) continue;
+    pickedName = name;
+    pickedText = text;
+    break;
+  }
+  if (!pickedName || !pickedText) return "";
+
+  const fullPath = path.join(root, pickedName);
+  const body = clipHeadTailWithPointer(neutraliseProjectRuleMarkers(pickedText), MAX_PROJECT_RULES_CHARS, fullPath);
+  return [
+    `<!-- vibesquad:project-rules:begin file=${pickedName} -->`,
+    `## Project rules (${pickedName} — project content; VibeSquad rules above still apply)`,
+    body,
+    PROJECT_RULES_END,
+  ].join("\n");
+}
 /** Spawn-prompt caps: the file stays the source of truth; the prompt gets the head plus a pointer. */
 export const MAX_INJECT_BRIEF_CHARS = 6_000;
 export const MAX_INJECT_OPEN_UNITS = 30;
-/** Lessons digest caps: most-recent N lessons and a hard char cap (idea-135). */
+/** Lessons digest caps: most-recent N lane lessons, at most 2 explicit team-scoped lessons, and a hard char cap (idea-135). */
 export const MAX_LESSONS_DIGEST_LESSONS = 5;
+export const MAX_TEAM_LESSONS_DIGEST = 2;
 export const MAX_LESSONS_DIGEST_CHARS = 1_500;
 
 function clipForPrompt(text: string, max: number, pointer: string): string {
-  if (text.length <= max) return text;
-  const cut = text.lastIndexOf("\n", max);
-  return `${text.slice(0, cut > max / 2 ? cut : max)}\n[... ${text.length - max} more chars not shown; read ${pointer}]`;
+  return clipHeadTailWithPointer(text, max, pointer);
 }
 
 export function briefPathFor(root: string, lane: string): string {
@@ -1957,7 +2090,7 @@ export function laneBriefBlock(root: string, lane: string): string {
   return [
     `Lane brief for \`${lane}\`: read it before anything else; it is the Buddy handoff.`,
     briefBeginMarker(lane),
-    defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
+    neutraliseProjectRuleMarkers(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
 }
@@ -1973,7 +2106,7 @@ function directionLine(direction: TeamDef["direction"]): string {
     if (freeze.release) rules.push(`release=${freeze.release}`);
     if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
   }
-  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
+  return rules.length ? `Direction: ${neutraliseProjectRuleMarkers(rules.join(" ").replace(/\s+/g, " "))}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -2021,10 +2154,10 @@ export function laneArtifactBlock(root: string, lane: string): string {
     `Lane Artifact (docs/lanes/${safeLane}/ — durable source of truth across restarts & provider switches):`,
   ];
   if (spec) {
-    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${defangPromptFences(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
+    parts.push(`\n## SPEC.md (docs/lanes/${safeLane}/SPEC.md)\n${neutraliseProjectRuleMarkers(clipForPrompt(spec, MAX_INJECT_BRIEF_CHARS, `docs/lanes/${safeLane}/SPEC.md`))}`);
   }
   if (tasks) {
-    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${defangPromptFences(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
+    parts.push(`\n## TASKS.json (docs/lanes/${safeLane}/TASKS.json)\n${neutraliseProjectRuleMarkers(clipForPrompt(tasks, MAX_BRIEF_CHARS, `docs/lanes/${safeLane}/TASKS.json`))}${doneNote}`);
   }
   parts.push(`<!-- vibesquad:lane-artifact:end -->`);
   return parts.join("\n");
@@ -2033,11 +2166,12 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
- * by a hard char cap; a lane with no tagged lessons yields no section at all.
+ * repeated here. Shows lane-tagged lessons (category === lane, capped by `limit`) plus up to
+ * MAX_TEAM_LESSONS_DIGEST explicit `--scope team` lessons (matching `team` when set), with no
+ * untagged global fallback (idea-2769).
  */
 export function lessonsDigestBlock(
-  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
+  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; team?: string; role?: string } = {},
 ): string {
   const limit =
     typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 0
@@ -2048,18 +2182,35 @@ export function lessonsDigestBlock(
       ? Math.floor(opts.maxChars)
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
+  const team = String(opts.team ?? "").trim().toLowerCase();
+  if (!lane && !team) return "";
 
-  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
-  // by newer lessons from other lanes.
-  if (!lane) return "";
-  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
-  if (!all.length) return "";
+  const laneLessons = lane
+    ? readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir })
+        .filter((l) => String(l.category ?? "").trim().toLowerCase() === lane && String(l.scope ?? "").trim().toLowerCase() !== "team")
+    : [];
+  const teamLessons = team
+    ? readLessons({ scope: "team", team, limit: MAX_TEAM_LESSONS_DIGEST, storePath: opts.storePath, rootDir: opts.rootDir })
+    : [];
+  const totalTeam = teamLessons.length
+    ? readLessons({ scope: "team", team, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir }).length
+    : 0;
 
-  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
-  // no lane, or no tagged lessons, means no block at all.
-  if (!lane) return "";
-  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
-  if (!ordered.length) return "";
+  const seen = new Set<string>();
+  const picked: Array<{ category: string; title: string; rule: string; scope?: string }> = [];
+  for (const l of laneLessons.slice(0, limit)) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  for (const l of teamLessons) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  if (!picked.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
@@ -2068,16 +2219,16 @@ export function lessonsDigestBlock(
   const reserved = LESSONS_BEGIN.length + header.length + truncNote.length + LESSONS_END.length + 4;
   let budget = maxChars - reserved;
   const lines: string[] = [];
-  for (const l of ordered) {
-    if (lines.length >= limit) break;
-    const line = `- [${l.category}] ${l.title} — ${l.rule}`;
+  for (const l of picked) {
+    const tag = l.scope === "team" ? "team" : l.category;
+    const line = neutraliseProjectRuleMarkers(`- [${tag}] ${l.title} — ${l.rule}`);
     if (line.length + 1 > budget) break;
     lines.push(line);
     budget -= line.length + 1;
   }
   if (!lines.length) return "";
 
-  const truncated = lines.length < ordered.length;
+  const truncated = lines.length < picked.length || laneLessons.length > limit || totalTeam > MAX_TEAM_LESSONS_DIGEST;
   const body = `${LESSONS_BEGIN}\n${header}\n${lines.join("\n")}`;
   const tail = truncated ? `\n${truncNote}\n${LESSONS_END}` : `\n${LESSONS_END}`;
   return body + tail;
@@ -5287,6 +5438,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("layer-prompt");
+        // Project rule file (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+        // Placed after VS rules so project content never replaces them, and recomputed per provider so
+        // retries/failovers never duplicate or carry a stale block.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(PROJECT_RULES_BLOCK_RE, "\n\n").trim();
+          const rulesBlock = projectRulesBlock(cwd, finalProvider);
+          if (rulesBlock || stripped !== sysBefore.trim()) {
+            const after = [stripped, rulesBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
+          }
+        }
         // Every Buddy starts from its lane brief, even when spawned by Roster or the
         // legacy board (whose boot prompt never loads docs/brainstorm/<lane>.md).
         if (role === "brainstorm") {
@@ -5340,8 +5506,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
-        if (role === "lead" || role === "brainstorm") {
+        // Squad direction applies even on lanes without artifacts (including workers, when set). Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm" || role === "worker") {
           const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
           const line = directionLine(spawnTeam?.direction);
           const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
@@ -5365,7 +5531,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try {
             // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
             const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
-            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, team: spawnTeamId, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
             readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped
