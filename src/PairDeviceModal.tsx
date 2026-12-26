@@ -586,6 +586,10 @@ export function PairDeviceModal({
   const focusQrRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartMsg, setRestartMsg] = useState("");
+  const [restartErr, setRestartErr] = useState("");
   const [revokeErr, setRevokeErr] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -1101,6 +1105,34 @@ export function PairDeviceModal({
     </div>
   );
 
+  const requestHostRestart = useCallback(async () => {
+    setRestarting(true);
+    setRestartErr("");
+    try {
+      const r = await fetch("/__vibesquad/restart-host", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "urgent", reason: "pairing restart from Pair a device" }),
+      });
+      const data = (await r.json().catch(() => null)) as { ok?: boolean; status?: string; error?: string } | null;
+      if (!r.ok) {
+        setRestartErr(data?.error || `Restart request failed (HTTP ${r.status}).`);
+        return;
+      }
+      setConfirmRestart(false);
+      setRestartMsg(data?.status ? `Restart requested (${data.status}).` : "Restart requested — VibeSquad will restart shortly.");
+    } catch (e) {
+      setRestartErr(String((e as Error)?.message ?? e));
+    } finally {
+      setRestarting(false);
+    }
+  }, []);
+
+  const canOfferHostRestart =
+    isOwnerRole &&
+    showCertNotice &&
+    (lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "meshnet-new");
+
   const relayCardNode = pair?.relay?.link && remainingSec > 0 ? (
     <div className="preview pair-relay-card" data-testid="relay-pair-card">
       <div className="field-label">RELAY PAIRING LINK (WORKS ANYWHERE · END-TO-END ENCRYPTED)</div>
@@ -1309,6 +1341,55 @@ export function PairDeviceModal({
                   )}
                 </div>
               </div>
+              {canOfferHostRestart && (
+                <div className="pair-restart-action" data-testid="pair-restart-action" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                  {confirmRestart ? (
+                    <div className="pair-restart-confirm" data-testid="pair-restart-confirm" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                      <span className="small">
+                        Restart VibeSquad on this PC now?
+                        {(lanCertCaMismatch || lanCertAction === "restart" || lanCertAction === "meshnet-new")
+                          ? " Paired phones will need to pair again after the restart."
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn warn small"
+                        data-testid="pair-restart-confirm-btn"
+                        disabled={restarting}
+                        onClick={() => void requestHostRestart()}
+                      >
+                        {restarting ? "Restarting…" : "Confirm restart"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="pair-restart-cancel-btn"
+                        disabled={restarting}
+                        onClick={() => setConfirmRestart(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn ok small"
+                        data-testid="pair-restart-btn"
+                        disabled={restarting || Boolean(restartMsg)}
+                        onClick={() => {
+                          setRestartErr("");
+                          setConfirmRestart(true);
+                        }}
+                      >
+                        Restart VibeSquad
+                      </button>
+                      {restartMsg && <span className="muted small" data-testid="pair-restart-status">{restartMsg}</span>}
+                    </div>
+                  )}
+                  {restartErr && <span className="stat-alert small" role="alert" data-testid="pair-restart-error">{restartErr}</span>}
+                </div>
+              )}
               {!hasAnyNetwork && (
                 <button
                   type="button"
@@ -1729,7 +1810,14 @@ export function PairDeviceModal({
           </div>
           )}
 
-          {!relayOnly && relayCardNode}
+          {!relayOnly && relayCardNode && (
+            <details className="preview pair-browser-details pair-relay-details" data-testid="relay-pair-details">
+              <summary className="pair-browser-summary" data-testid="relay-pair-toggle">
+                Not on home Wi-Fi? Use relay
+              </summary>
+              <div className="pair-relay-details-body">{relayCardNode}</div>
+            </details>
+          )}
 
           {isOwnerRole && !nothingUsable && !relayOnly && (
             <details className="preview pair-browser-details" data-testid="pair-browser-details" ref={browserDetailsRef}>

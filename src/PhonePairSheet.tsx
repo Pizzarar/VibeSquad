@@ -272,7 +272,7 @@ export function PhonePairSheet() {
               </div>
             )}
           </div>
-          <button type="button" className="btn phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
+          <button type="button" className="btn ok phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
             {busy ? "Minting…" : retryLabel}
           </button>
           {lanNotice && (

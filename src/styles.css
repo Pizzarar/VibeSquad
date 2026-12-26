@@ -6987,7 +6987,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-cockpit .phone-pair-sheet .seg { display: flex; flex-direction: column; width: 100%; box-sizing: border-box; }
 .phone-cockpit .phone-pair-sheet .seg button { width: 100%; white-space: normal; text-align: left; line-height: 1.3; min-height: 44px; padding: 8px 12px; box-sizing: border-box; }
-.phone-pair-mint { min-height: 44px; width: 100%; }
+.phone-pair-mint { min-height: 44px; width: 100%; font-weight: 700; border-radius: 8px; }
 .phone-pair-code-card {
   display: flex;
   flex-direction: column;
@@ -7077,6 +7077,9 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 
 /* E5 §7 item 8: relay pairing link card in Pair a device (PairDeviceModal.tsx) and the relay confirm on the phone pair screen (RemotePairScreen.tsx). */
 .pair-relay-card { margin-bottom: 0; }
+.pair-relay-details { margin-bottom: 0; }
+.pair-relay-details-body { margin-top: 8px; }
+.pair-relay-details-body .pair-relay-card { border: 0; padding: 0; background: transparent; }
 .pair-relay-help { margin-top: 2px; }
 .pair-relay-row { display: flex; gap: 12px; align-items: flex-start; margin-top: 8px; }
 .pair-relay-qr-wrap { display: flex; flex-direction: column; gap: 4px; align-items: center; }

@@ -1507,3 +1507,93 @@ describe("idea-3787: served vs disk CA mismatch checks", () => {
     assert.equal(upd.body.url, `https://${MESH_OLD}:4180/__vibesquad/desktop/VibeSquad-setup.exe`);
   });
 });
+
+describe("idea-3792: pairing UX leftovers (restart button, folded relay, phone button, Modal Tab trap)", () => {
+  test("(a) restart notices offer a Restart VibeSquad button behind confirm for owners only", () => {
+    const htmlRestart = renderModal({
+      code: "123456",
+      pairUrl: null,
+      lanPairUrl: null,
+      meshnetIp: null,
+      lanIp: LAN_IP,
+      lanCertCovered: false,
+      lanCertAction: "restart-listener",
+      lanCertNextStep: "Restart VibeSquad on this PC to start direct pairing again.",
+      expiresAt: Date.now() + 300_000,
+    });
+    assert.match(htmlRestart, /data-testid="pair-restart-btn"/);
+    assert.match(htmlRestart, />Restart VibeSquad</);
+    assert.doesNotMatch(htmlRestart, /data-testid="pair-restart-confirm"/, "confirm is hidden until clicked");
+
+    // Non-restart action (lan-off) does not show Restart VibeSquad button.
+    const htmlLanOff = renderModal({
+      code: "123456",
+      pairUrl: null,
+      lanPairUrl: null,
+      meshnetIp: null,
+      lanIp: LAN_IP,
+      lanCertCovered: false,
+      lanCertAction: "lan-off",
+      lanCertNextStep: "Direct pairing is off.",
+      expiresAt: Date.now() + 300_000,
+    });
+    assert.doesNotMatch(htmlLanOff, /data-testid="pair-restart-btn"/);
+
+    // Source calls POST /__vibesquad/restart-host behind confirmRestart.
+    const modalSource = readFileSync(resolve(import.meta.dirname, "..", "src", "PairDeviceModal.tsx"), "utf8");
+    assert.match(modalSource, /fetch\("\/__vibesquad\/restart-host"/);
+    assert.match(modalSource, /data-testid="pair-restart-confirm-btn"/);
+  });
+
+  test("(b) folds relay card under 'Not on home Wi-Fi? Use relay' when direct pairing is ready, stays open when relay-only", () => {
+    const relay = {
+      link: "vibesquad://pair-relay#v=1&r=wss%3A%2F%2Frelay.example%2Fws&c=123456",
+      endpoint: "wss://relay.example/ws",
+      connected: true,
+      qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+    };
+    const bothReady = renderModal({
+      code: "123456",
+      pairUrl: `https://${LAN_IP}:4180/pair?code=123456`,
+      lanPairUrl: `https://${LAN_IP}:4180/pair?code=123456`,
+      lanIp: LAN_IP,
+      lanCertCovered: true,
+      qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+      lanQrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+      relay,
+      expiresAt: Date.now() + 300_000,
+    });
+    assert.match(bothReady, /<details[^>]*data-testid="relay-pair-details"/);
+    assert.doesNotMatch(bothReady, /<details[^>]*data-testid="relay-pair-details"[^>]*\bopen(?:=|\s|>)/);
+    assert.match(bothReady, /Not on home Wi-Fi\? Use relay/);
+
+    const relayOnlyHtml = renderModal({
+      code: "123456",
+      pairUrl: null,
+      lanPairUrl: null,
+      meshnetIp: null,
+      lanIp: LAN_IP,
+      lanCertCovered: false,
+      lanCertAction: "restart-listener",
+      relay,
+      expiresAt: Date.now() + 300_000,
+    });
+    assert.match(relayOnlyHtml, /data-testid="relay-pair-card"/);
+    assert.doesNotMatch(relayOnlyHtml, /data-testid="relay-pair-details"/);
+  });
+
+  test("(c) PhonePairSheet mint button uses primary button styling (btn ok) and bold CSS", () => {
+    const sheetSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "PhonePairSheet.tsx"), "utf8");
+    const cssSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
+    assert.match(sheetSrc, /className="btn ok phone-pair-mint"/);
+    assert.match(cssSrc, /\.phone-pair-mint\s*\{[^}]*font-weight:\s*700/);
+  });
+
+  test("(d) shared Modal traps Tab and Shift+Tab within dialog focusables", () => {
+    const modalHostSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "TeamActions.tsx"), "utf8");
+    assert.match(modalHostSrc, /if \(e\.key === "Tab"\)/);
+    assert.match(modalHostSrc, /e\.shiftKey/);
+    assert.match(modalHostSrc, /last\.focus\(\)/);
+    assert.match(modalHostSrc, /first\.focus\(\)/);
+  });
+});
