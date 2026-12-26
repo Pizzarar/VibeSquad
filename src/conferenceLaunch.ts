@@ -2,6 +2,7 @@ export type ConferenceLaunchSpec = {
   title: string;
   seats: string[];
   docs: string[];
+  room?: string;
   pitch?: string;
 };
 
@@ -12,7 +13,7 @@ function pitchText(lines: string[]): string {
   return lines.map(line => line.slice(indent)).join("\n").trim();
 }
 
-const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch)\s*:(.*)$/i;
+const TOP_FIELD = /^(\s*)(title|seats|lineup|docs?|context|pitch|room)\s*:(.*)$/i;
 
 /** Parse one timeline code token (body, or a complete vs:conference fence). */
 export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | null {
@@ -24,6 +25,7 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
   let title = "";
   const seats: string[] = [];
   const docs: string[] = [];
+  let room = "";
   let pitch = "";
   let pitchFirst = "";
   let pitchLines: string[] = [];
@@ -56,6 +58,7 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
       const value = field[3].trim();
       inDocs = key === "docs" || key === "doc" || key === "context";
       if (key === "title") title = value.slice(0, 128).trimEnd();
+      else if (key === "room") room = value.slice(0, 128).trim();
       else if (key === "seats" || key === "lineup") {
         for (const seat of value.split(/->|→|,/)) if (seat.trim()) seats.push(seat.trim());
       } else if (inDocs) {
@@ -76,8 +79,8 @@ export function parseConferenceLaunch(rawBlock: string): ConferenceLaunchSpec | 
     }
   }
   flushPitch();
-  if (!title && !seats.length && !docs.length && !pitch) return null;
-  return { title: title || "Conference", seats, docs, ...(pitch ? { pitch } : {}) };
+  if (!title && !seats.length && !docs.length && !pitch && !room) return null;
+  return { title: title || "Conference", seats, docs, ...(room ? { room } : {}), ...(pitch ? { pitch } : {}) };
 }
 
 /** The seat a requested name means: its label, its model id, or the last part of a model id like "grok-sub/grok-4.7". */
@@ -114,4 +117,204 @@ export function formatUnavailableSeat<T extends { label: string; model: string; 
   const seat = findNamedSeat(name, seats);
   const reason = seat?.reason?.trim();
   return reason ? `${name} (${reason})` : name;
+}
+
+const SAFE_ROOM_ID = /^[\w-]+$/;
+
+/** Room IDs accepted by /__vibesquad/conference/rooms/:id. */
+export function isSafeRoomId(id: string): boolean {
+  return SAFE_ROOM_ID.test(id);
+}
+
+/** True when a fence's room: field asks the browser to resolve the squad's latest room with a round. */
+export function isLatestRoomRef(room?: string): boolean {
+  return Boolean(room && room.trim().toLowerCase() === "latest");
+}
+
+type RecentRoomLike = {
+  id: string;
+  title: string;
+  squad?: string;
+  archived?: boolean;
+  roundCount?: number;
+  rounds?: readonly unknown[];
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+/** Pick this squad's most recently updated, non-archived rooms that have at least one round. */
+export function pickRecentConferenceRooms<T extends RecentRoomLike>(
+  rooms: readonly T[],
+  squad: string,
+  limit = 5,
+): T[] {
+  const timeOf = (room: T) => {
+    const ms = Date.parse(room.updatedAt || room.createdAt || "");
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  return rooms
+    .map((room, index) => ({ room, index, time: timeOf(room) }))
+    .filter(({ room }) => {
+      if (room.archived) return false;
+      if (room.squad !== squad) return false;
+      if (!isSafeRoomId(room.id)) return false;
+      const rounds = typeof room.roundCount === "number" ? room.roundCount : (room.rounds?.length ?? 0);
+      return rounds >= 1;
+    })
+    .sort((a, b) => (b.time - a.time) || (b.index - a.index))
+    .slice(0, Math.max(0, limit))
+    .map(({ room }) => room);
+}
+
+/** Format a room timestamp for the owner in US Eastern time (R15). */
+export function formatConferenceRoomDate(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    const date = new Date(ms);
+    const sameYear = date.getFullYear() === new Date(nowMs).getFullYear();
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      month: "short",
+      day: "numeric",
+      ...(sameYear ? {} : { year: "numeric" }),
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(date);
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+/** Notice shown on a chat card when staged images in the room will be sent with the next reply. */
+export function conferenceStagedImagesNote(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "";
+  return count === 1 ? "1 staged image goes with this" : `${count} staged images go with this`;
+}
+
+/** Notice when a room: fence also included seats: or docs: lines that will not be applied. */
+export function conferenceIgnoredFenceFields(spec: Pick<ConferenceLaunchSpec, "seats" | "docs">): string {
+  const ignored: string[] = [];
+  if (spec.seats.length) ignored.push("seats");
+  if (spec.docs.length) ignored.push("docs");
+  return ignored.length ? `Existing room: ignoring ${ignored.join(" and ")} from this card.` : "";
+}
+
+/** Reject a room that belongs to another squad. Agent-supplied `room:` ids must carry a matching squad. */
+export function checkConferenceRoomSquad(
+  room: { squad?: string } | null | undefined,
+  squad: string,
+  fromFence: boolean,
+): string | null {
+  if (!room) return "Conference room not found.";
+  if (room.squad !== undefined ? room.squad !== squad : fromFence) {
+    return "This conference is not in this squad.";
+  }
+  return null;
+}
+
+type CardRoundLike = {
+  status: string;
+  replies?: readonly { status: string; text?: string }[];
+};
+type CardRoomLike = {
+  lineup?: readonly unknown[];
+  slate?: string;
+  slateFlagged?: boolean;
+  relayActive?: boolean;
+  rounds?: readonly CardRoundLike[];
+};
+
+const CARD_STATUS_LABELS: Record<string, string> = {
+  running: "Running",
+  done: "Complete",
+  stopped: "Stopped",
+  interrupted: "Interrupted by restart",
+};
+
+function cleanPlainText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter(line => !/^\s*(?:```|~~~)/.test(line))
+    .map(line => line.trim()
+      .replace(/^(?:#{1,6}\s+|>\s*|[-*]\s+)+/, "")
+      .replace(/\s+#+$/, "")
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function clipTextAtWord(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const clipped = text.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
+  const boundary = clipped.search(/\s(?=\S*$)/u);
+  return `${(boundary > 0 ? clipped.slice(0, boundary) : clipped).trimEnd()}…`;
+}
+
+/** Short plain-text status line for a conference card's latest round. */
+export function conferenceCardStatusLine(room: CardRoomLike): string {
+  const rounds = room.rounds ?? [];
+  if (!rounds.length) return "Ready · no rounds yet";
+  const latest = rounds[rounds.length - 1];
+  const n = rounds.length;
+  const replies = latest.replies ?? [];
+  const okCount = replies.filter(r => r.status === "ok").length;
+  const unanswered = replies.filter(r => r.status !== "ok").length;
+  if (latest.status === "running") {
+    if (room.relayActive === false) return `Round ${n} · Interrupted by restart`;
+    const total = room.lineup?.length ?? 0;
+    return total > 0
+      ? `Round ${n} · Running (${replies.length}/${total} answered)`
+      : `Round ${n} · Running`;
+  }
+  const label = CARD_STATUS_LABELS[latest.status] ?? latest.status;
+  if (latest.status === "done" && unanswered > 0) {
+    return `Round ${n} · ${label}, ${unanswered} gave no answer`;
+  }
+  if (latest.status === "stopped" && okCount > 0) {
+    return `Round ${n} · ${label} (${okCount} answered)`;
+  }
+  return `Round ${n} · ${label}`;
+}
+
+/** Short outcome preview shown on a chat conference card when the latest round is finished. */
+export function conferenceOutcomePreview(room: CardRoomLike, maxChars = 220): string {
+  const rounds = room.rounds ?? [];
+  if (!rounds.length) return "";
+  const latest = rounds[rounds.length - 1];
+  if (latest.status === "running") return "";
+  const slate = typeof room.slate === "string" ? cleanPlainText(room.slate) : "";
+  if (slate) return clipTextAtWord(slate, maxChars);
+  const okReplies = (latest.replies ?? []).filter(r => r.status === "ok" && typeof r.text === "string" && r.text.trim());
+  if (latest.status === "stopped" && okReplies.length) {
+    return `Stopped early · ${okReplies.length} answered.`;
+  }
+  if (room.slateFlagged) return "No outcome written yet.";
+  if (okReplies.length) {
+    const last = cleanPlainText(okReplies[okReplies.length - 1].text ?? "");
+    if (last) return clipTextAtWord(last, maxChars);
+  }
+  return "";
+}
+
+/** Whether the chat card's Send button should be enabled. */
+export function canSendConferenceReply(latestStatus: string | undefined, text: string, sending: boolean): boolean {
+  return !sending && latestStatus !== "running" && text.trim().length > 0;
+}
+
+/** Poll only while the card is visible, the tab is visible, the room is accepted, and a live round is running. */
+export function shouldPollConferenceCard({ status, relayActive, visible, tabVisible, rejected }: {
+  status: string | undefined;
+  relayActive?: boolean;
+  visible: boolean;
+  tabVisible: boolean;
+  rejected: boolean;
+}): boolean {
+  return Boolean(visible && tabVisible && !rejected && status === "running" && relayActive !== false);
 }
