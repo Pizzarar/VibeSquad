@@ -599,11 +599,10 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   useEffect(() => {
     if (loading || initialModePicked.current) return;
     initialModePicked.current = true;
-    if (dedupedAll.length >= LARGE_PROJECT_THRESHOLD) {
+    if (mockSkin && dedupedAll.length >= LARGE_PROJECT_THRESHOLD) {
       setMockMode("browse");
-      setLegacyBrowse(true);
     }
-  }, [loading, dedupedAll.length, initialModePicked]);
+  }, [loading, mockSkin, dedupedAll.length, initialModePicked]);
   const [activeUnit, setActiveUnit] = useState("");
   const [mockSelection, setMockSelection] = useState<MockSelection>();
   const [pickedTakeKey, setPickedTakeKey] = useState("");

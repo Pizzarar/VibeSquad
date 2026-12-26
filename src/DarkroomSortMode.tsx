@@ -181,7 +181,13 @@ export function DarkroomSortMode({
         }
         return;
       }
-      if (!a.current || a.busy) return;
+      if (!a.current) return;
+      if (k === "r") {
+        e.preventDefault();
+        a.onRedo(a.current);
+        return;
+      }
+      if (a.busy) return;
       if (k === "k" && a.canSend && a.writable) {
         e.preventDefault();
         if (a.isRemoved) a.onRestore(a.current);
@@ -189,9 +195,6 @@ export function DarkroomSortMode({
       } else if (k === "x" && a.canSend && a.writable && !a.isRemoved) {
         e.preventDefault();
         a.onRemove(a.current);
-      } else if (k === "r") {
-        e.preventDefault();
-        a.onRedo(a.current);
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
