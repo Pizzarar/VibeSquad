@@ -112,15 +112,13 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsGrantOverride, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
-import { revokeCardGrants } from "./review-override-grants.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
-import { handleChatGrantAsk } from "./chat-grant.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isIpListening, isLanDisabled, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, isServedCaCurrent, isTlsRefused, lanCertCoverage, meshnetCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
@@ -475,7 +473,6 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   // idea-1395 B4: a verified agent asks for / polls / consumes / cancels its own `vs remote --gui` card. Never an answer:
   // only the owner's Decision Desk answer (decisions/answer, not in this list) approves it.
   /^\/__vibesquad\/remote-gui\/(request|poll|consume|cancel)$/,
-  "/__vibesquad/chat-grant/ask",
   // One Chat K2: coordinator/lead commitment ledger writes (handler enforces owner or lane lead/brainstorm/overlord).
   "/api/commitments",
   "/api/commitments/try",
@@ -741,7 +738,6 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (String(path).startsWith("/__vibesquad/council/")) return true; // Conference B1: owner-only seat list + ask history (every council read route)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
   if (String(path).startsWith("/__vibesquad/remote-gui/")) return true; // idea-1395 B4: approval state is POST-only, never an open GET
-  if (String(path).startsWith("/__vibesquad/chat-grant/")) return true; // B1: Overlord-only ask registration
   if (isTerminalsPath(path)) return true; // live shells and script logs
   if (isGitPath(path)) return true; // diffs are file contents (writes are owner-gated as non-GET)
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
@@ -1877,9 +1873,8 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
-      // idea-3172 Sol r2 M1: a close takes the card's Desk claim (the owner's Answer / Grant review override hold it while they
-      // run), so a close cannot land mid-issuance, and it revokes any live grant of the card: no live grant outlives its card.
-      // Taken after the last await before the append, so append + revoke run with no interleaving.
+      // A close takes the card's Desk claim (the owner's Answer holds it while running), so a close cannot race an
+      // in-flight Desk answer. Taken after the last await before the append, so append runs with no interleaving.
       const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
       if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
       let resEntry;
@@ -1900,11 +1895,9 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           alt: body.alt,
           kind: body.kind,
           action: body.action,
-          reviewOverrideAsk: body.reviewOverrideAsk,
           closes: close?.closed ? [close.id] : undefined,
           reviewOverrideAuthority,
         });
-        if (close?.closed) revokeCardGrants(close.id);
       } finally {
         releaseClose();
       }
@@ -4922,10 +4915,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
           error => sendCaughtError(req, res, error, "return digest", { rootDir }));
       }
       case "/__vibesquad/decisions":
-      case "/__vibesquad/decisions/answer":
-      case "/__vibesquad/decisions/grant-override": { // idea-3172: owner-only single-use Review round-cap override grant
+      case "/__vibesquad/decisions/answer": {
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
-        if (path === "/__vibesquad/decisions/grant-override") return handleDecisionsGrantOverride(req, res, dctx);
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
       }
       // Conference Ask2 B1 (tierA-security): the owner asks one guest model from the RiffBot. Owner-only like the Desk: gated reads +
@@ -4942,8 +4933,6 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/remote-gui/consume":
       case "/__vibesquad/remote-gui/cancel":
         return handleRemoteGui(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), appendLog: appendVsLogEntry });
-      case "/__vibesquad/chat-grant/ask":
-        return handleChatGrantAsk(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}) });
       case "/__vibesquad/brainstorm-restart":
         return handleBrainstormRestart(req, res, rootDir);
       case "/__vibesquad/lead-handoff":

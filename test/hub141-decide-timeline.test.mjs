@@ -333,9 +333,8 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
     alts: ["Wait"],
     kind: "yesno",
     ts: 1000,
-    reviewOverrideAsk: true,
   };
-  const offscreen = { ...item, id: "ny-ro-off", kind: "offscreen", reviewOverrideAsk: false };
+  const offscreen = { ...item, id: "ny-ro-off", kind: "offscreen" };
   const prevFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     if (String(url) === "/__vibesquad/decisions") {
@@ -357,7 +356,6 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
     assert.doesNotMatch(html, /data-testid="boring-decision-alt-ny-ro-1-0"/, "read-only device must not get Alt button");
     assert.doesNotMatch(html, /data-testid="boring-decision-not-ny-ro-1"/, "read-only device must not get Not button");
     assert.doesNotMatch(html, /data-testid="boring-decision-input-ny-ro-1"/, "read-only device must not get reply input");
-    assert.doesNotMatch(html, /data-testid="boring-decision-grant-btn-ny-ro-1"/, "read-only device must not get Grant override button");
     assert.doesNotMatch(html, /data-testid="boring-decision-done-ny-ro-off"/, "read-only device must not get Mark done button");
     assert.doesNotMatch(html, /data-testid="boring-decision-dismiss-ny-ro-off"/, "read-only device must not get Dismiss button");
     assert.doesNotMatch(html, /boring-waiver-new/, "read-only device must not get New waiver button");

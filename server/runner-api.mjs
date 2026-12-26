@@ -15,7 +15,6 @@ import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommit
 import { recordReplySourceMsgId } from "./owner-replies.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
-import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -356,13 +355,6 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               }
             } catch (err) {
               console.warn(`[vibesquad] auto-intake commitment failed for ${id}: ${err?.message ?? err}`);
-            }
-          }
-          if (caller?.kind === "owner" && !steerOnly && hasPendingChatGrantFor(id)) {
-            try {
-              await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, msgAt: serverMsgAt, postChat: chatGrantPostSink(backend, appendLog), homeDir });
-            } catch (err) {
-              console.warn(`[vibesquad] chat-grant hook failed for ${id}: ${err?.message ?? err}`);
             }
           }
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });

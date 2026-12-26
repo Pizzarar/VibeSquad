@@ -118,8 +118,6 @@ export type DecisionItem = {
   kind?: DecisionKind | string;
   structured?: boolean;
   action?: { verb: string; args: Record<string, unknown> };
-  /** idea-3172: the asker tagged this a Review round-cap override ask; only its card shows "Grant review override". */
-  reviewOverrideAsk?: boolean;
   actionStarted?: boolean;
   actionFailed?: boolean;
   /** D3 Assistant pass may infer fields on unstructured needs-you entries; optional. */
@@ -1190,66 +1188,6 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
   if (closed.size > 0 || hasClosedErr) invalidateInFlightDecisions(true);
   return { ok: Boolean(body?.ok), results };
-}
-
-/** idea-3172: POST /__vibesquad/decisions/grant-override body: the card id and the asker the card showed (the server binds to it). */
-export function grantOverrideRequestBody(item: Pick<DecisionItem, "id" | "asker" | "askerId">): { id: string; asker: string } {
-  return { id: item.id, asker: String(item.asker?.id || item.askerId || "") };
-}
-
-/** idea-3172: only a tagged override ask gets the grant button; lean/option/reply answers never grant. */
-export const showsGrantOverride = (item: Pick<DecisionItem, "reviewOverrideAsk" | "action">): boolean => item.reviewOverrideAsk === true && !item.action;
-
-export async function requestOverrideGrant(item: DecisionItem): Promise<{ ok: boolean; ref?: string; expiresAt?: string; error?: string }> {
-  if (storeState.demoFallback) return { ok: false, error: "demo data: nothing to grant" };
-  const res = await fetch("/__vibesquad/decisions/grant-override", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(grantOverrideRequestBody(item)),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (res.status === 409 && isAlreadyAnsweredError(body?.error)) {
-      closeAlreadyAnswered([item.id]);
-    }
-    return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
-  }
-  if (body?.ok) setStore({ items: storeState.items.filter((i) => i.id !== item.id) });
-  return {
-    ok: Boolean(body?.ok), ref: body?.grant?.ref, expiresAt: body?.grant?.expiresAt,
-    ...(body?.ok ? {} : { error: body?.results?.[0]?.error || "the grant was minted but not delivered; click again to resend it" }),
-  };
-}
-
-/** idea-3172: the distinct "Grant review override" control on a tagged card (Desk + right stack). */
-export function GrantOverrideButton({ item, className = "btn small" }: { item: DecisionItem; className?: string }) {
-  const [state, setState] = useState<{ busy: boolean; msg: string; err: boolean }>({ busy: false, msg: "", err: false });
-  if (!showsGrantOverride(item)) return null;
-  const who = item.asker?.title?.trim() || item.asker?.id || item.askerId || "the asker";
-  return (
-    <div className="boring-decision-grant" data-testid={`boring-decision-grant-${item.id}`}>
-      <button
-        type="button"
-        className={className}
-        data-testid={`boring-decision-grant-btn-${item.id}`}
-        disabled={state.busy}
-        title={`Sends ${who} a single-use 15-min Review round-cap override for lane ${item.lane}. Not a provider/model pin.`}
-        onClick={async () => {
-          setState({ busy: true, msg: "", err: false });
-          try {
-            const r = await requestOverrideGrant(item);
-            setState({ busy: false, msg: r.ok ? `Granted ${r.ref ?? ""}` : (r.error ?? "grant failed"), err: !r.ok });
-          } catch (e) {
-            setState({ busy: false, msg: `grant failed: ${(e as Error)?.message ?? e}`, err: true });
-          }
-        }}
-      >
-        {state.busy ? "Granting…" : "Grant review override"}
-      </button>
-      <span className="boring-decision-grant-note">One Review, 15 min, {who} only</span>
-      {state.msg && <span role={state.err ? "alert" : "status"} className={state.err ? "boring-decision-grant-err" : "boring-decision-grant-ok"}>{state.msg}</span>}
-    </div>
-  );
 }
 
 type SweepTarget = {
@@ -3918,7 +3856,7 @@ export function BoringDecisionDesk({
     () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
-  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, actions, or review overrides).
+  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions or actions).
   const goWithAllLeanIds = useMemo(
     () => ownedFeed.filter((i) =>
       classifyDecisionRow(i) === "yesno"
@@ -3926,7 +3864,6 @@ export function BoringDecisionDesk({
       && !isUnresolvedBareLean(i)
       && !i.older
       && !i.action
-      && !i.reviewOverrideAsk
       && !staged[i.id]
       && !locked.has(i.id),
     ).map((i) => i.id),
@@ -4603,7 +4540,6 @@ export function BoringDecisionDesk({
                   <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                 </div>
               )}
-              {canAnswer && <GrantOverrideButton item={item} />}
 
               <SourceDisclosure
                 item={item}
@@ -5069,7 +5005,6 @@ export function BoringDecisionDesk({
                     </button>
                   </div>
                 )}
-                {canAnswer && <GrantOverrideButton item={item} />}
                 <SourceDisclosure
                   item={item}
                   open={Boolean(sourceOpen[item.id])}
@@ -5206,7 +5141,6 @@ export function BoringDecisionDesk({
                       Open chat
                     </button>
                   )}
-                  {canAnswer && <GrantOverrideButton item={item} />}
                   <SourceDisclosure
                     item={item}
                     open={Boolean(sourceOpen[item.id])}
@@ -6528,7 +6462,6 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                       </div>
                     )}
-                    {canAnswer && <GrantOverrideButton item={item} />}
                     <SourceDisclosure
                       item={item}
                       open={Boolean(sourceOpen[item.id])}
