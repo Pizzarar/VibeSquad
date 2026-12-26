@@ -5385,7 +5385,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             allowSameFamily: Boolean(writerWaiver),
             ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
-          if (coverage.reason) refuseSpawnRoute(reviewerRefusal(finalFam, coverage.reason));
+          if (coverage.reason) refuseSpawnRoute(reviewerRefusal(finalFam, coverage.reason, { pinnedReviewers: coverage.pinnedReviewers }));
           reliesOnWaiver = Boolean(coverage.waived);
           if (coverage.selfReview) {
             // idea-2951: ordinary work starts without an independent reviewer. Its Review takes the
