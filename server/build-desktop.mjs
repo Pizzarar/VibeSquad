@@ -228,6 +228,7 @@ export function stageBuiltinSkills(srcRoot, destRuntimeDir, { env = process.env 
       });
       trackedSet = new Set(out.split("\0").filter(Boolean));
     } catch {
+      console.warn("[build:desktop] git ls-files failed for docs/skills; falling back to confined .md files");
       trackedSet = null;
     }
   }

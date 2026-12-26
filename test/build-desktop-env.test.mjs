@@ -18,6 +18,7 @@ import {
   listTargetVibeSquadPids,
   resolveCargoTargetDir,
   selectTargetVibeSquadPids,
+  stageBuiltinSkills,
   stageRuntimeScripts,
 } from "../server/build-desktop.mjs";
 
@@ -346,3 +347,27 @@ describe("build-desktop.mjs CARGO_TARGET_DIR support (idea-3755)", () => {
   });
 });
 
+describe("build-desktop.mjs stageBuiltinSkills non-git / git-failure fallback (idea-3099)", () => {
+  test("falls back to confined .md files without throwing when .git exists but git ls-files fails", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "vs-skills-gitfail-"));
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warns.push(args.join(" "));
+    try {
+      const srcRoot = join(tmp, "src");
+      const destRuntime = join(tmp, "runtime");
+      mkdirSync(join(srcRoot, "docs", "skills"), { recursive: true });
+      writeFileSync(join(srcRoot, ".git"), "gitdir: /nonexistent/broken-gitdir\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "fallback.md"), "# Fallback\n");
+      writeFileSync(join(srcRoot, "docs", "skills", "ignore.txt"), "not md\n");
+      const staged = stageBuiltinSkills(srcRoot, destRuntime);
+      assert.deepEqual(staged, ["fallback.md"]);
+      assert.equal(existsSync(join(destRuntime, "docs", "skills", "fallback.md")), true);
+      assert.equal(existsSync(join(destRuntime, "docs", "skills", "ignore.txt")), false);
+      assert.ok(warns.some((w) => /git ls-files failed/i.test(w)), `expected fallback warning, got: ${JSON.stringify(warns)}`);
+    } finally {
+      console.warn = origWarn;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
