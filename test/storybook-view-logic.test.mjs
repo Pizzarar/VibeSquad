@@ -944,9 +944,50 @@ describe("V2 Home + findings split", () => {
     assert.equal(L.refDisplayLabel("origin/develop", "origin/main"), "Game (develop)");
     assert.equal(L.refDisplayLabel("main", "main"), "Game (main)");
     assert.equal(L.refDisplayLabel("storybook/review-2026-12-26", "origin/main"), "Review (2026-12-26)");
+    assert.equal(L.refDisplayLabel(undefined, "origin/main"), "");
+    assert.equal(L.refDisplayLabel(null, "origin/main"), "");
+    assert.equal(L.refDisplayLabel("", "origin/main"), "");
+    assert.equal(L.refDisplayLabel("   ", "origin/main"), "");
     assert.equal(L.snapshotUrl("efi", null, "origin/main"), "/api/storybook/efi");
     assert.equal(L.snapshotUrl("efi", "origin/main", "origin/main"), "/api/storybook/efi");
     assert.equal(L.snapshotUrl("efi", "storybook/review-2026-12-26", "origin/main"), "/api/storybook/efi?ref=storybook%2Freview-2026-12-26");
+  });
+
+  test("sb-freshness-missing-ref: describeFreshness and refDisplayLabel tolerate missing or empty ref", () => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const withRef = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-26T11:00:00Z",
+      fetchedAt: "2026-12-26T11:30:00Z",
+    }, now);
+    assert.equal(withRef.tooltip.split("\n")[0], "origin/main @ abcdef1234567890");
+
+    for (const ref of [undefined, null, "", "   "]) {
+      const info = L.describeFreshness({
+        ref,
+        sha: "abcdef1234567890",
+        generatedAt: "2026-12-26T12:00:00Z",
+        commitDate: "2026-12-26T11:00:00Z",
+        fetchedAt: "2026-12-26T11:30:00Z",
+      }, now);
+      assert.equal(info.isReviewBranch, false);
+      assert.equal(info.tooltip.split("\n")[0], "abcdef12");
+      assert.doesNotMatch(info.tooltip, /undefined/);
+      assert.doesNotMatch(info.tooltip, /@/);
+      assert.equal(L.refDisplayLabel(ref, "origin/main"), "");
+    }
+
+    const noSha = L.describeFreshness({
+      ref: undefined,
+      sha: "",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: null,
+      fetchedAt: null,
+    }, now);
+    assert.match(noSha.tooltip, /^Commit: unknown/);
+    assert.doesNotMatch(noSha.tooltip, /undefined/);
   });
 
   test("sb-freshness-ref UX fixes: phone row, persistent ref select while loading, read-only tag, select title", () => {
