@@ -89,6 +89,46 @@ test('idea-1423 M3: submodule of a linked worktree (.git/worktrees/<wt>/modules/
   assert.deepEqual(repoKind(path.join(host, 'lib')), { kind: 'main', root: path.join(host, 'lib') });
   assert.deepEqual(repoKind(path.join(hostWt, 'lib')), { kind: 'linked', root: path.join(hostWt, 'lib') });
   assert.deepEqual(repoKind(hostWt), { kind: 'linked', root: hostWt });
+
+  // Slash-named and nested submodules inside a linked worktree stay linked; main stays main.
+  const innerSrc = path.join(root, 'sub-inner-src');
+  mkdirSync(innerSrc, { recursive: true });
+  git(innerSrc, 'init', '-q', '-b', 'main');
+  git(innerSrc, 'config', 'user.email', 't@example.com');
+  git(innerSrc, 'config', 'user.name', 't');
+  writeFileSync(path.join(innerSrc, 'in.txt'), 'in\n');
+  git(innerSrc, 'add', '.');
+  git(innerSrc, 'commit', '-q', '-m', 'inner init');
+  const outerSrc = path.join(root, 'sub-outer-src');
+  mkdirSync(outerSrc, { recursive: true });
+  git(outerSrc, 'init', '-q', '-b', 'main');
+  git(outerSrc, 'config', 'user.email', 't@example.com');
+  git(outerSrc, 'config', 'user.name', 't');
+  git(outerSrc, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', innerSrc, 'vendor/bar');
+  git(outerSrc, 'commit', '-q', '-m', 'add nested');
+  git(host, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', outerSrc, 'libs/foo');
+  git(host, 'commit', '-q', '-m', 'add slash sub');
+  git(hostWt, 'merge', '--ff-only', '-q', 'main');
+  git(hostWt, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive', '-q');
+  assert.deepEqual(repoKind(path.join(host, 'libs/foo')), { kind: 'main', root: path.join(host, 'libs/foo') });
+  assert.deepEqual(repoKind(path.join(hostWt, 'libs/foo')), { kind: 'linked', root: path.join(hostWt, 'libs/foo') });
+  assert.deepEqual(repoKind(path.join(hostWt, 'libs/foo/vendor/bar')), { kind: 'linked', root: path.join(hostWt, 'libs/foo/vendor/bar') });
+
+  // M1 repro: crafted worktrees/W/modules paths never turn a plain checkout or unrelated separate-git-dir into linked.
+  const crafted = path.join(root, 'X', 'worktrees', 'W', 'modules', 'proj');
+  mkdirSync(crafted, { recursive: true });
+  writeFileSync(path.join(root, 'X', 'worktrees', 'W', 'HEAD'), 'ref: refs/heads/wt\n');
+  writeFileSync(path.join(root, 'X', 'worktrees', 'W', 'commondir'), '../../elsewhere\n');
+  git(crafted, 'init', '-q', '-b', 'main');
+  assert.deepEqual(repoKind(crafted), { kind: 'main', root: crafted });
+
+  const fakeHolder = path.join(root, 'X', 'worktrees', 'W', 'modules', 'holder');
+  const sepGit = path.join(fakeHolder, 'sub', 'sep-git');
+  const sepWork = path.join(root, 'sub-sep-work');
+  mkdirSync(path.join(fakeHolder, 'sub'), { recursive: true });
+  writeFileSync(path.join(fakeHolder, 'HEAD'), 'ref: refs/heads/main\n');
+  git(root, 'init', '-q', '-b', 'main', `--separate-git-dir=${sepGit}`, sepWork);
+  assert.deepEqual(repoKind(sepWork), { kind: 'main', root: sepWork });
 });
 
 test('destructive git in the main checkout is refused (cwd, subdir, every listed verb)', () => {
