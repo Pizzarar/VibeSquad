@@ -1469,3 +1469,104 @@ test("practice/stop shares cross-server phone lock: refuses live peer, keeps str
   assert.equal(existsSync(lockFile), false, "lock file must be removed after Stop succeeds");
   assert.ok(stopInvoked >= 2);
 });
+
+test("review L1/L2: shutdown logs when skipping peer-locked phone and still stops on non-peer lock failure", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "vs-practice-l1l2-home-"));
+  const scratchRoot = mkdtempSync(join(tmpdir(), "vs-practice-l1l2-scratch-"));
+  t.after(() => {
+    try { rmSync(home, { recursive: true, force: true }); } catch {}
+    try { rmSync(scratchRoot, { recursive: true, force: true }); } catch {}
+  });
+  const projectName = "proj-l1l2";
+  const host = createFakeDeviceHost({
+    devices: [],
+    practiceConfigured: true,
+    practiceBootMs: 20,
+    practiceAvd: "vs_pixel_x86_64",
+  });
+  let stopInvoked = 0;
+  const origStop = host.stopEmulator.bind(host);
+  host.stopEmulator = async (...args) => {
+    stopInvoked++;
+    return origStop(...args);
+  };
+
+  // Case L1: live peer holds lock -> closeAll skips stopping AND logs a clear warning.
+  const peer = spawn(process.execPath, ["-e", "setInterval(()=>{},10000)"], { stdio: "ignore" });
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warns.push(args.join(" ")); };
+  try {
+    const deploy = createDeviceDeployManager({ home, scratchRoot, project: projectName, repoRoot: process.cwd() });
+    const routes = createDeviceRoutes({ getHost: () => host, pingMs: 0, env: { VS_DEVICE_FAKE: "1" }, deployManager: deploy });
+    const server = createServer((req, res) => { if (!routes.handleHttp(req, res)) { res.writeHead(404); res.end(); } });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    t.after(async () => {
+      server.close();
+      try { peer.kill("SIGKILL"); } catch {}
+    });
+
+    assert.equal((await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+    let st;
+    await until(async () => {
+      st = (await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body;
+      return st.state === "running" && Boolean(st.deviceId);
+    });
+    const deviceKey = host.deviceKey(st.deviceId, { home });
+    const lockDir = deployStateDir(projectName, home);
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, `device-${deviceKey}.lock`), JSON.stringify({
+      pid: peer.pid,
+      startedAt: new Date().toISOString(),
+      token: "peer-l1-tok", // gitleaks:allow
+      processStart: processStart(peer.pid),
+      jobId: "peer-job-l1",
+      deviceKey,
+    }));
+    const res1 = await routes.closeAll();
+    assert.equal(stopInvoked, 0, "must not kill peer-locked emulator");
+    assert.equal(res1.some((x) => x.ok === false && x.error?.code === "DEPLOY_BUSY"), true);
+    assert.ok(
+      warns.some((w) => /live peer/i.test(w) && /no owner/i.test(w) && w.includes(st.deviceId)),
+      `expected clear shutdown warning for peer-locked phone, got: ${JSON.stringify(warns)}`,
+    );
+  } finally {
+    console.warn = origWarn;
+    try { peer.kill("SIGKILL"); } catch {}
+  }
+
+  // Case L2: non-peer lock failure (DEVICE_KEY_UNAVAILABLE / LOCK_FAILED / mkdir error) -> closeAll STILL stops our own phone.
+  for (const [label, lockErr] of [
+    ["DEVICE_KEY_UNAVAILABLE", Object.assign(new Error("no key"), { code: "DEVICE_KEY_UNAVAILABLE" })],
+    ["LOCK_FAILED", Object.assign(new Error("cannot write lock"), { code: "LOCK_FAILED" })],
+    ["EACCES", Object.assign(new Error("permission denied"), { code: "EACCES" })],
+  ]) {
+    let stops = 0;
+    const h = createFakeDeviceHost({
+      devices: [],
+      practiceConfigured: true,
+      practiceBootMs: 20,
+      practiceAvd: "vs_pixel_x86_64",
+    });
+    const oStop = h.stopEmulator.bind(h);
+    h.stopEmulator = async (...args) => { stops++; return oStop(...args); };
+    const fakeDeploy = {
+      ...createDeviceDeployManager({ home, scratchRoot, project: projectName, repoRoot: process.cwd() }),
+      acquireDeviceStopLock: () => { throw lockErr; },
+    };
+    const r = createDeviceRoutes({ getHost: () => h, pingMs: 0, env: { VS_DEVICE_FAKE: "1" }, deployManager: fakeDeploy });
+    const s = createServer((req, res) => { if (!r.handleHttp(req, res)) { res.writeHead(404); res.end(); } });
+    await new Promise((res) => s.listen(0, "127.0.0.1", res));
+    const p = s.address().port;
+    try {
+      assert.equal((await http(p, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+      await until(async () => (await http(p, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state === "running");
+      const closeRes = await r.closeAll();
+      assert.equal(stops, 1, `${label}: shutdown must still stop our own phone on non-peer lock error`);
+      assert.equal(closeRes.some((x) => x.ok === false), false, `${label}: expected clean shutdown, got ${JSON.stringify(closeRes)}`);
+    } finally {
+      s.close();
+    }
+  }
+});

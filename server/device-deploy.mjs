@@ -761,12 +761,29 @@ export function createDeviceDeployManager({
     mkdirSync(dirname(lockFile), { recursive: true });
     const token = randomBytes(8).toString("hex");
     const body = { token, processStart: ownProcessStart, jobId, deviceKey };
+    const isStopLock = (info) => typeof info?.jobId === "string" && info.jobId.startsWith("practice-stop-");
+    const busyLockMessage = (info, running, isPeer) => {
+      if (running?.code === "CANCELLED_INSTALL_IN_FLIGHT") {
+        return "a previous install for this device is still in progress";
+      }
+      if (isStopLock(info)) {
+        return isPeer
+          ? "another VibeSquad server is stopping this device"
+          : "this device is currently stopping";
+      }
+      return isPeer
+        ? "another VibeSquad server is already deploying to this device"
+        : "a deploy is already running for this device";
+    };
 
+    let lastCreateError = null;
+    let sawLockFile = false;
     for (let attempt = 0; attempt < 4; attempt++) {
       let created = false;
       try {
         created = tryCreateLock(lockFile, process.pid, { body, budgetMs: 0 });
-      } catch {
+      } catch (e) {
+        lastCreateError = e;
         created = false;
       }
       if (created) {
@@ -800,26 +817,27 @@ export function createDeviceDeployManager({
       let mtime = null;
       try { mtime = statSync(lockFile).mtimeMs; } catch {}
       if (mtime === null) continue;
+      sawLockFile = true;
       if (isLockStale(info, mtime, deviceLockStaleOpts)) {
         if (reapStaleLock(lockFile, info, mtime, deviceLockStaleOpts)) continue;
       }
       const running = readBusyJobFromLock(info, deviceKey);
       const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
-      const msg = running?.code === "CANCELLED_INSTALL_IN_FLIGHT"
-        ? "a previous install for this device is still in progress"
-        : isPeer
-          ? "another VibeSquad server is already deploying to this device"
-          : "a deploy is already running for this device";
-      throw new DeployError("DEPLOY_BUSY", msg, {
+      throw new DeployError("DEPLOY_BUSY", busyLockMessage(info, running, isPeer), {
         status: 409,
         otherServer: isPeer,
         job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,
       });
     }
+    if (!sawLockFile && lastCreateError) {
+      throw new DeployError("LOCK_FAILED", `could not acquire device lock: ${String(lastCreateError?.code || lastCreateError?.message || lastCreateError)}`, {
+        status: 503,
+      });
+    }
     const info = readLock(lockFile);
     const running = readBusyJobFromLock(info, deviceKey);
     const isPeer = !(info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart));
-    throw new DeployError("DEPLOY_BUSY", isPeer ? "another VibeSquad server is already deploying to this device" : "a deploy is already running for this device", {
+    throw new DeployError("DEPLOY_BUSY", busyLockMessage(info, running, isPeer), {
       status: 409,
       otherServer: isPeer,
       job: running ? publicView(running, isPeer ? { otherServer: true, busy: true, deviceId } : { busy: true, deviceId }) : null,

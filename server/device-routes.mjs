@@ -704,9 +704,18 @@ export function createDeviceRoutes({
       } catch (e) {
         const isBusy = e?.code === "DEPLOY_BUSY";
         const isPeer = Boolean(isBusy && e?.otherServer);
-        if (onShutdown && isBusy && !isPeer) {
-          // Local deploy is already being aborted in parallel by closeAll().
+        if (onShutdown && !isPeer) {
+          // Local deploy is already being aborted in parallel by closeAll(), and non-peer lock failures
+          // (key unavailable, unwritable lock dir, mkdir/create error) must not strand our own emulator.
+          if (!isBusy) {
+            console.warn(`[device-routes] shutdown could not check peer lock for ${targetId} (${e?.code ?? "LOCK_ERROR"}: ${String(e?.message ?? e)}); stopping our own practice phone anyway`);
+          }
         } else {
+          if (onShutdown && isPeer) {
+            // Do not kill an emulator while a live peer holds its lock; leaving it avoids disrupting the peer.
+            // A later cleanup would need a persisted ownership record (or peer handoff) so a future server can reap it once the peer lock clears.
+            console.warn(`[device-routes] shutdown skipped stopping practice phone ${targetId}: a live peer holds the device lock, so the emulator is left running with no owner in this process`);
+          }
           restorePrev();
           const msg = isPeer
             ? plainPracticeError("PEER_BUSY", "stop")
