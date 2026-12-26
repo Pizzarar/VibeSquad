@@ -344,6 +344,18 @@ function MarkDrawing({ mark, size, ring }: { mark: { shape: TryShape; from: TryP
   return <path d={`M${x1} ${y1}L${x2} ${y2}M${head[0]}L${x2} ${y2}L${head[1]}`} />;
 }
 
+function ElapsedText({ since }: { since?: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  const [fallbackStart] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const startMs = since && Number.isFinite(Date.parse(since)) ? Date.parse(since) : fallbackStart;
+  const elapsed = Math.max(0, Math.floor((now - startMs) / 1000));
+  return <>{formatPlayed(elapsed)} elapsed</>;
+}
+
 /** Everything the owner could try, started or not. */
 function TryPicker({ options, currentId, starting, stopping, error, search, onSearch, onOpen, onStart, onStop }: {
   options: TryOption[]; currentId?: string; starting: string | null; stopping: string | null; error: string | null;
@@ -375,7 +387,7 @@ function TryPicker({ options, currentId, starting, stopping, error, search, onSe
               {busy && <span className="try-mock-pill" data-state="building">Building</span>}
               {option.state === "failed" && <span className="try-mock-pill" data-state="failed">Failed</span>}
             </b>
-            <span role={busy ? "status" : undefined}>{busy ? "Building… usually about 30 seconds" : option.state === "failed" ? option.error
+            <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></> : option.state === "failed" ? option.error
               : `${option.landed ? `Newest: ${option.title}, ` : ""}${option.ref} · ${agoText(option.updatedAt)}`}</span>
           </div>
           {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}
@@ -632,6 +644,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const [putOff, setPutOff] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
   const [resettingSave, setResettingSave] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
   const compareFrame = useRef<HTMLIFrameElement>(null);
   const saveStore = useMemo(() => createIndexedDbTrySaveStore(), []);
@@ -654,7 +667,9 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; hush(); stream.current?.getTracks().forEach(track => track.stop()); };
+    const onFs = () => setIsFullscreen(document.fullscreenElement === page.current);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => { mounted.current = false; document.removeEventListener("fullscreenchange", onFs); hush(); stream.current?.getTracks().forEach(track => track.stop()); };
   }, []);
   useEffect(() => { if (tool !== "play") picker.current?.focus(); }, [tool]);
   const drafting = draft !== null;
@@ -940,7 +955,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         <button type="button" className="mock-t" disabled={locked || resettingSave} title="Clear saved progress for this project and reload"
           onClick={() => setConfirmReset(true)}>Reset save</button>
       )}
-      <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
+      <button type="button" className="mock-t" onClick={fullScreen}>{isFullscreen ? "Exit full screen" : "Full screen"}</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
       {option?.state === "running" && <button type="button" className="mock-t" disabled={locked || stopping === option.ref}
         onClick={() => void onStop(option)}>{stopping === option.ref ? "Stopping…" : "Stop"}</button>}
@@ -965,13 +980,18 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             <button type="button" onClick={onLater}>Later</button>
           </div>}
           {offer && <div className="try-mock-banner" role="status">
-            <b>{rebuilding ? "Building the newer one. Keep playing this one meanwhile" : `A newer version ${fixesText(nextFixes, marks ?? [])}`}</b>
-            {!rebuilding && <>
+            <b>{rebuilding ? <>Building… usually about 30 seconds · <ElapsedText since={offer.startedAt} />. Keep playing this one meanwhile</> : `A newer version ${fixesText(nextFixes, marks ?? [])}`}</b>
+            {rebuilding ? (
+              <button type="button" disabled={stopping === offer.ref} onClick={() => void onStop(offer)}>{stopping === offer.ref ? "Stopping…" : "Stop"}</button>
+            ) : <>
               <button type="button" className="try-mock-switch" onClick={() => void onStart(offer)}>Build it</button>
               <button type="button" onClick={() => setPutOff(nextFixes.join())}>Later</button>
             </>}
           </div>}
-          {!loads && <p className="try-mock-elsewhere" role="status">{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>}
+          {!loads && <div className="try-mock-elsewhere" role="status">
+            <p>{frameTarget.relay ? TRY_RELAY_UNAVAILABLE_MESSAGE : "This build opens only on the computer that runs VibeSquad. Open VibeSquad there to try it."}</p>
+            {!frameTarget.relay && <button type="button" className="mock-b2" onClick={refresh}>Try again</button>}
+          </div>}
           {picking && <TryPicker options={options} currentId={build.versionId} starting={starting} stopping={stopping} error={startError} search={branchSearch} onSearch={onBranchSearch} onStart={item => void onStart(item)} onStop={item => void onStop(item)}
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
