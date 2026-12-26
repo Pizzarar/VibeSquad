@@ -734,3 +734,102 @@ export function conferenceDescription(rounds) {
   const extra = list.length > 3 ? `; +${list.length - 3} more` : "";
   return `${list.length} running conference rounds (${shown}${extra})`;
 }
+
+/**
+ * Calm Restarts S1 (RC3): single shared drain-admission handler for both `server/restart-request.mjs`
+ * (POST /drain/request) and `scripts/restart-runtime.mjs` (POST /drain).
+ *
+ * When a runner answers HTTP 409 (restart gate closed because RR1 is about to swap it), this handler
+ * waits and retries through subsequent 409s, HTTP 503s (RUNNER_DOWN), stale-token 401s, and transport
+ * errors while `rediscover()` locates the replacement runner. If the retry budget expires before a 2xx
+ * acceptance, it returns `{ status: "deferred", reason: "restart-gate", gateClosed: true, ... }` —
+ * callers MUST wait or defer, NEVER proceed as if the drain had been accepted, and NEVER drop a
+ * pending drain admission on a 503 or transport error.
+ */
+export const DRAIN_ADMIT_TIMEOUT_MS = 15_000;
+export const DRAIN_ADMIT_INTERVAL_MS = 250;
+
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TRANSPORT_ERR_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOTFOUND",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "ABORT_ERR",
+]);
+
+export function isDrainTransportOr503(status, err) {
+  if (status === 503 || status === 0) return true;
+  if (!err) return false;
+  if (err.status === 503 || err.status === 0 || err.code === "RUNNER_DOWN" || err.transport === true) return true;
+  const code = err.code ?? err.cause?.code;
+  if (code && TRANSPORT_ERR_CODES.has(String(code))) return true;
+  if (err.status === undefined && (err.name === "TimeoutError" || /timeout|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|EPIPE/i.test(String(err.message ?? "")))) {
+    return true;
+  }
+  return false;
+}
+
+export async function admitRunnerDrain({
+  attempt,
+  rediscover = null,
+  sleep = defaultSleep,
+  now = () => Date.now(),
+  timeoutMs = DRAIN_ADMIT_TIMEOUT_MS,
+  intervalMs = DRAIN_ADMIT_INTERVAL_MS,
+  gateClosed: initialGateClosed = false,
+} = {}) {
+  let gateClosed = Boolean(initialGateClosed);
+  const deadline = now() + Math.max(0, Number(timeoutMs) || 0);
+  const stepMs = Math.max(1, Number(intervalMs) || DRAIN_ADMIT_INTERVAL_MS);
+  let attempts = 0;
+  let lastStatus = null;
+  let lastError = "";
+
+  for (;;) {
+    attempts += 1;
+    let status = null;
+    let body = null;
+    let err = null;
+    try {
+      const res = await attempt();
+      if (res && typeof res === "object" && typeof res.status === "number") {
+        status = res.status;
+        body = res.body ?? null;
+      } else {
+        status = 200;
+        body = res ?? null;
+      }
+    } catch (e) {
+      err = e;
+      status = typeof e?.status === "number" ? e.status : null;
+    }
+
+    if (status !== null && status >= 200 && status < 300) {
+      return { status: "accepted", httpStatus: status, body, attempts, gateClosed };
+    }
+
+    const msg = String(body?.error ?? err?.message ?? (status ? `HTTP ${status}` : "drain failed"));
+    if (status === 409) {
+      gateClosed = true;
+      lastStatus = 409;
+      lastError = msg;
+    } else if (gateClosed) {
+      // Once 409 was seen (RR1 swap in progress), 503 / transport errors / stale-token 401 are part of
+      // runner rediscovery: never drop pending drain admission or proceed as accepted.
+      lastStatus = status ?? (isDrainTransportOr503(status, err) ? 0 : null);
+      lastError = msg;
+    } else if (status === 404) {
+      return { status: "unsupported", httpStatus: 404, attempts, gateClosed: false, error: msg };
+    } else {
+      return { status: "failed", httpStatus: status, attempts, gateClosed: false, error: msg };
+    }
+
+    const left = deadline - now();
+    if (left <= 0) {
+      return { status: "deferred", reason: "restart-gate", gateClosed: true, lastStatus, error: lastError, attempts };
+    }
+    await sleep(Math.min(stepMs, left));
+    if (rediscover) {
+      try { await rediscover(); } catch { /* rediscovery failure retries until deadline */ }
+    }
+  }
+}

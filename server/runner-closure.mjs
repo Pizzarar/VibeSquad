@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { posix, resolve } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, posix, relative, resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dirname, "..");
 
@@ -49,6 +50,34 @@ export function defaultGitCatFileBatch(repoRoot, specs) {
     out.push({ found: type === "blob", type, content });
   }
   return out;
+}
+
+/**
+ * Read a batch of `<tag>:<rel>` (or `<rel>`) files directly from `rootDir` on disk.
+ * Mirrors `defaultGitCatFileBatch` so `runnerImportClosure` works identically on a runtime mirror
+ * (no `.git` directory) and on a git commit. Rejects symlinks, non-regular files, and escapes.
+ */
+export function readDiskFilesBatch(rootDir, specs) {
+  if (!specs.length) return [];
+  let realRoot;
+  try { realRoot = realpathSync(rootDir); } catch {
+    return specs.map(() => ({ found: false, type: "missing", content: "" }));
+  }
+  return specs.map((spec) => {
+    const idx = spec.indexOf(":");
+    const rel = idx >= 0 ? spec.slice(idx + 1) : spec;
+    const abs = join(rootDir, ...rel.split("/"));
+    try {
+      const lst = lstatSync(abs);
+      if (lst.isSymbolicLink() || !lst.isFile()) return { found: false, type: "missing", content: "" };
+      const real = realpathSync(abs);
+      const inside = relative(realRoot, real);
+      if (!inside || inside.startsWith("..") || isAbsolute(inside)) return { found: false, type: "missing", content: "" };
+      return { found: true, type: "blob", content: readFileSync(real, "utf8") };
+    } catch {
+      return { found: false, type: "missing", content: "" };
+    }
+  });
 }
 
 // Matches:

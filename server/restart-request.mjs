@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { buildHolderIndex, conferenceDescription, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, DRAIN_ADMIT_INTERVAL_MS, matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithCommitments, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -825,7 +825,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, conferences = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false, autoDrainCap = DEFAULT_AUTO_DRAIN_CAP, autoDrainStaggerMs = DEFAULT_AUTO_DRAIN_STAGGER_MS, deferFire = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -1063,6 +1063,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   }
 
   if (req.state === "ready") {
+    if (deferFire) return actions;
     req.state = "firing";
     req.firedAt = at;
     event(req, at, "firing vs restart");
@@ -1668,8 +1669,11 @@ export function createRestartRequestLoop({
   now = () => Date.now(),
   tickMs = TICK_MS,
   log = () => {},
-  // idea-476: { set(req), clear(id) } over the runner's /drain/request; the default holds nothing (tests, no runner).
+  // idea-476: { set(req), clear(id), rediscover?() } over the runner's /drain/request; the default holds nothing (tests, no runner).
   drain = null,
+  drainAdmitTimeoutMs = 3000,
+  drainAdmitIntervalMs = DRAIN_ADMIT_INTERVAL_MS,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   // idea-653: the firing request's script progress (readRestartProgress); a test seam for the pid check.
   progressOf = (req) => readRestartProgress(home, req),
   // idea-3830: live running conference rounds from <vsHome>/conference-rooms.json; a test seam.
@@ -1686,12 +1690,37 @@ export function createRestartRequestLoop({
   // process (a server restart mid-request) may have set one, so the first release clears whatever request drain the runner
   // holds instead of leaving it to its TTL.
   let drainHeld;
+  // S1 (RC3): request id whose drain admission was refused with HTTP 409 (restart gate closed) and has not yet been
+  // accepted by a rediscovered runner. Kept across ticks through 503/transport errors so we never drop pending drain
+  // admission or persist `firing` while RR1 is swapping the runner.
+  let drainGatePending = null;
 
   async function holdDrain(req) {
-    if (!drain) return;
-    try { await drain.set(req); drainHeld = req.id; } catch (e) { log(`restart-request ${req.id}: runner drain not set (${e?.message ?? e}); new background work is not refused`); }
+    if (!drain) return { status: "accepted", attempts: 0, gateClosed: false };
+    const adm = await admitRunnerDrain({
+      attempt: () => drain.set(req),
+      rediscover: drain.rediscover ?? null,
+      sleep,
+      now,
+      timeoutMs: drainAdmitTimeoutMs,
+      intervalMs: drainAdmitIntervalMs,
+      gateClosed: drainGatePending === req.id,
+    });
+    if (adm.status === "accepted") {
+      drainHeld = req.id;
+      if (drainGatePending === req.id) drainGatePending = null;
+      return adm;
+    }
+    if (adm.status === "deferred") {
+      drainGatePending = req.id;
+      log(`restart-request ${req.id}: runner drain deferred (restart gate closed: ${adm.error}); waiting for runner swap before firing`);
+      return adm;
+    }
+    log(`restart-request ${req.id}: runner drain not set (${adm.error}); new background work is not refused`);
+    return adm;
   }
   async function releaseDrain() {
+    drainGatePending = null;
     if (!drain || drainHeld === null) return;
     const id = drainHeld ?? null;
     try { await drain.clear(id); drainHeld = null; } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
@@ -1727,9 +1756,18 @@ export function createRestartRequestLoop({
     }
     if (!cur || TERMINAL.has(cur.state)) await releaseDrain();
     if (!cur || (TERMINAL.has(cur.state) && cur.notifiedAt)) return { state: cur?.state ?? null, actions: [] };
+    if (drainGatePending && drainGatePending !== cur.id) drainGatePending = null;
     const open = !TERMINAL.has(cur.state) && cur.state !== "firing";
     // Before the scheduled time the queue needs no agent list, held list or log scan.
     const due = queueDue(cur, now());
+    // S1 (RC3): if a previous tick saw HTTP 409 (restart gate closed) for this request, admit the drain BEFORE stepping
+    // or persisting `firing` so 503/transport errors or concurrent folds never drop the deferral and launch.
+    let preAdmitted = null;
+    if (drain && drainGatePending === cur.id && requestHoldsDrain(cur, now())) {
+      const adm = await holdDrain(cur);
+      if (adm.status === "deferred") return { state: cur.state, actions: [], deferred: "restart-gate" };
+      preAdmitted = { id: cur.id, state: cur.state };
+    }
     let leads = null;
     let held;
     let drained = null;
@@ -1858,13 +1896,15 @@ export function createRestartRequestLoop({
     if (reconcileFailed) {
       return { state: cur.state, actions: [], reconcileFailed: true };
     }
-    const { req, actions, successor } = await mutateAsync(home, (doc) => {
+    const { req: steppedReq, actions: steppedActions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
       const conferences = open && queueDue(req, ms) ? conferencesOf(ms) : null;
-      const actions = stepRequest(req, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs });
+      // S1 (RC3): when a runner drain is wired, pause at `ready` until drain admission succeeds so `firing` is never
+      // persisted on disk before a 409 gate-closed check.
+      const actions = stepRequest(req, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: Boolean(drain) });
       if (req.state === "done" && Number.isFinite(Date.parse(req.result?.finishedAt))) {
         doc.lastSuccessfulFinishedAt = req.result.finishedAt;
       }
@@ -1889,11 +1929,36 @@ export function createRestartRequestLoop({
       }
       return { req, actions };
     });
+    let req = steppedReq;
+    const actions = [...steppedActions];
     if (open && due) scanned = { id: cur.id, at: scanAt };
     // The drain follows the stepped state (requestHoldsDrain): held while the request is open and until its vs restart
-    // launch is recorded, released once it launched, finished or was aborted.
-    if (requestHoldsDrain(successor ?? req, now())) await holdDrain(successor ?? req);
-    else await releaseDrain();
+    // launch is recorded, released once it launched, finished or was aborted. Always refresh when state changed (e.g.
+    // requested -> draining) even after a pre-step admission so the runner holds the current state.
+    const drainTarget = successor ?? req;
+    let drainDeferred = false;
+    if (requestHoldsDrain(drainTarget, now())) {
+      const unchangedPre = preAdmitted && drainTarget?.id === preAdmitted.id && drainTarget?.state === preAdmitted.state;
+      if (!unchangedPre) {
+        const adm = await holdDrain(drainTarget);
+        if (adm.status === "deferred") drainDeferred = true;
+      }
+    } else await releaseDrain();
+    if (drain && !drainDeferred && req?.state === "ready" && drainGatePending !== req.id) {
+      const fired = await mutateAsync(home, (doc) => {
+        if (!doc.current || doc.current.id !== req.id || doc.current.state !== "ready") return { req: doc.current, actions: [] };
+        const ms = now();
+        const suite = liveFullSuite({ env, now: ms });
+        const conferences = conferencesOf(ms);
+        const fireActions = stepRequest(doc.current, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: false });
+        return { req: doc.current, actions: fireActions };
+      });
+      if (fired.req) req = fired.req;
+      actions.push(...fired.actions);
+    }
+    if (drainDeferred && req?.state === "ready") {
+      return { state: req.state, actions: [], deferred: "restart-gate" };
+    }
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
     const sentTo = new Set();
@@ -2078,6 +2143,7 @@ export async function startRestartRequestLoop({
     drain: {
       set: (req) => backend.rc.request("POST", "/drain/request", requestDrainBody(req), { restartWait: false }),
       clear: (id) => backend.rc.request("DELETE", "/drain/request", { id }, { restartWait: false }),
+      rediscover: async () => { await backend.rc._awaitRestart?.(); backend.rc.conn = null; },
     },
   });
   loop.start();

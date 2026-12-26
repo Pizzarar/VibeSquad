@@ -1008,16 +1008,35 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     try { return await (d.systemd.ctlAsync ? d.systemd.ctlAsync(args) : d.systemd.ctl(args)); } finally { touchMarker(); }
   };
   let drainOn = null; // { runner: { port, token } }: the runner this restart set a drain on (cleared in the finally)
+  // S1 (RC3): shared 409 -> 503/transport rediscovery handler (server/restart-coord.mjs admitRunnerDrain).
+  const setRunnerDrain = async (ttlMs, reason) => {
+    let admit = null;
+    try { admit = (await d.coord())?.admitRunnerDrain ?? null; } catch {}
+    if (!admit) admit = (await loadCoord()).admitRunnerDrain;
+    return admit({
+      attempt: () => runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason }),
+      rediscover: async () => { det.runner = await detectRunner(det.home, d); },
+      sleep: d.sleep,
+      now: d.now,
+      ...(opts.drainAdmitTimeoutMs !== undefined ? { timeoutMs: opts.drainAdmitTimeoutMs } : {}),
+      ...(opts.drainAdmitIntervalMs !== undefined ? { intervalMs: opts.drainAdmitIntervalMs } : {}),
+    });
+  };
+  const deferForRestartGate = (adm) => {
+    result.deferred = { reason: 'restart-gate', gateClosed: true, lastStatus: adm.lastStatus ?? 409, error: adm.error ?? 'restart gate is closed' };
+    step('deferred: runner restart gate closed', result.deferred);
+    result.errors.push(`deferred: runner restart gate closed (${adm.error ?? 'HTTP 409'}); nothing was stopped`);
+    throw new Error('abort');
+  };
   // R2 L (idea-375): an adopted replacement runner booted without our drain (drain.json may still hold the old one's until): set the
   // drain on it and point drainOn there, so an abort after the adoption (preflight refusal, a failed stop) clears it instead of
   // leaving it to its TTL. No drain was set (no /drain, --no-wait): nothing to move.
   const moveDrain = async (fromPid) => {
     if (!drainOn) return;
-    try {
-      const r = await runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs: drainTtlMs(opts), reason: `vs restart pid ${process.pid} (adopted from pid ${fromPid})` });
-      if (r.status === 200) { drainOn = { runner: { port: det.runner.port, token: det.runner.token } }; step('drain moved to adopted runner', { pid: det.runner.pid }); }
-      else step('drain not moved to adopted runner', { pid: det.runner.pid, status: r.status });
-    } catch (e) { step('drain not moved to adopted runner', { pid: det.runner.pid, error: e.message }); }
+    const adm = await setRunnerDrain(drainTtlMs(opts), `vs restart pid ${process.pid} (adopted from pid ${fromPid})`);
+    if (adm.status === 'accepted') { drainOn = { runner: { port: det.runner.port, token: det.runner.token } }; step('drain moved to adopted runner', { pid: det.runner.pid }); }
+    else if (adm.status === 'deferred') deferForRestartGate(adm);
+    else step('drain not moved to adopted runner', { pid: det.runner.pid, ...(adm.httpStatus ? { status: adm.httpStatus } : {}), error: adm.error });
   };
   const fail = (what, e) => { result.errors.push(`${what}: ${e?.message ?? e}`); step('error', { what, error: String(e?.message ?? e) }); };
   // forge-host R: a degraded-but-up outcome (systemd relaunch fell back, unit not adopted, odd unit config): never an error.
@@ -1103,7 +1122,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         setDeadline(to);
         if (drainOn) {
           const ttlMs = Math.min(DRAIN_TTL_MAX_MS, Math.max(1000, getDeadline() - d.now() + ((Number(opts.stopTimeoutSec) || 0) + DRAIN_MARGIN_SEC) * 1000));
-          try { await runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason: `vs restart pid ${process.pid}` }); } catch (e) { result.errors.push(`extend: drain refresh failed (${e.message}); the drain may lapse before the new deadline`); }
+          const extAdm = await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`);
+          if (extAdm.status === 'accepted') drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
+          else if (extAdm.status === 'deferred') deferForRestartGate(extAdm);
+          else result.errors.push(`extend: drain refresh failed (${extAdm.error}); the drain may lapse before the new deadline`);
         }
       }
       lastControl = { nonce: c.nonce ?? null, kind: 'extend', by, at: new Date(d.now()).toISOString(), waitDeadline: new Date(getDeadline()).toISOString() };
@@ -1115,15 +1137,21 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // build without the `held` field reports none.
     if (det.runner.health && opts.wait) {
       // Drain first (ideas 198 + 186): from now on the runner refuses new background work machine-wide, so held work only
-      // drains while we wait. A runner without /drain (404) or a failed call just waits as before: never a restart error.
+      // drains while we wait. S1: a 409 (closed restart gate) waits/rediscovers through 503/transport errors and defers
+      // instead of proceeding without drain; a legacy 404 runner or non-gate error waits as before.
       const ttlMs = drainTtlMs(opts);
-      try {
-        const r = await runnerCall(det, d, 'POST', '/drain', 5000, { ttlMs, reason: `vs restart pid ${process.pid}` });
-        if (r.status === 200) {
-          drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
-          step('drain set', { ttlSec: Math.round(ttlMs / 1000), until: r.body?.drain?.until ? new Date(r.body.drain.until).toISOString() : null });
-        } else step('drain not set', { status: r.status, error: r.status === 404 ? 'runner predates /drain' : String(r.body?.error ?? '') });
-      } catch (e) { step('drain not set', { error: e.message }); }
+      const adm = await setRunnerDrain(ttlMs, `vs restart pid ${process.pid}`);
+      if (adm.status === 'accepted') {
+        drainOn = { runner: { port: det.runner.port, token: det.runner.token } };
+        if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
+        step('drain set', { ttlSec: Math.round(ttlMs / 1000), until: adm.body?.drain?.until ? new Date(adm.body.drain.until).toISOString() : null, ...(adm.attempts > 1 ? { attempts: adm.attempts, pid: det.runner.pid } : {}) });
+      } else if (adm.status === 'deferred') {
+        deferForRestartGate(adm);
+      } else if (adm.status === 'unsupported') {
+        step('drain not set', { status: 404, error: 'runner predates /drain' });
+      } else {
+        step('drain not set', { ...(adm.httpStatus ? { status: adm.httpStatus } : {}), error: adm.error });
+      }
       let deadline = d.now() + opts.waitTimeoutSec * 1000; // idea-673: vs restart extend pushes it out
       // idea-695: the requester's own held work is recorded, never waited on or deferred for.
       const mine = (h) => {

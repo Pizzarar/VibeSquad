@@ -38,28 +38,38 @@ function harness(state, { runningCount, owner = { rc: { healthy: async () => tru
   };
 }
 
-test("hashRunnerFiles: recursive, deterministic, content-sensitive over relative *.mjs paths, ignores non-mjs", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "vs-hash-"));
+test("hashRunnerFiles: hashes exact runnerImportClosure (including shared server files), ignores unimported runner files, fails safe on broken closure", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "vs-hash-"));
   try {
-    writeFileSync(path.join(dir, "b.mjs"), "two");
-    writeFileSync(path.join(dir, "a.mjs"), "one");
-    const h1 = hashRunnerFiles(dir);
+    mkdirSync(path.join(root, "runner", "adapters"), { recursive: true });
+    mkdirSync(path.join(root, "server"), { recursive: true });
+    writeFileSync(path.join(root, "runner", "server.mjs"), 'import "./a.mjs";\nimport "../server/shared.mjs";\n');
+    writeFileSync(path.join(root, "runner", "a.mjs"), 'import "./adapters/c.mjs";\nexport const a = 1;\n');
+    writeFileSync(path.join(root, "runner", "adapters", "c.mjs"), "export const c = 3;\n");
+    writeFileSync(path.join(root, "server", "shared.mjs"), "export const s = 2;\n");
+    writeFileSync(path.join(root, "runner", "measure.mjs"), "export const bench = 1;\n");
+    const runnerDir = path.join(root, "runner");
+    const h1 = hashRunnerFiles(runnerDir);
     assert.match(h1, /^[0-9a-f]{64}$/);
-    assert.equal(h1, hashRunnerFiles(dir)); // deterministic (and cached)
-    // a file in a subdir (adapters/) is included in the recursive walk
-    mkdirSync(path.join(dir, "adapters"), { recursive: true });
-    writeFileSync(path.join(dir, "adapters", "c.mjs"), "three");
-    const h2 = hashRunnerFiles(dir);
-    assert.notEqual(h1, h2);
-    // a content change is detected (3 -> 7 bytes)
-    writeFileSync(path.join(dir, "a.mjs"), "changed");
-    const h3 = hashRunnerFiles(dir);
-    assert.notEqual(h2, h3);
-    // non-mjs files are ignored
-    writeFileSync(path.join(dir, "note.txt"), "ignored");
-    assert.equal(hashRunnerFiles(dir), h3);
+    assert.equal(h1, hashRunnerFiles(runnerDir)); // deterministic (and cached)
+    assert.equal(h1, hashRunnerFiles(root)); // root or root/runner give the exact same hash
+    // unimported files (runner/measure.mjs, non-mjs) do not affect the hash
+    writeFileSync(path.join(root, "runner", "measure.mjs"), "export const bench = 999;\n");
+    writeFileSync(path.join(root, "runner", "note.txt"), "ignored");
+    assert.equal(hashRunnerFiles(runnerDir), h1);
+    // content change in an imported runner file changes the hash
+    writeFileSync(path.join(root, "runner", "adapters", "c.mjs"), "export const c = 300;\n");
+    const h2 = hashRunnerFiles(runnerDir);
+    assert.notEqual(h2, h1);
+    // content change in an imported server/ file changes the hash
+    writeFileSync(path.join(root, "server", "shared.mjs"), "export const s = 200;\n");
+    const h3 = hashRunnerFiles(runnerDir);
+    assert.notEqual(h3, h2);
+    // broken closure (missing imported file) fails safe -> null
+    rmSync(path.join(root, "server", "shared.mjs"));
+    assert.equal(hashRunnerFiles(runnerDir), null);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

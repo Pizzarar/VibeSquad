@@ -1033,6 +1033,12 @@ export class Runner {
     return was;
   }
 
+  /** { until } while the restart gate is closed (unexpired), else null. Checks expiry lazily like drainState(). */
+  restartGateState() {
+    if (this._restartGate && Date.now() >= this._restartGate.until) this.clearRestartGate();
+    return this._restartGate;
+  }
+
   // ---- Restart drain (ideas 198 + 186) ----
   // While `vs restart` waits for running:0 + held:0 (scripts/restart-runtime.mjs sets this over the admin-only POST /drain),
   // NEW background work is refused machine-wide: claude agents' run_in_background Bash/PowerShell is blocked in-turn by the
