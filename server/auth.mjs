@@ -1,6 +1,6 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { isIP } from "node:net";
 import { join, resolve } from "node:path";
@@ -259,11 +259,12 @@ export function isAndroidApkBuilt(rootDir = resolve(import.meta.dirname, "..")) 
   return existsSync(resolveAndroidApkPath(rootDir));
 }
 
-// idea-384: the desktop installer and the Android APK are only ever linked over https (the LAN/Meshnet listener's TLS
-// side; its plain-http side refuses them with a 301 to https), so a LAN MITM can't swap a first install. The dialog also
-// shows each file's SHA-256 (artifactShaFingerprint). Only /ca.crt stays on plain http: it is the bootstrap, checked by
-// the CA fingerprint the dialog shows. Field names keep their old *HttpUrl spelling for API compatibility.
+// idea-384 + idea-3773 (U6): the Windows desktop installer is only ever linked over https (plain-http redirects 301 to
+// https). The Android APK is served over plain http so phone browsers that reject our self-signed CA ("Peer's
+// certificate has an invalid signature") can still download it, verified out of band by its SHA-256 shown in the
+// pairing dialog and `vs pair` (same bootstrap model as /ca.crt).
 export const installerHttpsUrl = (host, port) => (host ? `https://${host}:${port}/VibeSquad-setup.exe` : null);
+export const apkHttpUrl = (host, port) => (host ? `http://${host}:${port}/VibeSquad.apk` : null);
 export const apkHttpsUrl = (host, port) => (host ? `https://${host}:${port}/VibeSquad.apk` : null);
 
 /** Lowercase hex SHA-256 -> the CA-fingerprint display shape: `full` = 64 uppercase hex (matches Get-FileHash), `short` = first 16. */
@@ -479,10 +480,12 @@ function readCaText(crtFile, opensslFn = openssl) {
   }
 }
 
-function isCertWithinValidity(cert, nowMs = Date.now()) {
+const LEAF_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isCertWithinValidity(cert, nowMs = Date.now(), renewLeadMs = 0) {
   const from = Date.parse(cert.validFrom);
   const to = Date.parse(cert.validTo);
-  return Number.isFinite(from) && Number.isFinite(to) && nowMs >= from && nowMs <= to;
+  return Number.isFinite(from) && Number.isFinite(to) && nowMs >= from && nowMs <= to - renewLeadMs;
 }
 
 function readCaCert(crtFile, errDir) {
@@ -536,14 +539,56 @@ function checkCompleteUsableSet(targetDir) {
   return { complete: res.complete, unreadable: res.unreadable };
 }
 
-function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
+const FSYNC_IGNORE_CODES = new Set(["EINVAL", "ENOSYS", "EROFS", "EBADF", "EPERM", "EISDIR"]);
+
+function fsyncFile(filePath, fsyncFn = fsyncSync) {
+  let fd;
+  try {
+    fd = openSync(filePath, "r+");
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "EROFS") {
+      fd = openSync(filePath, "r");
+    } else {
+      throw err;
+    }
+  }
+  try {
+    fsyncFn(fd, filePath);
+  } catch (err) {
+    if (!FSYNC_IGNORE_CODES.has(err?.code)) throw err;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fsyncDir(dirPath, fsyncFn = fsyncSync) {
+  if (process.platform === "win32") return;
+  let fd;
+  try {
+    fd = openSync(dirPath, "r");
+  } catch (err) {
+    if (FSYNC_IGNORE_CODES.has(err?.code) || err?.code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    fsyncFn(fd, dirPath);
+  } catch (err) {
+    if (!FSYNC_IGNORE_CODES.has(err?.code)) throw err;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync, fsyncFn = fsyncSync) {
   const tmpPath = `${dstPath}.restore-tmp`;
   try {
     copyFileSync(srcPath, tmpPath);
     if (process.platform !== "win32" && dstPath.endsWith(".key")) chmodSync(tmpPath, 0o600);
+    fsyncFile(tmpPath, fsyncFn);
     // On Windows, renaming over an existing file can fail; remove only after the copy succeeded.
     if (process.platform === "win32" && tlsFileExists(dstPath, resolve(dstPath, ".."))) rmSync(dstPath, { force: true });
     renameFn(tmpPath, dstPath);
+    fsyncDir(resolve(dstPath, ".."), fsyncFn);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -552,13 +597,15 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
   }
 }
 
-function writeMetaAtomic(metaPath, value, renameFn = renameSync) {
+function writeMetaAtomic(metaPath, value, renameFn = renameSync, fsyncFn = fsyncSync) {
   const tmpPath = `${metaPath}.restore-tmp`;
   try {
     writeFileSync(tmpPath, JSON.stringify(value));
+    fsyncFile(tmpPath, fsyncFn);
     // On Windows, renaming over an existing file can fail; remove only after the temp write succeeded.
     if (process.platform === "win32" && tlsFileExists(metaPath, resolve(metaPath, ".."))) rmSync(metaPath, { force: true });
     renameFn(tmpPath, metaPath);
+    fsyncDir(resolve(metaPath, ".."), fsyncFn);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -592,13 +639,14 @@ function listLeftoverEntries(dir) {
         backups.push({ name: entry.name, path: full, mtimeMs });
       } else if (entry.name.startsWith(".renew-")) {
         let mtimeMs = 0;
+        let unreadableError = null;
         try {
           mtimeMs = statSync(full).mtimeMs;
         } catch (err) {
           if (err?.code === "ENOENT") continue;
-          throw unreadableTlsError(full, err?.code || "read error");
+          unreadableError = err;
         }
-        stages.push({ name: entry.name, path: full, mtimeMs });
+        stages.push({ name: entry.name, path: full, mtimeMs, unreadableError });
       }
     } else if (entry.isFile() && entry.name.endsWith(".restore-tmp")) {
       restoreTmps.push({ name: entry.name, path: full });
@@ -718,7 +766,17 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   }
   const readableStages = [];
   for (const stage of stages) {
-    const files = listBackupFiles(stage.path);
+    if (stage.unreadableError) {
+      if (live.complete) continue;
+      throw unreadableTlsError(stage.path, stage.unreadableError?.code || "read error");
+    }
+    let files;
+    try {
+      files = listBackupFiles(stage.path);
+    } catch (err) {
+      if (live.complete) continue;
+      throw err;
+    }
     if (files === null) continue;
     readableStages.push({ ...stage, files });
   }
@@ -1045,7 +1103,7 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl,
  * Builds and verifies a new server certificate and key inside a staging dir before moving them into `dir`.
  * Never modifies `ca.crt` or `ca.key`, so a failure or kill cannot leave a half-written leaf or damage the CA.
  */
-function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync, caCert = null } = {}) {
+function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, caCert = null } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   try {
     lockDown(stageDir);
@@ -1058,14 +1116,20 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
     if (stagedLeaf.status !== "ok" || (caCert && !certSignedByCa(stagedLeaf.cert, caCert))) {
       throw new Error("The new server certificate failed its safety check, so your existing certificate files were kept untouched.");
     }
-    for (const name of ["leaf.cnf", "ca.srl", "server.key", "server.crt"]) {
+    const stagedNames = ["leaf.cnf", "ca.srl", "server.key", "server.crt"].filter((name) => tlsFileExists(join(stageDir, name), stageDir));
+    for (const name of stagedNames) {
       const src = join(stageDir, name);
-      if (!tlsFileExists(src, stageDir)) continue;
-      const dst = join(dir, name);
       if (process.platform !== "win32" && name.endsWith(".key")) chmodSync(src, 0o600);
+      fsyncFile(src, fsyncFn);
+    }
+    fsyncDir(stageDir, fsyncFn);
+    for (const name of stagedNames) {
+      const src = join(stageDir, name);
+      const dst = join(dir, name);
       if (process.platform === "win32" && tlsFileExists(dst, dir)) rmSync(dst, { force: true });
       renameFn(src, dst);
     }
+    fsyncDir(dir, fsyncFn);
   } finally {
     try {
       rmSync(stageDir, { recursive: true, force: true });
@@ -1077,7 +1141,7 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
  * Builds a complete CA + leaf + meta.json inside a staging dir, verifies everything with node:crypto + openssl,
  * then swaps into `dir` with a backup dir. Caller must already hold the TLS file lock.
  */
-function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync, rotateReason = "" } = {}) {
+function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, rotateReason = "" } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   let backupDir = null;
   let backedUp = [];
@@ -1104,6 +1168,10 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
     backupDir = mkdtempSync(join(dir, ".backup-"));
     lockDown(backupDir);
     const toSwap = TLS_SWAP_FILES.filter((n) => tlsFileExists(join(stageDir, n), stageDir));
+    for (const name of toSwap) {
+      fsyncFile(join(stageDir, name), fsyncFn);
+    }
+    fsyncDir(stageDir, fsyncFn);
     const installed = [];
     try {
       for (const name of toSwap) {
@@ -1113,10 +1181,12 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
           backedUp.push(name);
         }
       }
+      if (backedUp.length > 0) fsyncDir(backupDir, fsyncFn);
       for (const name of toSwap) {
         renameFn(join(stageDir, name), join(dir, name));
         installed.push(name);
       }
+      fsyncDir(dir, fsyncFn);
     } catch (swapErr) {
       let rollbackFailed = false;
       for (const name of [...installed].reverse()) {
@@ -1172,7 +1242,7 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
  * pair matches, is signed by `ca.crt`, and both certs are within their validity dates, it keeps serving with no file
  * writes and logs one warning per process start; otherwise it throws a plain error without modifying any file.
  */
-export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
+export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, nowMs = Date.now() } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   const dir = tlsDir();
   lockDownVibesquadHome();
@@ -1310,19 +1380,20 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
       let metaDirty = metaRebuilt;
       if (!keepCa) {
         const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, rotateReason });
+        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, fsyncFn, rotateReason });
         meta = { ca: wantCa, leaf: wantLeaf };
         metaDirty = false;
         if (rotateReason) {
           logCaReplaced(rotateReason);
-          writeMetaAtomic(metaFile, meta, renameFn);
+          writeMetaAtomic(metaFile, meta, renameFn, fsyncFn);
         }
       } else {
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
         if (leafPair.status === "unreadable") throw unreadableTlsError(dir, leafPair.code);
         const leafExists = leafPair.status === "ok";
         const leafSignedByCa = leafExists && certSignedByCa(leafPair.cert, caPair.cert);
-        if (!(meshnetChanged && leafSignedByCa)) {
+        const leafFresh = leafExists && isCertWithinValidity(leafPair.cert, nowMs, LEAF_RENEW_WINDOW_MS);
+        if (!(meshnetChanged && leafSignedByCa && leafFresh)) {
           const caMeta = meta.ca;
           const hasCaMeshnet = Boolean(caMeta.ip || caMeta.host);
           // RFC 5280: every leaf SAN must be permitted by the active CA's /32 nameConstraints. Kept Meshnet CAs keep
@@ -1343,6 +1414,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
           const wantLeaf = { host: effectiveLeafHost, ip: effectiveLeafMeshIp, lanIp: effectiveLeafLanIp };
           const leafOk =
             leafSignedByCa &&
+            leafFresh &&
             leafHasLanIp &&
             meta.leaf?.host === wantLeaf.host &&
             meta.leaf?.ip === wantLeaf.ip &&
@@ -1352,7 +1424,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             writeLeafFilesStaged(
               dir,
               { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp },
-              { opensslFn, renameFn, caCert: caPair.cert },
+              { opensslFn, renameFn, fsyncFn, caCert: caPair.cert },
             );
             meta.leaf = wantLeaf;
             metaDirty = true;
@@ -1360,7 +1432,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         }
       }
 
-      if (metaDirty) writeFileSync(metaFile, JSON.stringify(meta));
+      if (metaDirty) writeMetaAtomic(metaFile, meta, renameFn, fsyncFn);
       lockDown(dir);
       tlsRefusedError = null;
       tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };
@@ -1475,7 +1547,7 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
  * Explicit CA renewal (`vs tls renew`). Builds the entire new CA + leaf in a staging dir inside tlsDir() and verifies
  * them before swapping into place, with backup rollback on swap failure. Refuses when no Meshnet or LAN IP is detected.
  */
-export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
+export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   if (!okMeshIp && !okLanIp) {
     throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
@@ -1490,7 +1562,7 @@ export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = re
       recoverTlsLeftovers(dir, { renameFn });
       const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
       const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-      buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn });
+      buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, fsyncFn });
     },
     TLS_LOCK_OPTS,
   );
@@ -1637,7 +1709,12 @@ export function checkServedCa() {
   try {
     diskPem = caCrtPem();
   } catch (err) {
-    return { status: "unknown", reason: err?.message || "Could not read phone security certificate.", fp: null };
+    return {
+      status: "unknown",
+      diskUnreadable: true,
+      reason: err?.message || "Could not read phone security certificate.",
+      fp: null,
+    };
   }
   if (!diskPem) {
     return { status: "mismatch", reason: CA_MISMATCH_REASON, fp: null };
@@ -1647,7 +1724,11 @@ export function checkServedCa() {
     diskFp = fingerprintFromPem(diskPem);
     if (!diskFp.full) throw new Error("empty disk CA");
   } catch {
-    return { status: "unknown", reason: "Could not verify the phone security certificate on disk.", fp: null };
+    return {
+      status: "mismatch",
+      reason: "The phone security certificate on disk is damaged. Restart VibeSquad to replace it. Phones already paired will need to pair again after the restart.",
+      fp: null,
+    };
   }
   if (servedFp.full !== diskFp.full) {
     return { status: "mismatch", reason: CA_MISMATCH_REASON, fp: null };
@@ -1794,6 +1875,7 @@ function resolveLanCertAction({
   lanNotListening = false,
   meshnetNotListening = false,
   caMismatch = false,
+  caDiskUnreadable = false,
   lanOff = false,
   starting = false,
   lanIp = "",
@@ -1801,7 +1883,7 @@ function resolveLanCertAction({
 } = {}) {
   if (lanOff) return "lan-off";
   if (starting && !tlsRefused && !caMismatch) return "starting";
-  if (!tlsRefused && !meshnetUncovered && !lanNotListening && !meshnetNotListening && !caMismatch && (covered || meshnetIp)) return null;
+  if (!tlsRefused && !meshnetUncovered && !lanNotListening && !meshnetNotListening && !caMismatch && (covered || (meshnetIp && !lanIp))) return null;
   const mode = readStoredCaMode({ lanIp, tlsRefused });
   // When the served cert is still valid and covers every detected address and only the listener needs a restart,
   // advise the restart ahead of a damaged ca.key warning.
@@ -1810,6 +1892,9 @@ function resolveLanCertAction({
   }
   if (mode === "ca-key-problem") return "ca-key-problem";
   if (mode === "listener-down-files-ok") return "restart-listener";
+  // When disk ca.crt is only unreadable while a listener is already serving, do not advise restarting (a restart
+  // would fail startup TLS setup and lose the working listener).
+  if (caDiskUnreadable && !tlsRefused) return "unverified";
   if (caMismatch && !tlsRefused) return "restart-listener";
   if (meshnetUncovered && !tlsRefused) {
     if (mode === "meshnet") return "meshnet-ip-changed";
@@ -1817,6 +1902,7 @@ function resolveLanCertAction({
     return "meshnet-uncovered";
   }
   if (lanNotListening || meshnetNotListening) return "restart-listener";
+  if (meshnetIp && lanIp && !covered) return "lan-uncovered";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
   return "unverified";
@@ -1828,6 +1914,7 @@ const RE_PAIR_AFTER_RESTART = "Phones already paired will need to pair again aft
 const TLS_CMD_LEAD = "Run this command in a terminal on this PC, then restart VibeSquad:";
 const BACKUP_KEY_NOTE = "Only if you kept a backup of this PC's phone security key file (ca.key), restore that instead.";
 const FIX_MESHNET_LATER = "To fix Meshnet later:";
+const FIX_HOME_WIFI_LATER = "To fix Home Wi-Fi later:";
 
 /** Owner-only next-step guidance for an uncovered, disabled, non-listening, or refused direct pairing address. */
 export function buildLanCertNextStep({
@@ -1882,6 +1969,14 @@ export function buildLanCertNextStep({
       .filter(Boolean)
       .join(" ");
   }
+  if (action === "lan-uncovered") {
+    if (hasMeshnet && !hasLan) {
+      return ["Pairing works now.", "This PC's certificate doesn't cover its Home Wi-Fi address, so the Home Wi-Fi link won't work.", meshOnlyAlt, `${FIX_HOME_WIFI_LATER} ${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, RE_PAIR_AFTER_RESTART].join(" ");
+    }
+    return [`${TLS_CMD_LEAD} ${TLS_RENEW_COMMAND}.`, "This PC's certificate doesn't cover its Home Wi-Fi address, so the Home Wi-Fi link won't work.", RE_PAIR_AFTER_RESTART, relayAlt]
+      .filter(Boolean)
+      .join(" ");
+  }
   if (action === "meshnet-new") {
     if (hasLan && !hasMeshnet) {
       return ["Pairing works now.", "Meshnet pairing starts after VibeSquad is restarted on this PC.", RE_PAIR_AFTER_RESTART, lanAlt].join(" ");
@@ -1896,7 +1991,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC. Use the relay link below for now."
-      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.";
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC.";
   }
   if (action === "restart") {
     if (hasMeshnet && !hasLan) {
@@ -1912,7 +2007,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? ["Home Wi-Fi pairing needs a VibeSquad restart on this PC.", RE_PAIR_AFTER_RESTART, "Use the relay link below for now."].join(" ")
-      : ["Restart VibeSquad on this PC, then reopen this window.", RE_PAIR_AFTER_RESTART].join(" ");
+      : ["Restart VibeSquad on this PC.", RE_PAIR_AFTER_RESTART].join(" ");
   }
   if (action === "restart-listener") {
     const rePair = caMismatch ? RE_PAIR_AFTER_RESTART : null;
@@ -1936,7 +2031,7 @@ export function buildLanCertNextStep({
     }
     return hasRelay
       ? ["Restart VibeSquad on this PC to start direct pairing again.", rePair, "Use the relay link below for now."].filter(Boolean).join(" ")
-      : ["Restart VibeSquad on this PC to start direct pairing again, then reopen this window.", rePair].filter(Boolean).join(" ");
+      : ["Restart VibeSquad on this PC to start direct pairing again.", rePair].filter(Boolean).join(" ");
   }
   if (action === "ca-key-problem") {
     if (hasLan && !hasMeshnet) {
@@ -2976,20 +3071,22 @@ function recordPairFailure(ip, now = Date.now()) {
 
 /**
  * A fresh one-shot code. `mintedBy` = the paired device that asked for it (E4b: its redeem lands in pending-approval).
- * X1 E4b L2 / plan guard 2: one active unredeemed code per minter. Minting again *replaces* the minter's previous live
+ * X1 E4b L2 / plan guard 2: one active unredeemed code per minter slot. Minting again *replaces* the slot's previous live
  * code (the sheet's "New code" button; the old QR is dead at once), so a device can't stack codes for a LAN guesser.
- * The PC / CLI (mintedBy null) is one minter too: `vs pair` and the desktop dialog share a single live code.
+ * The desktop dialog ("local:ui") and `vs pair` ("local:cli") each have their own local slot (idea-3785) so running
+ * `vs pair` does not invalidate an open desktop dialog's code.
  * E6a: `scope` ({ role, allowedTeams }, normalizePairScope; throws a 400 Error when invalid) rides on the code and lands on
  * the device record (or pending ticket) it redeems into. Default: owner.
  */
-export function createPairCode(ttlMs = CODE_TTL_MS, mintedBy = null, scope = { role: "owner", allowedTeams: null }) {
+export function createPairCode(ttlMs = CODE_TTL_MS, mintedBy = null, scope = { role: "owner", allowedTeams: null }, slot = null) {
   const { role, allowedTeams } = normalizePairScope(scope ?? {});
   sweepCodes();
   const minter = typeof mintedBy === "string" ? mintedBy : null;
-  for (const [c, v] of codes) if (v.mintedBy === minter) codes.delete(c);
+  const codeSlot = typeof slot === "string" && slot ? slot : minter ?? "local:ui";
+  for (const [c, v] of codes) if (v.slot === codeSlot) codes.delete(c);
   let code = String(randomInt(100_000, 1_000_000));
   while (codes.has(code)) code = String(randomInt(100_000, 1_000_000));
-  codes.set(code, { expiresAt: Date.now() + ttlMs, mintedBy: minter, role, allowedTeams });
+  codes.set(code, { expiresAt: Date.now() + ttlMs, mintedBy: minter, slot: codeSlot, role, allowedTeams });
   for (const fn of pairCodeMintedListeners) {
     try {
       fn();
@@ -3041,7 +3138,8 @@ export function burnAllPairCodes() {
 /** Tests: live (unredeemed, unexpired) codes for a minter (null = PC / CLI). */
 export function liveCodeCountForTest(mintedBy = null) {
   sweepCodes();
-  return [...codes.values()].filter((v) => v.mintedBy === mintedBy).length;
+  const targetSlot = mintedBy === null ? "local:ui" : mintedBy;
+  return [...codes.values()].filter((v) => v.slot === targetSlot).length;
 }
 
 function pairRateLimited(ip) {
@@ -3261,6 +3359,7 @@ export async function handlePairStart(req, res, readBody) {
     caState = checkServedCa();
   }
   const caChanged = !tlsRefused && !lanOff && !lanStarting && Boolean(caState && caState.status === "mismatch");
+  const caDiskUnreadable = !tlsRefused && !lanOff && !lanStarting && Boolean(caState?.diskUnreadable);
   const caMismatch = !tlsRefused && !lanOff && !lanStarting && Boolean(caState && (caState.status === "mismatch" || caState.status === "unknown"));
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
@@ -3288,7 +3387,7 @@ export async function handlePairStart(req, res, readBody) {
     const why = (lanOff ? LAN_DISABLED_REASON : null) || (lanStarting ? STARTING_REASON : null) || (caMismatch ? caState.reason : null) || (meshnetUncovered ? meshnetCert.reason : null) || effectiveLanReason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
     const ownerAction =
       scope.role === "owner"
-        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
         : null;
     const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: false, hasLan: false, hasRelay: false, tlsRefused, caMismatch: caChanged }) : null;
     return sendJson(res, 503, {
@@ -3305,14 +3404,14 @@ export async function handlePairStart(req, res, readBody) {
       ...(caChanged && ownerAction === "restart-listener" ? { lanCertCaMismatch: true } : {}),
     });
   };
+  const pairSlot = minter?.id ?? (req.headers?.["x-vs-pair-source"] === "cli" ? "local:cli" : "local:ui");
   // E5 §7 item 8: only refuse 503 when neither direct pairing nor a running relay can carry the code.
   // Probe before createPairCode so a 503 never mints a live code or fires pairCodeMintedListeners.
   if (!directMeshnetIp && !lanUsableIp && !relayPairingFor("000000")) {
-    const minterId = minter?.id ?? null;
-    for (const [c, v] of codes) if (v.mintedBy === minterId) codes.delete(c);
+    for (const [c, v] of codes) if (v.slot === pairSlot) codes.delete(c);
     return noDirectPair503();
   }
-  const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope);
+  const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope, pairSlot);
   const expiresAt = codes.get(code).expiresAt;
   // E5 §7 item 8: the same one-time code also redeems inside the E2EE relay channel, so the dialog can show a relay
   // link/QR whenever the relay is running (the fragment carries the code; the server never sees it in a URL).
@@ -3330,8 +3429,8 @@ export async function handlePairStart(req, res, readBody) {
   const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
   const ownerAction =
-    scope.role === "owner" && (lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp))
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+    scope.role === "owner" && (lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && (Boolean(lanIp) || !directMeshnetIp)))
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction
     ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: Boolean(relayOffer), tlsRefused, caMismatch: caChanged })
@@ -3352,12 +3451,12 @@ export async function handlePairStart(req, res, readBody) {
     lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
     lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
     lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpUrl(lanUsableIp, port),
     lanPairUrl,
     lanQrSvg: lanPairUrl ? await qrSvg(lanPairUrl) : null,
     caHttpUrl,
     desktopSetupHttpUrl: installerHttpsUrl(directMeshnetIp, port),
-    androidApkHttpUrl: apkHttpsUrl(directMeshnetIp, port),
+    androidApkHttpUrl: apkHttpUrl(directMeshnetIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
     caFingerprint: safeCaFingerprint(),
     ...artifactShaFields(await downloadArtifactSha256sAsync()),
@@ -3650,6 +3749,7 @@ export function handleDevices(req, res) {
   const meshnetListening = !meshnetIp || isIpListening(meshnetIp);
   const caState = checkServedCa();
   const caChanged = !tlsRefused && !lanOff && !lanStarting && caState.status === "mismatch";
+  const caDiskUnreadable = !tlsRefused && !lanOff && !lanStarting && Boolean(caState?.diskUnreadable);
   const caMismatch = !tlsRefused && !lanOff && !lanStarting && (caState.status === "mismatch" || caState.status === "unknown");
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
@@ -3674,8 +3774,8 @@ export function handleDevices(req, res) {
   const lanUsableIp = lanCoveredAndListening && lanIp ? lanIp : null;
   const effectiveLanReason = caMismatch ? caState.reason : lanStarting ? STARTING_REASON : lanNotListening ? NOT_LISTENING_REASON : lanCert.reason;
   const ownerAction =
-    lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp)
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+    lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && (Boolean(lanIp) || !directMeshnetIp))
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused, caMismatch: caChanged }) : null;
   sendJson(res, 200, {
@@ -3694,11 +3794,11 @@ export function handleDevices(req, res) {
     port,
     caHttpUrl: directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null,
     desktopSetupHttpUrl: installerHttpsUrl(directMeshnetIp, port),
-    androidApkHttpUrl: apkHttpsUrl(directMeshnetIp, port),
+    androidApkHttpUrl: apkHttpUrl(directMeshnetIp, port),
     lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
     lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
     lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpUrl(lanUsableIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
     ...artifactShaFields(downloadArtifactSha256s()), // sync: cached/sidecar hash now, else null + a background hash
   });

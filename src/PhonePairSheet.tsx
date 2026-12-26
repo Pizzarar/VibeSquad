@@ -10,6 +10,7 @@ import {
   formatDeviceRoleBadge,
   formatLanCertNotice,
   formatPairCode,
+  lanCertNoticeParts,
   mintedByLabel,
   pairStartInit,
   phonePairLinkAndQr,
@@ -60,7 +61,7 @@ export function PhonePairSheet() {
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"" | "link" | "browser" | "!link" | "!browser">("");
+  const [copied, setCopied] = useState("");
   const [now, setNow] = useState(() => Date.now());
   // E6c: DEVICE ACCESS ROLE. Switching role or toggling a Squad clears the shown code, so an owner code is never handed out as a tester invite.
   const [role, setRole] = useState<DeviceRole>("owner");
@@ -223,7 +224,7 @@ export function PhonePairSheet() {
     }
   };
 
-  const copy = async (text: string, what: "link" | "browser" = "link") => {
+  const copy = async (text: string, what = "link") => {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(what);
@@ -272,21 +273,107 @@ export function PhonePairSheet() {
               </div>
             )}
           </div>
-          <button type="button" className="btn phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
+          <button type="button" className="btn ok phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
             {busy ? "Minting…" : retryLabel}
           </button>
-          {lanNotice && (
-            <div
-              className={`small phone-pair-lan-notice${lanNotice.hasMeshnet || lanNotice.hasLan || lanNotice.hasRelay ? " is-info" : ""}`}
-              role="status"
-              data-testid="phone-pair-lan-unavailable"
-            >
-              {lanNotice.lanCertAction === "ca-key-problem" && (
-                <div className="field-label">Phone security key damaged</div>
-              )}
-              {formatLanCertNotice({ ...lanNotice, surface: "phone", retryLabel })}
-            </div>
-          )}
+          {lanNotice && (() => {
+            const parts = lanCertNoticeParts({ ...lanNotice, surface: "phone", retryLabel });
+            return (
+              <div
+                className={`small phone-pair-lan-notice${lanNotice.hasMeshnet || lanNotice.hasLan || lanNotice.hasRelay ? " is-info" : ""}`}
+                role="status"
+                data-testid="phone-pair-lan-unavailable"
+              >
+                {lanNotice.lanCertAction === "ca-key-problem" && (
+                  <div className="field-label">Phone security key damaged</div>
+                )}
+                {parts.command ? (
+                  parts.secondaryCommand ? (
+                    <div className="pair-lan-cmd-notice">
+                      <div className="pair-lan-cmd-lead" data-testid="phone-pair-lan-command-lead">
+                        <b>{parts.lead}</b>
+                      </div>
+                      <div className="pair-lan-cmd-detail">Run this command in a terminal on your PC to see why:</div>
+                      <div className="pair-lan-cmd-row">
+                        <code className="pair-lan-cmd" data-testid="phone-pair-lan-command">{parts.command}</code>
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          data-testid="phone-pair-lan-command-copy"
+                          onClick={() => void copy(parts.command!, "tls-show")}
+                        >
+                          {copied === "tls-show" ? "Copied" : copied === "!tls-show" ? "Couldn't copy" : "Copy"}
+                        </button>
+                      </div>
+                      <div className="pair-lan-cmd-detail">Replaces the certificate (phones pair again):</div>
+                      <div className="pair-lan-cmd-row">
+                        <code className="pair-lan-cmd" data-testid="phone-pair-lan-command-secondary">{parts.secondaryCommand}</code>
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          data-testid="phone-pair-lan-command-secondary-copy"
+                          onClick={() => void copy(parts.secondaryCommand!, "tls-renew")}
+                        >
+                          {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                        </button>
+                      </div>
+                      {parts.alt && <div className="pair-lan-cmd-detail">{parts.alt}</div>}
+                    </div>
+                  ) : parts.commandLabel ? (
+                    <div className="pair-lan-cmd-notice">
+                      <div className="pair-lan-cmd-lead" data-testid="phone-pair-lan-command-lead">
+                        <b>{parts.lead}</b> {parts.detail}
+                      </div>
+                      <details className="phone-pair-lan-fix" data-testid="phone-pair-lan-fix">
+                        <summary>{parts.commandLabel}</summary>
+                        <div className="phone-pair-lan-fix-body">
+                          {parts.commandLead && <div className="pair-lan-cmd-detail">{parts.commandLead}</div>}
+                          <div className="pair-lan-cmd-row">
+                            <code className="pair-lan-cmd" data-testid="phone-pair-lan-command">{parts.command}</code>
+                            <button
+                              type="button"
+                              className="btn ghost small"
+                              data-testid="phone-pair-lan-command-copy"
+                              onClick={() => void copy(parts.command!, "tls-renew")}
+                            >
+                              {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                            </button>
+                          </div>
+                          {(parts.rePairNote || parts.backupNote) && (
+                            <div className="pair-lan-cmd-detail">
+                              {[parts.rePairNote, parts.backupNote].filter(Boolean).join(" ")}
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  ) : (
+                    <div className="pair-lan-cmd-notice">
+                      <div className="pair-lan-cmd-lead" data-testid="phone-pair-lan-command-lead">
+                        <b>{parts.lead}</b>
+                      </div>
+                      <div className="pair-lan-cmd-row">
+                        <code className="pair-lan-cmd" data-testid="phone-pair-lan-command">{parts.command}</code>
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          data-testid="phone-pair-lan-command-copy"
+                          onClick={() => void copy(parts.command!, "tls-renew")}
+                        >
+                          {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                        </button>
+                      </div>
+                      <div className="pair-lan-cmd-detail">
+                        {[parts.detail, parts.rePairNote, parts.alt, parts.backupNote].filter(Boolean).join(" ")}
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  formatLanCertNotice({ ...lanNotice, surface: "phone", retryLabel })
+                )}
+              </div>
+            );
+          })()}
           {pair && !expired && (
             <div className="phone-pair-code-card" data-testid="phone-pair-code-card">
               <div className="phone-pair-code" data-testid="phone-pair-code">{formatPairCode(pair.code)}</div>

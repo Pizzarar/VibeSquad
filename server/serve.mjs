@@ -413,9 +413,12 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     if (path === "/ca.crt" && (req.method === "GET" || req.method === "HEAD")) {
       return handleCaCrt(req, res);
     }
-    // idea-384: no installer or APK bytes over plain http off-loopback (this listener binds LAN/Meshnet IPs only), so a
-    // LAN MITM can't swap a first install: /VibeSquad-setup.exe and /VibeSquad.apk fall through to the 301 to https
-    // below. /ca.crt stays: it is the bootstrap, checked by the CA fingerprint the pair dialog shows.
+    // idea-3773 (U6): serve Android APK over plain HTTP so phones whose browser refuses our self-signed CA
+    // ("Peer's certificate has an invalid signature") can still download the APK; SHA-256 is shown out of band
+    // in the pairing dialog and `vs pair`. Windows desktop installer (.exe) stays HTTPS-only (301 below).
+    if (isAndroidApkPath(path) && (req.method === "GET" || req.method === "HEAD")) {
+      return handleAndroidApk(req, res, rootDir);
+    }
     if (path === "/__vibesquad/desktop/update.json" && (req.method === "GET" || req.method === "HEAD")) {
       return handleDesktopUpdateJson(req, res, rootDir);
     }

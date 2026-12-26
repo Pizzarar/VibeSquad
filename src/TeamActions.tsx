@@ -95,11 +95,43 @@ export function Modal(props: { title: string; onClose: () => void; onBack?: () =
     const id = Symbol("modal");
     openModalStack.push(id);
     const k = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (e.defaultPrevented || e.isComposing) return;
       if (openModalStack[openModalStack.length - 1] !== id) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onCloseRef.current();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === "Tab") {
+        const el = dialogRef.current;
+        if (!el) return;
+        const focusables = Array.from(
+          el.querySelectorAll<HTMLElement>(
+            'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((node) => {
+          if (node.closest("details:not([open])") && node.tagName !== "SUMMARY") return false;
+          return node.offsetParent !== null || node === document.activeElement;
+        });
+        if (focusables.length === 0) {
+          e.preventDefault();
+          el.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const cur = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!cur || cur === first || cur === el || !el.contains(cur)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!cur || cur === last || !el.contains(cur)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", k);
     return () => {

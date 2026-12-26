@@ -165,6 +165,11 @@
   min-width: 0;
 }
 
+.btn.pair-lan-unavailable-retry {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .pair-lan-cmd-notice {
   display: flex;
   flex-direction: column;
@@ -221,6 +226,23 @@
 .phone-pair-lan-notice.is-info {
   border-color: var(--line);
   background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));
+}
+
+.phone-pair-lan-fix {
+  margin-top: 2px;
+}
+
+.phone-pair-lan-fix > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--cyan-t, var(--text));
+}
+
+.phone-pair-lan-fix-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
 }
 
 .pair-summary-text {
