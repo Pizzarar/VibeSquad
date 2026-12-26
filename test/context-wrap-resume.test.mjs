@@ -1638,3 +1638,42 @@ test("2067-27: L5 — soft-limit nudge only tells auto-resume-eligible workers t
     writeTeams();
   }
 });
+
+// ---- 9. Bug703 review gaps: L1, M1, M2 ----
+
+test("2067-28: Bug703 L1 — failed pending mark write aborts before archive and falls back to manual path", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const w = makeWorker("rn-b703-l1", { labels: { job: "unit-2067-demo" } });
+  setGuardMarks({ "rn-b703-l1": { soft: new Date().toISOString() } });
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  try { rmSync(pendingPath, { force: true }); } catch {}
+  const blockerTmpDir = `${pendingPath}.${process.pid}.tmp`;
+  mkdirSync(blockerTmpDir, { recursive: true });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-b703-l1": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t-b703-l1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0, "must not spawn successor when pending write fails");
+    // Old manual path runs spawnDigest + closeFinishedWorker; closeFinishedWorker archives ONLY after setting vs.auto-archived=1
+    // (or does not archive in the context-resume path). Most importantly, context-resume must NOT have archived before fallback.
+    const ping = backend.sent.find((m) => m.id === lead.id);
+    assert.ok(ping, "lead must receive fallback ping");
+    assert.match(ping.text, /pending-write-failed/, `expected pending-write-failed reason, got: ${ping?.text}`);
+    assert.match(ping.text, /spawn a fresh worker from its final note/);
+    // Manual path (spawnDigest) wrote [done] digest for the worker.
+    const done = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-b703-l1");
+    assert.equal(done.length, 1, "manual path must still write [done] digest");
+    // Worker must not be stranded archived without vs.auto-archived=1.
+    const wAfter = backend.agents.get("rn-b703-l1");
+    if (wAfter.archivedAt) {
+      assert.equal(wAfter.labels["vs.auto-archived"], "1", "if closed by manual path, worker stays reachable via vs.auto-archived=1");
+    }
+  } finally {
+    host.dispose();
+    try { rmSync(blockerTmpDir, { recursive: true, force: true }); } catch {}
+  }
+});

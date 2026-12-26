@@ -5985,7 +5985,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return {};
       }
     };
-    const setPendingContextResume = (deadId: string, entry: PendingContextResume | null) => {
+    const setPendingContextResume = (deadId: string, entry: PendingContextResume | null): boolean => {
       try {
         const file = pendingContextResumePath();
         const cur = readPendingContextResumes();
@@ -5997,8 +5997,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const tmp = `${file}.${process.pid}.tmp`;
         fs.writeFileSync(tmp, JSON.stringify(cur), "utf8");
         fs.renameSync(tmp, file);
+        return true;
       } catch (e) {
         log(`context-resume pending mark write failed for ${deadId}: ${e}`);
+        return false;
       }
     };
 
@@ -6499,7 +6501,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           createdAt: Date.now(),
         };
         // Persist the pending mark BEFORE archiving so a crash/restart between archive and create finishes the one spawn or falls back to digest + ping.
-        setPendingContextResume(deadId, pendingEntry);
+        // Bug703 L1: if the pending mark cannot be persisted, abort before archiving and fall back to the manual path.
+        if (!setPendingContextResume(deadId, pendingEntry)) {
+          return await fallbackToLead("pending-write-failed");
+        }
         // Archive the finished worker BEFORE spawning the successor (without vs.auto-archived=1 so it cannot be woken
         // in the window before create; fallbackAfterArchive re-adds vs.auto-archived=1 if no successor is created).
         let archived = false;
