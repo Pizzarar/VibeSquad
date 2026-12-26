@@ -270,16 +270,53 @@ export async function checkBurnAlerts({ home, readLimits, push, pushEnabled = ()
   return out;
 }
 
+/** Mark stored wow alerts invalidated when replay against the current ledger proves no crossing at fire time.
+ * Never deletes records and never invalidates when the window lacks minUnits or (for runsPerUnit) byPool coverage. */
+export function revalidateStoredWowAlerts(state, ledger, nowMs, { increase = WOW_ALERT_INCREASE, minUnits = WOW_MIN_UNITS } = {}) {
+  let changed = false;
+  for (const [key, v] of Object.entries(state.fired ?? {})) {
+    if (v?.kind !== "wow" || v.invalidatedAt || !v.firedAt) continue;
+    const firedMs = Date.parse(v.firedAt);
+    if (!Number.isFinite(firedMs) || firedMs > nowMs) continue;
+    const metric = v.metric ?? key.split("|")[2];
+    if (metric !== "tokensPerUnit" && metric !== "runsPerUnit") continue;
+    const w = wowWindows(ledger, firedMs);
+    if (w.cur.units < minUnits || w.prior.units < minUnits) continue;
+    if (metric === "runsPerUnit" && w.poolless) continue;
+    const field = metric === "tokensPerUnit" ? "tokens" : "runs";
+    const c = w.cur[field] / w.cur.units;
+    const p = w.prior[field] / w.prior.units;
+    if (p > 0 && c <= p * (1 + increase)) {
+      v.invalidatedAt = new Date(nowMs).toISOString();
+      v.invalidatedReason = "ledger-revalidated";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /** WoW check over usage-ledger rows (readLedger injected). Dedupe once per ISO week per metric. */
 export async function checkWowAlerts({ home, readLedger, push, pushEnabled = () => true, runVs, now = Date.now, log = () => {}, ...opts } = {}) {
   const t = now();
   const week = isoWeek(t);
   const state = readQuotaState(home);
   const pruned = pruneFired(state, t);
-  const fresh = wowCrossings(readLedger(home), { now: t, ...opts }).filter((w) => !state.fired[wowKey(week, w.metric)]);
-  if (!fresh.length) { if (pruned) writeQuotaState(home, state); return []; }
+  const ledger = readLedger(home);
+  const revalidated = revalidateStoredWowAlerts(state, ledger, t, opts);
+  const fresh = wowCrossings(ledger, { now: t, ...opts }).filter((w) => {
+    const prev = state.fired[wowKey(week, w.metric)];
+    return !prev || Boolean(prev.invalidatedAt);
+  });
+  if (!fresh.length) { if (pruned || revalidated) writeQuotaState(home, state); return []; }
   const firedAt = new Date(t).toISOString();
-  for (const w of fresh) state.fired[wowKey(week, w.metric)] = { firedAt, kind: "wow", text: wowText(w), metric: w.metric };
+  for (const w of fresh) {
+    const key = wowKey(week, w.metric);
+    const prev = state.fired[key];
+    const previousInvalidated = prev?.invalidatedAt
+      ? [...(Array.isArray(prev.previousInvalidated) ? prev.previousInvalidated : []), (({ previousInvalidated: _, ...entry }) => entry)(prev)]
+      : undefined;
+    state.fired[key] = { firedAt, kind: "wow", text: wowText(w), metric: w.metric, ...(previousInvalidated ? { previousInvalidated } : {}) };
+  }
   writeQuotaState(home, state);
   const out = [];
   for (const w of fresh) {
@@ -295,7 +332,7 @@ export function activeTripwireAlerts(home, { now = Date.now(), limits = [] } = {
   const cooling = new Set(limits.filter(isCooling).map(burnKey));
   const out = [];
   for (const [key, v] of Object.entries(readQuotaState(home).fired)) {
-    if (cooling.has(key) || !v?.firedAt || !v.text || (v.kind !== "burn" && v.kind !== "wow")) continue;
+    if (cooling.has(key) || v?.invalidatedAt || !v?.firedAt || !v.text || (v.kind !== "burn" && v.kind !== "wow")) continue;
     const until = v.kind === "burn" ? Date.parse(v.resetsAt ?? "") : Date.parse(v.firedAt) + WEEKLY_WINDOW_MS;
     if (!Number.isFinite(until) || until <= now) continue;
     let { text } = v;
