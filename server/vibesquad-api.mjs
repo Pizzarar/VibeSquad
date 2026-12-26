@@ -117,6 +117,7 @@ import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
 import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
@@ -728,6 +729,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === TIMELINE_PROMISES_PATH) return true; // timeline promises: same owner-only access rule as existing Timeline read routes
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/push/native/config") return true; // U2: mints/returns per-device native push topic & read token
+  if (path === "/__vibesquad/push/pending") return true; // native push (unit-and-push-act-api): owner-only open cards + nonces
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
@@ -5048,6 +5050,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handlePushTest(req, res);
       case "/__vibesquad/push/native/config":
         return handlePushNativeConfig(req, res);
+      case "/__vibesquad/push/pending":
+      case "/__vibesquad/push/act": {
+        const pctx = { owner, req, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 16 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, homeDir: opts.homeDir, appendLog: appendVsLogEntry, pickLiveAgent };
+        return path === "/__vibesquad/push/pending" ? handlePushPending(req, res, pctx) : handlePushAct(req, res, pctx);
+      }
       case "/__vibesquad/profiles":
         return handleProfiles(req, res, owner);
       case "/__vibesquad/roles":
