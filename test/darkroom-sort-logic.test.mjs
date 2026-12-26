@@ -342,3 +342,31 @@ test("computeSortMediaScale scales small sprites to largest whole-number fit, ca
   saveSortFitMode(storage, "fit");
   assert.equal(loadSortFitMode(storage), "fit");
 });
+
+test("DarkroomApiError with stateUnknown is never treated as a confirmed refusal and uses unknown message", async () => {
+  const { DarkroomApiError, isConfirmedDarkroomRefusal, moveAssetToTrash, TRASH_UNKNOWN_MSG, MAX_TRASH_THUMB_BYTES } = await import("../src/darkroomClient.ts");
+  assert.equal(MAX_TRASH_THUMB_BYTES, 5 * 1024 * 1024);
+  assert.equal(isConfirmedDarkroomRefusal(new DarkroomApiError("refused", 403, "forbidden", false)), true);
+  assert.equal(isConfirmedDarkroomRefusal(new DarkroomApiError("unknown", 403, "Unexpected file", true)), false);
+  assert.equal(isConfirmedDarkroomRefusal(new DarkroomApiError("err", 500, "boom", true)), false);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: "Unexpected file inside trash entry.", stateUnknown: true }), {
+    status: 403,
+    headers: { "Content-Type": "application/json" },
+  });
+  try {
+    await assert.rejects(
+      () => moveAssetToTrash("/fixture/repo", "project", "art/a.png"),
+      (err) => {
+        assert.ok(err instanceof DarkroomApiError);
+        assert.equal(err.stateUnknown, true);
+        assert.equal(isConfirmedDarkroomRefusal(err), false);
+        assert.equal(err.message, TRASH_UNKNOWN_MSG);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -1155,4 +1155,86 @@ test("trash-thumb is owner-only, rejects path param/non-GET/non-images/symlinks,
   const symEntry = join(cwd, ".trash", "sym-entry-1");
   symlinkSync(outsideDir, symEntry);
   assert.equal((await get("trash-thumb", { source: "project", id: "sym-entry-1" })).status, 403);
+
+  // Oversized image (> 5 MiB) returns 413 instead of streaming a huge thumbnail
+  const bigBytes = Buffer.alloc(5 * 1024 * 1024 + 1, 0x42);
+  put(join(cwd, "art/huge_thumb.png"), bigBytes);
+  const trashedBig = (await (await post("trash", { source: "project", path: "art/huge_thumb.png" })).json()).item;
+  const bigRes = await get("trash-thumb", { source: "project", id: trashedBig.id });
+  assert.equal(bigRes.status, 413);
+});
+
+test("mid-mutation failures return 500 with stateUnknown instead of 400/403", async (t) => {
+  const { cwd, post } = await middlewareFixture(t);
+  t.after(() => setTrashFsOpsForTest(null));
+
+  const bytes = Buffer.from("STATE-UNKNOWN-PAYLOAD");
+
+  // 1. Injected fsyncDirAsync failure after payload moved in moveToTrashEntry (line 865, 2nd fsyncDirAsync call) -> 500 stateUnknown: true
+  put(join(cwd, "art/fsync_fail.png"), bytes);
+  let fsyncDirCalls = 0;
+  setTrashFsOpsForTest({
+    async fsyncDirAsync(dir) {
+      if (dir.includes(".trash")) {
+        fsyncDirCalls += 1;
+        if (fsyncDirCalls === 2) throw makeFsErr("EIO", "injected fsync error");
+      }
+    },
+  });
+  const fsyncRes = await post("trash", { source: "project", path: "art/fsync_fail.png" });
+  const fsyncJson = await fsyncRes.json();
+  assert.equal(fsyncRes.status, 500);
+  assert.equal(fsyncJson.stateUnknown, true);
+  assert.equal(fsyncDirCalls, 2);
+  assert.equal(existsSync(join(cwd, "art/fsync_fail.png")), false, "payload actually moved before fsync failure");
+  setTrashFsOpsForTest(null);
+
+  // 2. Injected unlinkSync failure on meta.json after payload unlinked in unlinkEntryContents -> 500 stateUnknown: true
+  put(join(cwd, "art/meta_unlink_fail.png"), bytes);
+  const m1 = (await (await post("trash", { source: "project", path: "art/meta_unlink_fail.png" })).json()).item;
+  setTrashFsOpsForTest({
+    unlinkSync(target) {
+      if (target.includes(m1.id) && target.endsWith("meta.json")) {
+        throw makeFsErr("EIO", "injected meta unlink failure");
+      }
+      return unlinkSync(target);
+    },
+  });
+  const metaUnlinkRes = await post("empty-trash", { source: "project", ids: [m1.id] });
+  const metaUnlinkJson = await metaUnlinkRes.json();
+  assert.equal(metaUnlinkRes.status, 500);
+  assert.equal(metaUnlinkJson.stateUnknown, true);
+  assert.equal(existsSync(join(cwd, ".trash", m1.id, "meta_unlink_fail.png")), false, "payload already unlinked");
+  setTrashFsOpsForTest(null);
+
+  // 3. Unexpected file added part-way through empty-trash (after entry 1 is deleted) -> 500 stateUnknown: true (not 403)
+  put(join(cwd, "art/first_ok.png"), bytes);
+  put(join(cwd, "art/second_sneaky.png"), bytes);
+  const e1 = (await (await post("trash", { source: "project", path: "art/first_ok.png" })).json()).item;
+  const e2 = (await (await post("trash", { source: "project", path: "art/second_sneaky.png" })).json()).item;
+  setTrashFsOpsForTest({
+    unlinkSync(target) {
+      const res = unlinkSync(target);
+      if (target.includes(e1.id) && target.endsWith("meta.json")) {
+        put(join(cwd, ".trash", e2.id, "extra.txt"), "injected-mid-sweep");
+      }
+      return res;
+    },
+  });
+  const midRes = await post("empty-trash", { source: "project", ids: [e1.id, e2.id] });
+  const midJson = await midRes.json();
+  assert.equal(midRes.status, 500);
+  assert.equal(midJson.stateUnknown, true);
+  assert.equal(existsSync(join(cwd, ".trash", e1.id)), false, "first entry was already deleted");
+  assert.equal(existsSync(join(cwd, ".trash", e2.id, "second_sneaky.png")), true, "second entry stayed intact");
+  setTrashFsOpsForTest(null);
+
+  // 4. Unexpected file on the ONLY entry before any delete stays 403 without stateUnknown
+  put(join(cwd, "art/pre_unexpected.png"), bytes);
+  const e3 = (await (await post("trash", { source: "project", path: "art/pre_unexpected.png" })).json()).item;
+  put(join(cwd, ".trash", e3.id, "stray.txt"), "before-delete");
+  const preRes = await post("empty-trash", { source: "project", ids: [e3.id] });
+  const preJson = await preRes.json();
+  assert.equal(preRes.status, 403);
+  assert.equal(preJson.stateUnknown, undefined);
 });

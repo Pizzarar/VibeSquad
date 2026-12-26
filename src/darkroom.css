@@ -2236,8 +2236,40 @@ html:root .dr-root .dr-use-close {
   background: repeating-conic-gradient(rgba(128, 128, 128, 0.16) 0% 25%, transparent 0% 50%) 50% / 10px 10px;
 }
 .dr-trash-thumb-fallback {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dr-muted);
   background: var(--dr-panel);
+}
+.dr-trash-item-skipped {
+  font-size: 12px;
+  color: #eab308;
+  font-weight: 500;
+}
+.dr-bulk-hide-hint {
+  font-size: 12px;
+  color: var(--dr-muted);
+  white-space: nowrap;
+}
+.dr-use-checked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dr-line);
+  background: var(--dr-panel);
+  font-size: 12px;
+  color: var(--dr-fg);
+}
+.dr-use-checked button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
 }
 .dr-trash-item-info {
   display: grid;

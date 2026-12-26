@@ -30,7 +30,7 @@ import {
 import { DarkroomEditOverlay, DarkroomEditToolbar, createInitialEditState, type DarkroomEditState } from "./DarkroomEditTools";
 import { mapServerTakeToAsset, type EditTakeResponse } from "./darkroomEditLogic";
 import { applyDarkroomToBranch, DarkroomApiError, fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, isRawSystemError, isTechnicalErrorMessage, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type TrashEntry, type TrashListResult, type VerdictValue } from "./darkroomClient";
-import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState } from "./DarkroomUsePanel";
+import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState, type TrashListStatus } from "./DarkroomUsePanel";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -546,7 +546,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
   activeBrowseKey, browseScrollRef, initialModePicked,
   activeRedos = [], highlightedTakeKeys = new Set<string>(), allAssetPaths = [], onRedoSent, onOpenTake,
-  trashCount = null, onOpenTrash }: {
+  trashCount = null, onOpenTrash, onTrashChanged }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -598,6 +598,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   onOpenTake?: (key: string) => void;
   trashCount?: number | null;
   onOpenTrash?: () => void;
+  onTrashChanged?: () => void;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -931,6 +932,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           return next;
         });
         setNotice("Moved " + formatFileSize(result.reclaimedBytes) + " to trash.");
+        onTrashChanged?.();
       } else setNotice(action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not update this asset.");
@@ -1915,7 +1917,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [pending, setPending] = useState<{ action: BoardAction; key: string }>();
   const [sendingTake, setSendingTake] = useState(false);
   const [tweak, setTweak] = useState("");
-  const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
+  const [feedback, setFeedback] = useState<{ message: string; error?: boolean; title?: string }>();
   const [browseFilter, setBrowseFilter] = useState<SortFilter>("review");
   const [browseSearch, setBrowseSearch] = useState("");
   const [browseFolder, setBrowseFolder] = useState("");
@@ -1944,6 +1946,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [trashCount, setTrashCount] = useState<number | null>(null);
   const [trashedEntries, setTrashedEntries] = useState<ReadonlyMap<string, { entry: TrashEntry; asset: BoardAsset }>>(() => new Map());
   const [serverTrashByKey, setServerTrashByKey] = useState<ReadonlyMap<string, TrashEntry>>(() => new Map());
+  const [serverTrashStatus, setServerTrashStatus] = useState<TrashListStatus>("idle");
+  const serverTrashSeqRef = useRef(0);
   const [useDetailsOpen, setUseDetailsOpen] = useState(false);
   const [applyJobs, setApplyJobs] = useState<ReadonlyMap<string, ApplyJobState>>(() => new Map());
   const applyInFlightRef = useRef(new Set<string>());
@@ -2082,22 +2086,32 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     }
     setServerTrashByKey(next);
     setTrashCount(res.count);
+    setServerTrashStatus("loaded");
   }, []);
   const syncServerTrash = useCallback((reqCwd: string, signal?: AbortSignal) => {
+    const reqId = ++serverTrashSeqRef.current;
+    setServerTrashStatus("loading");
     fetchDarkroomTrash(reqCwd, signal)
       .then((res) => {
-        if (signal?.aborted || currentCwdRef.current !== reqCwd) return;
+        if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
         applyServerTrashList(res);
       })
-      .catch(() => { /* Keep badge silent when trash endpoint is unavailable or non-owner. */ });
+      .catch(() => {
+        if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
+        setServerTrashStatus("error");
+      });
   }, [applyServerTrashList]);
   currentCwdRef.current = cwd;
   useEffect(() => {
+    serverTrashSeqRef.current += 1;
     setTrashCount(null);
     setTrashedEntries(new Map());
     setServerTrashByKey(new Map());
     setApplyJobs(new Map());
-    if (!cwd || !canSend || DEMO) return;
+    if (!cwd || !canSend || DEMO) {
+      setServerTrashStatus("idle");
+      return;
+    }
     const ac = new AbortController();
     syncServerTrash(cwd, ac.signal);
     return () => ac.abort();
@@ -2182,7 +2196,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
   const trashedStageRecord = selected ? trashedEntries.get(selected) : undefined;
   const asset = assetsByKey.get(selected) ?? trashedStageRecord?.asset;
-  const isStageAssetTrashed = Boolean(asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset))));
+  const isStageAssetTrashed = Boolean(
+    asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset)) || serverTrashByKey.has(assetKey(asset))),
+  );
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
     const item = assetsByKey.get(key) ?? trashedEntries.get(key)?.asset;
     return item ? [item] : [];
@@ -2505,7 +2521,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           next.set(key, { key, targetPath, status: "done", result: res });
           return next;
         });
-        setFeedback({ message: `Saved to branch ${res.branch}.` });
+        const savedName = assetPath.split("/").pop() || assetPath;
+        setFeedback({ message: `${savedName}: Saved to a side copy.`, title: res.branch });
         void refreshArt().catch(() => { /* Keep branch result visible. */ });
       })
       .catch((err) => {
@@ -2549,6 +2566,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         : action === "status" ? (mockSkin ? "Keeping this take." : "Marked Good.") : change.pinned ? "Pinned." : "Unpinned.";
       if (action === "prune") {
         setTrashCount((current) => current === null ? items.length : current + items.length);
+        syncServerTrash(cwd);
       }
       setFeedback({ message });
     } catch (error) {
@@ -2734,7 +2752,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         sortError={sortError}
         lastUndo={lastUndo}
         onBatchKeep={(entries) => void applyVerdictBatch(entries, "PASS", "Kept")}
-        onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Removed")}
+        onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Hidden")}
         onBatchRestore={(entries) => void applyVerdictBatch(entries, "NEEDS_REVIEW", "Restored")}
         onBatchRedo={async (entries, note) => {
           await applyVerdictBatch(entries, "REDO", note ? `Redo (${note})` : "Redo");
@@ -2750,7 +2768,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         onRedoSent={registerRedo}
         onOpenTake={clearHighlightedKey}
         trashCount={trashCount}
-        onOpenTrash={() => setTrashOpen(true)} />
+        onOpenTrash={() => setTrashOpen(true)}
+        onTrashChanged={() => { if (cwd) syncServerTrash(cwd); }} />
       {sortOpen && !stageOpen && cwd && (
         <DarkroomSortMode
           cwd={cwd}
@@ -2765,7 +2784,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           notice={sortNotice}
           lastUndo={lastUndo}
           onKeep={(entry) => applyVerdictBatch([entry], "PASS", "Kept", true)}
-          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Removed", true)}
+          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Hidden", true)}
           onRestore={(entry) => applyVerdictBatch([entry], "NEEDS_REVIEW", "Restored", true)}
           onRedoNote={(entry, note) => applyVerdictBatch([entry], "REDO", note ? `Redo: ${note}` : "Redo", true)}
           onAnnotate={openRedoFromSort}
@@ -2818,7 +2837,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
               disabled={!canSend || !!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
               label={`Delete Other ${pruneOthers.length} ${pruneOthers.length === 1 ? "Take" : "Takes"} (${formatFileSize(pruneBytes)})`} />}
-            {feedback && <span role={feedback.error ? "alert" : "status"}>{feedback.message}</span>}
+            {feedback && <span role={feedback.error ? "alert" : "status"} title={feedback.title}>{feedback.message}</span>}
           </div>
         </header>
         {activeEdit && image && cwd && (
@@ -2866,6 +2885,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 canSend={canSend}
                 demo={DEMO}
                 trashCount={trashCount}
+                trashListStatus={serverTrashStatus}
                 isTrashed={isStageAssetTrashed}
                 trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? serverTrashByKey.get(assetKey(asset)) ?? null}
                 applyJob={applyJobs.get(`${cwd}\0${asset.manifest?.source ?? "project"}\0${asset.path}`) ?? null}
@@ -2878,6 +2898,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   return next;
                 })}
                 onOpenTrash={() => setTrashOpen(true)}
+                onTrashListLoaded={applyServerTrashList}
                 onDetailsOpenChange={setUseDetailsOpen}
                 onTrashUnknown={() => {
                   if (!cwd) return;
@@ -2885,7 +2906,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   void refreshArt().catch(() => { /* Keep honest error visible. */ });
                   setLoadAttempt((n) => n + 1);
                 }}
-                onTrashMoved={(entry, trashedAsset) => {
+                onTrashMoved={(entry, trashedAsset, _msg, opts) => {
                   const key = assetKey(trashedAsset);
                   setTrashedEntries((current) => {
                     const next = new Map(current);
@@ -2898,11 +2919,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                     return next;
                   });
                   if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
-                  setTrashCount((current) => current === null ? 1 : current + 1);
+                  if (!opts?.fromRefresh) {
+                    setTrashCount((current) => current === null ? 1 : current + 1);
+                  }
                   setFeedback(undefined);
                   void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
                 }}
-                onTrashRestored={(source, path, message) => {
+                onTrashRestored={(source, path, message, opts) => {
                   const key = `${source}:${path}`;
                   setTrashedEntries((current) => {
                     if (!current.has(key)) return current;
@@ -2922,7 +2945,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                     next.set(key, { ...next.get(key), pruned: false });
                     return next;
                   });
-                  setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  if (!opts?.fromRefresh) {
+                    setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  }
                   setFeedback({ message });
                   void refreshArt().catch(() => { /* Keep restored state visible. */ });
                   setLoadAttempt((n) => n + 1);
@@ -2997,7 +3022,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               return changed ? next : current;
             });
           }}
-          onChanged={(message, restored) => {
+          onChanged={(message, restored, opts) => {
             if (restored) {
               const restoredKey = `${restored.source}:${restored.path}`;
               setTrashedEntries((current) => {
@@ -3019,7 +3044,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 return next;
               });
             }
-            if (stageOpen) setFeedback({ message });
+            if (stageOpen && !opts?.skipBanner) setFeedback({ message });
             void refreshArt().catch(() => { /* Keep drawer result visible. */ });
             setLoadAttempt((n) => n + 1);
           }}

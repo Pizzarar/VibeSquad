@@ -278,6 +278,6 @@ test("the bigger copy of a picture is not a second piece, unless it is the only 
 
 test("verdictWords clarifies REMOVED is hidden rather than trashed or deleted", async () => {
   const { verdictWords } = await import("../src/darkroomBoard.ts");
-  assert.equal(verdictWords("REMOVED"), "Removed (hidden)");
+  assert.equal(verdictWords("REMOVED"), "Hidden");
   assert.equal(verdictWords("pruned"), "Deleted");
 });

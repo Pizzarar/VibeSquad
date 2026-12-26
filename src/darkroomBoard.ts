@@ -136,7 +136,7 @@ export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string,
 
 /** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW / REJECTED / REMOVED / REDO. */
 export const verdictWords = (verdict: ReturnType<typeof takeVerdict>) =>
-  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", REMOVED: "Removed (hidden)", REDO: "Redo", pruned: "Deleted" })[verdict];
+  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", REMOVED: "Hidden", REDO: "Redo", pruned: "Deleted" })[verdict];
 
 export function switchTake(takes: readonly BoardAsset[], index: number, viewport?: StageTransform) {
   const take = takes[index];

@@ -417,7 +417,7 @@ export function DarkroomSortMode({
   }, [clearQueue, enqueueAction]);
 
   const folderLabel = current ? (current.template ? TEMPLATES_GROUP_LABEL : current.folder) : "";
-  const statusLabel = status === "kept" ? "Kept" : status === "removed" ? "Removed" : status === "redo" ? "Redo" : "To review";
+  const statusLabel = status === "kept" ? "Kept" : status === "removed" ? "Hidden" : status === "redo" ? "Redo" : "To review";
   const currentDims = current && dims?.key === current.key ? dims : null;
   const displayScale = useMemo(() => {
     if (!currentDims) return null;
@@ -615,7 +615,7 @@ export function DarkroomSortMode({
               disabled={!current || !canSend || !writable}
               onClick={() => current && enqueueAction({ type: "remove" })}
             >
-              Remove <kbd>X</kbd>
+              Hide <kbd>X</kbd>
             </button>
             <span className="dr-sort-remove-hint">Hides only · undo any time</span>
           </span>

@@ -309,22 +309,28 @@ export const RESTORE_REFUSED_MSG = "Could not restore that item. It is still in 
 export const RESTORE_UNKNOWN_MSG = "Could not confirm whether that item was restored. Refreshing to check what is really there.";
 export const EMPTY_TRASH_REFUSED_MSG = "Could not empty Trash. Your items are still there.";
 export const EMPTY_TRASH_UNKNOWN_MSG = "Could not confirm whether Trash was emptied. Refreshing to check what is left.";
+export const MAX_TRASH_THUMB_BYTES = 5 * 1024 * 1024;
 
 export class DarkroomApiError extends Error {
   status: number;
   code: string;
+  stateUnknown: boolean;
 
-  constructor(message: string, status: number, code = "") {
+  constructor(message: string, status: number, code = "", stateUnknown = false) {
     super(message);
     this.name = "DarkroomApiError";
     this.status = status;
     this.code = code;
+    this.stateUnknown = stateUnknown;
   }
 }
 
 /** True only when the server explicitly refused with a 4xx status before changing files. */
 export function isConfirmedDarkroomRefusal(err: unknown): boolean {
-  return err instanceof DarkroomApiError && err.status >= 400 && err.status < 500;
+  return err instanceof DarkroomApiError
+    && !err.stateUnknown
+    && err.status >= 400
+    && err.status < 500;
 }
 
 export function projectFromCwd(cwd: string): string {
@@ -460,7 +466,9 @@ async function readJsonSafe(response: Response): Promise<Record<string, unknown>
 
 function throwApiError(response: Response, payload: Record<string, unknown>, action: DarkroomApiAction): never {
   const raw = typeof payload.error === "string" ? payload.error : "";
-  throw new DarkroomApiError(plainDarkroomError(response.status, raw, action), response.status, raw);
+  const stateUnknown = payload.stateUnknown === true;
+  const status = stateUnknown ? 500 : response.status;
+  throw new DarkroomApiError(plainDarkroomError(status, raw, action), response.status, raw, stateUnknown);
 }
 
 /** Checks where a project picture is referenced in the game folder. */

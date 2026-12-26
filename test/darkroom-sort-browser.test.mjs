@@ -229,13 +229,14 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.locator(".dr-folder-sidebar").getByRole("button", { name: /art\/props/ }).click();
     await page.locator('.dr-browse-group[data-folder-id="art/props"] .dr-browse-group-toggle[aria-expanded="true"]').waitFor();
 
-    // Folder Select all -> bulk Remove -> single Undo restores all
+    // Folder Select all -> bulk Hide -> single Undo restores all
     const propsGroup = page.locator('.dr-browse-group[data-folder-id="art/props"]');
     await propsGroup.getByRole("button", { name: "Select all", exact: true }).click();
     await page.getByTestId("dr-bulk-bar").waitFor();
     assert.match(await page.getByTestId("dr-bulk-bar").textContent(), /20 selected/);
-    await page.getByTestId("dr-bulk-bar").getByRole("button", { name: "Remove", exact: true }).click();
-    await page.getByRole("button", { name: /Removed 20/ }).waitFor();
+    assert.match(await page.getByTestId("dr-bulk-hide-hint").textContent(), /Hides only\. Files stay\./);
+    await page.getByTestId("dr-bulk-bar").getByRole("button", { name: "Hide", exact: true }).click();
+    await page.getByRole("button", { name: /Hidden 20/ }).waitFor();
 
     // Desktop clutter checks: Folders/Close hidden, 4 mode tabs hidden in Review pile, first card starts above y=266
     assert.equal(await page.locator(".dr-browse-folders-toggle").isVisible(), false, "Folders toggle hidden on desktop");
@@ -244,10 +245,11 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     const firstCardBox = await page.getByTestId("dr-browse-card").first().boundingBox();
     assert.ok(firstCardBox && firstCardBox.y < 266, `Expected first card y < 266 at 1920x1080, got ${firstCardBox?.y}`);
 
-    // Open Removed filter -> verify Delete preview does NOT send until user presses Send request
-    await page.getByRole("button", { name: /Removed 20/ }).click();
-    assert.match(await page.getByTestId("dr-removed-banner").textContent(), /20 removed/i);
-    assert.equal(await page.locator(".dr-browse-alert").filter({ hasText: /^Removed:/ }).count(), 0, "Removed count merged into banner");
+    // Open Hidden filter -> verify Delete preview does NOT send until user presses Send request
+    await page.getByRole("button", { name: /Hidden 20/ }).click();
+    assert.match(await page.getByTestId("dr-removed-banner").textContent(), /20 hidden/i);
+    assert.equal(await page.locator(".dr-browse-card .dr-browse-status").first().textContent(), "Hidden");
+    assert.equal(await page.locator(".dr-browse-alert").filter({ hasText: /^(Removed|Hidden):/ }).count(), 0, "Hidden count merged into banner");
     await page.getByTestId("dr-removed-banner").getByRole("button", { name: "Ask to delete files…" }).click();
     await page.getByTestId("dr-delete-preview").waitFor();
     assert.equal(sentMessages.length, 0, "Preview must never auto-send");
@@ -257,9 +259,9 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     await page.getByTestId("dr-delete-preview").getByRole("button", { name: "Send request", exact: true }).click();
     assert.equal(sentMessages.length, 1);
 
-    // Undo restores all 20 removed pictures in one action
+    // Undo restores all 20 hidden pictures in one action
     await page.getByRole("button", { name: "Undo", exact: true }).first().click();
-    await page.getByRole("button", { name: /Removed 0/ }).waitFor();
+    await page.getByRole("button", { name: /Hidden 0/ }).waitFor();
 
     // Redo filter: mark selected items Redo and verify partial bulk failure names the failed item while rest apply
     await page.getByRole("button", { name: /To review/ }).click();
@@ -379,16 +381,16 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     const phoneCard = page.getByTestId("dr-browse-card").first();
     const checkBox = await phoneCard.locator(".dr-browse-check").boundingBox();
     const keepBox = await phoneCard.locator(".dr-browse-quick button", { hasText: "Keep" }).boundingBox();
-    const removeBox = await phoneCard.locator(".dr-browse-quick button", { hasText: "Remove" }).boundingBox();
+    const removeBox = await phoneCard.locator(".dr-browse-quick button", { hasText: "Hide" }).boundingBox();
     assert.ok(checkBox && checkBox.height >= 44 && checkBox.width >= 44, `Phone select box < 44px: ${JSON.stringify(checkBox)}`);
     assert.ok(keepBox && keepBox.height >= 44, `Phone Keep button < 44px: ${JSON.stringify(keepBox)}`);
-    assert.ok(removeBox && removeBox.height >= 44, `Phone Remove button < 44px: ${JSON.stringify(removeBox)}`);
+    assert.ok(removeBox && removeBox.height >= 44, `Phone Hide button < 44px: ${JSON.stringify(removeBox)}`);
     await page.getByTestId("dr-go-through-btn").click();
     await page.getByTestId("dr-sort-mode").waitFor();
     const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     assert.equal(phoneOverflow, false, "No horizontal overflow on phone sort mode 390x844");
     assert.equal(await page.getByRole("button", { name: /Keep/ }).isVisible(), true);
-    assert.equal(await page.getByRole("button", { name: /Remove/ }).isVisible(), true);
+    assert.equal(await page.getByRole("button", { name: /Hide/ }).isVisible(), true);
     assert.equal(await page.getByRole("button", { name: /Redo/ }).isVisible(), true);
     await page.keyboard.press("Escape");
 

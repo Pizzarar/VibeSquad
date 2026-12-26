@@ -11,6 +11,7 @@ import {
   isConfirmedDarkroomRefusal,
   isRawSystemError,
   isTechnicalErrorMessage,
+  MAX_TRASH_THUMB_BYTES,
   moveAssetToTrash,
   RESTORE_REFUSED_MSG,
   RESTORE_UNKNOWN_MSG,
@@ -231,8 +232,17 @@ const RUNTIME_NAME_NOTE = "Names built while the game runs can't be found by thi
 function TrashThumb({ cwd, entry }: { cwd: string; entry: TrashEntry }) {
   const [broken, setBroken] = useState(false);
   const isImage = SUPPORTED_PICTURE_EXTS.has(pathExt(entry.originalRelPath));
-  if (!isImage || broken) {
-    return <span className="dr-trash-thumb dr-trash-thumb-fallback" aria-hidden="true" data-testid="dr-trash-thumb-fallback" />;
+  const tooLarge = entry.bytes > MAX_TRASH_THUMB_BYTES;
+  if (!isImage || tooLarge || broken) {
+    return (
+      <span className="dr-trash-thumb dr-trash-thumb-fallback" aria-hidden="true" data-testid="dr-trash-thumb-fallback">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="M21 16l-5-5-6 6-3-3-4 4" />
+        </svg>
+      </span>
+    );
   }
   return (
     <img
@@ -529,6 +539,7 @@ function TrashConfirmDialog({
   usageError,
   busy,
   error,
+  checkedMessage,
   onCancel,
   onConfirm,
 }: {
@@ -539,6 +550,7 @@ function TrashConfirmDialog({
   usageError: string;
   busy: boolean;
   error: FriendlyError | null;
+  checkedMessage?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -596,6 +608,9 @@ function TrashConfirmDialog({
             <p className="dr-use-note dr-use-runtime-note" data-testid="dr-usage-runtime-note">{RUNTIME_NAME_NOTE}</p>
           )}
           {error && <ErrorWithDetails error={error} testId="dr-trash-warn-error" />}
+          {!error && checkedMessage && (
+            <p className="dr-use-checked" role="status" data-testid="dr-trash-warn-checked">{checkedMessage}</p>
+          )}
           <footer className="dr-use-dialog-foot">
             <button ref={keepBtnRef} type="button" disabled={busy} onClick={onCancel}>Keep picture</button>
             <button
@@ -605,7 +620,7 @@ function TrashConfirmDialog({
               data-testid="dr-trash-warn-confirm"
               onClick={onConfirm}
             >
-              {busy ? "Moving…" : "Move to trash anyway"}
+              {busy ? "Moving…" : checkedMessage ? "Try again" : "Move to trash anyway"}
             </button>
           </footer>
         </div>
@@ -613,6 +628,8 @@ function TrashConfirmDialog({
     </div>
   );
 }
+
+export type TrashListStatus = "idle" | "loading" | "loaded" | "error";
 
 /** Modal drawer for viewing, restoring, and permanently emptying Darkroom Trash entries. */
 export function DarkroomTrashDrawer({
@@ -630,7 +647,7 @@ export function DarkroomTrashDrawer({
   cwd: string;
   canSend: boolean;
   onClose: () => void;
-  onChanged: (message: string, restored?: { source: string; path: string }) => void;
+  onChanged: (message: string, restored?: { source: string; path: string }, opts?: { skipBanner?: boolean }) => void;
   onCountChange?: (count: number) => void;
   onEmptied?: (emptied: Array<{ source: string; id: string }>) => void;
   onListLoaded?: (result: TrashListResult) => void;
@@ -649,6 +666,8 @@ export function DarkroomTrashDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState("");
+  const [checkedStatus, setCheckedStatus] = useState<{ message: string; actionLabel?: string; onAction?: () => void } | null>(null);
+  const [skippedRowKeys, setSkippedRowKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [busyKey, setBusyKey] = useState("");
   const [confirmSnapshot, setConfirmSnapshot] = useState<{ items: TrashEntry[]; totalBytes: number } | null>(null);
 
@@ -696,6 +715,8 @@ export function DarkroomTrashDrawer({
     setData(null);
     setError(null);
     setNotice("");
+    setCheckedStatus(null);
+    setSkippedRowKeys(new Set());
     setConfirmSnapshot(null);
     setBusyKey("");
     busyRef.current = false;
@@ -707,6 +728,8 @@ export function DarkroomTrashDrawer({
       loadAbortRef.current?.abort();
       setConfirmSnapshot(null);
       setNotice("");
+      setCheckedStatus(null);
+      setSkippedRowKeys(new Set());
       setError(null);
       setBusyKey("");
       busyRef.current = false;
@@ -744,6 +767,8 @@ export function DarkroomTrashDrawer({
     setBusyKey(`restore:${entry.source}:${entry.id}`);
     setError(null);
     setNotice("");
+    setCheckedStatus(null);
+    setSkippedRowKeys(new Set());
     try {
       await restoreTrashEntry(reqCwd, entry.source, entry.id);
       if (currentCwdRef.current !== reqCwd) return;
@@ -758,7 +783,21 @@ export function DarkroomTrashDrawer({
       setError(toFriendlyError(err, unconfirmed ? RESTORE_UNKNOWN_MSG : RESTORE_REFUSED_MSG, true));
       if (unconfirmed) {
         onUnknownRefresh?.();
-        await load(undefined, { preserveError: true });
+        const refreshed = await load(undefined, { preserveError: true, returnResult: true });
+        if (currentCwdRef.current !== reqCwd || !refreshed) return;
+        setError(null);
+        const stillThere = refreshed.items.some((item) => item.source === entry.source && item.id === entry.id);
+        if (stillThere) {
+          setCheckedStatus({
+            message: "Checked: still in Trash.",
+            actionLabel: "Try again",
+            onAction: () => void handleRestore(entry),
+          });
+        } else {
+          const msg = "Checked: no longer in Trash.";
+          setCheckedStatus({ message: msg });
+          onChanged(msg, { source: entry.source, path: entry.originalRelPath }, { skipBanner: true });
+        }
       }
     } finally {
       if (currentCwdRef.current === reqCwd) {
@@ -768,12 +807,14 @@ export function DarkroomTrashDrawer({
     }
   };
 
-  const handleOpenEmptyConfirm = () => {
-    if (!canSend || busyRef.current || !items.length) return;
-    const snapBytes = items.reduce((sum, item) => sum + item.bytes, 0);
+  const handleOpenEmptyConfirm = (overrideItems?: TrashEntry[]) => {
+    const sourceItems = overrideItems ?? items;
+    if (!canSend || busyRef.current || !sourceItems.length) return;
+    const snapBytes = sourceItems.reduce((sum, item) => sum + item.bytes, 0);
     setError(null);
     setNotice("");
-    setConfirmSnapshot({ items: [...items], totalBytes: snapBytes });
+    setCheckedStatus(null);
+    setConfirmSnapshot({ items: [...sourceItems], totalBytes: snapBytes });
   };
 
   const handleEmptyConfirmed = async () => {
@@ -783,7 +824,10 @@ export function DarkroomTrashDrawer({
     setBusyKey("empty");
     setError(null);
     setNotice("");
-    const ids = confirmSnapshot.items.map((item) => item.id);
+    setCheckedStatus(null);
+    setSkippedRowKeys(new Set());
+    const snapItems = confirmSnapshot.items;
+    const ids = snapItems.map((item) => item.id);
     try {
       const result = await emptyDarkroomTrash(reqCwd, ids);
       if (currentCwdRef.current !== reqCwd) return;
@@ -796,18 +840,18 @@ export function DarkroomTrashDrawer({
       let emptied: Array<{ source: string; id: string }>;
       if (refreshed) {
         const stillThereKeys = new Set(refreshed.items.map((item) => `${item.source}:${item.id}`));
-        emptied = confirmSnapshot.items
+        emptied = snapItems
           .filter((item) => !stillThereKeys.has(`${item.source}:${item.id}`) && !skippedKeys.has(`${item.source}:${item.id}`))
           .map((item) => ({ source: item.source, id: item.id }));
       } else if (result.reclaimedCount === 0) {
         emptied = [];
       } else {
         const unskippedKeys = new Set(
-          confirmSnapshot.items
+          snapItems
             .filter((item) => !skippedKeys.has(`${item.source}:${item.id}`) && !skippedIds.has(item.id))
             .map((item) => `${item.source}:${item.id}`),
         );
-        emptied = confirmSnapshot.items
+        emptied = snapItems
           .filter((item) => unskippedKeys.has(`${item.source}:${item.id}`))
           .map((item) => ({ source: item.source, id: item.id }));
         setData((cur) => {
@@ -817,6 +861,9 @@ export function DarkroomTrashDrawer({
           return { ...cur, items: kept, count: kept.length, totalBytes: keptBytes };
         });
       }
+      if (skippedEntries.length) {
+        setSkippedRowKeys(skippedKeys);
+      }
       const noun = result.reclaimedCount === 1 ? "item" : "items";
       const unreadableNote = skippedEntries.length
         ? ` ${skippedEntries.length} unreadable ${skippedEntries.length === 1 ? "entry was" : "entries were"} skipped.`
@@ -824,7 +871,7 @@ export function DarkroomTrashDrawer({
       const msg = `Freed ${formatFileSize(result.reclaimedBytes)} by emptying ${result.reclaimedCount} ${noun}.${unreadableNote}`;
       setNotice(msg);
       if (emptied.length) onEmptied?.(emptied);
-      onChanged(msg);
+      onChanged(msg, undefined, skippedEntries.length ? { skipBanner: true } : undefined);
     } catch (err) {
       if (currentCwdRef.current !== reqCwd) return;
       setConfirmSnapshot(null);
@@ -832,7 +879,30 @@ export function DarkroomTrashDrawer({
       setError(toFriendlyError(err, unconfirmed ? EMPTY_TRASH_UNKNOWN_MSG : EMPTY_TRASH_REFUSED_MSG, true));
       if (unconfirmed || (err instanceof DarkroomApiError && err.status === 404)) {
         if (unconfirmed) onUnknownRefresh?.();
-        await load(undefined, { preserveError: true });
+        const refreshed = await load(undefined, { preserveError: true, returnResult: true });
+        if (currentCwdRef.current !== reqCwd || !unconfirmed || !refreshed) return;
+        setError(null);
+        const stillThereKeys = new Set(refreshed.items.map((item) => `${item.source}:${item.id}`));
+        const stillThere = snapItems.filter((item) => stillThereKeys.has(`${item.source}:${item.id}`));
+        const gone = snapItems.filter((item) => !stillThereKeys.has(`${item.source}:${item.id}`));
+        if (gone.length) {
+          onEmptied?.(gone.map((item) => ({ source: item.source, id: item.id })));
+        }
+        if (stillThere.length === 0) {
+          setCheckedStatus({ message: "Checked: Trash is empty." });
+        } else if (stillThere.length === snapItems.length) {
+          setCheckedStatus({
+            message: `Checked: still in Trash (${stillThere.length}).`,
+            actionLabel: "Try again",
+            onAction: () => handleOpenEmptyConfirm(refreshed.items),
+          });
+        } else {
+          setCheckedStatus({
+            message: `Checked: ${gone.length} deleted, ${stillThere.length} still in Trash.`,
+            actionLabel: "Try again",
+            onAction: () => handleOpenEmptyConfirm(refreshed.items),
+          });
+        }
       }
     } finally {
       if (currentCwdRef.current === reqCwd) {
@@ -870,8 +940,18 @@ export function DarkroomTrashDrawer({
 
         <div className="dr-trash-body">
           {notice && <p className="dr-use-success" role="status">{notice}</p>}
+          {checkedStatus && (
+            <div className="dr-use-checked" role="status" data-testid="dr-trash-drawer-checked">
+              <span>{checkedStatus.message}</span>
+              {checkedStatus.actionLabel && checkedStatus.onAction && (
+                <button type="button" disabled={!canSend || Boolean(busyKey)} onClick={checkedStatus.onAction}>
+                  {checkedStatus.actionLabel}
+                </button>
+              )}
+            </div>
+          )}
           {error && <ErrorWithDetails error={error} />}
-          {data?.unreadable && data.unreadable.length > 0 && (
+          {data?.unreadable && data.unreadable.length > 0 && !notice.includes("skipped") && (
             <p className="dr-use-warning" role="status">
               {data.unreadable.length} unreadable {data.unreadable.length === 1 ? "entry" : "entries"} could not be listed and will be left alone.
             </p>
@@ -886,6 +966,7 @@ export function DarkroomTrashDrawer({
                 const name = fileBaseName(entry.originalRelPath);
                 const folder = parentFolder(entry.originalRelPath);
                 const restoring = busyKey === `restore:${entry.source}:${entry.id}`;
+                const wasSkipped = skippedRowKeys.has(`${entry.source}:${entry.id}`);
                 return (
                   <li key={`${entry.source}:${entry.id}`} className="dr-trash-item" data-testid="dr-trash-item">
                     <div className="dr-trash-item-main">
@@ -896,6 +977,11 @@ export function DarkroomTrashDrawer({
                         <span className="dr-trash-item-meta">
                           {sourcePlainLabel(entry.source)} · {formatFileSize(entry.bytes)} · {formatTrashTimeEt(entry.deletedAt)}
                         </span>
+                        {wasSkipped && (
+                          <span className="dr-trash-item-skipped" data-testid="dr-trash-item-skipped">
+                            Couldn't read. Still here.
+                          </span>
+                        )}
                       </div>
                     </div>
                     <button
@@ -947,7 +1033,7 @@ export function DarkroomTrashDrawer({
                 className="dr-use-danger"
                 disabled={!canSend || !items.length || Boolean(busyKey) || loading}
                 data-testid="dr-empty-trash-btn"
-                onClick={handleOpenEmptyConfirm}
+                onClick={() => handleOpenEmptyConfirm()}
               >
                 Empty trash
               </button>
@@ -967,12 +1053,14 @@ export function DarkroomUsePanel({
   canSend,
   demo,
   trashCount,
+  trashListStatus = "loaded",
   isTrashed,
   trashedEntry,
   applyJob,
   onStartApply,
   onClearApplyResult,
   onOpenTrash,
+  onTrashListLoaded,
   onTrashMoved,
   onTrashRestored,
   onTrashUnknown,
@@ -984,14 +1072,16 @@ export function DarkroomUsePanel({
   canSend: boolean;
   demo: boolean;
   trashCount: number | null;
+  trashListStatus?: TrashListStatus;
   isTrashed: boolean;
   trashedEntry: TrashEntry | null;
   applyJob: ApplyJobState | null;
   onStartApply: (source: string, assetPath: string, targetPath: string) => void;
   onClearApplyResult: (key: string) => void;
   onOpenTrash: () => void;
-  onTrashMoved: (entry: TrashEntry, asset: BoardAsset, message: string) => void;
-  onTrashRestored: (source: string, path: string, message: string) => void;
+  onTrashListLoaded?: (result: TrashListResult) => void;
+  onTrashMoved: (entry: TrashEntry, asset: BoardAsset, message: string, opts?: { fromRefresh?: boolean }) => void;
+  onTrashRestored: (source: string, path: string, message: string, opts?: { fromRefresh?: boolean }) => void;
   onTrashUnknown?: () => void;
   onDetailsOpenChange?: (open: boolean) => void;
 }) {
@@ -1001,10 +1091,17 @@ export function DarkroomUsePanel({
     ? asset.path
     : asset.manifest?.promotedTo ?? "";
   const hasTrashRecord = Boolean(trashedEntry);
-  const isGhostPruned = isTrashed && !hasTrashRecord;
+  const isGhostPruned = isTrashed && !hasTrashRecord && trashListStatus === "loaded";
+  const isTrashChecking = isTrashed && !hasTrashRecord && (trashListStatus === "loading" || trashListStatus === "idle");
+  const isTrashLookupFailed = isTrashed && !hasTrashRecord && trashListStatus === "error";
   const canScan = Boolean(scanPath) && !isTrashed && !demo;
   const applyKey = `${cwd}\0${source}\0${asset.path}`;
   const currentApplyJob = applyJob?.key === applyKey ? applyJob : null;
+
+  type CheckedTrashState =
+    | { kind: "in-trash"; entry: TrashEntry; message: string }
+    | { kind: "still-in-folder"; message: string }
+    | { kind: "restore-still-in-trash"; entry: TrashEntry; message: string };
 
   const [usage, setUsage] = useState<UsageResult | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
@@ -1018,6 +1115,7 @@ export function DarkroomUsePanel({
   const [restoringKeys, setRestoringKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [restoredMsg, setRestoredMsg] = useState("");
   const [trashErrByKey, setTrashErrByKey] = useState<ReadonlyMap<string, { error: FriendlyError; origin: "panel" | "warn" }>>(() => new Map());
+  const [checkedByKey, setCheckedByKey] = useState<ReadonlyMap<string, CheckedTrashState>>(() => new Map());
   const trashingKeysRef = useRef(new Set<string>());
   const restoringKeysRef = useRef(new Set<string>());
   const currentCwdRef = useRef(cwd);
@@ -1026,9 +1124,20 @@ export function DarkroomUsePanel({
   const trashing = trashingKeys.has(applyKey);
   const restoring = restoringKeys.has(applyKey);
   const trashErr = trashErrByKey.get(applyKey) ?? null;
+  const checkedState = checkedByKey.get(applyKey) ?? null;
 
   const setKeyErr = useCallback((key: string, entry: { error: FriendlyError; origin: "panel" | "warn" } | null) => {
     setTrashErrByKey((current) => {
+      if (!entry && !current.has(key)) return current;
+      const next = new Map(current);
+      if (entry) next.set(key, entry);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const setKeyChecked = useCallback((key: string, entry: CheckedTrashState | null) => {
+    setCheckedByKey((current) => {
       if (!entry && !current.has(key)) return current;
       const next = new Map(current);
       if (entry) next.set(key, entry);
@@ -1044,6 +1153,7 @@ export function DarkroomUsePanel({
 
   useEffect(() => {
     setTrashErrByKey(new Map());
+    setCheckedByKey(new Map());
     trashingKeysRef.current.clear();
     restoringKeysRef.current.clear();
     setTrashingKeys(new Set());
@@ -1162,6 +1272,7 @@ export function DarkroomUsePanel({
     trashingKeysRef.current.add(reqKey);
     setTrashingKeys((current) => new Set(current).add(reqKey));
     setKeyErr(reqKey, null);
+    setKeyChecked(reqKey, null);
     setRestoredMsg("");
     try {
       const { item } = await moveAssetToTrash(reqCwd, reqSource, reqAsset.path);
@@ -1176,7 +1287,25 @@ export function DarkroomUsePanel({
         error: toFriendlyError(err, unconfirmed ? TRASH_UNKNOWN_MSG : TRASH_FAIL_MSG, true),
         origin,
       });
-      if (unconfirmed) onTrashUnknown?.();
+      if (unconfirmed) {
+        onTrashUnknown?.();
+        try {
+          const refreshed = await fetchDarkroomTrash(reqCwd);
+          if (currentCwdRef.current !== reqCwd) return;
+          onTrashListLoaded?.(refreshed);
+          const found = refreshed.items.find((item) => item.source === reqSource && item.originalRelPath === reqAsset.path);
+          setKeyErr(reqKey, null);
+          if (found) {
+            setWarnOpen(false);
+            setKeyChecked(reqKey, { kind: "in-trash", entry: found, message: "Checked: it is in Trash." });
+            onTrashMoved(found, reqAsset, "Checked: it is in Trash.", { fromRefresh: true });
+          } else {
+            setKeyChecked(reqKey, { kind: "still-in-folder", message: "Still in the folder." });
+          }
+        } catch {
+          // Keep the unconfirmed red alert when Trash could not be checked.
+        }
+      }
     } finally {
       trashingKeysRef.current.delete(reqKey);
       if (currentCwdRef.current === reqCwd) {
@@ -1191,15 +1320,35 @@ export function DarkroomUsePanel({
   };
 
   const performRestore = async () => {
-    if (!canSend || demo || !trashedEntry || restoringKeysRef.current.has(applyKey)) return;
+    if (!canSend || demo || (!trashedEntry && !isTrashLookupFailed) || restoringKeysRef.current.has(applyKey)) return;
     const reqKey = applyKey;
     const reqCwd = cwd;
     const reqName = assetName;
-    const targetEntry = trashedEntry;
+    const reqSource = source;
+    const reqPath = asset.path;
+    let targetEntry = trashedEntry;
     restoringKeysRef.current.add(reqKey);
     setRestoringKeys((current) => new Set(current).add(reqKey));
     setKeyErr(reqKey, null);
+    setKeyChecked(reqKey, null);
     try {
+      if (!targetEntry) {
+        let lookedUp: TrashListResult;
+        try {
+          lookedUp = await fetchDarkroomTrash(reqCwd);
+        } catch (err) {
+          if (currentCwdRef.current !== reqCwd) return;
+          setKeyErr(reqKey, {
+            error: toFriendlyError(err, "Couldn't check Trash right now. Try again.", true),
+            origin: "panel",
+          });
+          return;
+        }
+        if (currentCwdRef.current !== reqCwd) return;
+        onTrashListLoaded?.(lookedUp);
+        targetEntry = lookedUp.items.find((item) => item.source === reqSource && item.originalRelPath === reqPath) ?? null;
+        if (!targetEntry) return;
+      }
       await restoreTrashEntry(reqCwd, targetEntry.source, targetEntry.id);
       if (currentCwdRef.current !== reqCwd) return;
       const msg = `Restored ${reqName}.`;
@@ -1212,7 +1361,25 @@ export function DarkroomUsePanel({
         error: toFriendlyError(err, unconfirmed ? RESTORE_UNKNOWN_MSG : RESTORE_REFUSED_MSG, true),
         origin: "panel",
       });
-      if (unconfirmed) onTrashUnknown?.();
+      if (unconfirmed && targetEntry) {
+        onTrashUnknown?.();
+        try {
+          const refreshed = await fetchDarkroomTrash(reqCwd);
+          if (currentCwdRef.current !== reqCwd) return;
+          onTrashListLoaded?.(refreshed);
+          setKeyErr(reqKey, null);
+          const stillThere = refreshed.items.find((item) => item.source === targetEntry!.source && item.id === targetEntry!.id);
+          if (stillThere) {
+            setKeyChecked(reqKey, { kind: "restore-still-in-trash", entry: stillThere, message: "Checked: still in Trash." });
+          } else {
+            const msg = "Checked: no longer in Trash.";
+            setRestoredMsg(msg);
+            onTrashRestored(targetEntry.source, targetEntry.originalRelPath, msg, { fromRefresh: true });
+          }
+        } catch {
+          // Keep the unconfirmed red alert when Trash could not be checked.
+        }
+      }
     } finally {
       restoringKeysRef.current.delete(reqKey);
       if (currentCwdRef.current === reqCwd) {
@@ -1246,11 +1413,15 @@ export function DarkroomUsePanel({
   };
 
   const trashLabel = trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash";
-  const movedBannerText = `Moved ${assetName} to trash.`;
+  const movedBannerText = checkedState?.kind === "in-trash"
+    ? checkedState.message
+    : `Moved ${assetName} to trash.`;
   const panelError = trashErr?.origin === "panel" ? trashErr.error : null;
 
   const hasExpandableDetails = Boolean(
     isGhostPruned
+    || isTrashChecking
+    || isTrashLookupFailed
     || (!isTrashed && (
       !scanPath
       || source !== "project"
@@ -1268,6 +1439,16 @@ export function DarkroomUsePanel({
 
   const renderDetailsContent = () => (
     <>
+      {isTrashChecking && (
+        <p className="dr-use-note" data-testid="dr-trash-checking-note">
+          Checking Trash…
+        </p>
+      )}
+      {isTrashLookupFailed && (
+        <p className="dr-use-note" data-testid="dr-trash-lookup-failed-note">
+          Couldn't check Trash right now.
+        </p>
+      )}
       {isGhostPruned && (
         <p className="dr-use-note" data-testid="dr-ghost-pruned-note">
           Removed earlier. No copy is in Trash to restore.
@@ -1319,7 +1500,7 @@ export function DarkroomUsePanel({
   const renderActions = () => (
     <div className="dr-use-actions">
       {isTrashed ? (
-        hasTrashRecord ? (
+        (hasTrashRecord || isTrashLookupFailed) ? (
           <button
             type="button"
             className="dr-use-primary"
@@ -1366,19 +1547,52 @@ export function DarkroomUsePanel({
     </div>
   );
 
-  const renderMovedUndoBar = () => (isTrashed && hasTrashRecord) ? (
-    <div className="dr-use-moved-banner" role="status" data-testid="dr-trash-moved-banner">
-      <span>{movedBannerText}</span>
-      <button
-        type="button"
-        disabled={!canSend || demo || restoring}
-        data-testid="dr-trash-undo-btn"
-        onClick={() => void performRestore()}
-      >
-        {restoring ? "Undoing…" : "Undo"}
-      </button>
-    </div>
-  ) : null;
+  const renderMovedUndoBar = () => {
+    if (isTrashed && hasTrashRecord) {
+      if (checkedState?.kind === "restore-still-in-trash" && !panelError) {
+        return (
+          <div className="dr-use-checked" role="status" data-testid="dr-trash-checked">
+            <span>{checkedState.message}</span>
+            <button
+              type="button"
+              disabled={!canSend || demo || restoring}
+              onClick={() => void performRestore()}
+            >
+              {restoring ? "Trying…" : "Try again"}
+            </button>
+          </div>
+        );
+      }
+      return (
+        <div className="dr-use-moved-banner" role="status" data-testid="dr-trash-moved-banner">
+          <span>{movedBannerText}</span>
+          <button
+            type="button"
+            disabled={!canSend || demo || restoring}
+            data-testid="dr-trash-undo-btn"
+            onClick={() => void performRestore()}
+          >
+            {restoring ? "Undoing…" : "Undo"}
+          </button>
+        </div>
+      );
+    }
+    if (!isTrashed && checkedState?.kind === "still-in-folder" && !panelError) {
+      return (
+        <div className="dr-use-checked" role="status" data-testid="dr-trash-checked">
+          <span>{checkedState.message}</span>
+          <button
+            type="button"
+            disabled={!canTrash || trashing}
+            onClick={() => void performTrash("panel")}
+          >
+            {trashing ? "Moving…" : "Try again"}
+          </button>
+        </div>
+      );
+    }
+    return null;
+  };
 
   const renderRestoredBanner = () => !isTrashed && restoredMsg ? (
     <p className="dr-use-success" role="status" data-testid="dr-trash-restored-banner">{restoredMsg}</p>
@@ -1478,6 +1692,7 @@ export function DarkroomUsePanel({
         usageError={usageError?.message ?? ""}
         busy={trashing}
         error={trashErr?.origin === "warn" ? trashErr.error : null}
+        checkedMessage={checkedState?.kind === "still-in-folder" ? checkedState.message : undefined}
         onCancel={() => {
           setWarnOpen(false);
           if (trashErr?.origin === "warn") setKeyErr(applyKey, null);
