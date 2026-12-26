@@ -13,7 +13,7 @@ import {
   validateAuthorPayload,
   writeJsonAtomic,
 } from "../server/storybook/author.mjs";
-import { marksFor } from "../server/storybook/marks.mjs";
+import { marksFor, writeStagedTx, STAGED_TX_FILE } from "../server/storybook/marks.mjs";
 import { handleStorybookAuthorRoute } from "../server/storybook/api.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { localTokenHeaders } from "../server/local-token.mjs";
@@ -1143,6 +1143,74 @@ test("sb-walk-and-fix: non-owner caller refused (403) on POST /author break fixe
     assert.equal(res.statusCode, 403);
     assert.deepEqual(JSON.parse(res.body), { error: "owner-only" });
     assert.equal(fs.existsSync(wtRoot), false, "non-owner must never create a review worktree");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-author-lows: author recovers from crashed tx between add and commit without disturbing unrelated staged files, and preserves deletes & modes", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({
+    ...FILES,
+    "docs/review/stale.txt": "stale\n",
+    "docs/review/tool.sh": "#!/bin/sh\necho v1\n",
+  });
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const seed = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_seed", title: "Seed" });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    const wtGitDir = fs.realpathSync.native(git(wt, "rev-parse", "--absolute-git-dir"));
+    const headBefore = seed.committed;
+
+    // Simulate a crash between `git add` and `git commit` for data/questlines.json + a pre-deleted file + a chmodded file.
+    const qlOrig = fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8");
+    fs.writeFileSync(path.join(wt, "data/questlines.json"), qlOrig + "\n", "utf8");
+    fs.writeFileSync(path.join(wt, "docs/review/stale.txt"), "resurrected\n");
+    fs.writeFileSync(path.join(wt, "docs/review/tool.sh"), "clobbered\n");
+    fs.chmodSync(path.join(wt, "docs/review/tool.sh"), 0o644);
+    git(wt, "add", "data/questlines.json", "docs/review/stale.txt", "docs/review/tool.sh");
+    writeStagedTx(wtGitDir, {
+      version: 1,
+      kind: "author",
+      headBefore,
+      files: ["data/questlines.json", "docs/review/stale.txt", "docs/review/tool.sh"],
+      createdFiles: [],
+      cleanAtHead: ["data/questlines.json"],
+      preDeleted: ["docs/review/stale.txt"],
+      savedFiles: {
+        "docs/review/tool.sh": { b64: Buffer.from("#!/bin/sh\necho custom\n").toString("base64"), mode: 0o755 },
+      },
+    });
+
+    // Next author mutation recovers the crashed tx automatically, preserves delete + mode, and commits cleanly.
+    const next = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_after_crash", title: "After crash" });
+    assert.ok(next.committed);
+    assert.equal(fs.existsSync(path.join(wtGitDir, STAGED_TX_FILE)), false, "tx journal cleared");
+    assert.equal(fs.lstatSync(path.join(wt, "docs/review/stale.txt"), { throwIfNoEntry: false }), undefined, "pre-deleted file stays deleted");
+    assert.equal(fs.readFileSync(path.join(wt, "docs/review/tool.sh"), "utf8"), "#!/bin/sh\necho custom\n");
+    assert.equal(fs.lstatSync(path.join(wt, "docs/review/tool.sh")).mode & 0o777, 0o755, "mode preserved across crash recovery");
+
+    // If an unrelated file was ALSO manually staged alongside a crashed tx, recovery unstages only tx files and still returns 409 for notes.txt.
+    fs.writeFileSync(path.join(wt, "notes.txt"), "manual\n");
+    git(wt, "add", "notes.txt");
+    fs.writeFileSync(path.join(wt, "data/questlines.json"), fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8") + "\n");
+    git(wt, "add", "data/questlines.json");
+    writeStagedTx(wtGitDir, {
+      version: 1,
+      kind: "author",
+      headBefore: next.committed,
+      files: ["data/questlines.json"],
+      createdFiles: [],
+      cleanAtHead: ["data/questlines.json"],
+      preDeleted: [],
+      savedFiles: {},
+    });
+    await assert.rejects(
+      api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_blocked", title: "Blocked" }),
+      (e) => e.status === 409 && /notes\.txt/.test(e.message),
+    );
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "notes.txt", "only unrelated manual staged file remains");
+    assert.equal(fs.existsSync(path.join(wtGitDir, STAGED_TX_FILE)), false, "tx journal cleared");
   } finally {
     fake.cleanup();
   }

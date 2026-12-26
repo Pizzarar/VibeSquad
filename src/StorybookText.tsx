@@ -443,43 +443,39 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
     }
   }, [mode, flatEntries, activeRowId, focus, uncheckedCount]);
 
-  // Scroll container listener for viewport-only virtualization.
+  // Scroll container listener for viewport-only virtualization (no forced layout reads on every scroll frame).
   useEffect(() => {
     if (typeof window === "undefined" || mode !== "list") return;
     const sc = findScrollContainer(root.current);
     scrollContainerRef.current = sc;
     let raf = 0;
+    let resized = false;
     const readScroll = () => {
       raf = 0;
+      const force = resized;
+      resized = false;
       const top = sc ? sc.scrollTop : window.scrollY;
       const vh = sc ? sc.clientHeight : window.innerHeight;
-      if (sc) {
-        const scRect = sc.getBoundingClientRect();
-        for (const [gid, ul] of groupListsRef.current.entries()) {
-          if (ul && ul.isConnected) {
-            groupTopsRef.current.set(gid, ul.getBoundingClientRect().top - scRect.top + sc.scrollTop);
-          }
-        }
-      } else {
-        for (const [gid, ul] of groupListsRef.current.entries()) {
-          if (ul && ul.isConnected) {
-            groupTopsRef.current.set(gid, ul.getBoundingClientRect().top + window.scrollY);
-          }
-        }
-      }
-      setScrollTick((prev) => (Math.abs(prev.scrollTop - top) < 4 && Math.abs(prev.viewportHeight - vh) < 4 ? prev : { scrollTop: top, viewportHeight: vh }));
+      setScrollTick((prev) => {
+        if (!force && Math.abs(prev.scrollTop - top) < 4 && Math.abs(prev.viewportHeight - vh) < 4) return prev;
+        return { scrollTop: top, viewportHeight: force && vh === prev.viewportHeight ? vh + 0.01 : vh };
+      });
     };
     const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(readScroll);
+    };
+    const onResize = () => {
+      resized = true;
       if (!raf) raf = requestAnimationFrame(readScroll);
     };
     readScroll();
     const target: HTMLElement | Window = sc ?? window;
     target.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll, { passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
     return () => {
       if (raf) cancelAnimationFrame(raf);
       target.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
+      window.removeEventListener("resize", onResize);
     };
   }, [mode, blocks.length]);
 
@@ -1152,26 +1148,38 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
                 if (o && g.rows.length > 0) {
                   if (hasBrowserViewport) {
                     const knownTop = groupTopsRef.current.get(g.id);
-                    const estTotal = g.rows.reduce((sum, row, i) => sum + (rowHeightsRef.current.get(row.id) ?? DEFAULT_ROW_HEIGHT) + (i < g.rows.length - 1 ? 4 : 0), 0);
                     const viewMin = Math.max(0, scrollTick.scrollTop - 480);
                     const viewMax = scrollTick.scrollTop + Math.max(100, scrollTick.viewportHeight) + 480;
-                    if (knownTop !== undefined && (knownTop > viewMax || knownTop + estTotal < viewMin)) {
-                      // Entire group is off-screen: render zero rows, keep exact height spacer!
-                      start = 0;
-                      end = 0;
-                      topPad = estTotal;
-                      bottomPad = 0;
-                    } else if (g.rows.length > VIRTUAL_THRESHOLD || knownTop !== undefined) {
-                      const groupTop = knownTop ?? 0;
-                      const localScrollTop = Math.max(0, scrollTick.scrollTop - groupTop);
-                      const localViewport = knownTop !== undefined && knownTop > scrollTick.scrollTop
-                        ? Math.max(0, scrollTick.scrollTop + scrollTick.viewportHeight - knownTop)
-                        : scrollTick.viewportHeight;
+                    if (knownTop !== undefined) {
+                      const estTotal = g.rows.reduce((sum, row, i) => sum + (rowHeightsRef.current.get(row.id) ?? DEFAULT_ROW_HEIGHT) + (i < g.rows.length - 1 ? 4 : 0), 0);
+                      if (knownTop > viewMax || knownTop + estTotal < viewMin) {
+                        // Entire group is off-screen: render zero rows, keep exact height spacer!
+                        start = 0;
+                        end = 0;
+                        topPad = estTotal;
+                        bottomPad = 0;
+                      } else {
+                        const localScrollTop = Math.max(0, scrollTick.scrollTop - knownTop);
+                        const localViewport = knownTop > scrollTick.scrollTop
+                          ? Math.max(0, scrollTick.scrollTop + scrollTick.viewportHeight - knownTop)
+                          : scrollTick.viewportHeight;
+                        const win = computeVirtualWindow({
+                          count: g.rows.length,
+                          getHeight: (i) => rowHeightsRef.current.get(g.rows[i].id) ?? DEFAULT_ROW_HEIGHT,
+                          localScrollTop,
+                          viewportHeight: localViewport,
+                        });
+                        start = win.start;
+                        end = win.end;
+                        topPad = win.topPad;
+                        bottomPad = win.bottomPad;
+                      }
+                    } else if (g.rows.length > VIRTUAL_THRESHOLD) {
                       const win = computeVirtualWindow({
                         count: g.rows.length,
                         getHeight: (i) => rowHeightsRef.current.get(g.rows[i].id) ?? DEFAULT_ROW_HEIGHT,
-                        localScrollTop,
-                        viewportHeight: localViewport,
+                        localScrollTop: Math.max(0, scrollTick.scrollTop),
+                        viewportHeight: scrollTick.viewportHeight,
                       });
                       start = win.start;
                       end = win.end;

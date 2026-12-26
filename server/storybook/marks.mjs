@@ -608,23 +608,41 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  await recoverStagedTx(wt, wtInfo.gitDirReal);
   const w = await reviewPack(wt, "--write");
   if (!w.ok) {
     await runGit(wt, ["checkout", "HEAD", "--", REVIEW_DIR]); // a fresh worktree: nothing of the owner's to keep yet
     return { ran: true, ok: false, reason: `review_pack --write failed (exit ${w.code}): ${tail(w.out)}` };
   }
-  await git(wt, ["add", "--", REVIEW_DIR]);
-  if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) return { ran: true, ok: true, committed: null };
-  await git(wt, ["commit", "-q", "-m", "storybook review: review_pack --write baseline (the pack on main was stale)"]);
-  return { ran: true, ok: true, committed: await git(wt, ["rev-parse", "HEAD"]) };
+  const headBefore = await git(wt, ["rev-parse", "HEAD"]);
+  writeStagedTx(wtInfo.gitDirReal, { version: 1, kind: "baseline", headBefore, files: [REVIEW_DIR] });
+  try {
+    await git(wt, ["add", "--", REVIEW_DIR]);
+    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+      clearStagedTx(wtInfo.gitDirReal);
+      return { ran: true, ok: true, committed: null };
+    }
+    await git(wt, ["commit", "-q", "-m", "storybook review: review_pack --write baseline (the pack on main was stale)"]);
+    clearStagedTx(wtInfo.gitDirReal);
+    return { ran: true, ok: true, committed: await git(wt, ["rev-parse", "HEAD"]) };
+  } catch (err) {
+    await runGit(wt, ["reset", "-q", "HEAD", "--", REVIEW_DIR], { literalPathspecs: true });
+    clearStagedTx(wtInfo.gitDirReal);
+    throw err;
+  }
 }
 
 export const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
 export const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
 
-/** Pending (uncommitted) sheet changes in the worktree: changed row count vs HEAD. */
+/** Split NUL-delimited git output (`-z`) into path entries without trimming spaces or C-unescaping. */
+export function parseNulPaths(out) {
+  return String(out ?? "").split("\0").filter(Boolean);
+}
+
+/** Pending (uncommitted) sheet changes in the worktree vs HEAD (includes staged and unstaged changes). */
 export async function pendingRows(wt) {
-  const r = await runGit(wt, ["diff", "--numstat", "--", SHEET]);
+  const r = await runGit(wt, ["diff", "--numstat", "HEAD", "--", SHEET]);
   const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
   return m ? Number(m[1]) : 0;
 }
@@ -634,16 +652,21 @@ export async function commitIn(wt, branch, { reason = "", expectedCommonDir = nu
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  await recoverStagedTx(wt, wtInfo.gitDirReal);
   const pending = await pendingRows(wt);
   if (!pending) return { committed: null, pending: 0 };
+  const sheetPath = path.join(wt, SHEET);
   const sheetBefore = readSheet(wt);
+  const sheetBeforeMode = fs.lstatSync(sheetPath, { throwIfNoEntry: false })?.mode & 0o777;
   const before = listMarks(sheetBefore);
   const w = await reviewPack(wt, "--write");
   if (!w.ok && !w.missing) {
     // A failed regeneration is never committed: put the owner's marked sheet back, drop the half-written pack files.
-    const dirty = (await runGit(wt, ["diff", "--name-only", "--no-renames", "HEAD", "--", REVIEW_DIR])).out.split("\n").map((x) => x.trim()).filter((x) => x && x !== SHEET);
-    if (dirty.length) await runGit(wt, ["checkout", "HEAD", "--", ...dirty]);
-    fs.writeFileSync(path.join(wt, SHEET), sheetBefore, "utf8");
+    const dirtyRes = await runGit(wt, ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", REVIEW_DIR]);
+    const dirty = dirtyRes.ok ? parseNulPaths(dirtyRes.out).filter((x) => x && x !== SHEET) : [];
+    if (dirty.length) await runGit(wt, ["checkout", "HEAD", "--", ...dirty], { literalPathspecs: true });
+    fs.writeFileSync(sheetPath, sheetBefore, "utf8");
+    if (sheetBeforeMode !== undefined) fs.chmodSync(sheetPath, sheetBeforeMode);
     throw new MarkError(`review_pack --write failed (exit ${w.code ?? "?"}): ${tail(w.out) || "no output"}. Nothing committed; your marks are kept in the review worktree.`, 409);
   }
   const after = listMarks(readSheet(wt));
@@ -674,18 +697,31 @@ export async function commitIn(wt, branch, { reason = "", expectedCommonDir = nu
   for (const k of prev.keys()) if (!afterKeys.has(k)) n.cleared++;
   const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
   assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
-  await git(wt, ["add", "--", w.missing ? SHEET : REVIEW_DIR]); // no --write ran: only the sheet is ours to commit
-  if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) return { committed: null, pending: 0 };
-  const subject = `storybook review ${branch.replace(/^storybook\/review-/, "")}: ${n.ok} OK, ${n.redo} redo, ${n.edit} edit${n.cleared ? `, ${n.cleared} cleared` : ""}`;
-  const body = [
-    "Owner marks from VibeSquad Storybook (status / owner_note / owner_rewrite / reviewed_hash in docs/review/text_review.csv).",
-    "Apply OWNER-OK rewrites with: python tools/review_pack.py --apply docs/review/text_review.csv",
-    w.missing ? "review_pack --write NOT run (python or tools/review_pack.py not found): run it before --check." : "review_pack --write ran (pack regenerated).",
-    lost.length ? `WARNING: ${lost.length} mark(s) did not survive --write: ${lost.slice(0, 5).map((m) => `${m.file}:${m.line} ${m.data_path}`).join("; ")}` : "",
-    reason,
-  ].filter(Boolean).join("\n");
-  await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
-  return { committed: await git(wt, ["rev-parse", "HEAD"]), subject, counts: n, lost: lost.length, write: w.missing ? "missing" : "ok", pending: 0 };
+  const addTarget = w.missing ? SHEET : REVIEW_DIR; // no --write ran: only the sheet is ours to commit
+  const headBefore = await git(wt, ["rev-parse", "HEAD"]);
+  writeStagedTx(wtCommitInfo.gitDirReal, { version: 1, kind: "marks", headBefore, files: [addTarget] });
+  try {
+    await git(wt, ["add", "--", addTarget]);
+    if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
+      clearStagedTx(wtCommitInfo.gitDirReal);
+      return { committed: null, pending: 0 };
+    }
+    const subject = `storybook review ${branch.replace(/^storybook\/review-/, "")}: ${n.ok} OK, ${n.redo} redo, ${n.edit} edit${n.cleared ? `, ${n.cleared} cleared` : ""}`;
+    const body = [
+      "Owner marks from VibeSquad Storybook (status / owner_note / owner_rewrite / reviewed_hash in docs/review/text_review.csv).",
+      "Apply OWNER-OK rewrites with: python tools/review_pack.py --apply docs/review/text_review.csv",
+      w.missing ? "review_pack --write NOT run (python or tools/review_pack.py not found): run it before --check." : "review_pack --write ran (pack regenerated).",
+      lost.length ? `WARNING: ${lost.length} mark(s) did not survive --write: ${lost.slice(0, 5).map((m) => `${m.file}:${m.line} ${m.data_path}`).join("; ")}` : "",
+      reason,
+    ].filter(Boolean).join("\n");
+    await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
+    clearStagedTx(wtCommitInfo.gitDirReal);
+    return { committed: await git(wt, ["rev-parse", "HEAD"]), subject, counts: n, lost: lost.length, write: w.missing ? "missing" : "ok", pending: 0 };
+  } catch (err) {
+    await runGit(wt, ["reset", "-q", "HEAD", "--", addTarget], { literalPathspecs: true });
+    clearStagedTx(wtCommitInfo.gitDirReal);
+    throw err;
+  }
 }
 
 export const APPLY_TOOL_TIMEOUT_MS = 60_000;
@@ -997,7 +1033,220 @@ function resolveWorktreeEntryNoFollow(wt, rel) {
   return { realRoot, full, parentMissing: false };
 }
 
-export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
+export const STAGED_TX_FILE = "vs-storybook-tx.json";
+const MAX_TX_BYTES = 24 * 1024 * 1024;
+const MAX_TX_SAVED_BYTES = 16 * 1024 * 1024;
+const TX_KINDS = new Set(["author", "undo", "apply", "marks", "baseline"]);
+const SHA40_RE = /^[0-9a-f]{40}$/;
+
+function isSafeTxRelPath(rel) {
+  if (typeof rel !== "string" || !rel || rel.includes("\0") || rel.includes("\\") || path.isAbsolute(rel)) return false;
+  return !rel.split("/").some((seg) => !seg || seg === "." || seg === "..");
+}
+
+function assertTxFileRegular(txPath) {
+  const st = fs.lstatSync(txPath, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new MarkError("Storybook recovery journal is a symlink or invalid", 403);
+  }
+  return st;
+}
+
+export function writeStagedTx(gitDirReal, tx) {
+  const txPath = path.join(gitDirReal, STAGED_TX_FILE);
+  assertTxFileRegular(txPath);
+  const tmpPath = path.join(gitDirReal, `.${STAGED_TX_FILE}.${process.pid}.${Date.now()}.tmp`);
+  assertTxFileRegular(tmpPath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(tx), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmpPath, txPath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+export function clearStagedTx(gitDirReal) {
+  const txPath = path.join(gitDirReal, STAGED_TX_FILE);
+  assertTxFileRegular(txPath);
+  fs.rmSync(txPath, { force: true });
+}
+
+export async function buildStagedTx(wt, { kind, headBefore, files, preUntracked = new Set(), preDeleted = new Set(), preDirty = new Set(), savedBuffers = new Map(), savedModes = new Map() }) {
+  const uniqueFiles = [...new Set(files)].filter(isSafeTxRelPath);
+  const createdFiles = [];
+  const cleanAtHead = [];
+  const preDeletedOut = [];
+  const savedFiles = {};
+  let savedBytes = 0;
+  for (const rel of uniqueFiles) {
+    if (preDeleted.has(rel)) {
+      preDeletedOut.push(rel);
+      continue;
+    }
+    if (preDirty.has(rel) || preUntracked.has(rel)) {
+      const buf = savedBuffers.get(rel);
+      if (buf && Buffer.isBuffer(buf) && savedBytes + buf.length <= MAX_TX_SAVED_BYTES) {
+        savedBytes += buf.length;
+        const mode = savedModes.get(rel);
+        savedFiles[rel] = mode !== undefined ? { b64: buf.toString("base64"), mode } : { b64: buf.toString("base64") };
+      }
+      continue;
+    }
+    const inHead = (await runGit(wt, ["cat-file", "-e", `${headBefore}:${rel}`])).ok;
+    if (inHead) cleanAtHead.push(rel);
+    else createdFiles.push(rel);
+  }
+  return {
+    version: 1,
+    kind,
+    headBefore,
+    files: uniqueFiles,
+    createdFiles,
+    cleanAtHead,
+    preDeleted: preDeletedOut,
+    savedFiles,
+  };
+}
+
+function removeWorktreeEntryNoFollow(wt, rel) {
+  const target = resolveWorktreeEntryNoFollow(wt, rel);
+  if (!target || target.parentMissing) return;
+  const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
+  if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
+  else if (lst) fs.rmSync(target.full, { recursive: true, force: true });
+}
+
+function restoreWorktreeFileNoFollow(wt, rel, buf, mode) {
+  const target = resolveWorktreeEntryNoFollow(wt, rel);
+  if (!target) return;
+  fs.mkdirSync(path.dirname(target.full), { recursive: true });
+  const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
+  if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
+  else if (lst && !lst.isFile()) return;
+  fs.writeFileSync(target.full, buf);
+  if (mode !== undefined && Number.isInteger(mode)) fs.chmodSync(target.full, mode & 0o777);
+}
+
+/**
+ * Snapshot tracked/review working-tree state before a mutation so rollback restores bytes, file modes, and earlier deletes.
+ */
+export function snapshotWorktreeFiles(wt, preStatus, { includeReviewUntracked = false, extraFiles = [] } = {}) {
+  const preUntracked = new Set();
+  const preDeleted = new Set();
+  const preDirty = new Set();
+  const savedBuffers = new Map();
+  const savedModes = new Map();
+  for (const { xy, file } of preStatus) {
+    const target = resolveWorktreeEntryNoFollow(wt, file);
+    const lst = target && !target.parentMissing ? fs.lstatSync(target.full, { throwIfNoEntry: false }) : null;
+    const isReg = Boolean(lst && !lst.isSymbolicLink() && lst.isFile());
+    if (xy === "??") {
+      preUntracked.add(file);
+      if (includeReviewUntracked && file.startsWith(`${REVIEW_DIR}/`) && isReg) {
+        savedBuffers.set(file, fs.readFileSync(target.full));
+        savedModes.set(file, lst.mode & 0o777);
+      }
+      continue;
+    }
+    preDirty.add(file);
+    if (!lst && (xy[0] === "D" || xy[1] === "D")) {
+      preDeleted.add(file);
+    } else if (isReg) {
+      savedBuffers.set(file, fs.readFileSync(target.full));
+      savedModes.set(file, lst.mode & 0o777);
+    }
+  }
+  for (const rel of extraFiles) {
+    if (savedBuffers.has(rel)) continue;
+    const target = resolveWorktreeEntryNoFollow(wt, rel);
+    const lst = target && !target.parentMissing ? fs.lstatSync(target.full, { throwIfNoEntry: false }) : null;
+    if (lst && !lst.isSymbolicLink() && lst.isFile()) {
+      savedBuffers.set(rel, fs.readFileSync(target.full));
+      savedModes.set(rel, lst.mode & 0o777);
+    }
+  }
+  return { preUntracked, preDeleted, preDirty, savedBuffers, savedModes };
+}
+
+/**
+ * Recover from an interrupted transaction left between `git add` and `git commit` (recorded in gitDirReal/vs-storybook-tx.json).
+ * Never touches unrelated manually staged files.
+ */
+export async function recoverStagedTx(wt, gitDirReal) {
+  const txPath = path.join(gitDirReal, STAGED_TX_FILE);
+  const st = assertTxFileRegular(txPath);
+  if (!st) return { recovered: false };
+  if (st.size > MAX_TX_BYTES) {
+    throw new MarkError("Storybook recovery journal is too large; inspect and remove vs-storybook-tx.json", 409);
+  }
+  let tx;
+  try {
+    tx = JSON.parse(fs.readFileSync(txPath, "utf8"));
+  } catch {
+    throw new MarkError("Storybook recovery journal is corrupt; inspect and remove vs-storybook-tx.json", 409);
+  }
+  if (!tx || typeof tx !== "object" || tx.version !== 1 || !TX_KINDS.has(tx.kind) || !SHA40_RE.test(tx.headBefore) || !Array.isArray(tx.files) || !tx.files.every(isSafeTxRelPath)) {
+    throw new MarkError("Invalid Storybook recovery journal; inspect and remove vs-storybook-tx.json", 409);
+  }
+  const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
+  if (curHead !== tx.headBefore) {
+    clearStagedTx(gitDirReal);
+    return { recovered: true, action: "cleared-after-commit", kind: tx.kind };
+  }
+  const scope = [...new Set(tx.files)].filter(isSafeTxRelPath);
+  if (tx.kind === "marks" || tx.kind === "baseline") {
+    if (scope.length) await runGit(wt, ["reset", "-q", "HEAD", "--", ...scope], { literalPathspecs: true });
+    clearStagedTx(gitDirReal);
+    return { recovered: true, action: "unstaged", kind: tx.kind, files: scope };
+  }
+  const scopeSet = new Set(scope);
+  const createdFiles = new Set(Array.isArray(tx.createdFiles) ? tx.createdFiles.filter((f) => scopeSet.has(f) && isSafeTxRelPath(f)) : []);
+  const cleanAtHead = new Set(Array.isArray(tx.cleanAtHead) ? tx.cleanAtHead.filter((f) => scopeSet.has(f) && isSafeTxRelPath(f)) : []);
+  const preDeleted = new Set(Array.isArray(tx.preDeleted) ? tx.preDeleted.filter((f) => scopeSet.has(f) && isSafeTxRelPath(f)) : []);
+  const savedBuffers = new Map();
+  const savedModes = new Map();
+  if (tx.savedFiles && typeof tx.savedFiles === "object" && !Array.isArray(tx.savedFiles)) {
+    for (const [rel, entry] of Object.entries(tx.savedFiles)) {
+      if (!scopeSet.has(rel) || !isSafeTxRelPath(rel) || !entry || typeof entry !== "object" || typeof entry.b64 !== "string") continue;
+      savedBuffers.set(rel, Buffer.from(entry.b64, "base64"));
+      if (typeof entry.mode === "number" && Number.isInteger(entry.mode)) savedModes.set(rel, entry.mode & 0o777);
+    }
+  }
+  await rollbackWorktree(wt, tx.headBefore, new Set(), savedBuffers, {
+    preDeleted,
+    savedModes,
+    stagedOnly: scope,
+    cleanAtHead,
+    createdFiles,
+  });
+  clearStagedTx(gitDirReal);
+  return { recovered: true, action: "rolled-back", kind: tx.kind, files: scope };
+}
+
+export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, opts = {}) {
+  const { preDeleted = new Set(), savedModes = new Map(), stagedOnly = null, cleanAtHead = new Set(), createdFiles = new Set() } = opts ?? {};
+  if (Array.isArray(stagedOnly)) {
+    const scope = [...new Set(stagedOnly)].filter(isSafeTxRelPath);
+    if (scope.length) {
+      await runGit(wt, ["reset", "-q", "HEAD", "--", ...scope], { literalPathspecs: true });
+    }
+    for (const rel of scope) {
+      if (preDeleted.has(rel)) {
+        removeWorktreeEntryNoFollow(wt, rel);
+      } else if (savedBuffers.has(rel)) {
+        const val = savedBuffers.get(rel);
+        if (val === null) removeWorktreeEntryNoFollow(wt, rel);
+        else restoreWorktreeFileNoFollow(wt, rel, val, savedModes.get(rel));
+      } else if (cleanAtHead.has(rel)) {
+        await runGit(wt, ["checkout", "HEAD", "--", rel], { literalPathspecs: true });
+      } else if (createdFiles.has(rel)) {
+        removeWorktreeEntryNoFollow(wt, rel);
+      }
+    }
+    return;
+  }
   const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
   if (curHead && headBefore && curHead !== headBefore) {
     await runGit(wt, ["reset", "--hard", "-q", headBefore]);
@@ -1008,29 +1257,23 @@ export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffer
   const trackedToRestore = [];
   for (const { xy, file } of dirty) {
     if (xy === "??") {
-      if (!preUntracked.has(file)) {
-        const target = resolveWorktreeEntryNoFollow(wt, file);
-        if (target && !target.parentMissing) {
-          const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
-          if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
-          else if (lst) fs.rmSync(target.full, { recursive: true, force: true });
-        }
-      }
-    } else {
+      if (!preUntracked.has(file)) removeWorktreeEntryNoFollow(wt, file);
+    } else if (!preDeleted.has(file)) {
       trackedToRestore.push(file);
     }
   }
   if (trackedToRestore.length) {
     await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore], { literalPathspecs: true });
   }
-  for (const [rel, buf] of savedBuffers.entries()) {
-    const target = resolveWorktreeEntryNoFollow(wt, rel);
-    if (!target) continue;
-    fs.mkdirSync(path.dirname(target.full), { recursive: true });
-    const lst = fs.lstatSync(target.full, { throwIfNoEntry: false });
-    if (lst?.isSymbolicLink()) fs.unlinkSync(target.full);
-    else if (lst && !lst.isFile()) continue;
-    fs.writeFileSync(target.full, buf);
+  for (const rel of preDeleted) {
+    removeWorktreeEntryNoFollow(wt, rel);
+  }
+  for (const [rel, val] of savedBuffers.entries()) {
+    if (val === null) {
+      removeWorktreeEntryNoFollow(wt, rel);
+      continue;
+    }
+    restoreWorktreeFileNoFollow(wt, rel, val, savedModes.get(rel));
   }
 }
 
@@ -1041,6 +1284,7 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   await assertSupportedRefFormat(wt);
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
+  await recoverStagedTx(wt, wtInfo.gitDirReal);
   const preview = await previewIn(wt, branch, toolOpts);
   if (!preview.hasTool) {
     throw new MarkError(preview.reason || "This project does not have tools/review_pack.py.", 409);
@@ -1052,19 +1296,11 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
     throw new MarkError("There are no ready edits to put into the game files.", 409);
   }
 
-  // Snapshot the worktree before any tool runs so rollback puts it back byte-for-byte, keeping uncommitted marks.
+  // Snapshot the worktree before any tool runs so rollback puts it back byte-for-byte, keeping uncommitted marks, deletes, and modes.
   const headBefore = await git(wt, ["rev-parse", "HEAD"]);
   const preStatus = await statusEntries(wt);
-  const preUntracked = new Set(preStatus.filter((e) => e.xy === "??").map((e) => e.file));
-  const savedBuffers = new Map();
-  for (const { xy, file } of preStatus) {
-    if (xy === "??") continue;
-    const full = resolveInsideWorktree(wt, file);
-    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
-    if (lst && !lst.isSymbolicLink() && lst.isFile()) savedBuffers.set(file, fs.readFileSync(full));
-  }
-  const sheetFull = resolveInsideWorktree(wt, SHEET);
-  if (sheetFull && !savedBuffers.has(SHEET)) savedBuffers.set(SHEET, fs.readFileSync(sheetFull));
+  const { preUntracked, preDeleted, preDirty, savedBuffers, savedModes } = snapshotWorktreeFiles(wt, preStatus, { extraFiles: [SHEET] });
+  let txGitDir = null;
 
   try {
     const applied = await runReviewTool(wt, ["tools/review_pack.py", "--apply", SHEET, "--yes"], toolOpts);
@@ -1096,6 +1332,9 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     await assertSupportedRefFormat(wt);
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);
+    txGitDir = wtCommitInfo.gitDirReal;
+    const tx = await buildStagedTx(wt, { kind: "apply", headBefore, files: toCommit, preUntracked, preDeleted, preDirty, savedBuffers, savedModes });
+    writeStagedTx(txGitDir, tx);
     await git(wt, ["add", "--", ...toCommit], { literalPathspecs: true });
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
       throw new MarkError("Nothing to change. Your saved marks are kept.", 409);
@@ -1109,6 +1348,8 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
       "Ran tools/review_pack.py --apply docs/review/text_review.csv --yes and --write.",
     ].join("\n");
     await git(wt, ["commit", "-q", "-m", subject, "-m", body]);
+    clearStagedTx(txGitDir);
+    txGitDir = null;
     const committed = await git(wt, ["rev-parse", "HEAD"]);
     return {
       branch,
@@ -1121,7 +1362,8 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
       pending: await pendingRows(wt),
     };
   } catch (err) {
-    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers);
+    await rollbackWorktree(wt, headBefore, preUntracked, savedBuffers, { preDeleted, savedModes });
+    if (txGitDir) clearStagedTx(txGitDir);
     throw err;
   }
 }

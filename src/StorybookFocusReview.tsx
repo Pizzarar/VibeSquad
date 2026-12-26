@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ROW_CLASS_LABEL, describeRowLocation, findNextUncheckedIndex, readOnlyReason, wordDiff, type FlatReviewEntry } from "./storybookReview";
 import { cleanTodo, type EntityIndex, type SbEntity } from "./storybookLogic";
-import { draftRewrite, entityTarget, formMark, markLabel, type MarkState } from "./storybookMarksLogic";
+import { draftRewrite, entityTarget, focusUndoDisabledReason, formMark, markLabel, type MarkState } from "./storybookMarksLogic";
 import type { MarksApi } from "./StorybookMarks";
 import { SEVERITY_LABEL, type MatchedSuggestion } from "./storybookSuggestionsLogic";
 import {
@@ -339,6 +339,10 @@ export function StorybookFocusReview({
   const loc = describeRowLocation(r, idx);
   const sug = matchedSuggestion?.suggestion ?? null;
   const canUndo = queueSnap.undoStack.length > 0 || Boolean(hit && st && st.kind !== "none" && !hit.contract);
+  const undoDisabled = !canUndo || !m || autoCommitBlocked;
+  const undoDisabledReason = undoDisabled
+    ? focusUndoDisabledReason({ hasMarks: Boolean(m), autoCommitBlocked, canUndo })
+    : null;
 
   return (
     <div className="sb-focus" data-testid="sb-focus-view" data-sb-row={r.id}>
@@ -601,8 +605,9 @@ export function StorybookFocusReview({
           type="button"
           className="sb-btn sb-focus-btn"
           data-testid="sb-focus-undo"
-          disabled={!canUndo || !m || autoCommitBlocked}
-          title={queueSnap.undoStack.length > 0 ? "Undo your last mark and go back to it (key u)" : "Clear the mark on this line (key u)"}
+          disabled={undoDisabled}
+          title={undoDisabled ? (undoDisabledReason ?? undefined) : (queueSnap.undoStack.length > 0 ? "Undo your last mark and go back to it (key u)" : "Clear the mark on this line (key u)")}
+          aria-description={undoDisabled && undoDisabledReason ? undoDisabledReason : undefined}
           onClick={handleUndo}
         >
           Undo
