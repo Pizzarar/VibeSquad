@@ -446,6 +446,7 @@ export function ShellV2PhoneTry({
   const preparedSends = useRef<Map<string, () => Promise<void>>>(new Map());
   const lastDigestRef = useRef<ReturnDigest | null>(null);
   const listRef = useRef<HTMLElement>(null);
+  const viewerBackRef = useRef<HTMLButtonElement>(null);
   const savedScrollRef = useRef(0);
   const lastOpenedKeyRef = useRef<string | null>(null);
   const lastOpenedIndexRef = useRef(-1);
@@ -504,13 +505,12 @@ export function ShellV2PhoneTry({
 
   const openLabel = openItem ? homeTryLabel(openItem) : "";
   const openSafeHref = openItem?.href ? safeTryHref(openItem.href) : null;
-  const openBuild: TryBuild | null = openItem && openSafeHref
-    ? {
-        versionId: openItem.kind === "version" ? openItem.versionId : tryItemKey(openItem),
-        label: openLabel,
-        href: openSafeHref,
-      }
-    : null;
+  const openBuildVersionId = openItem ? (openItem.kind === "version" ? openItem.versionId : tryItemKey(openItem)) : "";
+  const openBuild = useMemo<TryBuild | null>(() => (
+    openSafeHref
+      ? { versionId: openBuildVersionId, label: openLabel, href: openSafeHref }
+      : null
+  ), [openBuildVersionId, openLabel, openSafeHref]);
   const openFrameTarget = useTryFrameHref(project ?? "", openBuild, Boolean(viewerOpen && project && openBuild));
   const openOption = openItem && openItem.kind === "version"
     ? options.find(opt => (openItem.branch && opt.ref === openItem.branch) || opt.versionId === openItem.versionId) ?? null
@@ -565,6 +565,12 @@ export function ShellV2PhoneTry({
   }
 
   useLayoutEffect(() => {
+    if (!wasViewerOpenRef.current && viewerOpen) {
+      if (listRef.current?.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      viewerBackRef.current?.focus({ preventScroll: true });
+    }
     if (wasViewerOpenRef.current && !viewerOpen) {
       const list = listRef.current;
       if (list) {
@@ -758,7 +764,7 @@ export function ShellV2PhoneTry({
     }
   }
 
-  function renderVerdictControls(item: ReturnPlayable, scope: "list" | "viewer") {
+  function renderVerdictControls(item: ReturnPlayable, scope: "list" | "viewer", stopOption?: TryOption | null) {
     const key = tryItemKey(item);
     const label = homeTryLabel(item);
     const kept = isItemKept(item, keptKeys);
@@ -806,6 +812,11 @@ export function ShellV2PhoneTry({
             ? <span className="phone-try-kept-pill" data-testid="phone-try-kept">Kept</span>
             : <button type="button" className="mock-b2" disabled={busyKey !== null} onClick={() => startVerdict(item, "good")}>It's good</button>}
           <button type="button" className="mock-b2" disabled={busyKey !== null} onClick={() => startVerdict(item, "back")}>Send it back</button>
+          {stopOption && (stopOption.state === "running" || stopOption.state === "building") && (
+            <button type="button" className="mock-t phone-try-reset-btn" disabled={stoppingRef === stopOption.ref} onClick={() => void handleStopOption(stopOption)}>
+              {stoppingRef === stopOption.ref ? "Stopping…" : "Stop"}
+            </button>
+          )}
         </div>
       )}
       {itemFeedback && (
@@ -902,18 +913,13 @@ export function ShellV2PhoneTry({
                 <button type="button" className="mock-b1" data-try-open="" aria-label={`Try ${label}`}
                   onClick={() => openViewer(key)}>Try it</button>
               </div>
-              {renderVerdictControls(item, "list")}
-              {item.kind === "version" && (() => {
-                const match = options.find(opt => (item.branch && opt.ref === item.branch) || opt.versionId === item.versionId);
-                if (!match || (match.state !== "running" && match.state !== "building")) return null;
-                return (
-                  <div className="phone-try-verdict-actions">
-                    <button type="button" className="mock-b2" disabled={stoppingRef === match.ref} onClick={() => void handleStopOption(match)}>
-                      {stoppingRef === match.ref ? "Stopping…" : "Stop"}
-                    </button>
-                  </div>
-                );
-              })()}
+              {renderVerdictControls(
+                item,
+                "list",
+                item.kind === "version"
+                  ? options.find(opt => (item.branch && opt.ref === item.branch) || opt.versionId === item.versionId) ?? null
+                  : null,
+              )}
             </article>;
           })}
         </div>
@@ -922,7 +928,7 @@ export function ShellV2PhoneTry({
     {viewerOpen && openItem && (
       <section className="phone-try-viewer" aria-label={`Trying ${openLabel}`} data-testid="phone-try-viewer">
         <header className="phone-try-viewer-bar">
-          <button type="button" className="mock-b2 phone-try-viewer-back" aria-label="Back to Try" onClick={closeViewer}>← Back</button>
+          <button ref={viewerBackRef} type="button" className="mock-b2 phone-try-viewer-back" aria-label="Back to Try" onClick={closeViewer}>← Back</button>
           <h2 className="phone-try-viewer-title">{openLabel}</h2>
           {openExternalHref && !openFrameTarget.relay && (
             <a className="mock-t phone-try-viewer-ext" href={openExternalHref} target="_blank" rel="noopener noreferrer" aria-label={`Open ${openLabel} externally`}>Open ↗</a>

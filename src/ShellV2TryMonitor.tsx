@@ -359,7 +359,7 @@ function TryPicker({ options, currentId, starting, stopping, error, search, onSe
               {busy && <span className="try-mock-pill" data-state="building">Building</span>}
               {option.state === "failed" && <span className="try-mock-pill" data-state="failed">Failed</span>}
             </b>
-            <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></> : option.state === "failed" ? option.error
+            <span role={busy ? "status" : undefined}>{busy ? <>Building… usually about 30 seconds · <ElapsedText since={option.startedAt} /></> : option.state === "failed" ? `${option.ref} · ${option.error}`
               : `${option.landed ? `Newest: ${option.title}, ` : ""}${option.ref} · ${agoText(option.updatedAt)}`}</span>
           </div>
           {(open || busy) && <button type="button" className="mock-t" disabled={isStopping} aria-label={`Stop ${label}`}

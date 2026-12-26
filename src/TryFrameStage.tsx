@@ -16,14 +16,15 @@ export function useTryFrameHref(projectId: string, build: TryBuild | null | unde
   const key = `${projectId}:${versionId}:${rawHref}`;
 
   useEffect(() => {
-    if (!needsFrame || !build) return;
+    if (!needsFrame) return;
+    if (resolved?.key === key) return;
     const abort = new AbortController();
-    void resolveTryFrameUrl(projectId, build, window.location.hostname, abort.signal).then(result => {
+    void resolveTryFrameUrl(projectId, { versionId, label: "", href: rawHref }, window.location.hostname, abort.signal).then(result => {
       if (abort.signal.aborted) return;
       setResolved({ key, href: result.href });
     });
     return () => abort.abort();
-  }, [needsFrame, projectId, versionId, rawHref, key, build]);
+  }, [needsFrame, projectId, versionId, rawHref, key, resolved?.key]);
 
   if (!enabled || !build) return { href: null, pending: false, relay: false };
   if (relay) return { href: null, pending: false, relay: true };
