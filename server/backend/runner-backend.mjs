@@ -691,10 +691,15 @@ export function toTimeline(events, opts = {}) {
     let rowOwner;
     if (e.type === "wake") {
       if (turnOwner === undefined) {
-        const resolved = resolveWakeTurnOwner(e, toolTurns, invalidatedBefore);
-        if (resolved) {
-          turnOwner = resolved;
-          currentTurn.owner = resolved;
+        if (!currentTurn.mixed) {
+          const resolved = resolveWakeTurnOwner(e, toolTurns, invalidatedBefore);
+          if (resolved) {
+            turnOwner = resolved;
+            currentTurn.owner = resolved;
+          } else {
+            // An unresolvable / malformed / owner-origin wake taints the turn so a later valid wake cannot fold it.
+            currentTurn.mixed = true;
+          }
         }
       } else if (turnOwner !== "owner") {
         // A malformed, unresolved, or conflicting wake mid-turn makes ownership ambiguous: fail open.
