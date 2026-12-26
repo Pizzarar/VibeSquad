@@ -262,3 +262,40 @@ test("try-place bridge checks event.source, hydrates localStorage + IDBFS, and f
   assert.deepEqual([...new Uint8Array(lastPut.files["userfs/app_userdata/Demo/save.dat"])], [99, 100]);
   for (const id of timers) clearTimeout(id);
 });
+
+test("try-place installs IDB shim when opaque origin (Chromium sandbox where indexedDB property is readable but open() denies)", async () => {
+  const html = withTryPlace("<head></head><body></body>", { basePath: "/__vibesquad/try-frame/tok/" });
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match);
+  const posted = [];
+  const timers = [];
+  const trackTimeout = (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; };
+  const parentWin = { postMessage(msg) { posted.push(msg); } };
+  const win = {
+    parent: parentWin,
+    origin: "null",
+    location: { pathname: "/__vibesquad/try-frame/tok/", search: "", hash: "", origin: "null" },
+    scrollX: 0, scrollY: 0, scrollTo() {},
+    document: { visibilityState: "visible", querySelectorAll: () => [], getAnimations: () => [] },
+    requestAnimationFrame: cb => trackTimeout(() => cb(0), 1000),
+    cancelAnimationFrame: id => clearTimeout(id),
+    addEventListener: () => {},
+    setTimeout: trackTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    // Simulate Chromium: reading window.indexedDB succeeds, calling .open() throws SecurityError.
+    indexedDB: { open() { throw new Error("SecurityError: access to the Indexed Database API is denied in this context."); } },
+    Date, Object, Array, Map, Set, Promise, Uint8Array, ArrayBuffer, Number, String, Boolean, JSON, Math, Error,
+  };
+  win.window = win;
+  win.navigator = {};
+  vm.runInNewContext(match[1], win);
+
+  const db = await new Promise((resolve, reject) => {
+    const req = win.indexedDB.open("/userfs", 21);
+    req.onsuccess = e => resolve(e.target.result);
+    req.onerror = e => reject(e.target.error);
+  });
+  assert.equal(db.name, "/userfs");
+  for (const id of timers) clearTimeout(id);
+});

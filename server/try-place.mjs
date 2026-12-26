@@ -137,13 +137,22 @@ function bridge(basePath) {
         put: (value, key) => {
           const req = makeRequest();
           if (readOnly) { req.error = new Error("ReadOnlyError"); fire(req, "onerror"); return req; }
-          const copy = value && typeof value === "object"
-            ? {
-                timestamp: value.timestamp instanceof Date ? value.timestamp : new Date(),
-                mode: Number(value.mode) || 33206,
-                ...(value.contents !== undefined ? { contents: new Uint8Array(value.contents) } : {}),
-              }
-            : value;
+          let copy = value;
+          if (value && typeof value === "object") {
+            let bytes;
+            if (value.contents !== undefined) {
+              bytes = ArrayBuffer.isView(value.contents)
+                ? new Uint8Array(value.contents.buffer.slice(value.contents.byteOffset, value.contents.byteOffset + value.contents.byteLength))
+                : value.contents instanceof ArrayBuffer
+                  ? new Uint8Array(value.contents.slice(0))
+                  : new Uint8Array(value.contents);
+            }
+            copy = {
+              timestamp: value.timestamp instanceof Date ? value.timestamp : new Date(),
+              mode: Number(value.mode) || 33206,
+              ...(bytes !== undefined ? { contents: bytes } : {}),
+            };
+          }
           map.set(String(key), copy);
           if (copy && copy.contents) scheduleSave();
           req.result = String(key);
@@ -168,32 +177,35 @@ function bridge(basePath) {
         const req = makeRequest();
         hydratedReady.then(() => {
           const map = ensureIdbMap(name);
+          const makeTx = mode => {
+            const { store, txRef } = makeStore(map, mode === "readonly");
+            let completeScheduled = false;
+            const tx = {
+              onerror: null,
+              oncomplete: null,
+              onabort: null,
+              objectStore: () => store,
+              __touch: () => {
+                if (completeScheduled) return;
+                completeScheduled = true;
+                setTimeout(() => { if (typeof tx.oncomplete === "function") tx.oncomplete({ target: tx }); }, 15);
+              },
+            };
+            txRef.current = tx;
+            setTimeout(() => { if (!completeScheduled && typeof tx.oncomplete === "function") tx.oncomplete({ target: tx }); }, 25);
+            return tx;
+          };
+          const upgradeTx = makeTx("readwrite");
           const db = {
             name: String(name || "/userfs"),
             version: Number(version) || 1,
             objectStoreNames: { contains: n => n === "FILE_DATA" },
             createObjectStore: () => makeStore(map, false).store,
             close: () => {},
-            transaction: (_stores, mode) => {
-              const { store, txRef } = makeStore(map, mode === "readonly");
-              let completeScheduled = false;
-              const tx = {
-                onerror: null,
-                oncomplete: null,
-                onabort: null,
-                objectStore: () => store,
-                __touch: () => {
-                  if (completeScheduled) return;
-                  completeScheduled = true;
-                  setTimeout(() => { if (typeof tx.oncomplete === "function") tx.oncomplete({ target: tx }); }, 10);
-                },
-              };
-              txRef.current = tx;
-              setTimeout(() => { if (!completeScheduled && typeof tx.oncomplete === "function") tx.oncomplete({ target: tx }); }, 20);
-              return tx;
-            },
+            transaction: (_stores, mode) => makeTx(mode),
           };
           req.result = db;
+          req.transaction = upgradeTx;
           if (typeof req.onupgradeneeded === "function") req.onupgradeneeded({ target: req });
           if (typeof req.onsuccess === "function") req.onsuccess({ target: req });
         });
@@ -202,7 +214,18 @@ function bridge(basePath) {
     };
   };
   let needsIdbShim = false;
-  try { void window.indexedDB; } catch { needsIdbShim = true; }
+  try {
+    // In Chromium sandbox="allow-scripts" (no allow-same-origin), reading window.indexedDB succeeds
+    // and only .open() rejects with SecurityError — so detect opaque origin ("null") explicitly.
+    if (window.origin === "null" || (typeof location === "object" && location.origin === "null")) {
+      needsIdbShim = true;
+    } else {
+      const idb = window.indexedDB;
+      if (!idb || typeof idb.open !== "function") needsIdbShim = true;
+    }
+  } catch {
+    needsIdbShim = true;
+  }
   if (needsIdbShim) {
     Object.defineProperty(window, "indexedDB", { configurable: true, value: makeFakeIdb() });
   }
