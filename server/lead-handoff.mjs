@@ -3370,6 +3370,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const turnRotationDue = !pilotLane && turnHandoff > 0 && turns >= turnHandoff;
 
     // A compaction in flight (explicit compact-step run OR provider-native mid-turn auto-compaction):
+    // Only Claude currently supports mid-turn auto-compaction (--autocompact); other providers are idea-3865.
     // under the hard cap, always defer. At or over the hard cap, do NOT also spawn a successor while a
     // compaction is actively running; bound that wait by hardCapCompactWaitMs so a hung compaction still
     // falls through to Stage 4 (hard-300) and hands off.
@@ -4287,7 +4288,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     const afterTokens = Number.isFinite(after) ? after : undefined;
-    const outcome = afterTokens !== undefined && afterTokens >= cap ? "still-over" : "ok";
+    const outcome = afterTokens === undefined ? "unknown" : (afterTokens >= cap ? "still-over" : "ok");
     const st = compactCrossing.state(lead, stages);
     const nextCount = st.count + 1;
     compactCrossing.record(lead.id, cap, nextCount);
@@ -4315,15 +4316,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
         lane: laneId,
         agent: lead.id,
         type: "metric",
-        text: `compact-step lead agent=${lead.id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${cap} ms=${ms} reason=${trig} attempts=1${outcome === "ok" ? "" : " -> falling through to handoff"}`,
+        text: `compact-step lead agent=${lead.id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${cap} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
       });
     } catch { /* logging never blocks */ }
     return { recorded: true, outcome, count: nextCount, cap, before: beforeTokens, after: afterTokens, labels };
   }
 
+  function clearLeadAutoCompactState(leadId) {
+    if (!leadId) return;
+    hardCapWaitSince.delete(leadId);
+    recordedAutoCompactSeq.delete(leadId);
+  }
+
   return {
     evaluateLead,
     recordAutoCompact,
+    clearLeadAutoCompactState,
     triggerSelfHandoff,
     confirmTakeover,
     spawnSuccessor,
@@ -4340,6 +4348,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       selfHandedOff,
       pendingTakeover,
       confirmedTakeovers,
+      hardCapWaitSince,
+      recordedAutoCompactSeq,
     },
   };
 }

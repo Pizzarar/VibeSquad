@@ -144,7 +144,9 @@ async function until(pred, timeoutMs = 2000) {
   return pred();
 }
 
-test("claudeAutoCompactTokens: leads get 250k, Buddies get 150k, workers and text-only seats are untouched", (t) => {
+test("claudeAutoCompactTokens: leads and Buddies get 250k (above 150k Buddy cap), workers and text-only seats are untouched", () => {
+  assert.equal(CLAUDE_LEAD_AUTOCOMPACT_TOKENS, 250_000);
+  assert.equal(CLAUDE_BUDDY_AUTOCOMPACT_TOKENS, 250_000);
   assert.equal(claudeAutoCompactTokens({ role: "lead" }), CLAUDE_LEAD_AUTOCOMPACT_TOKENS);
   assert.equal(claudeAutoCompactTokens({ labels: { role: "lead" } }), CLAUDE_LEAD_AUTOCOMPACT_TOKENS);
   assert.equal(claudeAutoCompactTokens({ role: "brainstorm" }), CLAUDE_BUDDY_AUTOCOMPACT_TOKENS);
@@ -153,8 +155,8 @@ test("claudeAutoCompactTokens: leads get 250k, Buddies get 150k, workers and tex
   assert.equal(claudeAutoCompactTokens({ labels: { role: "worker" } }), null);
   assert.equal(claudeAutoCompactTokens({ labels: { role: "digest" } }), null);
   assert.equal(claudeAutoCompactTokens({ role: "lead", labels: { "vs.tools": "none" } }), null);
-  assert.equal(claudeAutoCompactTokens({ role: "lead", autoCompactTokens: 180_000 }), 180_000);
-  assert.equal(claudeAutoCompactTokens({ role: "lead", autoCompactTokens: 50_000 }), CLAUDE_LEAD_AUTOCOMPACT_TOKENS);
+  // L4: dead meta.autoCompactTokens override is removed; role default always applies.
+  assert.equal(claudeAutoCompactTokens({ role: "lead", autoCompactTokens: 180_000 }), CLAUDE_LEAD_AUTOCOMPACT_TOKENS);
 
   const root = mkdtempSync(join(tmpdir(), "vs-ac-args-"));
   tmpDirs.push(root);
@@ -167,7 +169,45 @@ test("claudeAutoCompactTokens: leads get 250k, Buddies get 150k, workers and tex
   assert.equal(bArgs[bArgs.indexOf("--autocompact") + 1], String(CLAUDE_BUDDY_AUTOCOMPACT_TOKENS));
 });
 
-test("EFI reproduction: Claude lead gets --autocompact, compacts mid-turn with steered owner message and wake, keeps one chat and logs compact-step", async (t) => {
+// Real recorded mid-turn auto-compaction frames captured from claude 2.1.345 (claude-haiku-5-5,
+// --autocompact 100000, stream-json) with session_id / uuid / timestamps replaced by neutral values.
+const PROBE_STATUS_COMPACTING = {
+  type: "system",
+  subtype: "status",
+  status: "compacting",
+  compact_output_chars: 0,
+  session_id: "sess-probe-1",
+  uuid: "uuid-status-1",
+  written_at: "2026-01-01T00:00:01.000Z",
+};
+const PROBE_STATUS_DONE = {
+  type: "system",
+  subtype: "status",
+  status: null,
+  compact_result: "success",
+  session_id: "sess-probe-1",
+  uuid: "uuid-status-2",
+  written_at: "2026-01-01T00:00:07.000Z",
+};
+const PROBE_COMPACT_BOUNDARY = {
+  type: "system",
+  subtype: "compact_boundary",
+  uuid: "uuid-boundary-1",
+  compact_metadata: {
+    trigger: "auto",
+    pre_tokens: 63438,
+    post_tokens: 22635,
+    cumulative_dropped_tokens: 40803,
+    duration_ms: 6150,
+    preserved_segment: { head_uuid: "uuid-h", anchor_uuid: "uuid-a", tail_uuid: "uuid-t" },
+    preserved_messages: { anchor_uuid: "uuid-a", uuids: ["uuid-h", "uuid-t"], all_uuids: ["uuid-h", "uuid-t"] },
+  },
+  logical_parent_uuid: "uuid-t",
+  session_id: "sess-probe-1",
+  written_at: "2026-01-01T00:00:07.100Z",
+};
+
+test("EFI reproduction: Claude lead gets --autocompact, parses real recorded frames mid-turn, keeps one chat and logs compact-step", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "vs-efi-claude-"));
   tmpDirs.push(root);
   const spawnImpl = fakeSpawn();
@@ -213,8 +253,8 @@ test("EFI reproduction: Claude lead gets --autocompact, compacts mid-turn with s
   r.pushUsage(lead.id, 228_523, "running");
   await tick();
 
-  // Claude CLI starts mid-turn auto-compaction
-  child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: "compacting", compact_output_chars: 0 }) + "\n");
+  // Claude CLI starts mid-turn auto-compaction (real recorded status frame)
+  child.stdout.write(JSON.stringify(PROBE_STATUS_COMPACTING) + "\n");
   await tick();
   assert.ok(adapterEvents.some((e) => e.type === "compacting" && e.active === true));
   r.pushTimeline(lead.id, { type: "compacting", active: true });
@@ -224,25 +264,26 @@ test("EFI reproduction: Claude lead gets --autocompact, compacts mid-turn with s
   await tick();
   assert.equal(r.created.length, 0, "must not spawn successor while mid-turn compaction is active");
 
-  // Claude CLI finishes auto-compaction mid-turn and continues the turn
-  child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: null }) + "\n");
-  child.stdout.write(JSON.stringify({
-    type: "system",
-    subtype: "compact_boundary",
-    compact_metadata: { trigger: "auto", pre_tokens: 238_879, post_tokens: 48_000, duration_ms: 8200 },
-  }) + "\n");
+  // Claude CLI finishes auto-compaction mid-turn (real recorded status:null + compact_boundary order)
+  child.stdout.write(JSON.stringify(PROBE_STATUS_DONE) + "\n");
+  child.stdout.write(JSON.stringify(PROBE_COMPACT_BOUNDARY) + "\n");
   await tick();
-  assert.ok(adapterEvents.some((e) => e.type === "compacted" && e.trigger === "auto" && e.after === 48_000));
-  r.pushTimeline(lead.id, { type: "compacting", active: false });
-  r.pushTimeline(lead.id, { type: "compacted", before: 238_879, after: 48_000, trigger: "auto", durationMs: 8200 });
+  const doneStatus = adapterEvents.find((e) => e.type === "compacting" && e.active === false);
+  assert.deepEqual(doneStatus, { type: "compacting", active: false, result: "success" });
+  const compactedEv = adapterEvents.find((e) => e.type === "compacted");
+  assert.deepEqual(compactedEv, { type: "compacted", before: 63438, after: 22635, trigger: "auto", durationMs: 6150 });
+  assert.ok(adapterEvents.some((e) => e.type === "usage" && e.contextTokens === 22635));
+
+  r.pushTimeline(lead.id, { type: "compacting", active: false, result: "success" });
+  r.pushTimeline(lead.id, { type: "compacted", before: 63438, after: 22635, trigger: "auto", durationMs: 6150 });
   await tick();
   assert.equal(r.agents.get(lead.id).labels[COMPACT_OUTCOME_LABEL], "ok");
   assert.equal(r.agents.get(lead.id).labels[COMPACT_COUNT_LABEL], "1");
 
-  // Subsequent 48k usage reading re-arms the crossing (hysteresis) and clears outcome
-  r.pushUsage(lead.id, 48_000, "running");
+  // Subsequent 22.6k usage reading re-arms the crossing (hysteresis) and clears outcome
+  r.pushUsage(lead.id, 22_635, "running");
   await tick();
-  assert.equal(r.agents.get(lead.id).labels[COMPACT_STAGE_LABEL], "", "48k < re-arm line re-arms crossing");
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_STAGE_LABEL], "", "22.6k < re-arm line re-arms crossing");
   assert.equal(r.agents.get(lead.id).labels[COMPACT_OUTCOME_LABEL], "cleared");
 
   // Turn completes normally with no successor spawned
@@ -253,12 +294,15 @@ test("EFI reproduction: Claude lead gets --autocompact, compacts mid-turn with s
 
   assert.equal(r.created.length, 0, "healthy lead must keep one chat with no successor");
   assert.equal(r.agents.get(lead.id).labels[COMPACT_COUNT_LABEL], "1");
-  assert.ok(readLog().includes("compact-step lead agent=rn-efi-lead outcome=ok before=238879 after=48000"), "logs compact-step lead metric");
+  assert.ok(readLog().includes("compact-step lead agent=rn-efi-lead outcome=ok before=63438 after=22635"), "logs compact-step lead metric");
   assert.equal(compactPending.has(lead.id), false);
   assert.equal(autoCompactPending.has(lead.id), false);
 });
 
-test("mid-turn auto-compaction failure emits compacting active:false result=failed, logs failed, and hands off past 300k", async (t) => {
+// Note: no real failure frame was produced in the live CLI probe (only compact_result: "success" was observed).
+// These failure frames are synthetic; the adapter treats any compact_result other than "success" (or any
+// compact_error) as failed so an unexpected CLI failure string still fails safe.
+test("mid-turn auto-compaction failure treats any non-'success' compact_result as failed, logs failed, and hands off past 300k", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "vs-efi-fail-"));
   tmpDirs.push(root);
   const spawnImpl = fakeSpawn();
@@ -273,10 +317,21 @@ test("mid-turn auto-compaction failure emits compacting active:false result=fail
     onExit() {},
   });
   const { child } = spawnImpl.calls[0];
-  child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: "compacting" }) + "\n");
+  child.stdout.write(JSON.stringify(PROBE_STATUS_COMPACTING) + "\n");
   child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: null, compact_result: "failed", compact_error: "too_few_groups" }) + "\n");
+  // Any non-"success" compact_result (even without compact_error) must also map to result="failed".
+  child.stdout.write(JSON.stringify(PROBE_STATUS_COMPACTING) + "\n");
+  child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: null, compact_result: "aborted" }) + "\n");
+  // And compact_error alone without compact_result maps to result="failed".
+  child.stdout.write(JSON.stringify(PROBE_STATUS_COMPACTING) + "\n");
+  child.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: null, compact_error: "context_too_small" }) + "\n");
   await tick();
-  assert.ok(adapterEvents.some((e) => e.type === "compacting" && e.active === false && e.result === "failed" && e.error === "too_few_groups"));
+  const ended = adapterEvents.filter((e) => e.type === "compacting" && e.active === false);
+  assert.deepEqual(ended, [
+    { type: "compacting", active: false, result: "failed", error: "too_few_groups" },
+    { type: "compacting", active: false, result: "failed", error: "aborted" },
+    { type: "compacting", active: false, result: "failed", error: "context_too_small" },
+  ]);
 
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
@@ -420,4 +475,110 @@ test("hysteresis holds after mid-turn auto-compact landing inside the hysteresis
   r.pushUsage(lead.id, 140_000, "idle");
   await tick();
   assert.equal(r.agents.get(lead.id).labels[COMPACT_STAGE_LABEL], String(LEAD_FLAG_DEFAULT), "must not re-arm inside hysteresis band");
+});
+
+test("M2: missing post_tokens records outcome=unknown (not ok) and preserves soft-flag stamps until a real usage reading arrives", async (t) => {
+  const { r, w, readLog } = setupWatcher();
+  t.after(() => w.stop());
+  const lead = {
+    id: "rn-nopost-lead",
+    provider: "claude",
+    title: "★ EFI8",
+    cwd: "/x",
+    status: "running",
+    labels: { role: "lead", team: "efi", lane: "efi", ord: "8", "handoff-nudged": "1", "handoff-flagged": "1" },
+    lastUsage: { contextWindowUsedTokens: 210_000, inputTokens: 210_000 },
+  };
+  r.agents.set(lead.id, lead);
+  r.pushTimeline(lead.id, { type: "compacted", before: 210_000, trigger: "auto", durationMs: 4000 });
+  await tick();
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_OUTCOME_LABEL], "unknown");
+  assert.equal(r.agents.get(lead.id).labels["handoff-nudged"], "1", "must not clear nudge stamp without a real after measurement");
+  assert.equal(r.agents.get(lead.id).labels["handoff-flagged"], "1", "must not clear flag stamp without a real after measurement");
+  assert.ok(readLog().includes("compact-step lead agent=rn-nopost-lead outcome=unknown before=210000 after=?"));
+
+  // Next real usage reading under the re-arm line re-arms and clears outcome
+  r.pushUsage(lead.id, 45_000, "running");
+  await tick();
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_STAGE_LABEL], "");
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_OUTCOME_LABEL], "cleared");
+
+  // Buddy missing post_tokens also records outcome=unknown and preserves vs.token-warned
+  const buddy = {
+    id: "rn-nopost-buddy",
+    provider: "claude",
+    title: "Buddy",
+    cwd: "/x",
+    status: "running",
+    labels: { role: "brainstorm", team: "efi", lane: "efi", "vs.token-warned": "1" },
+    lastUsage: { contextWindowUsedTokens: 160_000, inputTokens: 160_000 },
+  };
+  r.agents.set(buddy.id, buddy);
+  r.pushTimeline(buddy.id, { type: "compacted", before: 160_000, trigger: "auto", durationMs: 3000 });
+  await tick();
+  assert.equal(r.agents.get(buddy.id).labels["vs.token-warned"], "1", "Buddy warn label stays until measured");
+  assert.ok(readLog().includes("compact-step buddy agent=rn-nopost-buddy outcome=unknown before=160000 after=?"));
+});
+
+test("L2: replayed manual /compact event after reconnect + timeout is not double-counted or allowed to overwrite timeout outcome", async (t) => {
+  const { r, w, readLog } = setupWatcher();
+  t.after(() => w.stop());
+  const lead = {
+    id: "rn-replay-lead",
+    provider: "claude",
+    title: "★ EFI9",
+    cwd: "/x",
+    status: "idle",
+    labels: {
+      role: "lead",
+      team: "efi",
+      lane: "efi",
+      ord: "9",
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_OUTCOME_LABEL]: "timeout",
+    },
+    lastUsage: { contextWindowUsedTokens: 170_000, inputTokens: 170_000 },
+  };
+  r.agents.set(lead.id, lead);
+  // compactPending is empty (simulating compact-step already timed out before reconnect replayed the manual boundary)
+  r.pushTimeline(lead.id, { type: "compacted", before: 170_000, after: 60_000, trigger: "manual", durationMs: 5000 });
+  r.pushTimeline(lead.id, { type: "compacted", before: 170_000, after: 60_000, durationMs: 5000 });
+  await tick();
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_COUNT_LABEL], "1", "manual/untagged replay must not bump count");
+  assert.equal(r.agents.get(lead.id).labels[COMPACT_OUTCOME_LABEL], "timeout", "manual/untagged replay must not overwrite timeout");
+  assert.equal(readLog(), "", "must not log a second compact-step entry");
+});
+
+test("removing a lead clears hardCapWaitSince and recordedAutoCompactSeq", async (t) => {
+  const { r, w } = setupWatcher({ hardCapCompactWaitMs: 500 });
+  t.after(() => w.stop());
+  const lead = {
+    id: "rn-rm-lead",
+    provider: "claude",
+    title: "★ EFI10",
+    cwd: "/x",
+    status: "running",
+    labels: { role: "lead", team: "efi", lane: "efi", ord: "10" },
+    lastUsage: { contextWindowUsedTokens: 310_000, inputTokens: 310_000 },
+  };
+  r.agents.set(lead.id, lead);
+  r.pushTimeline(lead.id, { type: "compacting", active: true });
+  r.pushUsage(lead.id, 310_000, "running");
+  await tick();
+  assert.ok(w.coordinator.state.hardCapWaitSince.has(lead.id), "hardCapWaitSince populated during hard-cap wait");
+
+  r.pushTimeline(lead.id, { type: "compacted", before: 310_000, after: 80_000, trigger: "auto", durationMs: 2000 });
+  await tick();
+  assert.ok(w.coordinator.state.recordedAutoCompactSeq.has(lead.id), "recordedAutoCompactSeq populated after auto-compact");
+
+  // Re-arm hardCapWaitSince too, then remove the lead
+  r.pushTimeline(lead.id, { type: "compacting", active: true });
+  r.pushUsage(lead.id, 310_000, "running");
+  await tick();
+  assert.ok(w.coordinator.state.hardCapWaitSince.has(lead.id));
+
+  r.emit({ kind: "remove", agentId: lead.id });
+  await tick();
+  assert.equal(w.coordinator.state.hardCapWaitSince.has(lead.id), false, "hardCapWaitSince cleared on remove");
+  assert.equal(w.coordinator.state.recordedAutoCompactSeq.has(lead.id), false, "recordedAutoCompactSeq cleared on remove");
 });

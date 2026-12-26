@@ -109,20 +109,18 @@ export const CLAUDE_READY_SETTLE_MS = 1000;
 // Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs (keep in sync; runner/ stays independent of server/).
 // Bounds how long a /compact turn stays open waiting for compact_boundary after a leftover result or silent swallow.
 export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
-// bug-3849b: Claude CLI auto-compaction window for coordinators (leads & Buddies). 1M-context models (e.g. opus-5-6)
-// never auto-compact below VS's 300k hard cap under default `--autocompact auto`. Setting `--autocompact 250000` for
-// leads (150000 for Buddies) lets Claude CLI compact mid-turn and continue automatically before hitting the hard cap,
-// while normal turns under that window still get VS's focused between-turn /compact at 150k. Workers and text-only
-// seats are untouched (null).
-export const CLAUDE_AUTOCOMPACT_MIN_TOKENS = 100_000;
+// bug-3849b / bug-3849f: Claude CLI auto-compaction window for coordinators (leads & Buddies).
+// Only Claude has mid-turn auto-compaction via --autocompact; other providers are tracked in idea-3865.
+// Setting `--autocompact 250000` for both leads and Buddies keeps the CLI window clearly above VS's between-turn
+// thresholds (lead flag 150k, Buddy restart cap 150k) and below the 300k lead hard cap, so normal turns still get
+// VS's focused between-turn /compact first while long turns compact mid-turn as a backstop and carry on. On models
+// with a smaller context window the CLI caps the setting at the model's maximum; under default `--autocompact auto`
+// the CLI compacts near its own default window rather than guaranteeing compaction below VS's 300k hard cap on 1M
+// models. Workers and text-only seats are untouched (null).
 export const CLAUDE_LEAD_AUTOCOMPACT_TOKENS = 250_000;
-export const CLAUDE_BUDDY_AUTOCOMPACT_TOKENS = 150_000;
+export const CLAUDE_BUDDY_AUTOCOMPACT_TOKENS = 250_000;
 export function claudeAutoCompactTokens(meta = {}) {
   if (isTextOnlyAgent(meta)) return null;
-  const explicit = Number(meta.autoCompactTokens);
-  if (Number.isFinite(explicit) && explicit >= CLAUDE_AUTOCOMPACT_MIN_TOKENS) {
-    return Math.floor(explicit);
-  }
   const role = String(meta.role ?? meta.labels?.role ?? '').trim().toLowerCase();
   if (role === 'lead') return CLAUDE_LEAD_AUTOCOMPACT_TOKENS;
   if (role === 'brainstorm') return CLAUDE_BUDDY_AUTOCOMPACT_TOKENS;
@@ -323,12 +321,18 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (m.status === 'compacting') {
             autoCompacting = true;
             emit('compacting', { active: true });
-          } else if (m.status === null && (autoCompacting || m.compact_result)) {
+          } else if (m.status === null && (autoCompacting || m.compact_result || m.compact_error)) {
             autoCompacting = false;
+            // Probe (claude 2.1.345): real success status frame carries compact_result: "success". No real failure
+            // frame was captured; treat any compact_result other than "success" (or any compact_error) as failed.
+            const rawResult = typeof m.compact_result === 'string' && m.compact_result ? m.compact_result : undefined;
+            const rawError = typeof m.compact_error === 'string' && m.compact_error ? m.compact_error : undefined;
+            const result = rawResult ? (rawResult === 'success' ? 'success' : 'failed') : (rawError ? 'failed' : undefined);
+            const error = rawError ?? (result === 'failed' && rawResult !== 'failed' ? rawResult : undefined);
             emit('compacting', {
               active: false,
-              ...(typeof m.compact_result === 'string' && m.compact_result ? { result: m.compact_result } : {}),
-              ...(typeof m.compact_error === 'string' && m.compact_error ? { error: m.compact_error } : {}),
+              ...(result ? { result } : {}),
+              ...(error ? { error } : {}),
             });
           }
         }

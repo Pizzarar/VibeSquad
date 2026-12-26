@@ -523,7 +523,7 @@ export function startTokenWatcher({
       const { restartTokens } = getBuddyThresholds(fresh);
       const beforeTokens = Number.isFinite(ev.before) ? ev.before : leadUsedTokens(fresh);
       const afterTokens = Number.isFinite(ev.after) ? ev.after : undefined;
-      const outcome = afterTokens !== undefined && afterTokens >= restartTokens ? "still-over" : "ok";
+      const outcome = afterTokens === undefined ? "unknown" : (afterTokens >= restartTokens ? "still-over" : "ok");
       const st = buddyCrossing.state(fresh, [restartTokens]);
       const nextCount = st.count + 1;
       buddyCrossing.record(id, restartTokens, nextCount);
@@ -550,7 +550,7 @@ export function startTokenWatcher({
           laneId,
           agent: id,
           type: "metric",
-          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${restartTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" ? "" : " -> falling through to handoff"}`,
+          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${restartTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
         }, baseHome);
       } catch { /* logging never blocks */ }
     }
@@ -639,6 +639,8 @@ export function startTokenWatcher({
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
+      recordedBuddyAutoCompactSeq.delete(ev.agentId);
+      if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
       clearHardCapTimer(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
@@ -658,7 +660,9 @@ export function startTokenWatcher({
     if (ev.kind === "timeline" && ev.type === "compacted" && ev.agentId) {
       autoCompactPending.delete(ev.agentId);
       clearHardCapTimer(ev.agentId);
-      if (!compactPending.has(ev.agentId)) {
+      // L2 (bug-3849f): distinguish CLI auto-compaction (trigger="auto") from VS's own /compact (trigger="manual")
+      // so a manual compacted event replayed after a reconnect + compact-step timeout is not counted twice.
+      if (!compactPending.has(ev.agentId) && String(ev.trigger ?? "").trim().toLowerCase() === "auto") {
         onAutoCompactEvent(ev.agentId, ev).catch((e) => console.warn(`[vibesquad] auto-compact record ${ev.agentId}: ${e?.message ?? e}`));
       }
     }
