@@ -199,13 +199,13 @@ describe("lessons · docs/LESSONS.md catalog", () => {
   });
 });
 
-describe("UX Reviewer phase gate standing rule (UX_REVIEW_PROCESS 3B)", () => {
-  it("is a standing rule naming the Normal-mode UI files, the gate, the owner override and the inbox routing", () => {
+describe("UX Reviewer alongside standing rule (UX_REVIEW_PROCESS 3B)", () => {
+  it("is a standing rule naming the Normal-mode UI files, non-blocking alongside review, fix-before-finished, the owner override and the inbox routing", () => {
     const rule = STANDING_RULES.find((r) => r.startsWith("A plan phase touching Normal-mode UI"));
     assert.ok(rule, "rule present");
     for (const f of ["src/Boring*.tsx", "src/boring*.ts", "src/boring.css", "src/Timeline.tsx", "src/PermissionCard.tsx", "src/BoringContextPanel.tsx"]) assert.ok(rule.includes(f), f);
-    assert.match(rule, /while UX Review has a critical/);
-    assert.match(rule, /critical or major finding open/);
+    assert.match(rule, /UX Review runs alongside:.*without waiting for it/);
+    assert.match(rule, /fix its critical and major findings before you call the phase finished/);
     assert.match(rule, /unless the owner overrides/);
     assert.match(rule, /Buddy's own look check doesn't count/);
     assert.match(rule, /inbox cards/);
