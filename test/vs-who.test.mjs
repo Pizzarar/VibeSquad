@@ -901,10 +901,13 @@ test("idea-2678: vs who piped to a closed reader handles EPIPE cleanly without h
     const fakeStream = new EventEmitter();
     installStdoutEpipeGuard(fakeStream);
     assert.doesNotThrow(() => fakeStream.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" })));
+    const enospc = Object.assign(new Error("no space"), { code: "ENOSPC" });
+    const origStack = enospc.stack;
     assert.throws(
-      () => fakeStream.emit("error", Object.assign(new Error("no space"), { code: "ENOSPC" })),
-      /no space/,
+      () => fakeStream.emit("error", enospc),
+      (err) => err === enospc && err.stack === origStack,
     );
+    assert.equal(fakeStream.listenerCount("error"), 1, "guard remains installed after re-emitting non-EPIPE error");
   } finally {
     env.cleanup();
   }
