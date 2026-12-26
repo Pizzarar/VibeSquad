@@ -17,6 +17,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants as FS,
   createReadStream,
@@ -31,6 +32,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -658,7 +660,10 @@ function prepareGodotHome(cwdReal, externalHome = null) {
     }
     return { homeReal: realpathSync(home), ownsHome };
   } catch (err) {
-    if (ownsHome) rmSync(home, { recursive: true, force: true });
+    if (ownsHome) {
+      makeTreeRemovable(home);
+      try { rmSync(home, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
     throw err;
   }
 }
@@ -832,10 +837,16 @@ function runGodotInBwrap({
   assertBwrapAvailable(bwrapPath);
   const { args: bwrapArgs, maskGitFile } = buildBwrapArgs({ cwdReal, homeReal, engineReal, releaseTplReal, debugTplReal, commandArgs, tmpfsBytes });
 
-  const initialDisk = sumDirectoryBytes(cwdReal, { skipGitDir: true }) + sumDirectoryBytes(homeReal);
-  if (initialDisk > maxScratchBytes) {
+  const cwdScanInit = scanDirectoryBytes(cwdReal, { skipGitDir: true });
+  const homeScanInit = scanDirectoryBytes(homeReal);
+  if (
+    cwdScanInit.unreadable > 0 ||
+    homeScanInit.unreadable > 0 ||
+    cwdScanInit.bytes + homeScanInit.bytes > maxScratchBytes
+  ) {
     return Promise.resolve({ code: null, signal: null, timedOut: false, cancelled: false, diskExceeded: true, bwrapFailed: false, stdout: "", stderr: "" });
   }
+  const fsBaseline = snapshotFsFreeBytes([cwdReal, homeReal]);
 
   const useScope = canUseSystemdScope(systemdRunPath);
   const unitName = useScope ? `vs-godot-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}` : null;
@@ -912,8 +923,15 @@ function runGodotInBwrap({
     }, timeoutMs);
     const diskTimer = setInterval(() => {
       if (done || diskExceeded) return;
-      const used = sumDirectoryBytes(cwdReal, { skipGitDir: true }) + sumDirectoryBytes(homeReal);
-      if (used > maxScratchBytes) {
+      const cwdScan = scanDirectoryBytes(cwdReal, { skipGitDir: true });
+      const homeScan = scanDirectoryBytes(homeReal);
+      const fsDropped = fsFreeBytesDropped(fsBaseline);
+      if (
+        cwdScan.unreadable > 0 ||
+        homeScan.unreadable > 0 ||
+        cwdScan.bytes + homeScan.bytes > maxScratchBytes ||
+        fsDropped > maxScratchBytes
+      ) {
         diskExceeded = true;
         killSandbox();
       }
@@ -950,13 +968,60 @@ function runGodotInBwrap({
   });
 }
 
-function sumDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
-  let total = 0;
+function readFreeBytes(dir) {
+  if (typeof statfsSync !== "function") return null;
+  try {
+    const st = statfsSync(dir);
+    const free = Number(st.bavail) * Number(st.bsize);
+    return Number.isFinite(free) && free >= 0 ? free : null;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotFsFreeBytes(dirs) {
+  const seenDevs = new Set();
+  const out = [];
+  for (const dir of dirs) {
+    let dev = null;
+    try { dev = statSync(dir).dev; } catch { /* ignore */ }
+    if (dev !== null) {
+      if (seenDevs.has(dev)) continue;
+      seenDevs.add(dev);
+    }
+    const startFree = readFreeBytes(dir);
+    if (startFree !== null) out.push({ dir, startFree });
+  }
+  return out;
+}
+
+function fsFreeBytesDropped(snapshots) {
+  let dropped = 0;
+  for (const snap of snapshots) {
+    const curFree = readFreeBytes(snap.dir);
+    if (curFree === null) continue;
+    if (curFree < snap.startFree) dropped += snap.startFree - curFree;
+  }
+  return dropped;
+}
+
+function scanDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
+  let bytes = 0;
+  let unreadable = 0;
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === "EACCES" || err?.code === "EPERM") {
+        let st = null;
+        try { st = lstatSync(dir); } catch { /* vanished mid-walk */ }
+        if (st && !st.isSymbolicLink() && st.isDirectory()) unreadable += 1;
+      }
+      continue;
+    }
     for (const entry of entries) {
       const full = join(dir, entry.name);
       let st;
@@ -966,11 +1031,38 @@ function sumDirectoryBytes(rootDir, { skipGitDir = false } = {}) {
         if (skipGitDir && dir === rootDir && entry.name === ".git") continue;
         stack.push(full);
       } else if (st.isFile()) {
-        total += st.size;
+        bytes += st.size;
       }
     }
   }
-  return total;
+  return { bytes, unreadable };
+}
+
+function sumDirectoryBytes(rootDir, opts) {
+  return scanDirectoryBytes(rootDir, opts).bytes;
+}
+
+/** Best-effort non-symlink chmod 0700 pass on directories so rmSync can remove chmod 0300/0000 scratch dirs cleanly. */
+function makeTreeRemovable(rootDir) {
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let st;
+    try { st = lstatSync(dir); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    if ((st.mode & 0o700) !== 0o700) {
+      try { chmodSync(dir, (st.mode & 0o777) | 0o700); } catch { continue; }
+    }
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      let childStat;
+      try { childStat = lstatSync(full); } catch { continue; }
+      if (childStat.isSymbolicLink()) continue;
+      if (childStat.isDirectory()) stack.push(full);
+    }
+  }
 }
 
 /** Shared live byte budget for concurrent gzip streams: counts bytes as chunks flow and refunds on abort/error. */
@@ -1298,7 +1390,14 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
       throw err;
     }
   } finally {
-    if (ownsHome) rmSync(homeReal, { recursive: true, force: true });
+    if (ownsHome) {
+      makeTreeRemovable(homeReal);
+      try {
+        rmSync(homeReal, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup so a stubborn scratch entry never masks the real build error.
+      }
+    }
   }
 
   // Re-verify outDir and index.html after branch code ran (refuse any symlink planted by branch scripts).

@@ -59,29 +59,42 @@ function readProcStat(pid) {
   const state = fields[0];
   const pgrp = Number(fields[2]);
   const starttime = fields[19];
-  if (!Number.isInteger(pgrp) || !starttime) return null;
+  if (!Number.isInteger(pgrp) || !/^\d+$/.test(starttime)) return null;
   return { state, pgrp, starttime };
 }
 
-/** Snapshot live members of `pgid` with their start times (call only while leader identity is verified). */
-function snapshotGroupMembers(pgid) {
+/**
+ * Snapshot live members of `pgid` with their start times.
+ * If a process with `pid === pgid` exists with a different start time than `leaderStartTime`, the leader PID was reused:
+ * report `leaderReused: true` with an empty member map so unrelated processes are never touched.
+ */
+function snapshotGroupMembers(pgid, leaderStartTime = null) {
   const members = new Map();
-  if (process.platform !== "linux" || !Number.isInteger(pgid) || pgid <= 1) return members;
+  if (process.platform !== "linux" || !Number.isInteger(pgid) || pgid <= 1) return { members, leaderReused: false };
   let entries;
-  try { entries = readdirSync("/proc"); } catch { return members; }
+  try { entries = readdirSync("/proc"); } catch { return { members, leaderReused: false }; }
+  const leaderStartBig = leaderStartTime && /^\d+$/.test(leaderStartTime) ? BigInt(leaderStartTime) : null;
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
     const st = readProcStat(pid);
-    if (st && st.pgrp === pgid && st.state !== "Z") members.set(pid, st.starttime);
+    if (!st) continue;
+    if (pid === pgid && leaderStartTime && st.starttime !== leaderStartTime) {
+      return { members: new Map(), leaderReused: true };
+    }
+    if (st.pgrp === pgid && st.state !== "Z") {
+      if (leaderStartBig !== null && BigInt(st.starttime) < leaderStartBig) continue;
+      members.set(pid, st.starttime);
+    }
   }
-  return members;
+  return { members, leaderReused: false };
 }
 
 /**
- * Run argv (no shell) in its own process group. Kills the group only while the leader is still alive and verified to be
- * ours (never after `exit` has reaped the leader pid, preventing hits on a reused pid); any group members snapshotted
- * while the leader was verified are followed/signalled only by matching /proc/<pid>/stat start time.
+ * Run argv (no shell) in its own process group. While the leader is alive and verified ours, kills `-pgid`.
+ * After the leader exits, never calls `kill(-pgid)` blindly; instead scans Linux `/proc` for remaining live members
+ * with `pgrp === pgid` (aborting if the leader PID was reused) plus any previously snapshotted members matching their
+ * recorded start time, and signals those verified PIDs individually (SIGTERM then SIGKILL) until none remain.
  */
 export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, maxOutputBytes = 64 * 1024 }) {
   return new Promise((ok) => {
@@ -96,7 +109,7 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
     });
     const leaderStartTime = !isWin && isLinux && child.pid ? (readProcStat(child.pid)?.starttime ?? null) : null;
     const recordedMembers = new Map();
-    let timedOut = false, done = false, leaderExited = false;
+    let timedOut = false, done = false, leaderExited = false, leaderReused = false;
     const outChunks = [], errChunks = [];
     let outBytes = 0, errBytes = 0;
     const closed = captureOutput
@@ -125,12 +138,23 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
       const st = readProcStat(child.pid);
       return Boolean(st && st.pgrp === child.pid && st.starttime === leaderStartTime);
     };
-    const killKnownMembers = () => {
+    const recordGroupMembers = () => {
+      if (isWin || !isLinux || !child.pid || leaderReused) return;
+      const snap = snapshotGroupMembers(child.pid, leaderStartTime);
+      if (snap.leaderReused) {
+        leaderReused = true;
+        return;
+      }
+      for (const [pid, st] of snap.members) {
+        if (pid !== child.pid) recordedMembers.set(pid, st);
+      }
+    };
+    const signalKnownMembers = (sig) => {
       for (const [pid, starttime] of recordedMembers) {
         if (pid === child.pid) continue;
         const st = readProcStat(pid);
         if (st && st.starttime === starttime && st.state !== "Z") {
-          try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+          try { process.kill(pid, sig); } catch { /* already gone */ }
         }
       }
     };
@@ -150,31 +174,35 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
         }
         return;
       }
+      recordGroupMembers();
       if (!isLeaderOurs()) {
-        killKnownMembers();
+        signalKnownMembers("SIGKILL");
         return;
-      }
-      for (const [pid, st] of snapshotGroupMembers(child.pid)) {
-        recordedMembers.set(pid, st);
       }
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
     };
     const waitGroupDead = async () => {
-      if (isWin || !child.pid) return true;
+      if (isWin || !isLinux || !child.pid) return true;
       const deadline = Date.now() + 500;
+      let termSentAt = 0;
+      recordGroupMembers();
       while (Date.now() < deadline) {
         if (isLeaderOurs()) {
-          for (const [pid, st] of snapshotGroupMembers(child.pid)) {
-            recordedMembers.set(pid, st);
-          }
           killGroupIfOurs();
           await new Promise((r) => setTimeout(r, 15));
           continue;
         }
-        killKnownMembers();
+        recordGroupMembers();
         if (!anyKnownMemberAlive()) return true;
+        if (termSentAt === 0) {
+          signalKnownMembers("SIGTERM");
+          termSentAt = Date.now();
+        } else if (Date.now() - termSentAt >= 60) {
+          signalKnownMembers("SIGKILL");
+        }
         await new Promise((r) => setTimeout(r, 15));
       }
+      recordGroupMembers();
       return !isLeaderOurs() && !anyKnownMemberAlive();
     };
     const timer = setTimeout(() => { timedOut = true; killGroupIfOurs(); }, timeoutMs);
