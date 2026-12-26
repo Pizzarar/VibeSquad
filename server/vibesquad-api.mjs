@@ -178,6 +178,8 @@ import {
   fromBase64Url,
   writePushSubscriptions,
 } from "./push.mjs";
+import { nativePushEnabled } from "./push-flag.mjs";
+import { getOrCreateNativePushDeviceConfig } from "./push-native.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isLiveOverlordWinner, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import {
@@ -725,6 +727,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === RETURN_PATH || path === "/__vibesquad/leave" || isSchedulerPath(path)) return true;
   if (path === TIMELINE_PROMISES_PATH) return true; // timeline promises: same owner-only access rule as existing Timeline read routes
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
+  if (path === "/__vibesquad/push/native/config") return true; // U2: mints/returns per-device native push topic & read token
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
@@ -3409,6 +3412,33 @@ async function handlePushTest(req, res) {
   }
 }
 
+function handlePushNativeConfig(req, res) {
+  if (req.method !== "GET") {
+    res.statusCode = 405;
+    return res.end();
+  }
+  if (!nativePushEnabled()) {
+    return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
+  }
+  const dev = authenticate(req);
+  if (!dev?.id || !isOwnerDevice(dev)) {
+    return sendJson(res, 403, { error: "paired owner device required" });
+  }
+  try {
+    const config = getOrCreateNativePushDeviceConfig(dev.id);
+    if (!config.configured) {
+      return sendJson(res, 503, { error: config.error || "NATIVE_PUSH_UNCONFIGURED" });
+    }
+    return sendJson(res, 200, {
+      enabled: true,
+      topicUrl: config.topicUrl,
+      readToken: config.readToken,
+    });
+  } catch (e) {
+    return sendServerError(res, e, "push native config");
+  }
+}
+
 function providerSwitchActor(caller, rootDir) {
   if (caller.kind === "owner") return { who: "owner" };
   const teams = loadTeamsRegistry(rootDir);
@@ -5016,6 +5046,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handlePushStatus(req, res);
       case "/__vibesquad/push/test":
         return handlePushTest(req, res);
+      case "/__vibesquad/push/native/config":
+        return handlePushNativeConfig(req, res);
       case "/__vibesquad/profiles":
         return handleProfiles(req, res, owner);
       case "/__vibesquad/roles":
