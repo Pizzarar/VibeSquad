@@ -1,7 +1,7 @@
 // Inline break fixer form, code-break lane handoff, and post-save result + Undo banner.
 // Reuses the existing marks.author() / marks.undoAuthor() pipeline — never writes directly.
 import { useEffect, useRef, useState } from "react";
-import { buildBreakFixPayload, breakMatchKey, codeBreakReason, type BreakFixPlan, type BreakLike } from "./storybookBreakFix";
+import { buildBreakFixPayload, breakMatchKey, codeBreakReason, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
 import type { MarksApi } from "./StorybookMarks";
 import { authorResultSummary } from "./storybookMarksLogic";
 

@@ -315,7 +315,7 @@ export const StudioWorkspace = () => null;`);
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "\.\/(teams|storybook\/StudioWorkspace)"/g, `from "./studio.mjs"`)
     .replace(/from "\.\/storybook\/studioGraphModel"/g, `from "./studioGraphModel.mjs"`)
-    .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/storybookPlain|\.\/vsFiles|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookPlaythrough|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic|\.\/StorybookBreakFix|\.\/storybookBreakFix|\.\/ShellV2StationFrame|\.\/useSkin|\.\/phoneBack)"/g, `from "./stub.mjs"`);
+    .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/storybookPlain|\.\/vsFiles|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookPlaythrough|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic|\.\/StorybookBreakFix|\.\/storybookBreakFixLogic|\.\/ShellV2StationFrame|\.\/useSkin|\.\/phoneBack)"/g, `from "./stub.mjs"`);
   writeFileSync(join(dir, "StorybookView.mjs"), sbCode);
 
   let mod;
