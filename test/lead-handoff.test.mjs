@@ -2090,9 +2090,9 @@ function compactFirstCoordinator(env, compactStep) {
   return { coordinator, agents, messages, created, addLead };
 }
 
-test("idea-2880: lead coordinator default tracker is on (life cap 5): compact-first at the flag, no nudge on ok", async () => {
-  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
-  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+test("idea-2880 / idea-3849: lead coordinator default tracker is on (no life cap): compact-first at the flag, no nudge on ok", async () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);
+  assert.equal(COMPACT_LIFE_CAP, 5);
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -2147,18 +2147,18 @@ for (const [kind, res] of [
   });
 }
 
-test("idea-2880: a lead past the compact life cap hands off instead (nudge), with no 6th attempt", async () => {
+test("idea-3849: a lead past 5 compactions keeps compacting in place (no life cap), no wrap-up nudge", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
   try {
     let calls = 0;
     const h = compactFirstCoordinator(env, async () => { calls += 1; return { outcome: "ok", after: 40_000 }; });
-    const lead = h.addLead("lead-cap", { [COMPACT_COUNT_LABEL]: String(LEAD_COMPACT_LIFE_CAP) });
+    const lead = h.addLead("lead-cap", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) });
     const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
-    assert.equal(calls, 0);
-    assert.equal(res.stage, "flag-150");
-    assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+    assert.equal(calls, 1);
+    assert.equal(res.stage, "compact");
+    assert.deepEqual(h.messages, []);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();

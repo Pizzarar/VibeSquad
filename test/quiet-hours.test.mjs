@@ -306,7 +306,7 @@ test("handoff successor (handoff_lead) and Buddy restart (restart_buddy) are not
     const handoffCtx = mk(laneLead);
     const handoffs = [];
     handoffCtx.performHandoff = async (body) => { handoffs.push(body); return { ok: true, successorId: "rn-lead-2", title: "★ Feat", oldLeadId: "rn-lead" }; };
-    const r = await callTool(handoffCtx, "handoff_lead", {});
+    const r = await callTool(handoffCtx, "handoff_lead", { reason: "wedged" });
     assert.equal(r.id, "rn-lead-2");
     assert.equal(handoffs.length, 1);
     const restartCtx = mk(laneLead);
