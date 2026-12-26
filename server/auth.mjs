@@ -3064,20 +3064,22 @@ function recordPairFailure(ip, now = Date.now()) {
 
 /**
  * A fresh one-shot code. `mintedBy` = the paired device that asked for it (E4b: its redeem lands in pending-approval).
- * X1 E4b L2 / plan guard 2: one active unredeemed code per minter. Minting again *replaces* the minter's previous live
+ * X1 E4b L2 / plan guard 2: one active unredeemed code per minter slot. Minting again *replaces* the slot's previous live
  * code (the sheet's "New code" button; the old QR is dead at once), so a device can't stack codes for a LAN guesser.
- * The PC / CLI (mintedBy null) is one minter too: `vs pair` and the desktop dialog share a single live code.
+ * The desktop dialog ("local:ui") and `vs pair` ("local:cli") each have their own local slot (idea-3785) so running
+ * `vs pair` does not invalidate an open desktop dialog's code.
  * E6a: `scope` ({ role, allowedTeams }, normalizePairScope; throws a 400 Error when invalid) rides on the code and lands on
  * the device record (or pending ticket) it redeems into. Default: owner.
  */
-export function createPairCode(ttlMs = CODE_TTL_MS, mintedBy = null, scope = { role: "owner", allowedTeams: null }) {
+export function createPairCode(ttlMs = CODE_TTL_MS, mintedBy = null, scope = { role: "owner", allowedTeams: null }, slot = null) {
   const { role, allowedTeams } = normalizePairScope(scope ?? {});
   sweepCodes();
   const minter = typeof mintedBy === "string" ? mintedBy : null;
-  for (const [c, v] of codes) if (v.mintedBy === minter) codes.delete(c);
+  const codeSlot = typeof slot === "string" && slot ? slot : minter ?? "local:ui";
+  for (const [c, v] of codes) if (v.slot === codeSlot) codes.delete(c);
   let code = String(randomInt(100_000, 1_000_000));
   while (codes.has(code)) code = String(randomInt(100_000, 1_000_000));
-  codes.set(code, { expiresAt: Date.now() + ttlMs, mintedBy: minter, role, allowedTeams });
+  codes.set(code, { expiresAt: Date.now() + ttlMs, mintedBy: minter, slot: codeSlot, role, allowedTeams });
   for (const fn of pairCodeMintedListeners) {
     try {
       fn();
@@ -3129,7 +3131,8 @@ export function burnAllPairCodes() {
 /** Tests: live (unredeemed, unexpired) codes for a minter (null = PC / CLI). */
 export function liveCodeCountForTest(mintedBy = null) {
   sweepCodes();
-  return [...codes.values()].filter((v) => v.mintedBy === mintedBy).length;
+  const targetSlot = mintedBy === null ? "local:ui" : mintedBy;
+  return [...codes.values()].filter((v) => v.slot === targetSlot).length;
 }
 
 function pairRateLimited(ip) {
@@ -3394,14 +3397,14 @@ export async function handlePairStart(req, res, readBody) {
       ...(caChanged && ownerAction === "restart-listener" ? { lanCertCaMismatch: true } : {}),
     });
   };
+  const pairSlot = minter?.id ?? (req.headers?.["x-vs-pair-source"] === "cli" ? "local:cli" : "local:ui");
   // E5 §7 item 8: only refuse 503 when neither direct pairing nor a running relay can carry the code.
   // Probe before createPairCode so a 503 never mints a live code or fires pairCodeMintedListeners.
   if (!directMeshnetIp && !lanUsableIp && !relayPairingFor("000000")) {
-    const minterId = minter?.id ?? null;
-    for (const [c, v] of codes) if (v.mintedBy === minterId) codes.delete(c);
+    for (const [c, v] of codes) if (v.slot === pairSlot) codes.delete(c);
     return noDirectPair503();
   }
-  const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope);
+  const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope, pairSlot);
   const expiresAt = codes.get(code).expiresAt;
   // E5 §7 item 8: the same one-time code also redeems inside the E2EE relay channel, so the dialog can show a relay
   // link/QR whenever the relay is running (the fragment carries the code; the server never sees it in a URL).

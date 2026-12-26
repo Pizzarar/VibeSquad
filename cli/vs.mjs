@@ -3194,10 +3194,12 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   const code = String(p.code ?? "");
   lines.push(`Pairing code:   ${code.slice(0, 3)} ${code.slice(3)}   (expires ${p.expiresAt ? new Date(p.expiresAt).toLocaleTimeString() : "in 5 min"})`);
   if (p.role === "bug-tester") lines.push(`Role:           bug-tester [${(p.allowedTeams ?? []).join(", ")}]  (Log Bug + Bug Desk chat only)`);
-  lines.push(`Pairing link:   ${p.pairUrl}`);
+  if (p.pairUrl) lines.push(`Pairing link:   ${p.pairUrl}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
   if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
+  if (p.relay?.link) lines.push(`Relay link:     ${p.relay.link}`);
+  if (p.relay?.browserLink) lines.push(`Browser link:   ${p.relay.browserLink}`);
   lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
   if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
   if (p.caHttpUrl) lines.push(`CA download:    ${p.caHttpUrl}`);
@@ -3209,21 +3211,25 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   return lines.join("\n") + "\n" + (qr ? "\n" + qr : "");
 }
 
-/** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet address. */
+/** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet/relay address. */
 export async function requestPairStart({ port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
   // X1 E4a L3: whatever listens on the port must prove it holds this install's token before the token leaves this process.
   const scoped = role === "bug-tester" || role === "owner";
+  const headers = { "x-vs-pair-source": "cli", ...(scoped ? { "content-type": "application/json" } : {}) };
   const res = await fetchWithLocalToken("/__vibesquad/pair/start", {
     method: "POST",
     port,
     file,
     fetchImpl,
     timeoutMs: 15_000,
-    ...(scoped ? { headers: { "content-type": "application/json" }, body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : { role }) } : {}),
+    headers,
+    ...(scoped ? { body: JSON.stringify(role === "bug-tester" ? { role, allowedTeams } : { role }) } : {}),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`pairing refused (${res.status}): ${body?.error ?? "is the server running this version?"}`);
-  if (typeof body?.code !== "string" || typeof body?.pairUrl !== "string") throw new Error("unexpected pair/start response");
+  if (typeof body?.code !== "string" || (typeof body?.pairUrl !== "string" && typeof body?.relay?.link !== "string")) {
+    throw new Error("unexpected pair/start response");
+  }
   return body;
 }
 
@@ -3245,13 +3251,18 @@ async function commandPair(flags) {
   const port = Number(process.env.VIBESQUAD_PORT || 4180);
   const p = await requestPairStart({ port, ...scope });
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
-  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, ...plain } = p;
+  const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
+  const plain = {
+    ...rest,
+    ...(relay ? { relay: (({ qrSvg: _rSvg, ...r }) => r)(relay) } : relay === null ? { relay: null } : {}),
+  };
   if (flags.json) {
     process.stdout.write(JSON.stringify(plain, null, 2) + "\n");
     return 0;
   }
   const { qrTerminal } = await import("../server/qr.mjs");
-  const qr = await qrTerminal(p.pairUrl).catch(() => "");
+  const qrTarget = p.pairUrl || p.relay?.link || "";
+  const qr = qrTarget ? await qrTerminal(qrTarget).catch(() => "") : "";
   process.stdout.write(formatPairOutput(plain, qr, { port }));
   return 0;
 }

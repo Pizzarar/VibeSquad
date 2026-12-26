@@ -244,6 +244,66 @@ describe("vs pair (headless)", () => {
     assert.match(text, /QR\n$/);
     assert.ok(!text.includes("<svg"));
   });
+
+  test("idea-3785: requestPairStart and formatPairOutput accept relay-only response (pairUrl null)", async () => {
+    const { createHmac } = await import("node:crypto");
+    const token = auth.getLocalToken();
+    const tokenFile = join(home, "local-token");
+    const relayLink = "vibesquad://pair-relay#v=1&r=wss%3A%2F%2Frelay.example%2Fws&c=654321";
+    const fetchImpl = async (url, init) => {
+      if (String(url).includes("/__vibesquad/local-proof")) {
+        const nonce = new URL(String(url)).searchParams.get("c") || "";
+        const proof = createHmac("sha256", token).update(`vs-local-proof\0${nonce}\0${4180}`).digest("hex");
+        return new Response(JSON.stringify({ proof }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      assert.equal(init?.headers?.["x-vs-pair-source"], "cli");
+      return new Response(JSON.stringify({ code: "654321", pairUrl: null, relay: { link: relayLink, browserLink: "https://relay.example/#c=654321" }, expiresAt: Date.now() + 60_000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const p = await cli.requestPairStart({ port: 4180, file: tokenFile, fetchImpl });
+    assert.equal(p.code, "654321");
+    assert.equal(p.pairUrl, null);
+    const out = cli.formatPairOutput(p, "QR\n");
+    assert.doesNotMatch(out, /Pairing link:\s+null/);
+    assert.match(out, /Relay link:\s+vibesquad:\/\/pair-relay/);
+    assert.match(out, /Browser link:\s+https:\/\/relay\.example/);
+  });
+
+  test("idea-3785: vs pair (cli slot) does not invalidate the desktop dialog's open pair code", async () => {
+    process.env.VIBESQUAD_MESHNET_IP = "100.64.0.7";
+    const { LOCAL_TOKEN_HEADER } = await import("../server/local-token.mjs");
+    const token = auth.getLocalToken();
+    const callStart = async (extraHeaders = {}) => {
+      let status = 0;
+      let body = "";
+      const req = { method: "POST", socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: 4180 }, headers: { host: "127.0.0.1:4180", [LOCAL_TOKEN_HEADER]: token, ...extraHeaders } };
+      const res = {
+        setHeader() {},
+        end(s) { body = String(s || ""); },
+        get statusCode() { return status; },
+        set statusCode(v) { status = v; },
+      };
+      await auth.handlePairStart(req, res, async () => ({}));
+      return { status, body: JSON.parse(body) };
+    };
+    try {
+      const uiMint = await callStart();
+      assert.equal(uiMint.status, 200);
+      const cliMint = await callStart({ "x-vs-pair-source": "cli" });
+      assert.equal(cliMint.status, 200);
+      assert.notEqual(uiMint.body.code, cliMint.body.code);
+
+      // Both codes must remain redeemable!
+      const rUi = await auth.redeemPairCode({ rawCode: uiMint.body.code, name: "Desktop Phone", ip: "100.64.0.91" });
+      assert.equal(rUi.state, "paired");
+      const rCli = await auth.redeemPairCode({ rawCode: cliMint.body.code, name: "CLI Phone", ip: "100.64.0.92" });
+      assert.equal(rCli.state, "paired");
+    } finally {
+      delete process.env.VIBESQUAD_MESHNET_IP;
+    }
+  });
 });
 
 describe("X1 R1 H1: an external revoke cuts a device's live SSE stream, not only its next request", () => {
