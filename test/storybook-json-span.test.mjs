@@ -585,19 +585,34 @@ test("scanCodeReferences finishes complete on 700 files + 3 MB script, names 2 f
     bigChunks.push('const BIG = "target_tok"\n');
     fs.writeFileSync(path.join(proj, "scripts", "huge_script.gd"), bigChunks.join(""), "utf8");
 
-    let ticks = 0;
-    const timer = setInterval(() => { ticks++; }, 5);
     let scan;
-    try {
-      scan = await scanCodeReferences(proj, "target_tok", { yieldSliceMs: 5 });
-    } finally {
-      clearInterval(timer);
-    }
+    scan = await scanCodeReferences(proj, "target_tok", { yieldSliceMs: 5 });
     assert.equal(scan.incomplete, false, "700 files + 3 MB script must finish complete");
     assert.equal(scan.hits, 5, "must find 4 small hits + 1 hit at end of 3 MB script, ignoring escape_dir");
     assert.equal(scan.fileCount, 5);
     assert.deepEqual(scan.files.slice(0, 2), ["scripts/huge_script.gd", "scripts/s_010.gd"]);
-    assert.ok(ticks >= 0, "event loop stayed alive during scan");
+
+    // Real event-loop yield test: deterministically advance the scan clock past yieldSliceMs
+    // and verify queued setImmediate callbacks actually interleave before the scan resolves.
+    let immTicks = 0;
+    let scanning = true;
+    const pump = () => {
+      if (!scanning) return;
+      immTicks++;
+      setImmediate(pump);
+    };
+    setImmediate(pump);
+    let fakeMs = 0;
+    const fakeNow = () => { fakeMs += 6; return fakeMs; };
+    let yieldScan;
+    try {
+      yieldScan = await scanCodeReferences(proj, "target_tok", { yieldSliceMs: 15, maxMs: 100_000, now: fakeNow });
+    } finally {
+      scanning = false;
+    }
+    assert.equal(yieldScan.incomplete, false, "yielding scan must still finish complete");
+    assert.equal(yieldScan.hits, 5);
+    assert.ok(immTicks >= 10, `expected event loop to run setImmediate callbacks during scan, got ${immTicks}`);
 
     // codeRefWarning via authorFor names up to 2 plain file names and "and N more".
     const fake = makeFakeRepo("scan-warn");
@@ -653,6 +668,102 @@ test("scanCodeReferences finishes complete on 700 files + 3 MB script, names 2 f
     assert.match(authorSrc, /Nothing to change\./);
     assert.match(marksSrc, /Nothing to change\. Your saved marks are kept\./);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scanCodeReferences marks incomplete and skips reading if folder/file is swapped mid-search", async () => {
+  const root = tmpRoot("vs-scan-swap-");
+  const proj = path.join(root, "proj");
+  const outside = path.join(root, "outside");
+  const origOpenSync = fs.openSync;
+  try {
+    fs.mkdirSync(path.join(proj, "scripts"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(proj, "scripts", "a.gd"), "// clean\n", "utf8");
+    fs.writeFileSync(path.join(outside, "a.gd"), 'const LEAK = "swap_tok"\n', "utf8");
+    fs.writeFileSync(path.join(proj, "scripts", "b.gd"), 'const OK = "swap_tok"\n', "utf8");
+
+    // 1. Parent dir swapped to a symlink pointing outside between lstat and openSync.
+    let swapped = false;
+    const scriptsDir = path.join(proj, "scripts");
+    const scriptsBackup = path.join(root, "scripts_backup");
+    fs.openSync = function patchedOpen(target, flags, mode) {
+      if (!swapped && String(target) === path.join(scriptsDir, "a.gd")) {
+        swapped = true;
+        fs.renameSync(scriptsDir, scriptsBackup);
+        fs.symlinkSync(outside, scriptsDir);
+      }
+      return origOpenSync.call(fs, target, flags, mode);
+    };
+    const swapRes = await scanCodeReferences(proj, "swap_tok");
+    fs.openSync = origOpenSync;
+    assert.equal(swapped, true, "swap hook fired");
+    assert.equal(swapRes.incomplete, true, "parent-dir swap must mark scan incomplete");
+    assert.equal(swapRes.hits, 0, "must never count hits from outside swapped folder");
+    assert.deepEqual(swapRes.files, []);
+    fs.rmSync(scriptsDir);
+    fs.renameSync(scriptsBackup, scriptsDir);
+
+    // 2. Swap-and-swap-back between lstat and post-open check (even when realpath matches abs again).
+    let bounceSwapped = false;
+    fs.openSync = function patchedOpenBounce(target, flags, mode) {
+      if (!bounceSwapped && String(target) === path.join(scriptsDir, "a.gd")) {
+        bounceSwapped = true;
+        fs.renameSync(scriptsDir, scriptsBackup);
+        fs.symlinkSync(outside, scriptsDir);
+        const fd = origOpenSync.call(fs, target, flags, mode);
+        fs.rmSync(scriptsDir);
+        fs.renameSync(scriptsBackup, scriptsDir);
+        return fd;
+      }
+      return origOpenSync.call(fs, target, flags, mode);
+    };
+    const bounceRes = await scanCodeReferences(proj, "swap_tok");
+    fs.openSync = origOpenSync;
+    assert.equal(bounceSwapped, true, "bounce swap hook fired");
+    assert.equal(bounceRes.incomplete, true, "swap-and-swap-back must mark scan incomplete");
+    assert.equal(bounceRes.hits, 0, "must never read fd opened from outside before swap-back");
+
+    // 3. Review copy root folder itself replaced mid-search (different dev/ino at same path).
+    let rootSwapped = false;
+    const projBackup = path.join(root, "proj_backup");
+    fs.openSync = function patchedOpenRoot(target, flags, mode) {
+      if (!rootSwapped && String(target) === path.join(scriptsDir, "a.gd")) {
+        rootSwapped = true;
+        fs.renameSync(proj, projBackup);
+        fs.mkdirSync(path.join(proj, "scripts"), { recursive: true });
+        fs.writeFileSync(path.join(proj, "scripts", "a.gd"), 'const LEAK = "swap_tok"\n', "utf8");
+      }
+      return origOpenSync.call(fs, target, flags, mode);
+    };
+    const rootRes = await scanCodeReferences(proj, "swap_tok");
+    fs.openSync = origOpenSync;
+    assert.equal(rootSwapped, true, "root swap hook fired");
+    assert.equal(rootRes.incomplete, true, "replaced root folder must mark scan incomplete");
+    assert.equal(rootRes.hits, 0, "must bail out without counting hits after root swap");
+    fs.rmSync(proj, { recursive: true, force: true });
+    fs.renameSync(projBackup, proj);
+
+    // 4. Single file atomically replaced (different inode) between lstat and openSync.
+    let fileReplaced = false;
+    const targetFile = path.join(scriptsDir, "a.gd");
+    const replacement = path.join(scriptsDir, "a.tmp");
+    fs.openSync = function patchedOpenFile(target, flags, mode) {
+      if (!fileReplaced && String(target) === targetFile) {
+        fileReplaced = true;
+        fs.writeFileSync(replacement, 'const REPLACED = "swap_tok"\n', "utf8");
+        fs.renameSync(replacement, targetFile);
+      }
+      return origOpenSync.call(fs, target, flags, mode);
+    };
+    const replaceRes = await scanCodeReferences(proj, "swap_tok");
+    fs.openSync = origOpenSync;
+    assert.equal(fileReplaced, true, "file replacement hook fired");
+    assert.equal(replaceRes.incomplete, true, "file inode mismatch must mark scan incomplete");
+    assert.deepEqual(replaceRes.files, ["scripts/b.gd"], "skipped replaced file while remaining safe file was still scanned");
+  } finally {
+    fs.openSync = origOpenSync;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

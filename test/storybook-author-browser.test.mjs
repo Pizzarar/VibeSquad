@@ -957,6 +957,15 @@ test("regressions A & F: add in one arc then move in another shows one banner; P
     await modal.waitFor();
     await modal.getByTestId("sb-apply-summary").waitFor();
     assert.match(await modal.getByTestId("sb-apply-summary").innerText(), /1 edit in 1 game file/);
+    const changeRow = modal.getByTestId("sb-apply-change").first();
+    assert.equal((await changeRow.locator(".sb-apply-name").innerText()).trim(), "Broker quest");
+    assert.equal((await changeRow.locator(".sb-apply-step").innerText()).trim(), "Pier Watch");
+    assert.equal((await changeRow.locator(".sb-apply-field").innerText()).trim(), "Story line");
+    const locEl = changeRow.locator(".sb-apply-loc");
+    const locText = await locEl.innerText();
+    assert.doesNotMatch(locText, /data\/questlines\.json|broker_2/, "raw path/id stay in tooltip only");
+    assert.match((await locEl.getAttribute("title")) || "", /data\/questlines\.json/);
+    assert.match((await locEl.getAttribute("title")) || "", /broker_2/);
     assert.match(await modal.getByTestId("sb-apply-changes").innerText(), new RegExp(newStory));
 
     // Cancel must close the modal and leave game files untouched.
