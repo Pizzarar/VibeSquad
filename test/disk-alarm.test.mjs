@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, biggestDirectDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const isAlarm = (l) => l.type === "metric" && /^(Disk low on|scratch-budget exceeded)/.test(l.text);
@@ -524,4 +524,66 @@ test("idea-3134: a throwing autosweep never breaks the alarm", async () => {
   });
   const r = await alarm.tick();
   assert.equal(r[0].raised, true);
+});
+
+test("idea-2467: /tmp alarm on its own volume skips managedRoots on another device and reports /tmp's own biggest dirs", async () => {
+  const logs = [];
+  let wtWalks = 0;
+  let targetWalks = [];
+  const volOf = async (p) => (p === "/tmp" ? "dev:tmp" : "dev:root");
+  const alarm = createDiskAlarm({
+    platform: "linux",
+    targets: ["/home/u", "/tmp"],
+    volumeKey: volOf,
+    stat: async (p) => (p === "/tmp"
+      ? { total: 30 * G, free: 29 * G, inodes: 1000, inodesFree: 50 } // 5% inodes -> alarm!
+      : { total: 1000 * G, free: 800 * G, inodes: 1000, inodesFree: 900 }), // healthy
+    top: async () => { wtWalks++; return [{ name: "wrong-disk-wt", bytes: 400 * G, partial: false }]; },
+    topRoot: "/home/u/.vibesquad/worktrees",
+    scanScratch: async () => [{ project: "P", name: "wrong-disk-scratch", unit: true, bytes: 100 * G, partial: false }],
+    scratchRoot: "/home/u/.vibesquad/scratch",
+    targetTop: async (p) => { targetWalks.push(p); return [{ name: "tmp-culprit", bytes: 2 * G, partial: false }]; },
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  await alarm.tick();
+  assert.equal(wtWalks, 0, "must not walk worktrees on another volume when /tmp alarms");
+  assert.deepEqual(targetWalks, ["/tmp"]);
+  const diskAlarm = logs.find((l) => l.type === "metric" && /^Disk low on dev:tmp:/.test(l.text));
+  assert.ok(diskAlarm, JSON.stringify(logs));
+  assert.match(diskAlarm.text, /Biggest: tmp-culprit 2\.0G$/);
+  assert.doesNotMatch(diskAlarm.text, /wrong-disk/);
+});
+
+test("idea-2467: biggestDirectDirs ranks immediate subdirs on the same device and skips symlinks / other mounts", async () => {
+  const base = await mkdtemp(join(tmpdir(), "vs-direct-"));
+  try {
+    await mkdir(join(base, "big"), { recursive: true });
+    await mkdir(join(base, "small"), { recursive: true });
+    await writeFile(join(base, "big", "a.bin"), Buffer.alloc(128 * 1024, 1));
+    await writeFile(join(base, "small", "b.bin"), Buffer.alloc(16 * 1024, 1));
+    await symlink(join(base, "big"), join(base, "link-to-big"), "junction");
+    const top = await biggestDirectDirs(base);
+    assert.deepEqual(top.map((d) => d.name), ["big", "small"]);
+    assert.ok(top[0].bytes > top[1].bytes);
+
+    // Cross-device mount point skipped when sameDev is true.
+    const fakeFs = {
+      lstat: async (p) => {
+        if (p === "/tmp") return { dev: 35, size: 0, nlink: 1 };
+        if (p === "/tmp/mnt") return { dev: 99, size: 0, nlink: 1 };
+        return { dev: 35, size: 4096, blocks: 8, nlink: 1 };
+      },
+      readdir: async (p) => {
+        if (p === "/tmp") return [
+          { name: "own", isDirectory: () => true, isFile: () => false },
+          { name: "mnt", isDirectory: () => true, isFile: () => false },
+        ];
+        return [{ name: "f", isDirectory: () => false, isFile: () => true }];
+      },
+    };
+    const devFiltered = await biggestDirectDirs("/tmp", { fs: fakeFs });
+    assert.deepEqual(devFiltered.map((d) => d.name), ["own"]);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });

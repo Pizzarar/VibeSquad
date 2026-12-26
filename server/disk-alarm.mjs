@@ -116,11 +116,15 @@ const subDirs = async (p, fs, strict) => {
 };
 
 /** Walks one candidate until done or `deadline`; keeps its stack, so a later call resumes. Symlinks are never followed. */
-async function walk(c, deadline, clock, fs) {
+async function walk(c, deadline, clock, fs, expectedDev = null) {
   while (c.stack.length && clock() < deadline) {
     const { path, dir } = c.stack.pop();
     try {
       if (dir) {
+        if (expectedDev !== null) {
+          const ds = await fs.lstat(path);
+          if (ds.dev !== undefined && ds.dev !== expectedDev) continue;
+        }
         const entries = await fs.readdir(path, { withFileTypes: true });
         // Files are pushed last so they are counted before the walk goes deeper: a cut-off walk still has bytes.
         for (const e of entries.sort((x, y) => y.isDirectory() - x.isDirectory())) {
@@ -129,6 +133,7 @@ async function walk(c, deadline, clock, fs) {
         continue;
       }
       const s = await fs.lstat(path);
+      if (expectedDev !== null && s.dev !== undefined && s.dev !== expectedDev) continue;
       if (s.nlink > 1) {
         const id = `${s.dev}:${s.ino}`;
         if (c.seen.has(id)) continue;
@@ -139,6 +144,55 @@ async function walk(c, deadline, clock, fs) {
       if (e?.code !== "ENOENT") c.unreadable = true;
     }
   }
+}
+
+/**
+ * idea-2467: biggest immediate subdirectories of a single root (e.g. `/tmp`), staying on the same device and never
+ * following symlinks. Same sampled time-cap strategy as `biggestDirs`.
+ */
+export async function biggestDirectDirs(root, { limit = TOP_DIRS, capMs = TOP_CAP_MS, clock = Date.now, fs = { readdir, lstat }, sameDev = true } = {}) {
+  const t0 = clock();
+  let expectedDev = null;
+  if (sameDev) {
+    try {
+      const st = await fs.lstat(root);
+      if (st?.dev !== undefined) expectedDev = st.dev;
+    } catch {
+      return [];
+    }
+  }
+  const cands = [];
+  for (const sub of await subDirs(root, fs, false)) {
+    if (expectedDev !== null) {
+      try {
+        const st = await fs.lstat(sub.path);
+        if (st?.dev !== undefined && st.dev !== expectedDev) continue;
+      } catch {
+        continue;
+      }
+    }
+    cands.push({ name: sub.name, stack: [{ path: sub.path, dir: true }], bytes: 0, seen: new Set() });
+  }
+  const half = t0 + capMs / 2;
+  for (let i = 0; i < cands.length && clock() < half; i++) {
+    await walk(cands[i], clock() + (half - clock()) / (cands.length - i), clock, fs, expectedDev);
+  }
+  for (const c of [...cands].sort((a, b) => b.bytes - a.bytes)) {
+    if (clock() >= t0 + capMs) break;
+    await walk(c, t0 + capMs, clock, fs, expectedDev);
+  }
+  return cands
+    .filter((c) => c.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, limit)
+    .map((c) => ({ name: c.name, bytes: c.bytes, partial: c.stack.length > 0 || Boolean(c.unreadable) }));
+}
+
+function isTempTarget(p, env = process.env) {
+  const abs = resolve(String(p));
+  if (abs === "/tmp") return true;
+  if (env?.TMPDIR && abs === resolve(String(env.TMPDIR))) return true;
+  return false;
 }
 
 /**
@@ -294,6 +348,9 @@ export function createDiskAlarm({
   // keep counting after stop() (test/disk-alarm.test.mjs:116 flaked on exactly that race).
   shouldRun = () => true,
   top = null, // () => Promise<{name, bytes, partial}[]>, the biggest managed dirs on this host
+  topRoot = null, // root path for `top`; when set, `top` is only walked for alarms on this volume (idea-2467)
+  scratchRoot = null, // root path for `scanScratch`; when set, scratch is only attributed to alarms on this volume
+  targetTop = null, // (targetPath) => Promise<{name, bytes, partial}[]>, fallback walk on the alarming volume itself
   remote = null, // ({ host, want }) => Promise<parseRemoteDiskProbe result | null>; `want` asks for the dir sizes
   remoteHosts = () => [], // () => host names to probe (diskAlarmHosts); empty = no remote probe at all
   // idea-3134: alarms no longer file needs-you cards; they log a metric and ask the existing worktree/scratch autosweep
@@ -410,15 +467,37 @@ export function createDiskAlarm({
   async function tick() {
     const results = [];
     const seen = new Set();
-    let walked; // one walk per tick: every volume that crosses shares the same managed roots
+    let worktreesWalked;
     let scratchScan;
+    let topDrivePromise;
+    let scratchDrivePromise;
+    const driveOfRoot = (r) => (platform === "win32" ? Promise.resolve(driveOf(r)) : Promise.resolve(volumeKey(r)));
+    const resolveTopDrive = () => (topDrivePromise ??= driveOfRoot(topRoot));
+    const resolveScratchDrive = () => (scratchDrivePromise ??= driveOfRoot(scratchRoot));
+    const worktreesOnce = () => (worktreesWalked ??= Promise.resolve().then(top));
     const scratchOnce = () => (scratchScan ??= Promise.resolve().then(scanScratch));
-    const topOnce = top && (() => (walked ??= (async () => {
-      const worktrees = await top();
-      if (!scanScratch || !shouldRun()) return worktrees;
-      const scratch = await scratchOnce().catch(() => []);
-      return [...worktrees, ...scratch.filter((d) => d.bytes > 0)].sort((a, b) => b.bytes - a.bytes).slice(0, TOP_DIRS);
-    })()));
+    const topForTarget = (drive, targetPath) => ((top || scanScratch || targetTop) ? async () => {
+      const dirs = [];
+      let matchedManaged = false;
+      if (top && (!topRoot || (await resolveTopDrive()) === drive)) {
+        matchedManaged = true;
+        const worktrees = await worktreesOnce();
+        if (!shouldRun()) return [];
+        if (Array.isArray(worktrees)) dirs.push(...worktrees);
+      }
+      if (scanScratch && (!scratchRoot || (await resolveScratchDrive()) === drive)) {
+        matchedManaged = true;
+        const scratch = await scratchOnce().catch(() => []);
+        if (!shouldRun()) return [];
+        if (Array.isArray(scratch)) dirs.push(...scratch.filter((d) => d.bytes > 0));
+      }
+      if (!matchedManaged && targetTop) {
+        const own = await targetTop(targetPath);
+        if (!shouldRun()) return [];
+        if (Array.isArray(own)) dirs.push(...own.filter((d) => d.bytes > 0));
+      }
+      return dirs.sort((a, b) => b.bytes - a.bytes).slice(0, TOP_DIRS);
+    } : null);
     for (const p of targets ?? defaultTargets(rootDir, { platform })) {
       if (!shouldRun()) return results;
       const drive = platform === "win32" ? driveOf(p) : await volumeKey(p);
@@ -434,7 +513,7 @@ export function createDiskAlarm({
       }
       if (!shouldRun()) return results;
       if (!(s.total > 0)) continue;
-      const r = await judge(drive, drive, s, topOnce);
+      const r = await judge(drive, drive, s, topForTarget(drive, p));
       if (!r) return results;
       results.push(r);
     }
@@ -482,7 +561,10 @@ export function startDiskAlarm({ tickMs = DISK_ALARM_TICK_MS, env = process.env,
   const [worktrees, scratchRoot] = managedRoots(env);
   const live = underTestRunner() ? {} : {
     top: () => biggestDirs([worktrees], { capMs: TOP_CAP_MS / 2 }),
+    topRoot: worktrees,
     scanScratch: () => biggestDirs([scratchRoot], { scratch: true, limit: Infinity, capMs: TOP_CAP_MS / 2 }),
+    scratchRoot,
+    targetTop: (p) => (isTempTarget(p, env) ? biggestDirectDirs(p, { capMs: TOP_CAP_MS / 2 }) : []),
     ...remoteProbeWiring({ env }),
   };
   const alarm = createDiskAlarm({ env, ...live, ...rest, shouldRun: () => !stopped });
