@@ -414,6 +414,195 @@ test("H2: retry-finalizer refuses when owner saved a later outcome and re-checks
   }
 });
 
+test("H1: to-inbox resolves hub lane for team id != lane id, team id == lane id, and Squad with no hub lane", async () => {
+  const baseHome = makeHome();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = baseHome;
+  try {
+    writeFileSync(join(baseHome, "teams.json"), JSON.stringify({
+      teams: [
+        { id: "team-alpha", name: "Alpha", lanes: [{ id: "alpha", hub: true }, { id: "alpha-ui" }] },
+        { id: "team-beta", name: "Beta", lanes: [{ id: "team-beta" }, { id: "beta-ui" }] },
+        { id: "team-nohub", name: "No Hub", lanes: [{ id: "feature-x" }, { id: "feature-y" }] },
+        { id: "team-removed-hub", name: "Removed Hub", lanes: [{ id: "old-hub", hub: true, state: "removed" }, { id: "feature-z" }] },
+      ],
+    }));
+
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const slate = "## Decisions\n- Keep the main flow simple";
+
+    // Case 1: team id ("team-alpha") differs from explicit hub lane id ("alpha").
+    const alphaRoom = await service.create({ squad: "team-alpha", title: "Alpha Room", lineup: seats, slate });
+    const alphaRes = await callApi(service, "POST", `rooms/${alphaRoom.id}/to-inbox`);
+    assert.equal(alphaRes.status, 200);
+    assert.equal(alphaRes.data.cards[0].teamId, "team-alpha");
+    assert.equal(alphaRes.data.cards[0].laneId, "alpha");
+
+    // Case 2: team id ("team-beta") matches implicit hub lane id ("team-beta").
+    const betaRoom = await service.create({ squad: "team-beta", title: "Beta Room", lineup: seats, slate });
+    const betaRes = await callApi(service, "POST", `rooms/${betaRoom.id}/to-inbox`);
+    assert.equal(betaRes.status, 200);
+    assert.equal(betaRes.data.cards[0].teamId, "team-beta");
+    assert.equal(betaRes.data.cards[0].laneId, "team-beta");
+
+    // Case 3: Squad with no hub lane stays inside its own Squad under _unassigned (never leaks to another Squad).
+    const noHubRoom = await service.create({ squad: "team-nohub", title: "No Hub Room", lineup: seats, slate: "## Decisions\n- Discuss alpha feature-y work" });
+    const noHubRes = await callApi(service, "POST", `rooms/${noHubRoom.id}/to-inbox`);
+    assert.equal(noHubRes.status, 200);
+    assert.equal(noHubRes.data.cards[0].teamId, "team-nohub");
+    assert.equal(noHubRes.data.cards[0].laneId, "_unassigned");
+
+    // Case 4: Squad whose hub lane was removed also stays inside its own Squad under _unassigned.
+    const removedHubRoom = await service.create({ squad: "team-removed-hub", title: "Removed Hub Room", lineup: seats, slate });
+    const removedHubRes = await callApi(service, "POST", `rooms/${removedHubRoom.id}/to-inbox`);
+    assert.equal(removedHubRes.status, 200);
+    assert.equal(removedHubRes.data.cards[0].teamId, "team-removed-hub");
+    assert.equal(removedHubRes.data.cards[0].laneId, "_unassigned");
+
+    const stored = readInboxCards(baseHome);
+    assert.equal(stored.length, 4);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("M1: to-inbox ignores caller-supplied requestId and always uses slateToInboxRequestId", async () => {
+  const baseHome = makeHome();
+  try {
+    const slate = "## Decisions\n- One card set per room Slate\n- Ignore caller request IDs";
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const room = await service.create({ squad: "vibesquad", title: "Idempotency Key", lineup: seats, slate });
+    const expectedId = slateToInboxRequestId(room.id, slate);
+
+    const first = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { requestId: "caller-id-one" });
+    assert.equal(first.status, 200);
+    assert.equal(first.data.replayed, false);
+    assert.equal(first.data.requestId, expectedId);
+    assert.equal(first.data.cards.length, 2);
+
+    const second = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { requestId: "caller-id-two" });
+    assert.equal(second.status, 200);
+    assert.equal(second.data.replayed, true);
+    assert.equal(second.data.requestId, expectedId);
+    assert.deepEqual(second.data.cards.map(c => c.id), first.data.cards.map(c => c.id));
+    assert.equal(readInboxCards(baseHome).length, 2);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("L2: canRetryFinalizer agrees with server on latest.slateParseOk", async () => {
+  const baseHome = makeHome();
+  try {
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async () => ({ ok: true, text: "Recovered.\n```slate\n- Fresh outcome\n```" }),
+    });
+    const room = await service.create({
+      squad: "vibesquad",
+      title: "Parse Flag Parity",
+      lineup: seats,
+      slate: "## Decisions\n- Valid slate",
+    });
+
+    // Seed a finished round where reply is ok, slate is non-empty, slateFlagged is false, but slateParseOk is false.
+    const storePath = join(baseHome, "conference-rooms.json");
+    const store = JSON.parse(readFileSync(storePath, "utf8"));
+    const target = store.rooms.find(r => r.id === room.id);
+    const roundId = "r-parse-false";
+    target.slateFlagged = false;
+    target.rounds.push({
+      roundId,
+      ts: new Date().toISOString(),
+      owner: "Check parity",
+      status: "done",
+      slateBefore: target.slate,
+      slateAfter: target.slate,
+      slateParseOk: false,
+      replies: seats.map((seat, seatIndex) => ({
+        seatIndex,
+        seat,
+        status: "ok",
+        text: "Done",
+        usage: { inputTokens: 1, outputTokens: 1, costUsd: null },
+      })),
+    });
+    writeFileSync(storePath, JSON.stringify(store));
+
+    const before = service.get(room.id);
+    assert.equal(canRetryFinalizer(before), true, "client must treat slateParseOk:false as retryable");
+
+    const retryRes = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(retryRes.status, 202, "server must agree slateParseOk:false is retryable");
+    for (let i = 0; i < 40 && service.get(room.id).rounds.at(-1).status === "running"; i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    const after = service.get(room.id);
+    assert.equal(after.rounds.at(-1).slateParseOk, true);
+    assert.equal(canRetryFinalizer(after), false, "client must treat slateParseOk:true as not retryable");
+    const refused = await callApi(service, "POST", `rooms/${room.id}/retry-finalizer`);
+    assert.equal(refused.status, 400, "server must agree slateParseOk:true is not retryable");
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("to-inbox creates items over 50 via once-only 'rest' batch and preserves full itemText", async () => {
+  const baseHome = makeHome();
+  try {
+    const longFirst = "Rework the whole onboarding flow with clear inline explanations so a brand new owner can complete every single step without guessing or leaving the page";
+    const lines = [
+      "## Decisions",
+      ...Array.from({ length: 60 }, (_, i) => (i === 0 ? `- ${longFirst}` : `- Item ${i + 1}: keep labels clear and reversible`)),
+    ];
+    const slate = lines.join("\n");
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const room = await service.create({ squad: "vibesquad", title: "Sixty Items", lineup: seats, slate });
+
+    const first = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { requestId: "ignored-1" });
+    assert.equal(first.status, 200);
+    assert.equal(first.data.batch, "first");
+    assert.equal(first.data.replayed, false);
+    assert.equal(first.data.total, 60);
+    assert.equal(first.data.omitted, 10);
+    assert.equal(first.data.remaining, 10);
+    assert.equal(first.data.cards.length, 50);
+    assert.equal(first.data.requestId, slateToInboxRequestId(room.id, slate));
+    assert.equal(first.data.cards[0].itemText, longFirst, "full itemText must not be truncated");
+    assert.equal(first.data.cards[0].title.endsWith("…"), true, "stored Inbox title stays clipped");
+
+    const rest = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest", requestId: "ignored-2" });
+    assert.equal(rest.status, 200);
+    assert.equal(rest.data.batch, "rest");
+    assert.equal(rest.data.replayed, false);
+    assert.equal(rest.data.remaining, 0);
+    assert.equal(rest.data.cards.length, 10);
+    assert.equal(rest.data.requestId, slateToInboxRequestId(room.id, slate, "rest"));
+    assert.match(rest.data.cards[0].itemText, /^Item 51:/);
+    assert.match(rest.data.cards[9].itemText, /^Item 60:/);
+
+    // Repeating both batches (even with different requestIds) creates zero duplicates.
+    const firstReplay = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { requestId: "ignored-3" });
+    const restReplay = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "rest", requestId: "ignored-4" });
+    assert.equal(firstReplay.data.replayed, true);
+    assert.equal(restReplay.data.replayed, true);
+    assert.equal(readInboxCards(baseHome).length, 60);
+
+    // Invalid batch and rest on <=50 items return 400.
+    const badBatch = await callApi(service, "POST", `rooms/${room.id}/to-inbox`, { batch: "middle" });
+    assert.equal(badBatch.status, 400);
+    const smallRoom = await service.create({ squad: "vibesquad", title: "Small", lineup: seats, slate: "- Only one" });
+    const noRest = await callApi(service, "POST", `rooms/${smallRoom.id}/to-inbox`, { batch: "rest" });
+    assert.equal(noRest.status, 400);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
 test("M1 & M2: retry-finalizer uses only the round's original doc set and replies before the finalizer", async () => {
   const baseHome = makeHome();
   try {

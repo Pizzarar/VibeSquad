@@ -1,7 +1,7 @@
 // @ts-expect-error The shared JS module has no declarations.
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
+import { cleanSlateItemText, clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
 import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
@@ -189,6 +189,11 @@ export function slateCardTitle(text: string, maxChars = 84): string {
   return formatSlateCardTitle(text, maxChars) as string;
 }
 
+/** Full Slate item text with markdown marks stripped and no truncation (for preview and result lists). */
+export function slateCardFullText(text: string): string {
+  return (cleanSlateItemText(text) as string) || "Conference item";
+}
+
 /** Clip text at a word boundary with "…" when cut (shared with server). */
 export function clipWords(text: string, maxChars: number): string {
   return clipAtWord(text, maxChars) as string;
@@ -207,7 +212,7 @@ export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "sla
     ? room.finalizer
     : room.lineup.length - 1;
   const reply = latest.replies.find(r => r.seatIndex === seatIndex);
-  return Boolean(room.slateFlagged || !room.slate.trim() || !reply || reply.status !== "ok");
+  return Boolean(room.slateFlagged || !room.slate.trim() || !reply || reply.status !== "ok" || !latest.slateParseOk);
 }
 
 /** Filter rooms by case-insensitive whitespace-separated terms across title and Slate text. */

@@ -35,6 +35,7 @@ export type Round = {
   replies: Reply[];
   images?: RoomImage[];
   slateAfter?: string;
+  slateParseOk?: boolean;
 };
 export type RoomDoc = {
   id: string;
@@ -187,6 +188,7 @@ async function uploadImage(id: string, file: File) {
 export type CreatedInboxCard = {
   id: string;
   title: string;
+  itemText?: string;
   text: string;
   teamId: string;
   laneId: string;
@@ -195,10 +197,13 @@ export type CreatedInboxCard = {
 };
 export type ToInboxResult = {
   roomId: string;
+  batch?: "first" | "rest";
   requestId: string;
   replayed: boolean;
   fallback: boolean;
+  total?: number;
   omitted?: number;
+  remaining?: number;
   cards: CreatedInboxCard[];
 };
 
@@ -219,8 +224,8 @@ export const conference = {
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
-  toInbox: (id: string, requestId?: string) =>
-    request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", requestId ? { requestId } : {}),
+  toInbox: (id: string, batch?: "first" | "rest") =>
+    request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", batch === "rest" ? { batch: "rest" } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };

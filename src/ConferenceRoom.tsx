@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardTitle, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardFullText, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -839,10 +839,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [inboxPreview, setInboxPreview] = useState(false);
   const [showPreviewList, setShowPreviewList] = useState(false);
   const [creatingCards, setCreatingCards] = useState(false);
-  const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean; omitted?: number } | null>(null);
+  const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean; omitted?: number; remaining: number } | null>(null);
   const [cardsError, setCardsError] = useState("");
   const toInboxBtnRef = useRef<HTMLButtonElement>(null);
   const toInboxConfirmRef = useRef<HTMLButtonElement>(null);
+  const openInboxBtnRef = useRef<HTMLButtonElement>(null);
   const toInboxPreviewRef = useRef<HTMLDivElement>(null);
   const [retryingFinalizer, setRetryingFinalizer] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -871,6 +872,12 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     window.addEventListener("focus", recheck);
     return () => window.removeEventListener("focus", recheck);
   }, []);
+
+  // Move focus to Open Inbox when the created-cards result panel appears.
+  useEffect(() => {
+    if (!createdCards || inboxPreview) return;
+    openInboxBtnRef.current?.focus();
+  }, [createdCards, inboxPreview]);
 
   // Escape closes the Make Inbox to-dos preview, moving focus back to the trigger; opening moves focus to Create and scrolls into view on phone.
   useEffect(() => {
@@ -1284,22 +1291,22 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     }
   }
 
-  async function confirmToInbox() {
+  async function confirmToInbox(batch: "first" | "rest" = "first") {
     if (!room || !canGraduate || creatingCards || lock.current) return;
     lock.current = true;
     setCreatingCards(true);
     setCardsError("");
     setActionNotice(null);
     try {
-      const result = await conference.toInbox(id);
+      const result = await conference.toInbox(id, batch);
       setInboxPreview(false);
       setShowPreviewList(false);
-      setCreatedCards({ cards: result.cards, replayed: result.replayed, fallback: result.fallback, omitted: result.omitted });
-      const count = result.cards.length;
-      setActionNotice({
-        text: result.replayed
-          ? `Already in Inbox (${count} ${count === 1 ? "to-do" : "to-dos"}).`
-          : `Created ${count} Inbox ${count === 1 ? "to-do" : "to-dos"}.`,
+      setCreatedCards({
+        cards: result.cards,
+        replayed: result.replayed,
+        fallback: result.fallback,
+        omitted: result.omitted,
+        remaining: result.remaining ?? 0,
       });
     } catch (err) {
       setCardsError(errorText(err));
@@ -1324,7 +1331,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               </button>
             </span>
             <span className="conf-cards-actions">
-              <button ref={toInboxConfirmRef} type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-to-inbox-confirm" disabled={creatingCards} onClick={() => void confirmToInbox()}>
+              <button ref={toInboxConfirmRef} type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-to-inbox-confirm" disabled={creatingCards} onClick={() => void confirmToInbox("first")}>
                 {creatingCards ? "Creating…" : `Create ${previewCount} ${previewCount === 1 ? "to-do" : "to-dos"}`}
               </button>
               <button type="button" className={skinOn ? "mock-t" : undefined} data-testid="conf-to-inbox-cancel" disabled={creatingCards} onClick={() => closeInboxPreview(true)}>
@@ -1343,7 +1350,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               {slateCardPreview.items.map((item, idx) => (
                 <li key={idx}>
                   {item.section && <span className="conf-cards-sec">{item.section}: </span>}
-                  <span>{slateCardTitle(item.text)}</span>
+                  <span>{slateCardFullText(item.text)}</span>
                 </li>
               ))}
             </ol>
@@ -1357,21 +1364,27 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <strong>
               {createdCards.replayed
                 ? `Already in Inbox (${createdCards.cards.length} ${createdCards.cards.length === 1 ? "to-do" : "to-dos"})`
-                : `Created ${createdCards.cards.length} Inbox ${createdCards.cards.length === 1 ? "to-do" : "to-dos"}`}
+                : `Created ${createdCards.cards.length} ${createdCards.cards.length === 1 ? "to-do" : "to-dos"}`}
             </strong>
             <span className="conf-cards-actions">
-              <button type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-open-inbox-btn" onClick={openInbox}>Open Inbox</button>
-              <button type="button" className={skinOn ? "mock-t" : undefined} onClick={() => setCreatedCards(null)}>Dismiss</button>
+              <button ref={openInboxBtnRef} type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-open-inbox-btn" onClick={openInbox}>Open Inbox</button>
+              {createdCards.remaining > 0 && (
+                <button type="button" className={skinOn ? "mock-b2" : undefined} data-testid="conf-to-inbox-create-rest" disabled={creatingCards} onClick={() => void confirmToInbox("rest")}>
+                  {creatingCards ? "Creating…" : `Create the other ${createdCards.remaining}`}
+                </button>
+              )}
+              <button type="button" className={skinOn ? "mock-t" : undefined} disabled={creatingCards} onClick={() => { setCreatedCards(null); setCardsError(""); }}>Dismiss</button>
             </span>
           </div>
           <p className="conf-cards-desc">
             Saved to this project’s Inbox — open Inbox to sort or send them.
-            {createdCards.omitted ? ` (${createdCards.omitted} more items beyond 50 were left out.)` : ""}
+            {createdCards.remaining > 0 ? ` ${createdCards.remaining} more ${createdCards.remaining === 1 ? "item is" : "items are"} ready to create.` : ""}
           </p>
+          {cardsError && <p className="conf-warning" role="alert">{cardsError}</p>}
           <ul className="conf-cards-list">
             {createdCards.cards.map(card => (
               <li key={card.id}>
-                <span>{card.title}</span>
+                <span>{slateCardFullText(card.itemText ?? card.title)}</span>
               </li>
             ))}
           </ul>
@@ -1560,8 +1573,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           <div className="conf-mock-banners">
             {room.archived && (
               <div className="conf-mock-banner-note" data-testid="conf-archived-banner" role="status">
-                <span>Archived room</span>
-                <span aria-hidden="true">·</span>
+                <span>Archived room — hidden from the room list, still editable</span>
                 <button type="button" className="mock-b2" data-testid="conf-bring-back-btn" disabled={locked} onClick={() => void edit({ archived: false })}>Bring back</button>
               </div>
             )}
@@ -1847,8 +1859,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       </div>
       {room.archived && (
         <div className="conf-archived-banner" data-testid="conf-archived-banner" role="status">
-          <span>Archived room</span>
-          <span aria-hidden="true">·</span>
+          <span>Archived room — hidden from the room list, still editable</span>
           <button type="button" data-testid="conf-bring-back-btn" disabled={locked} onClick={() => void edit({ archived: false })}>Bring back</button>
         </div>
       )}

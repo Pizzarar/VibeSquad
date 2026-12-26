@@ -5,12 +5,12 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, real
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
-import { loadTeamsRegistry } from "./identity.mjs";
+import { findTeamInRegistry, isHubLane, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import { addInboxCardsAsync } from "./inbox.mjs";
 import * as council from "./council-ask.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
-import { formatSlateCardText, formatSlateCardTitle, parseSlateItems } from "./conference-slate-items.mjs";
+import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
 
 export { parseSlateItems };
 
@@ -405,10 +405,20 @@ export function formatGraduateMessage(room) {
   ].join("\n");
 }
 
-export function slateToInboxRequestId(roomId, slate) {
+export function slateToInboxRequestId(roomId, slate, part = "") {
   const hash = createHash("sha256").update(String(slate ?? "").trim()).digest("hex").slice(0, 16);
   const safeId = String(roomId ?? "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 48) || "room";
-  return `conf:${safeId}:${hash}`;
+  const suffix = part === "rest" ? ":rest" : "";
+  return `conf:${safeId}:${hash}${suffix}`;
+}
+
+function itemTextFromCard(card, fallback) {
+  if (fallback) return fallback;
+  const lines = String(card?.text ?? "").split(/\r?\n/);
+  if (lines.length > 1 && /^From conference "/.test(lines.at(-1)) && /\[room:[^\]]+\]$/.test(lines.at(-1))) {
+    return lines.slice(0, -1).join("\n").trim();
+  }
+  return card?.title ?? "";
 }
 
 export function createConferenceRoom(opts = {}) {
@@ -860,44 +870,60 @@ export function createConferenceRoom(opts = {}) {
     return { agentId: riffBot.id, roomId: room.id, message };
   }
 
-  async function toInbox(id, { rootDir, requestId: callerRequestId } = {}) {
+  function resolveSquadHubLane(squad, rootDir) {
+    const teams = opts.teams ?? loadTeamsRegistry(rootDir);
+    if (!Array.isArray(teams) || !teams.length) return squad;
+    const team = findTeamInRegistry(squad, teams);
+    if (!team) return "_unassigned";
+    const hub = (team.lanes ?? []).find(lane => !isRemovedLane(lane) && isHubLane(team, lane));
+    return hub?.id ?? "_unassigned";
+  }
+
+  async function toInbox(id, { rootDir, batch } = {}) {
     const room = graduationRoom(id);
-    const parsed = parseSlateItems(room.slate);
-    if (!parsed.items.length) throw new RoomError(400, "room slate is empty");
-    let requestId;
-    if (callerRequestId !== undefined) {
-      if (typeof callerRequestId !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(callerRequestId.trim())) {
-        throw new RoomError(400, "invalid requestId");
-      }
-      requestId = callerRequestId.trim();
-    } else {
-      requestId = slateToInboxRequestId(room.id, room.slate);
+    if (batch !== undefined && batch !== "first" && batch !== "rest") {
+      throw new RoomError(400, "invalid batch");
     }
-    const ideas = parsed.items.map(item => formatSlateCardText(item, room.title, room.id));
+    const isRest = batch === "rest";
+    const all = parseSlateItems(room.slate, { maxItems: Number.POSITIVE_INFINITY });
+    if (!all.items.length) throw new RoomError(400, "room slate is empty");
+    const firstItems = all.items.slice(0, SLATE_BATCH_SIZE);
+    const restItems = all.items.slice(SLATE_BATCH_SIZE);
+    if (isRest && !restItems.length) throw new RoomError(400, "no more items to create");
+    const selectedItems = isRest ? restItems : firstItems;
+    // Always derive the idempotency key from the room and Slate (never honor a caller-supplied requestId).
+    const requestId = slateToInboxRequestId(room.id, room.slate, isRest ? "rest" : "");
+    const resolvedRoot = rootDir ?? opts.rootDir;
+    const laneId = resolveSquadHubLane(room.squad, resolvedRoot);
+    const ideas = selectedItems.map(item => formatSlateCardText(item, room.title, room.id));
     const addCards = opts.addInboxCards ?? addInboxCardsAsync;
     const result = await addCards({
       ideas,
       teamId: room.squad,
-      laneId: room.squad,
+      laneId,
       source: "conference",
       splitDump: false,
       requestId,
       ...(opts.baseHome ? { baseHome: opts.baseHome } : {}),
-    }, rootDir ?? opts.rootDir, {
+    }, resolvedRoot, {
       teamId: room.squad,
-      laneId: room.squad,
+      laneId,
       source: "conference",
-      titleFor: (_ideaText, index) => formatSlateCardTitle(parsed.items[index]?.text ?? ""),
+      titleFor: (_ideaText, index) => formatSlateCardTitle(selectedItems[index]?.text ?? ""),
     });
     return {
       roomId: room.id,
+      batch: isRest ? "rest" : "first",
       requestId: result.requestId,
       replayed: Boolean(result.replayed),
-      fallback: parsed.fallback,
-      omitted: parsed.omitted,
-      cards: (result.added ?? []).map(card => ({
+      fallback: all.fallback,
+      total: all.items.length,
+      omitted: isRest ? 0 : restItems.length,
+      remaining: isRest ? 0 : restItems.length,
+      cards: (result.added ?? []).map((card, index) => ({
         id: card.id,
         title: card.title,
+        itemText: itemTextFromCard(card, selectedItems[index]?.text),
         text: card.text,
         teamId: card.teamId,
         laneId: card.laneId,
@@ -962,8 +988,8 @@ export async function handleConference(req, res, ctx) {
         try { body = await ctx.readBody(req); }
         catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
       }
-      const requestId = body && typeof body === "object" && !Array.isArray(body) ? body.requestId : undefined;
-      return ok(await service.toInbox(toInbox[1], { rootDir: ctx.rootDir, requestId }));
+      const batch = body && typeof body === "object" && !Array.isArray(body) ? body.batch : undefined;
+      return ok(await service.toInbox(toInbox[1], { rootDir: ctx.rootDir, batch }));
     }
     let body;
     try { body = await ctx.readBody(req); }

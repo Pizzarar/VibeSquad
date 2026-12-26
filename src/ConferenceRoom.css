@@ -1379,6 +1379,16 @@ html[data-skin="final-mock"] .conf-mock-relay .conf-jump {
   html[data-skin="final-mock"] .conf-mock-body { flex-direction: column; overflow: auto; }
   html[data-skin="final-mock"] .conf-mock-models { flex: none; max-height: 150px; }
   html[data-skin="final-mock"] .conf-mock-main { flex: none; }
+  html[data-skin="final-mock"] .conf-mock-body:has(.conf-cards-panel) .conf-mock-main { order: 1; }
+  html[data-skin="final-mock"] .conf-mock-body:has(.conf-cards-panel) .conf-mock-models { order: 2; }
+  html[data-skin="final-mock"] .conf-mock-main:has(.conf-cards-panel) > .conf-mock-slate { order: -1; }
+  html[data-skin="final-mock"] .conf-mock-win :is(button.mock-t, button.mock-b1, button.mock-b2, summary.mock-t, button.conf-cards-toggle),
+  html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar :is(button.mock-t, summary.mock-t) {
+    min-height: 44px;
+  }
+  html[data-skin="final-mock"] .conf-mock-win button.conf-cards-toggle {
+    padding-inline: 10px;
+  }
   html[data-skin="final-mock"] .conf-mock-relay { flex: none; overflow: visible; padding: 14px 12px; }
   html[data-skin="final-mock"] :is(.conf-mock-slate-bar, .conf-mock-composer-row) { flex-wrap: wrap; }
   html[data-skin="final-mock"] .conf-composer[data-mock="true"] textarea { flex: 1 1 100%; }
@@ -1457,18 +1467,11 @@ html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-re
   padding-left: 18px;
   display: grid;
   gap: 4px;
-  max-height: 180px;
-  overflow: auto;
-}
-@media (max-width: 680px) {
-  .conf-cards-list {
-    max-height: none;
-    overflow: visible;
-  }
 }
 .conf-cards-list li {
   line-height: 1.35;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .conf-cards-sec {
   color: var(--muted, #9aa4b2);
@@ -1480,17 +1483,21 @@ html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-re
   gap: 8px;
   align-items: center;
 }
+html[data-skin="final-mock"] .conf-mock-main:has(.conf-cards-panel) {
+  overflow-y: auto;
+}
+html[data-skin="final-mock"] .conf-mock-main:has(.conf-cards-panel) > .conf-mock-relay {
+  flex: 1 0 auto;
+  overflow: visible;
+}
 html[data-skin="final-mock"] .conf-cards-panel {
   margin: 0 10px 8px;
-  background: var(--mock-well, rgba(0, 0, 0, 0.14));
-  border-color: var(--mock-edge, rgba(255, 255, 255, 0.12));
+  background: var(--well);
+  border-color: var(--line);
   color: var(--mock-body);
 }
 @media (prefers-color-scheme: light) {
-  .conf-cards-sec,
-  .conf-cards-desc,
-  .conf-cards-note,
-  .conf-room-search-empty {
+  html:not([data-skin="final-mock"]):not([data-theme="dark"]) :is(.conf-cards-sec, .conf-cards-desc, .conf-cards-note, .conf-room-search-empty) {
     color: #3f2a52;
   }
 }

@@ -1,8 +1,9 @@
 // Pure Slate item parser shared between server (conference-room.mjs) and client (conferenceRoomLogic.ts).
 // Zero Node-only dependencies so both Vite and Node can import it directly.
 
+export const SLATE_BATCH_SIZE = 50;
 const PLACEHOLDER_ITEM = /^(?:none|nothing|n\/a|no\s+(?:items|points|decisions|questions|agreements|disagreements))\b.{0,16}$/i;
-const DEFAULT_MAX_ITEMS = 50;
+const DEFAULT_MAX_ITEMS = SLATE_BATCH_SIZE;
 
 function stripHeadingMarks(line) {
   return line.replace(/\*\*/g, "").replace(/^Where the seats (agree|disagree)$/i, "Where the models $1").trim();
@@ -85,9 +86,9 @@ export function clipAtWord(text, maxChars = 90) {
   return `${base.replace(/[,:;.-]+$/, "").trimEnd() || sliced.trimEnd()}…`;
 }
 
-/** Build a clean Inbox to-do title from the item text only (never includes room provenance). */
-export function formatSlateCardTitle(text, maxChars = 84) {
-  const cleaned = String(text ?? "")
+/** Strip markdown heading, quote, list, bold and inline-code marks from Slate item text without cutting length. */
+export function cleanSlateItemText(text) {
+  return String(text ?? "")
     .split(/\r?\n/)
     .map(line => line.trim()
       .replace(/^(?:#{1,6}\s+|>\s*|[-*•]\s+|\d{1,3}[.)]\s+)+/, "")
@@ -97,7 +98,11 @@ export function formatSlateCardTitle(text, maxChars = 84) {
       .trim())
     .filter(Boolean)
     .join(" ");
-  return clipAtWord(cleaned, maxChars) || "Conference item";
+}
+
+/** Build a clean Inbox to-do title from the item text only (never includes room provenance). */
+export function formatSlateCardTitle(text, maxChars = 84) {
+  return clipAtWord(cleanSlateItemText(text), maxChars) || "Conference item";
 }
 
 /** Format one Slate item into the Inbox card body with room provenance. */
