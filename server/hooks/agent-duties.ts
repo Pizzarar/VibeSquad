@@ -721,7 +721,7 @@ export const VS_ART_STYLE_RULE =
   "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.";
 
 export const VS_UI_UX_PHASE_RULE =
-  "- Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end (label Implement with `vs.ui-phase=1`); UX Review runs alongside and does not gate normal UI, but a phase is not finished while a critical or major finding is open.";
+  "- Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end (label Implement with `vs.ui-phase=1`); UX Review runs alongside: building, trying and merging go on without waiting for it; fix its critical and major findings before you call the phase finished.";
 
 export const VS_UX_REVIEW_RULES = [
   "VibeSquad UX Review specifics:",

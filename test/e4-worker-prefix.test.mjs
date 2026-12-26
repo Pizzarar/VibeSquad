@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "d1f18a60b88ff939d15b5802ae6b96a90b1884fdaef1e125fd968d5e2876e217"); // rules-next item 2: replace dead heartbeat line with vs watch wording in LEAD_NOTE_BODY. Before: be94041f80b11cb71094f29e586bb96f95c885fd763b1a12ca15c330e2736015 (rules-next item 3)
+  assert.equal(hash.digest("hex"), "be4fa7b6c8328fb5212ad8f4f04bc95e5dfd21cd31d2150e7ffc667887b85e44"); // rules-next L2: clarify "archives the old lead once takeover is confirmed" in LEAD_NOTE_BODY. Before: d1f18a60b88ff939d15b5802ae6b96a90b1884fdaef1e125fd968d5e2876e217 (rules-next item 2)
 });
 
 const eligible = {
