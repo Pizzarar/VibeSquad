@@ -533,11 +533,12 @@ export async function removeWave(project, opts = {}) {
     const closed = await closeWaveLane(project, "wave-removed", opts);
     const latest = readWave(project, opts) ?? wave;
     const kept = wavePath(project, opts).replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
-    mkdirSync(dirname(kept), { recursive: true });
-    writeFileAtomic(kept, JSON.stringify(latest, null, 2) + "\n");
     let retiredWorkIds = [];
     await withWaveMutex(project, () => updateWaveState(project, "wave-remove", opts, (cur, state, ts) => {
-      retiredWorkIds = retireWaveWorkInState(state, cur ?? latest, ts, { reason: "wave-removed", agents });
+      const snapshot = cur ?? latest;
+      retiredWorkIds = retireWaveWorkInState(state, snapshot, ts, { reason: "wave-removed", agents });
+      mkdirSync(dirname(kept), { recursive: true });
+      writeFileAtomic(kept, JSON.stringify(snapshot, null, 2) + "\n");
       return null;
     }));
     return { ok: true, project, wave: wave.wave, laneClosed: closed, kept, retiredWorkIds };

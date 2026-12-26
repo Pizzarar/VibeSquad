@@ -2752,7 +2752,7 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
           return sendFor(req, res, 200, r, rootDir);
         }
         if (action === "remove") {
-          const r = await waveLoop.removeWave(project, waveOpts);
+          const r = await waveLoop.removeWave(project, { ...waveOpts, backend });
           return sendFor(req, res, 200, r, rootDir);
         }
         if (action === "tick") {
