@@ -2623,6 +2623,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
     const openAskIndex = createOpenAskIndex({ ...(deps.openAskMaxBytes !== undefined ? { maxBytes: deps.openAskMaxBytes } : {}) });
+    // idea-2795: review-waivers/grants.json has no integrity check, so a process running as the same OS user
+    // (which can already read ~/.vibesquad/local-token) could forge a record; accepted within the same-user trust boundary.
     const reviewWaivers = createReviewWaivers({
       file: path.join(baseDir(), "review-waivers", "grants.json"),
       log,
