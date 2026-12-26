@@ -30,6 +30,7 @@ import { getInboxPath, parkedByTriage } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { clearWorkStopped, setWorkStopped } from "./work-stopped.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
+import { logItemId } from "./decisions.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
 export { effectiveAgentRole, isLiveAgent };
@@ -115,21 +116,33 @@ async function tailText(file) {
 const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 const seg = (x) => String(x ?? "").replace(/[^A-Za-z0-9._-]/g, "_");
 
-/** Open needs-you: a lane agent carries an owner needs-you label (ownerNeedsYouOf: never a lead token flag), or the lane log (tail, last 7d) has a needs-you newer than its newest decision/you. */
+/** Open needs-you: a lane agent carries an owner needs-you label (ownerNeedsYouOf: never a lead token flag), or the lane log (tail, last 7d) has a needs-you still open (not superseded by a newer you / non-withdrawal decision, nor explicitly closed by a withdrawal decision). */
 export async function laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents = [], nowMs = Date.now() }) {
   if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return true;
   const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
-  let need = 0, answer = 0;
+  const needs = [];
+  const closedAt = new Map();
+  let answer = 0;
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
     try {
       const e = JSON.parse(line);
       const ts = Date.parse(e.ts) || 0;
-      if (e.type === "needs-you" && nowMs - ts <= NEEDS_YOU_MAX_AGE_MS) need = Math.max(need, ts);
-      else if (e.type === "decision" || e.type === "you") answer = Math.max(answer, ts);
+      if (e.type === "needs-you" && nowMs - ts <= NEEDS_YOU_MAX_AGE_MS) {
+        needs.push({ id: logItemId(teamId, e), ts });
+      } else if (e.type === "you") {
+        answer = Math.max(answer, ts);
+      } else if (e.type === "decision") {
+        const closes = Array.isArray(e.closes) ? e.closes.map(String) : [];
+        if (closes.length > 0 || e.withdrawn === true || e.duplicateOf) {
+          for (const id of closes) closedAt.set(id, Math.max(closedAt.get(id) ?? -Infinity, ts));
+        } else {
+          answer = Math.max(answer, ts);
+        }
+      }
     } catch {}
   }
-  return need > answer;
+  return needs.some((n) => n.ts > answer && !((closedAt.get(n.id) ?? -Infinity) >= n.ts));
 }
 
 /** Unreleased needs-you holds from a lane-log tail: Map(lowercased idea-N -> newest needs-you ts, ms). A card named by a needs-you

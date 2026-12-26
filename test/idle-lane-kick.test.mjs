@@ -213,6 +213,24 @@ test("laneHasOpenNeedsYou: label, log tail, answered by a later decision", async
   assert.equal(await laneHasOpenNeedsYou({ teamId: "vs", laneId: "bug", baseHome: home, nowMs: now }), false);
 });
 
+test("w24-rest-lows L2: laneHasOpenNeedsYou stays true when a withdrawal decision closes one card while another is still open", async () => {
+  const { logItemId } = await import("../server/decisions.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-l2-")); dirs.push(home);
+  fs.mkdirSync(path.join(home, "logs"));
+  const f = path.join(home, "logs", "vs--bug.jsonl");
+  const now = Date.now();
+  const cardB = { ts: new Date(now - 30_000).toISOString(), agent: "rn-lead1", lane: "bug", team: "vs", type: "needs-you", text: "original question B" };
+  const cardA = { ts: new Date(now - 20_000).toISOString(), agent: "rn-lead1", lane: "bug", team: "vs", type: "needs-you", text: "duplicate question A" };
+  const idB = logItemId("vs", cardB);
+  const idA = logItemId("vs", cardA);
+  const withdrawA = { ts: new Date(now - 10_000).toISOString(), agent: "rn-lead1", lane: "bug", team: "vs", type: "decision", text: `duplicate of ${idB}`, closes: [idA], withdrawn: true, duplicateOf: idB };
+  fs.writeFileSync(f, [cardB, cardA, withdrawA].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  assert.equal(await laneHasOpenNeedsYou({ teamId: "vs", laneId: "bug", baseHome: home, nowMs: now }), true, "card B is still open after withdrawing duplicate A");
+  const withdrawB = { ts: new Date(now - 5_000).toISOString(), agent: "rn-lead1", lane: "bug", team: "vs", type: "decision", text: "withdrawn", closes: [idB], withdrawn: true };
+  fs.appendFileSync(f, JSON.stringify(withdrawB) + "\n");
+  assert.equal(await laneHasOpenNeedsYou({ teamId: "vs", laneId: "bug", baseHome: home, nowMs: now }), false, "false once both cards are withdrawn");
+});
+
 test("laneOpenWork: a new parked card counts; explicitly parked (parkedAt) and archived/handed-off/rejected are skipped; accepted counts; scoped to the Squad AND lane (idea-481)", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
   fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
