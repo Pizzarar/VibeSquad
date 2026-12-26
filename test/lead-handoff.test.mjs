@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, leadTurns, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/backend/runner-backend.mjs";
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
@@ -2377,4 +2377,134 @@ test("idea-3109 r16 H3: Lead successor inherits the owner choice, never an autom
   // An automatic predecessor's provider never steers the default chain (same as Resume Overlord, r14 H2).
   // r17 H3: one pick shared with Resume Overlord (successorCoordinatorChoice); no predecessor-provider argument.
   assert.match(modal, /successorCoordinatorChoice\(profilesState, laneId, preferred\)/);
+});
+
+test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/still-over compaction, VS-requested, wedged reason, unreadable state, and owner-started", async () => {
+  const mkCase = (leadLabels = {}) => {
+    const env = makeTempEnv();
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = env.vsHome;
+    resetLeadHandoffState();
+    const lead = {
+      id: "rn-lead-self",
+      title: "★ SITE POLISH ord2",
+      cwd: env.dir,
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "2", profile: "Lead", ...leadLabels },
+    };
+    const agents = new Map([[lead.id, lead]]);
+    let seq = 0;
+    const client = {
+      listAgents: async () => [...agents.values()],
+      fetchAgents: async () => ({ agents: [...agents.values()] }),
+      fetchAgent: async (id) => ({ agent: agents.get(id) ?? null }),
+      createAgent: async (p) => {
+        const a = { id: `rn-succ-${++seq}`, status: "idle", title: p.title, labels: { ...p.labels }, prompt: p.initialPrompt };
+        agents.set(a.id, a);
+        return { ...a, agent: a };
+      },
+      updateAgent: async (id, patch) => {
+        const a = agents.get(id);
+        if (a && patch?.labels) a.labels = { ...a.labels, ...patch.labels };
+        if (a && patch?.name) a.title = patch.name;
+        return { agent: a };
+      },
+      sendAgentPrompt: async () => ({ ok: true }),
+    };
+    const logPath = join(env.vsHome, "teams", "site", "log.jsonl");
+    const readLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+    const run = (body) =>
+      performLeadHandoffHttp(
+        { trigger: "self", agentId: lead.id, agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath, ...body },
+        env.dir,
+        { agentsForTest: [...agents.values()] },
+      );
+    const cleanup = () => {
+      if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prevHome;
+      env.cleanup();
+    };
+    return { env: { ...env, cleanup }, lead, agents, logPath, readLog, run };
+  };
+
+  // 1. Healthy lead with callerId and no reason -> 409 refused
+  {
+    const c = mkCase();
+    try {
+      await assert.rejects(
+        c.run({ callerId: c.lead.id }),
+        (e) => e.status === 409 && /compacts.*in place/i.test(e.message) && /keep working/i.test(e.message),
+      );
+      await assert.rejects(
+        c.run({ callerId: c.lead.id, force: true }),
+        (e) => e.status === 409 && /reason/i.test(e.message),
+      );
+    } finally { c.env.cleanup(); }
+  }
+
+  // 2. Latest compaction failed or stayed over (via label) -> allowed, reason logged
+  for (const outcome of ["failed", "still-over", "timeout"]) {
+    const c = mkCase({ "vs.compact-outcome": outcome });
+    try {
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true, outcome);
+      assert.match(c.readLog(), new RegExp(`reason=compact-${outcome}`));
+    } finally { c.env.cleanup(); }
+  }
+
+  // 3. Latest compaction failed (via lane log fallback when label is absent) -> allowed, reason logged
+  {
+    const c = mkCase();
+    try {
+      mkdirSync(join(c.env.vsHome, "teams", "site"), { recursive: true });
+      writeFileSync(
+        c.logPath,
+        JSON.stringify({ ts: new Date().toISOString(), lane: "site-polish", agent: c.lead.id, type: "metric", text: `compact-step lead agent=${c.lead.id} outcome=still-over before=160000 after=155000 cap=150000 ms=1000 attempts=1` }) + "\n",
+      );
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=compact-still-over/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 4. VS itself asked for the handoff (handoff-nudged or handoff-write-prompted) -> allowed, reason logged
+  for (const label of ["handoff-nudged", "handoff-write-prompted"]) {
+    const c = mkCase({ [label]: "1" });
+    try {
+      const r = await c.run({ callerId: c.lead.id });
+      assert.equal(r.ok, true, label);
+      assert.match(c.readLog(), /reason=vs-requested/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 5. Lead declares itself wedged with non-empty reason -> allowed, reason logged
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({ callerId: c.lead.id, reason: "wedged on circular tool error" });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=wedged on circular tool error/);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 6. Owner-started (no callerId) always works even when healthy
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({});
+      assert.equal(r.ok, true);
+    } finally { c.env.cleanup(); }
+  }
+
+  // 7. Unreadable state -> fails open (allowed) and logs state-unreadable
+  {
+    const c = mkCase();
+    try {
+      const r = await c.run({ callerId: c.lead.id, readCompactOutcome: () => { throw new Error("EACCES"); } });
+      assert.equal(r.ok, true);
+      assert.match(c.readLog(), /reason=state-unreadable/);
+    } finally { c.env.cleanup(); }
+  }
 });

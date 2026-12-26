@@ -43,7 +43,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -71,6 +71,7 @@ export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
 // idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
 // Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
 export const LEAD_COMPACT_LIFE_CAP = Infinity;
+export { COMPACT_OUTCOME_LABEL };
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
@@ -374,9 +375,11 @@ export function highestLaneLeadOrd(agents, laneId, excludeId = "") {
  * Text of the `handoff` log entry. Carries `plan=<docs/PLAN_X.md>` (parseable) so @usage can score a plan handoff
  * (Buddy -> lead) against a later `done plan <PLAN_x> PASS`. Omitted when the lane has no plan file yet.
  */
-export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, plan = "", idleRepointed = 0, watchesReowned = 0 }) {
+export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, plan = "", idleRepointed = 0, watchesReowned = 0, reason = "" }) {
   const planTag = PLAN_PATH_RE.test(String(plan)) ? ` plan=${plan}` : "";
-  return `lead ${oldId} -> ${successorId} (ord${oldOrd} -> ord${nextOrd}): handoff (trigger=${trigger})${planTag}${
+  const cleanReason = String(reason ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+  const reasonTag = cleanReason ? ` reason=${cleanReason}` : "";
+  return `lead ${oldId} -> ${successorId} (ord${oldOrd} -> ord${nextOrd}): handoff (trigger=${trigger})${planTag}${reasonTag}${
     watchesReowned ? `; ${watchesReowned} watch${watchesReowned === 1 ? "" : "es"} re-owned` : ""
   }${
     idleRepointed ? `; ${idleRepointed} idle workers re-pointed; last reports already delivered` : ""
@@ -445,6 +448,126 @@ export function overlordFloorVerdict(lead, { force = false, steer = "" } = {}) {
   if (force === true && String(steer ?? "").trim()) return { refuse: false, forced: true, tokens, known, healthy };
   const why = force === true ? "--force needs a non-empty --steer" : "the lead is healthy";
   return { refuse: true, forced: false, tokens, known, healthy, message: `lead ${lead.id} is under ${LEAD_HANDOFF_MIN_TOKENS} tokens (${tokens}) and ${why}: steer first (ladder 1-2), then retry (--force with --steer skips the floor and is logged)` };
+}
+
+/**
+ * idea-3849: read the latest `compact-step lead agent=<leadId> outcome=...` metric from the lane/team log.
+ * Missing log files (ENOENT) return null; any other I/O error throws so callers fail open (state-unreadable).
+ */
+export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome }) {
+  if (!leadId || !teamId) return null;
+  const home = getBaseHome(baseHome);
+  const safeTeam = safeSegment(teamId);
+  const safeLane = safeSegment(laneId || teamId);
+  const candidates = [
+    join(home, "teams", safeTeam, "log.jsonl"),
+    join(home, "logs", `${safeTeam}--${safeLane}.jsonl`),
+  ];
+  const prefix = `compact-step lead agent=${leadId} `;
+  let latest = null;
+  let latestTs = -Infinity;
+  for (const file of candidates) {
+    let raw;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line || !line.includes(prefix)) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry?.type !== "metric") continue;
+      const text = String(entry.text ?? "");
+      if (!text.startsWith(prefix)) continue;
+      const m = text.match(/\boutcome=([a-z0-9_-]+)/i);
+      if (!m) continue;
+      const ts = Date.parse(entry.ts ?? "");
+      const score = Number.isFinite(ts) ? ts : latestTs + 1;
+      if (score >= latestTs) {
+        latestTs = score;
+        latest = m[1].toLowerCase();
+      }
+    }
+  }
+  return latest;
+}
+
+/**
+ * idea-3849: self-initiated handoff gate (trigger=self). Healthy leads keep compacting in place and are refused.
+ * Allowed when:
+ *  - state is unreadable (fail-open so a lead is never left stuck; logged),
+ *  - the lead declares itself wedged with a non-empty reason,
+ *  - the lead's latest compaction failed, timed out, or stayed over,
+ *  - VS itself asked for the handoff (wrap-up nudge, write-prompt, or active handoff stage stamp),
+ *  - the lead is already unhealthy (errored / stale predecessor).
+ */
+export function selfHandoffVerdict(lead, { reason = "", force = false, latestCompactOutcome = null, stateUnreadable = false, stateError = "" } = {}) {
+  const cleanReason = String(reason ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+  if (stateUnreadable || !lead || typeof lead !== "object" || !lead.labels || typeof lead.labels !== "object") {
+    const errNote = String(stateError ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 60);
+    return {
+      refuse: false,
+      allowReason: "state-unreadable",
+      logReason: cleanReason || (errNote ? `state-unreadable (${errNote})` : "state-unreadable"),
+    };
+  }
+  if (cleanReason) {
+    return { refuse: false, allowReason: "wedged", logReason: cleanReason };
+  }
+  const labelOutcome = String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+  const outcome = labelOutcome || String(latestCompactOutcome ?? "").trim().toLowerCase();
+  if (outcome === "failed" || outcome === "timeout" || outcome === "still-over") {
+    return { refuse: false, allowReason: "compact-failed", logReason: `compact-${outcome}` };
+  }
+  const vsAsked =
+    lead.labels["handoff-nudged"] === "1" ||
+    lead.labels["handoff-flagged"] === "1" ||
+    lead.labels["handoff-write-prompted"] === "1" ||
+    lead.labels["handoff-auto-250"] === "1" ||
+    lead.labels["handoff-hard-300"] === "1" ||
+    lead.labels[TURN_ROTATION_LABEL] === "1" ||
+    lead.labels[CAPPED_HANDOFF_LABEL] === "1";
+  if (vsAsked) {
+    return { refuse: false, allowReason: "vs-requested", logReason: "vs-requested" };
+  }
+  const status = String(lead.status ?? "").toLowerCase();
+  if (status === "error" || status === "errored" || isStalePredecessor(lead)) {
+    return { refuse: false, allowReason: "unhealthy", logReason: status === "error" || status === "errored" ? "lead-error" : "lead-wedged" };
+  }
+  const hint = force === true
+    ? '--force requires a non-empty --reason if you are wedged'
+    : 'pass --reason "<why>" if you are wedged';
+  return {
+    refuse: true,
+    message: `self-handoff refused: lead ${lead.id} is healthy — VS compacts you in place, keep working (${hint})`,
+  };
+}
+
+/** Evaluates selfHandoffVerdict with log fallback for latest compaction outcome; fails open when state cannot be read. */
+export function checkLeadSelfHandoff(lead, { reason = "", force = false, rootDir = REPO_ROOT, baseHome, readCompactOutcome } = {}) {
+  if (!lead || typeof lead !== "object" || !lead.labels || typeof lead.labels !== "object") {
+    return selfHandoffVerdict(lead, { reason, force, stateUnreadable: true });
+  }
+  let latestCompactOutcome = null;
+  let stateUnreadable = false;
+  let stateError = "";
+  if (!String(reason ?? "").trim() && !String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim()) {
+    try {
+      if (typeof readCompactOutcome === "function") {
+        latestCompactOutcome = readCompactOutcome(lead);
+      } else {
+        const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
+        latestCompactOutcome = latestCompactOutcomeFromLog({ leadId: lead.id, teamId, laneId, baseHome });
+      }
+    } catch (err) {
+      stateUnreadable = true;
+      stateError = err?.code || err?.message || "read-error";
+    }
+  }
+  return selfHandoffVerdict(lead, { reason, force, latestCompactOutcome, stateUnreadable, stateError });
 }
 
 /**
@@ -2364,6 +2487,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     job,
     steer,
     profile: requestedProfile = "",
+    reason = "",
   }) {
     const { teamId, teamName, laneId, laneName } = resolveTeamAndLane(oldLead, rootDir);
     // idea-359: refuse a bad explicit profile before anything is planned, spawned or relabelled.
@@ -2705,7 +2829,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     await deleteHeartbeat(oldLead.id);
 
     // Record handoff log entry with trigger=self | auto-250 | hard-300.
-    const logText = handoffLogText({ oldId: oldLead.id, successorId: successor.id, oldOrd, nextOrd, trigger, plan: latestPlan, watchesReowned: reownedWatches.length });
+    const logText = handoffLogText({ oldId: oldLead.id, successorId: successor.id, oldOrd, nextOrd, trigger, plan: latestPlan, watchesReowned: reownedWatches.length, reason });
     appendLog(teamId, {
       agent: successor.id,
       lane: laneId,
@@ -3181,6 +3305,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         job: options.job,
         steer: options.steer,
         profile: options.profile,
+        reason: options.reason,
       });
     } catch (err) {
       selfHandedOff.delete(lead.id); // a failed spawn must stay retryable
@@ -3616,7 +3741,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity });
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
-        const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };
+        const patch = {
+          ...plan.labels,
+          ...(labels[COMPACT_OUTCOME_LABEL] ? { [COMPACT_OUTCOME_LABEL]: "" } : {}),
+          ...(await softFlagClear("compact re-arm token-flag clear")),
+        };
         labels = { ...labels, ...patch };
         const ok = await patchLeadLabels(lead, patch, { what: "compact re-arm" })
           .catch((e) => { console.warn(`[vibesquad] compact re-arm ${lead.id}: ${e?.message ?? e}`); return true; });
@@ -3642,7 +3771,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
           labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
         }
         if (res?.outcome === "ok") {
-          const patch = await softFlagClear("compact soft-flag clear");
+          const patch = {
+            ...(await softFlagClear("compact soft-flag clear")),
+            ...(labels[COMPACT_OUTCOME_LABEL] ? { [COMPACT_OUTCOME_LABEL]: "" } : {}),
+          };
           if (Object.keys(patch).length) {
             labels = { ...labels, ...patch };
             await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
@@ -3674,6 +3806,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
             beforeTokens: used,
             ...(postCompactNote ? { postCompactNote } : {}),
           };
+        }
+        // idea-3849: record failed/timeout/still-over compaction outcome on the lead so a follow-up self-handoff is allowed.
+        if (res?.outcome === "failed" || res?.outcome === "timeout" || res?.outcome === "still-over") {
+          labels = { ...labels, [COMPACT_OUTCOME_LABEL]: res.outcome };
+          await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: res.outcome }, { what: "compact outcome stamp" })
+            .catch((e) => console.warn(`[vibesquad] compact outcome stamp ${lead.id}: ${e?.message ?? e}`));
         }
         // The raw meter passed the hard cap while the compaction waited: the forced handoff below runs now, not at the next upsert.
         if (res?.reason === "hard-cap" && Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
@@ -4238,7 +4376,11 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     // Defence in depth: the handoff_lead tool sends callerId, so re-check it from the caller's own record. Local-token holders
     // are the owner by design and stay trusted; legacy calls without callerId (auto/soft triggers) are unchanged.
     const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+    if (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string") {
+      throw Object.assign(new Error("lead-handoff: reason must be a string"), { status: 400 });
+    }
     let forcedLog = null; // written only once a handoff really spawns (not on a deduped repeat or failed spawn)
+    let handoffReason = typeof body.reason === "string" ? body.reason.trim() : "";
     // The Overlord trigger is new and cross-lane: it always needs a verifiable callerId (no legacy callerId-less path).
     if (trigger === "overlord" && !body.callerId) throw forbid("overlord handoff needs a callerId");
     if (body.callerId && (trigger === "buddy" || trigger === "self" || trigger === "overlord")) {
@@ -4246,6 +4388,18 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(callerId)) throw forbid("bad callerId");
       if (trigger === "self") {
         if (callerId !== lead.id) throw forbid("a lead may only hand off itself");
+        const selfVerdict = checkLeadSelfHandoff(lead, {
+          reason: body.reason,
+          force: body.force === true,
+          rootDir,
+          baseHome: body.baseHome,
+          readCompactOutcome: body.readCompactOutcome,
+        });
+        if (selfVerdict.refuse) throw Object.assign(new Error(`lead-handoff: ${selfVerdict.message}`), { status: 409 });
+        if (selfVerdict.allowReason === "state-unreadable") {
+          console.warn(`[vibesquad] self-handoff ${lead.id}: state unreadable (${selfVerdict.logReason}); allowing handoff`);
+        }
+        handoffReason = selfVerdict.logReason || handoffReason;
       } else {
         // X1c: the caller's record comes from the runner (or the DI-only agentsForTest), never from a body roster.
         let caller = Array.isArray(agentsForTest) ? agentsForTest.map((a) => a?.agent ?? a).find((a) => a?.id === callerId) ?? null : null;
@@ -4314,6 +4468,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
         ? coordinator.triggerSelfHandoff(lead, {
             trigger,
             ...(requestedProfile ? { profile: requestedProfile } : {}),
+            ...(handoffReason ? { reason: handoffReason } : {}),
             steer: trigger === "overlord" ? body.steer : undefined,
             retireImmediately: Boolean(body.retireImmediately),
             forceSynthesize: Boolean(body.forceSynthesize),

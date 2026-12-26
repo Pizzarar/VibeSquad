@@ -2888,6 +2888,7 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.leadAction === "retire" ? { action: "retire" } : {}),
       ...(flags.lane ? { lane: String(flags.lane) } : {}),
       ...(flags.steer ? { steer: String(flags.steer) } : {}),
+      ...(flags.reason ? { reason: String(flags.reason) } : {}),
       ...(flags.force ? { force: true } : {}),
       ...(flags.profile !== undefined ? { profile: String(flags.profile) } : {}),
     };
@@ -3048,7 +3049,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
   if (verb === "lead") {
     const sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub !== "handoff" && sub !== "retire") {
-      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
+      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
     }
     if (flags.profile === true || (flags.profile !== undefined && !String(flags.profile).trim())) throw new Error('vs lead handoff --profile needs a lead profile name (see `vs profiles --role lead`)');
     if (sub === "retire" && flags.profile !== undefined) throw new Error("vs lead retire does not take --profile (it only applies to vs lead handoff)");
