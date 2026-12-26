@@ -2707,7 +2707,6 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     parts.push(`${storyMap.breaks.length} break${storyMap.breaks.length === 1 ? "" : "s"}`);
     return parts.join(", ");
   }, [storyMap, snap, snapRef]);
-
   const questBreaks = useMemo(
     () => (snap ? findingBreaks(snap, idx, new Map(), (k) => (k.startsWith("quest_step\u0000") ? k.slice("quest_step\u0000".length) : null)).breaks : []),
     [snap, idx],
