@@ -272,10 +272,13 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     assert.match(await page.getByTestId("dr-sort-counter").textContent(), /^2 of 83$/);
     await page.keyboard.press("k");
     await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 82");
+    await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
     await page.keyboard.press("x");
     await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent === "2 of 81");
+    await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
     await page.keyboard.press("u");
     await page.waitForFunction(() => document.querySelector('[data-testid="dr-sort-counter"]')?.textContent?.endsWith(" of 82"));
+    await page.locator(".dr-sort-btn-undo:not([disabled])").waitFor();
 
     // R opens existing "Say what's off" stage view; Esc returns to sort mode and advances
     await page.keyboard.press("r");
@@ -299,6 +302,8 @@ test("Darkroom sort mode keys, bulk remove, undo, restore, delete preview, searc
     }
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${baseUrl}/?team=${project.id}&dr=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("dr-browse").waitFor();
     await page.getByTestId("dr-go-through-btn").click();
     await page.getByTestId("dr-sort-mode").waitFor();
     const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
