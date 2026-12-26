@@ -35,6 +35,7 @@ import { maskCommandSecrets } from "../../runner/mask-cmd.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
+import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -143,24 +144,41 @@ export async function spawnViaVsServer(body, caller, { env = process.env, fetchI
   // Under a test runner the process env (an agent shell's VIBESQUAD_PORT) and the default port both name the developer's live
   // server: a test must pass its own port in an explicit env, else this fails closed and sends nothing.
   const testRun = underTestRunner();
-  const portVar = String((testRun && env === process.env ? "" : env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
-  // idea-1381: the port is spliced into the URL that carries the agent's token, so only 1-5 digits in 1-65535 pass. Anything
-  // else ("4180@evil.example", "4180/x?", "99999", "0x10") fails closed like a missing port: 503, nothing sent, never the default.
-  const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
-  const url = `http://127.0.0.1:${portVar ? (portOk ? Number(portVar) : "(invalid port)") : 4180}${VS_SERVER_SPAWN_ROUTE}`;
-  const down = (why) => Object.assign(new RunnerHttpError(503, `VS server unreachable at ${url} (${why}): an agent spawns only through the VibeSquad server; nothing was spawned. Start or restart VibeSquad, then retry.`), { code: "VS_SERVER_DOWN", unreachable: true });
-  if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
-  if (portVar && !portOk) throw down(`VIBESQUAD_PORT ${JSON.stringify(portVar.slice(0, 32))} is not a port number (1-65535)`);
+  const resolveDiscPort = makeServerPortResolver({
+    home: () => String((testRun && env === process.env ? "" : env?.VIBESQUAD_HOME) || (testRun ? "" : process.env.VIBESQUAD_HOME) || "").trim() || undefined,
+    fallbackPort: 4180,
+    allowEnvPort: false,
+    readDiscovery: !testRun,
+  });
+  const resolveTarget = () => {
+    const portVar = String((testRun && env === process.env ? "" : env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
+    // idea-1381: the port is spliced into the URL that carries the agent's token, so only 1-5 digits in 1-65535 pass. Anything
+    // else ("4180@evil.example", "4180/x?", "99999", "0x10") fails closed like a missing port: 503, nothing sent, never the default.
+    const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
+    const port = portVar ? (portOk ? Number(portVar) : NaN) : (testRun ? NaN : resolveDiscPort());
+    const targetUrl = `http://127.0.0.1:${portVar ? (portOk ? port : "(invalid port)") : (Number.isFinite(port) ? port : 4180)}${VS_SERVER_SPAWN_ROUTE}`;
+    const makeDown = (why) => Object.assign(new RunnerHttpError(503, `VS server unreachable at ${targetUrl} (${why}): an agent spawns only through the VibeSquad server; nothing was spawned. Start or restart VibeSquad, then retry.`), { code: "VS_SERVER_DOWN", unreachable: true });
+    if (!portVar && testRun) throw makeDown("no explicit VIBESQUAD_PORT under a test runner");
+    if (portVar && !portOk) throw makeDown(`VIBESQUAD_PORT ${JSON.stringify(portVar.slice(0, 32))} is not a port number (1-65535)`);
+    return { url: targetUrl, down: makeDown };
+  };
+  const payload = JSON.stringify(body ?? {});
+  let url;
+  let down;
   let res;
   try {
-    res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-vs-agent-id": id, "x-vs-agent-token": token },
-      body: JSON.stringify(body ?? {}),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+    res = await retryOnConnRefused(async () => {
+      ({ url, down } = resolveTarget());
+      return await fetchImpl(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-vs-agent-id": id, "x-vs-agent-token": token },
+        body: payload,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
     });
   } catch (e) {
+    if (e instanceof RunnerHttpError && e.code === "VS_SERVER_DOWN") throw e;
     const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
     if (timedOut) {
       throw Object.assign(new RunnerHttpError(504, `VS server did not answer the spawn in ${Math.round(timeoutMs / 1000)}s (${url}): the spawn may still land; check vs who before retrying.`), { code: "VS_SERVER_TIMEOUT" });

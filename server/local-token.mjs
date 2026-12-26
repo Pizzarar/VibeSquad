@@ -169,14 +169,13 @@ export async function proveLocalServer({ port = Number(process.env.VIBESQUAD_POR
 
 /** Nothing answered (or the socket broke): `unreachable` lets a caller fall back to an in-process path. */
 const unreachableError = (port, e) => {
-  const code = errorCode(e);
   const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+  const code = timedOut ? undefined : errorCode(e);
   return Object.assign(
     new Error(`no VibeSquad server on 127.0.0.1:${port} (${e?.cause?.code ?? e?.name ?? e}); start it first (or set VIBESQUAD_PORT)`),
     {
       unreachable: true,
       ...(code ? { code } : {}),
-      ...(timedOut ? { timedOut: true } : {}),
     },
   );
 };
