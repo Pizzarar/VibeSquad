@@ -472,13 +472,15 @@ export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
  */
 export function liveLeads(agents, teams = loadTeamsRegistry()) {
   const list = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" && a.meta && !a.labels ? toAgent(a) : a));
+  const busyLanes = new Set();
   const byLane = new Map();
   for (const a of list) {
     if (!a || !isLiveAgent(a)) continue;
     const who = resolveAgentIdentity(a, { teams, cwd: a.cwd });
     if (who.isOrphan || !who.teamId || !who.laneId) continue;
-    if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     const key = `${who.teamId}/${who.laneId}`;
+    if (RUNNING.has(String(a.status ?? "").toLowerCase())) busyLanes.add(key);
+    if (whoCandidate(a, { teams, wantTeamId: who.teamId, wantLane: who.laneId })?.role !== "lead") continue;
     if (!byLane.has(key)) byLane.set(key, { team: who.teamId, lane: who.laneId, cands: [] });
     byLane.get(key).cands.push(a);
   }
@@ -486,7 +488,17 @@ export function liveLeads(agents, teams = loadTeamsRegistry()) {
   for (const { team, lane, cands } of byLane.values()) {
     const r = resolveLeadWinner(cands);
     const picked = r.winner ? [r.winner] : r.conflict ? cands.filter((a) => (r.contenders ?? []).includes(a.id)) : [];
-    for (const a of picked) out.push({ leadId: a.id, team, lane, title: String(a.title ?? a.name ?? "").split(" · ")[0].trim() || null });
+    const laneActive = busyLanes.has(`${team}/${lane}`);
+    for (const a of picked) {
+      const active = laneActive || RUNNING.has(String(a.status ?? "").toLowerCase());
+      out.push({
+        leadId: a.id,
+        team,
+        lane,
+        title: String(a.title ?? a.name ?? "").split(" · ")[0].trim() || null,
+        ...(active ? { active: true } : {}),
+      });
+    }
   }
   return out;
 }
@@ -805,12 +817,14 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         let a = req.asked[l.leadId];
         if (!a) {
           a = req.asked[l.leadId] = { team: l.team, lane: l.lane, title: l.title ?? null, askedAt: at };
+          if (l.active) a.wasActive = true;
           if (verdict?.ok) { a.quiet = true; autoDrain(l, a); }
           else if (verdict?.unprobedOnly) { a.quiet = true; a.holdoff = at; }
           else ask(l, a);
           continue;
         }
         if (req.gone[l.leadId]) continue;
+        if (l.active) a.wasActive = true;
         if (req.drained[l.leadId]) {
           // An auto-drained lead that was never prompted and whose lane now shows real shells: the drain is withdrawn and the
           // lead asked (it would otherwise block silently until the deadline). Unprobed-only holders just block until probed.
@@ -1022,10 +1036,12 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   // idea-1856: leads the restart script's done broadcast already sent restart-done to (it ran inside this request's fire).
   if (done) for (const id of req.result?.doneBroadcastLeads ?? []) wokenIds.add(String(id));
 
-  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads that were asked to hold.
+  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads that were asked to hold,
+  // or active leads that this request auto-drained (idea-2632).
   for (const [id, a] of askedEntries) {
-    if (a?.quiet) {
-      skipped.push({ leadId: id, reason: "not asked" }); // idea-1856: never prompted, held nothing: the log line is enough
+    const wakeAutoDrained = Boolean(a?.auto && a?.wasActive && (done || req.firedAt));
+    if (a?.quiet && !wakeAutoDrained) {
+      skipped.push({ leadId: id, reason: "not asked" }); // idea-1856: never prompted and already idle before the restart
       continue;
     }
     if (wokenIds.has(id)) {
