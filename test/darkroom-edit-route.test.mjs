@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   statSync, symlinkSync, writeFileSync,
@@ -8,6 +9,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import pngjs from "pngjs";
+import { getLocalToken, LOCAL_COOKIE } from "../server/auth.mjs";
 import { getDarkroomQueueStats, handleDarkroomEdit, MAX_CONCURRENT_WORKERS } from "../server/darkroom-edit.mjs";
 
 const { PNG } = pngjs;
@@ -115,6 +117,7 @@ async function directFixture(t, editOptions = {}) {
 
 test("edit and slice require POST, owner proof, same-origin, and enforce body size limit", async (t) => {
   const { post, req, headers } = await middlewareFixture(t);
+  const ownerCookie = `${LOCAL_COOKIE}=${createHash("sha256").update(`vs_local-cookie:${getLocalToken()}`).digest("hex")}`;
   for (const route of ["edit", "slice"]) {
     const anon = await post(route, {}, { owner: false });
     assert.equal(anon.status, 403);
@@ -130,6 +133,22 @@ test("edit and slice require POST, owner proof, same-origin, and enforce body si
       body: "{}",
     });
     assert.equal(crossSite.status, 403);
+
+    // L1: Sanity-check owner cookie authenticates on its own (passes 403 auth, reaches 400 validation),
+    // then prove that owner cookie + foreign Origin is refused with 403 cross-site.
+    const cookieAuthed = await req(route, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: ownerCookie },
+      body: "{}",
+    });
+    assert.equal(cookieAuthed.status, 400);
+
+    const crossSiteWithCookie = await req(route, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: ownerCookie, origin: "http://evil.example" },
+      body: "{}",
+    });
+    assert.equal(crossSiteWithCookie.status, 403);
 
     // Oversized JSON body hits the existing MAX_BODY_BYTES 413 limit.
     const huge = JSON.stringify({ pad: "x".repeat(6 * 1024 * 1024) });
