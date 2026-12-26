@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -215,7 +216,12 @@ test("S3 (RC1): restart-request stores req.autoBuild without mutating req.needs 
   let firedArgs = null;
   const loop = createRestartRequestLoop({
     home: home2,
+    env: { ...process.env, VIBESQUAD_HOME: home2, VIBESQUAD_TEST_LOCK_DIR: join(home2, "test-locks") },
     teams: () => [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", name: "VibeSquad" }] }],
+    asleepTeams: () => new Set(),
+    pauseRegistry: () => ({ teams: [] }),
+    conferencesOf: () => [],
+    requesterWatch: () => false,
     now: () => T0,
     listAgents: async () => [{ id: "rn-ove", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
     heldList: async () => null,
