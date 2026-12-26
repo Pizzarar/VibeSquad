@@ -226,3 +226,40 @@ test("L1: model override with leading provider prefix strips the prefix instead 
   assert.equal(codexOut.config.provider, "codex");
   assert.equal(codexOut.config.model, "gpt-6.2-sol");
 });
+
+test("L2: untrusted effort pin on Leads is ignored while trusted callers keep effort pins", async (t) => {
+  const { vsHome } = withHookEnv(t);
+  const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
+  const hBuddy = makeHookHarness({ dispatchSlots, reviewCaller: buddyCaller });
+  const hLead = makeHookHarness({ dispatchSlots, reviewCaller: plainLeadCaller });
+  const hOverlord = makeHookHarness({ dispatchSlots, reviewCaller: overlordCaller });
+  t.after(() => { hBuddy.stop?.(); hLead.stop?.(); hOverlord.stop?.(); });
+
+  const leadLabels = { role: "lead", team: "vibesquad", lane: "vibesquad" };
+
+  for (const [callerName, h] of [["buddy", hBuddy], ["plain-lead", hLead]]) {
+    for (const profile of ["lead", "LEAD", "Lead", "Lead - Claude"]) {
+      const unpinned = await h.spawn({}, { labels: { ...leadLabels, profile } });
+      const pinned = await h.spawn(
+        { provider: "claude", thinkingOptionId: "low" },
+        { labels: { ...leadLabels, profile } },
+      );
+      assert.equal(
+        pinned.config.thinkingOptionId,
+        unpinned.config.thinkingOptionId,
+        `${callerName} ${profile} untrusted thinkingOptionId=low must match unpinned (${unpinned.config.thinkingOptionId})`,
+      );
+      assert.equal(pinned.config.provider, unpinned.config.provider);
+      assert.equal(pinned.config.model, unpinned.config.model);
+    }
+  }
+
+  // Trusted Overlord keeps effort pin on role-name Lead.
+  for (const profile of ["lead", "LEAD"]) {
+    const trusted = await hOverlord.spawn(
+      { provider: "claude", thinkingOptionId: "low" },
+      { labels: { ...leadLabels, profile } },
+    );
+    assert.equal(trusted.config.thinkingOptionId, "low", `Overlord ${profile} must keep thinkingOptionId=low`);
+  }
+});

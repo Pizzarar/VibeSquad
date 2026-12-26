@@ -4652,7 +4652,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
           // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
           const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute || (leadGuardOn && !leadPinTrusted) ? "" : ownerCallerModel;
-          const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
+          const callerEffort = derivedFields.includes("thinking") || (leadGuardOn && !leadPinTrusted) ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
           // equal to the route's own pick (brainstorm/lead-handoff respawns pass the role route's model + effort, and their
