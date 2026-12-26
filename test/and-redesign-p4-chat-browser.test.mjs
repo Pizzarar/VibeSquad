@@ -553,6 +553,18 @@ async function countVisibleBordersToAssistant(locator) {
   });
 }
 
+async function countTextHits(locator, query) {
+  return locator.evaluate((el, q) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let count = 0;
+    let n;
+    while ((n = walker.nextNode())) {
+      if (n.textContent && n.textContent.includes(q)) count++;
+    }
+    return count;
+  }, query);
+}
+
 test("idea-3748: phone worker chat shows proposal question once, flattens Apply card to one border at 360x640, keeps answer pin", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const makeProposalItem = (id, title, laneId) => ({
@@ -645,15 +657,7 @@ test("idea-3748: phone worker chat shows proposal question once, flattens Apply 
 
       assert.equal(await frame.getByTestId("decision-card-pin").count(), 0, "open proposal must not duplicate its question in a top pin");
       assert.equal(await inline.count(), 1, "expected one inline decision card");
-      const summaryHits = await frame.evaluate((el, q) => {
-        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        let count = 0;
-        let n;
-        while ((n = walker.nextNode())) {
-          if (n.textContent && n.textContent.includes(q)) count++;
-        }
-        return count;
-      }, summary);
+      const summaryHits = await countTextHits(frame, summary);
       assert.equal(summaryHits, 1, `expected proposal question once inside phone chat, got ${summaryHits}`);
 
       const decisionBorders = await countVisibleBordersToAssistant(decisionCard.getByTestId("phone-action-slide"));
@@ -678,10 +682,15 @@ test("idea-3748: phone worker chat shows proposal question once, flattens Apply 
       const cockpit = page.getByTestId("phone-cockpit");
       await cockpit.waitFor();
       const promiseCard = cockpit.locator(`[data-testid="tl-promise-block"] [data-testid="proposal-apply-card"][data-proposal-id="${propPromiseId}"]`);
-      const decisionCard = cockpit.locator(`[data-testid="decision-card-inline"] [data-testid="proposal-apply-card"][data-proposal-id="${propDecisionId}"]`);
+      const inline = cockpit.getByTestId("decision-card-inline");
+      await inline.waitFor();
+      assert.equal(await inline.count(), 1, "skin off: expected one inline decision card");
+      const decisionCard = inline.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${propDecisionId}"]`);
       await promiseCard.getByTestId("phone-action-slide").waitFor();
       await decisionCard.getByTestId("phone-action-slide").waitFor();
       assert.equal(await cockpit.getByTestId("decision-card-pin").count(), 0, "open proposal must not duplicate its question in a top pin (skin off)");
+      const skinOffSummaryHits = await countTextHits(cockpit, summary);
+      assert.equal(skinOffSummaryHits, 1, `skin off: expected proposal question once inside phone chat, got ${skinOffSummaryHits}`);
       const decisionBorders = await countVisibleBordersToAssistant(decisionCard.getByTestId("phone-action-slide"));
       assert.equal(decisionBorders.length, 1, `skin off vs:decision Apply card should have 1 visible border, got: ${JSON.stringify(decisionBorders)}`);
       const promiseBorders = await countVisibleBordersToAssistant(promiseCard.getByTestId("phone-action-slide"));
@@ -824,10 +833,15 @@ test("idea-3750b: Apply works on phone (360x640) in Overlord, Buddy, Bugs, and R
         await c.openChat(page);
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
-        const card = frame.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${c.proposalId}"]`);
+        const inline = frame.getByTestId("decision-card-inline");
+        await inline.waitFor();
+        assert.equal(await inline.count(), 1, `${c.name}: expected one inline decision card`);
+        const card = inline.locator(`[data-testid="proposal-apply-card"][data-proposal-id="${c.proposalId}"]`);
         const track = card.getByTestId("phone-action-slide");
         await track.waitFor();
         assert.equal(await frame.getByTestId("decision-card-pin").count(), 0, `${c.name}: no duplicate top pin for proposal`);
+        const summaryHits = await countTextHits(frame, c.summary);
+        assert.equal(summaryHits, 1, `${c.name}: expected proposal question once inside phone chat, got ${summaryHits}`);
 
         const borders = await countVisibleBordersToAssistant(track);
         assert.equal(borders.length, 1, `${c.name}: expected 1 visible border around Apply card, got ${JSON.stringify(borders)}`);

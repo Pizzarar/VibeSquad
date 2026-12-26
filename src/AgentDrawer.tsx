@@ -245,6 +245,16 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
   const chatDecisions = useChatDecisions(agent.id, entries, true);
   const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [chatAskDismissKey(offer.id, offer.sourceRef), offer.answered])), [chatDecisions]);
+  const showStickyDecisions = stickyDecisions && !decisionsInRail;
+  const stickyOffers = useMemo(
+    () => (showStickyDecisions ? chatDecisions.filter(offer => !offer.answered && !(phoneChat && offer.kind !== "answer" && decisionApplyProposal(offer))) : []),
+    [showStickyDecisions, chatDecisions, phoneChat],
+  );
+  const stickyOfferKeys = useMemo(
+    () => new Set(stickyOffers.map(offer => chatAskDismissKey(offer.id, offer.sourceRef))),
+    [stickyOffers],
+  );
+  const showPinnedDecision = Boolean(pinnedDecision && !(phoneChat && pinnedDecision.kind !== "answer" && decisionApplyProposal(pinnedDecision)));
   useEffect(() => onChatDecisions?.(agent.id, chatDecisions), [agent.id, chatDecisions, onChatDecisions]);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
   const { providers } = useProfiles();
@@ -1038,7 +1048,7 @@ ${draft}`);
   const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
-    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions && !decisionsInRail, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: showStickyDecisions, decisionStates, stickyOfferKeys, pinnedAnswerId: showPinnedDecision && pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       ref={drawerRef}
       className={boringChat ? "drawer boring-drawer" : "drawer"}
@@ -1167,8 +1177,8 @@ ${draft}`);
 
       {!boringChat && permCards}
 
-      {stickyDecisions && !decisionsInRail && <DecisionStickyStack agentId={agent.id} offers={chatDecisions.filter(offer => !offer.answered && !(phoneChat && decisionApplyProposal(offer)))} focus={decisionFocus} />}
-      {pinnedDecision && !(phoneChat && decisionApplyProposal(pinnedDecision)) && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
+      {showStickyDecisions && <DecisionStickyStack agentId={agent.id} offers={stickyOffers} focus={decisionFocus} />}
+      {showPinnedDecision && pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">
         {boringChat ? (
