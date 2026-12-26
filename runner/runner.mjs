@@ -1775,9 +1775,10 @@ export class Runner {
         }
       }
     }
+    const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked

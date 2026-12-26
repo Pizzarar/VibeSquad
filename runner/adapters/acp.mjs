@@ -304,7 +304,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact = false }) {
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
@@ -512,6 +512,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
       let compactHeld = null; // the usage_update held back during that prompt: applied if the prompt did not compact after all
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
+      // idea-3850: after a synthesized /compact (same process or resumed across a park), agy can emit a cached pre-compaction
+      // usage_update at the start of the next turn (~100-260ms after session/prompt) before the model produces any output.
+      // Hold back the first pre-output usage_update until model output confirms a real reading; discard it on thought/output,
+      // cancel, or error so no consumer (lead-handoff, token-watch, worker-context-guard, UI meter) ever sees the stale count.
+      let postCompact = Boolean(synthCompact && afterCompact);
+      let turnHasModelOutput = false;
+      let postCompactHeld = null;
 
       lineReader(child.stdout, (line) => {
         let m;
@@ -549,25 +556,61 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
               if (u.content?.type === 'text') {
+                if (promptInFlight && !compacting) {
+                  turnHasModelOutput = true;
+                  postCompactHeld = null; // any usage_update before model output was pre-call (stale)
+                }
                 emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text });
                 if (meterId) checkRunningCost(null, u.content.text?.length);
               }
               break;
             case 'tool_call': {
+              if (promptInFlight && !compacting) {
+                turnHasModelOutput = true;
+                if (postCompact && postCompactHeld) {
+                  // agy emits the LLM call's real usage_update right before tool_call (0-25ms) when there is no preceding thought/output.
+                  const held = postCompactHeld;
+                  postCompactHeld = null;
+                  postCompact = false;
+                  ctxNow = held.used;
+                  emit('usage', { contextTokens: held.used, contextMax: held.size });
+                }
+              }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
               const name = u.kind === 'execute' && typeof u.title === 'string' ? maskCommandSecrets(u.title) : u.title;
               emit('tool', { phase: 'call', id: u.toolCallId, name, kind: u.kind, ...(command ? { command } : {}) });
               break;
             }
-            case 'usage_update':
+            case 'usage_update': {
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
-              if (Number.isFinite(u.used) && compacting) compactHeld = u;
-              else if (Number.isFinite(u.used)) { ctxNow = u.used; emit('usage', { contextTokens: u.used, contextMax: u.size }); }
+              let heldUsage = false;
+              if (Number.isFinite(u.used) && compacting) { compactHeld = u; heldUsage = true; }
+              else if (Number.isFinite(u.used) && postCompact && !turnHasModelOutput) {
+                if (postCompactHeld) {
+                  // Second usage_update in the same post-compact turn (stale pre-call reading followed by real LLM-call reading
+                  // before a direct tool_call): this reading is real.
+                  postCompactHeld = null;
+                  postCompact = false;
+                  ctxNow = u.used;
+                  emit('usage', { contextTokens: u.used, contextMax: u.size });
+                } else {
+                  postCompactHeld = u;
+                  heldUsage = true;
+                }
+              } else if (Number.isFinite(u.used)) {
+                if (postCompact && !compacting) {
+                  postCompact = false;
+                  postCompactHeld = null;
+                }
+                ctxNow = u.used;
+                emit('usage', { contextTokens: u.used, contextMax: u.size });
+              }
               // some agents report a cumulative session cost here; it beats our price-table estimate
               if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
-              if (meterId) checkRunningCost(u);
+              if (meterId && !heldUsage) checkRunningCost(u);
               break;
+            }
             case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
             case 'session_info_update': {
               const c = compactMarker(u);
@@ -949,6 +992,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         compacting = compactPrompt;
         compactSeen = false;
         compactHeld = null;
+        turnHasModelOutput = false;
+        postCompactHeld = null;
         // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
         const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
         try {
@@ -1012,9 +1057,21 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
             ctxNow = 0;
             ctxPrev = null;
-            if (after !== undefined) usage = { contextTokens: after, estimated: true, compacted: true };
+            if (after !== undefined) {
+              usage = { contextTokens: after, estimated: true, compacted: true };
+              if (synthCompact) postCompact = true;
+            }
           } else {
+            const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
+            const heldPostCompact = postCompactHeld;
+            postCompactHeld = null;
             if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
+            else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
+              // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
+              postCompact = false;
+              ctxNow = heldPostCompact.used;
+              emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
+            }
             let estimated = false;
             if (!tok && ctxNow > 0 && ctxStart !== null) {
               const promptTokens = Math.ceil(text.length / 4);
@@ -1022,12 +1079,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               tok = { inputTokens: ctxStart + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
               estimated = true;
             }
-            ctxPrev = ctxNow;
+            ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
             // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
             // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
             const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId));
             // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
-            if (tok) usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? tok.inputTokens + tok.outputTokens), ...(estimated ? { estimated: true } : {}) };
+            if (tok && !(turnCancelled && postCompact && !turnHasModelOutput)) {
+              if (postCompact && !turnCancelled) postCompact = false;
+              usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? tok.inputTokens + tok.outputTokens), ...(estimated ? { estimated: true } : {}) };
+            } else if (postCompact && !turnCancelled && turnHasModelOutput) {
+              // A completed turn that produced model output clears postCompact so later turns are never stuck.
+              postCompact = false;
+            }
           }
           let turnCost = null;
           // A compacted turn with no measure at all emits no usage: the meter keeps its pre-compact value (compact-step: still-over).
@@ -1051,6 +1114,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         } catch (e) {
           interruptMeter();
           compacting = false;
+          postCompactHeld = null;
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
